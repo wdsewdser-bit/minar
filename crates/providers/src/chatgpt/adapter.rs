@@ -140,7 +140,7 @@ impl RequestProvider for ChatGptProvider {
                         let result = tokio::select! {
                             biased;
                             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                            result = auth.refresh_rejected(credential.generation, unix_now()) => result.map_err(provider_auth)?,
+                            result = auth.refresh_rejected(credential.generation, credential.authorization_epoch, unix_now()) => result.map_err(provider_auth)?,
                         };
                         match result {
                             Some(next) => { credential = next; refreshed = true; }

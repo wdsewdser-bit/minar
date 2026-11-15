@@ -80,12 +80,14 @@ struct State {
     terminal: Option<AuthError>,
     transient: Option<Instant>,
     generation: u64,
+    authorization_epoch: u64,
 }
 /// 请求持有的凭据版本；不派生 Debug，避免泄漏令牌。
 /// Credential version leased to a request; no Debug implementation to expose tokens.
 pub(super) struct AccessCredential {
     pub token: String,
     pub generation: u64,
+    pub authorization_epoch: u64,
 }
 pub struct AuthManager {
     enabled: bool,
@@ -133,6 +135,9 @@ impl AuthManager {
                 .map_err(|_| AuthError::Temporary)??;
         self.validate(&tokens, unix_now())?;
         self.keyring.store(&tokens)?;
+        // 显式授权划分独立纪元；普通 token 刷新只推进 generation。
+        // Explicit authorization starts a new epoch; ordinary token refresh advances only generation.
+        state.authorization_epoch += 1;
         state.generation += 1;
         state.cached = Some(tokens);
         state.terminal = None;
@@ -172,19 +177,21 @@ impl AuthManager {
             return Ok(AccessCredential {
                 token,
                 generation: state.generation,
+                authorization_epoch: state.authorization_epoch,
             });
         }
         self.refresh_locked(&mut state, tokens, now_secs).await
     }
-    /// 401 仅刷新发出该请求的版本；迟到的旧 401 不修改新授权。
-    /// A 401 refreshes only the request's generation; a stale 401 never alters a newer authorization.
+    /// 同授权内复用已刷新的凭据；显式重新授权后不重放旧请求。
+    /// Reuse refreshed credentials within the same authorization; never replay across explicit reauthorization.
     pub(super) async fn refresh_rejected(
         &self,
         generation: u64,
+        authorization_epoch: u64,
         now_secs: u64,
     ) -> Result<Option<AccessCredential>, AuthError> {
         let mut state = self.state.lock().await;
-        if state.generation != generation {
+        if state.authorization_epoch != authorization_epoch {
             return Ok(None);
         }
         if let Some(e) = &state.terminal {
@@ -194,6 +201,14 @@ impl AuthManager {
             return Err(AuthError::Temporary);
         }
         let tokens = state.cached.clone().ok_or(AuthError::LoginRequired)?;
+        if state.generation != generation && tokens.expires_at_secs > now_secs.saturating_add(30) {
+            self.validate(&tokens, now_secs)?;
+            return Ok(Some(AccessCredential {
+                token: tokens.access_token,
+                generation: state.generation,
+                authorization_epoch: state.authorization_epoch,
+            }));
+        }
         self.refresh_locked(&mut state, tokens, now_secs)
             .await
             .map(Some)
@@ -238,6 +253,7 @@ impl AuthManager {
         Ok(AccessCredential {
             token,
             generation: state.generation,
+            authorization_epoch: state.authorization_epoch,
         })
     }
     fn validate_identity(&self, tokens: &TokenSet) -> Result<(), AuthError> {

@@ -836,7 +836,7 @@ mod status_and_generation {
         assert_eq!(header(&seen[1]), "Bearer access-new-login");
     }
     #[tokio::test]
-    async fn late_old_401_cannot_invalidate_new_refresh_generation() {
+    async fn concurrent_401_requests_reuse_new_refresh_generation_and_both_succeed() {
         let release = Arc::new(Notify::new());
         let h = ScriptedHttp::new(vec![
             Reply::Delayed401(release.clone()),
@@ -863,19 +863,100 @@ mod status_and_generation {
         )
         .await;
         release.notify_one();
-        assert!(
-            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
-        );
-        assert_success(
-            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
-                .await,
-        )
-        .await;
+        assert_success(old.await.unwrap()).await;
         assert_eq!(
             a.access_token(unix_now()).await.unwrap(),
             "access-refreshed"
         );
         assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
-        assert_eq!(h.seen.lock().unwrap().len(), 4);
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(header(&seen[0]), "Bearer access-old");
+        assert_eq!(header(&seen[1]), "Bearer access-old");
+        assert_eq!(header(&seen[2]), "Bearer access-refreshed");
+        assert_eq!(header(&seen[3]), "Bearer access-refreshed");
+    }
+    #[tokio::test]
+    async fn explicit_reauthorization_with_same_token_still_does_not_replay_old_request() {
+        let release = Arc::new(Notify::new());
+        let h = ScriptedHttp::new(vec![Reply::Delayed401(release.clone()), Reply::Success]);
+        // 即使授权结果的 token 相同，也不能跨用户显式授权重放请求。
+        // Even an identical token must not allow replay across explicit user authorization.
+        let tokens = token(unix_now() + 3600);
+        let t = Arc::new(OAuthFake::new(Ok(tokens.clone())));
+        let a = manager(true, memory(Some(tokens)), t.clone());
+        let p = provider(a.clone(), h.clone());
+        let old = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+                    .await
+            })
+        };
+        h.started.notified().await;
+        let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
+        a.complete_authorization(attempt, &callback(&url))
+            .await
+            .unwrap();
+        release.notify_one();
+        assert!(
+            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
+        );
+        assert_eq!(h.seen.lock().unwrap().len(), 1);
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
+        assert_success(
+            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        assert_eq!(h.seen.lock().unwrap().len(), 2);
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-old");
+    }
+    #[tokio::test]
+    async fn waiting_401_reuses_single_flight_result_without_exceeding_one_retry() {
+        let release = Arc::new(Notify::new());
+        let h = ScriptedHttp::new(vec![
+            Reply::Delayed401(release.clone()),
+            Reply::Status(401),
+            Reply::Success,
+            Reply::Status(401),
+        ]);
+        let mut next = token(unix_now() + 3600);
+        next.access_token = "access-refreshed".into();
+        let t = Arc::new(OAuthFake::new(Ok(next)));
+        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let p = provider(a.clone(), h.clone());
+        let old = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+                    .await
+            })
+        };
+        h.started.notified().await;
+        let refreshing = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                    .await
+            })
+        };
+        // 在首个刷新持锁时释放旧 401，覆盖等待者复用结果的路径。
+        // Release the old 401 while the first refresh holds the lock to exercise waiter reuse.
+        t.started.notified().await;
+        release.notify_one();
+        assert_success(refreshing.await.unwrap()).await;
+        assert!(
+            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("after refresh"))
+        );
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(header(&seen[3]), "Bearer access-refreshed");
+        assert_eq!(
+            a.access_token(unix_now()).await.unwrap(),
+            "access-refreshed"
+        );
     }
 }
