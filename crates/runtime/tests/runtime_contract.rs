@@ -1,0 +1,849 @@
+//! harness-runtime 契约测试（W05）。
+//! Contract test suite for harness-runtime (W05).
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use harness_runtime::{
+    evaluate_idle_squash_policy, FakeBackend, FakeStepScript, FakeToolRunner, IdleSquashContext,
+    RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState,
+    SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
+    ToolExecResult, TurnRequest, SLUMP_HEADER,
+};
+use harness_types::events::{PreflightCompileStatus, RunStatus};
+use harness_types::{
+    CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError,
+    ProviderId, RejectionCode, RequestCapabilities, SessionId, ThinkingLevel, Tier,
+    TierBindingInfo, TierBindingTarget,
+};
+use serde_json::json;
+use tokio::sync::Notify;
+
+fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
+    let agy = ProviderId("agy".to_string());
+    let claude = ProviderId("claude".to_string());
+    TierRouterConfig {
+        session_id: SessionId("sess-test".to_string()),
+        baseline_tier,
+        tier_bindings: vec![
+            TierBindingInfo {
+                tier: Tier::Low,
+                primary: TierBindingTarget {
+                    provider_id: agy.clone(),
+                    model_id: "gemini-flash".to_string(),
+                    default_thinking: ThinkingLevel::Off,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::Med,
+                primary: TierBindingTarget {
+                    provider_id: agy.clone(),
+                    model_id: "4h".to_string(),
+                    default_thinking: ThinkingLevel::Medium,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::High,
+                primary: TierBindingTarget {
+                    provider_id: claude.clone(),
+                    model_id: "opus".to_string(),
+                    default_thinking: ThinkingLevel::High,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::XHigh,
+                primary: TierBindingTarget {
+                    provider_id: claude.clone(),
+                    model_id: "fable".to_string(),
+                    default_thinking: ThinkingLevel::XHigh,
+                },
+                fallback: None,
+            },
+        ],
+        enabled_pool: vec![
+            ModelPoolItem {
+                provider_id: agy.clone(),
+                model_id: "gemini-flash".to_string(),
+                alias: "agy/flash".to_string(),
+                default_thinking: ThinkingLevel::Off,
+                supports_vision: false,
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+            },
+            ModelPoolItem {
+                provider_id: agy,
+                model_id: "4h".to_string(),
+                alias: "agy/4h".to_string(),
+                default_thinking: ThinkingLevel::Medium,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+            },
+            ModelPoolItem {
+                provider_id: claude.clone(),
+                model_id: "opus".to_string(),
+                alias: "claude/opus".to_string(),
+                default_thinking: ThinkingLevel::High,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+            },
+            ModelPoolItem {
+                provider_id: claude,
+                model_id: "fable".to_string(),
+                alias: "claude/fable".to_string(),
+                default_thinking: ThinkingLevel::XHigh,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 32_768,
+            },
+        ],
+    }
+}
+
+fn spawn_actor(
+    baseline_tier: Tier,
+    features: HarnessFeatures,
+    backend: Arc<FakeBackend>,
+    tools: Arc<FakeToolRunner>,
+) -> SessionActorHandle {
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-test".to_string()),
+        features,
+        test_router_config(baseline_tier),
+    );
+    SessionActorHandle::spawn(cfg, backend, tools).expect("spawn session actor")
+}
+
+#[tokio::test]
+async fn turn_override_fable_medium_reverts_on_success() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // 第 1 步模型调用 effort 借调 claude/fable + medium（duration: "turn"），第 2 步以 fable 执行并结束。
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("c1".to_string()),
+            "effort".to_string(),
+            json!({
+                "model": "claude/fable",
+                "thinking": "medium",
+                "duration": "turn",
+                "reason": "deep check"
+            }),
+        )]),
+        FakeStepScript::text("done with fable"),
+        FakeStepScript::text("next turn on baseline"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let outcome = actor
+        .submit_turn(TurnRequest::new("solve hard bug"))
+        .await
+        .expect("turn 1");
+
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.assistant_text, "done with fable");
+    assert_eq!(outcome.effective_target.model_id, "fable");
+    assert_eq!(outcome.effective_target.tier, Tier::XHigh);
+    assert_eq!(outcome.effective_target.thinking, ThinkingLevel::Medium);
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.post_turn_target.model_id, "4h");
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    assert_eq!(outcome.post_turn_target.thinking, ThinkingLevel::Medium);
+
+    // 验证第 2 步真实发送给了 fable + medium，而下一回合恢复 agy/4h。
+    let outcome2 = actor
+        .submit_turn(TurnRequest::new("follow up"))
+        .await
+        .expect("turn 2");
+    assert_eq!(outcome2.status, RunStatus::Succeeded);
+    assert!(!outcome2.reverted_to_baseline);
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].model_id, "4h");
+    assert_eq!(reqs[1].model_id, "fable");
+    assert_eq!(reqs[1].thinking, ThinkingLevel::Medium);
+    assert_eq!(reqs[2].model_id, "4h");
+    assert_eq!(reqs[2].tier, Tier::Med);
+
+    let snap = actor.snapshot().await.expect("snapshot");
+    assert_eq!(snap.state, SessionActorState::Idle);
+    assert_eq!(snap.active.model_id, "4h");
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn turn_override_fable_medium_reverts_on_error() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::error(ProviderError::Transport {
+            message: "upstream timeout".to_string(),
+            retryable: true,
+        }),
+        FakeStepScript::text("recovered on baseline"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let selector = ModelSelector {
+        tier: None,
+        explicit_model: Some("claude/fable".to_string()),
+        thinking: Some(ThinkingLevel::Medium),
+        duration: OverrideDuration::Turn,
+    };
+    let outcome = actor
+        .submit_turn(TurnRequest::new("risky step").with_override(selector))
+        .await
+        .expect("turn 1 completes with Failed status");
+
+    assert_eq!(outcome.status, RunStatus::Failed);
+    assert!(outcome.error.as_deref().unwrap_or("").contains("timeout"));
+    assert_eq!(outcome.effective_target.model_id, "fable");
+    assert_eq!(outcome.effective_target.thinking, ThinkingLevel::Medium);
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.post_turn_target.model_id, "4h");
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    assert!(outcome.hot_cache_preserved);
+    assert!(!outcome.squash_triggered);
+
+    let snap = actor.snapshot().await.expect("snapshot");
+    assert_eq!(snap.state, SessionActorState::Idle);
+    assert_eq!(snap.active.model_id, "4h");
+    assert_eq!(snap.active_override_duration, None);
+
+    // 下一回合应已自动恢复基准档位 / Next turn runs on baseline.
+    let outcome2 = actor
+        .submit_turn(TurnRequest::new("next"))
+        .await
+        .expect("turn 2");
+    assert_eq!(outcome2.effective_target.model_id, "4h");
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn turn_override_fable_medium_reverts_on_cancel() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    backend.push_scripts([
+        FakeStepScript::text("should not emit")
+            .with_barriers(Arc::clone(&started), Arc::clone(&release)),
+        FakeStepScript::text("after cancel on baseline"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let selector = ModelSelector {
+        tier: None,
+        explicit_model: Some("claude/fable".to_string()),
+        thinking: Some(ThinkingLevel::Medium),
+        duration: OverrideDuration::Turn,
+    };
+
+    let actor_clone = actor.clone();
+    let turn_handle = tokio::spawn(async move {
+        actor_clone
+            .submit_turn(TurnRequest::new("long running").with_override(selector))
+            .await
+    });
+
+    started.notified().await;
+    let mid_snap = actor.snapshot().await.expect("mid snapshot");
+    assert_eq!(mid_snap.state, SessionActorState::Running);
+    assert_eq!(mid_snap.active.model_id, "fable");
+    assert_eq!(mid_snap.active.thinking, ThinkingLevel::Medium);
+
+    let cancelled = actor.cancel_active_turn().await.expect("cancel call");
+    assert!(cancelled);
+
+    let outcome = turn_handle.await.expect("join").expect("turn 1");
+    assert_eq!(outcome.status, RunStatus::Cancelled);
+    assert_eq!(outcome.effective_target.model_id, "fable");
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.post_turn_target.model_id, "4h");
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    assert!(outcome.hot_cache_preserved);
+
+    let after_snap = actor.snapshot().await.expect("after snapshot");
+    assert_eq!(after_snap.state, SessionActorState::Idle);
+    assert_eq!(after_snap.active.model_id, "4h");
+
+    let outcome2 = actor
+        .submit_turn(TurnRequest::new("after cancel"))
+        .await
+        .expect("turn 2");
+    assert_eq!(outcome2.effective_target.model_id, "4h");
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn pinned_override_persists_and_once_override_reverts_after_step() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("c1".to_string()),
+            "h.read".to_string(),
+            json!({"path": "src/lib.rs"}),
+        )]),
+        FakeStepScript::text("step 2 after once"),
+        FakeStepScript::text("pinned stays"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    // Once 越级只在第 1 步生效，第 2 步立即弹回基准 / Once lasts 1 step only.
+    let once_sel = ModelSelector {
+        tier: Some(Tier::High),
+        explicit_model: None,
+        thinking: Some(ThinkingLevel::High),
+        duration: OverrideDuration::Once,
+    };
+    let out1 = actor
+        .submit_turn(TurnRequest::new("once test").with_override(once_sel))
+        .await
+        .expect("once turn");
+    assert_eq!(out1.status, RunStatus::Succeeded);
+    assert_eq!(out1.post_turn_target.model_id, "4h");
+
+    // Pinned 越级应更新基准，回合结束后保留 / Pinned persists across turn boundary.
+    let pinned_sel = ModelSelector {
+        tier: None,
+        explicit_model: Some("claude/fable".to_string()),
+        thinking: Some(ThinkingLevel::Medium),
+        duration: OverrideDuration::Pinned,
+    };
+    let out2 = actor
+        .submit_turn(TurnRequest::new("pin test").with_override(pinned_sel))
+        .await
+        .expect("pinned turn");
+    assert!(!out2.reverted_to_baseline);
+    assert_eq!(out2.post_turn_target.model_id, "fable");
+    assert_eq!(out2.baseline_target.model_id, "fable");
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs[0].model_id, "opus");
+    assert_eq!(reqs[1].model_id, "4h");
+    assert_eq!(reqs[2].model_id, "fable");
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn duplicate_turn_overrides_overwrite_and_still_revert_to_original_baseline() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("c1".to_string()),
+            "effort".to_string(),
+            json!({
+                "tier": "high",
+                "duration": "turn",
+                "reason": "first override"
+            }),
+        )]),
+        FakeStepScript::tool_calls(vec![(
+            CallId("c2".to_string()),
+            "effort".to_string(),
+            json!({
+                "explicit_model": "claude/fable",
+                "thinking": "medium",
+                "duration": "turn",
+                "reason": "second override replaces first"
+            }),
+        )]),
+        FakeStepScript::text("completed after double override"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let outcome = actor
+        .submit_turn(TurnRequest::new("double override"))
+        .await
+        .expect("turn");
+
+    assert_eq!(outcome.effective_target.model_id, "fable");
+    assert_eq!(outcome.effective_target.thinking, ThinkingLevel::Medium);
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.post_turn_target.model_id, "4h");
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    assert_eq!(outcome.baseline_target.model_id, "4h");
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs[0].model_id, "4h");
+    assert_eq!(reqs[1].model_id, "opus");
+    assert_eq!(reqs[2].model_id, "fable");
+    assert_eq!(reqs[2].thinking, ThinkingLevel::Medium);
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn unavailable_model_override_returns_deterministic_rejection() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        backend,
+        tools,
+    );
+
+    let bad_sel = ModelSelector {
+        tier: None,
+        explicit_model: Some("openai/nonexistent".to_string()),
+        thinking: None,
+        duration: OverrideDuration::Turn,
+    };
+
+    let err = actor
+        .set_effort(bad_sel)
+        .await
+        .expect_err("must reject unknown model");
+    match err {
+        RuntimeError::Rejected(rej) => {
+            assert_eq!(rej.code, RejectionCode::UnavailableModelOverride);
+            let aliases = rej
+                .detail
+                .as_ref()
+                .and_then(|d| d.get("available_aliases"))
+                .and_then(|v| v.as_array())
+                .expect("available_aliases in detail");
+            assert!(aliases.iter().any(|v| v.as_str() == Some("claude/fable")));
+        }
+        other => panic!("unexpected error: {other:?}"),
+    }
+
+    let snap = actor.snapshot().await.expect("snapshot");
+    assert_eq!(snap.active.model_id, "4h");
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn readonly_turn_skips_squash_and_preserves_hot_cache() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![
+            (
+                CallId("r1".to_string()),
+                "h.read".to_string(),
+                json!({"path": "src/main.rs"}),
+            ),
+            (
+                CallId("r2".to_string()),
+                "h.grep".to_string(),
+                json!({"pattern": "TierRouter"}),
+            ),
+        ]),
+        FakeStepScript::text("read summary"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        Arc::clone(&tools),
+    );
+
+    let outcome = actor
+        .submit_turn(TurnRequest::new("inspect codebase"))
+        .await
+        .expect("readonly turn");
+
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.applied_file_changes, 0);
+    assert!(!outcome.squash_triggered);
+    assert!(outcome.hot_cache_preserved);
+    assert!(matches!(
+        outcome.squash_decision,
+        SquashDecision::Skip {
+            reason: SquashSkipReason::ReadonlyTxNoAutoSquash,
+            keep_hot_cache: true,
+            ..
+        }
+    ));
+    assert!(outcome
+        .rejections
+        .iter()
+        .any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
+
+    // 对比：存在 applied 写入且 preflight 通过时允许 Squash；preflight 失败时禁止 Squash 且保留热缓存。
+    let pass_decision = evaluate_idle_squash_policy(&IdleSquashContext {
+        features: HarnessFeatures::ultra_saver(),
+        capabilities: RequestCapabilities::native_api(300),
+        has_tx_start_checkpoint: true,
+        applied_file_changes: 1,
+        explicit_squash_requested: false,
+        preflight_status: Some(PreflightCompileStatus::Passed),
+    });
+    assert!(pass_decision.should_squash());
+    assert!(!pass_decision.keep_hot_cache());
+
+    let fail_decision = evaluate_idle_squash_policy(&IdleSquashContext {
+        features: HarnessFeatures::ultra_saver(),
+        capabilities: RequestCapabilities::native_api(300),
+        has_tx_start_checkpoint: true,
+        applied_file_changes: 1,
+        explicit_squash_requested: true,
+        preflight_status: Some(PreflightCompileStatus::Failed),
+    });
+    assert!(!fail_decision.should_squash());
+    assert!(fail_decision.keep_hot_cache());
+    assert!(matches!(
+        fail_decision,
+        SquashDecision::Skip {
+            reason: SquashSkipReason::PreflightFailedNoSquash,
+            ..
+        }
+    ));
+
+    // agy-bridge 不支持 Rewind-Squash，应跳过并保持热缓存。
+    let agy_decision = evaluate_idle_squash_policy(&IdleSquashContext {
+        features: HarnessFeatures::ultra_saver(),
+        capabilities: RequestCapabilities::agy_cli(),
+        has_tx_start_checkpoint: true,
+        applied_file_changes: 2,
+        explicit_squash_requested: true,
+        preflight_status: Some(PreflightCompileStatus::Passed),
+    });
+    assert!(!agy_decision.should_squash());
+    assert!(agy_decision.keep_hot_cache());
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // 连续两次失败：第 1 次 STALE_REVISION，第 2 次 ANCHOR_MISMATCH（或 h.bash 非零退出）
+    tools.push_results([
+        ToolExecResult {
+            output: "stale rev a1b2c3d4".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::StaleRevision),
+        },
+        ToolExecResult {
+            output: "exit code 1: cargo test failed".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+        },
+    ]);
+
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("e1".to_string()),
+            "h.edit".to_string(),
+            json!({}),
+        )]),
+        FakeStepScript::tool_calls(vec![(
+            CallId("b1".to_string()),
+            "h.bash".to_string(),
+            json!({"cmd": "cargo test"}),
+        )]),
+        FakeStepScript::text("fixed on med"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let outcome = actor
+        .submit_turn(TurnRequest::new("fix compile"))
+        .await
+        .expect("turn");
+
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert_eq!(outcome.slump_escalations.len(), 1);
+    assert_eq!(
+        outcome.slump_escalations[0].rejection.code,
+        RejectionCode::SlumpGuardEscalated
+    );
+    assert_eq!(outcome.slump_escalations[0].from_tier, Tier::Low);
+    assert_eq!(outcome.slump_escalations[0].to_tier, Tier::Med);
+    assert_eq!(outcome.slump_escalations[0].header, SLUMP_HEADER);
+
+    // 验证第 2 次工具输出头部已注入标准提示 / Header injected into 2nd tool output.
+    assert!(!outcome.tool_outputs[0].output.starts_with(SLUMP_HEADER));
+    assert!(outcome.tool_outputs[1].output.starts_with(SLUMP_HEADER));
+
+    // 验证第 3 步已自动提档至 Med（agy/4h）发送给模型，且回合结束后维持 Med。
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 3);
+    assert_eq!(reqs[0].tier, Tier::Low);
+    assert_eq!(reqs[1].tier, Tier::Low);
+    assert_eq!(reqs[2].tier, Tier::Med);
+    assert_eq!(reqs[2].model_id, "4h");
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn slump_guard_single_failure_and_intermediate_success_do_not_escalate() {
+    let features = HarnessFeatures::ultra_saver();
+    let mut guard = SlumpGuard::new();
+
+    // 1 次报错不提档 / Single failure must not escalate.
+    let first = guard.observe_failure(&features, Tier::Low, SlumpSignal::AnchorMismatch);
+    assert!(first.is_none());
+    assert_eq!(guard.consecutive_failures(), 1);
+
+    // 中间成功清零 / Intermediate tool success resets streak to zero.
+    guard.record_success();
+    assert_eq!(guard.consecutive_failures(), 0);
+
+    // 再来 1 次报错仍不提档 / Another single failure does not escalate.
+    let second = guard.observe_failure(
+        &features,
+        Tier::Low,
+        SlumpSignal::BashNonZeroExit { exit_code: 2 },
+    );
+    assert!(second.is_none());
+    assert_eq!(guard.consecutive_failures(), 1);
+}
+
+#[test]
+fn slump_guard_disabled_by_feature_flag_does_not_escalate() {
+    let mut features = HarnessFeatures::ultra_saver();
+    features.enable_anti_slump = false;
+    let mut guard = SlumpGuard::new();
+
+    for _ in 0..4 {
+        assert!(guard
+            .observe_failure(&features, Tier::Low, SlumpSignal::StaleRevision)
+            .is_none());
+    }
+    assert_eq!(guard.consecutive_failures(), 0);
+}
+
+#[test]
+fn slump_guard_non_low_tier_does_not_escalate() {
+    let features = HarnessFeatures::ultra_saver();
+    let mut guard = SlumpGuard::new();
+
+    for tier in [Tier::Med, Tier::High, Tier::XHigh] {
+        for _ in 0..3 {
+            assert!(guard
+                .observe_failure(
+                    &features,
+                    tier,
+                    SlumpSignal::BashNonZeroExit { exit_code: 1 }
+                )
+                .is_none());
+        }
+    }
+    assert_eq!(guard.consecutive_failures(), 0);
+}
+
+#[tokio::test]
+async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+    backend.push_script(FakeStepScript::empty());
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    // 空输入边界拒绝，不影响状态机继续服务 / Empty user input rejected cleanly.
+    let err = actor
+        .submit_turn(TurnRequest::new("   
+	 "))
+        .await
+        .expect_err("empty input rejected");
+    assert_eq!(err, RuntimeError::EmptyTurnInput);
+    assert_eq!(
+        actor.snapshot().await.expect("snap").state,
+        SessionActorState::Idle
+    );
+
+    // 模型空回合（无文本、无工具调用），仍执行归还档位与只读保缓存。
+    let sel = ModelSelector {
+        tier: None,
+        explicit_model: Some("claude/fable".to_string()),
+        thinking: Some(ThinkingLevel::Medium),
+        duration: OverrideDuration::Turn,
+    };
+    let empty_turn = actor
+        .submit_turn(TurnRequest::new("say nothing").with_override(sel))
+        .await
+        .expect("empty model turn");
+    assert_eq!(empty_turn.status, RunStatus::Succeeded);
+    assert_eq!(empty_turn.assistant_text, "");
+    assert_eq!(empty_turn.steps_executed, 1);
+    assert!(empty_turn.reverted_to_baseline);
+    assert_eq!(empty_turn.post_turn_target.model_id, "4h");
+    assert!(!empty_turn.squash_triggered);
+    assert!(empty_turn.hot_cache_preserved);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn concurrent_turns_are_strictly_serialized() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    let turn1_started = Arc::new(Notify::new());
+    let turn1_release = Arc::new(Notify::new());
+    backend.push_scripts([
+        FakeStepScript::text("first done")
+            .with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
+        FakeStepScript::text("second done"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let a1 = actor.clone();
+    let h1 = tokio::spawn(async move { a1.submit_turn(TurnRequest::new("message-1")).await });
+
+    // 等第 1 条消息进入模型推理后，再并发提交第 2 条消息。
+    turn1_started.notified().await;
+
+    let a2 = actor.clone();
+    let h2 = tokio::spawn(async move { a2.submit_turn(TurnRequest::new("message-2")).await });
+
+    // 给事件循环让出调度片，确认第 2 条消息被排队串行化而不会并发打到后端。
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert_eq!(backend.recorded_requests().len(), 1);
+    let snap = actor.snapshot().await.expect("snapshot");
+    assert_eq!(snap.state, SessionActorState::Running);
+    assert_eq!(snap.pending_turns, 1);
+
+    turn1_release.notify_waiters();
+
+    let (r1, r2) = tokio::join!(h1, h2);
+    let out1 = r1.expect("join 1").expect("turn 1");
+    let out2 = r2.expect("join 2").expect("turn 2");
+    assert_eq!(out1.assistant_text, "first done");
+    assert_eq!(out2.assistant_text, "second done");
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    let text0 = format!("{:?}", reqs[0].messages[0].blocks);
+    let text1 = format!("{:?}", reqs[1].messages[0].blocks);
+    assert!(text0.contains("message-1"));
+    assert!(text1.contains("message-2"));
+
+    let end_snap = actor.snapshot().await.expect("end snapshot");
+    assert_eq!(end_snap.state, SessionActorState::Idle);
+    assert_eq!(end_snap.pending_turns, 0);
+    assert_eq!(end_snap.completed_turns, 2);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn routing_mode_respects_shadow_consult_and_pinned_handoff_thresholds() {
+    let mut router = TierRouter::new(test_router_config(Tier::Med)).expect("init router");
+    let caps = RequestCapabilities::native_api(300);
+
+    // 大窗口 (> 4k) 跨模型 Turn 借调 -> ShadowConsultAndInject（保护主线热缓存）。
+    let shadow_ov = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/fable".to_string()),
+                thinking: Some(ThinkingLevel::Medium),
+                duration: OverrideDuration::Turn,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("apply shadow override");
+    assert_eq!(shadow_ov.routing_mode, RoutingMode::ShadowConsultAndInject);
+    assert!(!shadow_ov.requires_skeletal_handoff);
+    let rev = router.on_turn_finished();
+    assert!(rev.reverted);
+
+    // 同模型无损切思考 -> InPlace。
+    let mut lossless_caps = caps.clone();
+    lossless_caps.lossless_thinking_switch = true;
+    let in_place_ov = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::High),
+                duration: OverrideDuration::Turn,
+            },
+            &lossless_caps,
+            20_000,
+        )
+        .expect("apply lossless thinking");
+    assert_eq!(in_place_ov.routing_mode, RoutingMode::InPlace);
+    let _ = router.on_turn_finished();
+
+    // 大窗口 (> 15k) 跨模型 Pinned 切换 -> InPlace 且标记 requires_skeletal_handoff。
+    let pinned_ov = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/fable".to_string()),
+                thinking: Some(ThinkingLevel::Medium),
+                duration: OverrideDuration::Pinned,
+            },
+            &caps,
+            16_000,
+        )
+        .expect("apply pinned override");
+    assert_eq!(pinned_ov.routing_mode, RoutingMode::InPlace);
+    assert!(pinned_ov.requires_skeletal_handoff);
+}

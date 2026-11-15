@@ -1,0 +1,27 @@
+//! harness-runtime：会话 Actor 状态机、四档位路由器、防降智滑坡熔断器、只读探查保护策略与测试假后端（W05）。
+//! harness-runtime: session actor state machine, four-tier router, anti-slump guard, readonly squash policy, and fake backend (W05).
+//!
+//! 本 crate 严格遵守零生命周期 `'a` 约束，领域类型均直接复用 `harness-types`，不重复定义。
+//! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
+
+pub mod actor;
+pub mod fake;
+pub mod policy;
+pub mod slump_guard;
+pub mod tier_router;
+
+pub use actor::{
+    RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot,
+    SessionActorState, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest,
+};
+pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};
+pub use policy::{
+    evaluate_idle_squash_policy, should_strip_thinking_in_window, should_tail_strip_thinking,
+    IdleSquashContext, SquashDecision, SquashSkipReason,
+};
+pub use slump_guard::{
+    SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER,
+};
+pub use tier_router::{
+    OverrideOutcome, ResolvedModelTarget, RevertOutcome, RoutingMode, TierRouter, TierRouterConfig,
+};
