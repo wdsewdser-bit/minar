@@ -217,6 +217,7 @@ pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "server.recovered",
     "error.recorded",
     "backend.capability_downgraded",
+    "file.change.aborted",
 ];
 
 /// 上下文纪元激活原因 / Reason for activating a new context epoch.
@@ -711,6 +712,20 @@ pub enum PersistentEvent {
         expected_cache_read: u64,
         actual_cache_read: u64,
         capability_table_version: String,
+    },
+    /// prepared 阶段文件变更中止（STALE_REVISION 等）的配对终止事件 / Paired terminal event for an aborted prepared file change.
+    #[serde(rename = "file.change.aborted")]
+    FileChangeAborted {
+        change_id: String,
+        workspace_id: String,
+        path_key: String,
+        prior_phase: String,
+        prepared_gseq: i64,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_blake3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        reason: String,
     },
 }
 

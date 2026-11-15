@@ -1200,6 +1200,16 @@ impl Store {
                 params![next_seq, req.session_id.as_str()],
             )?;
 
+            let fc_payload = serde_json::json!({
+                "change_id": req.change_id.as_str(),
+                "workspace_id": req.workspace_id.as_str(),
+                "path_key": &normalized_path_key,
+                "phase": req.phase.as_str(),
+                "before_blake3": &before_blake3,
+                "after_blake3": &after_blake3,
+                "call_id": req.call_id.as_ref().map(|c| c.as_str()),
+            })
+            .to_string();
             tx.execute(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -1209,7 +1219,7 @@ impl Store {
                     req.session_id.as_str(),
                     next_seq,
                     req.at_ms,
-                    "{}"
+                    fc_payload
                 ],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
@@ -1323,14 +1333,24 @@ impl Store {
         }
 
         self.write_with_config(move |tx, cfg, created| {
-            let existing: Option<(String, String, String)> = tx
+            let existing: Option<(String, String, String, String, Option<String>, Option<String>)> = tx
                 .query_row(
-                    "SELECT workspace_id, operation, phase FROM file_change WHERE id = ?1",
+                    "SELECT workspace_id, path_key, operation, phase, before_blake3, call_id
+                     FROM file_change WHERE id = ?1",
                     params![req.change_id.as_str()],
-                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                        ))
+                    },
                 )
                 .optional()?;
-            let Some((fc_ws, operation, phase)) = existing else {
+            let Some((fc_ws, fc_path_key, operation, phase, fc_before_blake3, fc_call_id)) = existing else {
                 return Err(StoreError::NotFound {
                     entity: "file_change",
                     id: req.change_id.to_string(),
@@ -1407,6 +1427,16 @@ impl Store {
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
                 params![next_seq, req.session_id.as_str()],
             )?;
+            let applied_payload = serde_json::json!({
+                "change_id": req.change_id.as_str(),
+                "workspace_id": &fc_ws,
+                "path_key": &fc_path_key,
+                "phase": "applied",
+                "before_blake3": &fc_before_blake3,
+                "after_blake3": &after_blake3,
+                "call_id": &fc_call_id,
+            })
+            .to_string();
             tx.execute(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -1416,7 +1446,7 @@ impl Store {
                     req.session_id.as_str(),
                     next_seq,
                     req.at_ms,
-                    "{}"
+                    applied_payload
                 ],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
@@ -1454,6 +1484,17 @@ impl Store {
         let sess_str = session_id.as_str().to_owned();
         let ev_str = event_id.as_str().to_owned();
         self.write_with(move |tx, _| {
+            let meta: Option<(String, String, Option<String>, Option<String>)> = tx
+                .query_row(
+                    "SELECT workspace_id, path_key, before_blake3, call_id
+                     FROM file_change WHERE id = ?1 AND phase = 'prepared'",
+                    params![change_str],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                )
+                .optional()?;
+            let Some((fc_ws, fc_path_key, fc_before_blake3, fc_call_id)) = meta else {
+                return Ok(false);
+            };
             let changed = tx.execute(
                 "UPDATE file_change SET phase = 'uncertain' WHERE id = ?1 AND phase = 'prepared'",
                 params![change_str],
@@ -1474,25 +1515,110 @@ impl Store {
                     "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
                     params![next_seq, sess_str],
                 )?;
+                let unc_payload = serde_json::json!({
+                    "change_id": &change_str,
+                    "workspace_id": fc_ws,
+                    "path_key": fc_path_key,
+                    "phase": "uncertain",
+                    "before_blake3": fc_before_blake3,
+                    "call_id": fc_call_id,
+                })
+                .to_string();
                 tx.execute(
                     "INSERT INTO event (
                         event_id, stream_id, seq, type, event_version, at_ms, payload_json
                      ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
-                    params![ev_str, sess_str, next_seq, at_ms, "{}"],
+                    params![ev_str, sess_str, next_seq, at_ms, unc_payload],
                 )?;
             }
             Ok(true)
         })
     }
 
+    /// 删除尚处于 'prepared' 阶段的 file_change 行，并在同一事务内往原会话事件流追加一条配对的
+    /// 'file.change.aborted' 终止事件，以遵循 SPEC 1.4 仅追加事件日志契约并保持 seq 连续性。
     pub fn delete_prepared_file_change(&self, change_id: &ChangeId) -> Result<bool, StoreError> {
         let id = change_id.as_str().to_owned();
         self.write_with(move |tx, _| {
+            let prep_row: Option<(String, String, Option<String>, Option<String>, i64, String, i64)> = tx
+                .query_row(
+                    "SELECT fc.workspace_id, fc.path_key, fc.before_blake3, fc.call_id,
+                            fc.prepared_gseq, e.stream_id, e.at_ms
+                     FROM file_change fc
+                     JOIN event e ON e.gseq = fc.prepared_gseq
+                     WHERE fc.id = ?1 AND fc.phase = 'prepared'",
+                    params![id],
+                    |row| {
+                        Ok((
+                            row.get(0)?,
+                            row.get(1)?,
+                            row.get(2)?,
+                            row.get(3)?,
+                            row.get(4)?,
+                            row.get(5)?,
+                            row.get(6)?,
+                        ))
+                    },
+                )
+                .optional()?;
+            let Some((
+                fc_ws,
+                fc_path_key,
+                fc_before_blake3,
+                fc_call_id,
+                prepared_gseq,
+                stream_id,
+                prepared_at_ms,
+            )) = prep_row
+            else {
+                return Ok(false);
+            };
             let deleted = tx.execute(
                 "DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'",
                 params![id],
             )?;
-            Ok(deleted > 0)
+            if deleted == 0 {
+                return Ok(false);
+            }
+            let current_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT last_seq FROM stream WHERE id = ?1",
+                    params![stream_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = current_seq {
+                let next_seq = seq + 1;
+                tx.execute(
+                    "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                    params![next_seq, stream_id],
+                )?;
+                let now_ms = SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(prepared_at_ms);
+                let ev_id = format!("ev-fc-abort-{id}-{next_seq}");
+                let payload_str = serde_json::json!({
+                    "change_id": id,
+                    "workspace_id": fc_ws,
+                    "path_key": fc_path_key,
+                    "phase": "aborted",
+                    "prior_phase": "prepared",
+                    "prepared_gseq": prepared_gseq,
+                    "before_blake3": fc_before_blake3,
+                    "call_id": fc_call_id,
+                    "aborted": true,
+                    "reason": "prepared_aborted",
+                })
+                .to_string();
+                tx.execute(
+                    "INSERT INTO event (
+                        event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, 'file.change.aborted', 1, ?4, ?5)",
+                    params![ev_id, stream_id, next_seq, now_ms, payload_str],
+                )?;
+            }
+            Ok(true)
         })
     }
 

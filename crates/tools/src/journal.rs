@@ -358,8 +358,8 @@ impl ChangeJournal {
         Ok(())
     }
 
-    /// rename 前置 CAS 检出 STALE_REVISION 中止时清理 prepared 记录（内存 + SQLite），确保无残留 prepared。
-    /// Clean up prepared record in both memory and SQLite when pre-rename CAS aborts with STALE_REVISION.
+    /// rename 前置 CAS 检出 STALE_REVISION 中止时清理 prepared 记录（内存 + SQLite），并在事件流追加配对终止事件（file.change.aborted）。
+    /// Clean up prepared record in memory and SQLite on STALE_REVISION abort, emitting a paired terminal event.
     pub fn abort_prepared_change(&mut self, entry_idx: usize) {
         let Some(entry) = self.entries.get(entry_idx).cloned() else {
             return;

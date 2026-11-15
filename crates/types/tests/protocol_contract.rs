@@ -540,10 +540,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     };
     assert_eq!(roundtrip(&msg), msg);
 
-    // 1.4 持久事件信封与 36 种事件清单校验
-    assert_eq!(PERSISTENT_EVENT_TYPES.len(), 36);
+    // 1.4 持久事件信封与 37 种事件清单校验
+    assert_eq!(PERSISTENT_EVENT_TYPES.len(), 37);
     let event_type_set: HashSet<&str> = PERSISTENT_EVENT_TYPES.iter().copied().collect();
-    assert_eq!(event_type_set.len(), 36);
+    assert_eq!(event_type_set.len(), 37);
 
     let env = EventEnvelope {
         event_id: EventId::new("evt-1"),

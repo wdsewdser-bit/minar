@@ -2233,4 +2233,110 @@ fn round3_set_preflight_status_updates_sqlite_file_change_column() {
     );
 }
 
+#[test]
+fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let (ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+    fx.seed_file("src/abort_event.rs", b"before_v1");
+    let wp = resolve_workspace_path(&fx.workspace_root, "src/abort_event.rs").expect("resolve");
+    let (before_hash, _) = compute_blake3(b"before_v1");
+
+    // 1. 准备变更（按 SPEC 1.4 写入 phase=prepared 的 file.change 事件并分配 prepared_gseq）。
+    let mut journal = ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id.clone());
+    let idx = journal
+        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_v1"))
+        .expect("prepare change");
+    let aborted_cid = journal.entries()[idx].change_id.clone();
+
+    // 2. 模拟外部并发篡改导致 rename 前置 CAS 检出 STALE_REVISION，随后调用 abort_prepared_change 中止。
+    fx.seed_file("src/abort_event.rs", b"concurrent_external_v2");
+    let cas_err = atomic_write_bytes_cas(&wp.abs, Some(&before_hash), b"agent_stale_write")
+        .expect_err("CAS mismatch must fail");
+    assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
+    journal.abort_prepared_change(idx);
+
+    assert!(journal.entries().is_empty());
+    let store = fx.open_store();
+    assert_eq!(
+        store.count_file_changes_in_phase(&ws_id, "prepared").expect("zero prepared rows"),
+        0
+    );
+    assert_eq!(
+        store.get_file_change_status(&aborted_cid).expect("status"),
+        None
+    );
+
+    // 3. 核实事件流：seq 严格连续无空洞，且原本的 prepared file.change 事件已有配对的 file.change.aborted 终止事件（无孤立 prepared 事件）。
+    let events_mid = store.list_events(sess_id.as_str(), 0, 100).expect("list events");
+    for (idx_ev, ev) in events_mid.iter().enumerate() {
+        assert_eq!(
+            ev.seq,
+            (idx_ev as u64) + 1,
+            "event stream seq must remain contiguous without gaps"
+        );
+    }
+    let prep_ev = events_mid
+        .iter()
+        .find(|ev| {
+            ev.event_type == "file.change"
+                && ev.payload_json["change_id"] == aborted_cid.as_str()
+                && ev.payload_json["phase"] == "prepared"
+        })
+        .expect("prepared file.change event exists per SPEC 1.4");
+    let abort_ev = events_mid
+        .iter()
+        .find(|ev| {
+            ev.event_type == "file.change.aborted"
+                && ev.payload_json["change_id"] == aborted_cid.as_str()
+        })
+        .expect("STALE abort must emit paired file.change.aborted termination event");
+    assert_eq!(abort_ev.payload_json["prepared_gseq"], prep_ev.gseq);
+    assert_eq!(abort_ev.payload_json["aborted"], true);
+    assert!(abort_ev.seq > prep_ev.seq);
+
+    // 确认该 change_id 没有任何其他未闭合状态。
+    let all_prepared_ids: Vec<&str> = events_mid
+        .iter()
+        .filter(|e| e.event_type == "file.change" && e.payload_json["phase"] == "prepared")
+        .filter_map(|e| e.payload_json["change_id"].as_str())
+        .collect();
+    for cid in all_prepared_ids {
+        let closed = events_mid.iter().any(|e| {
+            e.payload_json["change_id"] == cid
+                && ((e.event_type == "file.change"
+                    && matches!(
+                        e.payload_json["phase"].as_str(),
+                        Some("applied" | "uncertain" | "restored")
+                    ))
+                    || e.event_type == "file.change.aborted")
+        });
+        assert!(closed, "prepared file.change {cid} must not remain orphaned in event stream");
+    }
+
+    // 4. 中止之后继续在同一会话做正常写入，seq 顺接递增、可正常转为 applied。
+    gw.begin_batch(BatchOptions::default()).expect("begin follow-up batch");
+    let fresh = gw.read("src/abort_event.rs", ReadOptions::default()).expect("re-read disk");
+    gw.write(
+        "src/abort_event.rs",
+        "valid_followup\n",
+        WriteOptions {
+            expected_rev: Some(fresh.rev_short),
+            force: false,
+        },
+    )
+    .expect("followup write succeeds");
+    gw.commit_batch().expect("commit followup");
+
+    let events_final = store.list_events(sess_id.as_str(), 0, 100).expect("list final events");
+    for (idx_ev, ev) in events_final.iter().enumerate() {
+        assert_eq!(
+            ev.seq,
+            (idx_ev as u64) + 1,
+            "event stream seq after followup write must stay contiguous"
+        );
+    }
+}
+
 

@@ -816,6 +816,12 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
         .delete_prepared_file_change(&chg_abort)
         .expect("delete prepared"));
     assert_eq!(store.get_file_change_status(&chg_abort).expect("get"), None);
+    let abort_events = store.list_events(sess.as_str(), 0, 100).expect("list events after delete_prepared");
+    assert!(abort_events.iter().any(|ev| {
+        ev.event_type == "file.change.aborted"
+            && ev.payload_json["change_id"] == chg_abort.as_str()
+            && ev.payload_json["aborted"] == true
+    }));
 
     let chg_unc = ChangeId::new("fc-life-unc");
     store
