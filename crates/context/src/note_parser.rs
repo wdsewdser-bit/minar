@@ -68,7 +68,8 @@ fn extract_notes_internal(
         };
     }
 
-    let masks = compute_code_masks(&text);
+    let mut mask_text = text.clone();
+    let mut masks = compute_code_masks(&mask_text);
     let mut notes = Vec::new();
     let mut diagnostics = Vec::new();
     let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
@@ -102,7 +103,7 @@ fn extract_notes_internal(
                     remove_ranges.push((i, open_end));
                     i = open_end;
                     continue;
-                } else if let Some((body_end, close_end)) =
+                } else if let Some((body_end, close_end, used_fallback)) =
                     find_closing_note_tag(&text, open_end, &masks)
                 {
                     let body = text[open_end..body_end].trim();
@@ -112,6 +113,21 @@ fn extract_notes_internal(
                         diagnostics.push(d);
                     }
                     remove_ranges.push((i, close_end));
+
+                    // 若 <note> 体内含反引号或走孤立反引号 fallback 闭合，抹除该已提取标签内的反引号后重算掩码，
+                    // 防止后续全文本反引号配对奇偶反转。
+                    // Recompute masks after blanking backticks in closed <note> so stray backticks cannot invert parity.
+                    if used_fallback || text[i..close_end].contains('`') {
+                        // 用非空白 ASCII `'x'` 占位（保留 `'\n'` 与 1:1 字节偏移），避免 ≥4 个空格触发 CommonMark 缩进代码块。
+                        // Fill with non-whitespace ASCII `'x'` (preserving `'\n'` & byte offsets) so >=4 spaces never form an indented code block.
+                        let blanked: String = mask_text[i..close_end]
+                            .bytes()
+                            .map(|b| if b == b'\n' { '\n' } else { 'x' })
+                            .collect();
+                        mask_text.replace_range(i..close_end, &blanked);
+                        masks = compute_code_masks(&mask_text);
+                    }
+
                     i = close_end;
                     continue;
                 }
@@ -266,7 +282,7 @@ fn find_closing_note_tag(
     text: &str,
     open_end: usize,
     masks: &CodeMasks,
-) -> Option<(usize, usize)> {
+) -> Option<(usize, usize, bool)> {
     let next_note_limit = find_next_unmasked_note_open(text, open_end, &masks.all_masked)
         .unwrap_or(text.len());
     let window = &text[..next_note_limit];
@@ -277,7 +293,7 @@ fn find_closing_note_tag(
         if let Some(rel) = window[pos..].find("</note>") {
             let abs = pos + rel;
             if !is_offset_masked(abs, &masks.all_masked) {
-                return Some((abs, abs + "</note>".len()));
+                return Some((abs, abs + "</note>".len(), false));
             }
             pos = abs + 1;
         } else {
@@ -296,7 +312,7 @@ fn find_closing_note_tag(
                 if let Some((span_start, span_end)) = enclosing_range(abs, &masks.inline_codes) {
                     // 仅当该行内跨度起点在标签体内、且终点超出 `</note>` 之后才视为跨边界错配。
                     if span_start >= open_end && span_end > close_end {
-                        return Some((abs, close_end));
+                        return Some((abs, close_end, true));
                     }
                 }
             }

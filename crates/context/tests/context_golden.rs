@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
     assemble_rewind_squash, assemble_sandwich, build_skeletal_tower, dehydrate_long_code_blocks,
-    evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
+    effective_context_limit, evaluate_handoff, extract_notes_with_seqs, fold_expired_images, should_mark_tx_start,
     strip_historical_thinking, validate_rationale, ChapterCard, HandoffAction, HandoffReason,
     HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput,
     SandwichInput, SkeletalTowerInput, SquashOutcome, SquashedFileDiff, TowerBudget,
@@ -1192,4 +1192,281 @@ fn regression_crlf_normalization_and_layer4_safety() {
     assert_eq!(out_layer4.messages[0].blocks.len(), 1);
     assert!(out_layer4.messages.iter().all(|m| !m.blocks.is_empty()), "不得残留空 blocks 消息");
     assert_eq!(out_layer4.messages.last().unwrap().seq, 4, "末尾追加的新用户消息 seq 不得倒退为 0");
+}
+#[test]
+fn regression_tier3_last_user_budget_prefix_and_no_hole() {
+    // 1. 预算不足且 lu_idx 后还有 assistant 消息：先驱逐 #81 腾预算，保留 "[#80 USER] " 前缀 + 正文前缀，且不超 tier3_tokens
+    let long_user = "请修复鉴权边界条件并在完成后补充回归测试验证整个调用链路的兼容性与错误码返回".repeat(8);
+    let reply_81 = "已收到指令，正在分析相关文件以及调用链路并准备重构，请稍等片刻以完成当前扫描。".repeat(3);
+    let input_1 = SkeletalTowerInput {
+        budget: TowerBudget { total_tokens: 500, tier1_tokens: 100, tier2_tokens: 100, tier3_tokens: 100 },
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        notes: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![
+            make_user_msg(80, vec![Block::Text { text: long_user }]),
+            make_assistant_msg(81, vec![Block::Text { text: reply_81 }], true),
+        ],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    };
+    let t_1 = build_skeletal_tower(&input_1, &HarnessFeatures::ultra_saver());
+    assert!(t_1.tier3_tokens <= 100, "Tier3 不得超出 budget_tokens(100): {}", t_1.tier3_tokens);
+    assert!(t_1.total_tokens <= 500, "总用量不得超出 total_tokens(500): {}", t_1.total_tokens);
+    assert!(t_1.tier3_text.contains("[#80 USER] 请修复"), "必须保留完整 [#80 USER] 前缀及至少一部分正文: {}", t_1.tier3_text);
+    assert!(!t_1.tier3_text.contains("[#81 ASSISTANT]"), "预算不够时应先驱逐 lu_idx 之后的 #81");
+    assert!(t_1.chapter_compression_candidate_seqs.contains(&81));
+
+    // 2. 不得二次跳孔：[User(#80, ~20 tok), Assistant(#81, ~200 tok), Assistant(#82, ~20 tok)] @ budget=100
+    let huge_81 = "探查日志详情内容需要非常长才能独占超过一百个标记从而触发截断保护机制。".repeat(8);
+    let input_2 = SkeletalTowerInput {
+        budget: TowerBudget { total_tokens: 500, tier1_tokens: 100, tier2_tokens: 100, tier3_tokens: 100 },
+        core_ledger_summary: String::new(),
+        pinned_items: vec![],
+        notes: vec![],
+        hot_files: vec![],
+        chapter_cards: vec![],
+        messages: vec![
+            make_user_msg(80, vec![Block::Text { text: "最后一轮用户问题".to_string() }]),
+            make_assistant_msg(81, vec![Block::Text { text: huge_81 }], true),
+            make_assistant_msg(82, vec![Block::Text { text: "尾巴短回复".to_string() }], true),
+        ],
+        image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+    };
+    let t_2 = build_skeletal_tower(&input_2, &HarnessFeatures::ultra_saver());
+    assert!(t_2.tier3_tokens <= 100, "Tier3 不得超预算: {}", t_2.tier3_tokens);
+    assert!(t_2.tier3_text.contains("[#80 USER] 最后一轮用户问题"));
+    assert!(!t_2.tier3_text.contains("[#82 ASSISTANT]"), "不得跳过被淘汰的 #81 而保留更后面的 #82 造成二次跳孔: {}", t_2.tier3_text);
+    assert!(!t_2.tier3_text.contains("[#81 ASSISTANT]"));
+    assert_eq!(t_2.chapter_compression_candidate_seqs, vec![81, 82]);
+}
+
+#[test]
+fn regression_rewind_squash_post_boundary_tool_pairing() {
+    // 复审示例：through_seq=15 落在 ToolUse(#15, call_id=c1) 与 ToolResult(#16, call_id=c1) 之间
+    let ckpt = CheckpointId("ckpt_12".to_string());
+    let input = RewindSquashInput {
+        features: HarnessFeatures::ultra_saver(),
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(ckpt),
+        tx_start_through_seq: 12,
+        tx_start_native_ref: None,
+        from_seq: 13,
+        through_seq: 15,
+        has_applied_file_writes: true,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::Passed,
+        rationales: vec!["保留工具调用成对完整性".to_string()],
+        file_diffs: vec![],
+        window_messages: vec![
+            make_user_msg(10, vec![Block::Text { text: "前缀任务".to_string() }]),
+            make_assistant_msg(12, vec![Block::Text { text: "基线检查点".to_string() }], true),
+            make_assistant_msg(13, vec![Block::Text { text: "冗长探查步骤".to_string() }], true),
+            make_assistant_msg(
+                15,
+                vec![Block::ToolUse {
+                    call_id: CallId("c1".to_string()),
+                    name: "run_code".to_string(),
+                    input: json!({"code": "check"}),
+                    rationale: Some("检查配对边界".to_string()),
+                }],
+                true,
+            ),
+            Message {
+                id: MessageId("tool_16".to_string()),
+                seq: 16,
+                role: Role::Tool,
+                blocks: vec![Block::ToolResult {
+                    call_id: CallId("c1".to_string()),
+                    content: "检查通过".to_string(),
+                    is_error: false,
+                    artifact_ref: None,
+                }],
+                extracted_notes: vec![],
+                skeletal_summary: String::new(),
+                canonical_bytes_ref: None,
+                source: Provenance::CoreSynthetic,
+                is_pinned: false,
+                complete: true,
+                native_items: vec![],
+            },
+        ],
+    };
+    match assemble_rewind_squash(&input) {
+        SquashOutcome::Executed { rewound_messages, .. } => {
+            let seqs: Vec<u64> = rewound_messages.iter().map(|m| m.seq).collect();
+            assert!(seqs.contains(&10) && seqs.contains(&12));
+            assert!(!seqs.contains(&13), "#13 探查应被折叠");
+            assert!(seqs.contains(&15) && seqs.contains(&16), "ToolUse(#15) 与 ToolResult(#16) 必须成对保留");
+            let squash_idx = rewound_messages
+                .iter()
+                .position(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })))
+                .expect("SystemSquash 必须存在");
+            let idx_15 = rewound_messages.iter().position(|m| m.seq == 15).unwrap();
+            let idx_16 = rewound_messages.iter().position(|m| m.seq == 16).unwrap();
+            assert!(squash_idx < idx_15, "SystemSquash 不得插在 #15 与 #16 中间: seqs={:?}", seqs);
+            assert_eq!(idx_15 + 1, idx_16, "#15 ToolUse 与 #16 ToolResult 必须紧邻配对");
+        }
+        other => panic!("unexpected outcome: {:?}", other),
+    }
+}
+
+#[test]
+fn regression_note_parser_stray_backtick_parity_recompute() {
+    // 复审示例：note 体内含孤立反引号，闭合后必须重算后缀代码掩码，否则第二条被吞且行内代码里的假笔记被误提
+    let input = concat!(
+        "<note kind=\"decision\" evidence=\"1\">勿用 ` 符号</note> ",
+        "见 `README.md`，",
+        "<note kind=\"progress\" evidence=\"1\">第二条真实笔记</note> ",
+        "见 `lib.rs`，",
+        "`<note kind=\"constraint\" evidence=\"1\">假笔记</note>`"
+    );
+    let mut seqs = BTreeSet::new();
+    seqs.insert(1);
+    let res = extract_notes_with_seqs(input, &HarnessFeatures::ultra_saver(), &seqs);
+    assert!(res.diagnostics.is_empty(), "不应有合法 note 被拒: {:?}", res.diagnostics);
+    let contents: Vec<&str> = res.notes.iter().map(|n| n.content.as_str()).collect();
+    assert_eq!(contents, vec!["勿用 ` 符号", "第二条真实笔记"]);
+}
+
+#[test]
+fn regression_effective_context_limit_monotonic_no_cliff() {
+    let limits = ContextLimits::default();
+    // 20_000 -> 20_001 不得断崖跌成 1，且整体随 available 单调不减、永不超 available 与 limit_tokens
+    let eff_20000 = effective_context_limit(&limits, 24_000, 4_000);
+    let eff_20001 = effective_context_limit(&limits, 24_001, 4_000);
+    let eff_21000 = effective_context_limit(&limits, 25_000, 4_000);
+    assert_eq!(eff_20000, 15_000);
+    assert_eq!(eff_20001, 15_000, "available=20_001 不得跌落到 1");
+    assert_eq!(eff_21000, 15_750);
+    let mut prev = 0;
+    for (idx, available) in (0..=200_000u64).step_by(500).enumerate() {
+        let eff = effective_context_limit(&limits, available + 4_000, 4_000);
+        assert!(eff <= limits.limit_tokens, "available={}: eff={} > limit={}", available, eff, limits.limit_tokens);
+        if available > 0 {
+            assert!(eff <= available, "available={}: eff={} > available", available, eff);
+        }
+        assert!(eff >= prev, "网格非单调(#{} available={}): {} < {}", idx, available, eff, prev);
+        prev = eff;
+    }
+    for available in [0, 1, 19_999, 20_000, 20_001, 20_002, 50_000, 199_999] {
+        let eff = effective_context_limit(&limits, available + 4_000, 4_000);
+        let eff_next = effective_context_limit(&limits, available + 4_001, 4_000);
+        assert!(eff <= limits.limit_tokens);
+        if available > 0 {
+            assert!(eff <= available);
+        }
+        assert!(eff_next >= eff, "非单调: eff({})={} > eff({})={}", available, eff, available + 1, eff_next);
+    }
+}
+
+#[test]
+fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
+    let features = HarnessFeatures::ultra_saver();
+    // 1. 预算为 0：不 panic，Tier2 与 Tier3 为空
+    let zero_out = build_skeletal_tower(
+        &SkeletalTowerInput {
+            budget: TowerBudget { total_tokens: 0, tier1_tokens: 0, tier2_tokens: 0, tier3_tokens: 0 },
+            core_ledger_summary: String::new(),
+            pinned_items: vec![],
+            notes: vec![],
+            hot_files: vec![],
+            chapter_cards: vec![],
+            messages: vec![
+                make_user_msg(1, vec![Block::Text { text: "问题".to_string() }]),
+                make_assistant_msg(2, vec![Block::Text { text: "回答".to_string() }], true),
+            ],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        },
+        &features,
+    );
+    assert_eq!(zero_out.tier2_tokens, 0);
+    assert_eq!(zero_out.tier3_tokens, 0);
+    assert!(zero_out.tier2_text.is_empty());
+    assert!(zero_out.tier3_text.is_empty());
+
+    // 2. 只有一条消息：SkeletalTower 保留该唯一用户消息；RewindSquash 保留不报错
+    let single_msg = make_user_msg(1, vec![Block::Text { text: "只有这一条用户输入消息内容较长用于检查单条边界".to_string() }]);
+    let single_tower = build_skeletal_tower(
+        &SkeletalTowerInput {
+            budget: TowerBudget { total_tokens: 200, tier1_tokens: 50, tier2_tokens: 50, tier3_tokens: 18 },
+            core_ledger_summary: String::new(),
+            pinned_items: vec![],
+            notes: vec![],
+            hot_files: vec![],
+            chapter_cards: vec![],
+            messages: vec![single_msg.clone()],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        },
+        &features,
+    );
+    assert!(single_tower.tier3_tokens <= 18);
+    assert!(single_tower.tier3_text.contains("[#1 USER]"));
+    let single_rewind = assemble_rewind_squash(&RewindSquashInput {
+        features: features.clone(),
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId("ckpt_0".to_string())),
+        tx_start_through_seq: 0,
+        tx_start_native_ref: None,
+        from_seq: 1,
+        through_seq: 1,
+        has_applied_file_writes: false,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::NotRun,
+        rationales: vec![],
+        file_diffs: vec![],
+        window_messages: vec![single_msg],
+    });
+    match single_rewind {
+        SquashOutcome::Executed { rewound_messages, .. } => {
+            assert_eq!(rewound_messages.iter().filter(|m| m.seq == 1 && m.role == Role::User).count(), 1);
+        }
+        other => panic!("unexpected single-msg rewind outcome: {:?}", other),
+    }
+
+    // 3. 全部 Pin：SkeletalTower 全部保留且 pinned_overflow=true、候选压缩集为空；RewindSquash 全部保留
+    let mut p1 = make_user_msg(1, vec![Block::Text { text: "第一条核心约束不可丢弃".repeat(4) }]);
+    p1.is_pinned = true;
+    let mut p2 = make_assistant_msg(2, vec![Block::Text { text: "第二条核心结论不可丢弃".repeat(4) }], true);
+    p2.is_pinned = true;
+    let all_pinned_tower = build_skeletal_tower(
+        &SkeletalTowerInput {
+            budget: TowerBudget { total_tokens: 100, tier1_tokens: 20, tier2_tokens: 20, tier3_tokens: 15 },
+            core_ledger_summary: String::new(),
+            pinned_items: vec![],
+            notes: vec![],
+            hot_files: vec![],
+            chapter_cards: vec![],
+            messages: vec![p1.clone(), p2.clone()],
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        },
+        &features,
+    );
+    assert!(all_pinned_tower.pinned_overflow);
+    assert!(all_pinned_tower.chapter_compression_candidate_seqs.is_empty());
+    assert!(all_pinned_tower.tier1_text.contains("[MSG #1]") && all_pinned_tower.tier1_text.contains("[MSG #2]"));
+    assert!(all_pinned_tower.rendered_text.contains("第一条核心约束不可丢弃") && all_pinned_tower.rendered_text.contains("第二条核心结论不可丢弃"));
+    let all_pinned_rewind = assemble_rewind_squash(&RewindSquashInput {
+        features,
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId("ckpt_0".to_string())),
+        tx_start_through_seq: 0,
+        tx_start_native_ref: None,
+        from_seq: 1,
+        through_seq: 2,
+        has_applied_file_writes: true,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::Passed,
+        rationales: vec!["全部Pin保留测试".to_string()],
+        file_diffs: vec![],
+        window_messages: vec![p1, p2],
+    });
+    match all_pinned_rewind {
+        SquashOutcome::Executed { rewound_messages, .. } => {
+            let seqs: Vec<u64> = rewound_messages.iter().map(|m| m.seq).collect();
+            assert!(seqs.contains(&1) && seqs.contains(&2));
+        }
+        other => panic!("unexpected all-pinned rewind outcome: {:?}", other),
+    }
 }

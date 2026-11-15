@@ -178,13 +178,18 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
 
     let normalized_msgs: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
 
-    // 4. 计算不割裂 ToolUse/ToolResult 配对的前置边界 `cut_seq`（必要时前移边界）
-    // 4. Compute pairing-safe prefix cut boundary (moving backward if ToolUse/ToolResult would split).
-    let cut_limit = compute_pairing_safe_prefix_cut(
-        &normalized_msgs,
-        input.tx_start_through_seq.min(input.through_seq),
-        input.through_seq,
-    );
+    // 4. 先计算不割裂尾部 ToolUse/ToolResult 配对的后置边界，再计算前置边界，确保 SystemSquash 绝不插在配对中间
+    // 4. Compute pairing-safe suffix cut first, then prefix cut, so SystemSquash never splits ToolUse/ToolResult.
+    let suffix_cut_limit = compute_pairing_safe_suffix_cut(&normalized_msgs, input.through_seq);
+    let effective_through_seq = suffix_cut_limit.unwrap_or(0);
+    let cut_limit = match suffix_cut_limit {
+        Some(t) => compute_pairing_safe_prefix_cut(
+            &normalized_msgs,
+            input.tx_start_through_seq.min(t),
+            t,
+        ),
+        None => None,
+    };
 
     let is_in_prefix = |m: &Message| -> bool {
         match cut_limit {
@@ -192,10 +197,15 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
             None => false,
         }
     };
-    let is_in_interval = |m: &Message| -> bool {
-        !is_in_prefix(m) && m.seq <= input.through_seq
+    let is_in_suffix = |m: &Message| -> bool {
+        match suffix_cut_limit {
+            Some(t) => m.seq > t,
+            None => true,
+        }
     };
-    let is_in_suffix = |m: &Message| -> bool { m.seq > input.through_seq };
+    let is_in_interval = |m: &Message| -> bool {
+        !is_in_prefix(m) && !is_in_suffix(m)
+    };
 
     // 5. 确定区间内必须保留的消息（Pin 永驻消息、最后一轮用户输入、以及与保留消息配对的工具消息）
     // 5. Preserve pinned messages, last user message in interval, and call_id pairing partners.
@@ -285,10 +295,16 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
 
     // 7. 确定性生成 system_squash 折叠文本（DESIGN 5.6 标准格式 + 笔记结晶）
     // 7. Deterministically format system_squash summary.
-    let summary = format_system_squash_summary(input, preflight_skipped_timeout, &squashed_notes);
+    let squash_seq = effective_through_seq.max(input.from_seq.min(effective_through_seq));
+    let summary = format_system_squash_summary(
+        input,
+        effective_through_seq,
+        preflight_skipped_timeout,
+        &squashed_notes,
+    );
     let system_squash_block = Block::SystemSquash {
         summary: summary.clone(),
-        squashed_through_seq: input.through_seq,
+        squashed_through_seq: squash_seq,
     };
 
     let command = BackendCommand::RewindTo {
@@ -297,14 +313,14 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         system_squash: summary.clone(),
     };
 
-    // 8. 组装最终消息流：[前缀] + [区间内保留消息] + [SystemSquash] + [seq > through_seq 后续消息]
+    // 8. 组装最终消息流：[前缀] + [区间内保留消息] + [SystemSquash] + [后缀消息]
     // 8. Assemble rewound message sequence, clearing stale canonical_bytes_ref on modified messages.
     let mut rewound_messages: Vec<Message> = Vec::new();
     let mut inserted_squash = false;
 
     let synth_squash = Message {
-        id: MessageId(format!("squash_{}_{}", input.from_seq, input.through_seq)),
-        seq: input.through_seq,
+        id: MessageId(format!("squash_{}_{}", input.from_seq, squash_seq)),
+        seq: squash_seq,
         role: Role::System,
         blocks: vec![system_squash_block.clone()],
         extracted_notes: squashed_notes,
@@ -353,6 +369,78 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         rewound_messages,
         preflight_skipped_timeout,
     }
+}
+
+/// 计算不破坏 `ToolUse` / `ToolResult` 配对的后置截断 seq；返回 `None` 表示全部消息均归入后缀。
+/// Find largest `t <= initial_through_seq` such that no message in `<= t` pairs with `> t`.
+fn compute_pairing_safe_suffix_cut(
+    messages: &[Message],
+    initial_through_seq: u64,
+) -> Option<u64> {
+    let mut through = Some(initial_through_seq);
+    while let Some(t) = through {
+        let mut pre_uses: BTreeSet<String> = BTreeSet::new();
+        let mut pre_results: BTreeSet<String> = BTreeSet::new();
+        for m in messages.iter().filter(|m| m.seq <= t) {
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { call_id, .. } => {
+                        pre_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        pre_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut suffix_uses: BTreeSet<String> = BTreeSet::new();
+        let mut suffix_results: BTreeSet<String> = BTreeSet::new();
+        for m in messages.iter().filter(|m| m.seq > t) {
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { call_id, .. } => {
+                        suffix_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        suffix_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let split_ids: BTreeSet<String> = pre_uses
+            .intersection(&suffix_results)
+            .chain(pre_results.intersection(&suffix_uses))
+            .cloned()
+            .collect();
+
+        if split_ids.is_empty() {
+            return Some(t);
+        }
+
+        let earliest_bad_seq = messages
+            .iter()
+            .filter(|m| m.seq <= t)
+            .filter(|m| {
+                m.blocks.iter().any(|b| match b {
+                    Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
+                        split_ids.contains(&call_id.0)
+                    }
+                    _ => false,
+                })
+            })
+            .map(|m| m.seq)
+            .min();
+
+        match earliest_bad_seq {
+            Some(0) | None => return None,
+            Some(seq) => through = Some(seq - 1),
+        }
+    }
+    None
 }
 
 /// 计算不破坏 `ToolUse` / `ToolResult` 配对的前置截断 seq；返回 `None` 表示前缀需为空（全部入折叠区间配对处理）。
@@ -438,13 +526,14 @@ fn note_priority(n: &NoteTag) -> u8 {
 
 fn format_system_squash_summary(
     input: &RewindSquashInput,
+    effective_through_seq: u64,
     preflight_skipped_timeout: bool,
     squashed_notes: &[NoteTag],
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
         "已完成微事务 [#{}~#{}]:",
-        input.from_seq, input.through_seq
+        input.from_seq, effective_through_seq
     ));
 
     let norm_rationales: Vec<String> = input

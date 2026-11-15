@@ -74,17 +74,15 @@ pub fn effective_context_limit(
     model_window: u64,
     max_output_reserve: u64,
 ) -> u64 {
-    let standard = limits.effective_limit(model_window, max_output_reserve);
-    if standard > 0 {
-        return standard;
-    }
     let available = model_window.saturating_sub(max_output_reserve);
     if available == 0 {
         return 0;
     }
-    (available.saturating_mul(3) / 4)
+    let standard = limits.effective_limit(model_window, max_output_reserve);
+    let proportional_floor = (available.saturating_mul(3) / 4)
         .max(1)
-        .min(limits.limit_tokens)
+        .min(limits.limit_tokens);
+    standard.max(proportional_floor)
 }
 
 /// 将 f32 十进制配置比例转为精确百万分比（ppm），并用 u128 交叉相乘判定 `usage / limit >= ratio`，消除 IEEE-754 精度误差。
@@ -928,82 +926,97 @@ fn build_tier3(
 
     let last_user_idx = rendered_msgs.iter().rposition(|m| m.is_user);
     let mut kept_flags = vec![false; rendered_msgs.len()];
-    let mut used_ascii = h_ascii;
-    let mut used_non_ascii = h_non_ascii;
 
-    // 1. 预先统计若全部放在倒序窗口中的 Pin 项，先在倒序扫描中遇首条放不下的非 Pin 消息即 break
-    // 1. Reverse scan: break on first non-pinned message that exceeds budget (preserving contiguous suffix).
+    // 1. 先无条件锁定全部消息级 is_pinned 永驻项 / Unconditionally retain all message-level Pins first.
+    for (idx, item) in rendered_msgs.iter().enumerate() {
+        if item.is_pinned {
+            kept_flags[idx] = true;
+        }
+    }
+
+    // 2. 倒序填充连续非 Pin 后缀；遇到第一条放不下的非 Pin 消息立即 break（绝不跳孔）。
+    // 2. Reverse scan for contiguous non-pinned suffix; break immediately on first overflow.
+    let mut tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
     let mut break_at: Option<usize> = None;
     for idx in (0..rendered_msgs.len()).rev() {
-        let item = &rendered_msgs[idx];
-        let (la, lna) = count_token_chars(&item.line);
-        let next_tokens = (used_ascii + 1 + la).div_ceil(4) + (used_non_ascii + lna);
-
-        if item.is_pinned {
-            // Pin 消息永驻：绝不淘汰、绝不触发 break
-            kept_flags[idx] = true;
-            used_ascii += 1 + la;
-            used_non_ascii += lna;
+        if kept_flags[idx] {
             continue;
         }
-
-        if next_tokens <= budget_tokens {
+        if tracker.tokens_if_push(&rendered_msgs[idx].line) <= budget_tokens {
+            tracker.push(rendered_msgs[idx].line.clone());
             kept_flags[idx] = true;
-            used_ascii += 1 + la;
-            used_non_ascii += lna;
         } else {
-            // 若恰好遇到最后一轮用户输入且尚未收录，按 char 边界截断保留后立即 break
-            if Some(idx) == last_user_idx {
-                let current_tokens = used_ascii.div_ceil(4) + used_non_ascii;
-                let remaining = budget_tokens.saturating_sub(current_tokens).saturating_sub(1);
-                if remaining > 0 {
-                    rendered_msgs[idx].line =
-                        truncate_to_token_budget(&rendered_msgs[idx].line, remaining);
-                } else {
-                    let fallback_budget = (budget_tokens / 2).max(1);
-                    rendered_msgs[idx].line =
-                        truncate_to_token_budget(&rendered_msgs[idx].line, fallback_budget);
-                }
-                kept_flags[idx] = true;
-            }
             break_at = Some(idx);
             break;
         }
     }
 
-    // 2. 确保更早位置的 is_pinned 消息也永驻保留，且若因后续助手消息先耗尽预算而未到达 last_user_idx，强制保底保留 last_user_idx
-    // 2. Ensure earlier pinned messages remain permanent AND guarantee last_user_idx is never dropped.
-    if let Some(stop_idx) = break_at {
-        for idx in (0..stop_idx).rev() {
-            if rendered_msgs[idx].is_pinned {
-                kept_flags[idx] = true;
+    // 3. 若最后一轮用户输入未入选（包括自身超预算或被后续消息占满预算），保障：
+    //    - 连续后缀不二次跳孔（清空 lu_idx 之后的非 Pin 消息腾出预算，若需要）；
+    //    - 保留 "[#seq USER] " 头部，仅截断正文至剩余预算内；
+    //    - 非 Pin 场景下严格不突破 budget_tokens 总上限。
+    // 3. Guarantee last_user_idx without hole-skipping, body-swallowing, or budget overflow.
+    if let Some(lu_idx) = last_user_idx {
+        if !kept_flags[lu_idx] {
+            // 若在 lu_idx 之后就发生了 break，先清空 (lu_idx + 1).. 非 Pin 消息消除二次跳孔。
+            if break_at.map(|s| s > lu_idx).unwrap_or(false) {
+                for i in (lu_idx + 1)..rendered_msgs.len() {
+                    if !rendered_msgs[i].is_pinned {
+                        kept_flags[i] = false;
+                    }
+                }
             }
-        }
-        if let Some(lu_idx) = last_user_idx {
-            if !kept_flags[lu_idx] {
-                // 释放后续非 Pin 助手/工具消息让出连续后缀空间或直接截断保留最后一轮用户输入
-                let mut non_pin_after: Vec<usize> = ((lu_idx + 1)..rendered_msgs.len())
-                    .filter(|&i| kept_flags[i] && !rendered_msgs[i].is_pinned)
-                    .collect();
-                non_pin_after.sort_unstable();
-                // 若即使清空非 Pin 后续消息前已超限，留一半预算给 last_user_idx 截断保留
-                let mut curr_tokens = recompute_kept_tokens(&header, &rendered_msgs, &kept_flags);
-                while curr_tokens >= budget_tokens {
-                    if let Some(evict_idx) = non_pin_after.pop() {
-                        kept_flags[evict_idx] = false;
-                        curr_tokens = recompute_kept_tokens(&header, &rendered_msgs, &kept_flags);
+
+            let (prefix, body) = split_tier3_user_prefix(&rendered_msgs[lu_idx].line);
+            let prefix_tokens = estimate_tokens(prefix);
+            let min_useful_body = estimate_tokens(body).min(4);
+
+            // 若当前剩余预算不足以容纳前缀 + 最小有效正文，则驱逐 (lu_idx + 1).. 全部非 Pin 消息腾出预算。
+            let mut base_tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
+            let min_required_line = format!("{}{}", prefix, truncate_to_token_budget(body, min_useful_body));
+            if base_tracker.tokens_if_push(&min_required_line) > budget_tokens {
+                for i in (lu_idx + 1)..rendered_msgs.len() {
+                    if !rendered_msgs[i].is_pinned {
+                        kept_flags[i] = false;
+                    }
+                }
+                base_tracker = build_tracker_from_flags(&header, &rendered_msgs, &kept_flags);
+            }
+
+            // 计算严格不超 budget_tokens 的最大正文可用预算，保留头部仅截断正文。
+            let avail_line_tokens = budget_tokens
+                .saturating_sub(base_tracker.current_tokens())
+                .saturating_sub(1);
+            let mut max_body_tokens = avail_line_tokens.saturating_sub(prefix_tokens);
+            let mut candidate = if max_body_tokens == 0 && prefix_tokens > 0 {
+                // 极窄预算下优先保证前缀 + 非空最小正文，仅当 Pin 已本身超预算时做保底
+                if base_tracker.current_tokens() <= budget_tokens {
+                    let room = budget_tokens.saturating_sub(base_tracker.current_tokens());
+                    let b_tok = room.saturating_sub(prefix_tokens);
+                    format!("{}{}", prefix, truncate_to_token_budget(body, b_tok))
+                } else {
+                    format!("{}{}", prefix, truncate_to_token_budget(body, 4))
+                }
+            } else {
+                format!("{}{}", prefix, truncate_to_token_budget(body, max_body_tokens))
+            };
+
+            // 消除 div_ceil 拼接边界可能多出的 1 token，确保严格 <= budget_tokens（Pin 本身未超限前提下）
+            if base_tracker.current_tokens() <= budget_tokens {
+                while base_tracker.tokens_if_push(&candidate) > budget_tokens {
+                    if max_body_tokens > 0 {
+                        max_body_tokens -= 1;
+                        candidate = format!("{}{}", prefix, truncate_to_token_budget(body, max_body_tokens));
                     } else {
                         break;
                     }
                 }
-                let remaining = budget_tokens.saturating_sub(curr_tokens).saturating_sub(1);
-                let target_budget = if remaining > 4 {
-                    remaining
-                } else {
-                    (budget_tokens / 2).max(1)
-                };
-                rendered_msgs[lu_idx].line =
-                    truncate_to_token_budget(&rendered_msgs[lu_idx].line, target_budget);
+            }
+
+            if base_tracker.tokens_if_push(&candidate) <= budget_tokens
+                || base_tracker.current_tokens() > budget_tokens
+            {
+                rendered_msgs[lu_idx].line = candidate;
                 kept_flags[lu_idx] = true;
             }
         }
@@ -1034,11 +1047,11 @@ fn build_tier3(
     (text, tokens, candidate_seqs)
 }
 
-fn recompute_kept_tokens(
+fn build_tracker_from_flags(
     header: &str,
     rendered_msgs: &[RenderedTier3Msg],
     kept_flags: &[bool],
-) -> u64 {
+) -> LineTokenTracker {
     let mut tracker = LineTokenTracker::default();
     tracker.push(header.to_string());
     for (idx, item) in rendered_msgs.iter().enumerate() {
@@ -1046,7 +1059,15 @@ fn recompute_kept_tokens(
             tracker.push(item.line.clone());
         }
     }
-    tracker.current_tokens()
+    tracker
+}
+
+fn split_tier3_user_prefix(line: &str) -> (&str, &str) {
+    if let Some(pos) = line.find("] ") {
+        (&line[..pos + 2], &line[pos + 2..])
+    } else {
+        ("", line)
+    }
 }
 
 fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<String> {
