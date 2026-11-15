@@ -4,6 +4,7 @@
 pub mod anthropic;
 pub mod capabilities;
 pub mod chat_completions;
+pub mod chatgpt;
 pub mod responses;
 pub mod stream;
 

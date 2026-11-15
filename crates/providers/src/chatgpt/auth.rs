@@ -1,0 +1,220 @@
+//! 账号绑定、密钥库提交与刷新单飞；永久失败绝不切换身份。
+//! Account binding, keyring commit and single-flight refresh; permanent failures never switch identity.
+use super::{
+    keyring::TokenKeyring,
+    oauth::{AuthorizationAttempt, CodeExchange},
+};
+use crate::BoxFuture;
+use serde::{Deserialize, Serialize};
+use std::{
+    fmt,
+    sync::Arc,
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::{
+    sync::Mutex,
+    time::{Duration, Instant},
+};
+
+#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum AuthError {
+    #[error("ChatGPT experimental adapter is disabled")]
+    Disabled,
+    #[error("invalid explicit OAuth/ChatGPT configuration")]
+    InvalidConfig,
+    #[error("secure entropy unavailable")]
+    EntropyUnavailable,
+    #[error("invalid PKCE verifier")]
+    InvalidVerifier,
+    #[error("invalid OAuth callback")]
+    InvalidCallback,
+    #[error("OAuth state mismatch")]
+    StateMismatch,
+    #[error("OAuth attempt expired; explicitly restart login")]
+    ExpiredAttempt,
+    #[error("OAuth authorization denied")]
+    AuthorizationDenied,
+    #[error("OS keyring unavailable or corrupted; no plaintext fallback")]
+    KeyringUnavailable,
+    #[error("ChatGPT login required; no other account/provider fallback")]
+    LoginRequired,
+    #[error("OAuth identity mismatch; refusing account switch")]
+    IdentityMismatch,
+    #[error(
+        "OAuth permanently rejected credentials (invalid_grant/revoked); explicit login required"
+    )]
+    Permanent,
+    #[error("OAuth temporarily unavailable; retry later")]
+    Temporary,
+    #[error("OAuth refresh outcome uncertain; explicit login required")]
+    RefreshUncertain,
+    #[error("OAuth returned invalid or expired credentials")]
+    InvalidTokens,
+}
+/// identity 必须由授权传输验证，不能来自未验证 JWT 的解码结果。
+/// Identity must be verified by the OAuth transport, never decoded from an unverified JWT.
+#[derive(Clone, Serialize, Deserialize)]
+pub struct TokenSet {
+    pub issuer: String,
+    pub account_id: String,
+    pub access_token: String,
+    pub refresh_token: String,
+    pub expires_at_secs: u64,
+}
+impl fmt::Debug for TokenSet {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str("TokenSet([REDACTED])")
+    }
+}
+/// 不提供真实登录传输；永久 OAuth 错误须映射 Permanent，错误不得含秘密。
+/// No real login transport is bundled; map permanent OAuth errors to Permanent and never include secrets.
+/// 只有明确未消耗轮换令牌的故障才能报 Temporary，结果不明须报 RefreshUncertain。
+/// Use Temporary only when rotation is known not to have occurred; otherwise return RefreshUncertain.
+pub trait OAuthTransport: Send + Sync + 'static {
+    fn exchange(&self, request: CodeExchange) -> BoxFuture<Result<TokenSet, AuthError>>;
+    fn refresh(&self, previous: TokenSet) -> BoxFuture<Result<TokenSet, AuthError>>;
+}
+#[derive(Default)]
+struct State {
+    cached: Option<TokenSet>,
+    terminal: Option<AuthError>,
+    transient: Option<Instant>,
+}
+pub struct AuthManager {
+    enabled: bool,
+    issuer: String,
+    account: String,
+    keyring: Arc<dyn TokenKeyring>,
+    transport: Arc<dyn OAuthTransport>,
+    state: Mutex<State>,
+}
+impl AuthManager {
+    pub fn new(
+        enabled: bool,
+        issuer: String,
+        account: String,
+        keyring: Arc<dyn TokenKeyring>,
+        transport: Arc<dyn OAuthTransport>,
+    ) -> Result<Self, AuthError> {
+        if issuer.is_empty() || account.is_empty() {
+            return Err(AuthError::InvalidConfig);
+        }
+        Ok(Self {
+            enabled,
+            issuer,
+            account,
+            keyring,
+            transport,
+            state: Mutex::new(State::default()),
+        })
+    }
+    /// 只在用户显式完成授权后安装凭据；不会隐式重新登录。
+    /// Install credentials only after an explicit authorization; never silently re-login.
+    pub async fn complete_authorization(
+        &self,
+        attempt: AuthorizationAttempt,
+        callback: &str,
+    ) -> Result<(), AuthError> {
+        if !self.enabled {
+            return Err(AuthError::Disabled);
+        }
+        let request = attempt.finish(callback)?;
+        let mut state = self.state.lock().await;
+        let tokens =
+            tokio::time::timeout(Duration::from_secs(30), self.transport.exchange(request))
+                .await
+                .map_err(|_| AuthError::Temporary)??;
+        self.validate(&tokens, unix_now())?;
+        self.keyring.store(&tokens)?;
+        state.cached = Some(tokens);
+        state.terminal = None;
+        state.transient = None;
+        Ok(())
+    }
+    pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
+        if !self.enabled {
+            return Err(AuthError::Disabled);
+        }
+        // 锁跨刷新持有：等待者复用同一结果，轮换 refresh token 先落密钥库。
+        // Hold the lock across refresh: waiters share the result; persist rotated refresh tokens first.
+        let mut state = self.state.lock().await;
+        if let Some(e) = &state.terminal {
+            return Err(e.clone());
+        }
+        if state.transient.is_some_and(|until| Instant::now() < until) {
+            return Err(AuthError::Temporary);
+        }
+        let tokens = match &state.cached {
+            Some(t) => t.clone(),
+            None => self.keyring.load()?.ok_or(AuthError::LoginRequired)?,
+        };
+        self.validate_identity(&tokens)?;
+        if !valid_secret(&tokens.access_token) || !valid_secret(&tokens.refresh_token) {
+            return Err(AuthError::InvalidTokens);
+        }
+        if tokens.expires_at_secs > now_secs.saturating_add(30) {
+            let access = tokens.access_token.clone();
+            state.cached = Some(tokens);
+            return Ok(access);
+        }
+        // 取消/超时可能已消耗轮换令牌，保留显式不确定错误，不重放。
+        // Cancellation/timeout may consume a rotated token; retain an explicit uncertain error, never replay.
+        state.terminal = Some(AuthError::RefreshUncertain);
+        let refreshed =
+            tokio::time::timeout(Duration::from_secs(30), self.transport.refresh(tokens)).await;
+        let next = match refreshed {
+            Ok(Ok(t)) => t,
+            Ok(Err(AuthError::Temporary)) => {
+                state.terminal = None;
+                state.transient = Some(Instant::now() + Duration::from_secs(1));
+                return Err(AuthError::Temporary);
+            }
+            Ok(Err(e)) => {
+                state.terminal = Some(e.clone());
+                return Err(e);
+            }
+            Err(_) => return Err(AuthError::RefreshUncertain),
+        };
+        if let Err(e) = self.validate(&next, now_secs) {
+            state.terminal = Some(e.clone());
+            return Err(e);
+        }
+        if let Err(e) = self.keyring.store(&next) {
+            state.terminal = Some(e.clone());
+            return Err(e);
+        }
+        let access = next.access_token.clone();
+        state.cached = Some(next);
+        state.terminal = None;
+        state.transient = None;
+        Ok(access)
+    }
+    pub async fn reject_credentials(&self) {
+        self.state.lock().await.terminal = Some(AuthError::Permanent);
+    }
+    fn validate_identity(&self, tokens: &TokenSet) -> Result<(), AuthError> {
+        if tokens.issuer != self.issuer || tokens.account_id != self.account {
+            return Err(AuthError::IdentityMismatch);
+        }
+        Ok(())
+    }
+    fn validate(&self, tokens: &TokenSet, now: u64) -> Result<(), AuthError> {
+        self.validate_identity(tokens)?;
+        if !valid_secret(&tokens.access_token)
+            || !valid_secret(&tokens.refresh_token)
+            || tokens.expires_at_secs <= now.saturating_add(30)
+        {
+            return Err(AuthError::InvalidTokens);
+        }
+        Ok(())
+    }
+}
+fn valid_secret(s: &str) -> bool {
+    !s.is_empty() && s.bytes().all(|b| b.is_ascii_graphic())
+}
+pub fn unix_now() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_secs()
+}
