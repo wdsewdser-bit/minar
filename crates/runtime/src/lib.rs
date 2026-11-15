@@ -37,13 +37,17 @@ pub use policy::{
     evaluate_idle_squash_policy, should_strip_thinking_in_window, should_tail_strip_thinking,
     IdleSquashContext, SquashDecision, SquashSkipReason,
 };
+pub use harness_context::{compute_handoff_input_usage, HandoffInputUsage};
 pub use rewind::{
-    execute_store_pin_toggle, execute_store_revert, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, persist_turn_commit, reconstruct_session_context_from_events,
-    CheckpointEntry, ContextRevertMode, ContextSpecPayload, FileChangeReplayState,
-    FileRestoreConflict, FileRestoreReport, PinToggleOutcome, ReconstructedSessionContext,
-    RevertOutcome, RevertRequest, RevertTarget, StoreHandoffOutcome, StoreRewindSquashOutcome,
-    StoreRewindSquashRequest, StoreTurnCommitRequest,
+    apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note,
+    execute_store_revert, execute_store_revert_with_hook, execute_store_rewind_squash,
+    execute_store_skeletal_handoff, execute_store_upsert_hot_file, persist_turn_commit,
+    query_tx_writes_and_preflight, reconstruct_session_context_from_events,
+    reconstruct_session_context_up_to, CheckpointEntry, ContextRevertMode, ContextSpecPayload,
+    FileChangeReplayState, FileRestoreConflict, FileRestoreReport, PinToggleOutcome,
+    ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertRequest, RevertTarget,
+    StoreHandoffOutcome, StoreRewindSquashOutcome, StoreRewindSquashRequest,
+    StoreTurnCommitRequest, TurnCommitOutcome, TxAuditStatus,
 };
 pub use slump_guard::{
     SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER,

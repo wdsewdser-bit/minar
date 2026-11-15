@@ -30,10 +30,11 @@ pub use sandwich::{
     assemble_sandwich, AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
-    build_skeletal_tower, compress_messages_to_chapter_card, dehydrate_long_code_blocks,
-    effective_context_limit, evaluate_handoff, fold_expired_images, ChapterCard, HandoffAction,
-    HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SkeletalTower,
-    SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+    build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage,
+    dehydrate_long_code_blocks, effective_context_limit, evaluate_handoff, fold_expired_images,
+    ChapterCard, HandoffAction, HandoffDecision, HandoffInputUsage, HandoffReason, HotFileEntry,
+    LedgerNoteEntry, PinnedItem, SkeletalTower, SkeletalTowerInput, TowerBudget,
+    DEFAULT_IMAGE_TTL_TURNS,
 };
 
 /// 将文本中的 Windows/Mac 换行符统一归一化为 `\n`，确保跨平台字节与 Token 统计一致。

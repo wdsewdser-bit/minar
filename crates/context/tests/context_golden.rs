@@ -1518,3 +1518,54 @@ fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
     assert!(harness_context::estimate_tokens(&card_crlf.outcome_summary) <= 350);
     assert!(compress_messages_to_chapter_card("chap-pin-only", &msgs_lf, &[3]).is_none());
 }
+
+#[test]
+fn handoff_input_usage_includes_cache_read_and_known_write_excludes_output() {
+    use harness_context::compute_handoff_input_usage;
+    use harness_types::TokenUsage;
+
+    let caps = RequestCapabilities::native_api(100_000);
+    let features = HarnessFeatures::default();
+    let limits = ContextLimits::default();
+
+    // 5k uncached input + 90k cache_read + 1k output, cache_write_known = false -> 95k input -> ForceHandoff
+    let u1 = TokenUsage {
+        input_tokens: 5_000,
+        output_tokens: 1_000,
+        cache_read_tokens: 90_000,
+        cache_write_tokens: 4_000,
+        reasoning_tokens: None,
+        cache_write_known: false,
+        cache_write_5m_tokens: None,
+        cache_write_1h_tokens: None,
+        quota_bucket_id: None,
+    };
+    let h1 = compute_handoff_input_usage(&u1);
+    assert_eq!(h1.total_input_tokens, 95_000);
+    assert!(!h1.cache_write_known);
+    let d1 = evaluate_handoff(&limits, &caps, &features, 100_000, 0, h1.total_input_tokens, 0);
+    assert_eq!(
+        d1.action,
+        HandoffAction::ForceHandoff {
+            reason: HandoffReason::ForceThreshold,
+        }
+    );
+
+    // known cache write 3k added; large output excluded -> 5k + 10k + 3k = 18k -> None
+    let u2 = TokenUsage {
+        input_tokens: 5_000,
+        output_tokens: 90_000,
+        cache_read_tokens: 10_000,
+        cache_write_tokens: 3_000,
+        reasoning_tokens: None,
+        cache_write_known: true,
+        cache_write_5m_tokens: None,
+        cache_write_1h_tokens: None,
+        quota_bucket_id: None,
+    };
+    let h2 = compute_handoff_input_usage(&u2);
+    assert_eq!(h2.total_input_tokens, 18_000);
+    assert!(h2.cache_write_known);
+    let d2 = evaluate_handoff(&limits, &caps, &features, 100_000, 0, h2.total_input_tokens, 0);
+    assert_eq!(d2.action, HandoffAction::None);
+}

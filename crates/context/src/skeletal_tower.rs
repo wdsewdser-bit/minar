@@ -1,6 +1,6 @@
 //! 15k 3-tier skeletal memory tower (with permanent Pins), image TTL folding, and ratio-based handoff (SPEC 4.1 & DESIGN 5.7).
 
-use harness_types::backend::{RequestCapabilities, SquashStrategy};
+use harness_types::backend::{RequestCapabilities, SquashStrategy, TokenUsage};
 use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
 use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
@@ -63,6 +63,35 @@ pub struct HandoffDecision {
     pub current_usage_tokens: u64,
     pub usage_ratio: f64,
     pub action: HandoffAction,
+}
+
+/// 换窗阈值评估输入用量口径（未缓存输入 + 缓存读 + 已知缓存写，不含输出，保留未知缓存写标记）。
+/// Input token accounting for handoff evaluation: uncached input + cache_read + known cache_write (excluding output).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandoffInputUsage {
+    pub total_input_tokens: u64,
+    pub cache_write_known: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub known_cache_write_tokens: Option<u64>,
+}
+
+/// 按规格口径计算换窗评估输入用量：未缓存输入 + 缓存读 + 已知缓存写，绝不混入输出；未知缓存写保持未知标记。
+/// Compute handoff input usage from normalized TokenUsage without output tokens or fabricating unknown cache writes.
+pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
+    let known_cache_write_tokens = if usage.cache_write_known {
+        Some(usage.cache_write_tokens)
+    } else {
+        None
+    };
+    let total_input_tokens = usage
+        .input_tokens
+        .saturating_add(usage.cache_read_tokens)
+        .saturating_add(known_cache_write_tokens.unwrap_or(0));
+    HandoffInputUsage {
+        total_input_tokens,
+        cache_write_known: usage.cache_write_known,
+        known_cache_write_tokens,
+    }
 }
 
 /// 计算模型有效上下文上限：优先复用 `ContextLimits::effective_limit`；

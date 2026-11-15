@@ -15,9 +15,10 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
 use harness_context::{
-    assemble_rewind_squash, estimate_tokens, extract_notes_with_seqs, should_mark_tx_start,
-    AssembledContext, HandoffAction, HandoffDecision, HandoffReason, HotFileEntry,
-    LedgerNoteEntry, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    assemble_rewind_squash, compute_handoff_input_usage, estimate_tokens,
+    extract_notes_with_seqs, should_mark_tx_start, AssembledContext, HandoffAction,
+    HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus,
+    RewindSquashInput, SquashOutcome,
 };
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
@@ -41,16 +42,18 @@ use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
 use crate::cache_guard::{
-    CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
+    CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock,
 };
 use crate::policy::{
     evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
 };
 use crate::rewind::{
-    execute_store_pin_toggle, execute_store_revert, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, persist_turn_commit, reconstruct_session_context_from_events,
-    CheckpointEntry, ContextRevertMode, PinToggleOutcome, ReconstructedSessionContext,
-    RevertOutcome, RevertRequest, RevertTarget, StoreRewindSquashRequest, StoreTurnCommitRequest,
+    apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note,
+    execute_store_revert, execute_store_rewind_squash, execute_store_skeletal_handoff,
+    execute_store_upsert_hot_file, next_uid, persist_turn_commit, query_tx_writes_and_preflight,
+    reconstruct_session_context_from_events, CheckpointEntry, ContextRevertMode, PinToggleOutcome,
+    ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
+    StoreRewindSquashRequest, StoreTurnCommitRequest,
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
@@ -243,6 +246,7 @@ pub struct SessionActorConfig {
     workspace_root: Option<PathBuf>,
     context_config: Option<ContextAssemblyConfig>,
     reconstructed_context: Option<ReconstructedSessionContext>,
+    clock: Arc<dyn Clock>,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -281,7 +285,14 @@ impl SessionActorConfig {
             workspace_root: None,
             context_config: None,
             reconstructed_context: None,
+            clock: Arc::new(SystemClock),
         }
+    }
+
+    /// 注入会话时钟（用于测试确定性缓存 TTL 到期评估）/ Inject clock for deterministic cache TTL checks.
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     /// 设置起始回合序号（用于服务重启后恢复单调递增）/ Set initial run sequence for restart recovery.
@@ -643,6 +654,8 @@ impl SessionActorHandle {
             tx_start_checkpoint,
             next_msg_seq,
             last_file_change_cut,
+            completed_turns,
+            last_cache_activity_ms,
         ) = if let Some(reconstructed) = config.reconstructed_context {
             let max_msg_seq = reconstructed
                 .window_messages
@@ -687,6 +700,8 @@ impl SessionActorHandle {
                 tx_cp,
                 max_msg_seq,
                 file_cut,
+                reconstructed.completed_turns,
+                reconstructed.last_cache_activity_ms,
             )
         } else {
             (
@@ -697,6 +712,8 @@ impl SessionActorHandle {
                 None,
                 1,
                 0,
+                0,
+                None,
             )
         };
 
@@ -719,15 +736,18 @@ impl SessionActorHandle {
             checkpoints,
             active_checkpoint,
             tx_start_checkpoint,
+            exploration_basis_checkpoint: None,
             cumulative_tx_exploration_tokens: 0,
             cumulative_tx_thinking_tokens: 0,
             last_assembled: None,
             last_file_change_cut,
+            last_cache_activity_ms,
+            clock: config.clock,
             shutdown_status: shutdown_status_tx,
             pending_turns: VecDeque::new(),
             active_turn: None,
             hot_cache_preserved: true,
-            completed_turns: 0,
+            completed_turns,
             next_run_seq: config.initial_run_seq.max(1),
             next_input_seq: 1,
             next_msg_seq,
@@ -1073,6 +1093,7 @@ struct ActiveTurn {
     reasoning_text: String,
     last_usage: Option<TokenUsage>,
     last_assembled: Option<AssembledContext>,
+    pre_request_handoff_decision: Option<HandoffDecision>,
     steps_executed: usize,
     applied_file_changes: usize,
     explicit_squash_requested: bool,
@@ -1112,10 +1133,13 @@ struct SessionActor<B, T> {
     checkpoints: Vec<CheckpointEntry>,
     active_checkpoint: Option<CheckpointEntry>,
     tx_start_checkpoint: Option<CheckpointEntry>,
+    exploration_basis_checkpoint: Option<CheckpointEntry>,
     cumulative_tx_exploration_tokens: u64,
     cumulative_tx_thinking_tokens: u64,
     last_assembled: Option<AssembledContext>,
     last_file_change_cut: u64,
+    last_cache_activity_ms: Option<i64>,
+    clock: Arc<dyn Clock>,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
     pending_turns: VecDeque<QueuedTurn>,
     active_turn: Option<ActiveTurn>,
@@ -1416,25 +1440,47 @@ where
                 None
             }
             ActorCommand::RecordNote { note, reply } => {
-                if let Some(engine) = self.tower_engine.as_mut() {
-                    engine.upsert_note(note);
-                    let _ = reply.send(Ok(()));
+                let res = if let Some(engine) = self.tower_engine.as_mut() {
+                    if let Some(store) = self.store.as_ref() {
+                        match execute_store_record_note(store, &self.session_id, &note) {
+                            Ok(_) => {
+                                engine.upsert_note(note);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        engine.upsert_note(note);
+                        Ok(())
+                    }
                 } else {
-                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
+                    Err(RuntimeError::InvalidArgument(
                         "context_config is required for record_note".to_string(),
-                    )));
-                }
+                    ))
+                };
+                let _ = reply.send(res);
                 None
             }
             ActorCommand::UpsertHotFile { file, reply } => {
-                if let Some(engine) = self.tower_engine.as_mut() {
-                    engine.upsert_hot_file(file);
-                    let _ = reply.send(Ok(()));
+                let res = if let Some(engine) = self.tower_engine.as_mut() {
+                    if let Some(store) = self.store.as_ref() {
+                        match execute_store_upsert_hot_file(store, &self.session_id, &file) {
+                            Ok(_) => {
+                                engine.upsert_hot_file(file);
+                                Ok(())
+                            }
+                            Err(err) => Err(err),
+                        }
+                    } else {
+                        engine.upsert_hot_file(file);
+                        Ok(())
+                    }
                 } else {
-                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
+                    Err(RuntimeError::InvalidArgument(
                         "context_config is required for upsert_hot_file".to_string(),
-                    )));
-                }
+                    ))
+                };
+                let _ = reply.send(res);
                 None
             }
             ActorCommand::ContextSnapshot { reply } => {
@@ -1590,6 +1636,7 @@ where
             reasoning_text: String::new(),
             last_usage: None,
             last_assembled: None,
+            pre_request_handoff_decision: None,
             steps_executed: 0,
             applied_file_changes: 0,
             explicit_squash_requested: explicit_squash,
@@ -1655,6 +1702,86 @@ where
         self.next_step_routing_mode = RoutingMode::InPlace;
         let step_num = turn.steps_executed + 1;
         let caps = self.backend.capabilities();
+
+        // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
+        if turn.steps_executed == 0 {
+            if let (Some(engine_ref), Some(last_ms)) =
+                (self.tower_engine.as_ref(), self.last_cache_activity_ms)
+            {
+                let idle_secs = ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64;
+                let decision = engine_ref.evaluate_handoff(
+                    self.estimated_window_tokens,
+                    &self.features,
+                    &caps,
+                    Some(idle_secs),
+                );
+                let force_reason = match decision.action {
+                    HandoffAction::ForceHandoff { reason } => Some(reason),
+                    HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
+                    _ => None,
+                };
+                let auto_force = engine_ref.config().auto_handoff_on_force;
+                if let Some(reason) = force_reason {
+                    if auto_force {
+                        let store_opt = self.store.clone();
+                        let engine_mut = self.tower_engine.as_mut().expect("checked");
+                        let handoff_opt = if let Some(store) = store_opt {
+                            match execute_store_skeletal_handoff(
+                                &store,
+                                &self.session_id,
+                                engine_mut,
+                                &self.features,
+                                &self.window_messages,
+                                reason,
+                                self.last_file_change_cut,
+                            ) {
+                                Ok(out) => {
+                                    for (_, ev) in out.persisted_events {
+                                        turn.events.push(ev);
+                                    }
+                                    apply_checkpoint_sealed(
+                                        &mut self.checkpoints,
+                                        &mut self.active_checkpoint,
+                                        &mut self.tx_start_checkpoint,
+                                        out.sealed_checkpoint,
+                                    );
+                                    Some(out.handoff)
+                                }
+                                Err(err) => {
+                                    turn.warnings.push(EphemeralNotification::ServerWarning {
+                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
+                                        message: err.to_string(),
+                                    });
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(engine_mut.execute_handoff(
+                                &self.features,
+                                &self.window_messages,
+                                reason,
+                            ))
+                        };
+                        if let Some(handoff) = handoff_opt {
+                            self.window_messages = handoff.retained_messages;
+                            self.tx_start_checkpoint = None;
+                            self.exploration_basis_checkpoint = None;
+                            self.cumulative_tx_exploration_tokens = 0;
+                            self.cumulative_tx_thinking_tokens = 0;
+                            self.last_cache_activity_ms = None;
+                            self.tier_router.notify_all_context_compacted();
+                            self.hot_cache_preserved = false;
+                            turn.pre_request_handoff_decision = Some(decision);
+                        }
+                    } else if decision.action != HandoffAction::None {
+                        turn.pre_request_handoff_decision = Some(decision);
+                    }
+                } else if decision.action != HandoffAction::None {
+                    turn.pre_request_handoff_decision = Some(decision);
+                }
+            }
+        }
+
         let (system_layers, req_messages, tools_schema) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 let mut combined_window = self.window_messages.clone();
@@ -1724,6 +1851,7 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
+                        self.last_cache_activity_ms = Some(self.clock.now_ms());
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
                         if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
                             if let Some(ref usage) = output.last_usage {
@@ -2144,19 +2272,36 @@ where
                 .saturating_add(turn_thinking_tokens);
 
             if let Some(ref usage) = turn.last_usage {
-                self.estimated_window_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+                self.estimated_window_tokens = compute_handoff_input_usage(usage).total_input_tokens;
             } else if let Some(ref assembled) = turn.last_assembled {
                 self.estimated_window_tokens = assembled.budget.total_tokens;
             }
 
-            let cp_id = CheckpointId(format!("ckpt-{}-{}", turn.run_id.0, self.completed_turns));
-            let will_mark_tx_start = should_mark_tx_start(
+            // 探查累计跨阈值时绑定“探查开始前”最近的封口检查点作为 tx-start。
+            let pre_turn_active_cp = self.active_checkpoint.clone();
+            if self.tx_start_checkpoint.is_none()
+                && self.exploration_basis_checkpoint.is_none()
+                && (turn_exploration_tokens > 0 || turn_thinking_tokens > 0)
+            {
+                self.exploration_basis_checkpoint = pre_turn_active_cp;
+            }
+            let cp_id = CheckpointId(next_uid("ckpt-turn"));
+            let tx_start_target = self
+                .exploration_basis_checkpoint
+                .as_ref()
+                .map(|c| c.checkpoint_id.clone())
+                .unwrap_or_else(|| cp_id.clone());
+            let marked_tx_start_id = should_mark_tx_start(
                 self.cumulative_tx_exploration_tokens,
                 self.cumulative_tx_thinking_tokens,
                 self.tx_start_checkpoint.as_ref().map(|c| &c.checkpoint_id),
-                Some(&cp_id),
-            )
-            .is_some();
+                Some(&tx_start_target),
+            );
+            let is_current_cp_tx_start = marked_tx_start_id.as_ref() == Some(&cp_id);
+            let mark_prior_tx_start_id = marked_tx_start_id
+                .as_ref()
+                .filter(|id| *id != &cp_id)
+                .cloned();
 
             let context_hash = turn
                 .last_assembled
@@ -2179,52 +2324,48 @@ where
                     session_id: self.session_id.clone(),
                     run_id: turn.run_id.clone(),
                     messages: turn_messages.clone(),
+                    prior_window_messages: self.window_messages.clone(),
                     extracted_notes: extracted_notes.clone(),
                     checkpoint_id: cp_id.clone(),
-                    is_tx_start: will_mark_tx_start,
+                    is_tx_start: is_current_cp_tx_start,
                     has_applied_writes: turn.applied_file_changes > 0,
+                    preflight_status: turn.preflight_status,
+                    mark_tx_start_checkpoint_id: mark_prior_tx_start_id.clone(),
+                    last_cache_activity_ms: self.last_cache_activity_ms,
                     tower_state: tower_snapshot,
                     context_hash: context_hash.clone(),
                     at_ms: now_unix_ms_actor(),
                 };
                 match persist_turn_commit(&store, &mut commit_req) {
-                    Ok((final_seq, persisted)) => {
+                    Ok(outcome) => {
                         turn_messages = commit_req.messages;
                         if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
                             self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
                         }
-                        self.next_msg_seq = self.next_msg_seq.max(final_seq + 1);
-
-                        let mut sealed_cut = self.last_file_change_cut;
-                        let mut sealed_hash = context_hash.clone();
-                        for (_, ev) in &persisted {
-                            if let PersistentEvent::CheckpointSealed {
-                                file_change_cut,
-                                context_hash,
-                                ..
-                            } = ev
-                            {
-                                sealed_cut = file_change_cut.parse::<u64>().unwrap_or(sealed_cut);
-                                sealed_hash = context_hash.clone();
-                            }
-                            turn.events.push(ev.clone());
+                        self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
+                        for (_, ev) in outcome.persisted_events {
+                            turn.events.push(ev);
                         }
-                        self.last_file_change_cut = sealed_cut;
-
-                        let entry = CheckpointEntry {
-                            checkpoint_id: cp_id.clone(),
-                            through_seq: final_seq,
-                            through_gseq: sealed_cut,
-                            epoch_no: self.current_epoch_no(),
-                            file_change_cut: sealed_cut,
-                            is_tx_start: will_mark_tx_start,
-                            context_hash: sealed_hash,
-                            backend_checkpoint_ref: None,
-                        };
-                        self.checkpoints.push(entry.clone());
-                        self.active_checkpoint = Some(entry.clone());
-                        if will_mark_tx_start && self.tx_start_checkpoint.is_none() {
-                            self.tx_start_checkpoint = Some(entry);
+                        self.last_file_change_cut = outcome.checkpoint.file_change_cut;
+                        if let Some(ref prior_id) = mark_prior_tx_start_id {
+                            if let Some(cp) = self
+                                .checkpoints
+                                .iter_mut()
+                                .find(|c| &c.checkpoint_id == prior_id)
+                            {
+                                cp.is_tx_start = true;
+                                self.tx_start_checkpoint = Some(cp.clone());
+                            }
+                            self.exploration_basis_checkpoint = None;
+                        }
+                        apply_checkpoint_sealed(
+                            &mut self.checkpoints,
+                            &mut self.active_checkpoint,
+                            &mut self.tx_start_checkpoint,
+                            outcome.checkpoint,
+                        );
+                        if is_current_cp_tx_start {
+                            self.exploration_basis_checkpoint = None;
                         }
                     }
                     Err(err) => {
@@ -2240,20 +2381,37 @@ where
                     .map(|m| m.seq)
                     .max()
                     .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
+                if let Some(ref prior_id) = mark_prior_tx_start_id {
+                    if let Some(cp) = self
+                        .checkpoints
+                        .iter_mut()
+                        .find(|c| &c.checkpoint_id == prior_id)
+                    {
+                        cp.is_tx_start = true;
+                        self.tx_start_checkpoint = Some(cp.clone());
+                    }
+                    self.exploration_basis_checkpoint = None;
+                }
                 let entry = CheckpointEntry {
                     checkpoint_id: cp_id.clone(),
                     through_seq,
                     through_gseq: self.last_file_change_cut,
                     epoch_no: self.current_epoch_no(),
                     file_change_cut: self.last_file_change_cut,
-                    is_tx_start: will_mark_tx_start,
+                    is_tx_start: is_current_cp_tx_start,
                     context_hash: context_hash.clone(),
                     backend_checkpoint_ref: None,
+                    has_applied_writes: turn.applied_file_changes > 0,
+                    preflight_status: turn.preflight_status,
                 };
-                self.checkpoints.push(entry.clone());
-                self.active_checkpoint = Some(entry.clone());
-                if will_mark_tx_start && self.tx_start_checkpoint.is_none() {
-                    self.tx_start_checkpoint = Some(entry);
+                apply_checkpoint_sealed(
+                    &mut self.checkpoints,
+                    &mut self.active_checkpoint,
+                    &mut self.tx_start_checkpoint,
+                    entry,
+                );
+                if is_current_cp_tx_start {
+                    self.exploration_basis_checkpoint = None;
                 }
             }
 
@@ -2304,25 +2462,21 @@ where
                                 squash_input,
                                 tower_state: tower_snapshot,
                                 file_change_cut: self.last_file_change_cut,
+                                rebuild_layer3: false,
+                                features: self.features.clone(),
                             },
                         ) {
                             Ok(store_out) => {
                                 for (_, ev) in store_out.persisted_events {
                                     turn.events.push(ev);
                                 }
-                                if let Some(new_cp_id) = store_out.sealed_checkpoint_id {
-                                    let entry = CheckpointEntry {
-                                        checkpoint_id: new_cp_id,
-                                        through_seq,
-                                        through_gseq: self.last_file_change_cut,
-                                        epoch_no: self.current_epoch_no(),
-                                        file_change_cut: self.last_file_change_cut,
-                                        is_tx_start: false,
-                                        context_hash: String::new(),
-                                        backend_checkpoint_ref: None,
-                                    };
-                                    self.checkpoints.push(entry.clone());
-                                    self.active_checkpoint = Some(entry);
+                                if let Some(entry) = store_out.sealed_checkpoint {
+                                    apply_checkpoint_sealed(
+                                        &mut self.checkpoints,
+                                        &mut self.active_checkpoint,
+                                        &mut self.tx_start_checkpoint,
+                                        entry,
+                                    );
                                 }
                                 store_out.outcome
                             }
@@ -2344,6 +2498,7 @@ where
                         } => {
                             self.window_messages = rewound_messages.clone();
                             self.tx_start_checkpoint = None;
+                            self.exploration_basis_checkpoint = None;
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                         }
@@ -2374,25 +2529,32 @@ where
                 let usage_tokens = turn
                     .last_usage
                     .as_ref()
-                    .map(|u| u.input_tokens.saturating_add(u.output_tokens))
+                    .map(|u| compute_handoff_input_usage(u).total_input_tokens)
                     .unwrap_or_else(|| {
                         turn.last_assembled
                             .as_ref()
                             .map(|a| a.budget.total_tokens)
                             .unwrap_or(self.estimated_window_tokens)
                     });
+                let idle_secs = self
+                    .last_cache_activity_ms
+                    .map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
                 let decision = engine.evaluate_handoff(
                     usage_tokens,
                     &self.features,
                     &self.backend.capabilities(),
-                    None,
+                    idle_secs,
                 );
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
                     _ => None,
                 };
-                handoff_decision = Some(decision);
+                handoff_decision = if decision.action == HandoffAction::None {
+                    turn.pre_request_handoff_decision.take().or(Some(decision))
+                } else {
+                    Some(decision)
+                };
 
                 if let Some(reason) = force_reason {
                     if engine.config().auto_handoff_on_force {
@@ -2412,6 +2574,12 @@ where
                                     for (_, ev) in out.persisted_events {
                                         turn.events.push(ev);
                                     }
+                                    apply_checkpoint_sealed(
+                                        &mut self.checkpoints,
+                                        &mut self.active_checkpoint,
+                                        &mut self.tx_start_checkpoint,
+                                        out.sealed_checkpoint,
+                                    );
                                     Some(out.handoff)
                                 }
                                 Err(err) => {
@@ -2433,8 +2601,10 @@ where
                         if let Some(handoff) = res {
                             self.window_messages = handoff.retained_messages;
                             self.tx_start_checkpoint = None;
+                            self.exploration_basis_checkpoint = None;
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
+                            self.last_cache_activity_ms = None;
                             self.tier_router.notify_all_context_compacted();
                             hot_cache_preserved = false;
                         }
@@ -2548,6 +2718,7 @@ where
                 notes: Vec::new(),
                 hot_files: Vec::new(),
                 chapter_cards: Vec::new(),
+                recent_skeletal_history: Vec::new(),
                 last_prefix_blake3: None,
                 last_canonical_blake3: None,
             });
@@ -2602,31 +2773,28 @@ where
                 if outcome.rejection.is_none() {
                     self.last_file_change_cut = outcome.target_file_change_cut;
                 }
-                if outcome.mode != RevertMode::FilesOnly {
+                if outcome.mode != RevertMode::FilesOnly && outcome.tower_state.is_some() {
                     self.window_messages = outcome.active_messages.clone();
-                    self.checkpoints
-                        .retain(|c| c.through_seq <= outcome.target_through_seq);
-                    self.active_checkpoint = outcome
-                        .resolved_checkpoint_id
-                        .as_ref()
-                        .and_then(|id| {
-                            self.checkpoints
-                                .iter()
-                                .find(|c| &c.checkpoint_id == id)
-                                .cloned()
-                        })
-                        .or_else(|| self.checkpoints.last().cloned());
-                    if let Some(ref tx_cp) = self.tx_start_checkpoint {
-                        if tx_cp.through_seq > outcome.target_through_seq {
-                            self.tx_start_checkpoint = None;
-                            self.cumulative_tx_exploration_tokens = 0;
-                            self.cumulative_tx_thinking_tokens = 0;
-                        }
+                    if let Some(max_msg_seq) = self.window_messages.iter().map(|m| m.seq).max() {
+                        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
                     }
-                    if let Some(engine) = self.tower_engine.as_mut() {
-                        engine.state_mut().epoch_no = outcome.epoch_no;
-                        engine.state_mut().epoch_id = outcome.epoch_id.clone();
-                        engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
+                    if let Some(new_cp) = outcome.new_checkpoint.clone() {
+                        apply_checkpoint_sealed(
+                            &mut self.checkpoints,
+                            &mut self.active_checkpoint,
+                            &mut self.tx_start_checkpoint,
+                            new_cp,
+                        );
+                    }
+                    self.tx_start_checkpoint = None;
+                    self.exploration_basis_checkpoint = None;
+                    self.cumulative_tx_exploration_tokens = 0;
+                    self.cumulative_tx_thinking_tokens = 0;
+                    self.last_cache_activity_ms = None;
+                    if let (Some(engine), Some(ts)) =
+                        (self.tower_engine.as_mut(), outcome.tower_state.clone())
+                    {
+                        *engine.state_mut() = ts;
                     }
                     self.last_assembled = None;
                     self.tier_router.notify_all_context_compacted();
@@ -2742,6 +2910,8 @@ where
             active_messages: kept,
             file_report: None,
             rejection: None,
+            new_checkpoint: None,
+            tower_state: None,
             persisted_events: Vec::new(),
             operation_id: request
                 .operation_id
@@ -2778,7 +2948,17 @@ where
                                 RuntimeError::NotFound(format!("checkpoint: {}", id.0))
                             })?,
                     ),
-                    None => self.tx_start_checkpoint.clone(),
+                    None => self.tx_start_checkpoint.clone().or_else(|| {
+                        self.checkpoints
+                            .iter()
+                            .rev()
+                            .find(|c| {
+                                c.checkpoint_id.0.starts_with("ckpt-squash")
+                                    || c.checkpoint_id.0.starts_with("ckpt-handoff")
+                                    || c.checkpoint_id.0.starts_with("ckpt-revert")
+                            })
+                            .cloned()
+                    }),
                 };
                 let through_seq = self
                     .window_messages
@@ -2786,15 +2966,55 @@ where
                     .map(|m| m.seq)
                     .max()
                     .unwrap_or(0);
-                let (cp_id, tx_through, tx_ref, has_writes) = match &basis_cp {
+                let (cp_id, tx_through, tx_ref) = match &basis_cp {
                     Some(cp) => (
                         Some(cp.checkpoint_id.clone()),
                         cp.through_seq,
                         cp.backend_checkpoint_ref.clone(),
-                        self.last_file_change_cut > cp.file_change_cut,
                     ),
-                    None => (None, 0, None, false),
+                    None => (None, 0, None),
                 };
+                let mem_has_writes = self
+                    .checkpoints
+                    .iter()
+                    .any(|c| c.through_seq > tx_through && c.has_applied_writes);
+                let mem_pf = self
+                    .checkpoints
+                    .iter()
+                    .rev()
+                    .filter(|c| c.through_seq > tx_through)
+                    .find_map(|c| c.preflight_status);
+                let mem_pf_gate = match mem_pf {
+                    Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
+                        diagnostics: Vec::new(),
+                    },
+                    Some(_) => PreflightGateStatus::Passed,
+                    None => PreflightGateStatus::NotRun,
+                };
+                let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
+                    let audit = query_tx_writes_and_preflight(
+                        store,
+                        &self.session_id,
+                        basis_cp.as_ref(),
+                    )?;
+                    let pf = if matches!(audit.preflight_status, PreflightGateStatus::Failed { .. })
+                        || matches!(mem_pf_gate, PreflightGateStatus::Failed { .. })
+                    {
+                        PreflightGateStatus::Failed {
+                            diagnostics: Vec::new(),
+                        }
+                    } else if matches!(audit.preflight_status, PreflightGateStatus::Passed)
+                        || matches!(mem_pf_gate, PreflightGateStatus::Passed)
+                    {
+                        PreflightGateStatus::Passed
+                    } else {
+                        PreflightGateStatus::NotRun
+                    };
+                    (audit.has_applied_file_writes || mem_has_writes, pf)
+                } else {
+                    (mem_has_writes, mem_pf_gate)
+                };
+
                 let squash_input = RewindSquashInput {
                     features: self.features.clone(),
                     capabilities: self.backend.capabilities(),
@@ -2805,7 +3025,7 @@ where
                     through_seq,
                     has_applied_file_writes: has_writes,
                     explicit_squash_requested: request.explicit_squash_requested,
-                    preflight_status: PreflightGateStatus::Passed,
+                    preflight_status,
                     rationales: Vec::new(),
                     file_diffs: Vec::new(),
                     window_messages: self.window_messages.clone(),
@@ -2825,22 +3045,23 @@ where
                             squash_input,
                             tower_state: snapshot,
                             file_change_cut: self.last_file_change_cut,
+                            rebuild_layer3: false,
+                            features: self.features.clone(),
                         },
                     )?;
                     persisted_events.extend(s_out.persisted_events);
-                    if let Some(new_cp_id) = s_out.sealed_checkpoint_id {
-                        let entry = CheckpointEntry {
-                            checkpoint_id: new_cp_id,
-                            through_seq,
-                            through_gseq: self.last_file_change_cut,
-                            epoch_no: self.current_epoch_no(),
-                            file_change_cut: self.last_file_change_cut,
-                            is_tx_start: false,
-                            context_hash: String::new(),
-                            backend_checkpoint_ref: None,
-                        };
-                        self.checkpoints.push(entry.clone());
-                        self.active_checkpoint = Some(entry);
+                    if let Some(entry) = s_out.sealed_checkpoint {
+                        apply_checkpoint_sealed(
+                            &mut self.checkpoints,
+                            &mut self.active_checkpoint,
+                            &mut self.tx_start_checkpoint,
+                            entry,
+                        );
+                    }
+                    if let (Some(engine), Some(new_state)) =
+                        (self.tower_engine.as_mut(), s_out.new_tower_state)
+                    {
+                        *engine.state_mut() = new_state;
                     }
                     s_out.outcome
                 } else {
@@ -2854,11 +3075,9 @@ where
                 {
                     self.window_messages = rewound_messages.clone();
                     self.tx_start_checkpoint = None;
+                    self.exploration_basis_checkpoint = None;
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
-                    if let Some(engine) = self.tower_engine.as_mut() {
-                        engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
-                    }
                     self.last_assembled = None;
                     self.tier_router.notify_all_context_compacted();
                     self.hot_cache_preserved = false;
@@ -2878,23 +3097,12 @@ where
                         self.last_file_change_cut,
                     )?;
                     persisted_events.extend(out.persisted_events);
-                    let through_seq = self
-                        .active_checkpoint
-                        .as_ref()
-                        .map(|c| c.through_seq)
-                        .unwrap_or(0);
-                    let entry = CheckpointEntry {
-                        checkpoint_id: out.sealed_checkpoint_id,
-                        through_seq,
-                        through_gseq: self.last_file_change_cut,
-                        epoch_no: out.handoff.new_epoch_no,
-                        file_change_cut: self.last_file_change_cut,
-                        is_tx_start: false,
-                        context_hash: String::new(),
-                        backend_checkpoint_ref: None,
-                    };
-                    self.checkpoints.push(entry.clone());
-                    self.active_checkpoint = Some(entry);
+                    apply_checkpoint_sealed(
+                        &mut self.checkpoints,
+                        &mut self.active_checkpoint,
+                        &mut self.tx_start_checkpoint,
+                        out.sealed_checkpoint,
+                    );
                     out.handoff
                 } else {
                     let engine = self.tower_engine.as_mut().expect("checked");
@@ -2906,8 +3114,10 @@ where
                 };
                 self.window_messages = handoff.retained_messages.clone();
                 self.tx_start_checkpoint = None;
+                self.exploration_basis_checkpoint = None;
                 self.cumulative_tx_exploration_tokens = 0;
                 self.cumulative_tx_thinking_tokens = 0;
+                self.last_cache_activity_ms = None;
                 self.last_assembled = None;
                 self.tier_router.notify_all_context_compacted();
                 self.hot_cache_preserved = false;
@@ -2985,6 +3195,9 @@ where
             .unwrap_or(0)
             + 1;
         self.next_msg_seq = self.next_msg_seq.max(max_msg_seq);
+        self.completed_turns = reconstructed.completed_turns;
+        self.last_cache_activity_ms = reconstructed.last_cache_activity_ms;
+        self.exploration_basis_checkpoint = None;
         self.window_messages = reconstructed.window_messages;
         self.checkpoints = reconstructed.checkpoints;
         self.active_checkpoint = reconstructed
@@ -3022,7 +3235,7 @@ where
         let seq = self.next_msg_seq;
         self.next_msg_seq += 1;
         Message {
-            id: MessageId(format!("{}-msg-{}", self.session_id.0, seq)),
+            id: MessageId(next_uid("msg")),
             seq,
             role,
             blocks,

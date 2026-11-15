@@ -1,6 +1,6 @@
 //! 15k 3-tier skeletal memory tower coordinator and byte-stable sandwich assembly (W17).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use harness_context::{
     assemble_sandwich, build_skeletal_tower, compress_messages_to_chapter_card,
@@ -126,6 +126,8 @@ pub struct TowerStateSnapshot {
     pub hot_files: Vec<HotFileEntry>,
     #[serde(default)]
     pub chapter_cards: Vec<ChapterCard>,
+    #[serde(default)]
+    pub recent_skeletal_history: Vec<Message>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_prefix_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -143,6 +145,7 @@ impl Default for TowerStateSnapshot {
             notes: Vec::new(),
             hot_files: Vec::new(),
             chapter_cards: Vec::new(),
+            recent_skeletal_history: Vec::new(),
             last_prefix_blake3: None,
             last_canonical_blake3: None,
         }
@@ -312,7 +315,23 @@ impl TowerEngine {
             };
         }
 
-        let before_tokens: u64 = window_messages
+        // 合并旧底座结构化近期抽骨历史与当前窗口增量，按 seq 升序去重，避免多次换窗丢失早期保留对话。
+        // Merge persisted structured recent skeletal history with incremental window messages.
+        let mut combined_messages: Vec<Message> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        for msg in self
+            .state
+            .recent_skeletal_history
+            .iter()
+            .chain(window_messages.iter())
+        {
+            if seen_ids.insert(msg.id.0.clone()) {
+                combined_messages.push(msg.clone());
+            }
+        }
+        combined_messages.sort_by_key(|m| m.seq);
+
+        let before_tokens: u64 = combined_messages
             .iter()
             .map(|m| {
                 let s = serde_json::to_string(m).unwrap_or_default();
@@ -320,28 +339,38 @@ impl TowerEngine {
             })
             .sum();
 
-        // 先将窗口内被用户 Pin 钉住的消息提升至 pinned_items 永驻区，保证跨多次换窗绝不丢失。
-        // Promote pinned window messages into permanent pinned_items so Pins survive repeated handoffs.
-        for msg in window_messages.iter().filter(|m| m.is_pinned) {
+        // 先将合并历史中被用户 Pin 钉住的消息提升至 pinned_items 永驻区，保证跨多次换窗绝不丢失。
+        // Promote pinned messages into permanent pinned_items so Pins survive repeated handoffs.
+        for msg in combined_messages.iter().filter(|m| m.is_pinned) {
             self.promote_pinned_message(msg);
         }
 
         let budget = self.tower_budget();
-        let initial_input = self.build_tower_input(budget, window_messages);
+        let initial_input = self.build_tower_input(budget, &combined_messages);
         let initial_tower = build_skeletal_tower(&initial_input, features);
 
+        let mut evicted_seqs: BTreeSet<u64> = initial_tower
+            .chapter_compression_candidate_seqs
+            .iter()
+            .copied()
+            .collect();
         let mut new_chapter_card = None;
-        if !initial_tower.chapter_compression_candidate_seqs.is_empty() {
+        let mut tier3_retained: Vec<Message> = combined_messages
+            .iter()
+            .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
+            .cloned()
+            .collect();
+
+        let final_tower = if !evicted_seqs.is_empty() {
             let card_id = format!(
                 "chap-ep{}-{}",
                 previous_epoch_no,
                 self.state.chapter_cards.len() + 1
             );
-            if let Some(card) = compress_messages_to_chapter_card(
-                card_id,
-                window_messages,
-                &initial_tower.chapter_compression_candidate_seqs,
-            ) {
+            let evicted_vec: Vec<u64> = evicted_seqs.iter().copied().collect();
+            if let Some(card) =
+                compress_messages_to_chapter_card(card_id.clone(), &combined_messages, &evicted_vec)
+            {
                 let already_exists = self
                     .state
                     .chapter_cards
@@ -352,10 +381,39 @@ impl TowerEngine {
                     new_chapter_card = Some(card);
                 }
             }
-        }
 
-        let final_input = self.build_tower_input(budget, window_messages);
-        let final_tower = build_skeletal_tower(&final_input, features);
+            let mid_input = self.build_tower_input(budget, &tier3_retained);
+            let mid_tower = build_skeletal_tower(&mid_input, features);
+            if !mid_tower.chapter_compression_candidate_seqs.is_empty() {
+                evicted_seqs.extend(mid_tower.chapter_compression_candidate_seqs.iter().copied());
+                tier3_retained = combined_messages
+                    .iter()
+                    .filter(|m| m.is_pinned || !evicted_seqs.contains(&m.seq))
+                    .cloned()
+                    .collect();
+                let full_evicted: Vec<u64> = evicted_seqs.iter().copied().collect();
+                if let Some(updated_card) = compress_messages_to_chapter_card(
+                    card_id,
+                    &combined_messages,
+                    &full_evicted,
+                ) {
+                    if new_chapter_card.is_some() {
+                        if let Some(last) = self.state.chapter_cards.last_mut() {
+                            *last = updated_card.clone();
+                        }
+                        new_chapter_card = Some(updated_card);
+                    }
+                }
+                let final_input = self.build_tower_input(budget, &tier3_retained);
+                build_skeletal_tower(&final_input, features)
+            } else {
+                mid_tower
+            }
+        } else {
+            initial_tower
+        };
+
+        self.state.recent_skeletal_history = tier3_retained;
 
         let new_epoch_no = previous_epoch_no + 1;
         let new_epoch_id = EpochId(format!("epoch-{}", new_epoch_no));
@@ -515,7 +573,20 @@ impl TowerEngine {
             return SkeletalTower::disabled();
         }
         let budget = self.tower_budget();
-        let tower_input = self.build_tower_input(budget, window_messages);
+        let mut combined: Vec<Message> = Vec::new();
+        let mut seen_ids: BTreeSet<String> = BTreeSet::new();
+        for msg in self
+            .state
+            .recent_skeletal_history
+            .iter()
+            .chain(window_messages.iter())
+        {
+            if seen_ids.insert(msg.id.0.clone()) {
+                combined.push(msg.clone());
+            }
+        }
+        combined.sort_by_key(|m| m.seq);
+        let tower_input = self.build_tower_input(budget, &combined);
         let tower = build_skeletal_tower(&tower_input, features);
         self.state.sealed_layer3_text = if tower.rendered_text.is_empty() {
             None
