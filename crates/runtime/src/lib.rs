@@ -23,7 +23,7 @@ pub use cache_guard::{
 pub use actor::{
     RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot,
     SessionActorState, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest,
-    RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
+    DEFAULT_MAX_PENDING_TURNS, RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
     RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED,
 };
 pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};

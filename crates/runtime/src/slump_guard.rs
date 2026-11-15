@@ -119,6 +119,12 @@ impl SlumpGuard {
         }
     }
 
+    /// 当工具内部（如 `Compact2` 下的 `run_code`）确认执行了成功的 `h.edit`/`h.bash` 操作时清零连续失败计数。
+    /// Reset streak when a composite tool (e.g. `run_code` in `Compact2`) executed a successful tracked op.
+    pub fn record_tracked_success(&mut self) {
+        self.consecutive_failures = 0;
+    }
+
     /// 观察一次合格的失败信号；仅在 `enable_anti_slump == true` 且当前为 `Tier::Low` 时计数。
     /// Observe a qualifying failure signal; active only when `enable_anti_slump == true` and tier is `Tier::Low`.
     pub fn observe_failure(

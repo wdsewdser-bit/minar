@@ -38,8 +38,10 @@ pub enum SquashSkipReason {
     ReadonlyTxNoAutoSquash,
     /// 批次预检报真实编译/语法错误，禁止折叠并保留热缓存以供修复 / Preflight failed; keep writes & hot cache.
     PreflightFailedNoSquash,
-    /// 尚无 `tx_start` 检查点且未显式请求折叠 / No `tx_start` checkpoint to rewind to.
+    /// 尚无 `tx_start` 检查点 / No `tx_start` checkpoint to rewind to.
     NoTxStartCheckpoint,
+    /// 回合未成功完成（失败或取消），跳过自动折叠并保持热缓存 / Turn failed or cancelled.
+    TurnNotSucceeded,
 }
 
 /// `Idle` 边界 `Rewind-Squash` 策略裁决结果 / Policy decision for `Idle`-boundary `Rewind-Squash`.
@@ -135,7 +137,7 @@ pub fn evaluate_idle_squash_policy(ctx: &IdleSquashContext) -> SquashDecision {
         };
     }
 
-    if !ctx.has_tx_start_checkpoint && !ctx.explicit_squash_requested {
+    if !ctx.has_tx_start_checkpoint {
         return SquashDecision::Skip {
             reason: SquashSkipReason::NoTxStartCheckpoint,
             keep_hot_cache: true,

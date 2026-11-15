@@ -30,10 +30,13 @@ use tokio_util::sync::CancellationToken;
 use crate::cache_guard::{
     CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
 };
-use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision};
+use crate::policy::{
+    evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
+};
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
-    OverrideOutcome, ResolvedModelTarget, TierRouter, TierRouterConfig, TierRouterError,
+    OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRouter, TierRouterConfig,
+    TierRouterError,
 };
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
@@ -44,6 +47,8 @@ pub const RUN_FINISHED_REASON_EMPTY_RESPONSE: &str = "empty_model_response";
 pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 /// `run.finished.reason` 常量：回合失败默认原因 / Default `run.finished.reason` for failed turn.
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
+/// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
+pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
 
 /// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -72,6 +77,8 @@ pub struct ToolExecResult {
     pub is_error: bool,
     pub applied_file_changes: usize,
     pub squash_requested: bool,
+    #[serde(default)]
+    pub tracked_op_succeeded: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight_status: Option<PreflightCompileStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -86,9 +93,17 @@ impl ToolExecResult {
             is_error: false,
             applied_file_changes: 0,
             squash_requested: false,
+            tracked_op_succeeded: false,
             preflight_status: None,
             slump_signal: None,
         }
+    }
+
+    /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
+    /// Mark that this tool call executed a successful tracked op (`h.edit`/`h.bash`).
+    pub fn with_tracked_op_succeeded(mut self, succeeded: bool) -> Self {
+        self.tracked_op_succeeded = succeeded;
+        self
     }
 }
 
@@ -134,6 +149,8 @@ pub enum RuntimeError {
     MaxStepsExceeded(usize),
     #[error("capability downgrade store i/o error: {0}")]
     DowngradeStoreIo(String),
+    #[error("pending turn queue full (capacity {capacity})")]
+    QueueFull { capacity: usize },
 }
 
 /// 会话 Actor 启动配置 / Configuration used to spawn a `SessionActor`.
@@ -144,6 +161,7 @@ pub struct SessionActorConfig {
     pub router_config: TierRouterConfig,
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
+    pub max_pending_turns: usize,
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
 }
 
@@ -155,6 +173,7 @@ impl std::fmt::Debug for SessionActorConfig {
             .field("router_config", &self.router_config)
             .field("estimated_window_tokens", &self.estimated_window_tokens)
             .field("max_steps_per_turn", &self.max_steps_per_turn)
+            .field("max_pending_turns", &self.max_pending_turns)
             .field("has_downgrade_store", &self.downgrade_store.is_some())
             .finish()
     }
@@ -173,8 +192,15 @@ impl SessionActorConfig {
             router_config,
             estimated_window_tokens: 0,
             max_steps_per_turn: 32,
+            max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             downgrade_store: None,
         }
+    }
+
+    /// 设置排队回合上限（反压保护）/ Set max queued pending turns capacity.
+    pub fn with_max_pending_turns(mut self, max_pending_turns: usize) -> Self {
+        self.max_pending_turns = max_pending_turns;
+        self
     }
 
     /// 设置估计的上下文窗口 Token 数（用于路径 A/B 路由判断）/ Set estimated window token count.
@@ -296,6 +322,13 @@ enum ActorCommand {
         selector: ModelSelector,
         reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
     },
+    UpdateBaseline {
+        selector: ModelSelector,
+        reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
+    },
+    NotifyContextCompacted {
+        reply: oneshot::Sender<()>,
+    },
     UpdateFeatures {
         features: HarnessFeatures,
         reply: oneshot::Sender<()>,
@@ -353,6 +386,7 @@ impl SessionActorHandle {
             slump_guard: SlumpGuard::new(),
             estimated_window_tokens: config.estimated_window_tokens,
             max_steps_per_turn: config.max_steps_per_turn,
+            max_pending_turns: config.max_pending_turns,
             backend,
             tools,
             pending_turns: VecDeque::new(),
@@ -360,15 +394,21 @@ impl SessionActorHandle {
             hot_cache_preserved: true,
             completed_turns: 0,
             next_run_seq: 1,
+            next_input_seq: 1,
             next_msg_seq: 1,
+            startup_warnings_emitted: false,
+            next_step_routing_mode: RoutingMode::InPlace,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self { tx })
     }
 
-    /// 提交一条回合消息（并发提交将由 Actor 严格按 FIFO 串行化执行）。
-    /// Submit a turn; concurrent submissions are strictly serialized by the actor queue.
-    pub async fn submit_turn(&self, request: TurnRequest) -> Result<TurnOutcome, RuntimeError> {
+    /// 提交回合请求并返回结果接收端（不借用 `&self` 跨越等待，便于在释放全部句柄后等待收敛）。
+    /// Submit a turn and return its reply channel without borrowing `&self` across `.await`.
+    pub async fn submit_turn_channel(
+        &self,
+        request: TurnRequest,
+    ) -> Result<oneshot::Receiver<Result<TurnOutcome, RuntimeError>>, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorCommand::SubmitTurn {
@@ -377,7 +417,42 @@ impl SessionActorHandle {
             })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
+        Ok(reply_rx)
+    }
+
+    /// 提交一条回合消息（并发提交将由 Actor 严格按 FIFO 串行化执行）。
+    /// Submit a turn; concurrent submissions are strictly serialized by the actor queue.
+    pub async fn submit_turn(&self, request: TurnRequest) -> Result<TurnOutcome, RuntimeError> {
+        let reply_rx = self.submit_turn_channel(request).await?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 对应 `session.update` 更新会话基准档位，不打断运行中的 `Turn`/`Once` 越级或熔断提档。
+    /// Update session baseline without interrupting an active temporary override or slump escalation.
+    pub async fn update_baseline(
+        &self,
+        selector: ModelSelector,
+    ) -> Result<OverrideOutcome, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::UpdateBaseline {
+                selector,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 通知运行时上下文已执行 `Rewind-Squash` / `Skeletal Handoff`，重置缓存守卫基线。
+    /// Notify runtime that context compaction occurred, resetting cache guard baselines.
+    pub async fn notify_context_compacted(&self) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::NotifyContextCompacted { reply: reply_tx })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
     }
 
     /// 显式设置模型/思考越级（`Once` / `Turn` / `Pinned`）/ Apply an explicit effort override.
@@ -472,6 +547,7 @@ impl SessionActorHandle {
 }
 
 struct QueuedTurn {
+    input_id: InputId,
     request: TurnRequest,
     reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
 }
@@ -509,6 +585,11 @@ struct ActiveTurn {
     preflight_status: Option<PreflightCompileStatus>,
     step_provider_id: ProviderId,
     step_model_id: String,
+    step_ran_with_once: bool,
+    step_routing_mode: RoutingMode,
+    reverted_in_turn: bool,
+    reverted_tier_name: Option<String>,
+    peak_effective_target: Option<ResolvedModelTarget>,
     override_outcomes: Vec<OverrideOutcome>,
     slump_escalations: Vec<SlumpEscalation>,
     cache_downgrades: Vec<CacheDowngradeEvent>,
@@ -526,6 +607,7 @@ struct SessionActor<B, T> {
     slump_guard: SlumpGuard,
     estimated_window_tokens: u64,
     max_steps_per_turn: usize,
+    max_pending_turns: usize,
     backend: Arc<B>,
     tools: Arc<T>,
     pending_turns: VecDeque<QueuedTurn>,
@@ -533,7 +615,10 @@ struct SessionActor<B, T> {
     hot_cache_preserved: bool,
     completed_turns: u64,
     next_run_seq: u64,
+    next_input_seq: u64,
     next_msg_seq: u64,
+    startup_warnings_emitted: bool,
+    next_step_routing_mode: RoutingMode,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -550,11 +635,13 @@ where
                             break;
                         }
                     }
-                    None => break,
+                    None => {
+                        self.shutdown_and_drain();
+                        break;
+                    }
                 },
                 Some(mut turn) => {
                     tokio::select! {
-                        biased;
                         maybe_cmd = rx.recv() => {
                             self.active_turn = Some(turn);
                             match maybe_cmd {
@@ -563,7 +650,10 @@ where
                                         break;
                                     }
                                 }
-                                None => break,
+                                None => {
+                                    self.shutdown_and_drain();
+                                    break;
+                                }
                             }
                         }
                         res = poll_inflight(&mut turn.phase) => {
@@ -576,26 +666,109 @@ where
         self.state = SessionActorState::Closed;
     }
 
+    fn shutdown_and_drain(&mut self) {
+        if let Some(mut turn) = self.active_turn.take() {
+            turn.cancel.cancel();
+            match &turn.phase {
+                InFlightPhase::RunningStep(h) => h.abort(),
+                InFlightPhase::RunningTools(h) => h.abort(),
+            }
+            let _ = self.tier_router.on_turn_finished();
+            if let Some(tx) = turn.reply.take() {
+                let _ = tx.send(Err(RuntimeError::ActorClosed));
+            }
+        }
+        while let Some(queued) = self.pending_turns.pop_front() {
+            let _ = queued.reply.send(Err(RuntimeError::ActorClosed));
+        }
+        self.state = SessionActorState::Closed;
+    }
+
     async fn handle_command(&mut self, cmd: ActorCommand) -> bool {
         match cmd {
             ActorCommand::SubmitTurn { request, reply } => {
+                let input_id = InputId(format!("input-{}", self.next_input_seq));
+                self.next_input_seq += 1;
                 if self.active_turn.is_some() {
-                    self.pending_turns.push_back(QueuedTurn { request, reply });
+                    if self.pending_turns.len() >= self.max_pending_turns {
+                        let _ = reply.send(Err(RuntimeError::QueueFull {
+                            capacity: self.max_pending_turns,
+                        }));
+                    } else {
+                        self.pending_turns.push_back(QueuedTurn {
+                            input_id,
+                            request,
+                            reply,
+                        });
+                    }
                 } else {
-                    self.start_turn(QueuedTurn { request, reply });
+                    let _ = self.try_start_turn(QueuedTurn {
+                        input_id,
+                        request,
+                        reply,
+                    });
                 }
                 false
             }
             ActorCommand::SetEffort { selector, reply } => {
                 let caps = self.backend.capabilities();
+                if self.active_turn.is_some()
+                    && !self.pending_turns.is_empty()
+                    && selector.duration == OverrideDuration::Turn
+                {
+                    let res = self
+                        .tier_router
+                        .preview_override(&selector, &caps, self.estimated_window_tokens)
+                        .map_err(RuntimeError::Rejected);
+                    if res.is_ok() {
+                        if let Some(queued) = self.pending_turns.back_mut() {
+                            queued.request.override_selector = Some(selector);
+                        }
+                    }
+                    let _ = reply.send(res);
+                    return false;
+                }
+
                 let res = self
                     .tier_router
                     .apply_override(selector, &caps, self.estimated_window_tokens)
                     .map_err(RuntimeError::Rejected);
-                if let (Ok(outcome), Some(turn)) = (&res, self.active_turn.as_mut()) {
-                    turn.events.push(outcome.event.clone());
+                if let Ok(ref outcome) = res {
+                    self.next_step_routing_mode = outcome.routing_mode;
+                    if let Some(turn) = self.active_turn.as_mut() {
+                        // 在 WaitingGate / Running 期间新收到的借调保留到下一步再消费，
+                        // 不被当前步骤的 on_step_finished 提前吃掉。
+                        turn.step_ran_with_once = false;
+                        if outcome.previous != outcome.active {
+                            turn.events.push(outcome.event.clone());
+                        }
+                        turn.override_outcomes.push(outcome.clone());
+                    }
                 }
                 let _ = reply.send(res);
+                false
+            }
+            ActorCommand::UpdateBaseline { selector, reply } => {
+                let res = self
+                    .tier_router
+                    .update_baseline(selector)
+                    .map_err(RuntimeError::Rejected);
+                if let Ok(ref outcome) = res {
+                    if self.tier_router.active_override_duration().is_none()
+                        && outcome.previous != outcome.active
+                    {
+                        self.next_step_routing_mode = RoutingMode::InPlace;
+                        if let Some(turn) = self.active_turn.as_mut() {
+                            turn.events.push(outcome.event.clone());
+                        }
+                    }
+                }
+                let _ = reply.send(res);
+                false
+            }
+            ActorCommand::NotifyContextCompacted { reply } => {
+                self.tier_router.notify_all_context_compacted();
+                let _ = reply.send(());
                 false
             }
             ActorCommand::UpdateFeatures { features, reply } => {
@@ -657,31 +830,21 @@ where
                 false
             }
             ActorCommand::Shutdown { reply } => {
-                if let Some(mut turn) = self.active_turn.take() {
-                    turn.cancel.cancel();
-                    let _ = self.tier_router.on_turn_finished();
-                    if let Some(tx) = turn.reply.take() {
-                        let _ = tx.send(Err(RuntimeError::ActorClosed));
-                    }
-                }
-                while let Some(queued) = self.pending_turns.pop_front() {
-                    let _ = queued.reply.send(Err(RuntimeError::ActorClosed));
-                }
-                self.state = SessionActorState::Closed;
+                self.shutdown_and_drain();
                 let _ = reply.send(());
                 true
             }
         }
     }
 
-    fn start_turn(&mut self, queued: QueuedTurn) {
+    fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
         if queued.request.user_input.trim().is_empty() {
             // 空输入边界拒绝，同时清理任何孤立的临时借调 / Reject empty input & clear dangling temp overrides.
             let _ = self.tier_router.on_turn_finished();
+            self.next_step_routing_mode = RoutingMode::InPlace;
             self.state = SessionActorState::Idle;
             let _ = queued.reply.send(Err(RuntimeError::EmptyTurnInput));
-            self.start_next_queued_turn();
-            return;
+            return false;
         }
 
         let caps = self.backend.capabilities();
@@ -694,15 +857,18 @@ where
                 self.estimated_window_tokens,
             ) {
                 Ok(outcome) => {
-                    initial_events.push(outcome.event.clone());
+                    self.next_step_routing_mode = outcome.routing_mode;
+                    if outcome.previous != outcome.active {
+                        initial_events.push(outcome.event.clone());
+                    }
                     initial_overrides.push(outcome);
                 }
                 Err(rej) => {
                     let _ = self.tier_router.on_turn_finished();
+                    self.next_step_routing_mode = RoutingMode::InPlace;
                     self.state = SessionActorState::Idle;
                     let _ = queued.reply.send(Err(RuntimeError::Rejected(rej)));
-                    self.start_next_queued_turn();
-                    return;
+                    return false;
                 }
             }
         }
@@ -713,7 +879,7 @@ where
         let active = self.tier_router.active().clone();
         initial_events.push(PersistentEvent::RunStarted {
             run_id: run_id.clone(),
-            input_ids: vec![InputId(format!("input-{}", run_id.0))],
+            input_ids: vec![queued.input_id.clone()],
             epoch_id: EpochId("epoch-1".to_string()),
             tier: active.tier,
             backend: active.provider_id.0.clone(),
@@ -722,6 +888,13 @@ where
             budget_ref: BlobRef::from_bytes(b"{}", "application/json"),
             authorization_ref: "local".to_string(),
         });
+
+        let initial_warnings = if !self.startup_warnings_emitted {
+            self.startup_warnings_emitted = true;
+            self.tier_router.cache_guard().startup_warnings().to_vec()
+        } else {
+            Vec::new()
+        };
 
         let user_msg = self.make_message(
             Role::User,
@@ -753,10 +926,15 @@ where
             preflight_status: None,
             step_provider_id: active.provider_id,
             step_model_id: active.model_id,
+            step_ran_with_once: false,
+            step_routing_mode: RoutingMode::InPlace,
+            reverted_in_turn: false,
+            reverted_tier_name: None,
+            peak_effective_target: None,
             override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
             cache_downgrades: Vec::new(),
-            warnings: Vec::new(),
+            warnings: initial_warnings,
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
             events: initial_events,
@@ -765,12 +943,12 @@ where
         self.launch_next_step(&mut turn);
         self.state = SessionActorState::Running;
         self.active_turn = Some(turn);
+        true
     }
 
     fn start_next_queued_turn(&mut self) {
         while let Some(next) = self.pending_turns.pop_front() {
-            self.start_turn(next);
-            if self.active_turn.is_some() {
+            if self.try_start_turn(next) {
                 break;
             }
         }
@@ -780,6 +958,10 @@ where
         let active = self.tier_router.active().clone();
         turn.step_provider_id = active.provider_id.clone();
         turn.step_model_id = active.model_id.clone();
+        turn.step_ran_with_once =
+            self.tier_router.active_override_duration() == Some(OverrideDuration::Once);
+        turn.step_routing_mode = self.next_step_routing_mode;
+        self.next_step_routing_mode = RoutingMode::InPlace;
         let step_num = turn.steps_executed + 1;
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
@@ -821,18 +1003,20 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
-                        if let Some(usage) = output.last_usage {
-                            if let Some(alert) = self.tier_router.observe_usage(
-                                &turn.step_provider_id,
-                                &turn.step_model_id,
-                                usage.cache_read_tokens,
-                            ) {
-                                turn.events.push(alert.persistent_event.clone());
-                                turn.warnings.push(alert.notification.clone());
-                                if let Some(pw) = alert.persist_warning.clone() {
-                                    turn.warnings.push(pw);
+                        if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
+                            if let Some(usage) = output.last_usage {
+                                if let Some(alert) = self.tier_router.observe_usage(
+                                    &turn.step_provider_id,
+                                    &turn.step_model_id,
+                                    usage.cache_read_tokens,
+                                ) {
+                                    turn.events.push(alert.persistent_event.clone());
+                                    turn.warnings.push(alert.notification.clone());
+                                    if let Some(pw) = alert.persist_warning.clone() {
+                                        turn.warnings.push(pw);
+                                    }
+                                    turn.cache_downgrades.push(alert);
                                 }
-                                turn.cache_downgrades.push(alert);
                             }
                         }
 
@@ -844,7 +1028,7 @@ where
                         }
 
                         if output.tool_calls.is_empty() {
-                            let _ = self.tier_router.on_step_finished();
+                            // 单步结束不提前调用 on_step_finished，统一由 finish_turn 处理并记录归还事件。
                             self.finish_turn(turn, RunStatus::Succeeded, None);
                             return;
                         }
@@ -922,16 +1106,30 @@ where
                     }
                 }
             }
+            InFlightDone::ToolsPanicked(msg) => {
+                self.finish_turn(turn, RunStatus::Failed, Some(msg));
+            }
             InFlightDone::Tools(executed) => {
                 if turn.cancel.is_cancelled() {
                     self.finish_turn(turn, RunStatus::Cancelled, None);
                     return;
                 }
 
-                // 消费单步 Once 越级（若工具自身又触发 effort，则在下面覆盖）/ Consume Once before applying new overrides.
-                let step_revert = self.tier_router.on_step_finished();
-                if let Some(ev) = step_revert.event {
-                    turn.events.push(ev);
+                // 仅当本步骤确实以 Once 借调启动时才在步骤结束消费它，避免吃掉 WaitingGate 期间新收到的 SetEffort(Once)。
+                if turn.step_ran_with_once {
+                    turn.step_ran_with_once = false;
+                    let step_revert = self.tier_router.on_step_finished();
+                    if step_revert.reverted {
+                        turn.reverted_in_turn = true;
+                        turn.reverted_tier_name =
+                            Some(format!("{:?}", step_revert.to.tier).to_lowercase());
+                        if turn.peak_effective_target.is_none() {
+                            turn.peak_effective_target = Some(step_revert.from);
+                        }
+                    }
+                    if let Some(ev) = step_revert.event {
+                        turn.events.push(ev);
+                    }
                 }
 
                 let mut tool_result_blocks = Vec::with_capacity(executed.len());
@@ -973,8 +1171,14 @@ where
                             self.slump_guard
                                 .observe_failure(&self.features, active_tier, sig)
                         {
-                            if let Some(ov) = self.tier_router.escalate_from_slump() {
-                                turn.events.push(ov.event);
+                            let caps = self.backend.capabilities();
+                            if let Some(ov) = self
+                                .tier_router
+                                .escalate_from_slump(&caps, self.estimated_window_tokens)
+                            {
+                                self.next_step_routing_mode = ov.routing_mode;
+                                turn.events.push(ov.event.clone());
+                                turn.override_outcomes.push(ov);
                             }
                             res.output = SlumpGuard::inject_header(&esc.header, &res.output);
                             turn.rejections.push(esc.rejection.clone());
@@ -982,7 +1186,12 @@ where
                             escalation_record = Some(esc);
                         }
                     } else if !res.is_error {
-                        self.slump_guard.record_tool_success(&tc.name);
+                        if SlumpGuard::is_tracked_tool(&tc.name)
+                            || res.tracked_op_succeeded
+                            || res.applied_file_changes > 0
+                        {
+                            self.slump_guard.record_tracked_success();
+                        }
                     }
 
                     turn.tool_outputs.push(ToolOutputRecord {
@@ -1033,7 +1242,10 @@ where
                     self.estimated_window_tokens,
                 ) {
                     Ok(outcome) => {
-                        turn.events.push(outcome.event.clone());
+                        self.next_step_routing_mode = outcome.routing_mode;
+                        if outcome.previous != outcome.active {
+                            turn.events.push(outcome.event.clone());
+                        }
                         let msg = json!({
                             "ok": true,
                             "active_tier": outcome.active.tier,
@@ -1058,14 +1270,23 @@ where
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
         // 回合结束前的有效目标（用于核对借调确实发生过）/ Effective target before Idle revert.
-        let effective_target = self.tier_router.active().clone();
+        let end_active = self.tier_router.active().clone();
 
         // 铁律：无论成功、报错还是取消，回合结束必须归还临时借调档位！
         // Invariant: ALWAYS revert Turn/Once overrides at turn end (Succeeded, Failed, or Cancelled).
         let revert = self.tier_router.on_turn_finished();
-        let reverted_to_baseline = revert.reverted;
+        self.next_step_routing_mode = RoutingMode::InPlace;
+
+        let effective_target = if !revert.reverted && turn.reverted_in_turn {
+            turn.peak_effective_target.take().unwrap_or(end_active)
+        } else {
+            end_active
+        };
+        let reverted_to_baseline = revert.reverted || turn.reverted_in_turn;
         let reverted_tier_name = if revert.reverted {
             Some(format!("{:?}", revert.to.tier).to_lowercase())
+        } else if turn.reverted_in_turn {
+            turn.reverted_tier_name.take()
         } else {
             None
         };
@@ -1076,7 +1297,7 @@ where
         let post_turn_target = self.tier_router.active().clone();
         let baseline_target = self.tier_router.baseline().clone();
 
-        // 只读探查保护与空闲边界 Squash 裁决 / Evaluate Idle squash policy.
+        // 只读探查保护与空闲边界 Squash 裁决；非 Succeeded 回合不触发只读拒绝对话，也不 Squash。
         let squash_decision = if status == RunStatus::Succeeded {
             evaluate_idle_squash_policy(&IdleSquashContext {
                 features: self.features.clone(),
@@ -1087,14 +1308,11 @@ where
                 preflight_status: turn.preflight_status,
             })
         } else {
-            evaluate_idle_squash_policy(&IdleSquashContext {
-                features: self.features.clone(),
-                capabilities: self.backend.capabilities(),
-                has_tx_start_checkpoint: false,
-                applied_file_changes: 0,
-                explicit_squash_requested: false,
-                preflight_status: None,
-            })
+            SquashDecision::Skip {
+                reason: SquashSkipReason::TurnNotSucceeded,
+                keep_hot_cache: true,
+                rejection: None,
+            }
         };
 
         if let SquashDecision::Skip {
@@ -1107,6 +1325,9 @@ where
 
         let hot_cache_preserved = squash_decision.keep_hot_cache();
         let squash_triggered = squash_decision.should_squash();
+        if squash_triggered {
+            self.tier_router.notify_all_context_compacted();
+        }
         self.hot_cache_preserved = hot_cache_preserved;
         self.completed_turns += 1;
 
@@ -1126,11 +1347,17 @@ where
                 .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
         };
 
+        let pending_input_ids = self
+            .pending_turns
+            .iter()
+            .map(|q| q.input_id.clone())
+            .collect();
+
         turn.events.push(PersistentEvent::RunFinished {
             run_id: turn.run_id.clone(),
             status,
             reason: finish_reason,
-            pending_input_ids: Vec::new(),
+            pending_input_ids,
             reverted_to_baseline_tier: reverted_tier_name,
         });
 
@@ -1191,6 +1418,7 @@ where
 enum InFlightDone {
     Step(Result<StepModelOutput, ProviderError>),
     Tools(Vec<(CollectedToolCall, ToolExecResult)>),
+    ToolsPanicked(String),
 }
 
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
@@ -1204,7 +1432,7 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
         },
         InFlightPhase::RunningTools(handle) => match handle.await {
             Ok(items) => InFlightDone::Tools(items),
-            Err(_) => InFlightDone::Tools(Vec::new()),
+            Err(join_err) => InFlightDone::ToolsPanicked(format!("tool task panicked: {join_err}")),
         },
     }
 }
@@ -1225,7 +1453,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
     let mut text = String::new();
     let mut tool_calls = Vec::new();
-    let mut last_usage = None;
+    let mut last_usage: Option<TokenUsage> = None;
 
     loop {
         let next_item = tokio::select! {
@@ -1237,7 +1465,21 @@ async fn execute_backend_step<B: RuntimeBackend>(
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { .. })) => {}
             Some(Ok(ModelEvent::Usage { usage })) => {
-                last_usage = Some(usage);
+                last_usage = Some(match last_usage.take() {
+                    None => usage,
+                    Some(prev) => TokenUsage {
+                        input_tokens: prev.input_tokens.max(usage.input_tokens),
+                        output_tokens: prev.output_tokens.max(usage.output_tokens),
+                        cache_read_tokens: prev.cache_read_tokens.max(usage.cache_read_tokens),
+                        cache_write_tokens: prev.cache_write_tokens.max(usage.cache_write_tokens),
+                        reasoning_tokens: match (prev.reasoning_tokens, usage.reasoning_tokens) {
+                            (Some(a), Some(b)) => Some(a.max(b)),
+                            (Some(a), None) => Some(a),
+                            (None, Some(b)) => Some(b),
+                            (None, None) => None,
+                        },
+                    },
+                });
             }
             Some(Ok(ModelEvent::ToolCall {
                 call_id,

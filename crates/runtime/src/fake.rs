@@ -138,6 +138,16 @@ impl FakeStepScript {
         self.delay = Some(delay);
         self
     }
+
+    /// 使用自定义事件序列构建脚本（如流式多条 Usage）/ Construct a script with custom events.
+    pub fn from_events(events: Vec<Result<ModelEvent, ProviderError>>) -> Self {
+        Self {
+            events,
+            delay: None,
+            on_start: None,
+            wait_for_release: None,
+        }
+    }
 }
 
 /// 零网络内存假后端，记录收到的每一份 `PreparedRequest` 以供断言。
@@ -244,11 +254,18 @@ impl Stream for VecStream {
 
 /// 内存假工具执行器：按脚本 FIFO 返回工具结果，或按工具名给出合理默认只读结果。
 /// In-memory fake tool runner returning scripted results or deterministic defaults.
+#[derive(Clone, Debug)]
+enum FakeToolAction {
+    Return(ToolExecResult),
+    Panic(String),
+}
+
 #[derive(Clone, Debug, Default)]
 pub struct FakeToolRunner {
-    scripted: Arc<Mutex<VecDeque<ToolExecResult>>>,
+    scripted: Arc<Mutex<VecDeque<FakeToolAction>>>,
     executed_calls: Arc<Mutex<Vec<(CallId, String, Value)>>>,
 }
+
 
 impl FakeToolRunner {
     pub fn new() -> Self {
@@ -257,12 +274,26 @@ impl FakeToolRunner {
 
     /// 入队一个工具执行结果 / Push a scripted `ToolExecResult`.
     pub fn push_result(&self, result: ToolExecResult) {
-        self.scripted.lock().expect("scripted lock").push_back(result);
+        self.scripted
+            .lock()
+            .expect("scripted lock")
+            .push_back(FakeToolAction::Return(result));
     }
 
     /// 批量入队工具执行结果 / Push multiple scripted `ToolExecResult`s.
     pub fn push_results(&self, results: impl IntoIterator<Item = ToolExecResult>) {
-        self.scripted.lock().expect("scripted lock").extend(results);
+        self.scripted
+            .lock()
+            .expect("scripted lock")
+            .extend(results.into_iter().map(FakeToolAction::Return));
+    }
+
+    /// 入队一次模拟工具执行 panic（用于边界恢复测试）/ Push a simulated tool panic.
+    pub fn push_panic(&self, message: impl Into<String>) {
+        self.scripted
+            .lock()
+            .expect("scripted lock")
+            .push_back(FakeToolAction::Panic(message.into()));
     }
 
     /// 返回实际执行过的工具调用记录 / Return recorded tool invocations.
@@ -290,12 +321,17 @@ impl ToolRunner for FakeToolRunner {
                     output: "cancelled".to_string(),
                     is_error: true,
                     applied_file_changes: 0,
+                    tracked_op_succeeded: false,
                     squash_requested: false,
                     preflight_status: None,
                     slump_signal: None,
                 };
             }
-            scripted.unwrap_or_else(|| ToolExecResult::ok_readonly(format!("ok:{name}")))
+            match scripted {
+                Some(FakeToolAction::Return(res)) => res,
+                Some(FakeToolAction::Panic(msg)) => panic!("{msg}"),
+                None => ToolExecResult::ok_readonly(format!("ok:{name}")),
+            }
         })
     }
 }

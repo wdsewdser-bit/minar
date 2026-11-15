@@ -215,6 +215,114 @@ impl TierRouter {
         self.cache_guard.clear_all()
     }
 
+    /// 通知缓存守卫发生上下文压缩（`Rewind-Squash` / `Skeletal Handoff`），重置基线以防误判。
+    /// Notify cache guard that context compaction occurred so smaller prefix is not misclassified.
+    pub fn notify_context_compacted(&mut self, provider_id: &ProviderId, model_id: &str) {
+        self.cache_guard.on_context_compacted(provider_id, model_id);
+    }
+
+    /// 通知缓存守卫整个会话发生上下文压缩 / Reset all model cache baselines after session compaction.
+    pub fn notify_all_context_compacted(&mut self) {
+        self.cache_guard.on_all_context_compacted();
+    }
+
+    /// 仅校验并返回 `ModelSelector` 将解析出的越级结果，不修改路由器状态（用于预检排队越级）。
+    /// Preview an override without mutating router state.
+    pub fn preview_override(
+        &self,
+        selector: &ModelSelector,
+        capabilities: &RequestCapabilities,
+        estimated_window_tokens: u64,
+    ) -> Result<OverrideOutcome, RejectionError> {
+        let target = self.resolve_selector(selector, &self.active)?;
+        let previous = self.active.clone();
+        let effective_lossless = self.cache_guard.effective_lossless_thinking_switch(
+            &target.provider_id,
+            &target.model_id,
+            capabilities.lossless_thinking_switch,
+        );
+        let model_changed = target.provider_id != self.baseline.provider_id
+            || target.model_id != self.baseline.model_id;
+        let thinking_changed = target.thinking != self.baseline.thinking;
+        let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
+        let routing_mode = match selector.duration {
+            OverrideDuration::Pinned => RoutingMode::InPlace,
+            OverrideDuration::Once | OverrideDuration::Turn => {
+                if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
+                    RoutingMode::ShadowConsultAndInject
+                } else {
+                    RoutingMode::InPlace
+                }
+            }
+        };
+        let requires_skeletal_handoff = selector.duration == OverrideDuration::Pinned
+            && invalidates_cache
+            && estimated_window_tokens > PINNED_HANDOFF_WINDOW_THRESHOLD;
+        let event = PersistentEvent::EffortChanged {
+            session_id: self.session_id.clone(),
+            previous_tier: previous.tier,
+            active_tier: target.tier,
+            active_model: target
+                .alias
+                .clone()
+                .unwrap_or_else(|| target.model_id.clone()),
+            active_thinking: target.thinking,
+            duration: selector.duration,
+            reason: "effort_override".to_string(),
+            auto_reverted: false,
+        };
+        Ok(OverrideOutcome {
+            previous,
+            active: target,
+            duration: selector.duration,
+            routing_mode,
+            requires_skeletal_handoff,
+            replaced_existing_override: self.active_override_duration.is_some(),
+            event,
+        })
+    }
+
+    /// 对应 `session.update` 修改基准档位：仅更新 `baseline`；
+    /// 若当前无临时越级/熔断提档，则同步更新 `active`；若正处于 `Turn`/`Once` 越级或熔断提档中，
+    /// 则保持 `active` 不被打断，待回合结束时归还至新 `baseline`。
+    pub fn update_baseline(
+        &mut self,
+        selector: ModelSelector,
+    ) -> Result<OverrideOutcome, RejectionError> {
+        let new_baseline = self.resolve_selector(&selector, &self.baseline)?;
+        let previous = self.baseline.clone();
+        self.baseline = new_baseline.clone();
+
+        if self.active_override_duration.is_none() {
+            self.active = new_baseline.clone();
+            self.cache_guard.clear_pending();
+        }
+
+        let event = PersistentEvent::EffortChanged {
+            session_id: self.session_id.clone(),
+            previous_tier: previous.tier,
+            active_tier: new_baseline.tier,
+            active_model: new_baseline
+                .alias
+                .clone()
+                .unwrap_or_else(|| new_baseline.model_id.clone()),
+            active_thinking: new_baseline.thinking,
+            duration: OverrideDuration::Pinned,
+            reason: "session_baseline_updated".to_string(),
+            auto_reverted: false,
+        };
+
+        Ok(OverrideOutcome {
+            previous,
+            active: self.active.clone(),
+            duration: OverrideDuration::Pinned,
+            routing_mode: RoutingMode::InPlace,
+            requires_skeletal_handoff: false,
+            replaced_existing_override: false,
+            event,
+        })
+    }
+
     /// 校验并应用一次模型/思考越级请求（SPEC 0.6 & 1.8 `UNAVAILABLE_MODEL_OVERRIDE`）。
     /// Validate and apply a `ModelSelector` override (SPEC 0.6 & 1.8 `UNAVAILABLE_MODEL_OVERRIDE`).
     pub fn apply_override(
@@ -223,7 +331,7 @@ impl TierRouter {
         capabilities: &RequestCapabilities,
         estimated_window_tokens: u64,
     ) -> Result<OverrideOutcome, RejectionError> {
-        let target = self.resolve_selector(&selector)?;
+        let target = self.resolve_selector(&selector, &self.active)?;
         let previous = self.active.clone();
 
         let effective_lossless = self.cache_guard.effective_lossless_thinking_switch(
@@ -261,10 +369,12 @@ impl TierRouter {
             && thinking_changed_from_prev
             && effective_lossless
         {
-            self.cache_guard.arm_in_place_thinking_switch(
+            let is_temporary = selector.duration != OverrideDuration::Pinned;
+            self.cache_guard.arm_in_place_thinking_switch_with_kind(
                 &target.provider_id,
                 &target.model_id,
                 capabilities.lossless_thinking_switch,
+                is_temporary,
             );
         } else {
             self.cache_guard.clear_pending();
@@ -327,10 +437,9 @@ impl TierRouter {
     }
 
     /// 回合结束（正常、报错或取消路径均必须调用）时归还临时借调档位至基准档位。
-    /// Called unconditionally at turn end (succeeded, failed, or cancelled) to revert
-    /// `Turn` / `Once` overrides back to `baseline`, while preserving `Pinned` switches.
+    /// 仅清理临时越级挂起的 `cache_guard` 核验，保留 `Pinned` 跨回合切思考核验。
     pub fn on_turn_finished(&mut self) -> RevertOutcome {
-        self.cache_guard.clear_pending();
+        self.cache_guard.clear_temporary_pending();
         match self.active_override_duration {
             Some(OverrideDuration::Turn) | Some(OverrideDuration::Once) => {
                 self.revert_to_baseline("turn_idle_revert")
@@ -345,10 +454,12 @@ impl TierRouter {
     }
 
     /// 防降智滑坡熔断触发：当前处于 `Low` 档时仅将 `active_tier` 提档至 `Med`（时长为 `Turn`），
-    /// 绝不改写 `baseline`；回合进入 `Idle` 时与其他临时越级一样归还基准档位。
-    /// Escalate only `active` from `Tier::Low` to `Tier::Med` with `OverrideDuration::Turn`,
-    /// never mutating `baseline`, so turn-end `Idle` reverts back to `baseline`.
-    pub fn escalate_from_slump(&mut self) -> Option<OverrideOutcome> {
+    /// 绝不改写 `baseline`；同时结合窗口大小评估 `InPlace` / `ShadowConsultAndInject` 并清理 `cache_guard` 挂起核验。
+    pub fn escalate_from_slump(
+        &mut self,
+        capabilities: &RequestCapabilities,
+        estimated_window_tokens: u64,
+    ) -> Option<OverrideOutcome> {
         if self.active.tier != Tier::Low {
             return None;
         }
@@ -374,6 +485,24 @@ impl TierRouter {
             }
         };
 
+        let effective_lossless = self.cache_guard.effective_lossless_thinking_switch(
+            &target.provider_id,
+            &target.model_id,
+            capabilities.lossless_thinking_switch,
+        );
+        let model_changed = target.provider_id != previous.provider_id
+            || target.model_id != previous.model_id;
+        let thinking_changed = target.thinking != previous.thinking;
+        let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
+        let routing_mode = if invalidates_cache
+            && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD
+        {
+            RoutingMode::ShadowConsultAndInject
+        } else {
+            RoutingMode::InPlace
+        };
+        self.cache_guard.clear_pending();
+
         let had_temp = self.active_override_duration.is_some();
         self.active = target.clone();
         self.active_override_duration = Some(OverrideDuration::Turn);
@@ -396,7 +525,7 @@ impl TierRouter {
             previous,
             active: target,
             duration: OverrideDuration::Turn,
-            routing_mode: RoutingMode::InPlace,
+            routing_mode,
             requires_skeletal_handoff: false,
             replaced_existing_override: had_temp,
             event,
@@ -404,10 +533,23 @@ impl TierRouter {
     }
 
     fn revert_to_baseline(&mut self, reason: &str) -> RevertOutcome {
+        let reverted_duration = self
+            .active_override_duration
+            .take()
+            .unwrap_or(OverrideDuration::Turn);
         let from = self.active.clone();
         let to = self.baseline.clone();
         self.active = to.clone();
-        self.active_override_duration = None;
+
+        // 若 active 已等于 baseline（例如 baseline=Med、临时降 Low 后熔断回 Med），不发出虚假归还事件。
+        if from == to {
+            return RevertOutcome {
+                reverted: false,
+                from,
+                to,
+                event: None,
+            };
+        }
 
         let event = PersistentEvent::EffortChanged {
             session_id: self.session_id.clone(),
@@ -415,7 +557,7 @@ impl TierRouter {
             active_tier: to.tier,
             active_model: to.alias.clone().unwrap_or_else(|| to.model_id.clone()),
             active_thinking: to.thinking,
-            duration: OverrideDuration::Turn,
+            duration: reverted_duration,
             reason: reason.to_string(),
             auto_reverted: true,
         };
@@ -428,7 +570,11 @@ impl TierRouter {
         }
     }
 
-    fn resolve_selector(&self, selector: &ModelSelector) -> Result<ResolvedModelTarget, RejectionError> {
+    fn resolve_selector(
+        &self,
+        selector: &ModelSelector,
+        base_for_thinking_only: &ResolvedModelTarget,
+    ) -> Result<ResolvedModelTarget, RejectionError> {
         if let Some(requested_model) = selector.explicit_model.as_deref() {
             let pool_item = self
                 .enabled_pool
@@ -488,8 +634,8 @@ impl TierRouter {
             });
         }
 
-        // 仅调整 thinking 强度 / Thinking-only adjustment on current active model.
-        let mut target = self.active.clone();
+        // 仅调整 thinking 强度 / Thinking-only adjustment on reference target.
+        let mut target = base_for_thinking_only.clone();
         if let Some(thinking) = selector.thinking {
             target.thinking = thinking;
         }

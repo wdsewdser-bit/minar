@@ -3,12 +3,12 @@
 //! and cross-session atomic JSON persistence for `lossless_thinking_switch` downgrades.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fs::{self, OpenOptions};
+use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness_types::{EphemeralNotification, PersistentEvent, ProviderId};
 use serde::{Deserialize, Serialize};
@@ -235,20 +235,71 @@ impl FileCapabilityDowngradeStore {
     /// 直接读取磁盘原始条目（用于测试验证过期/旧版本条目在下次写入时已被物理清除）。
     pub fn read_raw_entries(&self) -> std::io::Result<Vec<DowngradeRecord>> {
         let _guard = self.io_lock.lock().expect("store io_lock");
+        let _file_lock = self.acquire_process_lock()?;
         if !self.path.exists() {
             return Ok(Vec::new());
         }
-        let raw = fs::read_to_string(&self.path)?;
+        let raw = self.read_to_string_with_retry()?;
         let parsed: CapabilityDowngradeFile = serde_json::from_str(&raw)
             .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
         Ok(parsed.entries)
+    }
+
+    fn lock_file_path(&self) -> PathBuf {
+        let parent = self
+            .path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| Path::new("."));
+        let stem = self
+            .path
+            .file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("capability_downgrades");
+        parent.join(format!(".{stem}.lock"))
+    }
+
+    /// 获取同目录跨进程独占文件锁，配合重读合并 + 临时文件原子 rename 防止跨进程 Lost Update。
+    /// Acquire OS-level cross-process exclusive file lock wrapping read->merge->tmp->rename.
+    fn acquire_process_lock(&self) -> std::io::Result<File> {
+        let lock_path = self.lock_file_path();
+        if let Some(parent) = lock_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                fs::create_dir_all(parent)?;
+            }
+        }
+        let lock_file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&lock_path)?;
+        lock_file.lock()?;
+        Ok(lock_file)
+    }
+
+    fn read_to_string_with_retry(&self) -> std::io::Result<String> {
+        let mut last_err = None;
+        for attempt in 0..5 {
+            match fs::read_to_string(&self.path) {
+                Ok(content) => return Ok(content),
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 =>
+                {
+                    last_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => return Err(err),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| std::io::Error::other("read retry exhausted")))
     }
 
     fn read_existing_or_empty_locked(&self) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
         if !self.path.exists() {
             return (Vec::new(), None);
         }
-        match fs::read_to_string(&self.path) {
+        match self.read_to_string_with_retry() {
             Ok(raw) => match serde_json::from_str::<CapabilityDowngradeFile>(&raw) {
                 Ok(parsed) if parsed.schema_version == 1 => (parsed.entries, None),
                 Ok(parsed) => (
@@ -330,7 +381,26 @@ impl FileCapabilityDowngradeStore {
             }
         }
 
-        if let Err(err) = fs::rename(&tmp_path, &self.path) {
+        let mut rename_err = None;
+        for attempt in 0..5 {
+            match fs::rename(&tmp_path, &self.path) {
+                Ok(()) => {
+                    rename_err = None;
+                    break;
+                }
+                Err(err)
+                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 =>
+                {
+                    rename_err = Some(err);
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(err) => {
+                    rename_err = Some(err);
+                    break;
+                }
+            }
+        }
+        if let Some(err) = rename_err {
             let _ = fs::remove_file(&tmp_path);
             return Err(err);
         }
@@ -342,6 +412,18 @@ impl FileCapabilityDowngradeStore {
 impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult {
         let _guard = self.io_lock.lock().expect("store io_lock");
+        let _file_lock = match self.acquire_process_lock() {
+            Ok(f) => Some(f),
+            Err(err) => {
+                return CapabilityDowngradeLoadResult {
+                    entries: Vec::new(),
+                    warnings: vec![EphemeralNotification::ServerWarning {
+                        code: CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE.to_string(),
+                        message: format!("获取降级存储文件锁失败（{err}），已按无降级处理"),
+                    }],
+                };
+            }
+        };
         let (raw_entries, warning) = self.read_existing_or_empty_locked();
         let valid_entries = raw_entries
             .into_iter()
@@ -360,6 +442,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
         now_ms: i64,
     ) -> std::io::Result<()> {
         let _guard = self.io_lock.lock().expect("store io_lock");
+        let _file_lock = self.acquire_process_lock()?;
         let (existing, _) = self.read_existing_or_empty_locked();
         let target_key = record.key();
         let mut next_entries: Vec<DowngradeRecord> = existing
@@ -382,6 +465,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
         now_ms: i64,
     ) -> std::io::Result<()> {
         let _guard = self.io_lock.lock().expect("store io_lock");
+        let _file_lock = self.acquire_process_lock()?;
         if !self.path.exists() {
             return Ok(());
         }
@@ -401,6 +485,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
 
     fn clear_all(&self) -> std::io::Result<()> {
         let _guard = self.io_lock.lock().expect("store io_lock");
+        let _file_lock = self.acquire_process_lock()?;
         if !self.path.exists() {
             return Ok(());
         }
@@ -413,6 +498,8 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
 pub struct PendingSwitchCheck {
     pub key: ModelChannelKey,
     pub expected_cache_read: u64,
+    /// 该切换是否为临时越级（`Once`/`Turn`）；`Pinned` 为 `false`，不受回合结束清理影响。
+    pub is_temporary: bool,
 }
 
 /// 动态降级告警记录（同时携带持久事件 `backend.capability_downgraded` 与瞬时 `server.warning`）。
@@ -548,6 +635,35 @@ impl CacheInvalidationGuard {
         self.pending_check = None;
     }
 
+    /// 仅清除由临时越级（`Once`/`Turn`）挂起的核验，保留 `Pinned` 跨回合切思考核验。
+    /// Clear only temporary (`Once`/`Turn`) pending checks, preserving `Pinned` cross-turn checks.
+    pub fn clear_temporary_pending(&mut self) {
+        if self
+            .pending_check
+            .as_ref()
+            .is_some_and(|p| p.is_temporary)
+        {
+            self.pending_check = None;
+        }
+    }
+
+    /// 在发生 `Rewind-Squash` 或 `Skeletal Handoff` 等上下文压缩后调用，重置基线并清除挂起核验，
+    /// 避免窗口变小造成 `cache_read` 下跌误判。
+    /// Reset cached baseline and pending check after context compaction (`Rewind-Squash` / `Skeletal Handoff`).
+    pub fn on_context_compacted(&mut self, provider_id: &ProviderId, model_id: &str) {
+        let key = ModelChannelKey::new(provider_id.clone(), model_id);
+        self.last_cache_read.remove(&key);
+        if self.pending_check.as_ref().is_some_and(|p| p.key == key) {
+            self.pending_check = None;
+        }
+    }
+
+    /// 在整个会话发生上下文折叠后重置全部模型基线 / Reset all cache baselines after session compaction.
+    pub fn on_all_context_compacted(&mut self) {
+        self.last_cache_read.clear();
+        self.pending_check = None;
+    }
+
     /// 手动清除指定 `(provider_id, model_id)` 的降级标记并同步更新持久化存储。
     /// Manually clear downgrade state for `(provider_id, model_id)` in memory and store.
     pub fn clear_channel(
@@ -578,12 +694,23 @@ impl CacheInvalidationGuard {
         Ok(())
     }
 
-    /// 当发生「同模型、仅改思考强度」的原位切换时调用，按需挂起下一轮 `cache_read` 核验。
+    /// 当发生「同模型、仅改思考强度」的原位切换时调用（默认按临时切换 `is_temporary = true` 挂起）。
     pub fn arm_in_place_thinking_switch(
         &mut self,
         provider_id: &ProviderId,
         model_id: &str,
         declared_lossless: bool,
+    ) {
+        self.arm_in_place_thinking_switch_with_kind(provider_id, model_id, declared_lossless, true);
+    }
+
+    /// 当发生「同模型、仅改思考强度」的原位切换时调用，按 `is_temporary` 区分临时越级与 `Pinned` 跨回合切换。
+    pub fn arm_in_place_thinking_switch_with_kind(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        declared_lossless: bool,
+        is_temporary: bool,
     ) {
         if !self.effective_lossless_thinking_switch(provider_id, model_id, declared_lossless) {
             self.pending_check = None;
@@ -600,6 +727,7 @@ impl CacheInvalidationGuard {
         self.pending_check = Some(PendingSwitchCheck {
             key,
             expected_cache_read,
+            is_temporary,
         });
     }
 

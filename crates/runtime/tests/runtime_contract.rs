@@ -1,7 +1,7 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_runtime::{
@@ -111,11 +111,11 @@ fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
     }
 }
 
-fn spawn_actor(
+fn spawn_actor<T: harness_runtime::ToolRunner>(
     baseline_tier: Tier,
     features: HarnessFeatures,
     backend: Arc<FakeBackend>,
-    tools: Arc<FakeToolRunner>,
+    tools: Arc<T>,
 ) -> SessionActorHandle {
     let cfg = SessionActorConfig::new(
         SessionId("sess-test".to_string()),
@@ -568,6 +568,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             output: "stale rev a1b2c3d4".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
@@ -576,6 +577,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             output: "exit code 1: cargo test failed".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
@@ -876,6 +878,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             output: "stale 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
@@ -884,6 +887,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             output: "anchor 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
@@ -892,6 +896,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             output: "bash fail 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
@@ -900,6 +905,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             output: "bash fail 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
@@ -973,6 +979,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
@@ -982,6 +989,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
@@ -1017,6 +1025,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
@@ -1025,6 +1034,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             output: "edit applied".into(),
             is_error: false,
             applied_file_changes: 1,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: None,
@@ -1033,6 +1043,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
+            tracked_op_succeeded: false,
             squash_requested: false,
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
@@ -1922,5 +1933,1032 @@ fn cache_guard_atomic_write_failure_preserves_previous_file() {
         .expect("read_dir")
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
-    assert_eq!(entries_in_dir, vec!["capability_downgrades.json".to_string()]);
+    assert!(
+        entries_in_dir.iter().any(|f| f == "capability_downgrades.json"),
+        "expected target file in {:?}",
+        entries_in_dir
+    );
+    assert!(
+        entries_in_dir
+            .iter()
+            .all(|f| f == "capability_downgrades.json" || f.ends_with(".lock")),
+        "unexpected temp files remaining: {:?}",
+        entries_in_dir
+    );
+}
+
+struct BarrierToolRunner {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    result: Mutex<Option<ToolExecResult>>,
+}
+
+impl BarrierToolRunner {
+    fn new(started: Arc<Notify>, release: Arc<Notify>, result: ToolExecResult) -> Self {
+        Self {
+            started,
+            release,
+            result: Mutex::new(Some(result)),
+        }
+    }
+}
+
+impl harness_runtime::ToolRunner for BarrierToolRunner {
+    fn execute(
+        &self,
+        _call_id: CallId,
+        name: String,
+        _input: serde_json::Value,
+        cancel: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let scripted = self.result.lock().expect("result lock").take();
+        Box::pin(async move {
+            started.notify_waiters();
+            tokio::select! {
+                _ = cancel.cancelled() => ToolExecResult::ok_readonly(format!("cancelled:{name}")),
+                _ = release.notified() => scripted.unwrap_or_else(|| ToolExecResult::ok_readonly(format!("ok:{name}"))),
+            }
+        })
+    }
+}
+
+struct DoneStream(bool);
+
+impl futures_core::Stream for DoneStream {
+    type Item = Result<harness_types::ModelEvent, ProviderError>;
+
+    fn poll_next(
+        mut self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Self::Item>> {
+        if self.0 {
+            std::task::Poll::Ready(None)
+        } else {
+            self.0 = true;
+            std::task::Poll::Ready(Some(Ok(harness_types::ModelEvent::Finished {
+                finish_reason: "stop".to_string(),
+                native_finish_reason: None,
+            })))
+        }
+    }
+}
+
+struct DropProbeBackend {
+    started: Arc<Notify>,
+    release: Arc<Notify>,
+    dropped_count: Arc<std::sync::atomic::AtomicUsize>,
+}
+
+struct DropGuard(Arc<std::sync::atomic::AtomicUsize>);
+impl Drop for DropGuard {
+    fn drop(&mut self) {
+        self.0.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+impl harness_runtime::RuntimeBackend for DropProbeBackend {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities {
+            lossless_thinking_switch: true,
+            ..Default::default()
+        }
+    }
+
+    fn run_step(
+        &self,
+        _request: harness_types::PreparedRequest,
+        _cancel: tokio_util::sync::CancellationToken,
+    ) -> std::pin::Pin<
+        Box<
+            dyn std::future::Future<
+                    Output = Result<
+                        std::pin::Pin<
+                            Box<
+                                dyn futures_core::Stream<
+                                        Item = Result<harness_types::ModelEvent, ProviderError>,
+                                    > + Send
+                                    + 'static,
+                            >,
+                        >,
+                        ProviderError,
+                    >,
+                > + Send
+                + 'static,
+        >,
+    > {
+        let started = Arc::clone(&self.started);
+        let release = Arc::clone(&self.release);
+        let dropped = Arc::clone(&self.dropped_count);
+        Box::pin(async move {
+            let _guard = DropGuard(dropped);
+            started.notify_waiters();
+            release.notified().await;
+            Ok(Box::pin(DoneStream(false))
+                as std::pin::Pin<
+                    Box<
+                        dyn futures_core::Stream<
+                                Item = Result<harness_types::ModelEvent, ProviderError>,
+                            > + Send
+                            + 'static,
+                    >,
+                >)
+        })
+    }
+}
+
+#[tokio::test]
+async fn once_single_step_turn_emits_effort_changed_and_sets_run_finished_reverted_tier() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::text("single step on high"));
+    let tools = Arc::new(FakeToolRunner::new());
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, tools);
+
+    let outcome = handle
+        .submit_turn(TurnRequest::new("once single step").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        }))
+        .await
+        .expect("turn ok");
+
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.effective_target.tier, Tier::High);
+    assert_eq!(outcome.post_turn_target.tier, Tier::Low);
+
+    assert!(
+        outcome.events.iter().any(|ev| matches!(
+            ev,
+            PersistentEvent::EffortChanged {
+                previous_tier: Tier::High,
+                active_tier: Tier::Low,
+                duration: OverrideDuration::Once,
+                auto_reverted: true,
+                ..
+            }
+        )),
+        "expected Once auto-revert EffortChanged event, got {:?}",
+        outcome.events
+    );
+    assert!(
+        outcome.events.iter().any(|ev| matches!(
+            ev,
+            PersistentEvent::RunFinished {
+                reverted_to_baseline_tier: Some(tier),
+                ..
+            } if tier == "low"
+        )),
+        "expected RunFinished.reverted_to_baseline_tier == Some(\"low\"), got {:?}",
+        outcome.events
+    );
+}
+
+#[tokio::test]
+async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("c1".into()),
+            "h.bash".into(),
+            json!({"cmd": "panic"}),
+        )]),
+        FakeStepScript::text("recovered next turn"),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_panic("simulated host tool panic");
+
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+
+    let panicked = handle
+        .submit_turn(TurnRequest::new("panic turn").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("actor stays alive after tool panic");
+
+    assert_eq!(panicked.status, RunStatus::Failed);
+    assert!(panicked
+        .error
+        .as_deref()
+        .unwrap_or("")
+        .contains("panicked"));
+    assert!(panicked.reverted_to_baseline);
+    assert_eq!(panicked.post_turn_target.tier, Tier::Low);
+
+    let snap = handle.snapshot().await.expect("snapshot");
+    assert_eq!(snap.state, SessionActorState::Idle);
+    assert_eq!(snap.active.tier, Tier::Low);
+
+    let next = handle
+        .submit_turn(TurnRequest::new("after panic"))
+        .await
+        .expect("subsequent turn ok");
+    assert_eq!(next.status, RunStatus::Succeeded);
+    assert_eq!(next.assistant_text, "recovered next turn");
+}
+
+#[tokio::test]
+async fn set_effort_once_during_waiting_gate_applies_to_next_step_and_is_not_eaten() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("c1".into()),
+            "h.read".into(),
+            json!({"path": "a.rs"}),
+        )]),
+        FakeStepScript::text("step 2 on high"),
+    ]);
+
+    let gate_started = Arc::new(Notify::new());
+    let gate_release = Arc::new(Notify::new());
+    let tools = Arc::new(BarrierToolRunner::new(
+        Arc::clone(&gate_started),
+        Arc::clone(&gate_release),
+        ToolExecResult::ok_readonly("read ok"),
+    ));
+
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+    let h2 = handle.clone();
+    let turn_fut = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("gate test")).await });
+
+    gate_started.notified().await;
+    let snap = handle.snapshot().await.expect("snapshot in WaitingGate");
+    assert_eq!(snap.state, SessionActorState::WaitingGate);
+
+    handle
+        .set_effort(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        })
+        .await
+        .expect("set_effort once");
+
+    gate_release.notify_one();
+    let outcome = turn_fut.await.expect("join").expect("turn ok");
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].tier, Tier::Low);
+    assert_eq!(reqs[1].tier, Tier::High);
+    assert_eq!(outcome.post_turn_target.tier, Tier::Low);
+}
+
+#[tokio::test]
+async fn set_effort_turn_while_queued_applies_to_queued_turn_without_early_revert() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    let turn1_started = Arc::new(Notify::new());
+    let turn1_release = Arc::new(Notify::new());
+    backend.push_scripts([
+        FakeStepScript::text("turn1")
+            .with_barriers(Arc::clone(&turn1_started), Arc::clone(&turn1_release)),
+        FakeStepScript::text("turn2"),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+
+    let h1 = handle.clone();
+    let t1 = tokio::spawn(async move { h1.submit_turn(TurnRequest::new("t1")).await });
+    turn1_started.notified().await;
+
+    let h2 = handle.clone();
+    let t2 = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("t2")).await });
+    loop {
+        if handle.snapshot().await.expect("snap").pending_turns == 1 {
+            break;
+        }
+        tokio::task::yield_now().await;
+    }
+
+    let preview = handle
+        .set_effort(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Turn,
+        })
+        .await
+        .expect("set_effort queued");
+    assert_eq!(preview.active.tier, Tier::High);
+
+    turn1_release.notify_one();
+    let o1 = t1.await.expect("join1").expect("o1 ok");
+    let o2 = t2.await.expect("join2").expect("o2 ok");
+
+    assert!(!o1.reverted_to_baseline);
+    assert_eq!(o2.effective_target.tier, Tier::High);
+    assert!(o2.reverted_to_baseline);
+    assert_eq!(o2.post_turn_target.tier, Tier::Low);
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].tier, Tier::Low);
+    assert_eq!(reqs[1].tier, Tier::High);
+}
+
+#[tokio::test]
+async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_when_matching() {
+    // 场景 A：熔断升到 Med 时把 baseline 改为 High -> 本回合不中断，结束归还 High
+    {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        backend.push_scripts([
+            FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({}))]),
+            FakeStepScript::tool_calls(vec![(CallId("c2".into()), "h.bash".into(), json!({}))]),
+            FakeStepScript::tool_calls(vec![(CallId("c3".into()), "h.read".into(), json!({}))]),
+            FakeStepScript::text("done"),
+        ]);
+        let gate_started = Arc::new(Notify::new());
+        let gate_release = Arc::new(Notify::new());
+
+        struct SlumpThenGateTools {
+            step: std::sync::atomic::AtomicUsize,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl harness_runtime::ToolRunner for SlumpThenGateTools {
+            fn execute(
+                &self,
+                _call_id: CallId,
+                _name: String,
+                _input: serde_json::Value,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
+                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    if idx < 2 {
+                        ToolExecResult {
+                            output: "bash fail".into(),
+                            is_error: true,
+                            applied_file_changes: 0,
+                            tracked_op_succeeded: false,
+                            squash_requested: false,
+                            preflight_status: None,
+                            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+                        }
+                    } else {
+                        started.notify_waiters();
+                        release.notified().await;
+                        ToolExecResult::ok_readonly("ok")
+                    }
+                })
+            }
+        }
+
+        let tools = Arc::new(SlumpThenGateTools {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            started: Arc::clone(&gate_started),
+            release: Arc::clone(&gate_release),
+        });
+        let features = HarnessFeatures {
+            enable_anti_slump: true,
+            ..Default::default()
+        };
+        let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
+        let h2 = handle.clone();
+        let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+update")).await });
+
+        gate_started.notified().await;
+        handle
+            .update_baseline(ModelSelector {
+                tier: Some(Tier::High),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Pinned,
+            })
+            .await
+            .expect("update_baseline");
+        let mid = handle.snapshot().await.expect("mid snap");
+        assert_eq!(mid.baseline.tier, Tier::High);
+        assert_eq!(
+            mid.active.tier,
+            Tier::Med,
+            "active slump override must remain Med until Idle"
+        );
+
+        gate_release.notify_one();
+        let outcome = t.await.expect("join").expect("turn ok");
+        assert_eq!(outcome.baseline_target.tier, Tier::High);
+        assert_eq!(outcome.post_turn_target.tier, Tier::High);
+        assert!(outcome.reverted_to_baseline);
+    }
+
+    // 场景 B：active == baseline 时（baseline 更新为与 slump active 一致的 Med）不产生假 Med->Med EffortChanged
+    {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        backend.push_scripts([
+            FakeStepScript::tool_calls(vec![(CallId("c1".into()), "h.bash".into(), json!({}))]),
+            FakeStepScript::tool_calls(vec![(CallId("c2".into()), "h.bash".into(), json!({}))]),
+            FakeStepScript::tool_calls(vec![(CallId("c3".into()), "h.read".into(), json!({}))]),
+            FakeStepScript::text("done"),
+        ]);
+        let gate_started = Arc::new(Notify::new());
+        let gate_release = Arc::new(Notify::new());
+        struct SlumpThenGateToolsB {
+            step: std::sync::atomic::AtomicUsize,
+            started: Arc<Notify>,
+            release: Arc<Notify>,
+        }
+        impl harness_runtime::ToolRunner for SlumpThenGateToolsB {
+            fn execute(
+                &self,
+                _call_id: CallId,
+                _name: String,
+                _input: serde_json::Value,
+                _cancel: tokio_util::sync::CancellationToken,
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
+                let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let started = Arc::clone(&self.started);
+                let release = Arc::clone(&self.release);
+                Box::pin(async move {
+                    if idx < 2 {
+                        ToolExecResult {
+                            output: "bash fail".into(),
+                            is_error: true,
+                            applied_file_changes: 0,
+                            tracked_op_succeeded: false,
+                            squash_requested: false,
+                            preflight_status: None,
+                            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+                        }
+                    } else {
+                        started.notify_waiters();
+                        release.notified().await;
+                        ToolExecResult::ok_readonly("ok")
+                    }
+                })
+            }
+        }
+        let tools = Arc::new(SlumpThenGateToolsB {
+            step: std::sync::atomic::AtomicUsize::new(0),
+            started: Arc::clone(&gate_started),
+            release: Arc::clone(&gate_release),
+        });
+        let features = HarnessFeatures {
+            enable_anti_slump: true,
+            ..Default::default()
+        };
+        let handle = spawn_actor(Tier::Low, features, Arc::clone(&backend), tools);
+        let h2 = handle.clone();
+        let t = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("slump+match")).await });
+
+        gate_started.notified().await;
+        handle
+            .update_baseline(ModelSelector {
+                tier: Some(Tier::Med),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Pinned,
+            })
+            .await
+            .expect("update_baseline to Med");
+        gate_release.notify_one();
+
+        let outcome = t.await.expect("join").expect("turn ok");
+        assert!(
+            !outcome.reverted_to_baseline,
+            "active == baseline must not report revert"
+        );
+        assert!(!outcome.events.iter().any(|ev| matches!(
+            ev,
+            PersistentEvent::EffortChanged {
+                auto_reverted: true,
+                previous_tier: Tier::Med,
+                active_tier: Tier::Med,
+                ..
+            }
+        )));
+    }
+}
+
+#[tokio::test]
+async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_protection() {
+    let caps = RequestCapabilities {
+        lossless_thinking_switch: true,
+        ..Default::default()
+    };
+    let backend = Arc::new(FakeBackend::new(caps));
+    backend.push_scripts([
+        FakeStepScript::from_events(vec![
+            Ok(harness_types::ModelEvent::Usage {
+                usage: harness_types::TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: 50,
+                    cache_read_tokens: 10_000,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: None,
+                },
+            }),
+            Ok(harness_types::ModelEvent::Usage {
+                usage: harness_types::TokenUsage {
+                    input_tokens: 0,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: None,
+                },
+            }),
+            Ok(harness_types::ModelEvent::TextDelta {
+                text: "warmed".into(),
+            }),
+            Ok(harness_types::ModelEvent::Finished {
+                finish_reason: "stop".into(),
+                native_finish_reason: None,
+            }),
+        ]),
+        FakeStepScript::from_events(vec![
+            Ok(harness_types::ModelEvent::Usage {
+                usage: harness_types::TokenUsage {
+                    input_tokens: 1_000,
+                    output_tokens: 50,
+                    cache_read_tokens: 9_000,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: None,
+                },
+            }),
+            Ok(harness_types::ModelEvent::Usage {
+                usage: harness_types::TokenUsage {
+                    input_tokens: 0,
+                    output_tokens: 50,
+                    cache_read_tokens: 0,
+                    cache_write_tokens: 0,
+                    reasoning_tokens: None,
+                },
+            }),
+            Ok(harness_types::ModelEvent::TextDelta {
+                text: "still cached".into(),
+            }),
+            Ok(harness_types::ModelEvent::Finished {
+                finish_reason: "stop".into(),
+                native_finish_reason: None,
+            }),
+        ]),
+        FakeStepScript::text_with_cache_read("pinned dropped", 2_000),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+
+    let o1 = handle
+        .submit_turn(TurnRequest::new("t1"))
+        .await
+        .expect("o1");
+    assert!(o1.cache_downgrades.is_empty());
+
+    let o2 = handle
+        .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::Medium),
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("o2");
+    assert!(o2.cache_downgrades.is_empty());
+
+    // 回合外应用 Pinned 切思考，下一回合 cache_read 暴跌应能跨越 Turn 边界捕获降级
+    handle
+        .set_effort(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::High),
+            duration: OverrideDuration::Pinned,
+        })
+        .await
+        .expect("set pinned");
+    let o3 = handle
+        .submit_turn(TurnRequest::new("t3"))
+        .await
+        .expect("o3");
+    assert_eq!(o3.cache_downgrades.len(), 1);
+
+    // ShadowConsultAndInject 与 notify_context_compacted 不误降级
+    let backend2 = Arc::new(FakeBackend::new(RequestCapabilities {
+        lossless_thinking_switch: true,
+        ..Default::default()
+    }));
+    backend2.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("post-compact", 500),
+        FakeStepScript::text_with_cache_read("re-warmed", 10_000),
+        FakeStepScript::text_with_cache_read("shadow low", 100),
+    ]);
+    let tools2 = Arc::new(FakeToolRunner::new());
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-shadow-compact".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    )
+    .with_estimated_window_tokens(50_000);
+    let handle2 = SessionActorHandle::spawn(cfg, backend2, tools2).expect("spawn2");
+
+    assert!(handle2
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm")
+        .cache_downgrades
+        .is_empty());
+    handle2
+        .set_effort(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::Medium),
+            duration: OverrideDuration::Pinned,
+        })
+        .await
+        .expect("pinned switch");
+    handle2
+        .notify_context_compacted()
+        .await
+        .expect("notify compacted");
+    assert!(handle2
+        .submit_turn(TurnRequest::new("after compact"))
+        .await
+        .expect("after compact")
+        .cache_downgrades
+        .is_empty());
+
+    assert!(handle2
+        .submit_turn(TurnRequest::new("rewarm"))
+        .await
+        .expect("rewarm")
+        .cache_downgrades
+        .is_empty());
+    let shadow_turn = handle2
+        .submit_turn(TurnRequest::new("shadow").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::High),
+            duration: OverrideDuration::Once,
+        }))
+        .await
+        .expect("shadow");
+    assert_eq!(
+        shadow_turn.override_outcomes[0].routing_mode,
+        RoutingMode::ShadowConsultAndInject
+    );
+    assert!(shadow_turn.cache_downgrades.is_empty());
+}
+
+#[test]
+fn cache_guard_concurrent_store_writes_preserve_all_entries() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_path = default_capability_downgrades_path(tmp.path());
+
+    std::thread::scope(|s| {
+        for idx in 0..8 {
+            let path = store_path.clone();
+            s.spawn(move || {
+                let st = FileCapabilityDowngradeStore::new(&path);
+                st.upsert(
+                    DowngradeRecord {
+                        provider_id: ProviderId(format!("prov-{}", idx % 2)),
+                        model_id: format!("model-{idx}"),
+                        capability_table_version: "v1".into(),
+                        capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
+                        downgraded_at_ms: 1_700_000_000_000 + idx as i64,
+                        expected_cache_read: 10_000,
+                        actual_cache_read: 2_000,
+                    },
+                    "v1",
+                    1_700_000_000_100,
+                )
+                .expect("concurrent upsert must succeed");
+            });
+        }
+    });
+
+    let store = FileCapabilityDowngradeStore::new(&store_path);
+    let loaded = store.load("v1", 1_700_000_000_200);
+    assert!(loaded.warnings.is_empty());
+    assert_eq!(
+        loaded.entries.len(),
+        8,
+        "all 8 concurrent entries must survive"
+    );
+}
+
+#[tokio::test]
+async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("t1-1".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t1-2".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t1-3".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::text("t1 done"),
+        FakeStepScript::tool_calls(vec![(CallId("t2-1".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t2-2".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t2-3".into()), "run_code".into(), json!({}))]),
+        FakeStepScript::text("t2 done"),
+    ]);
+
+    let fail_sig = || ToolExecResult {
+        output: "run_code bash failed".into(),
+        is_error: true,
+        applied_file_changes: 0,
+        tracked_op_succeeded: false,
+        squash_requested: false,
+        preflight_status: None,
+        slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+    };
+    let tools = Arc::new(FakeToolRunner::new());
+    tools.push_results([
+        fail_sig(),
+        ToolExecResult::ok_readonly("run_code readonly ok"),
+        fail_sig(),
+        fail_sig(),
+        ToolExecResult::ok_readonly("run_code edited ok").with_tracked_op_succeeded(true),
+        fail_sig(),
+    ]);
+
+    let features = HarnessFeatures {
+        enable_anti_slump: true,
+        tool_surface_mode: harness_types::ToolSurfaceMode::Compact2,
+        ..Default::default()
+    };
+    let handle = spawn_actor(Tier::Low, features, backend, tools);
+
+    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
+    assert_eq!(o1.slump_escalations.len(), 1);
+    assert_eq!(o1.post_turn_target.tier, Tier::Low);
+
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    assert!(
+        o2.slump_escalations.is_empty(),
+        "tracked run_code success should reset slump counter"
+    );
+}
+
+#[tokio::test]
+async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_inflight() {
+    {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(DropProbeBackend {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            dropped_count: Arc::clone(&dropped),
+        });
+        let tools = Arc::new(FakeToolRunner::new());
+        let cfg = SessionActorConfig::new(
+            SessionId("sess-qfull".into()),
+            HarnessFeatures::default(),
+            test_router_config(Tier::Low),
+        )
+        .with_max_pending_turns(2);
+        let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+        let h1 = handle.clone();
+        let t1 = tokio::spawn(async move { h1.submit_turn(TurnRequest::new("active")).await });
+        started.notified().await;
+
+        let h2 = handle.clone();
+        let t2 = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("q1")).await });
+        let h3 = handle.clone();
+        let t3 = tokio::spawn(async move { h3.submit_turn(TurnRequest::new("q2")).await });
+        while handle.snapshot().await.expect("snap").pending_turns < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let overflow = handle.submit_turn(TurnRequest::new("q3")).await;
+        assert_eq!(overflow, Err(RuntimeError::QueueFull { capacity: 2 }));
+
+        handle.shutdown().await.expect("shutdown");
+        assert_eq!(t1.await.expect("j1"), Err(RuntimeError::ActorClosed));
+        assert_eq!(t2.await.expect("j2"), Err(RuntimeError::ActorClosed));
+        assert_eq!(t3.await.expect("j3"), Err(RuntimeError::ActorClosed));
+        tokio::task::yield_now().await;
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    {
+        let started = Arc::new(Notify::new());
+        let release = Arc::new(Notify::new());
+        let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let backend = Arc::new(DropProbeBackend {
+            started: Arc::clone(&started),
+            release: Arc::clone(&release),
+            dropped_count: Arc::clone(&dropped),
+        });
+        let tools = Arc::new(FakeToolRunner::new());
+        let cfg = SessionActorConfig::new(
+            SessionId("sess-drop".into()),
+            HarnessFeatures::default(),
+            test_router_config(Tier::Low),
+        );
+        let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+        let rx1 = handle
+            .submit_turn_channel(TurnRequest::new("active"))
+            .await
+            .expect("submit1");
+        started.notified().await;
+
+        let rx2 = handle
+            .submit_turn_channel(TurnRequest::new("queued"))
+            .await
+            .expect("submit2");
+        while handle.snapshot().await.expect("snap").pending_turns < 1 {
+            tokio::task::yield_now().await;
+        }
+
+        // 释放唯一的句柄，使 Actor 通道关闭，验证其立即中止在飞任务并拒绝全部排队回合。
+        drop(handle);
+        assert_eq!(rx1.await.expect("r1"), Err(RuntimeError::ActorClosed));
+        assert_eq!(rx2.await.expect("r2"), Err(RuntimeError::ActorClosed));
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        assert_eq!(dropped.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+}
+
+#[tokio::test]
+async fn consecutive_queued_empty_inputs_do_not_recurse_and_run_finished_tracks_pending_ids() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    let s1 = Arc::new(Notify::new());
+    let r1 = Arc::new(Notify::new());
+    backend.push_scripts([
+        FakeStepScript::text("t1").with_barriers(Arc::clone(&s1), Arc::clone(&r1)),
+        FakeStepScript::text("valid-final"),
+    ]);
+    let tools = Arc::new(FakeToolRunner::new());
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-empty-drain".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    )
+    .with_max_pending_turns(300);
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    let h1 = handle.clone();
+    let t1 = tokio::spawn(async move { h1.submit_turn(TurnRequest::new("first")).await });
+    s1.notified().await;
+
+    let mut empty_futs = Vec::new();
+    for _ in 0..200 {
+        let he = handle.clone();
+        empty_futs.push(tokio::spawn(async move {
+            he.submit_turn(TurnRequest::new("   ")).await
+        }));
+    }
+    while handle.snapshot().await.expect("snap").pending_turns < 200 {
+        tokio::task::yield_now().await;
+    }
+
+    let hv = handle.clone();
+    let tv = tokio::spawn(async move { hv.submit_turn(TurnRequest::new("valid")).await });
+    while handle.snapshot().await.expect("snap").pending_turns < 201 {
+        tokio::task::yield_now().await;
+    }
+
+    r1.notify_one();
+    let o1 = t1.await.expect("j1").expect("o1 ok");
+    let finished_pending = o1
+        .events
+        .iter()
+        .find_map(|ev| match ev {
+            PersistentEvent::RunFinished {
+                pending_input_ids, ..
+            } => Some(pending_input_ids.clone()),
+            _ => None,
+        })
+        .expect("RunFinished event");
+    assert_eq!(finished_pending.len(), 201);
+
+    for f in empty_futs {
+        assert_eq!(f.await.expect("je"), Err(RuntimeError::EmptyTurnInput));
+    }
+    let ov = tv.await.expect("jv").expect("valid turn ok");
+    assert_eq!(ov.assistant_text, "valid-final");
+}
+
+#[tokio::test]
+async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_path = default_capability_downgrades_path(tmp.path());
+    std::fs::create_dir_all(store_path.parent().expect("parent")).expect("mkdir");
+    std::fs::write(&store_path, b"{corrupted json!!!").expect("write corrupt");
+
+    let store: Arc<dyn CapabilityDowngradeStore> =
+        Arc::new(FileCapabilityDowngradeStore::new(&store_path));
+    let clock: Arc<dyn Clock> = Arc::new(ManualClock::new(1_700_000_000_000));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([FakeStepScript::text("t1"), FakeStepScript::text("t2")]);
+    let tools = Arc::new(FakeToolRunner::new());
+
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-warn".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    )
+    .with_downgrade_store(store, "v1", clock);
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
+    assert!(o1.warnings.iter().any(|w| matches!(
+        w,
+        EphemeralNotification::ServerWarning { code, .. }
+            if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
+    )));
+
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    assert!(!o2.warnings.iter().any(|w| matches!(
+        w,
+        EphemeralNotification::ServerWarning { code, .. }
+            if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
+    )));
+}
+
+#[tokio::test]
+async fn squash_policy_and_slump_shadow_consult_contract() {
+    let squash_caps = harness_runtime::RuntimeBackend::capabilities(&FakeBackend::default());
+    let dec = evaluate_idle_squash_policy(&IdleSquashContext {
+        features: HarnessFeatures::default(),
+        capabilities: squash_caps,
+        has_tx_start_checkpoint: false,
+        applied_file_changes: 0,
+        explicit_squash_requested: true,
+        preflight_status: None,
+    });
+    assert!(matches!(
+        dec,
+        SquashDecision::Skip {
+            reason: SquashSkipReason::NoTxStartCheckpoint,
+            ..
+        }
+    ));
+
+    let backend_fail = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend_fail.push_script(FakeStepScript::error(ProviderError::Transport {
+        message: "net down".into(),
+        retryable: true,
+    }));
+    let tools_fail = Arc::new(FakeToolRunner::new());
+    let handle_fail = spawn_actor(Tier::Low, HarnessFeatures::default(), backend_fail, tools_fail);
+    let failed_outcome = handle_fail
+        .submit_turn(TurnRequest::new("err"))
+        .await
+        .expect("failed turn outcome");
+    assert_eq!(failed_outcome.status, RunStatus::Failed);
+    assert!(matches!(
+        failed_outcome.squash_decision,
+        SquashDecision::Skip {
+            reason: SquashSkipReason::TurnNotSucceeded,
+            rejection: None,
+            ..
+        }
+    ));
+    assert!(!failed_outcome
+        .rejections
+        .iter()
+        .any(|r| r.code == RejectionCode::ReadonlyTxNoAutoSquash));
+
+    let backend_shadow = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend_shadow.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("s1".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("s2".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::text("resolved after shadow slump"),
+    ]);
+    let tools_shadow = Arc::new(FakeToolRunner::new());
+    let fail = || ToolExecResult {
+        output: "fail".into(),
+        is_error: true,
+        applied_file_changes: 0,
+        tracked_op_succeeded: false,
+        squash_requested: false,
+        preflight_status: None,
+        slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+    };
+    tools_shadow.push_results([fail(), fail()]);
+
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-slump-shadow".into()),
+        HarnessFeatures {
+            enable_anti_slump: true,
+            ..Default::default()
+        },
+        test_router_config(Tier::Low),
+    )
+    .with_estimated_window_tokens(50_000);
+    let handle_shadow =
+        SessionActorHandle::spawn(cfg, backend_shadow, tools_shadow).expect("spawn");
+    let outcome_shadow = handle_shadow
+        .submit_turn(TurnRequest::new("slump shadow"))
+        .await
+        .expect("ok");
+    assert_eq!(outcome_shadow.slump_escalations.len(), 1);
+    assert_eq!(outcome_shadow.override_outcomes.len(), 1);
+    assert_eq!(
+        outcome_shadow.override_outcomes[0].routing_mode,
+        RoutingMode::ShadowConsultAndInject
+    );
 }
