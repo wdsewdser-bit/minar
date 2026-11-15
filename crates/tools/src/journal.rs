@@ -1,20 +1,26 @@
 //! 两阶段 BLAKE3 快照日志与外部修改防覆盖回滚（W04）。
 //! Two-phase BLAKE3 snapshot journal and external-modification-safe rollback (W04).
 
-use std::collections::HashSet;
+use std::collections::HashMap;
+use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use harness_store::{CreateSessionRequest, RecordFileChangeRequest, Store};
+use harness_store::{
+    AppendEventRequest, CreateSessionRequest, IdempotentCommand, RecordFileChangeRequest, Store,
+};
 use harness_types::{
-    BlobRef, ChangeId, DeviceId, DeviceScope, EventId, RejectionCode, SessionId, Tier, WorkspaceId,
+    BlobRef, ChangeId, CommandId, DeviceId, DeviceScope, EventId, RejectionCode, SessionId,
+    StreamId, Tier, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::files::{atomic_remove_file, atomic_write_bytes, compute_blake3, WorkspacePath};
-use crate::preflight::PreflightStatus;
+use crate::files::{
+    atomic_remove_file, atomic_write_bytes, compute_blake3, is_reparse_or_symlink, WorkspacePath,
+};
+use crate::preflight::{PreflightOutcome, PreflightStatus};
 use crate::ToolsError;
 
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -72,6 +78,7 @@ impl ChangePhase {
 pub struct SessionContext {
     pub workspace_id: WorkspaceId,
     pub session_id: SessionId,
+    pub device_id: Option<DeviceId>,
 }
 
 /// 单条文件快照日志记录 / Single journaled file change record.
@@ -133,17 +140,34 @@ impl ChangeJournal {
             session_ctx: Some(SessionContext {
                 workspace_id,
                 session_id,
+                device_id: None,
             }),
             entries: Vec::new(),
         }
     }
 
-    /// 绑定已存在的 workspace/session，使每次 Applied/Restored 同步写入 file_change 表。
-    /// Attach an existing workspace/session so Applied/Restored entries mirror into file_change.
+    /// 绑定已存在的 workspace/session，使每次 Prepared/Applied/Uncertain/Restored 同步写入 file_change 表。
+    /// Attach an existing workspace/session so Prepared/Applied/Uncertain/Restored mirror into file_change.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
         self.session_ctx = Some(SessionContext {
             workspace_id,
             session_id,
+            device_id: None,
+        });
+    }
+
+    /// 绑定已存在的 workspace/session 与 device_id，同时支持预检事件持久化。
+    /// Attach workspace/session plus device_id so preflight events can also be appended idempotently.
+    pub fn attach_session_with_device(
+        &mut self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        device_id: DeviceId,
+    ) {
+        self.session_ctx = Some(SessionContext {
+            workspace_id,
+            session_id,
+            device_id: Some(device_id),
         });
     }
 
@@ -167,7 +191,7 @@ impl ChangeJournal {
         };
 
         self.store.register_device(
-            device_id,
+            device_id.clone(),
             "harness-tools",
             "native",
             format!("tools-tok-{seq}"),
@@ -191,7 +215,7 @@ impl ChangeJournal {
             command: None,
         })?;
 
-        self.attach_session(workspace_id.clone(), session_id.clone());
+        self.attach_session_with_device(workspace_id.clone(), session_id.clone(), device_id);
         Ok((workspace_id, session_id))
     }
 
@@ -210,8 +234,10 @@ impl ChangeJournal {
         Ok(self.store.get_blob(blake3_hash)?)
     }
 
-    /// 第一阶段：写入工作区磁盘前，先将写前内容通过 harness-store 持久化为 BLAKE3 快照。
-    /// Phase 1: Persist pre-write content as a BLAKE3 blob in harness-store before touching workspace disk.
+    /// 第一阶段：写入工作区磁盘前，先将写前内容通过 harness-store 持久化为 BLAKE3 快照，
+    /// 若已绑定会话，同时落一条 phase = 'prepared' 的 file_change 审计记录。
+    /// Phase 1: Persist pre-write BLAKE3 blob in harness-store and record file_change phase='prepared'
+    /// (when session attached) before touching workspace disk.
     pub fn prepare_change(
         &mut self,
         batch_id: Option<u64>,
@@ -225,6 +251,27 @@ impl ChangeJournal {
         };
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
         let change_id = ChangeId::new(format!("chg-{seq}"));
+
+        if let Some(ctx) = &self.session_ctx {
+            let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            self.store.record_file_change(RecordFileChangeRequest {
+                change_id: ChangeId::new(format!("{}-prepared", change_id.as_str())),
+                workspace_id: ctx.workspace_id.clone(),
+                session_id: ctx.session_id.clone(),
+                call_id: None,
+                source_checkpoint_id: None,
+                path_display: wp.display.clone(),
+                path_key: wp.key.clone(),
+                operation: operation.as_str().to_owned(),
+                before_bytes: before_bytes.map(|b| b.to_vec()),
+                after_bytes: None,
+                unified_diff: String::new(),
+                phase: ChangePhase::Prepared.as_str().to_owned(),
+                event_id: EventId::new(format!("ev-fc-prep-{ev_seq}")),
+                at_ms: now_unix_ms(),
+            })?;
+        }
+
         self.entries.push(JournalEntry {
             change_id,
             batch_id,
@@ -241,47 +288,49 @@ impl ChangeJournal {
         Ok(self.entries.len() - 1)
     }
 
-    /// 第二阶段：工作区写盘成功后记录写后 BLAKE3 与内存 diff，并可选同步进 SQLite file_change。
-    /// Phase 2: After disk write succeeds, store post-write BLAKE3 + unified diff and optionally mirror to file_change.
-    pub fn commit_change(
+    /// 写盘成功后立即在内存中标记 Applied 与 after_blob（无失败路径，确保后续 store 报错也能触发回滚）。
+    /// Immediately mark entry Applied in memory after disk write succeeds (infallible so batch rollback never misses it).
+    pub fn mark_applied_in_memory(
         &mut self,
+        entry_idx: usize,
+        after_blob: BlobRef,
+        unified_diff: String,
+    ) {
+        if let Some(entry) = self.entries.get_mut(entry_idx) {
+            entry.after_blob = Some(after_blob);
+            entry.unified_diff = unified_diff;
+            entry.phase = ChangePhase::Applied;
+        }
+    }
+
+    /// 将已落盘的 Applied 变更持久化进 harness-store（blob 与 file_change 审计记录）。
+    /// Persist Applied blob and file_change audit record into harness-store.
+    pub fn persist_applied_in_store(
+        &self,
         entry_idx: usize,
         before_bytes: Option<&[u8]>,
         after_bytes: Option<&[u8]>,
-        unified_diff: String,
+        unified_diff: &str,
     ) -> Result<(), ToolsError> {
-        let after_blob = match after_bytes {
-            Some(bytes) => Some(self.store.put_blob(bytes, "application/octet-stream")?),
-            None => None,
-        };
-
-        let (change_id, path_display, path_key, operation) = {
-            let entry = &mut self.entries[entry_idx];
-            entry.after_blob = after_blob;
-            entry.unified_diff = unified_diff.clone();
-            entry.phase = ChangePhase::Applied;
-            (
-                entry.change_id.clone(),
-                entry.path_display.clone(),
-                entry.path_key.clone(),
-                entry.operation,
-            )
-        };
+        if let Some(bytes) = after_bytes {
+            self.store.put_blob(bytes, "application/octet-stream")?;
+        }
 
         if let Some(ctx) = &self.session_ctx {
+            let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             self.store.record_file_change(RecordFileChangeRequest {
-                change_id,
+                change_id: entry.change_id.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 session_id: ctx.session_id.clone(),
                 call_id: None,
                 source_checkpoint_id: None,
-                path_display,
-                path_key,
-                operation: operation.as_str().to_owned(),
+                path_display: entry.path_display.clone(),
+                path_key: entry.path_key.clone(),
+                operation: entry.operation.as_str().to_owned(),
                 before_bytes: before_bytes.map(|b| b.to_vec()),
                 after_bytes: after_bytes.map(|b| b.to_vec()),
-                unified_diff,
+                unified_diff: unified_diff.to_owned(),
                 phase: ChangePhase::Applied.as_str().to_owned(),
                 event_id: EventId::new(format!("ev-fc-{ev_seq}")),
                 at_ms: now_unix_ms(),
@@ -291,19 +340,125 @@ impl ChangeJournal {
         Ok(())
     }
 
-    /// 若写盘阶段失败，将日志项标为 uncertain / Mark entry uncertain if disk write fails.
+    /// 兼容旧调用的二阶段提交辅助方法：先标内存 Applied，再持久化到 store。
+    /// Two-step helper: mark Applied in memory first, then persist to harness-store.
+    pub fn commit_change(
+        &mut self,
+        entry_idx: usize,
+        before_bytes: Option<&[u8]>,
+        after_bytes: Option<&[u8]>,
+        unified_diff: String,
+    ) -> Result<(), ToolsError> {
+        if let Some(bytes) = after_bytes {
+            let after_blob = BlobRef::from_bytes(bytes, "application/octet-stream");
+            self.mark_applied_in_memory(entry_idx, after_blob, unified_diff.clone());
+        } else if let Some(entry) = self.entries.get_mut(entry_idx) {
+            entry.unified_diff = unified_diff.clone();
+            entry.phase = ChangePhase::Applied;
+        }
+        self.persist_applied_in_store(entry_idx, before_bytes, after_bytes, &unified_diff)
+    }
+
+    /// 若写盘阶段失败，将内存与 SQLite 审计记录同时标为 uncertain（尽最大努力落盘）。
+    /// Mark entry uncertain both in memory and in SQLite file_change (best-effort) on disk write failure.
     pub fn mark_uncertain(&mut self, entry_idx: usize) {
-        if let Some(entry) = self.entries.get_mut(entry_idx) {
-            entry.phase = ChangePhase::Uncertain;
+        let Some(entry) = self.entries.get_mut(entry_idx) else {
+            return;
+        };
+        entry.phase = ChangePhase::Uncertain;
+        let cloned = entry.clone();
+
+        if let Some(ctx) = &self.session_ctx {
+            let before_bytes = cloned
+                .before_blob
+                .as_ref()
+                .and_then(|b| self.store.get_blob(&b.blake3).ok().flatten());
+            let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let _ = self.store.record_file_change(RecordFileChangeRequest {
+                change_id: ChangeId::new(format!("{}-uncertain-{seq}", cloned.change_id.as_str())),
+                workspace_id: ctx.workspace_id.clone(),
+                session_id: ctx.session_id.clone(),
+                call_id: None,
+                source_checkpoint_id: None,
+                path_display: cloned.path_display,
+                path_key: cloned.path_key,
+                operation: cloned.operation.as_str().to_owned(),
+                before_bytes,
+                after_bytes: None,
+                unified_diff: String::new(),
+                phase: ChangePhase::Uncertain.as_str().to_owned(),
+                event_id: EventId::new(format!("ev-fc-uncertain-{seq}")),
+                at_ms: now_unix_ms(),
+            });
         }
     }
 
-    /// 更新指定日志索引的预检状态 / Update preflight status for a set of journal entries.
-    pub fn set_preflight_status(&mut self, indices: &[usize], status: PreflightStatus) {
+    /// 更新指定日志索引的预检状态；若绑定了会话上下文，同时追加一条 file.preflight 持久化事件。
+    /// Update preflight status in memory and append a persistent file.preflight event when session is attached.
+    pub fn set_preflight_status(
+        &mut self,
+        batch_id: u64,
+        indices: &[usize],
+        outcome: &PreflightOutcome,
+    ) {
         for &idx in indices {
             if let Some(entry) = self.entries.get_mut(idx) {
-                entry.preflight_status = status;
+                entry.preflight_status = outcome.status;
             }
+        }
+        if let Some(ctx) = &self.session_ctx {
+            let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now_ms = now_unix_ms();
+            let device_id = match &ctx.device_id {
+                Some(id) => id.clone(),
+                None => {
+                    let fallback = DeviceId::new(format!("tools-preflight-dev-{seq}"));
+                    if self
+                        .store
+                        .register_device(
+                            fallback.clone(),
+                            "harness-tools",
+                            "native",
+                            format!("tools-pf-tok-{seq}"),
+                            &[DeviceScope::Send],
+                            now_ms,
+                        )
+                        .is_err()
+                    {
+                        return;
+                    }
+                    fallback
+                }
+            };
+            let payload_json = json!({
+                "batch_id": batch_id,
+                "status": outcome.status.as_str(),
+                "tier1_status": outcome.tier1_status.as_str(),
+                "tier2_status": outcome.tier2_status.as_str(),
+                "allow_squash": outcome.allow_squash,
+                "diagnostics": outcome.diagnostics,
+            });
+            let (params_hash, _) = compute_blake3(payload_json.to_string().as_bytes());
+            let _ = self.store.append_event_idempotent(
+                IdempotentCommand {
+                    device_id,
+                    command_id: CommandId::new(format!("cmd-preflight-{batch_id}-{seq}")),
+                    method: "file.preflight".to_owned(),
+                    params_hash,
+                    expected_seq: None,
+                    created_at_ms: now_ms,
+                },
+                AppendEventRequest {
+                    event_id: EventId::new(format!("ev-preflight-{batch_id}-{seq}")),
+                    stream_id: StreamId::new(ctx.session_id.as_str()),
+                    event_type: "file.preflight".to_owned(),
+                    event_version: 1,
+                    at_ms: now_ms,
+                    operation_id: None,
+                    run_id: None,
+                    payload_json,
+                },
+            );
         }
     }
 
@@ -330,64 +485,112 @@ impl ChangeJournal {
         self.rollback_entries(&indices)
     }
 
-    /// 按逆序回滚指定日志索引列表：
-    /// 1) 校验磁盘当前内容是否等于写后 after_blake3，不等则拒绝覆盖并记录 RESTORE_EXTERNAL_MODIFIED 冲突；
-    /// 2) 从 harness-store 取回写前快照字节（校验 BLAKE3 一致），原样恢复磁盘文件。
+    /// 按 path_key 聚合并逆序回滚指定日志索引列表：
+    /// 1) 同文件同批多次变更只校验最后一次的 after_blake3，并一步直接恢复到第一次变更前的 before_blob；
+    /// 2) 若磁盘文件被替换为目录/符号链接/无法读取或哈希不匹配，均记为 RESTORE_EXTERNAL_MODIFIED 并继续恢复其余无冲突文件。
     ///
-    /// Roll back entries in reverse chronological order:
-    /// 1) Verify disk bytes match after_blake3; if externally modified, refuse to overwrite and record conflict;
-    /// 2) Fetch pre-write snapshot bytes from harness-store (verifying BLAKE3) and restore disk verbatim.
+    /// Aggregate by path_key and roll back entries in reverse order:
+    /// 1) For multiple edits to one file, verify disk against the last after_blake3 and restore directly to the first before_blob;
+    /// 2) If disk target became a dir/symlink/unreadable or hash differs, record RESTORE_EXTERNAL_MODIFIED and continue restoring others.
     pub fn rollback_entries(&mut self, indices: &[usize]) -> Result<RollbackReport, ToolsError> {
-        let mut restored_paths = Vec::new();
-        let mut conflicts = Vec::new();
-        let mut conflicted_keys: HashSet<String> = HashSet::new();
+        // 按首次在逆序遍历中出现的顺序聚合同路径条目（确保顺序确定且每路径只恢复一次）。
+        // Group applied indices by path_key in reverse encounter order (oldest -> newest within each group).
+        let mut group_order: Vec<String> = Vec::new();
+        let mut groups: HashMap<String, Vec<usize>> = HashMap::new();
 
         for &idx in indices.iter().rev() {
-            let Some(entry) = self.entries.get(idx).cloned() else {
+            let Some(entry) = self.entries.get(idx) else {
                 continue;
             };
             if entry.phase != ChangePhase::Applied {
                 continue;
             }
-
-            // 同一文件在同批次中若后序步骤已被外部修改，前序回滚也必须跳过，避免覆盖用户外部修改。
-            // If a later change on the same path hit an external modification conflict, skip earlier steps too.
-            if conflicted_keys.contains(&entry.path_key) {
-                conflicts.push(RollbackConflict {
-                    code: RejectionCode::RestoreExternalModified,
-                    change_id: entry.change_id.clone(),
-                    path_display: entry.path_display.clone(),
-                    expected_after_blake3: entry.after_blob.as_ref().map(|b| b.blake3.clone()),
-                    actual_disk_blake3: None,
-                    reason: "skipped earlier step on path already marked externally modified".to_owned(),
-                });
-                continue;
+            if !groups.contains_key(&entry.path_key) {
+                group_order.push(entry.path_key.clone());
             }
+            groups.entry(entry.path_key.clone()).or_default().push(idx);
+        }
 
-            let actual_disk_bytes = if entry.abs_path.exists() {
-                Some(std::fs::read(&entry.abs_path)?)
-            } else {
-                None
+        let mut restored_paths = Vec::new();
+        let mut conflicts = Vec::new();
+
+        for key in group_order {
+            let mut idxs = groups.remove(&key).unwrap_or_default();
+            // 转为时间正序：[oldest, ..., newest] / Sort chronologically: [oldest, ..., newest].
+            idxs.reverse();
+            let first = self.entries[idxs[0]].clone();
+            let last = self.entries[*idxs.last().unwrap()].clone();
+            let expected_after_blake3 = last.after_blob.as_ref().map(|b| b.blake3.clone());
+
+            // 使用 symlink_metadata 检查目标，防止被替换为目录或符号链接时中止整个回滚。
+            // Inspect via symlink_metadata so dir/symlink/permission anomalies become conflicts instead of aborting.
+            let disk_state: Result<Option<(Vec<u8>, String)>, String> =
+                match fs::symlink_metadata(&last.abs_path) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink(&meta) {
+                            Err("target on disk was replaced by a symlink/reparse point".to_owned())
+                        } else if meta.is_dir() {
+                            Err("target on disk was replaced by a directory".to_owned())
+                        } else if !meta.is_file() {
+                            Err("target on disk is not a regular file".to_owned())
+                        } else {
+                            match fs::read(&last.abs_path) {
+                                Ok(bytes) => {
+                                    let (hash, _) = compute_blake3(&bytes);
+                                    Ok(Some((bytes, hash)))
+                                }
+                                Err(err) => Err(format!("failed to read target on disk: {err}")),
+                            }
+                        }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(err) => Err(format!("failed to stat target on disk: {err}")),
+                };
+
+            let actual_disk_bytes = match disk_state {
+                Ok(Some((bytes, hash))) => {
+                    if Some(hash.as_str()) != expected_after_blake3.as_deref() {
+                        conflicts.push(RollbackConflict {
+                            code: RejectionCode::RestoreExternalModified,
+                            change_id: last.change_id.clone(),
+                            path_display: last.path_display.clone(),
+                            expected_after_blake3,
+                            actual_disk_blake3: Some(hash),
+                            reason: "RESTORE_EXTERNAL_MODIFIED: target file on disk no longer matches after_blake3".to_owned(),
+                        });
+                        continue;
+                    }
+                    Some(bytes)
+                }
+                Ok(None) => {
+                    if expected_after_blake3.is_some() {
+                        conflicts.push(RollbackConflict {
+                            code: RejectionCode::RestoreExternalModified,
+                            change_id: last.change_id.clone(),
+                            path_display: last.path_display.clone(),
+                            expected_after_blake3,
+                            actual_disk_blake3: None,
+                            reason: "RESTORE_EXTERNAL_MODIFIED: target file was deleted externally"
+                                .to_owned(),
+                        });
+                        continue;
+                    }
+                    None
+                }
+                Err(reason) => {
+                    conflicts.push(RollbackConflict {
+                        code: RejectionCode::RestoreExternalModified,
+                        change_id: last.change_id.clone(),
+                        path_display: last.path_display.clone(),
+                        expected_after_blake3,
+                        actual_disk_blake3: None,
+                        reason: format!("RESTORE_EXTERNAL_MODIFIED: {reason}"),
+                    });
+                    continue;
+                }
             };
-            let actual_disk_blake3 = actual_disk_bytes
-                .as_ref()
-                .map(|b| compute_blake3(b).0);
-            let expected_after_blake3 = entry.after_blob.as_ref().map(|b| b.blake3.clone());
 
-            if actual_disk_blake3 != expected_after_blake3 {
-                conflicted_keys.insert(entry.path_key.clone());
-                conflicts.push(RollbackConflict {
-                    code: RejectionCode::RestoreExternalModified,
-                    change_id: entry.change_id.clone(),
-                    path_display: entry.path_display.clone(),
-                    expected_after_blake3,
-                    actual_disk_blake3,
-                    reason: "RESTORE_EXTERNAL_MODIFIED: target file on disk no longer matches after_blake3".to_owned(),
-                });
-                continue;
-            }
-
-            let restored_before_bytes = match &entry.before_blob {
+            let restored_before_bytes = match &first.before_blob {
                 Some(before_ref) => {
                     let bytes = self
                         .store
@@ -405,34 +608,36 @@ impl ChangeJournal {
                             before_ref.blake3, actual_hash
                         )));
                     }
-                    atomic_write_bytes(&entry.abs_path, &bytes)?;
+                    atomic_write_bytes(&first.abs_path, &bytes)?;
                     Some(bytes)
                 }
                 None => {
-                    atomic_remove_file(&entry.abs_path)?;
+                    atomic_remove_file(&first.abs_path)?;
                     None
                 }
             };
 
-            if let Some(entry_mut) = self.entries.get_mut(idx) {
-                entry_mut.phase = ChangePhase::Restored;
+            for idx in idxs {
+                if let Some(entry_mut) = self.entries.get_mut(idx) {
+                    entry_mut.phase = ChangePhase::Restored;
+                }
             }
-            restored_paths.push(entry.path_display.clone());
+            restored_paths.push(last.path_display.clone());
 
             if let Some(ctx) = &self.session_ctx {
                 let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-                let restore_op = match entry.before_blob {
+                let restore_op = match first.before_blob {
                     Some(_) => ChangeOperation::Replace,
                     None => ChangeOperation::Delete,
                 };
                 self.store.record_file_change(RecordFileChangeRequest {
-                    change_id: ChangeId::new(format!("{}-restore-{seq}", entry.change_id.as_str())),
+                    change_id: ChangeId::new(format!("{}-restore-{seq}", last.change_id.as_str())),
                     workspace_id: ctx.workspace_id.clone(),
                     session_id: ctx.session_id.clone(),
                     call_id: None,
                     source_checkpoint_id: None,
-                    path_display: entry.path_display.clone(),
-                    path_key: entry.path_key.clone(),
+                    path_display: last.path_display.clone(),
+                    path_key: last.path_key.clone(),
                     operation: restore_op.as_str().to_owned(),
                     before_bytes: actual_disk_bytes,
                     after_bytes: restored_before_bytes,

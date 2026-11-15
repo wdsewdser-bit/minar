@@ -24,7 +24,8 @@ pub use journal::{
 };
 pub use preflight::{
     run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, TierCheckResult, TouchedFile,
+    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
 };
 
 /// 工具层统一错误类型 / Unified error type for harness-tools.

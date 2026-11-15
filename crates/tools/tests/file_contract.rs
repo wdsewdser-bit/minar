@@ -10,10 +10,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use harness_store::{Store, StoreConfig};
+use harness_tools::files::atomic_write_bytes_cas;
 use harness_tools::{
-    compute_blake3, BatchOptions, ChangeOperation, EditHunk, GrepOptions, PreflightChecker,
-    PreflightDiagnostic, PreflightStatus, ReadOptions, TierCheckResult, ToolGateway, ToolsError,
-    TouchedFile, WriteOptions,
+    compute_blake3, run_preflight_gate, BatchOptions, ChangeOperation, ChangePhase,
+    DefaultPreflightChecker, EditHunk, GrepOptions, PreflightChecker, PreflightDiagnostic,
+    PreflightStatus, ReadOptions, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    TierCheckResult, ToolGateway, ToolsError, TouchedFile, UnavailableSyntaxToolRunner,
+    WriteOptions,
 };
 use harness_types::{HarnessFeatures, RejectionCode, RevertMode};
 use serde_json::json;
@@ -167,7 +170,9 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
         "src/lib.rs",
         b"pub fn alpha() {}\npub fn beta_item() {}\n// tail\n",
     );
+    fx.seed_file(".gitignore", b"src/gitignored.rs\n");
     fx.seed_file("src/nested/mod.rs", b"pub fn gamma_item() {}\n");
+    fx.seed_file("src/gitignored.rs", b"pub fn ignored_by_gitignore_item() {}\n");
     fx.seed_file("target/generated.rs", b"pub fn ignored_target() {}\n");
     fx.seed_file("src/binary.bin", b"pub fn fake_bin\0\xff\xfe");
 
@@ -845,4 +850,628 @@ fn path_escape_and_workspace_locked_are_rejected() {
         locked_err.rejection_code(),
         Some(RejectionCode::WorkspaceLocked)
     );
+}
+
+#[test]
+fn preflight_tier1_skip_on_uncertainty_never_false_positives_and_supports_injectable_tool_runner() {
+    struct MockToolRunner {
+        fail_ext: &'static str,
+    }
+    impl SyntaxToolRunner for MockToolRunner {
+        fn check_syntax(&self, ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+            if ext_lower == self.fail_ext {
+                SyntaxToolOutcome::Failed {
+                    line: Some(3),
+                    message: "mock native syntax error".to_owned(),
+                }
+            } else if matches!(ext_lower, "rs" | "js" | "ts") {
+                SyntaxToolOutcome::Passed
+            } else {
+                SyntaxToolOutcome::Unavailable
+            }
+        }
+    }
+
+    let fx = TestFixture::new();
+
+    // 三个历史误报回归夹具（无论原生工具还是保守词法兜底，一律不得判 Failed）：
+    // Three required non-false-positive regression fixtures (never Failed under either native tool or fallback):
+    // 1) pub fn get<'a>(&'a self) -> &'a str { "ok" }
+    // 2) const s = 'hello (world';
+    // 3) let s = r#"("#; (and fn wrapper for full Rust AST tool)
+    fx.seed_file(
+        "src/life_fixture.rs",
+        br#"pub struct Holder<'x>(&'x str);
+impl<'x> Holder<'x> {
+    pub fn get<'a>(&'a self) -> &'a str { "ok" }
+}
+"#,
+    );
+    fx.seed_file("src/js_single.js", b"const s = 'hello (world';
+");
+    fx.seed_file("src/raw_stmt.rs", br##"let s = r#"("#;"##);
+    fx.seed_file("src/raw_fn.rs", br##"pub fn raw_fn() { let _s = r#"("#; }"##);
+    fx.seed_file("src/tpl.js", b"const tpl = `unclosed ( in template 1`;
+");
+    fx.seed_file("src/script.py", b"def bad_or_unknown(: pass
+");
+    fx.seed_file("src/app.ts", b"export const s: string = 'hello (world';
+");
+    fx.seed_file(
+        "src/bad_line.rs",
+        b"fn f() { let _s = \"abc\\\n\"; let _broken = [; }\n",
+    );
+
+    let tf = |rel: &str| TouchedFile {
+        path_display: rel.to_owned(),
+        abs_path: fx.workspace_root.join(rel),
+        operation: ChangeOperation::Replace,
+    };
+
+    // 1. 保守词法兜底（强制无外部工具）：生命周期、原始字符串、模板字符串、未知语言(.py/.ts)一律 Skipped 且允许折叠；
+    //    明确错误（如 fn 内真实未闭合 [ ）精确报错并定位行号。
+    let fallback_checker =
+        SyntaxPreflightChecker::with_runner(Arc::new(UnavailableSyntaxToolRunner));
+
+    for rel in [
+        "src/life_fixture.rs",
+        "src/raw_stmt.rs",
+        "src/raw_fn.rs",
+        "src/tpl.js",
+        "src/script.py",
+        "src/app.ts",
+    ] {
+        let out = run_preflight_gate(&fallback_checker, &fx.workspace_root, &[tf(rel)], false, Duration::from_secs(1));
+        assert_ne!(
+            out.tier1_status, PreflightStatus::Failed,
+            "{rel} must never fail Tier 1 conservatively: {:?}",
+            out.diagnostics
+        );
+        assert_eq!(
+            out.tier1_status, PreflightStatus::Skipped,
+            "{rel} should be skipped cleanly under fallback"
+        );
+        assert!(out.allow_squash);
+    }
+
+    let js_single_fallback = run_preflight_gate(
+        &fallback_checker,
+        &fx.workspace_root,
+        &[tf("src/js_single.js")],
+        false,
+        Duration::from_secs(1),
+    );
+    assert_ne!(js_single_fallback.tier1_status, PreflightStatus::Failed);
+    assert!(js_single_fallback.allow_squash);
+
+    let fallback_bad = run_preflight_gate(
+        &fallback_checker,
+        &fx.workspace_root,
+        &[tf("src/bad_line.rs")],
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(fallback_bad.tier1_status, PreflightStatus::Failed);
+    assert_eq!(fallback_bad.diagnostics[0].line, Some(2));
+
+    // 2. 默认预检器（优先调用 node/rustfmt，若机器无对应工具则自动降级且同样绝不误报 Failed）：
+    let default_checker = DefaultPreflightChecker;
+    for rel in ["src/life_fixture.rs", "src/js_single.js", "src/raw_fn.rs"] {
+        let out = run_preflight_gate(&default_checker, &fx.workspace_root, &[tf(rel)], false, Duration::from_secs(1));
+        assert_ne!(
+            out.tier1_status, PreflightStatus::Failed,
+            "default checker must not false-positive on {rel}: {:?}",
+            out.diagnostics
+        );
+        assert!(out.allow_squash);
+    }
+    let no_tool_lang = run_preflight_gate(
+        &default_checker,
+        &fx.workspace_root,
+        &[tf("src/script.py")],
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(no_tool_lang.tier1_status, PreflightStatus::Skipped);
+    assert!(no_tool_lang.allow_squash);
+
+    // 3. 可注入 SyntaxToolRunner trait 验证：mock 工具通过与报错无需真实外部命令。
+    let mocked_ok = SyntaxPreflightChecker::with_runner(Arc::new(MockToolRunner { fail_ext: "never" }));
+    let mock_ok_out = run_preflight_gate(
+        &mocked_ok,
+        &fx.workspace_root,
+        &[tf("src/app.ts")],
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(mock_ok_out.tier1_status, PreflightStatus::Passed);
+
+    let mocked_fail = SyntaxPreflightChecker::with_runner(Arc::new(MockToolRunner { fail_ext: "js" }));
+    let mock_fail_out = run_preflight_gate(
+        &mocked_fail,
+        &fx.workspace_root,
+        &[tf("src/js_single.js")],
+        false,
+        Duration::from_secs(1),
+    );
+    assert_eq!(mock_fail_out.tier1_status, PreflightStatus::Failed);
+    assert!(!mock_fail_out.allow_squash);
+    assert_eq!(mock_fail_out.diagnostics[0].line, Some(3));
+}
+
+#[test]
+fn grep_regex_avoids_exponential_backtracking_and_supports_class_escapes_and_bounds() {
+    let fx = TestFixture::new();
+    let redos_text = format!("{}c\nuser_1234 item=99 \t value\n", "a".repeat(32));
+    fx.seed_file("src/redos.txt", redos_text.as_bytes());
+
+    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    for pat in ["(a+)+b", "((a+)+)+b", "(a|a)+b"] {
+        let start = std::time::Instant::now();
+        let res = gw
+            .grep(pat, GrepOptions::default())
+            .expect("Thompson NFA regex must run without OOM/error");
+        let elapsed = start.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "pattern {pat} took too long: {elapsed:?}"
+        );
+        assert_eq!(res.matches.len(), 0);
+    }
+
+    let bounds = gw
+        .grep(r"[\d]{2,4}", GrepOptions::default())
+        .expect("character class escapes and bounded repeat");
+    assert_eq!(bounds.matches.len(), 1);
+    assert_eq!(bounds.matches[0].line, 2);
+
+    let lazy = gw
+        .grep(r"item=[\d]+?[\s]+value", GrepOptions::default())
+        .expect("character class whitespace and lazy quantifier");
+    assert_eq!(lazy.matches.len(), 1);
+    assert_eq!(lazy.matches[0].line, 2);
+}
+
+#[test]
+fn two_phase_journal_persists_prepared_uncertain_preflight_event_and_rolls_back_on_store_failure() {
+    // Part A + C: prepared phase persisted before disk write; post-write store failure triggers rollback.
+    let fx = TestFixture::new();
+    fx.seed_file("src/small.rs", b"orig");
+
+    let mut cfg = StoreConfig::new(&fx.store_root);
+    cfg.simulated_free_bytes = Some(0);
+    let store = Store::open(cfg).expect("open store with simulated full disk");
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::default());
+    let (_ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+    let big_content = "x".repeat(40_000);
+    let err = gw
+        .execute_batch(BatchOptions::default(), |g| {
+            g.write(
+                "src/small.rs",
+                &big_content,
+                WriteOptions {
+                    expected_rev: None,
+                    force: true,
+                },
+            )
+        })
+        .expect_err("post-write put_blob > 32KiB must fail with StorageFull");
+    assert!(
+        matches!(err, ToolsError::Store(_)),
+        "expected store error, got {err:?}"
+    );
+    // 写盘后持久化失败，execute_batch 错误路径借助落盘前入列的 batch.entry_indices 回滚工作区磁盘字节。
+    assert_eq!(fx.read_disk("src/small.rs"), b"orig");
+
+    let events = gw
+        .journal()
+        .store()
+        .list_events(sess_id.as_str(), 0, 100)
+        .expect("list events");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.event_id.as_str().starts_with("ev-fc-prep-")),
+        "expected persisted file.change event from prepared phase"
+    );
+
+    // Part B: 第二阶段写盘 I/O 失败（父路径为普通文件导致 create_dir_all/落盘失败）必须标 uncertain 并返回 OPERATION_UNCERTAIN。
+    let fx2 = TestFixture::new();
+    fx2.seed_file("src/blocking_file", b"regular file blocking child");
+    let mut gw2 = ToolGateway::new(
+        &fx2.workspace_root,
+        fx2.open_store(),
+        HarnessFeatures::default(),
+    );
+    let (_ws2, sess2) = gw2.bootstrap_session().expect("bootstrap session 2");
+
+    let unc_err = gw2
+        .write(
+            "src/blocking_file/child.rs",
+            "cannot write beneath a regular file",
+            WriteOptions::default(),
+        )
+        .expect_err("phase-2 disk write failure must return OPERATION_UNCERTAIN");
+    assert_eq!(
+        unc_err.rejection_code(),
+        Some(RejectionCode::OperationUncertain)
+    );
+    assert!(
+        gw2.journal()
+            .entries()
+            .iter()
+            .any(|e| e.phase == ChangePhase::Uncertain && e.path_display == "src/blocking_file/child.rs"),
+        "journal must mark failed disk write as Uncertain"
+    );
+    let events2 = gw2
+        .journal()
+        .store()
+        .list_events(sess2.as_str(), 0, 100)
+        .expect("list events 2");
+    assert!(events2
+        .iter()
+        .any(|e| e.event_id.as_str().starts_with("ev-fc-uncertain-")));
+
+    // Part D: 批次提交后 store event 流中包含 file.preflight 持久化记录。
+    fx2.seed_file("src/ok.rs", b"pub fn a() {}\n");
+    gw2.begin_batch(BatchOptions::default())
+        .expect("begin batch");
+    gw2.write(
+        "src/ok.rs",
+        "pub fn b() {}\n",
+        WriteOptions {
+            force: true,
+            ..WriteOptions::default()
+        },
+    )
+    .expect("write ok");
+    let _rep = gw2.commit_batch().expect("commit batch");
+    let events_after = gw2
+        .journal()
+        .store()
+        .list_events(sess2.as_str(), 0, 100)
+        .expect("list events after commit");
+    let pf_ev = events_after
+        .iter()
+        .find(|e| e.event_type == "file.preflight")
+        .expect("expected persisted file.preflight event");
+    assert_eq!(pf_ev.payload_json["status"], "passed");
+}
+
+fn create_dir_link_or_junction(link: &Path, target: &Path) -> Result<(), String> {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).map_err(|e| e.to_string())
+    }
+    #[cfg(windows)]
+    {
+        match std::os::windows::fs::symlink_dir(target, link) {
+            Ok(()) => Ok(()),
+            Err(_) => {
+                let status = std::process::Command::new("cmd")
+                    .args([
+                        "/C",
+                        "mklink",
+                        "/J",
+                        &link.to_string_lossy(),
+                        &target.to_string_lossy(),
+                    ])
+                    .output()
+                    .map_err(|e| e.to_string())?;
+                if status.status.success() {
+                    Ok(())
+                } else {
+                    Err(String::from_utf8_lossy(&status.stderr).into_owned())
+                }
+            }
+        }
+    }
+}
+
+#[test]
+fn symlink_and_junction_are_skipped_by_grep_and_checked_against_workspace_root() {
+    let fx = TestFixture::new();
+    let outside_dir = fx._tmp.path().join("outside_secret");
+    fs::create_dir_all(&outside_dir).expect("create outside dir");
+    fs::write(outside_dir.join("secret.txt"), b"token = TOP_SECRET\n").expect("write secret");
+
+    fx.seed_file("inside_target/real.rs", b"pub fn marker_inside() {}\n");
+
+    let gone_dir = fx._tmp.path().join("outside_gone");
+    fs::create_dir_all(&gone_dir).expect("create gone dir");
+
+    let link_out = fx.workspace_root.join("link_out");
+    let link_in = fx.workspace_root.join("link_in");
+    let link_dangling = fx.workspace_root.join("link_dangling");
+
+    create_dir_link_or_junction(&link_out, &outside_dir).expect("create outside link/junction");
+    create_dir_link_or_junction(&link_in, &fx.workspace_root.join("inside_target"))
+        .expect("create inside link/junction");
+    create_dir_link_or_junction(&link_dangling, &gone_dir).expect("create dangling link/junction");
+    fs::remove_dir(&gone_dir).expect("remove gone_dir to make link dangling");
+
+    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    // 1. grep 不得跟随软链/junction 泄露外部内容，也不得重复遍历区内软链。
+    let grep_res = gw
+        .grep("TOP_SECRET|marker_inside", GrepOptions::default())
+        .expect("grep with links");
+    assert_eq!(grep_res.matches.len(), 1);
+    assert_eq!(grep_res.matches[0].path, "inside_target/real.rs");
+
+    // 2. 读取逃出工作区的链接与悬挂外部链接必须被 PathEscape 拒绝。
+    let err_out = gw
+        .read("link_out/secret.txt", ReadOptions::default())
+        .expect_err("outside link read must escape");
+    assert!(matches!(err_out, ToolsError::PathEscape { .. }));
+
+    let err_dangling = gw
+        .read("link_dangling/anything.txt", ReadOptions::default())
+        .expect_err("dangling outside link must escape");
+    assert!(matches!(err_dangling, ToolsError::PathEscape { .. }));
+
+    // 3. 工作区内合法链接路径在读写时归一化到真实目标路径。
+    let read_in = gw
+        .read("link_in/real.rs", ReadOptions::default())
+        .expect("read through inside link succeeds");
+    assert_eq!(read_in.path, "inside_target/real.rs");
+}
+
+#[test]
+fn windows_verbatim_prefix_and_case_consistent_path_resolution() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/SubDir/ModFile.rs", b"pub fn v() -> i32 { 7 }\n");
+
+    #[cfg(windows)]
+    let gw_root = {
+        let canon = fs::canonicalize(&fx.workspace_root).expect("canon");
+        let s = canon.to_string_lossy();
+        if s.starts_with(r"\\?\") {
+            canon
+        } else {
+            PathBuf::from(format!(r"\\?\{s}"))
+        }
+    };
+    #[cfg(not(windows))]
+    let gw_root = fx.workspace_root.clone();
+
+    let gw = ToolGateway::new(&gw_root, fx.open_store(), HarnessFeatures::default());
+    let read_res = gw
+        .read("src/SubDir/ModFile.rs", ReadOptions::default())
+        .expect("verbatim root prefix must not cause PathEscape");
+    assert_eq!(read_res.path, "src/SubDir/ModFile.rs");
+}
+
+#[test]
+fn readonly_batch_without_squash_reports_readonly_tx_no_auto_squash() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/lib.rs", b"pub fn keep() {}\n");
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let _b1 = gw
+        .begin_batch(BatchOptions::default())
+        .expect("begin readonly batch");
+    let _r = gw
+        .read("src/lib.rs", ReadOptions::default())
+        .expect("read during batch");
+    let rep1 = gw.commit_batch().expect("commit readonly batch");
+    assert!(!rep1.squash_allowed);
+    assert_eq!(
+        rep1.rejection_code,
+        Some(RejectionCode::ReadonlyTxNoAutoSquash)
+    );
+
+    let _b2 = gw
+        .begin_batch(BatchOptions {
+            squash_transaction: true,
+            ..BatchOptions::default()
+        })
+        .expect("begin explicit squash batch");
+    let rep2 = gw.commit_batch().expect("commit squash batch");
+    assert!(rep2.squash_allowed);
+    assert_eq!(rep2.rejection_code, None);
+}
+
+#[test]
+fn glob_star_respects_directory_boundaries_and_expands_multiple_braces() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/a.rs", b"pub fn ghit() {}\n");
+    fx.seed_file("src/b.ts", b"export function ghit() {}\n");
+    fx.seed_file("src/nested/deep/a.rs", b"pub fn ghit() {}\n");
+    fx.seed_file("tests/helper.rs", b"pub fn ghit() {}\n");
+    fx.seed_file("test_top.rs", b"pub fn ghit() {}\n");
+
+    let gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    let single_star = gw
+        .grep(
+            "ghit",
+            GrepOptions {
+                glob: Some("src/*.rs".to_owned()),
+                ..GrepOptions::default()
+            },
+        )
+        .expect("src/*.rs grep");
+    let paths: Vec<_> = single_star.matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(paths, vec!["src/a.rs"]);
+
+    let q_mark = gw
+        .grep(
+            "ghit",
+            GrepOptions {
+                glob: Some("src?a.rs".to_owned()),
+                ..GrepOptions::default()
+            },
+        )
+        .expect("src?a.rs grep");
+    assert!(q_mark.matches.is_empty(), "? must never match /");
+
+    let no_slash = gw
+        .grep(
+            "ghit",
+            GrepOptions {
+                glob: Some("test*.rs".to_owned()),
+                ..GrepOptions::default()
+            },
+        )
+        .expect("test*.rs grep");
+    let no_slash_paths: Vec<_> = no_slash.matches.iter().map(|m| m.path.as_str()).collect();
+    assert_eq!(no_slash_paths, vec!["test_top.rs"]);
+
+    let multi_brace = gw
+        .grep(
+            "ghit",
+            GrepOptions {
+                glob: Some("src/{a,b}.{rs,ts}".to_owned()),
+                ..GrepOptions::default()
+            },
+        )
+        .expect("multi brace grep");
+    let mut brace_paths: Vec<_> = multi_brace
+        .matches
+        .iter()
+        .map(|m| m.path.as_str())
+        .collect();
+    brace_paths.sort();
+    assert_eq!(brace_paths, vec!["src/a.rs", "src/b.ts"]);
+}
+
+#[test]
+fn rollback_aggregates_multi_edits_per_file_and_survives_external_dir_replacement() {
+    let fx = TestFixture::new();
+    let v0 = b"pub fn ver() -> i32 { 0 }\n";
+    let d0 = b"pub fn doomed() -> i32 { 0 }\n";
+    fx.seed_file("src/multi.rs", v0);
+    fx.seed_file("src/doomed.rs", d0);
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let b = gw
+        .begin_batch(BatchOptions::default())
+        .expect("begin batch");
+
+    gw.write(
+        "src/multi.rs",
+        "pub fn ver() -> i32 { 1 }\n",
+        WriteOptions {
+            force: true,
+            ..WriteOptions::default()
+        },
+    )
+    .expect("edit 1");
+    gw.write(
+        "src/multi.rs",
+        "pub fn ver() -> i32 { 2 }\n",
+        WriteOptions {
+            force: true,
+            ..WriteOptions::default()
+        },
+    )
+    .expect("edit 2");
+    gw.write(
+        "src/doomed.rs",
+        "pub fn doomed() -> i32 { 1 }\n",
+        WriteOptions {
+            force: true,
+            ..WriteOptions::default()
+        },
+    )
+    .expect("edit doomed");
+
+    let rep = gw.commit_batch().expect("commit batch");
+    assert_eq!(rep.batch_id, b);
+
+    // 外部删除 src/doomed.rs 并改放一个同名目录 / External user replaces src/doomed.rs with a directory.
+    let doomed_abs = fx.workspace_root.join("src/doomed.rs");
+    fs::remove_file(&doomed_abs).expect("remove doomed file");
+    fs::create_dir_all(&doomed_abs).expect("replace doomed file with dir");
+
+    let rb = gw
+        .rollback_committed_batch(b)
+        .expect("rollback continues past dir replacement conflict");
+    assert!(!rb.all_restored);
+    assert_eq!(rb.restored_paths, vec!["src/multi.rs".to_owned()]);
+    assert_eq!(rb.conflicts.len(), 1);
+    assert_eq!(rb.conflicts[0].code, RejectionCode::RestoreExternalModified);
+    assert_eq!(rb.conflicts[0].path_display, "src/doomed.rs");
+    assert_eq!(fx.read_disk("src/multi.rs"), v0);
+    assert!(doomed_abs.is_dir());
+}
+
+#[test]
+fn shortened_file_rejection_slices_stay_clamped_and_valid() {
+    let fx = TestFixture::new();
+    fx.seed_file(
+        "src/shrink.rs",
+        b"l1\nl2\nl3\nl4\nl5\nl6\nl7\nl8\nl9\nl10\n",
+    );
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let r = gw
+        .read("src/shrink.rs", ReadOptions::default())
+        .expect("read original 10 lines");
+
+    // 外部将文件缩短为 2 行 / Shorten file on disk to 2 lines.
+    fx.seed_file("src/shrink.rs", b"only1\nonly2\n");
+
+    let stale_err = gw
+        .edit(
+            "src/shrink.rs",
+            vec![EditHunk {
+                start: 8,
+                end: 10,
+                old_anchor: "l8".to_owned(),
+                new_text: "x".to_owned(),
+            }],
+            &r.rev_short,
+        )
+        .expect_err("stale revision must fail");
+    assert_eq!(stale_err.rejection_code(), Some(RejectionCode::StaleRevision));
+    let stale_detail = stale_err.rejection_detail().expect("stale detail");
+    let st_start = stale_detail["slice"]["start_line"].as_u64().unwrap();
+    let st_end = stale_detail["slice"]["end_line"].as_u64().unwrap();
+    assert!(
+        st_start <= st_end
+            && !stale_detail["slice"]["numbered_lines"]
+                .as_str()
+                .unwrap()
+                .is_empty()
+    );
+
+    let fresh = gw
+        .read("src/shrink.rs", ReadOptions::default())
+        .expect("read shortened file");
+    let anchor_err = gw
+        .edit(
+            "src/shrink.rs",
+            vec![EditHunk {
+                start: 8,
+                end: 10,
+                old_anchor: "only1".to_owned(),
+                new_text: "x".to_owned(),
+            }],
+            &fresh.rev_short,
+        )
+        .expect_err("out of range line on shortened file must fail");
+    assert_eq!(anchor_err.rejection_code(), Some(RejectionCode::AnchorMismatch));
+    let anc_detail = anchor_err.rejection_detail().expect("anchor detail");
+    let ctx_slice = anc_detail["context_slice"].as_str().unwrap();
+    assert!(ctx_slice.contains("1: only1") && ctx_slice.contains("2: only2"));
+}
+
+#[test]
+fn atomic_write_bytes_cas_blocks_pre_rename_external_write() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/cas.txt", b"v1");
+    let (v1_hash, _) = compute_blake3(b"v1");
+    let abs = fx.workspace_root.join("src/cas.txt");
+
+    // 模拟在 prepare 与 rename 之间外部进程抢先修改文件 / Simulate concurrent external write before rename.
+    fx.seed_file("src/cas.txt", b"v2");
+    let cas_err = atomic_write_bytes_cas(&abs, Some(&v1_hash), false, b"v3")
+        .expect_err("pre-rename CAS mismatch must reject");
+    assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
+    assert_eq!(fx.read_disk("src/cas.txt"), b"v2");
 }

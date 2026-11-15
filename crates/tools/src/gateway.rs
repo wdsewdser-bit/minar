@@ -7,12 +7,12 @@ use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use harness_store::Store;
-use harness_types::{HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
+use harness_types::{BlobRef, HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::files::{
-    atomic_write_bytes, grep_workspace, prepare_edit, prepare_write, read_file, EditHunk,
+    atomic_write_bytes_cas, grep_workspace, prepare_edit, prepare_write, read_file, EditHunk,
     GrepOptions, GrepResult, ReadOptions, ReadResult, WriteOptions,
 };
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
@@ -82,11 +82,11 @@ pub struct BatchReport {
     pub changes: Vec<FileMutationResult>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub preflight: Option<PreflightOutcome>,
-    /// 是否允许后续 Rewind-Squash 折叠（预检失败时为 false；通过、超时 skipped 或未启用时为 true）。
-    /// Whether Rewind-Squash is allowed (false on preflight failure; true on pass, timeout skipped, or disabled).
+    /// 是否允许后续 Rewind-Squash 折叠（预检失败或未请求折叠的纯只读事务为 false；通过、超时 skipped 或未启用时为 true）。
+    /// Whether Rewind-Squash is allowed (false on preflight failure or readonly tx without squash_transaction=true).
     pub squash_allowed: bool,
-    /// 预检真实报错时置为 Some(RejectionCode::PreflightFailedNoSquash)，文件写入保留不回滚。
-    /// Set to Some(PreflightFailedNoSquash) when preflight fails; writes remain on disk.
+    /// 预检真实报错时置为 PREFLIGHT_FAILED_NO_SQUASH；只读无写入且未请求折叠时置为 READONLY_TX_NO_AUTO_SQUASH。
+    /// Deterministic code: PREFLIGHT_FAILED_NO_SQUASH on preflight error, or READONLY_TX_NO_AUTO_SQUASH on readonly tx.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rejection_code: Option<RejectionCode>,
     /// 预检报错行列表（供下一轮模型直接阅读修复）/ Preflight error lines attached to the result.
@@ -218,8 +218,8 @@ impl ToolGateway {
         grep_workspace(&self.workspace_root, pattern, opts)
     }
 
-    /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> 写盘 -> similar 内存 diff）与乐观并发校验。
-    /// h.edit: two-phase write (pre-write BLAKE3 snapshot to journal -> disk write -> similar diff) + CAS check.
+    /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> CAS 写盘 -> 标内存 Applied -> 持久化）与乐观并发校验。
+    /// h.edit: two-phase write (pre-write BLAKE3 snapshot -> CAS disk write -> mark Applied -> persist) + CAS check.
     pub fn edit(
         &mut self,
         path: &str,
@@ -236,10 +236,11 @@ impl ToolGateway {
         })?;
 
         let prepared = prepare_edit(&self.workspace_root, path, edits, expected_rev)?;
+        let after_blob_ref = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
         let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
 
-        // 第一阶段：先持久化写前 BLAKE3 快照到 harness-store。
-        // Phase 1: Persist pre-write BLAKE3 snapshot in harness-store before modifying disk.
+        // 第一阶段：写盘前先持久化写前 BLAKE3 快照与 phase='prepared' 审计记录。
+        // Phase 1: Persist pre-write BLAKE3 snapshot & phase='prepared' before modifying disk.
         let entry_idx = self.journal.prepare_change(
             batch_id,
             &prepared.wp,
@@ -248,18 +249,46 @@ impl ToolGateway {
         )?;
         let change_id = self.journal.entries()[entry_idx].change_id.to_string();
 
-        // 第二阶段：原子写入工作区文件并提交写后摘要与内存 Diff。
-        // Phase 2: Atomically write workspace file, then record post-write digest & unified diff.
-        if let Err(err) = atomic_write_bytes(&prepared.wp.abs, &prepared.after_bytes) {
-            self.journal.mark_uncertain(entry_idx);
-            return Err(err);
+        // 写盘前先登记进 active_batch，确保即便后续 store 报错也能被批次自动回滚。
+        // Register entry_idx in active_batch before disk write so post-write store failures still roll back.
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
         }
-        self.journal.commit_change(
+
+        // 第二阶段：带 rename 前置 CAS 校验的原子写入；若 I/O 失败标为 uncertain 并返回 OPERATION_UNCERTAIN。
+        // Phase 2: Atomic CAS write; on I/O failure mark uncertain and reject with OPERATION_UNCERTAIN.
+        if let Err(err) = atomic_write_bytes_cas(
+            &prepared.wp.abs,
+            Some(&prepared.before_blake3),
+            false,
+            &prepared.after_bytes,
+        ) {
+            if err.rejection_code() == Some(RejectionCode::StaleRevision) {
+                if let Some(batch) = self.active_batch.as_mut() {
+                    batch.entry_indices.pop();
+                }
+                return Err(err);
+            }
+            self.journal.mark_uncertain(entry_idx);
+            return Err(ToolsError::rejected(
+                RejectionCode::OperationUncertain,
+                format!("disk write failed for {}: {err}", prepared.wp.display),
+                json!({
+                    "change_id": change_id,
+                    "path": prepared.wp.display,
+                    "before_blake3": prepared.before_blake3,
+                    "cause": err.to_string(),
+                }),
+            ));
+        }
+
+        // 写盘成功立即在内存标记 Applied（无失败路径），再持久化至 store。
+        // Immediately mark Applied in memory upon disk write success before store persistence.
+        self.journal.mark_applied_in_memory(
             entry_idx,
-            Some(&prepared.before_bytes),
-            Some(&prepared.after_bytes),
+            after_blob_ref,
             prepared.unified_diff.clone(),
-        )?;
+        );
 
         let result = FileMutationResult {
             change_id,
@@ -269,11 +298,10 @@ impl ToolGateway {
             before_blake3: Some(prepared.before_blake3),
             after_rev_short: prepared.after_rev_short,
             after_blake3: prepared.after_blake3,
-            unified_diff: prepared.unified_diff,
+            unified_diff: prepared.unified_diff.clone(),
         };
 
         if let Some(batch) = self.active_batch.as_mut() {
-            batch.entry_indices.push(entry_idx);
             batch.touched_files.push(TouchedFile {
                 path_display: prepared.wp.display,
                 abs_path: prepared.wp.abs,
@@ -282,11 +310,23 @@ impl ToolGateway {
             batch.changes.push(result.clone());
         }
 
+        if let Err(err) = self.journal.persist_applied_in_store(
+            entry_idx,
+            Some(&prepared.before_bytes),
+            Some(&prepared.after_bytes),
+            &prepared.unified_diff,
+        ) {
+            if self.active_batch.is_none() {
+                let _ = self.journal.rollback_entries(&[entry_idx]);
+            }
+            return Err(err);
+        }
+
         Ok(result)
     }
 
-    /// h.write：两阶段整文件写入/新建，带可选 expected_rev 与防盲覆盖保护。
-    /// h.write: two-phase full-file write/create with optional expected_rev CAS protection.
+    /// h.write：两阶段整文件写入/新建，带可选 expected_rev、防盲覆盖保护与 CAS 落盘。
+    /// h.write: two-phase full-file write/create with expected_rev CAS protection.
     pub fn write(
         &mut self,
         path: &str,
@@ -303,10 +343,11 @@ impl ToolGateway {
         })?;
 
         let prepared = prepare_write(&self.workspace_root, path, content, opts)?;
+        let after_blob_ref = BlobRef::from_bytes(&prepared.after_bytes, "application/octet-stream");
         let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
 
-        // 第一阶段：持久化写前快照（新建文件为 None）。
-        // Phase 1: Persist pre-write snapshot (None for newly created files).
+        // 第一阶段：持久化写前快照与 phase='prepared'。
+        // Phase 1: Persist pre-write snapshot and phase='prepared'.
         let entry_idx = self.journal.prepare_change(
             batch_id,
             &prepared.wp,
@@ -315,18 +356,42 @@ impl ToolGateway {
         )?;
         let change_id = self.journal.entries()[entry_idx].change_id.to_string();
 
-        // 第二阶段：原子写入工作区并记录写后状态与内存 Diff。
-        // Phase 2: Atomically write workspace file and record post-write state + unified diff.
-        if let Err(err) = atomic_write_bytes(&prepared.wp.abs, &prepared.after_bytes) {
-            self.journal.mark_uncertain(entry_idx);
-            return Err(err);
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
         }
-        self.journal.commit_change(
+
+        // 第二阶段：CAS 原子落盘，I/O 失败标 uncertain 并返回 OPERATION_UNCERTAIN。
+        // Phase 2: Atomic CAS disk write; on I/O error mark uncertain and reject with OPERATION_UNCERTAIN.
+        if let Err(err) = atomic_write_bytes_cas(
+            &prepared.wp.abs,
+            prepared.before_blake3.as_deref(),
+            prepared.force,
+            &prepared.after_bytes,
+        ) {
+            if err.rejection_code() == Some(RejectionCode::StaleRevision) {
+                if let Some(batch) = self.active_batch.as_mut() {
+                    batch.entry_indices.pop();
+                }
+                return Err(err);
+            }
+            self.journal.mark_uncertain(entry_idx);
+            return Err(ToolsError::rejected(
+                RejectionCode::OperationUncertain,
+                format!("disk write failed for {}: {err}", prepared.wp.display),
+                json!({
+                    "change_id": change_id,
+                    "path": prepared.wp.display,
+                    "before_blake3": prepared.before_blake3,
+                    "cause": err.to_string(),
+                }),
+            ));
+        }
+
+        self.journal.mark_applied_in_memory(
             entry_idx,
-            prepared.before_bytes.as_deref(),
-            Some(&prepared.after_bytes),
+            after_blob_ref,
             prepared.unified_diff.clone(),
-        )?;
+        );
 
         let result = FileMutationResult {
             change_id,
@@ -336,17 +401,28 @@ impl ToolGateway {
             before_blake3: prepared.before_blake3,
             after_rev_short: prepared.after_rev_short,
             after_blake3: prepared.after_blake3,
-            unified_diff: prepared.unified_diff,
+            unified_diff: prepared.unified_diff.clone(),
         };
 
         if let Some(batch) = self.active_batch.as_mut() {
-            batch.entry_indices.push(entry_idx);
             batch.touched_files.push(TouchedFile {
                 path_display: prepared.wp.display,
                 abs_path: prepared.wp.abs,
                 operation: prepared.operation,
             });
             batch.changes.push(result.clone());
+        }
+
+        if let Err(err) = self.journal.persist_applied_in_store(
+            entry_idx,
+            prepared.before_bytes.as_deref(),
+            Some(&prepared.after_bytes),
+            &prepared.unified_diff,
+        ) {
+            if self.active_batch.is_none() {
+                let _ = self.journal.rollback_entries(&[entry_idx]);
+            }
+            return Err(err);
         }
 
         Ok(result)
@@ -371,22 +447,47 @@ impl ToolGateway {
         Ok(batch_id)
     }
 
-    /// 提交当前批次：若 enable_silent_preflight 为 true，则整体运行双层静默预检（SPEC 1.8 & 4.4）：
-    /// - Passed / Skipped（超时）/ NotRun：保留写入，squash_allowed = true（放行 Rewind-Squash 折叠）；
-    /// - Failed（真实语法/编译错误）：**文件写入保留落地、不回滚**，journal 写前快照继续保留供将来显式撤销；
-    ///   返回值标明 rejection_code = PREFLIGHT_FAILED_NO_SQUASH、squash_allowed = false 并附带预检报错行。
+    /// 提交当前批次（SPEC 1.8 & 4.4）：
+    /// - 只读批次（touched_files 为空）且未显式传入 squash_transaction=true：
+    ///   返回 READONLY_TX_NO_AUTO_SQUASH 且 squash_allowed = false；
+    /// - 有文件写入且 enable_silent_preflight 为 true 时执行双层静默预检：
+    ///   - Passed / Skipped（超时）/ NotRun：写入保留，squash_allowed = true；
+    ///   - Failed（真实语法/编译错误）：**文件写入保留落地、不回滚**，journal 快照保留供将来显式撤销；
+    ///     返回 PREFLIGHT_FAILED_NO_SQUASH、squash_allowed = false 并附带预检报错行。
     ///
     /// Commit active batch (SPEC 1.8 & 4.4):
-    /// - Passed / Skipped (timeout) / NotRun: writes stay landed, squash_allowed = true;
-    /// - Failed (real syntax/compiler error): **writes remain landed on disk (no rollback)** while journal snapshots
-    ///   stay preserved for future explicit Rewind/undo; returns PREFLIGHT_FAILED_NO_SQUASH, squash_allowed = false,
-    ///   and attached diagnostic error lines.
+    /// - Readonly batch without squash_transaction=true -> READONLY_TX_NO_AUTO_SQUASH + squash_allowed=false;
+    /// - Mutating batch with enable_silent_preflight=true -> runs two-tier preflight:
+    ///   - Passed / Skipped (timeout) / NotRun -> writes stay landed, squash_allowed=true;
+    ///   - Failed -> writes stay landed (no rollback), snapshots preserved, returns PREFLIGHT_FAILED_NO_SQUASH,
+    ///     squash_allowed=false, and diagnostic error lines.
     pub fn commit_batch(&mut self) -> Result<BatchReport, ToolsError> {
         let batch = self.active_batch.take().ok_or_else(|| {
             ToolsError::InvalidArgument("no active batch to commit".to_owned())
         })?;
 
-        if !self.features.enable_silent_preflight || batch.touched_files.is_empty() {
+        if batch.touched_files.is_empty() {
+            if !batch.options.squash_transaction {
+                return Ok(BatchReport {
+                    batch_id: batch.batch_id,
+                    changes: batch.changes,
+                    preflight: None,
+                    squash_allowed: false,
+                    rejection_code: Some(RejectionCode::ReadonlyTxNoAutoSquash),
+                    diagnostics: Vec::new(),
+                });
+            }
+            return Ok(BatchReport {
+                batch_id: batch.batch_id,
+                changes: batch.changes,
+                preflight: None,
+                squash_allowed: true,
+                rejection_code: None,
+                diagnostics: Vec::new(),
+            });
+        }
+
+        if !self.features.enable_silent_preflight {
             return Ok(BatchReport {
                 batch_id: batch.batch_id,
                 changes: batch.changes,
@@ -409,7 +510,7 @@ impl ToolGateway {
             batch.options.tier2_timeout,
         );
         self.journal
-            .set_preflight_status(&batch.entry_indices, outcome.status);
+            .set_preflight_status(batch.batch_id, &batch.entry_indices, &outcome);
 
         if outcome.status == PreflightStatus::Failed {
             let diagnostics = outcome.diagnostics.clone();

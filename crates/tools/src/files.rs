@@ -7,6 +7,8 @@ use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use harness_types::RejectionCode;
+use ignore::WalkBuilder;
+use regex::Regex;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use similar::TextDiff;
@@ -16,6 +18,7 @@ use crate::ToolsError;
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_GLOB_EXPANSIONS: usize = 256;
 
 /// 规范化后的工作区受控路径 / Normalized path confined inside workspace root.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -33,8 +36,21 @@ pub fn compute_blake3(bytes: &[u8]) -> (String, String) {
     (full, short)
 }
 
-/// 将路径解析并限制在 workspace_root 之内，防止路径穿越与符号链接越界。
-/// Resolve a user path and confine it inside workspace_root against traversal and symlink escapes.
+/// 剥离 Windows "\\?\" Verbatim 前缀，保持跨形式绝对路径可比性。
+/// Strip Windows "\\?\" verbatim prefixes so canonical and standard paths compare uniformly.
+fn strip_verbatim_prefix(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = s.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
+}
+
+/// 将路径解析并限制在 workspace_root 之内，防止路径穿越、悬挂符号链接逃逸与 Windows Verbatim 误判。
+/// Resolve a user path inside workspace_root, guarding against traversal, dangling symlinks, and Windows verbatim prefixes.
 pub fn resolve_workspace_path(
     workspace_root: &Path,
     user_path: &str,
@@ -45,15 +61,15 @@ pub fn resolve_workspace_path(
         ));
     }
 
-    let root_canon = fs::canonicalize(workspace_root)?;
+    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
+    let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
     let candidate = Path::new(user_path);
 
-    let rel_parts = if candidate.is_absolute() {
-        let norm_candidate = normalize_lexical(candidate);
-        let norm_root = normalize_lexical(workspace_root);
-        if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &norm_root) {
+    let initial_rel = if candidate.is_absolute() {
+        let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
+        if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &root_canon) {
             rel
-        } else if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &root_canon) {
+        } else if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &root_lexical) {
             rel
         } else {
             return Err(ToolsError::PathEscape {
@@ -85,19 +101,87 @@ pub fn resolve_workspace_path(
         stack
     };
 
-    let mut abs = root_canon.clone();
-    for part in &rel_parts {
-        abs.push(part);
+    // 从 root_canon 逐组件推进，使用 symlink_metadata 检测实体与悬挂符号链接，防止逃出工作区；
+    // 若最终或中间组件是工作区内合法软链，将真实目标路径作为 abs 与 key 避免覆写软链与分裂 path_key。
+    // Walk component-by-component from root_canon using symlink_metadata to catch dangling symlinks
+    // and normalize in-workspace symlinks to their real target path.
+    let mut cur = root_canon.clone();
+    let mut chase_symlinks = true;
+    let mut symlink_hops = 0usize;
+
+    let mut queue: Vec<String> = initial_rel.into_iter().rev().collect();
+    while let Some(part) = queue.pop() {
+        cur.push(&part);
+        if !chase_symlinks {
+            continue;
+        }
+        match fs::symlink_metadata(&cur) {
+            Ok(meta) => {
+                if is_reparse_or_symlink(&meta) {
+                    symlink_hops += 1;
+                    if symlink_hops > 32 {
+                        return Err(ToolsError::PathEscape {
+                            path: user_path.to_owned(),
+                        });
+                    }
+                    match fs::canonicalize(&cur) {
+                        Ok(target_canon) => {
+                            let target_clean = strip_verbatim_prefix(&target_canon);
+                            if strip_prefix_case_aware(&target_clean, &root_canon).is_err() {
+                                return Err(ToolsError::PathEscape {
+                                    path: user_path.to_owned(),
+                                });
+                            }
+                            cur = target_clean;
+                        }
+                        Err(_) => {
+                            // 悬挂符号链接：读取链接目标并检验目标及最近已存在祖先均在 root_canon 内。
+                            // Dangling symlink: read link target and verify target + ancestor remain inside root_canon.
+                            let link_target = fs::read_link(&cur)?;
+                            let resolved = if link_target.is_absolute() {
+                                strip_verbatim_prefix(&normalize_lexical(&link_target))
+                            } else {
+                                let parent = cur.parent().unwrap_or(&root_canon);
+                                strip_verbatim_prefix(&normalize_lexical(&parent.join(&link_target)))
+                            };
+                            let rel_inside = strip_prefix_case_aware(&resolved, &root_canon)
+                                .map_err(|()| ToolsError::PathEscape {
+                                    path: user_path.to_owned(),
+                                })?;
+                            verify_existing_ancestor(&root_canon, &resolved, user_path)?;
+                            cur = root_canon.clone();
+                            for seg in rel_inside {
+                                cur.push(seg);
+                            }
+                            chase_symlinks = false;
+                        }
+                    }
+                } else {
+                    let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
+                    if strip_prefix_case_aware(&canon, &root_canon).is_err() {
+                        return Err(ToolsError::PathEscape {
+                            path: user_path.to_owned(),
+                        });
+                    }
+                    cur = canon;
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                chase_symlinks = false;
+            }
+            Err(err) => return Err(ToolsError::Io(err)),
+        }
     }
 
-    // 校验已存在的最近祖先路径不通过符号链接逃出 workspace_root。
-    // Verify the deepest existing ancestor does not symlink outside workspace_root.
-    verify_ancestor_inside_root(&root_canon, &abs, user_path)?;
+    let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
+        .map_err(|()| ToolsError::PathEscape {
+            path: user_path.to_owned(),
+        })?;
 
-    let display = if rel_parts.is_empty() {
+    let display = if final_rel.is_empty() {
         ".".to_owned()
     } else {
-        rel_parts.join("/")
+        final_rel.join("/")
     };
     let key = if cfg!(windows) {
         display.to_ascii_lowercase()
@@ -105,7 +189,48 @@ pub fn resolve_workspace_path(
         display.clone()
     };
 
-    Ok(WorkspacePath { abs, display, key })
+    Ok(WorkspacePath {
+        abs: cur,
+        display,
+        key,
+    })
+}
+
+pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return true;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
+        if (meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT) != 0 {
+            return true;
+        }
+    }
+    false
+}
+
+fn verify_existing_ancestor(
+    root_canon: &Path,
+    abs: &Path,
+    raw_user_path: &str,
+) -> Result<(), ToolsError> {
+    let mut probe = abs.to_path_buf();
+    while !probe.exists() {
+        if !probe.pop() {
+            break;
+        }
+    }
+    if probe.exists() {
+        let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
+        if strip_prefix_case_aware(&canon, root_canon).is_err() {
+            return Err(ToolsError::PathEscape {
+                path: raw_user_path.to_owned(),
+            });
+        }
+    }
+    Ok(())
 }
 
 fn normalize_lexical(path: &Path) -> PathBuf {
@@ -144,33 +269,13 @@ fn strip_prefix_case_aware(path: &Path, base: &Path) -> Result<Vec<String>, ()> 
     }
     let mut rel = Vec::new();
     for comp in &p_comps[b_comps.len()..] {
-        if let Component::Normal(s) = comp {
-            rel.push(s.to_string_lossy().into_owned());
+        match comp {
+            Component::Normal(s) => rel.push(s.to_string_lossy().into_owned()),
+            Component::CurDir => {}
+            _ => return Err(()),
         }
     }
     Ok(rel)
-}
-
-fn verify_ancestor_inside_root(
-    root_canon: &Path,
-    abs: &Path,
-    raw_user_path: &str,
-) -> Result<(), ToolsError> {
-    let mut probe = abs.to_path_buf();
-    while !probe.exists() {
-        if !probe.pop() {
-            break;
-        }
-    }
-    if probe.exists() {
-        let canon = fs::canonicalize(&probe)?;
-        if !canon.starts_with(root_canon) {
-            return Err(ToolsError::PathEscape {
-                path: raw_user_path.to_owned(),
-            });
-        }
-    }
-    Ok(())
 }
 
 /// h.read 调用参数 / Parameters for h.read.
@@ -392,7 +497,9 @@ pub fn grep_workspace(
             "grep pattern must be non-empty".to_owned(),
         ));
     }
-    let regex = SimpleRegex::compile(pattern)?;
+    let regex = Regex::new(pattern).map_err(|e| {
+        ToolsError::InvalidArgument(format!("invalid regex pattern '{pattern}': {e}"))
+    })?;
     let glob_pat = opts.glob.as_deref().map(parse_glob_pattern).transpose()?;
     let max_matches = opts.max_matches.unwrap_or(200).max(1);
 
@@ -406,7 +513,7 @@ pub fn grep_workspace(
         });
     }
 
-    let root_canon = fs::canonicalize(workspace_root)?;
+    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
     collect_files(&root_canon, &search_base.abs, &mut files)?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
@@ -420,10 +527,10 @@ pub fn grep_workspace(
                 continue;
             }
         }
-        let Ok(meta) = fs::metadata(&abs_path) else {
+        let Ok(meta) = fs::symlink_metadata(&abs_path) else {
             continue;
         };
-        if meta.len() > MAX_GREP_FILE_BYTES {
+        if is_reparse_or_symlink(&meta) || meta.len() > MAX_GREP_FILE_BYTES {
             continue;
         }
         let Ok(raw) = fs::read(&abs_path) else {
@@ -493,39 +600,86 @@ fn collect_files(
     dir_or_file: &Path,
     out: &mut Vec<(String, PathBuf)>,
 ) -> Result<(), ToolsError> {
-    if dir_or_file.is_file() {
-        let rel = dir_or_file
-            .strip_prefix(root_canon)
-            .unwrap_or(dir_or_file)
-            .to_string_lossy()
-            .replace('\\', "/");
-        out.push((rel, dir_or_file.to_path_buf()));
+    let Ok(meta) = fs::symlink_metadata(dir_or_file) else {
+        return Ok(());
+    };
+    if is_reparse_or_symlink(&meta) {
         return Ok(());
     }
-    if !dir_or_file.is_dir() {
+    let Ok(canon) = fs::canonicalize(dir_or_file) else {
+        return Ok(());
+    };
+    let clean_canon = strip_verbatim_prefix(&canon);
+    let Ok(rel_parts) = strip_prefix_case_aware(&clean_canon, root_canon) else {
+        return Ok(());
+    };
+    let rel_display = rel_parts.join("/");
+
+    if meta.is_file() {
+        out.push((rel_display, clean_canon));
         return Ok(());
     }
-    for entry in fs::read_dir(dir_or_file)? {
-        let entry = entry?;
-        let name = entry.file_name();
-        let name_str = name.to_string_lossy();
-        if matches!(
-            name_str.as_ref(),
-            ".git" | "target" | "node_modules" | ".venv"
-        ) {
+    if !meta.is_dir() {
+        return Ok(());
+    }
+
+    // 使用 ignore crate 遍历目录与 .gitignore 过滤，绝不跟随软链/Windows reparse point，并做 canonicalize 域校验。
+    // Walk directories via ignore crate (.gitignore honored, follow_links=false + reparse check + canonicalize check).
+    let mut builder = WalkBuilder::new(&clean_canon);
+    builder
+        .follow_links(false)
+        .hidden(false)
+        .require_git(false)
+        .git_ignore(true)
+        .git_global(false)
+        .git_exclude(true)
+        .ignore(true)
+        .parents(true)
+        .filter_entry(|entry| {
+            if entry.depth() == 0 {
+                return true;
+            }
+            if entry.path_is_symlink() {
+                return false;
+            }
+            let Ok(entry_meta) = fs::symlink_metadata(entry.path()) else {
+                return false;
+            };
+            if is_reparse_or_symlink(&entry_meta) {
+                return false;
+            }
+            if entry_meta.is_dir() {
+                if let Some(name) = entry.file_name().to_str() {
+                    if matches!(name, ".git" | "target" | "node_modules" | ".venv") {
+                        return false;
+                    }
+                }
+            }
+            true
+        });
+
+    for entry_res in builder.build() {
+        let Ok(entry) = entry_res else {
+            continue;
+        };
+        if !entry.file_type().is_some_and(|ft| ft.is_file()) {
             continue;
         }
         let path = entry.path();
-        if path.is_dir() {
-            collect_files(root_canon, &path, out)?;
-        } else if path.is_file() {
-            let rel = path
-                .strip_prefix(root_canon)
-                .unwrap_or(&path)
-                .to_string_lossy()
-                .replace('\\', "/");
-            out.push((rel, path));
+        let Ok(entry_meta) = fs::symlink_metadata(path) else {
+            continue;
+        };
+        if is_reparse_or_symlink(&entry_meta) || !entry_meta.is_file() {
+            continue;
         }
+        let Ok(file_canon) = fs::canonicalize(path) else {
+            continue;
+        };
+        let file_clean = strip_verbatim_prefix(&file_canon);
+        let Ok(parts) = strip_prefix_case_aware(&file_clean, root_canon) else {
+            continue;
+        };
+        out.push((parts.join("/"), file_clean));
     }
     Ok(())
 }
@@ -587,13 +741,13 @@ pub fn prepare_edit(
     // 乐观并发校验（SPEC 1.8 STALE_REVISION）：若不匹配则返回真实 rev_short 与最新 15 行切片。
     // Optimistic concurrency check (SPEC 1.8 STALE_REVISION): return actual rev_short + 15-line slice.
     if expected_rev != before_rev_short && expected_rev != before_blake3 {
-        let focus = edits[0].start.max(1);
-        let slice_start = focus.saturating_sub(7).max(1);
-        let slice_end = (slice_start + 14).min(total_lines.max(1));
-        let numbered = if total_lines == 0 {
-            String::new()
+        let (slice_start, slice_end, numbered) = if total_lines == 0 {
+            (0, 0, String::new())
         } else {
-            format_numbered_slice(&lines, slice_start, slice_end)
+            let focus = edits[0].start.clamp(1, total_lines);
+            let s_end = (focus + 7).min(total_lines);
+            let s_start = s_end.saturating_sub(14).max(1);
+            (s_start, s_end, format_numbered_slice(&lines, s_start, s_end))
         };
         return Err(ToolsError::rejected(
             RejectionCode::StaleRevision,
@@ -632,11 +786,12 @@ pub fn prepare_edit(
     let mut replacements: Vec<(usize, usize, String)> = Vec::with_capacity(indexed_edits.len());
     for (_, hunk) in &indexed_edits {
         if hunk.start == 0 || hunk.end < hunk.start || hunk.end > total_lines {
-            let ctx_start = hunk.start.max(1).saturating_sub(3).max(1);
-            let ctx_end = (hunk.end + 3).min(total_lines.max(1));
             let numbered = if total_lines == 0 {
                 String::new()
             } else {
+                let clamped_start = hunk.start.clamp(1, total_lines);
+                let ctx_start = clamped_start.saturating_sub(3).max(1);
+                let ctx_end = hunk.end.max(clamped_start).saturating_add(3).min(total_lines);
                 format_numbered_slice(&lines, ctx_start, ctx_end)
             };
             return Err(ToolsError::rejected(
@@ -730,6 +885,7 @@ pub struct WriteOptions {
 pub struct PreparedWrite {
     pub wp: WorkspacePath,
     pub operation: ChangeOperation,
+    pub force: bool,
     pub before_bytes: Option<Vec<u8>>,
     pub before_rev_short: Option<String>,
     pub before_blake3: Option<String>,
@@ -851,6 +1007,7 @@ pub fn prepare_write(
     Ok(PreparedWrite {
         wp,
         operation,
+        force: opts.force,
         before_bytes,
         before_rev_short,
         before_blake3,
@@ -873,6 +1030,26 @@ pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> Stri
 /// 原子写入磁盘文件（同目录临时文件 + flush/sync + rename）。
 /// Atomically write bytes to disk via sibling temp file + flush/sync + rename.
 pub fn atomic_write_bytes(abs_path: &Path, bytes: &[u8]) -> Result<(), ToolsError> {
+    atomic_write_bytes_inner(abs_path, None, true, bytes)
+}
+
+/// 带 rename 前置 CAS 校验的原子写入：收窄 prepare_change 与落盘之间的 TOCTOU 竞态窗口。
+/// Atomic write with pre-rename CAS re-check to close the TOCTOU window after SQLite prepare I/O.
+pub fn atomic_write_bytes_cas(
+    abs_path: &Path,
+    expected_before_blake3: Option<&str>,
+    force: bool,
+    bytes: &[u8],
+) -> Result<(), ToolsError> {
+    atomic_write_bytes_inner(abs_path, expected_before_blake3, force, bytes)
+}
+
+fn atomic_write_bytes_inner(
+    abs_path: &Path,
+    expected_before_blake3: Option<&str>,
+    force: bool,
+    bytes: &[u8],
+) -> Result<(), ToolsError> {
     let parent = abs_path.parent().ok_or_else(|| {
         ToolsError::InvalidArgument(format!("path {} has no parent directory", abs_path.display()))
     })?;
@@ -895,6 +1072,67 @@ pub fn atomic_write_bytes(abs_path: &Path, bytes: &[u8]) -> Result<(), ToolsErro
         f.flush()?;
         f.sync_all()?;
         drop(f);
+
+        // 在 rename 前最后一刻复核目标文件未在 prepare I/O 窗口期间被外部进程篡改。
+        // Re-verify target BLAKE3 immediately before rename to guard against external writes during prepare I/O.
+        if !force {
+            match expected_before_blake3 {
+                Some(exp) => {
+                    let meta = fs::symlink_metadata(abs_path).map_err(|_| {
+                        ToolsError::rejected(
+                            RejectionCode::StaleRevision,
+                            format!(
+                                "target {} disappeared before atomic rename",
+                                abs_path.display()
+                            ),
+                            json!({ "path": abs_path.display().to_string(), "expected_blake3": exp }),
+                        )
+                    })?;
+                    if !meta.is_file() {
+                        return Err(ToolsError::rejected(
+                            RejectionCode::StaleRevision,
+                            format!(
+                                "target {} is no longer a regular file before rename",
+                                abs_path.display()
+                            ),
+                            json!({ "path": abs_path.display().to_string(), "expected_blake3": exp }),
+                        ));
+                    }
+                    let disk = fs::read(abs_path)?;
+                    let (disk_full, disk_short) = compute_blake3(&disk);
+                    if disk_full != exp {
+                        return Err(ToolsError::rejected(
+                            RejectionCode::StaleRevision,
+                            format!(
+                                "external modification detected before rename on {}: expected {}, found {}",
+                                abs_path.display(),
+                                &exp[..8.min(exp.len())],
+                                disk_short
+                            ),
+                            json!({
+                                "path": abs_path.display().to_string(),
+                                "expected_blake3": exp,
+                                "actual_rev_short": disk_short,
+                                "actual_blake3": disk_full,
+                            }),
+                        ));
+                    }
+                }
+                None => {
+                    if fs::symlink_metadata(abs_path).is_ok() {
+                        return Err(ToolsError::rejected(
+                            RejectionCode::StaleRevision,
+                            format!(
+                                "target {} was created externally before atomic rename",
+                                abs_path.display()
+                            ),
+                            json!({ "path": abs_path.display().to_string() }),
+                        ));
+                    }
+                }
+            }
+        }
+
         fs::rename(&tmp_path, abs_path)?;
         Ok(())
     })();
@@ -939,338 +1177,8 @@ fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String
         .join("\n")
 }
 
-// --- 轻量自包含正则与 Glob 引擎（避免引入额外重依赖）/ Lightweight self-contained regex & glob engine ---
-
-#[derive(Clone, Debug)]
-enum Atom {
-    Literal(char),
-    Any,
-    Digit,
-    NonDigit,
-    Word,
-    NonWord,
-    Space,
-    NonSpace,
-    Class { negated: bool, ranges: Vec<(char, char)> },
-    Group(SimpleRegex),
-}
-
-#[derive(Clone, Debug)]
-enum Quant {
-    One,
-    ZeroOrOne,
-    ZeroOrMore,
-    OneOrMore,
-}
-
-#[derive(Clone, Debug)]
-struct Piece {
-    atom: Atom,
-    quant: Quant,
-}
-
-#[derive(Clone, Debug)]
-struct Branch {
-    anchor_start: bool,
-    anchor_end: bool,
-    pieces: Vec<Piece>,
-}
-
-#[derive(Clone, Debug)]
-struct SimpleRegex {
-    branches: Vec<Branch>,
-}
-
-impl SimpleRegex {
-    fn compile(pattern: &str) -> Result<Self, ToolsError> {
-        let chars: Vec<char> = pattern.chars().collect();
-        let (re, pos) = Self::parse_expr(&chars, 0, false)?;
-        if pos != chars.len() {
-            return Err(ToolsError::InvalidArgument(format!(
-                "unexpected ')' in regex pattern at position {pos}"
-            )));
-        }
-        Ok(re)
-    }
-
-    fn parse_expr(chars: &[char], mut pos: usize, in_group: bool) -> Result<(Self, usize), ToolsError> {
-        let mut branches = Vec::new();
-        loop {
-            let (branch, next_pos) = Self::parse_branch(chars, pos, in_group)?;
-            branches.push(branch);
-            pos = next_pos;
-            if pos < chars.len() && chars[pos] == '|' {
-                pos += 1;
-                continue;
-            }
-            break;
-        }
-        Ok((Self { branches }, pos))
-    }
-
-    fn parse_branch(
-        chars: &[char],
-        mut pos: usize,
-        in_group: bool,
-    ) -> Result<(Branch, usize), ToolsError> {
-        let mut anchor_start = false;
-        let mut anchor_end = false;
-        let mut pieces = Vec::new();
-
-        if pos < chars.len() && chars[pos] == '^' {
-            anchor_start = true;
-            pos += 1;
-        }
-
-        while pos < chars.len() {
-            let c = chars[pos];
-            if c == '|' || (in_group && c == ')') {
-                break;
-            }
-            if c == '$' && (pos + 1 == chars.len() || chars[pos + 1] == '|' || (in_group && chars[pos + 1] == ')')) {
-                anchor_end = true;
-                pos += 1;
-                break;
-            }
-
-            let (atom, next_pos) = match c {
-                '.' => (Atom::Any, pos + 1),
-                '[' => Self::parse_class(chars, pos + 1)?,
-                '(' => {
-                    let (sub, p) = Self::parse_expr(chars, pos + 1, true)?;
-                    if p >= chars.len() || chars[p] != ')' {
-                        return Err(ToolsError::InvalidArgument(
-                            "unclosed '(' in regex pattern".to_owned(),
-                        ));
-                    }
-                    (Atom::Group(sub), p + 1)
-                }
-                '\\' => {
-                    if pos + 1 >= chars.len() {
-                        return Err(ToolsError::InvalidArgument(
-                            "trailing '\\' in regex pattern".to_owned(),
-                        ));
-                    }
-                    let esc = chars[pos + 1];
-                    let atom = match esc {
-                        'd' => Atom::Digit,
-                        'D' => Atom::NonDigit,
-                        'w' => Atom::Word,
-                        'W' => Atom::NonWord,
-                        's' => Atom::Space,
-                        'S' => Atom::NonSpace,
-                        'n' => Atom::Literal('\n'),
-                        't' => Atom::Literal('\t'),
-                        'r' => Atom::Literal('\r'),
-                        other => Atom::Literal(other),
-                    };
-                    (atom, pos + 2)
-                }
-                '*' | '+' | '?' => {
-                    return Err(ToolsError::InvalidArgument(format!(
-                        "unexpected quantifier '{c}' in regex pattern"
-                    )));
-                }
-                other => (Atom::Literal(other), pos + 1),
-            };
-            pos = next_pos;
-
-            let quant = if pos < chars.len() {
-                match chars[pos] {
-                    '?' => {
-                        pos += 1;
-                        Quant::ZeroOrOne
-                    }
-                    '*' => {
-                        pos += 1;
-                        Quant::ZeroOrMore
-                    }
-                    '+' => {
-                        pos += 1;
-                        Quant::OneOrMore
-                    }
-                    _ => Quant::One,
-                }
-            } else {
-                Quant::One
-            };
-            pieces.push(Piece { atom, quant });
-        }
-
-        Ok((
-            Branch {
-                anchor_start,
-                anchor_end,
-                pieces,
-            },
-            pos,
-        ))
-    }
-
-    fn parse_class(chars: &[char], mut pos: usize) -> Result<(Atom, usize), ToolsError> {
-        let mut negated = false;
-        if pos < chars.len() && chars[pos] == '^' {
-            negated = true;
-            pos += 1;
-        }
-        let mut ranges = Vec::new();
-        let mut first = true;
-        while pos < chars.len() {
-            if chars[pos] == ']' && !first {
-                return Ok((Atom::Class { negated, ranges }, pos + 1));
-            }
-            first = false;
-            let start_c = if chars[pos] == '\\' && pos + 1 < chars.len() {
-                pos += 2;
-                chars[pos - 1]
-            } else {
-                pos += 1;
-                chars[pos - 1]
-            };
-            if pos + 1 < chars.len() && chars[pos] == '-' && chars[pos + 1] != ']' {
-                pos += 1;
-                let end_c = if chars[pos] == '\\' && pos + 1 < chars.len() {
-                    pos += 2;
-                    chars[pos - 1]
-                } else {
-                    pos += 1;
-                    chars[pos - 1]
-                };
-                ranges.push((start_c, end_c));
-            } else {
-                ranges.push((start_c, start_c));
-            }
-        }
-        Err(ToolsError::InvalidArgument(
-            "unclosed '[' in regex pattern".to_owned(),
-        ))
-    }
-
-    fn is_match(&self, text: &str) -> bool {
-        let chars: Vec<char> = text.chars().collect();
-        self.branches.iter().any(|b| b.is_match(&chars))
-    }
-
-    fn match_at(&self, chars: &[char], pos: usize) -> Vec<usize> {
-        let mut results = Vec::new();
-        for b in &self.branches {
-            b.match_at(chars, pos, &mut results);
-        }
-        results
-    }
-}
-
-impl Branch {
-    fn is_match(&self, chars: &[char]) -> bool {
-        let starts: Box<dyn Iterator<Item = usize>> = if self.anchor_start {
-            Box::new(std::iter::once(0))
-        } else {
-            Box::new(0..=chars.len())
-        };
-        for start in starts {
-            let mut ends = Vec::new();
-            self.match_pieces(chars, start, 0, &mut ends);
-            if ends.iter().any(|&end| !self.anchor_end || end == chars.len()) {
-                return true;
-            }
-        }
-        false
-    }
-
-    fn match_at(&self, chars: &[char], pos: usize, out: &mut Vec<usize>) {
-        if self.anchor_start && pos != 0 {
-            return;
-        }
-        let mut ends = Vec::new();
-        self.match_pieces(chars, pos, 0, &mut ends);
-        for end in ends {
-            if !self.anchor_end || end == chars.len() {
-                out.push(end);
-            }
-        }
-    }
-
-    fn match_pieces(&self, chars: &[char], pos: usize, piece_idx: usize, out: &mut Vec<usize>) {
-        if piece_idx == self.pieces.len() {
-            out.push(pos);
-            return;
-        }
-        let piece = &self.pieces[piece_idx];
-        match piece.quant {
-            Quant::One => {
-                for next in piece.atom.match_once(chars, pos) {
-                    self.match_pieces(chars, next, piece_idx + 1, out);
-                }
-            }
-            Quant::ZeroOrOne => {
-                for next in piece.atom.match_once(chars, pos) {
-                    self.match_pieces(chars, next, piece_idx + 1, out);
-                }
-                self.match_pieces(chars, pos, piece_idx + 1, out);
-            }
-            Quant::ZeroOrMore => {
-                self.match_rep(chars, pos, piece_idx, out, 0);
-            }
-            Quant::OneOrMore => {
-                for next in piece.atom.match_once(chars, pos) {
-                    self.match_rep(chars, next, piece_idx, out, 0);
-                }
-            }
-        }
-    }
-
-    fn match_rep(
-        &self,
-        chars: &[char],
-        pos: usize,
-        piece_idx: usize,
-        out: &mut Vec<usize>,
-        depth: usize,
-    ) {
-        if depth > chars.len() + 1 {
-            return;
-        }
-        let piece = &self.pieces[piece_idx];
-        for next in piece.atom.match_once(chars, pos) {
-            if next > pos {
-                self.match_rep(chars, next, piece_idx, out, depth + 1);
-            }
-        }
-        self.match_pieces(chars, pos, piece_idx + 1, out);
-    }
-}
-
-impl Atom {
-    fn match_once(&self, chars: &[char], pos: usize) -> Vec<usize> {
-        if let Self::Group(sub) = self {
-            return sub.match_at(chars, pos);
-        }
-        if pos >= chars.len() {
-            return Vec::new();
-        }
-        let c = chars[pos];
-        let matched = match self {
-            Self::Literal(target) => c == *target,
-            Self::Any => c != '\n',
-            Self::Digit => c.is_ascii_digit(),
-            Self::NonDigit => !c.is_ascii_digit(),
-            Self::Word => c.is_ascii_alphanumeric() || c == '_',
-            Self::NonWord => !(c.is_ascii_alphanumeric() || c == '_'),
-            Self::Space => c.is_whitespace(),
-            Self::NonSpace => !c.is_whitespace(),
-            Self::Class { negated, ranges } => {
-                let in_range = ranges.iter().any(|&(a, b)| c >= a && c <= b);
-                if *negated { !in_range } else { in_range }
-            }
-            Self::Group(_) => unreachable!(),
-        };
-        if matched {
-            vec![pos + 1]
-        } else {
-            Vec::new()
-        }
-    }
-}
+// --- 精确 Glob 路径过滤（正则已交由线性时间 regex crate 执行）---
+// --- Exact Glob path filter (regex matching delegated to linear-time regex crate) ---
 
 fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
     if glob.is_empty() {
@@ -1279,18 +1187,41 @@ fn parse_glob_pattern(glob: &str) -> Result<Vec<String>, ToolsError> {
         ));
     }
     let normalized = glob.replace('\\', "/");
-    if let (Some(open), Some(close)) = (normalized.find('{'), normalized.find('}')) {
-        if open < close {
-            let prefix = &normalized[..open];
-            let suffix = &normalized[close + 1..];
-            let alts = normalized[open + 1..close]
-                .split(',')
-                .map(|alt| format!("{prefix}{alt}{suffix}"))
-                .collect();
-            return Ok(alts);
+    let mut work = vec![normalized];
+    let mut expanded = Vec::new();
+
+    while let Some(pat) = work.pop() {
+        if let Some((open, close)) = find_innermost_brace_pair(&pat) {
+            let prefix = &pat[..open];
+            let suffix = &pat[close + 1..];
+            for alt in pat[open + 1..close].split(',') {
+                if work.len() + expanded.len() >= MAX_GLOB_EXPANSIONS {
+                    return Err(ToolsError::InvalidArgument(
+                        "glob brace expansion exceeded limit".to_owned(),
+                    ));
+                }
+                work.push(format!("{prefix}{alt}{suffix}"));
+            }
+        } else {
+            expanded.push(pat);
         }
     }
-    Ok(vec![normalized])
+    Ok(expanded)
+}
+
+fn find_innermost_brace_pair(s: &str) -> Option<(usize, usize)> {
+    let bytes = s.as_bytes();
+    let mut last_open = None;
+    for (i, &b) in bytes.iter().enumerate() {
+        if b == b'{' {
+            last_open = Some(i);
+        } else if b == b'}' {
+            if let Some(open) = last_open {
+                return Some((open, i));
+            }
+        }
+    }
+    None
 }
 
 fn glob_matches(patterns: &[String], path: &str) -> bool {
@@ -1298,51 +1229,97 @@ fn glob_matches(patterns: &[String], path: &str) -> bool {
         if !p.contains('/') {
             let file_name = path.rsplit('/').next().unwrap_or(path);
             wildcard_match(p.as_bytes(), file_name.as_bytes())
-                || wildcard_match(p.as_bytes(), path.as_bytes())
         } else {
             wildcard_match(p.as_bytes(), path.as_bytes())
         }
     })
 }
 
-fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
-    let (mut pi, mut ti) = (0usize, 0usize);
-    let mut star_pi = None;
-    let mut star_ti = 0usize;
+#[derive(Clone, Copy, Debug)]
+enum GlobTok {
+    DoubleStarSlash,
+    DoubleStar,
+    Star,
+    Question,
+    Lit(u8),
+}
 
-    while ti < text.len() {
-        if pi + 1 < pat.len() && pat[pi] == b'*' && pat[pi + 1] == b'*' {
-            while pi < pat.len() && pat[pi] == b'*' {
-                pi += 1;
+fn tokenize_glob(pat: &[u8]) -> Vec<GlobTok> {
+    let mut toks = Vec::new();
+    let mut i = 0usize;
+    while i < pat.len() {
+        if i + 1 < pat.len() && pat[i] == b'*' && pat[i + 1] == b'*' {
+            while i < pat.len() && pat[i] == b'*' {
+                i += 1;
             }
-            if pi < pat.len() && pat[pi] == b'/' {
-                if wildcard_match(&pat[pi + 1..], &text[ti..]) {
-                    return true;
+            if i < pat.len() && pat[i] == b'/' {
+                i += 1;
+                toks.push(GlobTok::DoubleStarSlash);
+            } else {
+                toks.push(GlobTok::DoubleStar);
+            }
+        } else if pat[i] == b'*' {
+            while i < pat.len() && pat[i] == b'*' {
+                i += 1;
+            }
+            toks.push(GlobTok::Star);
+        } else if pat[i] == b'?' {
+            i += 1;
+            toks.push(GlobTok::Question);
+        } else {
+            toks.push(GlobTok::Lit(pat[i]));
+            i += 1;
+        }
+    }
+    toks
+}
+
+/// 精确路径 Glob 匹配：'*' 与 '?' 绝不跨越 '/'，仅 '**' / '**/' 跨目录边界。
+/// Exact path glob matching: '*' and '?' never cross '/'; only '**' / '**/' spans directories.
+fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
+    let toks = tokenize_glob(pat);
+    let m = toks.len();
+    let n = text.len();
+    let mut dp = vec![vec![false; n + 1]; m + 1];
+    dp[m][n] = true;
+
+    for i in (0..m).rev() {
+        match toks[i] {
+            GlobTok::DoubleStarSlash => {
+                for j in (0..=n).rev() {
+                    let mut ok = dp[i + 1][j];
+                    if !ok && j < n {
+                        if text[j] == b'/' {
+                            ok = dp[i + 1][j + 1] || dp[i][j + 1];
+                        } else {
+                            ok = dp[i][j + 1];
+                        }
+                    }
+                    dp[i][j] = ok;
                 }
             }
-            star_pi = Some(pi);
-            star_ti = ti;
-        } else if pi < pat.len() && pat[pi] == b'*' {
-            star_pi = Some(pi + 1);
-            star_ti = ti;
-            pi += 1;
-        } else if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == text[ti]) {
-            pi += 1;
-            ti += 1;
-        } else if let Some(sp) = star_pi {
-            pi = sp;
-            star_ti += 1;
-            ti = star_ti;
-        } else {
-            return false;
+            GlobTok::DoubleStar => {
+                for j in (0..=n).rev() {
+                    dp[i][j] = dp[i + 1][j] || (j < n && dp[i][j + 1]);
+                }
+            }
+            GlobTok::Star => {
+                for j in (0..=n).rev() {
+                    dp[i][j] = dp[i + 1][j] || (j < n && text[j] != b'/' && dp[i][j + 1]);
+                }
+            }
+            GlobTok::Question => {
+                for j in 0..n {
+                    dp[i][j] = text[j] != b'/' && dp[i + 1][j + 1];
+                }
+            }
+            GlobTok::Lit(c) => {
+                for j in 0..n {
+                    dp[i][j] = text[j] == c && dp[i + 1][j + 1];
+                }
+            }
         }
     }
-    while pi < pat.len() && (pat[pi] == b'*' || pat[pi] == b'/') {
-        if pat[pi] == b'*' {
-            pi += 1;
-        } else {
-            break;
-        }
-    }
-    pi == pat.len()
+
+    dp[0][0]
 }
