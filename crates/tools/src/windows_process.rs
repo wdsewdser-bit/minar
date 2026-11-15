@@ -1,9 +1,14 @@
-//! Windows 进程树管控（Job Object + JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE）、非 UTF-8 字节流解码与超时/取消联合等待（W10）。
-//! Windows process-tree isolation (Job Object + KILL_ON_JOB_CLOSE), lossy raw-byte output decoding, and timeout/cancel wait (W10).
+//! Windows 进程树管控（Job Object + ToolHelp 降级强杀）、可取消管道读取、
+//! 有界清理与后台兜底回收、非 UTF-8 字节流解码及超时/取消联合等待（W10）。
+//! Windows process-tree isolation (Job Object + ToolHelp fallback), cancellable pipe I/O,
+//! bounded cleanup with background reaper, lossy raw-byte decoding, and timeout/cancel wait (W10).
 
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::io::{self, Read, Write};
-use std::process::{Child, Command, Stdio};
-use std::sync::Arc;
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use crate::jobs::CancelToken;
@@ -11,6 +16,10 @@ use crate::jobs::CancelToken;
 /// 默认单次命令输出最大捕获字节数（4 MiB），超出部分丢弃但继续排空管道防止死锁。
 /// Default per-stream capture limit (4 MiB); excess bytes are drained without blocking the child.
 pub const DEFAULT_MAX_CAPTURE_BYTES: usize = 4 * 1024 * 1024;
+
+/// 默认清理阶段硬上限（1.5 秒），超时后转交后台回收线程并返回 cleanup_incomplete=true。
+/// Default hard deadline for cleanup phase (1.5s); hands off to background reaper on overrun.
+pub const DEFAULT_CLEANUP_TIMEOUT: Duration = Duration::from_millis(1500);
 
 /// 进程输出解码结果：同时保留原始字节与无损/有损 UTF-8 文本视图。
 /// Decoded process stream output retaining raw bytes alongside UTF-8 lossy text.
@@ -38,6 +47,61 @@ pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
     }
 }
 
+/// 可注入的 Windows Job Object 加入接口（用于测试模拟父 Job 限制导致加入失败时的降级路径）。
+/// Injectable Job Object assignment trait (enables testing fallback when nested-job assignment fails).
+pub trait JobAssigner: Send + Sync {
+    fn assign_process(&self, job: &JobObject, process_handle: usize, pid: u32) -> io::Result<()>;
+}
+
+/// 默认系统 Job Object 加入实现 / Default OS Job Object assigner.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemJobAssigner;
+
+/// 可注入的挂起线程恢复接口（用于测试 ResumeThread 失败返回值处理）。
+/// Injectable suspended-thread resumer (enables testing ResumeThread failure handling).
+pub trait ThreadResumer: Send + Sync {
+    fn resume_threads(&self, pid: u32) -> io::Result<()>;
+}
+
+/// 默认系统线程恢复实现 / Default OS thread resumer checking ResumeThread == u32::MAX.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemThreadResumer;
+
+/// 进程启动控制钩子（可注入自定义 JobAssigner 与 ThreadResumer）/ Process spawn hooks.
+#[derive(Clone)]
+pub struct ProcessControlHooks {
+    pub job_assigner: Arc<dyn JobAssigner>,
+    pub thread_resumer: Arc<dyn ThreadResumer>,
+}
+
+impl Default for ProcessControlHooks {
+    fn default() -> Self {
+        Self {
+            job_assigner: Arc::new(SystemJobAssigner),
+            thread_resumer: Arc::new(SystemThreadResumer),
+        }
+    }
+}
+
+impl std::fmt::Debug for ProcessControlHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ProcessControlHooks").finish()
+    }
+}
+
+/// 进程树启动结果：正常绑入 Job Object，或降级为 ToolHelp 按父 PID 递归管理并附带告警。
+/// Result of spawning a child into a process-tree supervisor (Job Object or ToolHelp fallback).
+pub enum SpawnTreeOutcome {
+    InJob {
+        child: Child,
+        job: Arc<JobObject>,
+    },
+    DegradedToolHelp {
+        child: Child,
+        warning: String,
+    },
+}
+
 /// 进程树执行结束状态 / Terminal execution status of a managed process tree.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ProcessTreeStatus {
@@ -46,20 +110,28 @@ pub enum ProcessTreeStatus {
     Cancelled,
 }
 
-/// 进程树执行配置 / Configuration for running a command inside an isolated Job Object.
+/// 进程树执行配置 / Configuration for running a command inside an isolated process tree.
 #[derive(Clone, Debug)]
 pub struct ProcessTreeRunConfig {
     pub timeout: Duration,
+    /// 可选绝对截止时间；若提供则优先使用该绝对时间点 / Optional absolute deadline.
+    pub deadline: Option<Instant>,
+    /// 清理阶段（等待退出、读线程、取消 I/O）的硬时间上限 / Hard deadline for cleanup phase.
+    pub cleanup_timeout: Duration,
     pub max_capture_bytes: usize,
     pub stdin_bytes: Option<Vec<u8>>,
+    pub hooks: ProcessControlHooks,
 }
 
 impl Default for ProcessTreeRunConfig {
     fn default() -> Self {
         Self {
             timeout: Duration::from_secs(30),
+            deadline: None,
+            cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
             max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
             stdin_bytes: None,
+            hooks: ProcessControlHooks::default(),
         }
     }
 }
@@ -69,20 +141,30 @@ impl Default for ProcessTreeRunConfig {
 pub struct ProcessTreeOutcome {
     pub status: ProcessTreeStatus,
     pub exit_code: Option<i32>,
-    pub exit_status: Option<std::process::ExitStatus>,
+    pub exit_status: Option<ExitStatus>,
     pub stdout: DecodedOutput,
     pub stderr: DecodedOutput,
     pub stdout_truncated: bool,
     pub stderr_truncated: bool,
+    pub cleanup_incomplete: bool,
+    pub warnings: Vec<String>,
     pub duration_ms: u64,
     pub root_pid: u32,
 }
 
-pub(crate) fn read_pipe_bounded<R: Read>(mut pipe: R, max_bytes: usize) -> (Vec<u8>, bool) {
+pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
+    mut pipe: R,
+    max_bytes: usize,
+    cancelled: &AtomicBool,
+    handle_slot: &Mutex<Option<usize>>,
+) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
     let mut buf = [0u8; 8192];
     loop {
+        if cancelled.load(Ordering::Acquire) {
+            break;
+        }
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -100,6 +182,12 @@ pub(crate) fn read_pipe_bounded<R: Read>(mut pipe: R, max_bytes: usize) -> (Vec<
             Err(_) => break,
         }
     }
+    // 必须在关闭 pipe 之前清除原始句柄，彻底消除 CancelIoEx 碰到句柄复用的窗口。
+    // Clear raw handle before dropping pipe so CancelIoEx can never touch a recycled handle.
+    if let Ok(mut guard) = handle_slot.lock() {
+        *guard = None;
+    }
+    drop(pipe);
     (out, truncated)
 }
 
@@ -116,8 +204,10 @@ mod win_impl {
         STILL_ACTIVE, TRUE, WAIT_OBJECT_0, WAIT_TIMEOUT,
     };
     use windows_sys::Win32::System::Diagnostics::ToolHelp::{
-        CreateToolhelp32Snapshot, Thread32First, Thread32Next, TH32CS_SNAPTHREAD, THREADENTRY32,
+        CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, Thread32First, Thread32Next,
+        PROCESSENTRY32W, TH32CS_SNAPPROCESS, TH32CS_SNAPTHREAD, THREADENTRY32,
     };
+    use windows_sys::Win32::System::IO::CancelIoEx;
     use windows_sys::Win32::System::JobObjects::{
         AssignProcessToJobObject, CreateJobObjectW, JobObjectBasicProcessIdList,
         JobObjectExtendedLimitInformation, QueryInformationJobObject, SetInformationJobObject,
@@ -126,8 +216,9 @@ mod win_impl {
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SetEvent,
-        WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW, CREATE_SUSPENDED,
-        PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE, THREAD_SUSPEND_RESUME,
+        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
+        CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
+        PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
     };
 
     /// Windows Job Object RAII 封装：开启 JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE，
@@ -146,13 +237,11 @@ mod win_impl {
         /// 创建配置了 KILL_ON_JOB_CLOSE 的匿名 Windows Job Object。
         /// Create an anonymous Windows Job Object with JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE.
         pub fn new() -> io::Result<Self> {
-            // SAFETY: null security attributes and null name create a private anonymous job object.
             let handle = unsafe { CreateJobObjectW(ptr::null(), ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
 
-            // SAFETY: zero-initialized JOBOBJECT_EXTENDED_LIMIT_INFORMATION is valid per Win32 docs.
             let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = unsafe { zeroed() };
             info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
 
@@ -206,7 +295,6 @@ mod win_impl {
                     ptr::null_mut(),
                 )
             };
-            // SAFETY: buf is properly aligned to usize and larger than JOBOBJECT_BASIC_PROCESS_ID_LIST.
             let list = unsafe { &*(buf.as_ptr().cast::<JOBOBJECT_BASIC_PROCESS_ID_LIST>()) };
             if ok != 0 {
                 Ok(list.NumberOfAssignedProcesses)
@@ -220,9 +308,8 @@ mod win_impl {
             }
         }
 
-        /// 轮询等待直到 Job Object 内全部进程彻底退出或超时 / Wait until all processes in the job exit.
-        pub fn wait_until_empty(&self, timeout: Duration) -> bool {
-            let deadline = Instant::now() + timeout;
+        /// 轮询等待直到 Job Object 内全部进程彻底退出或到达绝对截止时间 / Wait until job is empty or deadline.
+        pub fn wait_until_empty_deadline(&self, deadline: Instant) -> bool {
             loop {
                 match self.active_process_count() {
                     Ok(0) => return true,
@@ -232,8 +319,14 @@ mod win_impl {
                 if Instant::now() >= deadline {
                     return false;
                 }
-                std::thread::sleep(Duration::from_millis(5));
+                let rem = deadline.saturating_duration_since(Instant::now());
+                std::thread::sleep(rem.min(Duration::from_millis(5)));
             }
+        }
+
+        /// 轮询等待直到 Job Object 内全部进程彻底退出或超时 / Wait until all processes in the job exit.
+        pub fn wait_until_empty(&self, timeout: Duration) -> bool {
+            self.wait_until_empty_deadline(Instant::now() + timeout)
         }
     }
 
@@ -248,7 +341,20 @@ mod win_impl {
         }
     }
 
-    struct WinEvent {
+    impl JobAssigner for SystemJobAssigner {
+        fn assign_process(&self, job: &JobObject, process_handle: usize, _pid: u32) -> io::Result<()> {
+            job.assign_process(process_handle as HANDLE)
+        }
+    }
+
+    impl ThreadResumer for SystemThreadResumer {
+        fn resume_threads(&self, pid: u32) -> io::Result<()> {
+            resume_process_threads(pid)
+        }
+    }
+
+    /// Win32 手动重置事件对象（用于即时取消等待与守护退出监视）/ Win32 manual-reset event.
+    pub(crate) struct WinEvent {
         handle: HANDLE,
     }
 
@@ -256,7 +362,7 @@ mod win_impl {
     unsafe impl Sync for WinEvent {}
 
     impl WinEvent {
-        fn new_manual_reset() -> io::Result<Self> {
+        pub(crate) fn new_manual_reset() -> io::Result<Self> {
             let handle = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
@@ -264,13 +370,13 @@ mod win_impl {
             Ok(Self { handle })
         }
 
-        fn signal(&self) {
+        pub(crate) fn signal(&self) {
             unsafe {
                 SetEvent(self.handle);
             }
         }
 
-        fn raw(&self) -> HANDLE {
+        pub(crate) fn raw(&self) -> HANDLE {
             self.handle
         }
     }
@@ -286,7 +392,9 @@ mod win_impl {
         }
     }
 
-    fn resume_process_threads(pid: u32) -> io::Result<()> {
+    /// 检查 ResumeThread 返回值（u32::MAX 表示失败，必须立即读取 GetLastError 并走回收路径）。
+    /// Resume all threads of a suspended process; checks ResumeThread != u32::MAX.
+    pub fn resume_process_threads(pid: u32) -> io::Result<()> {
         let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPTHREAD, 0) };
         if snap == INVALID_HANDLE_VALUE {
             return Err(io::Error::last_os_error());
@@ -296,14 +404,30 @@ mod win_impl {
         entry.dwSize = size_of::<THREADENTRY32>() as u32;
 
         let mut resumed = 0usize;
+        let mut first_err: Option<io::Error> = None;
         if unsafe { Thread32First(snap, &mut entry) } != 0 {
             loop {
                 if entry.th32OwnerProcessID == pid {
                     let th = unsafe { OpenThread(THREAD_SUSPEND_RESUME, FALSE, entry.th32ThreadID) };
-                    if !th.is_null() {
+                    if th.is_null() {
+                        if first_err.is_none() {
+                            first_err = Some(io::Error::last_os_error());
+                        }
+                    } else {
+                        let prev_count = unsafe { ResumeThread(th) };
+                        let resume_err = if prev_count == u32::MAX {
+                            Some(io::Error::last_os_error())
+                        } else {
+                            None
+                        };
                         unsafe {
-                            ResumeThread(th);
                             CloseHandle(th);
+                        }
+                        if let Some(err) = resume_err {
+                            unsafe {
+                                CloseHandle(snap);
+                            }
+                            return Err(err);
                         }
                         resumed += 1;
                     }
@@ -320,16 +444,243 @@ mod win_impl {
         }
 
         if resumed == 0 {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("no threads found for suspended process {pid}"),
-            ));
+            return Err(first_err.unwrap_or_else(|| {
+                io::Error::new(
+                    io::ErrorKind::Other,
+                    format!("no threads found for suspended process {pid}"),
+                )
+            }));
         }
         Ok(())
     }
 
-    /// 以挂起状态启动子进程 -> 绑定至 Job Object -> 恢复主线程，彻底消除绑入前提前派生孙进程的竞态窗口。
-    /// Spawn suspended -> assign to Job Object -> resume threads, eliminating pre-assignment grandchild races.
+    /// 降级路径：当嵌套 Job Object 加入失败时，使用 ToolHelp 进程快照按父进程 ID 递归收集并终止整棵进程树。
+    /// Degraded fallback: recursively collect and terminate root_pid + all descendants via ToolHelp snapshot.
+    pub fn terminate_process_tree_toolhelp(root_pid: u32, exit_code: u32, deadline: Instant) -> bool {
+        if root_pid == 0 {
+            return true;
+        }
+        let mut waited_handles: Vec<HANDLE> = Vec::new();
+        let mut seen_pids: HashSet<u32> = HashSet::new();
+
+        for _pass in 0..2 {
+            let snap = unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) };
+            if snap == INVALID_HANDLE_VALUE {
+                break;
+            }
+            let mut pe: PROCESSENTRY32W = unsafe { zeroed() };
+            pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+
+            let mut children_map: HashMap<u32, Vec<u32>> = HashMap::new();
+            let mut alive_set: HashSet<u32> = HashSet::new();
+            if unsafe { Process32FirstW(snap, &mut pe) } != 0 {
+                loop {
+                    alive_set.insert(pe.th32ProcessID);
+                    children_map
+                        .entry(pe.th32ParentProcessID)
+                        .or_default()
+                        .push(pe.th32ProcessID);
+                    pe.dwSize = size_of::<PROCESSENTRY32W>() as u32;
+                    if unsafe { Process32NextW(snap, &mut pe) } == 0 {
+                        break;
+                    }
+                }
+            }
+            unsafe {
+                CloseHandle(snap);
+            }
+
+            let mut order: Vec<u32> = Vec::new();
+            let mut queue: VecDeque<u32> = VecDeque::new();
+            let mut visited: HashSet<u32> = HashSet::new();
+            if alive_set.contains(&root_pid) || children_map.contains_key(&root_pid) {
+                queue.push_back(root_pid);
+                visited.insert(root_pid);
+            }
+            while let Some(pid) = queue.pop_front() {
+                order.push(pid);
+                if let Some(kids) = children_map.get(&pid) {
+                    for &kid in kids {
+                        if visited.insert(kid) {
+                            queue.push_back(kid);
+                        }
+                    }
+                }
+            }
+
+            // 先杀后代（逆 BFS 顺序）再杀根进程 / Kill descendants (leaves-first) then root.
+            let mut newly_targeted = 0usize;
+            for &pid in order.iter().rev() {
+                if !seen_pids.insert(pid) {
+                    continue;
+                }
+                newly_targeted += 1;
+                let h = unsafe {
+                    OpenProcess(
+                        PROCESS_TERMINATE | PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                        FALSE,
+                        pid,
+                    )
+                };
+                if !h.is_null() {
+                    unsafe {
+                        TerminateProcess(h, exit_code);
+                    }
+                    waited_handles.push(h);
+                }
+            }
+            if newly_targeted == 0 || Instant::now() >= deadline {
+                break;
+            }
+        }
+
+        let mut all_gone = true;
+        for h in waited_handles {
+            let rem_ms = deadline
+                .saturating_duration_since(Instant::now())
+                .as_millis()
+                .min(u32::MAX as u128) as u32;
+            let res = unsafe { WaitForSingleObject(h, rem_ms) };
+            if res != WAIT_OBJECT_0 {
+                all_gone = false;
+            }
+            unsafe {
+                CloseHandle(h);
+            }
+        }
+        all_gone && !is_process_alive(root_pid)
+    }
+
+    /// 有限等待 Child 进程退出（绝不无期限阻塞 child.wait()）/ Bounded wait for Child exit.
+    pub(crate) fn bounded_wait_child(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
+        let h = child.as_raw_handle() as HANDLE;
+        let rem_ms = deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis()
+            .min(u32::MAX as u128) as u32;
+        let wait_res = unsafe { WaitForSingleObject(h, rem_ms) };
+        if wait_res == WAIT_OBJECT_0 {
+            child.wait().ok()
+        } else {
+            None
+        }
+    }
+
+    /// 构造可取消的管道读取任务（支持通过 CancelIoEx 唤醒阻塞 ReadFile）。
+    /// Spawn a cancellable pipe reader supporting CancelIoEx wakeup.
+    pub(crate) struct PipeReaderHandle {
+        pub(crate) rx: mpsc::Receiver<(Vec<u8>, bool)>,
+        pub(crate) join: Option<JoinHandle<()>>,
+        pub(crate) cancelled: Arc<AtomicBool>,
+        pub(crate) handle_slot: Arc<Mutex<Option<usize>>>,
+    }
+
+    impl PipeReaderHandle {
+        pub(crate) fn spawn<R: Read + AsRawHandle + Send + 'static>(
+            pipe: R,
+            max_bytes: usize,
+        ) -> Self {
+            let raw = pipe.as_raw_handle() as usize;
+            let cancelled = Arc::new(AtomicBool::new(false));
+            let handle_slot = Arc::new(Mutex::new(Some(raw)));
+            let (tx, rx) = mpsc::sync_channel(1);
+
+            let c_flag = Arc::clone(&cancelled);
+            let slot = Arc::clone(&handle_slot);
+            let join = std::thread::spawn(move || {
+                let res = read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot);
+                let _ = tx.send(res);
+            });
+
+            Self {
+                rx,
+                join: Some(join),
+                cancelled,
+                handle_slot,
+            }
+        }
+
+        pub(crate) fn cancel_io(&self) {
+            self.cancelled.store(true, Ordering::Release);
+            if let Ok(guard) = self.handle_slot.lock() {
+                if let Some(raw) = *guard {
+                    unsafe {
+                        CancelIoEx(raw as HANDLE, ptr::null());
+                    }
+                }
+            }
+        }
+
+        pub(crate) fn collect_until(
+            mut self,
+            deadline: Instant,
+        ) -> Result<(Vec<u8>, bool), Self> {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if let Ok(res) = self.rx.recv_timeout(rem) {
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+                return Ok(res);
+            }
+            // 到期仍未结束，主动取消 I/O 并给极短宽限等待读线程退出 / Cancel I/O on deadline and grant short grace.
+            self.cancel_io();
+            if let Ok(res) = self.rx.recv_timeout(Duration::from_millis(60)) {
+                if let Some(j) = self.join.take() {
+                    let _ = j.join();
+                }
+                return Ok(res);
+            }
+            Err(self)
+        }
+    }
+
+    /// 带可注入钩子的安全派生：先挂起创建 -> 尝试绑入 Job（失败则降级 ToolHelp + 告警，不致命退出）
+    /// -> 恢复线程（严格校验 ResumeThread != u32::MAX，失败立即终止回收并返回 Err）。
+    /// Spawn suspended -> try Job assignment (degrades to ToolHelp with warning on failure) -> resume threads.
+    pub fn spawn_tree_with_hooks(
+        cmd: &mut Command,
+        hooks: &ProcessControlHooks,
+    ) -> io::Result<SpawnTreeOutcome> {
+        let job = Arc::new(JobObject::new()?);
+        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        let mut child = cmd.spawn()?;
+        let pid = child.id();
+        let proc_handle = child.as_raw_handle() as usize;
+
+        let assign_res = hooks.job_assigner.assign_process(&job, proc_handle, pid);
+        let degraded_warning = match assign_res {
+            Ok(()) => None,
+            Err(err) => Some(format!(
+                "Windows Job Object assignment failed ({err}); degraded to ToolHelp recursive PID-tree termination"
+            )),
+        };
+
+        if let Err(err) = hooks.thread_resumer.resume_threads(pid) {
+            // ResumeThread 失败：立即强杀挂起子进程并限时回收，绝不放行返回成功。
+            let deadline = Instant::now() + DEFAULT_CLEANUP_TIMEOUT;
+            if degraded_warning.is_none() {
+                let _ = job.terminate(1);
+                let _ = job.wait_until_empty_deadline(deadline);
+            } else {
+                let _ = terminate_process_tree_toolhelp(pid, 1, deadline);
+            }
+            let _ = child.kill();
+            if bounded_wait_child(&mut child, deadline).is_none() {
+                spawn_reaper_thread(Some(child), if degraded_warning.is_none() { Some(job) } else { None }, None, None, pid);
+            }
+            return Err(err);
+        }
+
+        match degraded_warning {
+            None => Ok(SpawnTreeOutcome::InJob { child, job }),
+            Some(warning) => {
+                drop(job);
+                Ok(SpawnTreeOutcome::DegradedToolHelp { child, warning })
+            }
+        }
+    }
+
+    /// 兼容原有 API：要求必须成功加入 Job Object（失败时清理挂起进程并返回错误）。
     pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
         cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
         let mut child = cmd.spawn()?;
@@ -338,16 +689,95 @@ mod win_impl {
 
         if let Err(err) = job.assign_process(proc_handle) {
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
             return Err(err);
         }
         if let Err(err) = resume_process_threads(pid) {
             let _ = job.terminate(1);
             let _ = child.kill();
-            let _ = child.wait();
+            let _ = bounded_wait_child(&mut child, Instant::now() + DEFAULT_CLEANUP_TIMEOUT);
             return Err(err);
         }
         Ok(child)
+    }
+
+    /// 后台兜底回收线程：当清理超时仍未完成时接管残留进程句柄与读线程，防止阻塞主路径同时保留回收责任。
+    /// Background reaper taking over lingering child/job/pipe handles after cleanup deadline expires.
+    pub(crate) fn spawn_reaper_thread(
+        mut child: Option<Child>,
+        job: Option<Arc<JobObject>>,
+        stdout_pipe: Option<PipeReaderHandle>,
+        stderr_pipe: Option<PipeReaderHandle>,
+        root_pid: u32,
+    ) {
+        let _ = std::thread::Builder::new()
+            .name("harness-process-reaper".to_owned())
+            .spawn(move || {
+                if let Some(j) = job.as_ref() {
+                    let _ = j.terminate(1);
+                    let _ = j.wait_until_empty(Duration::from_secs(5));
+                } else if root_pid != 0 {
+                    let _ = terminate_process_tree_toolhelp(
+                        root_pid,
+                        1,
+                        Instant::now() + Duration::from_secs(5),
+                    );
+                }
+                if let Some(mut c) = child.take() {
+                    let _ = c.kill();
+                    let _ = bounded_wait_child(&mut c, Instant::now() + Duration::from_secs(5));
+                }
+                drop(job);
+                if let Some(p) = stdout_pipe {
+                    p.cancel_io();
+                    if let Some(j) = p.join {
+                        let _ = j.join();
+                    }
+                }
+                if let Some(p) = stderr_pipe {
+                    p.cancel_io();
+                    if let Some(j) = p.join {
+                        let _ = j.join();
+                    }
+                }
+            });
+    }
+
+    /// 打开一个独立等待句柄供守护进程退出监视线程使用（WaitForMultipleObjects）。
+    pub(crate) fn open_process_sync_handle(pid: u32) -> Option<HANDLE> {
+        if pid == 0 {
+            return None;
+        }
+        let h = unsafe {
+            OpenProcess(
+                PROCESS_SYNCHRONIZE | PROCESS_QUERY_LIMITED_INFORMATION,
+                FALSE,
+                pid,
+            )
+        };
+        if h.is_null() {
+            None
+        } else {
+            Some(h)
+        }
+    }
+
+    pub(crate) fn wait_process_or_stop_event(proc_handle: HANDLE, stop_ev: &WinEvent) -> Option<i32> {
+        let handles = [proc_handle, stop_ev.raw()];
+        let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, INFINITE) };
+        if res == WAIT_OBJECT_0 {
+            let mut code: u32 = 1;
+            let ok = unsafe { GetExitCodeProcess(proc_handle, &mut code) } != 0;
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+            Some(if ok { code as i32 } else { 1 })
+        } else {
+            unsafe {
+                CloseHandle(proc_handle);
+            }
+            None
+        }
     }
 
     /// 检查给定 Windows PID 当前是否仍在运行 / Check whether the given Windows PID is currently alive.
@@ -368,8 +798,9 @@ mod win_impl {
         wait_res == WAIT_TIMEOUT && got_code && exit_code == STILL_ACTIVE as u32
     }
 
-    /// 在 Windows Job Object 中运行命令，支持精确超时与实时取消抢占，并在退出前清理整棵进程树。
-    /// Run a command inside a Windows Job Object with bounded timeout, instant cancellation, and full tree cleanup.
+    /// 在 Windows Job Object（或降级 ToolHelp）中运行命令，支持绝对 deadline、即时取消与有界清理。
+    /// Run a command inside a Windows Job Object (with ToolHelp fallback), supporting absolute deadline,
+    /// instant cancellation, and bounded cleanup with background reaper.
     pub fn run_command_in_job(
         mut cmd: Command,
         config: ProcessTreeRunConfig,
@@ -377,6 +808,10 @@ mod win_impl {
         on_pid: Option<&dyn Fn(u32)>,
     ) -> io::Result<ProcessTreeOutcome> {
         let started = Instant::now();
+        let deadline = config
+            .deadline
+            .unwrap_or_else(|| started + config.timeout);
+
         if cancel.is_cancelled() {
             return Ok(ProcessTreeOutcome {
                 status: ProcessTreeStatus::Cancelled,
@@ -386,12 +821,28 @@ mod win_impl {
                 stderr: decode_raw_output(&[]),
                 stdout_truncated: false,
                 stderr_truncated: false,
+                cleanup_incomplete: false,
+                warnings: Vec::new(),
+                duration_ms: 0,
+                root_pid: 0,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Ok(ProcessTreeOutcome {
+                status: ProcessTreeStatus::TimedOut,
+                exit_code: None,
+                exit_status: None,
+                stdout: decode_raw_output(&[]),
+                stderr: decode_raw_output(&[]),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                cleanup_incomplete: false,
+                warnings: Vec::new(),
                 duration_ms: 0,
                 root_pid: 0,
             });
         }
 
-        let job = Arc::new(JobObject::new()?);
         if config.stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -400,7 +851,13 @@ mod win_impl {
         cmd.stdout(Stdio::piped());
         cmd.stderr(Stdio::piped());
 
-        let mut child = spawn_in_job(&mut cmd, &job)?;
+        let (mut child, job, mut warnings) = match spawn_tree_with_hooks(&mut cmd, &config.hooks)? {
+            SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
+            SpawnTreeOutcome::DegradedToolHelp { child, warning } => {
+                (child, None, vec![warning])
+            }
+        };
+
         let root_pid = child.id();
         if let Some(cb) = on_pid {
             cb(root_pid);
@@ -415,28 +872,34 @@ mod win_impl {
         }
 
         let max_bytes = config.max_capture_bytes;
-        let stdout_handle = child
+        let stdout_pipe = child
             .stdout
             .take()
-            .map(|pipe| std::thread::spawn(move || read_pipe_bounded(pipe, max_bytes)));
-        let stderr_handle = child
+            .map(|p| PipeReaderHandle::spawn(p, max_bytes));
+        let stderr_pipe = child
             .stderr
             .take()
-            .map(|pipe| std::thread::spawn(move || read_pipe_bounded(pipe, max_bytes)));
+            .map(|p| PipeReaderHandle::spawn(p, max_bytes));
 
         let cancel_ev = Arc::new(WinEvent::new_manual_reset()?);
         let hook_id = {
-            let job_hook = Arc::clone(&job);
+            let job_hook = job.as_ref().map(Arc::clone);
             let ev_hook = Arc::clone(&cancel_ev);
             cancel.register_abort_hook(move || {
-                let _ = job_hook.terminate(1);
+                if let Some(j) = job_hook {
+                    let _ = j.terminate(1);
+                } else {
+                    let _ = terminate_process_tree_toolhelp(
+                        root_pid,
+                        1,
+                        Instant::now() + Duration::from_millis(500),
+                    );
+                }
                 ev_hook.signal();
             })
         };
 
-        let deadline = Instant::now() + config.timeout;
         let handles = [child.as_raw_handle() as HANDLE, cancel_ev.raw()];
-
         let outcome_status = loop {
             if cancel.is_cancelled() {
                 break ProcessTreeStatus::Cancelled;
@@ -463,7 +926,6 @@ mod win_impl {
                     break ProcessTreeStatus::TimedOut;
                 }
             } else {
-                // WAIT_FAILED: fallback to timeout/cancel check
                 if cancel.is_cancelled() {
                     break ProcessTreeStatus::Cancelled;
                 }
@@ -475,33 +937,81 @@ mod win_impl {
             cancel.unregister_abort_hook(id);
         }
 
-        let exit_status = match outcome_status {
+        // 统一有界清理阶段：绝不无限 wait/join。
+        let cleanup_deadline = Instant::now() + config.cleanup_timeout;
+        let mut cleanup_incomplete = false;
+        let exit_status;
+
+        match outcome_status {
             ProcessTreeStatus::Completed => {
-                let st = child.wait().ok();
-                // 对一次性命令，主进程退出后同时清理残留孤儿后代（关闭 Job 也会触发 KILL_ON_JOB_CLOSE），确保管道立即 EOF。
-                // Terminate any lingering orphan descendants after root exits so pipes hit EOF cleanly.
-                let _ = job.terminate(0);
-                let _ = job.wait_until_empty(Duration::from_millis(500));
-                st
+                exit_status = bounded_wait_child(&mut child, cleanup_deadline);
+                if exit_status.is_none() {
+                    cleanup_incomplete = true;
+                }
+                if let Some(j) = job.as_ref() {
+                    let _ = j.terminate(0);
+                    if !j.wait_until_empty_deadline(cleanup_deadline) {
+                        cleanup_incomplete = true;
+                    }
+                } else if !terminate_process_tree_toolhelp(root_pid, 0, cleanup_deadline) {
+                    cleanup_incomplete = true;
+                }
             }
             ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => {
-                let _ = job.terminate(1);
-                let _ = job.wait_until_empty(Duration::from_secs(2));
+                if let Some(j) = job.as_ref() {
+                    let _ = j.terminate(1);
+                    if !j.wait_until_empty_deadline(cleanup_deadline) {
+                        cleanup_incomplete = true;
+                    }
+                } else if !terminate_process_tree_toolhelp(root_pid, 1, cleanup_deadline) {
+                    cleanup_incomplete = true;
+                }
                 let _ = child.kill();
-                let _ = child.wait();
-                None
+                if bounded_wait_child(&mut child, cleanup_deadline).is_none() {
+                    cleanup_incomplete = true;
+                }
+                exit_status = None;
             }
+        }
+
+        let (raw_stdout, stdout_truncated, leftover_stdout) = match stdout_pipe {
+            Some(p) => match p.collect_until(cleanup_deadline) {
+                Ok((raw, trunc)) => (raw, trunc, None),
+                Err(pending) => {
+                    cleanup_incomplete = true;
+                    (Vec::new(), false, Some(pending))
+                }
+            },
+            None => (Vec::new(), false, None),
         };
+        let (raw_stderr, stderr_truncated, leftover_stderr) = match stderr_pipe {
+            Some(p) => match p.collect_until(cleanup_deadline) {
+                Ok((raw, trunc)) => (raw, trunc, None),
+                Err(pending) => {
+                    cleanup_incomplete = true;
+                    (Vec::new(), false, Some(pending))
+                }
+            },
+            None => (Vec::new(), false, None),
+        };
+
+        if cleanup_incomplete {
+            warnings.push(
+                "process-tree cleanup incomplete before deadline; handed off to background reaper"
+                    .to_owned(),
+            );
+            spawn_reaper_thread(
+                if exit_status.is_none() { Some(child) } else { None },
+                job,
+                leftover_stdout,
+                leftover_stderr,
+                root_pid,
+            );
+        } else {
+            drop(job);
+        }
+
         let exit_code = exit_status.and_then(|s| s.code());
-
-        drop(job);
-
-        let (raw_stdout, stdout_truncated) = stdout_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
-        let (raw_stderr, stderr_truncated) = stderr_handle
-            .and_then(|h| h.join().ok())
-            .unwrap_or_default();
 
         Ok(ProcessTreeOutcome {
             status: outcome_status,
@@ -511,6 +1021,8 @@ mod win_impl {
             stderr: decode_raw_output(&raw_stderr),
             stdout_truncated,
             stderr_truncated,
+            cleanup_incomplete,
+            warnings,
             duration_ms: started.elapsed().as_millis() as u64,
             root_pid,
         })
@@ -535,10 +1047,41 @@ mod unix_impl {
         pub fn wait_until_empty(&self, _timeout: Duration) -> bool {
             true
         }
+
+        pub fn wait_until_empty_deadline(&self, _deadline: Instant) -> bool {
+            true
+        }
+    }
+
+    impl JobAssigner for SystemJobAssigner {
+        fn assign_process(&self, _job: &JobObject, _process_handle: usize, _pid: u32) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl ThreadResumer for SystemThreadResumer {
+        fn resume_threads(&self, _pid: u32) -> io::Result<()> {
+            Ok(())
+        }
     }
 
     pub fn spawn_in_job(cmd: &mut Command, _job: &JobObject) -> io::Result<Child> {
         cmd.spawn()
+    }
+
+    pub fn spawn_tree_with_hooks(
+        cmd: &mut Command,
+        _hooks: &ProcessControlHooks,
+    ) -> io::Result<SpawnTreeOutcome> {
+        let child = cmd.spawn()?;
+        Ok(SpawnTreeOutcome::InJob {
+            child,
+            job: Arc::new(JobObject),
+        })
+    }
+
+    pub fn terminate_process_tree_toolhelp(_root_pid: u32, _exit_code: u32, _deadline: Instant) -> bool {
+        true
     }
 
     pub fn is_process_alive(pid: u32) -> bool {
@@ -555,6 +1098,7 @@ mod unix_impl {
         on_pid: Option<&dyn Fn(u32)>,
     ) -> io::Result<ProcessTreeOutcome> {
         let started = Instant::now();
+        let deadline = config.deadline.unwrap_or_else(|| started + config.timeout);
         if cancel.is_cancelled() {
             return Ok(ProcessTreeOutcome {
                 status: ProcessTreeStatus::Cancelled,
@@ -564,6 +1108,23 @@ mod unix_impl {
                 stderr: decode_raw_output(&[]),
                 stdout_truncated: false,
                 stderr_truncated: false,
+                cleanup_incomplete: false,
+                warnings: Vec::new(),
+                duration_ms: 0,
+                root_pid: 0,
+            });
+        }
+        if Instant::now() >= deadline {
+            return Ok(ProcessTreeOutcome {
+                status: ProcessTreeStatus::TimedOut,
+                exit_code: None,
+                exit_status: None,
+                stdout: decode_raw_output(&[]),
+                stderr: decode_raw_output(&[]),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                cleanup_incomplete: false,
+                warnings: Vec::new(),
                 duration_ms: 0,
                 root_pid: 0,
             });
@@ -590,16 +1151,20 @@ mod unix_impl {
             }
         }
         let max_bytes = config.max_capture_bytes;
-        let stdout_handle = child
-            .stdout
-            .take()
-            .map(|pipe| std::thread::spawn(move || read_pipe_bounded(pipe, max_bytes)));
-        let stderr_handle = child
-            .stderr
-            .take()
-            .map(|pipe| std::thread::spawn(move || read_pipe_bounded(pipe, max_bytes)));
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let slot_out = Arc::new(Mutex::new(None));
+        let slot_err = Arc::new(Mutex::new(None));
+        let stdout_handle = child.stdout.take().map(|pipe| {
+            let c = Arc::clone(&cancelled);
+            let s = Arc::clone(&slot_out);
+            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s))
+        });
+        let stderr_handle = child.stderr.take().map(|pipe| {
+            let c = Arc::clone(&cancelled);
+            let s = Arc::clone(&slot_err);
+            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s))
+        });
 
-        let deadline = Instant::now() + config.timeout;
         let (status, exit_status) = loop {
             if cancel.is_cancelled() {
                 let _ = child.kill();
@@ -640,6 +1205,8 @@ mod unix_impl {
             stderr: decode_raw_output(&raw_stderr),
             stdout_truncated,
             stderr_truncated,
+            cleanup_incomplete: false,
+            warnings: Vec::new(),
             duration_ms: started.elapsed().as_millis() as u64,
             root_pid,
         })
@@ -647,7 +1214,19 @@ mod unix_impl {
 }
 
 #[cfg(windows)]
-pub use win_impl::{is_process_alive, run_command_in_job, spawn_in_job, JobObject};
+pub use win_impl::{
+    is_process_alive, resume_process_threads, run_command_in_job, spawn_in_job,
+    spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
+};
+
+#[cfg(windows)]
+pub(crate) use win_impl::{
+    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread,
+    wait_process_or_stop_event, WinEvent,
+};
 
 #[cfg(not(windows))]
-pub use unix_impl::{is_process_alive, run_command_in_job, spawn_in_job, JobObject};
+pub use unix_impl::{
+    is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
+    terminate_process_tree_toolhelp, JobObject,
+};

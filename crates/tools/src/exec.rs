@@ -13,7 +13,8 @@ use serde_json::json;
 use crate::files::resolve_workspace_path;
 use crate::jobs::{CancelToken, JobKind, JobRegistry, JobState};
 use crate::windows_process::{
-    run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES,
+    run_command_in_job, ProcessControlHooks, ProcessTreeRunConfig, ProcessTreeStatus,
+    DEFAULT_CLEANUP_TIMEOUT, DEFAULT_MAX_CAPTURE_BYTES,
 };
 use crate::ToolsError;
 
@@ -76,6 +77,10 @@ pub struct BashOptions {
     pub compress_config: Option<BashCompressConfig>,
     /// 单流最大捕获字节数 / Max captured bytes per stream (default 4 MiB).
     pub max_capture_bytes: Option<usize>,
+    /// 清理阶段最大等待超时（None 时默认 1500ms）/ Cleanup deadline after process kill or completion.
+    pub cleanup_timeout: Option<Duration>,
+    /// 可注入的进程控制钩子（用于测试 Job 降级、Resume 失败注入等）/ Injectable process-control hooks.
+    pub hooks: ProcessControlHooks,
 }
 
 /// 命令执行结果状态 / Terminal status of an h.bash execution.
@@ -130,6 +135,18 @@ pub struct BashResult {
     pub output: String,
     pub stdout_lossy: bool,
     pub stderr_lossy: bool,
+    /// stdout 是否在 max_capture_bytes 处被截断 / Whether stdout exceeded max_capture_bytes and was truncated.
+    #[serde(default)]
+    pub stdout_truncated: bool,
+    /// stderr 是否在 max_capture_bytes 处被截断 / Whether stderr exceeded max_capture_bytes and was truncated.
+    #[serde(default)]
+    pub stderr_truncated: bool,
+    /// 进程树/管道清理是否超时未完全收尾 / Whether post-kill cleanup exceeded cleanup_timeout and moved to reaper.
+    #[serde(default)]
+    pub cleanup_incomplete: bool,
+    /// 非致命运行时告警（Job 降级、输出截断、清理超时）/ Non-fatal warnings (Job fallback, truncation, incomplete cleanup).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     #[serde(skip)]
     pub raw_stdout: Vec<u8>,
     #[serde(skip)]
@@ -139,6 +156,9 @@ pub struct BashResult {
     pub duration_ms: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_ref: Option<BlobRef>,
+    /// 存储中记录截断标记与告警的 JSON 元数据引用 / Blob ref to output metadata (truncated flags & warnings).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_meta_ref: Option<BlobRef>,
 }
 
 /// 校验并将 cwd 解析为工作区内存在的目录 / Validate and resolve cwd inside workspace_root.
@@ -445,12 +465,16 @@ pub fn execute_bash(
         jobs.set_pid(&job_id_for_pid, pid);
     };
 
+    let cleanup_timeout = opts.cleanup_timeout.unwrap_or(DEFAULT_CLEANUP_TIMEOUT);
     let outcome = run_command_in_job(
         command,
         ProcessTreeRunConfig {
             timeout,
+            deadline: None,
+            cleanup_timeout,
             max_capture_bytes,
             stdin_bytes: None,
+            hooks: opts.hooks.clone(),
         },
         &cancel,
         Some(&on_pid),
@@ -480,12 +504,37 @@ pub fn execute_bash(
     let timed_out = status == ExecStatus::TimedOut;
     let cancelled = status == ExecStatus::Cancelled;
 
+    let mut warnings = outcome.warnings.clone();
+    if outcome.stdout_truncated || outcome.stderr_truncated {
+        warnings.push(format!(
+            "output truncated at max_capture_bytes={max_capture_bytes} (stdout_truncated={}, stderr_truncated={})",
+            outcome.stdout_truncated, outcome.stderr_truncated
+        ));
+    }
+
     let combined = combine_streams(&outcome.stdout.text, &outcome.stderr.text);
     let mut output_ref = None;
+    let mut output_meta_ref = None;
     if let Some(st) = store {
         if !combined.is_empty() {
             if let Ok(blob) = st.put_blob(combined.as_bytes(), "text/plain; charset=utf-8") {
                 output_ref = Some(blob);
+            }
+        }
+        let meta = json!({
+            "job_id": job_id.as_str(),
+            "output_ref": output_ref,
+            "max_capture_bytes": max_capture_bytes,
+            "stdout_truncated": outcome.stdout_truncated,
+            "stderr_truncated": outcome.stderr_truncated,
+            "stdout_lossy": outcome.stdout.lossy,
+            "stderr_lossy": outcome.stderr.lossy,
+            "cleanup_incomplete": outcome.cleanup_incomplete,
+            "warnings": warnings,
+        });
+        if let Ok(meta_bytes) = serde_json::to_vec(&meta) {
+            if let Ok(blob) = st.put_blob(&meta_bytes, "application/json") {
+                output_meta_ref = Some(blob);
             }
         }
     }
@@ -495,7 +544,7 @@ pub fn execute_bash(
         .unwrap_or(features.enable_bash_compress);
     let compress_cfg = opts.compress_config.unwrap_or_default();
 
-    let (output, compressed, error_context) = match status {
+    let (mut output, compressed, error_context) = match status {
         ExecStatus::Succeeded => {
             if compress_enabled {
                 let (folded, did_fold) = fold_exit_zero_output(&combined, &compress_cfg);
@@ -526,6 +575,22 @@ pub fn execute_bash(
         }
     };
 
+    if !warnings.is_empty() {
+        let notice = warnings
+            .iter()
+            .map(|w| format!("[warning: {w}]"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if output.is_empty() {
+            output = notice;
+        } else {
+            if !output.ends_with('\n') {
+                output.push('\n');
+            }
+            output.push_str(&notice);
+        }
+    }
+
     let job_state = match status {
         ExecStatus::Succeeded => JobState::Succeeded,
         ExecStatus::Failed | ExecStatus::TimedOut => JobState::Failed,
@@ -539,9 +604,19 @@ pub fn execute_bash(
             "exit_code": outcome.exit_code,
             "timed_out": timed_out,
             "cancelled": cancelled,
+            "stdout_truncated": outcome.stdout_truncated,
+            "stderr_truncated": outcome.stderr_truncated,
+            "cleanup_incomplete": outcome.cleanup_incomplete,
+            "warnings": warnings,
         }))
     };
-    let refs = output_ref.iter().cloned().collect();
+    let mut refs = Vec::new();
+    if let Some(r) = &output_ref {
+        refs.push(r.clone());
+    }
+    if let Some(m) = &output_meta_ref {
+        refs.push(m.clone());
+    }
     jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err);
 
     Ok(BashResult {
@@ -556,10 +631,15 @@ pub fn execute_bash(
         output,
         stdout_lossy: outcome.stdout.lossy,
         stderr_lossy: outcome.stderr.lossy,
+        stdout_truncated: outcome.stdout_truncated,
+        stderr_truncated: outcome.stderr_truncated,
+        cleanup_incomplete: outcome.cleanup_incomplete,
+        warnings,
         raw_stdout: outcome.stdout.raw,
         raw_stderr: outcome.stderr.raw,
         error_context,
         duration_ms: outcome.duration_ms,
         output_ref,
+        output_meta_ref,
     })
 }

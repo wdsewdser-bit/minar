@@ -27,8 +27,9 @@ pub use journal::{
     ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
 };
 pub use daemon::{
-    DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus, LogLine,
-    LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL,
+    utf8_safe_split_index, DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions,
+    DaemonStatus, LogLine, LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES,
+    DEFAULT_DAEMON_LOG_TAIL, DEFAULT_DAEMON_MAX_LINE_BYTES,
 };
 pub use exec::{
     execute_bash, extract_error_context, fold_exit_zero_output, BashCompressConfig, BashOptions,
@@ -37,16 +38,19 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use preflight::{
-    classify_node_output, classify_rustfmt_output, detect_rust_edition, run_command_with_timeout,
-    run_preflight_gate, run_preflight_gate_with_timeouts, safe_cli_path_arg, CommandExecOutcome,
-    DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
-    PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    classify_node_output, classify_rustfmt_output, detect_rust_edition,
+    run_command_with_deadline, run_command_with_timeout, run_preflight_gate,
+    run_preflight_gate_arc, run_preflight_gate_with_timeouts, safe_cli_path_arg,
+    CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
+    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
     SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
     DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 pub use windows_process::{
-    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, DecodedOutput,
-    JobObject, ProcessTreeOutcome, ProcessTreeRunConfig, ProcessTreeStatus,
+    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, spawn_tree_with_hooks,
+    terminate_process_tree_toolhelp, DecodedOutput, JobAssigner, JobObject, ProcessControlHooks,
+    ProcessTreeOutcome, ProcessTreeRunConfig, ProcessTreeStatus, SpawnTreeOutcome,
+    SystemJobAssigner, SystemThreadResumer, ThreadResumer, DEFAULT_CLEANUP_TIMEOUT,
     DEFAULT_MAX_CAPTURE_BYTES,
 };
 

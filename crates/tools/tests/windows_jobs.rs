@@ -4,17 +4,19 @@
 //! h.daemon_start/logs/stop, feature-gated exit-0 folding, +-10-line error/stack extraction, and edge cases.
 
 use std::fs;
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::process::{Command, Stdio};
+use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::{
-    is_process_alive, run_command_with_timeout, BatchOptions, BashOptions, BashShell,
-    CancelToken, CommandExecOutcome, DaemonLogsOptions, DaemonStartOptions, ExecStatus,
-    PreflightChecker, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    TierCheckResult, ToolGateway, ToolsError, TouchedFile,
+    is_process_alive, run_command_with_timeout, spawn_tree_with_hooks, utf8_safe_split_index,
+    BatchOptions, BashOptions, BashShell, CancelToken, CommandExecOutcome, DaemonLogsOptions,
+    DaemonManager, DaemonStartOptions, ExecStatus, JobAssigner, JobObject, PreflightChecker,
+    PreflightStatus, ProcessControlHooks, SyntaxPreflightChecker, SyntaxToolOutcome,
+    SyntaxToolRunner, ThreadResumer, TierCheckResult, ToolGateway, ToolsError, TouchedFile,
 };
 use harness_types::events::DaemonState;
 use harness_types::{HarnessFeatures, RejectionCode};
@@ -120,7 +122,7 @@ fn grandchild_process_killed_on_bash_timeout_cmd_and_powershell() {
         .bash(
             &cmd_str,
             BashOptions {
-                timeout_ms: Some(2200),
+                timeout_ms: Some(3500),
                 shell: BashShell::Cmd,
                 ..BashOptions::default()
             },
@@ -158,7 +160,7 @@ fn grandchild_process_killed_on_bash_timeout_cmd_and_powershell() {
         .bash(
             &ps_script,
             BashOptions {
-                timeout_ms: Some(2200),
+                timeout_ms: Some(3500),
                 shell: BashShell::PowerShell,
                 ..BashOptions::default()
             },
@@ -198,7 +200,7 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     ]);
 
     let started = Instant::now();
-    let out = run_command_with_timeout(cmd, None, Duration::from_millis(2000));
+    let out = run_command_with_timeout(cmd, None, Duration::from_millis(3500));
     assert!(
         matches!(out, CommandExecOutcome::TimedOut),
         "expected TimedOut, got {out:?}"
@@ -247,9 +249,10 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
 
     let t0 = Instant::now();
     let tier1 = checker.check_tier1_with_timeout(&fx.workspace_root, &files, Duration::from_millis(150));
+    let elapsed = t0.elapsed();
     assert!(
-        t0.elapsed() < Duration::from_millis(400),
-        "Tier 1 should abort promptly once total timeout budget expires"
+        elapsed < Duration::from_millis(230),
+        "Tier 1 should abort strictly at ~150ms deadline without waiting 2*120ms, took {elapsed:?}"
     );
     assert_eq!(tier1, TierCheckResult::TimedOut);
 
@@ -659,3 +662,753 @@ exit 1
     assert!(events.iter().any(|e| e.event_type == "job.changed"));
     assert!(events.iter().any(|e| e.event_type == "daemon.changed"));
 }
+
+fn wait_until_dead(pid: u32, timeout: Duration) -> bool {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        if !is_process_alive(pid) {
+            return true;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    !is_process_alive(pid)
+}
+
+#[derive(Debug)]
+struct FailingJobAssigner;
+
+impl JobAssigner for FailingJobAssigner {
+    fn assign_process(
+        &self,
+        _job: &JobObject,
+        _process_handle: usize,
+        _pid: u32,
+    ) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "nested job forbidden by test policy",
+        ))
+    }
+}
+
+#[derive(Debug)]
+struct FailingThreadResumer;
+
+impl ThreadResumer for FailingThreadResumer {
+    fn resume_threads(&self, _pid: u32) -> std::io::Result<()> {
+        Err(std::io::Error::new(
+            ErrorKind::PermissionDenied,
+            "injected ResumeThread u32::MAX failure",
+        ))
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
+    let fx = TestFixture::new();
+    let mut guard = PidCleanupGuard::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    // 1. cleanup_timeout = Duration::ZERO 时，超时清理立即回报 cleanup_incomplete=true 并由后台 reaper 清理进程树。
+    let gc_pid_file = fx.workspace_root.join("reap_gc.pid");
+    let cmd = format!(
+        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 30",
+        gc_pid_file.display()
+    );
+    let t0 = Instant::now();
+    let res = gw
+        .bash(
+            &cmd,
+            BashOptions {
+                shell: BashShell::PowerShell,
+                timeout_ms: Some(3200),
+                cleanup_timeout: Some(Duration::ZERO),
+                ..BashOptions::default()
+            },
+        )
+        .expect("timed-out bash returns Ok");
+    assert_eq!(res.status, ExecStatus::TimedOut);
+    assert!(
+        t0.elapsed() < Duration::from_secs(5),
+        "bounded cleanup must not block long after 3.2s timeout, took {:?}",
+        t0.elapsed()
+    );
+    assert!(res.cleanup_incomplete);
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("cleanup incomplete")),
+        "expected cleanup incomplete warning, got {:?}",
+        res.warnings
+    );
+    assert!(res.output.contains("cleanup incomplete"));
+
+    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(2));
+    guard.track(gc_pid);
+    assert!(
+        wait_until_dead(gc_pid, Duration::from_secs(4)),
+        "background reaper must still kill grandchild PID {gc_pid}"
+    );
+
+    // 2. daemon stop 收尾不得持全局 map 锁阻塞其他守护进程查询（logs/list）。
+    let mgr = Arc::new(DaemonManager::new(
+        &fx.workspace_root,
+        Some(fx.open_store()),
+    ));
+    mgr.start(
+        "fast-svc",
+        "echo ready && ping -n 30 127.0.0.1 >nul",
+        DaemonStartOptions::default(),
+    )
+    .expect("start fast-svc");
+
+    let slow_gc_file = fx.workspace_root.join("slow_stop_gc.pid");
+    let slow_cmd = format!(
+        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 30",
+        slow_gc_file.display()
+    );
+    mgr.start(
+        "slow-svc",
+        &slow_cmd,
+        DaemonStartOptions {
+            shell: BashShell::PowerShell,
+            cleanup_timeout: Some(Duration::ZERO),
+            ..DaemonStartOptions::default()
+        },
+    )
+    .expect("start slow-svc");
+    let slow_gc_pid = wait_for_pid_file(&slow_gc_file, Duration::from_secs(4));
+    guard.track(slow_gc_pid);
+
+    let mgr_stop = Arc::clone(&mgr);
+    let stop_join = std::thread::spawn(move || mgr_stop.stop("slow-svc"));
+    let q0 = Instant::now();
+    let fast_logs = mgr
+        .logs("fast-svc", DaemonLogsOptions::default())
+        .expect("query fast-svc logs concurrently during slow-svc teardown");
+    let listed = mgr.list();
+    assert!(
+        q0.elapsed() < Duration::from_millis(200),
+        "concurrent logs/list must not block on stop teardown: {:?}",
+        q0.elapsed()
+    );
+    assert_eq!(fast_logs.daemon_id.as_str(), "fast-svc");
+    assert!(!listed.is_empty());
+
+    let stop_status = stop_join.join().expect("join stop").expect("stop slow-svc");
+    assert_eq!(stop_status.state, DaemonState::Stopped);
+    assert!(
+        wait_until_dead(slow_gc_pid, Duration::from_secs(4)),
+        "slow-svc grandchild {slow_gc_pid} must be reaped"
+    );
+    mgr.stop_all();
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item2_preflight_single_slow_last_file_blocking_read_and_default_traits() {
+    let fx = TestFixture::new();
+    let single_rs = fx.workspace_root.join("single.rs");
+    fs::write(&single_rs, "pub fn one() {}\n").expect("write single.rs");
+    let touched = vec![TouchedFile {
+        path_display: "single.rs".to_owned(),
+        abs_path: single_rs.clone(),
+        operation: harness_tools::ChangeOperation::Create,
+    }];
+
+    // 1. 单文件慢检查：60ms 预算下不得等待 250ms 也不得返回 Passed。
+    struct SlowSingleRunner;
+    impl SyntaxToolRunner for SlowSingleRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            std::thread::sleep(Duration::from_millis(250));
+            SyntaxToolOutcome::Passed
+        }
+    }
+    let checker_single =
+        SyntaxPreflightChecker::with_timeouts(Arc::new(SlowSingleRunner), Duration::from_millis(60));
+    let t0 = Instant::now();
+    let r1 = checker_single.check_tier1_with_timeout(
+        &fx.workspace_root,
+        &touched,
+        Duration::from_millis(60),
+    );
+    assert!(
+        t0.elapsed() < Duration::from_millis(160),
+        "single slow check must return promptly at budget, took {:?}",
+        t0.elapsed()
+    );
+    assert_eq!(r1, TierCheckResult::TimedOut);
+
+    // 2. 最后一个文件刚超时返回时，也不得返回 Passed。
+    struct OverrunRunner;
+    impl SyntaxToolRunner for OverrunRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            std::thread::sleep(Duration::from_millis(45));
+            SyntaxToolOutcome::Passed
+        }
+    }
+    let checker_overrun =
+        SyntaxPreflightChecker::with_timeouts(Arc::new(OverrunRunner), Duration::from_millis(20));
+    let r_last = checker_overrun.check_tier1_with_timeout(
+        &fx.workspace_root,
+        &touched,
+        Duration::from_millis(20),
+    );
+    assert_eq!(r_last, TierCheckResult::TimedOut);
+
+    // 3. 默认 trait 方法 check_syntax_with_timeout / check_tier1_with_timeout 不得忽略预算。
+    let r_def_syntax = OverrunRunner.check_syntax_with_timeout(
+        &fx.workspace_root,
+        "rs",
+        &single_rs,
+        Duration::from_millis(15),
+    );
+    assert_eq!(r_def_syntax, SyntaxToolOutcome::Skipped);
+    assert_eq!(
+        OverrunRunner.check_syntax_with_timeout(&fx.workspace_root, "rs", &single_rs, Duration::ZERO),
+        SyntaxToolOutcome::Skipped
+    );
+
+    struct NaiveTier1Checker;
+    impl PreflightChecker for NaiveTier1Checker {
+        fn check_tier1(
+            &self,
+            _workspace_root: &Path,
+            _touched_files: &[TouchedFile],
+        ) -> TierCheckResult {
+            std::thread::sleep(Duration::from_millis(45));
+            TierCheckResult::Passed
+        }
+        fn check_tier2(
+            &self,
+            _workspace_root: &Path,
+            _touched_files: &[TouchedFile],
+            _timeout: Duration,
+        ) -> TierCheckResult {
+            TierCheckResult::Passed
+        }
+    }
+    assert_eq!(
+        NaiveTier1Checker.check_tier1_with_timeout(
+            &fx.workspace_root,
+            &touched,
+            Duration::from_millis(15)
+        ),
+        TierCheckResult::TimedOut
+    );
+
+    // 4. 阻塞读取 / 不协作 checker 隔离：通过 condvar 模拟无限阻塞，超时立刻返回并在测试结束释放。
+    let gate = Arc::new((Mutex::new(false), Condvar::new()));
+    struct BlockingRunner(Arc<(Mutex<bool>, Condvar)>);
+    impl SyntaxToolRunner for BlockingRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            let (lock, cvar) = &*self.0;
+            let mut done = lock.lock().unwrap();
+            while !*done {
+                let (g, _) = cvar.wait_timeout(done, Duration::from_secs(2)).unwrap();
+                done = g;
+            }
+            SyntaxToolOutcome::Passed
+        }
+    }
+    let checker_block = Arc::new(SyntaxPreflightChecker::with_timeouts(
+        Arc::new(BlockingRunner(Arc::clone(&gate))),
+        Duration::from_millis(60),
+    ));
+    let tb = Instant::now();
+    let rb = checker_block.check_tier1_with_timeout(
+        &fx.workspace_root,
+        &touched,
+        Duration::from_millis(60),
+    );
+    assert_eq!(rb, TierCheckResult::TimedOut);
+    assert!(
+        tb.elapsed() < Duration::from_millis(160),
+        "blocking read/check inside Tier 1 must abort promptly: {:?}",
+        tb.elapsed()
+    );
+
+    // Gateway commit_batch 对不协作自定义 PreflightChecker 的 Tier 1 限时隔离验证。
+    let mut gw = ToolGateway::with_checker(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures {
+            enable_silent_preflight: true,
+            ..Default::default()
+        },
+        Arc::new(NaiveTier1Checker),
+    );
+    gw.begin_batch(BatchOptions {
+        tier1_timeout: Duration::from_millis(15),
+        ..BatchOptions::default()
+    })
+    .expect("begin batch");
+    gw.write("src/x.rs", "pub fn x() {}\n", Default::default())
+        .expect("write");
+    let report = gw.commit_batch().expect("commit");
+    assert_eq!(report.preflight.unwrap().status, PreflightStatus::Skipped);
+
+    {
+        let (lock, cvar) = &*gate;
+        *lock.lock().unwrap() = true;
+        cvar.notify_all();
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item3_daemon_concurrent_start_atomic_and_rollback() {
+    let fx = TestFixture::new();
+    let mgr = Arc::new(DaemonManager::new(
+        &fx.workspace_root,
+        Some(fx.open_store()),
+    ));
+    let counter_file = fx.workspace_root.join("concurrent_start.log");
+    let cmd = format!(
+        "Add-Content -Path '{}' -Value 'boot'; Start-Sleep -Seconds 30",
+        counter_file.display()
+    );
+
+    let threads = 6;
+    let barrier = Arc::new(Barrier::new(threads));
+    let mut handles = Vec::new();
+    for _ in 0..threads {
+        let m = Arc::clone(&mgr);
+        let b = Arc::clone(&barrier);
+        let c = cmd.clone();
+        handles.push(std::thread::spawn(move || {
+            b.wait();
+            m.start(
+                "race-svc",
+                &c,
+                DaemonStartOptions {
+                    shell: BashShell::PowerShell,
+                    ..DaemonStartOptions::default()
+                },
+            )
+        }));
+    }
+
+    let mut ok_count = 0usize;
+    let mut already_count = 0usize;
+    for h in handles {
+        match h.join().expect("join racer") {
+            Ok(st) => {
+                assert_eq!(st.state, DaemonState::Running);
+                ok_count += 1;
+            }
+            Err(ToolsError::DaemonAlreadyRunning { .. }) => {
+                already_count += 1;
+            }
+            Err(other) => panic!("unexpected concurrent start error: {other:?}"),
+        }
+    }
+    assert_eq!(ok_count, 1, "exactly one concurrent start may win");
+    assert_eq!(already_count, threads - 1);
+
+    // 等待胜出命令写入计数文件并确认只执行过一次。
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        if let Ok(txt) = fs::read_to_string(&counter_file) {
+            if !txt.trim().is_empty() {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    std::thread::sleep(Duration::from_millis(150));
+    let written = fs::read_to_string(&counter_file).expect("counter file must be written once");
+    assert_eq!(
+        written.lines().count(),
+        1,
+        "concurrent same-ID start must execute command strictly once, got: {written:?}"
+    );
+    let stopped = mgr.stop("race-svc").expect("stop winner");
+    assert_eq!(stopped.state, DaemonState::Stopped);
+
+    // 启动失败（ResumeThread 注入失败）必须回滚 Starting 占位，允许立即重试同一 ID。
+    let fail_res = mgr.start(
+        "rollback-svc",
+        "echo should_never_run",
+        DaemonStartOptions {
+            hooks: ProcessControlHooks {
+                thread_resumer: Arc::new(FailingThreadResumer),
+                ..ProcessControlHooks::default()
+            },
+            ..DaemonStartOptions::default()
+        },
+    );
+    assert!(fail_res.is_err());
+    assert!(matches!(
+        mgr.status("rollback-svc"),
+        Err(ToolsError::DaemonNotFound { .. })
+    ));
+
+    let retry = mgr
+        .start(
+            "rollback-svc",
+            "echo recovered && ping -n 10 127.0.0.1 >nul",
+            DaemonStartOptions::default(),
+        )
+        .expect("retry after failed start must succeed");
+    assert_eq!(retry.state, DaemonState::Running);
+    mgr.stop_all();
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item4_resume_thread_failure_kills_and_reaps_child() {
+    let fx = TestFixture::new();
+    let marker = fx.workspace_root.join("never_created.txt");
+    let ps_cmd = format!(
+        "Set-Content -Path '{}' -Value 'ran'",
+        marker.display()
+    );
+
+    // 1. 直接验证 spawn_tree_with_hooks 在 ResumeThread 失败时返回 Err 且中止挂起子进程。
+    let mut raw_cmd = Command::new("powershell.exe");
+    raw_cmd
+        .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped());
+    let hooks = ProcessControlHooks {
+        thread_resumer: Arc::new(FailingThreadResumer),
+        ..ProcessControlHooks::default()
+    };
+    let res = spawn_tree_with_hooks(&mut raw_cmd, &hooks);
+    assert!(res.is_err(), "ResumeThread failure must abort startup");
+    let err_msg = res.err().unwrap().to_string();
+    assert!(err_msg.contains("injected ResumeThread"), "got: {err_msg}");
+    assert!(
+        !marker.exists(),
+        "suspended process killed on ResumeThread failure must never execute user code"
+    );
+
+    // 2. 通过 h.bash 路径注入同样失败。
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let bash_err = gw
+        .bash(
+            &ps_cmd,
+            BashOptions {
+                shell: BashShell::PowerShell,
+                hooks,
+                ..BashOptions::default()
+            },
+        )
+        .expect_err("bash with ResumeThread failure must error");
+    assert!(bash_err.to_string().contains("injected ResumeThread"));
+    assert!(!marker.exists());
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
+    let fx = TestFixture::new();
+    let mut guard = PidCleanupGuard::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let (_, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+    let gc_file = fx.workspace_root.join("watch_gc.pid");
+    let fail_cmd = format!(
+        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden; while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}; Start-Sleep -Milliseconds 80; exit 7",
+        gc_file.display(),
+        gc_file.display()
+    );
+    let st = gw
+        .daemon_start(
+            "watch-fail",
+            &fail_cmd,
+            DaemonStartOptions {
+                shell: BashShell::PowerShell,
+                ..DaemonStartOptions::default()
+            },
+        )
+        .expect("start watch-fail");
+    let gc_pid = wait_for_pid_file(&gc_file, Duration::from_secs(4));
+    guard.track(gc_pid);
+
+    // 绝不先调用 daemon_logs / daemon_list / daemon_status，直接等待 Store 收到 watcher 主动发布的终态事件！
+    let store = fx.open_store();
+    let deadline = Instant::now() + Duration::from_secs(6);
+    let mut terminal_found = false;
+    while Instant::now() < deadline {
+        let events = store
+            .list_events(sess_id.as_str(), 0, 100)
+            .expect("list events");
+        if events.iter().any(|e| {
+            e.event_type == "daemon.changed"
+                && e.payload_json.get("daemon_id").and_then(|v| v.as_str()) == Some("watch-fail")
+                && e.payload_json.get("state").and_then(|v| v.as_str()) == Some("failed")
+                && e.payload_json.get("pid").is_none()
+        }) {
+            terminal_found = true;
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    assert!(
+        terminal_found,
+        "exit watcher must proactively emit terminal daemon.changed event without polling DaemonManager"
+    );
+
+    let after = gw.daemons().status("watch-fail").expect("read status");
+    assert_eq!(after.state, DaemonState::Failed);
+    assert_eq!(after.exit_code, Some(7));
+    assert_eq!(after.pid, None);
+    assert!(after.stopped_at_ms.is_some());
+    assert!(
+        wait_until_dead(gc_pid, Duration::from_secs(2)),
+        "exit watcher must clean residual grandchild {gc_pid}"
+    );
+
+    // 正常 exit 0 自退出同样应主动转为 Stopped。
+    gw.daemon_start(
+        "watch-ok",
+        "exit 0",
+        DaemonStartOptions {
+            shell: BashShell::PowerShell,
+            ..DaemonStartOptions::default()
+        },
+    )
+    .expect("start watch-ok");
+    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < ok_deadline {
+        if let Ok(s) = gw.daemons().status("watch-ok") {
+            if s.state == DaemonState::Stopped {
+                assert_eq!(s.exit_code, Some(0));
+                return;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(30));
+    }
+    panic!(
+        "watch-ok did not transition to Stopped automatically (original started pid {:?})",
+        st.pid
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item6_daemon_log_chunk_preserves_utf8_across_64kib_boundary() {
+    // 1. 纯切分边界单测：65535 'a' + 3-byte '中' 不得在 65536 处撕裂多字节字符。
+    let mut buf = vec![b'a'; 65_535];
+    buf.extend_from_slice("中TAIL".as_bytes());
+    let split1 = utf8_safe_split_index(&buf, 65_536);
+    assert_eq!(split1, 65_535);
+    let tail_slice = &buf[split1..];
+    assert_eq!(std::str::from_utf8(tail_slice).unwrap(), "中TAIL");
+
+    // 4-byte emoji '🚀' straddling boundary
+    let mut buf4 = vec![b'x'; 65_534];
+    buf4.extend_from_slice("🚀ok".as_bytes());
+    assert_eq!(utf8_safe_split_index(&buf4, 65_536), 65_534);
+
+    // 真无效字节 0xFF 必须向前推进，不可卡死
+    let mut bad = vec![b'b'; 65_535];
+    bad.push(0xFF);
+    bad.push(b'z');
+    assert_eq!(utf8_safe_split_index(&bad, 65_536), 65_536);
+
+    // 2. 端到端 daemon 日志流：跨 64KiB 边界输出无损还原且 lossy=false。
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let ps_cmd = "$s = [Console]::OpenStandardOutput(); $a = [System.Text.Encoding]::ASCII.GetBytes(('a' * 65535)); $u = [System.Text.Encoding]::UTF8.GetBytes(\"中TAIL\" + [char]10); $s.Write($a, 0, $a.Length); $s.Write($u, 0, $u.Length); $s.Flush()";
+    gw.daemon_start(
+        "utf8-64k",
+        ps_cmd,
+        DaemonStartOptions {
+            shell: BashShell::PowerShell,
+            ..DaemonStartOptions::default()
+        },
+    )
+    .expect("start utf8-64k");
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    while Instant::now() < deadline {
+        if let Ok(st) = gw.daemons().status("utf8-64k") {
+            if st.state == DaemonState::Stopped {
+                break;
+            }
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+
+    let logs = gw
+        .daemon_logs("utf8-64k", DaemonLogsOptions { lines: Some(10) })
+        .expect("fetch logs");
+    assert!(logs.lines.len() >= 2, "expected 64KiB split into >=2 lines, got {}", logs.lines.len());
+    assert!(
+        logs.lines.iter().all(|l| !l.lossy),
+        "cross-64KiB UTF-8 char must not be marked lossy: {:?}",
+        logs.lines.iter().map(|l| (l.text.len(), l.lossy)).collect::<Vec<_>>()
+    );
+    let joined: String = logs.lines.iter().map(|l| l.text.as_str()).collect();
+    assert_eq!(joined, format!("{}中TAIL", "a".repeat(65_535)));
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item7_bash_truncated_flags_and_store_metadata() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    let out_200 = "O".repeat(200);
+    let err_200 = "E".repeat(200);
+    let res = gw
+        .bash(
+            &format!("echo {out_200} & echo {err_200} 1>&2"),
+            BashOptions {
+                shell: BashShell::Cmd,
+                max_capture_bytes: Some(32),
+                ..BashOptions::default()
+            },
+        )
+        .expect("truncated bash returns Ok");
+    assert_eq!(res.status, ExecStatus::Succeeded);
+    assert!(res.stdout_truncated);
+    assert!(res.stderr_truncated);
+    assert!(res.stdout.len() <= 32);
+    assert!(res.stderr.len() <= 32);
+    assert!(
+        res.output.contains("truncated")
+            && res.output.contains("stdout_truncated=true")
+            && res.output.contains("stderr_truncated=true"),
+        "rendered output must explicitly warn about truncation, got: {}",
+        res.output
+    );
+
+    let meta_ref = res.output_meta_ref.expect("output_meta_ref must be stored");
+    let store = fx.open_store();
+    let meta_bytes = store
+        .get_blob(&meta_ref.blake3)
+        .expect("read output metadata blob")
+        .expect("metadata blob must exist");
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).expect("parse metadata json");
+    assert_eq!(meta["stdout_truncated"], json!(true));
+    assert_eq!(meta["stderr_truncated"], json!(true));
+    assert_eq!(meta["max_capture_bytes"], json!(32));
+
+    // 反例：未超限时 truncated 保持 false，且无截断提示。
+    let clean = gw
+        .bash(
+            "echo short",
+            BashOptions {
+                shell: BashShell::Cmd,
+                max_capture_bytes: Some(4096),
+                ..BashOptions::default()
+            },
+        )
+        .expect("clean bash");
+    assert!(!clean.stdout_truncated);
+    assert!(!clean.stderr_truncated);
+    assert!(!clean.output.contains("truncated"));
+}
+
+#[test]
+#[cfg(windows)]
+fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
+    let fx = TestFixture::new();
+    let mut guard = PidCleanupGuard::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+
+    // 1. h.bash 加入作业对象失败 -> 仍执行命令、产生告警，并在超时后通过 ToolHelp 杀灭孙进程。
+    let gc_pid_file = fx.workspace_root.join("toolhelp_bash_gc.pid");
+    let bash_cmd = format!(
+        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait",
+        gc_pid_file.display()
+    );
+    let hooks = ProcessControlHooks {
+        job_assigner: Arc::new(FailingJobAssigner),
+        ..ProcessControlHooks::default()
+    };
+    let res = gw
+        .bash(
+            &bash_cmd,
+            BashOptions {
+                shell: BashShell::PowerShell,
+                timeout_ms: Some(4500),
+                hooks: hooks.clone(),
+                ..BashOptions::default()
+            },
+        )
+        .expect("degraded bash executes and times out cleanly");
+    assert_eq!(res.status, ExecStatus::TimedOut);
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("ToolHelp") && w.contains("nested job forbidden")),
+        "expected ToolHelp fallback warning, got {:?}",
+        res.warnings
+    );
+    assert!(
+        res.output.contains("ToolHelp"),
+        "rendered output must not stay silent on fallback: {}",
+        res.output
+    );
+
+    let gc_pid = fs::read_to_string(&gc_pid_file)
+        .expect("command must have executed and written grandchild PID")
+        .trim()
+        .parse::<u32>()
+        .expect("parse grandchild PID");
+    guard.track(gc_pid);
+    assert!(
+        wait_until_dead(gc_pid, Duration::from_secs(2)),
+        "grandchild PID {gc_pid} must be terminated via ToolHelp fallback"
+    );
+
+    // 2. daemon_start 加入作业对象失败 -> 仍可运行并带告警，stop 时经 ToolHelp 杀灭孙进程。
+    let d_gc_file = fx.workspace_root.join("toolhelp_daemon_gc.pid");
+    let d_cmd = format!(
+        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden; Start-Sleep -Seconds 60",
+        d_gc_file.display()
+    );
+    let d_status = gw
+        .daemon_start(
+            "degraded-svc",
+            &d_cmd,
+            DaemonStartOptions {
+                shell: BashShell::PowerShell,
+                hooks,
+                ..DaemonStartOptions::default()
+            },
+        )
+        .expect("degraded daemon_start succeeds");
+    assert_eq!(d_status.state, DaemonState::Running);
+    assert!(
+        d_status
+            .warnings
+            .iter()
+            .any(|w| w.contains("ToolHelp") && w.contains("nested job forbidden")),
+        "daemon status must include fallback warning: {:?}",
+        d_status.warnings
+    );
+
+    let d_gc_pid = wait_for_pid_file(&d_gc_file, Duration::from_secs(4));
+    guard.track(d_gc_pid);
+
+    let stopped = gw.daemon_stop("degraded-svc").expect("stop degraded daemon");
+    assert_eq!(stopped.state, DaemonState::Stopped);
+    assert!(
+        wait_until_dead(d_gc_pid, Duration::from_secs(2)),
+        "daemon grandchild PID {d_gc_pid} must be terminated via ToolHelp fallback"
+    );
+}
+

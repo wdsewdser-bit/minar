@@ -22,9 +22,8 @@ use crate::files::{
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate_with_timeouts, DefaultPreflightChecker, PreflightChecker,
-    PreflightDiagnostic, PreflightOutcome, PreflightStatus, TouchedFile,
-    DEFAULT_SYNTAX_TOOL_TIMEOUT,
+    run_preflight_gate_arc, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
+    PreflightOutcome, PreflightStatus, TouchedFile, DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
 
@@ -591,8 +590,8 @@ impl ToolGateway {
             .options
             .run_tier2
             .unwrap_or(batch.options.squash_transaction);
-        let outcome = run_preflight_gate_with_timeouts(
-            self.checker.as_ref(),
+        let outcome = run_preflight_gate_arc(
+            Arc::clone(&self.checker),
             &self.workspace_root,
             &batch.touched_files,
             batch.options.tier1_timeout,
@@ -813,6 +812,7 @@ impl ToolGateway {
                         shell: a.shell,
                         max_log_lines: a.max_log_lines,
                         port: a.port,
+                        ..DaemonStartOptions::default()
                     },
                 )?;
                 Ok(serde_json::to_value(res)?)

@@ -1,16 +1,17 @@
 //! h.daemon_start / h.daemon_logs / h.daemon_stop 后台开发服务托管：
-//! 日志环形缓冲拉取、停止时 Windows Job Object 整树清理，以及宿主退出时不留孤儿（W10）。
-//! Managed background dev-service daemons (h.daemon_start / daemon_logs / daemon_stop):
-//! bounded ring-buffer logs, full process-tree termination on stop, and zero-orphan Drop cleanup (W10).
+//! 启动前原子 Starting 占位、主动退出监视线程、UTF-8 安全切块环形缓冲、
+//! 有界清理（绝不持全局锁等待）及 Job Object / ToolHelp 降级整树清理（W10）。
+//! Managed background dev-service daemons: atomic Starting reservation, active exit watcher,
+//! UTF-8-safe chunked ring buffer, lock-free bounded cleanup, and Job/ToolHelp tree teardown (W10).
 
 use std::collections::{HashMap, VecDeque};
 use std::io::Read;
 use std::path::PathBuf;
 use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
 use harness_types::events::{DaemonState, PersistentEvent};
@@ -23,15 +24,29 @@ use serde_json::{json, Value};
 use crate::exec::{build_shell_command, resolve_workspace_cwd, BashShell};
 use crate::files::compute_blake3;
 use crate::jobs::now_unix_ms;
-use crate::windows_process::{decode_raw_output, spawn_in_job, JobObject};
+use crate::windows_process::{
+    decode_raw_output, spawn_tree_with_hooks, terminate_process_tree_toolhelp, JobObject,
+    ProcessControlHooks, SpawnTreeOutcome, DEFAULT_CLEANUP_TIMEOUT,
+};
 use crate::ToolsError;
 
+#[cfg(windows)]
+use std::os::windows::io::AsRawHandle;
+
+#[cfg(windows)]
+use crate::windows_process::{
+    bounded_wait_child, open_process_sync_handle, spawn_reaper_thread, wait_process_or_stop_event,
+    WinEvent,
+};
+
 static DAEMON_EVENT_SEQ: AtomicU64 = AtomicU64::new(1);
+static DAEMON_GEN_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 守护进程默认日志环形缓冲行数上限 / Default ring-buffer capacity in lines.
 pub const DEFAULT_DAEMON_LOG_LINES: usize = 2000;
 
-/// 单行日志最大字节数（64 KiB），防止无换行符刷爆内存 / Per-line byte cap (64 KiB).
+/// 单行日志最大字节数（64 KiB），切块时保留末尾不完整 UTF-8 序列到下一块。
+/// Per-line byte cap (64 KiB); splits preserve trailing incomplete UTF-8 sequences across chunks.
 pub const DEFAULT_DAEMON_MAX_LINE_BYTES: usize = 64 * 1024;
 
 /// 默认每次 daemon_logs 拉取的末尾行数 / Default number of tail lines returned by h.daemon_logs.
@@ -134,10 +149,71 @@ impl LogRingBuffer {
     }
 }
 
-fn pump_stream_to_ring<R: Read>(mut pipe: R, stream: LogStream, ring: LogRingBuffer) {
+/// 在不超过 max_len 的位置寻找 UTF-8 安全切分点，保留末尾不完整的多字节 UTF-8 序列到下一块。
+/// Compute a UTF-8 boundary split <= max_len so trailing incomplete multi-byte sequences stay buffered.
+pub fn utf8_safe_split_index(buf: &[u8], max_len: usize) -> usize {
+    if buf.is_empty() || max_len == 0 {
+        return 0;
+    }
+    let end = buf.len().min(max_len);
+
+    // 最多回退 3 个续字节（10xx_xxxx）寻找尾部字符的起始字节（即使 buf.len() == max_len 也必须检查，避免恰好在读缓冲边界切碎多字节字符）。
+    let mut back = 0usize;
+    while back < 3 && back + 1 <= end {
+        let idx = end - 1 - back;
+        if (buf[idx] & 0xC0) == 0x80 {
+            back += 1;
+        } else {
+            break;
+        }
+    }
+    let lead_idx = end - 1 - back;
+    if (buf[lead_idx] & 0xC0) == 0x80 {
+        // 连续 4 个以上孤立续字节（本身就是非法 UTF-8），按 end 切分以保证前进。
+        return end;
+    }
+
+    let b = buf[lead_idx];
+    let expected_len = if b < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        1
+    };
+
+    if lead_idx + expected_len <= end {
+        end
+    } else if lead_idx > 0 {
+        lead_idx
+    } else {
+        end
+    }
+}
+
+fn pump_stream_to_ring<R: Read>(
+    mut pipe: R,
+    stream: LogStream,
+    ring: LogRingBuffer,
+    max_line_bytes: usize,
+    #[cfg(windows)] cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
+    #[cfg(windows)] handle_slot: Option<Arc<Mutex<Option<usize>>>>,
+) {
     let mut pending: Vec<u8> = Vec::new();
     let mut buf = [0u8; 4096];
+    let chunk_cap = max_line_bytes.max(4);
+
     loop {
+        #[cfg(windows)]
+        if let Some(c) = cancelled.as_ref() {
+            if c.load(Ordering::Acquire) {
+                break;
+            }
+        }
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
@@ -150,10 +226,17 @@ fn pump_stream_to_ring<R: Read>(mut pipe: R, stream: LogStream, ring: LogRingBuf
                     if line.last() == Some(&b'\r') {
                         line.pop();
                     }
+                    // 单行本身超过上限时同样采用 UTF-8 安全切块。
+                    while line.len() > chunk_cap {
+                        let split_at = utf8_safe_split_index(&line, chunk_cap);
+                        let part: Vec<u8> = line.drain(..split_at).collect();
+                        ring.push_raw_line(stream, &part);
+                    }
                     ring.push_raw_line(stream, &line);
                 }
-                while pending.len() >= DEFAULT_DAEMON_MAX_LINE_BYTES {
-                    let chunk: Vec<u8> = pending.drain(..DEFAULT_DAEMON_MAX_LINE_BYTES).collect();
+                while pending.len() >= chunk_cap {
+                    let split_at = utf8_safe_split_index(&pending, chunk_cap);
+                    let chunk: Vec<u8> = pending.drain(..split_at).collect();
                     ring.push_raw_line(stream, &chunk);
                 }
             }
@@ -164,8 +247,21 @@ fn pump_stream_to_ring<R: Read>(mut pipe: R, stream: LogStream, ring: LogRingBuf
         if pending.last() == Some(&b'\r') {
             pending.pop();
         }
+        while pending.len() > chunk_cap {
+            let split_at = utf8_safe_split_index(&pending, chunk_cap);
+            let part: Vec<u8> = pending.drain(..split_at).collect();
+            ring.push_raw_line(stream, &part);
+        }
         ring.push_raw_line(stream, &pending);
     }
+
+    #[cfg(windows)]
+    if let Some(slot) = handle_slot {
+        if let Ok(mut guard) = slot.lock() {
+            *guard = None;
+        }
+    }
+    drop(pipe);
 }
 
 /// h.daemon_start 参数 / Options for h.daemon_start.
@@ -174,7 +270,10 @@ pub struct DaemonStartOptions {
     pub cwd: Option<String>,
     pub shell: BashShell,
     pub max_log_lines: Option<usize>,
+    pub max_line_bytes: Option<usize>,
     pub port: Option<u16>,
+    pub cleanup_timeout: Option<Duration>,
+    pub hooks: ProcessControlHooks,
 }
 
 /// h.daemon_logs 参数 / Options for h.daemon_logs.
@@ -196,6 +295,9 @@ pub struct DaemonStatus {
     pub port: Option<u16>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub exit_code: Option<i32>,
+    pub cleanup_incomplete: bool,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
     pub started_at_ms: i64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub stopped_at_ms: Option<i64>,
@@ -223,359 +325,213 @@ struct DaemonSessionContext {
     device_id: Option<DeviceId>,
 }
 
+#[cfg(windows)]
+struct DaemonPipeTask {
+    rx: mpsc::Receiver<()>,
+    join: Option<JoinHandle<()>>,
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    handle_slot: Arc<Mutex<Option<usize>>>,
+}
+
+#[cfg(windows)]
+impl DaemonPipeTask {
+    fn cancel_io(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Release);
+        if let Ok(guard) = self.handle_slot.lock() {
+            if let Some(raw) = *guard {
+                unsafe {
+                    windows_sys::Win32::System::IO::CancelIoEx(
+                        raw as windows_sys::Win32::Foundation::HANDLE,
+                        std::ptr::null(),
+                    );
+                }
+            }
+        }
+    }
+
+    fn wait_until(mut self, deadline: Instant) -> Result<(), Self> {
+        let rem = deadline.saturating_duration_since(Instant::now());
+        if self.rx.recv_timeout(rem).is_ok() {
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            return Ok(());
+        }
+        self.cancel_io();
+        if self.rx.recv_timeout(Duration::from_millis(60)).is_ok() {
+            if let Some(j) = self.join.take() {
+                let _ = j.join();
+            }
+            return Ok(());
+        }
+        Err(self)
+    }
+}
+
+#[cfg(not(windows))]
+struct DaemonPipeTask {
+    join: Option<JoinHandle<()>>,
+}
+
+struct DaemonRuntime {
+    root_pid: u32,
+    cleanup_timeout: Duration,
+    job: Option<Arc<JobObject>>,
+    child: Option<Child>,
+    stdout_task: Option<DaemonPipeTask>,
+    stderr_task: Option<DaemonPipeTask>,
+    #[cfg(windows)]
+    stop_ev: Arc<WinEvent>,
+    monitor_done_rx: Option<mpsc::Receiver<()>>,
+    monitor_thread: Option<JoinHandle<()>>,
+}
+
 struct ManagedDaemon {
+    generation: u64,
     status: DaemonStatus,
     ring: LogRingBuffer,
-    job: Option<JobObject>,
-    child: Option<Child>,
-    stdout_thread: Option<JoinHandle<()>>,
-    stderr_thread: Option<JoinHandle<()>>,
+    runtime: Option<DaemonRuntime>,
 }
 
-impl ManagedDaemon {
-    fn refresh_liveness(&mut self) -> bool {
-        if self.status.state != DaemonState::Running {
-            return false;
-        }
-        let Some(child) = self.child.as_mut() else {
-            return false;
-        };
-        match child.try_wait() {
-            Ok(Some(exit)) => {
-                let code = exit.code();
-                self.status.state = if exit.success() {
-                    DaemonState::Stopped
-                } else {
-                    DaemonState::Failed
-                };
-                self.status.exit_code = code;
-                self.status.pid = None;
-                self.status.stopped_at_ms = Some(now_unix_ms());
-                self.cleanup_handles();
-                true
-            }
-            Ok(None) => false,
-            Err(_) => {
-                self.status.state = DaemonState::Failed;
-                self.status.pid = None;
-                self.status.stopped_at_ms = Some(now_unix_ms());
-                self.cleanup_handles();
-                true
+enum DaemonSlot {
+    Starting,
+    Managed(ManagedDaemon),
+}
+
+struct DaemonRegistryInner {
+    slots: HashMap<String, DaemonSlot>,
+}
+
+/// 停止或监控触发的锁外有界进程树清理（绝不持全局 map 锁阻塞）。
+/// Lock-free bounded teardown of a daemon's runtime handles; spawns background reaper on overrun.
+fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> bool {
+    let deadline = Instant::now() + rt.cleanup_timeout;
+    let mut incomplete = false;
+
+    #[cfg(windows)]
+    {
+        rt.stop_ev.signal();
+        if let Some(rx) = rt.monitor_done_rx.take() {
+            let rem = deadline.saturating_duration_since(Instant::now());
+            if rx.recv_timeout(rem.min(Duration::from_millis(250))).is_ok() {
+                if let Some(j) = rt.monitor_thread.take() {
+                    let _ = j.join();
+                }
             }
         }
     }
-
-    fn stop_tree(&mut self) {
-        if let Some(job) = self.job.as_ref() {
-            let _ = job.terminate(1);
-            let _ = job.wait_until_empty(Duration::from_secs(2));
+    #[cfg(not(windows))]
+    {
+        let _ = rt.monitor_done_rx.take();
+        if let Some(j) = rt.monitor_thread.take() {
+            let _ = j.join();
         }
-        if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
+    }
+
+    if let Some(job) = rt.job.as_ref() {
+        let _ = job.terminate(exit_code_for_job);
+        if !job.wait_until_empty_deadline(deadline) {
+            incomplete = true;
+        }
+    } else if !terminate_process_tree_toolhelp(rt.root_pid, exit_code_for_job, deadline) {
+        incomplete = true;
+    }
+
+    if let Some(mut child) = rt.child.take() {
+        let _ = child.kill();
+        #[cfg(windows)]
+        {
+            if bounded_wait_child(&mut child, deadline).is_none() {
+                incomplete = true;
+                spawn_reaper_thread(
+                    Some(child),
+                    rt.job.take(),
+                    None,
+                    None,
+                    rt.root_pid,
+                );
+            }
+        }
+        #[cfg(not(windows))]
+        {
             let _ = child.wait();
         }
-        self.job.take();
-        if let Some(h) = self.stdout_thread.take() {
-            let _ = h.join();
+    }
+
+    #[cfg(windows)]
+    {
+        let leftover_out = rt.stdout_task.take().and_then(|t| t.wait_until(deadline).err());
+        let leftover_err = rt.stderr_task.take().and_then(|t| t.wait_until(deadline).err());
+        if leftover_out.is_some() || leftover_err.is_some() {
+            incomplete = true;
+            if let Some(t) = leftover_out {
+                t.cancel_io();
+                let _ = std::thread::Builder::new()
+                    .name("harness-daemon-pipe-reaper".to_owned())
+                    .spawn(move || {
+                        if let Some(j) = t.join {
+                            let _ = j.join();
+                        }
+                    });
+            }
+            if let Some(t) = leftover_err {
+                t.cancel_io();
+                let _ = std::thread::Builder::new()
+                    .name("harness-daemon-pipe-reaper".to_owned())
+                    .spawn(move || {
+                        if let Some(j) = t.join {
+                            let _ = j.join();
+                        }
+                    });
+            }
         }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
+    }
+    #[cfg(not(windows))]
+    {
+        if let Some(mut t) = rt.stdout_task.take() {
+            if let Some(j) = t.join.take() {
+                let _ = j.join();
+            }
         }
-        if self.status.state == DaemonState::Running {
-            self.status.state = DaemonState::Stopped;
-            self.status.pid = None;
-            self.status.stopped_at_ms = Some(now_unix_ms());
+        if let Some(mut t) = rt.stderr_task.take() {
+            if let Some(j) = t.join.take() {
+                let _ = j.join();
+            }
         }
     }
 
-    fn cleanup_handles(&mut self) {
-        if let Some(job) = self.job.take() {
-            let _ = job.terminate(0);
-            let _ = job.wait_until_empty(Duration::from_millis(500));
-            drop(job);
-        }
-        self.child.take();
-        if let Some(h) = self.stdout_thread.take() {
-            let _ = h.join();
-        }
-        if let Some(h) = self.stderr_thread.take() {
-            let _ = h.join();
+    drop(rt.job);
+    incomplete
+}
+
+struct StartingReservation<'a> {
+    shared: &'a Arc<DaemonManagerShared>,
+    id: &'a str,
+    committed: bool,
+}
+
+impl<'a> Drop for StartingReservation<'a> {
+    fn drop(&mut self) {
+        if !self.committed {
+            let mut inner = self.shared.registry.lock().unwrap_or_else(|e| e.into_inner());
+            if matches!(inner.slots.get(self.id), Some(DaemonSlot::Starting)) {
+                inner.slots.remove(self.id);
+            }
         }
     }
 }
 
-/// 后台开发服务管理器：支持启动、环形缓冲拉取日志、整树停止，并在 Drop 时自动清理全部进程树。
-/// Managed daemon supervisor with ring-buffer logs, full tree termination, and zero-orphan Drop cleanup.
-pub struct DaemonManager {
+struct DaemonManagerShared {
     workspace_root: PathBuf,
     default_max_log_lines: usize,
+    default_cleanup_timeout: Duration,
     store: Option<Store>,
     session_ctx: Mutex<Option<DaemonSessionContext>>,
-    daemons: Mutex<HashMap<String, ManagedDaemon>>,
+    registry: Mutex<DaemonRegistryInner>,
 }
 
-impl DaemonManager {
-    /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
-    pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
-        Self {
-            workspace_root: workspace_root.into(),
-            default_max_log_lines: DEFAULT_DAEMON_LOG_LINES,
-            store,
-            session_ctx: Mutex::new(None),
-            daemons: Mutex::new(HashMap::new()),
-        }
-    }
-
-    /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
-    pub fn with_default_max_log_lines(mut self, max_lines: usize) -> Result<Self, ToolsError> {
-        if max_lines == 0 {
-            return Err(ToolsError::InvalidArgument(
-                "max_log_lines must be >= 1".to_owned(),
-            ));
-        }
-        self.default_max_log_lines = max_lines;
-        Ok(self)
-    }
-
-    /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
-    pub fn attach_session(
-        &self,
-        workspace_id: WorkspaceId,
-        session_id: SessionId,
-        device_id: Option<DeviceId>,
-    ) {
-        let mut ctx = self.session_ctx.lock().unwrap_or_else(|e| e.into_inner());
-        *ctx = Some(DaemonSessionContext {
-            workspace_id,
-            session_id,
-            device_id,
-        });
-    }
-
-    /// h.daemon_start：启动后台开发服务并绑入独立 Windows Job Object。
-    /// h.daemon_start: start a long-lived background daemon isolated in a Windows Job Object.
-    pub fn start(
-        &self,
-        id: &str,
-        cmd_str: &str,
-        opts: DaemonStartOptions,
-    ) -> Result<DaemonStatus, ToolsError> {
-        if id.trim().is_empty() || id.contains('\0') {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must be non-empty and free of NUL bytes".to_owned(),
-            ));
-        }
-        let capacity = opts.max_log_lines.unwrap_or(self.default_max_log_lines);
-        let ring = LogRingBuffer::new(capacity)?;
-        let cwd = resolve_workspace_cwd(&self.workspace_root, opts.cwd.as_deref())?;
-        let mut command = build_shell_command(cmd_str, &cwd, opts.shell)?;
-        command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-
-        {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get_mut(id) {
-                let changed = existing.refresh_liveness();
-                if changed {
-                    let st = existing.status.clone();
-                    drop(map);
-                    self.emit_daemon_changed(&st);
-                    let mut map2 = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-                    if let Some(ex2) = map2.get_mut(id) {
-                        if ex2.status.state == DaemonState::Running {
-                            return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
-                        }
-                        ex2.stop_tree();
-                    }
-                } else if existing.status.state == DaemonState::Running {
-                    return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
-                } else {
-                    existing.stop_tree();
-                }
-            }
-        }
-
-        let job = JobObject::new()?;
-        let mut child = spawn_in_job(&mut command, &job)?;
-        let pid = child.id();
-
-        let stdout_thread = child.stdout.take().map(|pipe| {
-            let r = ring.clone();
-            std::thread::spawn(move || pump_stream_to_ring(pipe, LogStream::Stdout, r))
-        });
-        let stderr_thread = child.stderr.take().map(|pipe| {
-            let r = ring.clone();
-            std::thread::spawn(move || pump_stream_to_ring(pipe, LogStream::Stderr, r))
-        });
-
-        let status = DaemonStatus {
-            daemon_id: DaemonId::new(id),
-            cmd: cmd_str.to_owned(),
-            state: DaemonState::Running,
-            pid: Some(pid),
-            port: opts.port,
-            exit_code: None,
-            started_at_ms: now_unix_ms(),
-            stopped_at_ms: None,
-        };
-
-        {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            if let Some(existing) = map.get_mut(id) {
-                if existing.status.state == DaemonState::Running {
-                    // 并发竞争兜底：若同时有另一个线程抢先启动了同名守护，立即清理本次刚拉起的进程树。
-                    // Concurrent start race guard: clean up newly spawned process tree and reject.
-                    let _ = job.terminate(1);
-                    let _ = job.wait_until_empty(Duration::from_secs(1));
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    drop(job);
-                    if let Some(h) = stdout_thread {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_thread {
-                        let _ = h.join();
-                    }
-                    return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
-                }
-            }
-            map.insert(
-                id.to_owned(),
-                ManagedDaemon {
-                    status: status.clone(),
-                    ring,
-                    job: Some(job),
-                    child: Some(child),
-                    stdout_thread,
-                    stderr_thread,
-                },
-            );
-        }
-
-        self.emit_daemon_changed(&status);
-        Ok(status)
-    }
-
-    /// h.daemon_logs：从环形缓冲拉取守护进程末尾日志 / Fetch trailing logs from a daemon's ring buffer.
-    pub fn logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
-        if id.trim().is_empty() {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must not be empty".to_owned(),
-            ));
-        }
-
-        let (status, ring, state_changed) = {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = map.get_mut(id) else {
-                return Err(ToolsError::DaemonNotFound { id: id.to_owned() });
-            };
-            let changed = entry.refresh_liveness();
-            (entry.status.clone(), entry.ring.clone(), changed)
-        };
-
-        if state_changed {
-            self.emit_daemon_changed(&status);
-        }
-
-        let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
-        let text = lines
-            .iter()
-            .map(|l| l.text.as_str())
-            .collect::<Vec<_>>()
-            .join("\n");
-
-        Ok(DaemonLogs {
-            daemon_id: status.daemon_id,
-            state: status.state,
-            pid: status.pid,
-            lines,
-            text,
-            total_lines,
-            dropped_lines,
-            truncated,
-        })
-    }
-
-    /// h.daemon_stop：强杀守护进程整棵进程树（父、子、孙）并更新状态。
-    /// h.daemon_stop: terminate the daemon's entire process tree and transition to Stopped.
-    pub fn stop(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
-        if id.trim().is_empty() {
-            return Err(ToolsError::InvalidArgument(
-                "daemon id must not be empty".to_owned(),
-            ));
-        }
-
-        let status = {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = map.get_mut(id) else {
-                return Err(ToolsError::DaemonNotFound { id: id.to_owned() });
-            };
-            entry.stop_tree();
-            entry.status.clone()
-        };
-
-        self.emit_daemon_changed(&status);
-        Ok(status)
-    }
-
-    /// 查询单个守护进程状态（刷新存活性）/ Query status of a daemon, refreshing liveness.
-    pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
-        let (status, changed) = {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            let Some(entry) = map.get_mut(id) else {
-                return Err(ToolsError::DaemonNotFound { id: id.to_owned() });
-            };
-            let changed = entry.refresh_liveness();
-            (entry.status.clone(), changed)
-        };
-        if changed {
-            self.emit_daemon_changed(&status);
-        }
-        Ok(status)
-    }
-
-    /// 列出全部已登记守护进程 / List all managed daemons ordered by start time.
-    pub fn list(&self) -> Vec<DaemonStatus> {
-        let (items, changed_statuses) = {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            let mut changed = Vec::new();
-            let mut out = Vec::with_capacity(map.len());
-            for entry in map.values_mut() {
-                if entry.refresh_liveness() {
-                    changed.push(entry.status.clone());
-                }
-                out.push(entry.status.clone());
-            }
-            out.sort_by_key(|s| s.started_at_ms);
-            (out, changed)
-        };
-        for st in changed_statuses {
-            self.emit_daemon_changed(&st);
-        }
-        items
-    }
-
-    /// 停止并清理全部正在运行的守护进程树 / Stop and clean up all managed daemon process trees.
-    pub fn stop_all(&self) {
-        let stopped = {
-            let mut map = self.daemons.lock().unwrap_or_else(|e| e.into_inner());
-            let mut out = Vec::new();
-            for entry in map.values_mut() {
-                let was_running = entry.status.state == DaemonState::Running;
-                entry.stop_tree();
-                if was_running {
-                    out.push(entry.status.clone());
-                }
-            }
-            out
-        };
-        for st in stopped {
-            self.emit_daemon_changed(&st);
-        }
-    }
-
+impl DaemonManagerShared {
     fn emit_daemon_changed(&self, status: &DaemonStatus) {
         let Some(store) = &self.store else {
             return;
@@ -658,6 +614,574 @@ impl DaemonManager {
                 payload_json,
             },
         );
+    }
+}
+
+/// 后台开发服务管理器：支持原子占位启动、主动退出监视、环形缓冲拉取日志、锁外有界整树停止与 Drop 清理。
+/// Managed daemon supervisor with atomic Starting slot, active exit watcher, UTF-8-safe ring buffer,
+/// lock-free bounded teardown, and zero-orphan Drop cleanup.
+pub struct DaemonManager {
+    shared: Arc<DaemonManagerShared>,
+}
+
+impl DaemonManager {
+    /// 创建守护进程管理器 / Create a new DaemonManager rooted at workspace_root.
+    pub fn new(workspace_root: impl Into<PathBuf>, store: Option<Store>) -> Self {
+        Self {
+            shared: Arc::new(DaemonManagerShared {
+                workspace_root: workspace_root.into(),
+                default_max_log_lines: DEFAULT_DAEMON_LOG_LINES,
+                default_cleanup_timeout: DEFAULT_CLEANUP_TIMEOUT,
+                store,
+                session_ctx: Mutex::new(None),
+                registry: Mutex::new(DaemonRegistryInner {
+                    slots: HashMap::new(),
+                }),
+            }),
+        }
+    }
+
+    /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
+    pub fn with_default_max_log_lines(mut self, max_lines: usize) -> Result<Self, ToolsError> {
+        if max_lines == 0 {
+            return Err(ToolsError::InvalidArgument(
+                "max_log_lines must be >= 1".to_owned(),
+            ));
+        }
+        Arc::get_mut(&mut self.shared)
+            .expect("DaemonManager shared uniquely owned during builder")
+            .default_max_log_lines = max_lines;
+        Ok(self)
+    }
+
+    /// 绑定会话上下文以同步写入 daemon.changed 持久化事件 / Attach workspace/session for daemon.changed events.
+    pub fn attach_session(
+        &self,
+        workspace_id: WorkspaceId,
+        session_id: SessionId,
+        device_id: Option<DeviceId>,
+    ) {
+        let mut ctx = self
+            .shared
+            .session_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        *ctx = Some(DaemonSessionContext {
+            workspace_id,
+            session_id,
+            device_id,
+        });
+    }
+
+    /// h.daemon_start：启动前按 ID 原子登记 Starting 占位，并发同名立即拒绝；失败回滚占位。
+    /// h.daemon_start: atomically reserve Starting slot before spawning, rejecting concurrent duplicates.
+    pub fn start(
+        &self,
+        id: &str,
+        cmd_str: &str,
+        opts: DaemonStartOptions,
+    ) -> Result<DaemonStatus, ToolsError> {
+        if id.trim().is_empty() || id.contains('\0') {
+            return Err(ToolsError::InvalidArgument(
+                "daemon id must be non-empty and free of NUL bytes".to_owned(),
+            ));
+        }
+        let capacity = opts
+            .max_log_lines
+            .unwrap_or(self.shared.default_max_log_lines);
+        let ring = LogRingBuffer::new(capacity)?;
+        let max_line_bytes = opts
+            .max_line_bytes
+            .unwrap_or(DEFAULT_DAEMON_MAX_LINE_BYTES)
+            .max(4);
+        let cleanup_timeout = opts
+            .cleanup_timeout
+            .unwrap_or(self.shared.default_cleanup_timeout);
+
+        // 1. 原子占位 Starting：防止两个并发请求同时启动并各自执行一次命令。
+        let old_runtime_to_clean = {
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match inner.slots.get_mut(id) {
+                Some(DaemonSlot::Starting) => {
+                    return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
+                }
+                Some(DaemonSlot::Managed(existing)) => {
+                    if existing.status.state == DaemonState::Running {
+                        // 快速非阻塞检查一次根进程是否恰好已退出但监视线程还未切换。
+                        let exited_now = existing
+                            .runtime
+                            .as_mut()
+                            .and_then(|rt| rt.child.as_mut())
+                            .and_then(|c| c.try_wait().ok().flatten());
+                        if let Some(exit) = exited_now {
+                            existing.status.state = if exit.success() {
+                                DaemonState::Stopped
+                            } else {
+                                DaemonState::Failed
+                            };
+                            existing.status.exit_code = exit.code();
+                            existing.status.pid = None;
+                            existing.status.stopped_at_ms = Some(now_unix_ms());
+                            let old_rt = existing.runtime.take();
+                            inner.slots.insert(id.to_owned(), DaemonSlot::Starting);
+                            old_rt
+                        } else {
+                            return Err(ToolsError::DaemonAlreadyRunning { id: id.to_owned() });
+                        }
+                    } else {
+                        let old_rt = existing.runtime.take();
+                        inner.slots.insert(id.to_owned(), DaemonSlot::Starting);
+                        old_rt
+                    }
+                }
+                None => {
+                    inner.slots.insert(id.to_owned(), DaemonSlot::Starting);
+                    None
+                }
+            }
+        };
+
+        let mut reservation = StartingReservation {
+            shared: &self.shared,
+            id,
+            committed: false,
+        };
+
+        if let Some(old_rt) = old_runtime_to_clean {
+            let _ = teardown_daemon_runtime(old_rt, 0);
+        }
+
+        // 2. 校验工作目录并构造命令（失败时 Drop StartingReservation 自动回滚占位）。
+        let cwd = resolve_workspace_cwd(&self.shared.workspace_root, opts.cwd.as_deref())?;
+        let mut command = build_shell_command(cmd_str, &cwd, opts.shell)?;
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+
+        let (mut child, job, warnings) =
+            match spawn_tree_with_hooks(&mut command, &opts.hooks)? {
+                SpawnTreeOutcome::InJob { child, job } => (child, Some(job), Vec::new()),
+                SpawnTreeOutcome::DegradedToolHelp { child, warning } => {
+                    (child, None, vec![warning])
+                }
+            };
+        let pid = child.id();
+        let generation = DAEMON_GEN_SEQ.fetch_add(1, Ordering::Relaxed);
+
+        let stdout_task = child.stdout.take().map(|pipe| {
+            let r = ring.clone();
+            #[cfg(windows)]
+            {
+                let raw = pipe.as_raw_handle() as usize;
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let slot = Arc::new(Mutex::new(Some(raw)));
+                let (tx, rx) = mpsc::sync_channel(1);
+                let c_flag = Arc::clone(&cancelled);
+                let h_slot = Arc::clone(&slot);
+                let join = std::thread::spawn(move || {
+                    pump_stream_to_ring(
+                        pipe,
+                        LogStream::Stdout,
+                        r,
+                        max_line_bytes,
+                        Some(c_flag),
+                        Some(h_slot),
+                    );
+                    let _ = tx.send(());
+                });
+                DaemonPipeTask {
+                    rx,
+                    join: Some(join),
+                    cancelled,
+                    handle_slot: slot,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let join = std::thread::spawn(move || {
+                    pump_stream_to_ring(pipe, LogStream::Stdout, r, max_line_bytes);
+                });
+                DaemonPipeTask { join: Some(join) }
+            }
+        });
+        let stderr_task = child.stderr.take().map(|pipe| {
+            let r = ring.clone();
+            #[cfg(windows)]
+            {
+                let raw = pipe.as_raw_handle() as usize;
+                let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let slot = Arc::new(Mutex::new(Some(raw)));
+                let (tx, rx) = mpsc::sync_channel(1);
+                let c_flag = Arc::clone(&cancelled);
+                let h_slot = Arc::clone(&slot);
+                let join = std::thread::spawn(move || {
+                    pump_stream_to_ring(
+                        pipe,
+                        LogStream::Stderr,
+                        r,
+                        max_line_bytes,
+                        Some(c_flag),
+                        Some(h_slot),
+                    );
+                    let _ = tx.send(());
+                });
+                DaemonPipeTask {
+                    rx,
+                    join: Some(join),
+                    cancelled,
+                    handle_slot: slot,
+                }
+            }
+            #[cfg(not(windows))]
+            {
+                let join = std::thread::spawn(move || {
+                    pump_stream_to_ring(pipe, LogStream::Stderr, r, max_line_bytes);
+                });
+                DaemonPipeTask { join: Some(join) }
+            }
+        });
+
+        #[cfg(windows)]
+        let stop_ev = Arc::new(WinEvent::new_manual_reset()?);
+        #[cfg(windows)]
+        let (monitor_done_rx, monitor_thread) = {
+            if let Some(proc_h) = open_process_sync_handle(pid) {
+                let proc_h_addr = proc_h as usize;
+                let shared = Arc::clone(&self.shared);
+                let daemon_id = id.to_owned();
+                let ev = Arc::clone(&stop_ev);
+                let (done_tx, done_rx) = mpsc::sync_channel(1);
+                let handle = std::thread::Builder::new()
+                    .name(format!("daemon-watch-{id}"))
+                    .spawn(move || {
+                        let code_opt = wait_process_or_stop_event(
+                            proc_h_addr as windows_sys::Win32::Foundation::HANDLE,
+                            &ev,
+                        );
+                        let _ = done_tx.send(());
+                        if let Some(exit_code) = code_opt {
+                            on_daemon_process_exited(&shared, &daemon_id, generation, exit_code);
+                        }
+                    })
+                    .ok();
+                (handle.as_ref().map(|_| done_rx), handle)
+            } else {
+                (None, None)
+            }
+        };
+        #[cfg(not(windows))]
+        let (monitor_done_rx, monitor_thread): (Option<mpsc::Receiver<()>>, Option<JoinHandle<()>>) =
+            (None, None);
+
+        let status = DaemonStatus {
+            daemon_id: DaemonId::new(id),
+            cmd: cmd_str.to_owned(),
+            state: DaemonState::Running,
+            pid: Some(pid),
+            port: opts.port,
+            exit_code: None,
+            cleanup_incomplete: false,
+            warnings,
+            started_at_ms: now_unix_ms(),
+            stopped_at_ms: None,
+        };
+
+        let runtime = DaemonRuntime {
+            root_pid: pid,
+            cleanup_timeout,
+            job,
+            child: Some(child),
+            stdout_task,
+            stderr_task,
+            #[cfg(windows)]
+            stop_ev,
+            monitor_done_rx,
+            monitor_thread,
+        };
+
+        {
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            inner.slots.insert(
+                id.to_owned(),
+                DaemonSlot::Managed(ManagedDaemon {
+                    generation,
+                    status: status.clone(),
+                    ring,
+                    runtime: Some(runtime),
+                }),
+            );
+            reservation.committed = true;
+        }
+
+        self.shared.emit_daemon_changed(&status);
+        Ok(status)
+    }
+
+    /// h.daemon_logs：从环形缓冲拉取守护进程末尾日志 / Fetch trailing logs from a daemon's ring buffer.
+    pub fn logs(&self, id: &str, opts: DaemonLogsOptions) -> Result<DaemonLogs, ToolsError> {
+        if id.trim().is_empty() {
+            return Err(ToolsError::InvalidArgument(
+                "daemon id must not be empty".to_owned(),
+            ));
+        }
+
+        let (status, ring) = {
+            let inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match inner.slots.get(id) {
+                Some(DaemonSlot::Managed(entry)) => (entry.status.clone(), entry.ring.clone()),
+                Some(DaemonSlot::Starting) => {
+                    return Err(ToolsError::InvalidArgument(format!(
+                        "daemon '{id}' is still starting"
+                    )));
+                }
+                None => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
+            }
+        };
+
+        let (lines, total_lines, dropped_lines, truncated) = ring.tail(opts.lines);
+        let text = lines
+            .iter()
+            .map(|l| l.text.as_str())
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        Ok(DaemonLogs {
+            daemon_id: status.daemon_id,
+            state: status.state,
+            pid: status.pid,
+            lines,
+            text,
+            total_lines,
+            dropped_lines,
+            truncated,
+        })
+    }
+
+    /// h.daemon_stop：锁外有界强杀守护进程整棵进程树（父、子、孙）并更新状态。
+    /// h.daemon_stop: bounded lock-free process-tree termination and transition to Stopped.
+    pub fn stop(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
+        if id.trim().is_empty() {
+            return Err(ToolsError::InvalidArgument(
+                "daemon id must not be empty".to_owned(),
+            ));
+        }
+
+        // 1. 仅在持锁瞬间提取运行时句柄并标记状态，绝不持全局锁等待！
+        let (rt_opt, gen_tag, snapshot_if_already_stopped) = {
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match inner.slots.get_mut(id) {
+                Some(DaemonSlot::Managed(entry)) => {
+                    let rt = entry.runtime.take();
+                    if rt.is_none() {
+                        (None, entry.generation, Some(entry.status.clone()))
+                    } else {
+                        (rt, entry.generation, None)
+                    }
+                }
+                Some(DaemonSlot::Starting) => {
+                    return Err(ToolsError::InvalidArgument(format!(
+                        "daemon '{id}' is currently starting"
+                    )));
+                }
+                None => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
+            }
+        };
+
+        if let Some(st) = snapshot_if_already_stopped {
+            return Ok(st);
+        }
+
+        // 2. 锁外执行有界整树终止与管道收尾。
+        let cleanup_incomplete = match rt_opt {
+            Some(rt) => teardown_daemon_runtime(rt, 1),
+            None => false,
+        };
+
+        // 3. 重新加锁更新终态（校验 generation 防止覆盖同名重启实例）。
+        let final_status = {
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            match inner.slots.get_mut(id) {
+                Some(DaemonSlot::Managed(entry)) if entry.generation == gen_tag => {
+                    entry.status.state = DaemonState::Stopped;
+                    entry.status.pid = None;
+                    entry.status.stopped_at_ms = Some(now_unix_ms());
+                    if cleanup_incomplete {
+                        entry.status.cleanup_incomplete = true;
+                        entry.status.warnings.push(
+                            "daemon cleanup incomplete before deadline; background reaper continuing"
+                                .to_owned(),
+                        );
+                    }
+                    entry.status.clone()
+                }
+                Some(DaemonSlot::Managed(entry)) => entry.status.clone(),
+                _ => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
+            }
+        };
+
+        self.shared.emit_daemon_changed(&final_status);
+        Ok(final_status)
+    }
+
+    /// 查询单个守护进程状态 / Query status of a daemon.
+    pub fn status(&self, id: &str) -> Result<DaemonStatus, ToolsError> {
+        let inner = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        match inner.slots.get(id) {
+            Some(DaemonSlot::Managed(entry)) => Ok(entry.status.clone()),
+            Some(DaemonSlot::Starting) => Err(ToolsError::InvalidArgument(format!(
+                "daemon '{id}' is currently starting"
+            ))),
+            None => Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
+        }
+    }
+
+    /// 列出全部已登记守护进程 / List all managed daemons ordered by start time.
+    pub fn list(&self) -> Vec<DaemonStatus> {
+        let inner = self
+            .shared
+            .registry
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut out: Vec<DaemonStatus> = inner
+            .slots
+            .values()
+            .filter_map(|slot| match slot {
+                DaemonSlot::Managed(entry) => Some(entry.status.clone()),
+                DaemonSlot::Starting => None,
+            })
+            .collect();
+        out.sort_by_key(|s| s.started_at_ms);
+        out
+    }
+
+    /// 停止并清理全部正在运行的守护进程树（锁外逐个有界回收）/ Stop all running daemons without holding global lock.
+    pub fn stop_all(&self) {
+        let pending: Vec<(String, u64, DaemonRuntime)> = {
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            let mut list = Vec::new();
+            for (id, slot) in inner.slots.iter_mut() {
+                if let DaemonSlot::Managed(entry) = slot {
+                    if let Some(rt) = entry.runtime.take() {
+                        list.push((id.clone(), entry.generation, rt));
+                    }
+                }
+            }
+            list
+        };
+
+        let mut emitted = Vec::with_capacity(pending.len());
+        for (id, gen_tag, rt) in pending {
+            let incomplete = teardown_daemon_runtime(rt, 1);
+            let mut inner = self
+                .shared
+                .registry
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if let Some(DaemonSlot::Managed(entry)) = inner.slots.get_mut(&id) {
+                if entry.generation == gen_tag {
+                    entry.status.state = DaemonState::Stopped;
+                    entry.status.pid = None;
+                    entry.status.stopped_at_ms = Some(now_unix_ms());
+                    if incomplete {
+                        entry.status.cleanup_incomplete = true;
+                    }
+                    emitted.push(entry.status.clone());
+                }
+            }
+        }
+        for st in emitted {
+            self.shared.emit_daemon_changed(&st);
+        }
+    }
+}
+
+/// 独立退出监视回调：根进程意外或自然退出后主动清理残余树、更新状态并发布 daemon.changed 终态事件。
+fn on_daemon_process_exited(
+    shared: &Arc<DaemonManagerShared>,
+    id: &str,
+    generation: u64,
+    exit_code: i32,
+) {
+    let rt_opt = {
+        let mut inner = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.slots.get_mut(id) {
+            Some(DaemonSlot::Managed(entry)) if entry.generation == generation => {
+                // 在监视线程自己身上不可 join 自己，先 take 掉 monitor_thread。
+                if let Some(mut rt) = entry.runtime.take() {
+                    let _ = rt.monitor_thread.take();
+                    let _ = rt.monitor_done_rx.take();
+                    Some(rt)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    };
+
+    let Some(rt) = rt_opt else {
+        // stop()/stop_all() 已经接管该实例的收尾工作。
+        return;
+    };
+
+    let cleanup_incomplete = teardown_daemon_runtime(rt, exit_code as u32);
+
+    let final_status = {
+        let mut inner = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
+        match inner.slots.get_mut(id) {
+            Some(DaemonSlot::Managed(entry)) if entry.generation == generation => {
+                entry.status.state = if exit_code == 0 {
+                    DaemonState::Stopped
+                } else {
+                    DaemonState::Failed
+                };
+                entry.status.exit_code = Some(exit_code);
+                entry.status.pid = None;
+                entry.status.stopped_at_ms = Some(now_unix_ms());
+                if cleanup_incomplete {
+                    entry.status.cleanup_incomplete = true;
+                    entry.status.warnings.push(
+                        "daemon residual cleanup incomplete before deadline; background reaper continuing"
+                            .to_owned(),
+                    );
+                }
+                Some(entry.status.clone())
+            }
+            _ => None,
+        }
+    };
+
+    if let Some(st) = final_status {
+        shared.emit_daemon_changed(&st);
     }
 }
 
