@@ -1,0 +1,19 @@
+{
+  "c1": {
+    "code": 0,
+    "conversation": "c419e69d-425a-4b39-85d4-66fa273c2ea0",
+    "text": "OK\n"
+  },
+  "c2": {
+    "code": null,
+    "signal": "SIGTERM",
+    "killed": true,
+    "conversation": "c419e69d-425a-4b39-85d4-66fa273c2ea0",
+    "textPreview": "Rivers are vital waterways that shape landscapes and sustain life across our pla"
+  },
+  "c3": {
+    "code": 0,
+    "conversation": "c419e69d-425a-4b39-85d4-66fa273c2ea0",
+    "text": "BRAVO9\n"
+  }
+}
