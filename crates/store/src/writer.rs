@@ -193,6 +193,16 @@ pub struct RecordFileChangeRequest {
     pub at_ms: i64,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompletePreparedFileChangeRequest {
+    pub change_id: ChangeId,
+    pub session_id: SessionId,
+    pub after_bytes: Option<Vec<u8>>,
+    pub unified_diff: String,
+    pub event_id: EventId,
+    pub at_ms: i64,
+}
+
 type WriteTxOp = Box<
     dyn FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<(), StoreError> + Send,
 >;
@@ -1267,6 +1277,253 @@ impl Store {
         limit: u32,
     ) -> Result<Vec<EventRecord>, StoreError> {
         self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
+    }
+
+    pub fn update_file_change_preflight_status(
+        &self,
+        change_ids: &[ChangeId],
+        preflight_status: &str,
+    ) -> Result<usize, StoreError> {
+        if !matches!(
+            preflight_status,
+            "passed" | "failed" | "skipped" | "not_run"
+        ) {
+            return Err(StoreError::InvalidArgument(format!(
+                "invalid preflight_status: {preflight_status}"
+            )));
+        }
+        if change_ids.is_empty() {
+            return Ok(0);
+        }
+        let ids: Vec<String> = change_ids.iter().map(|id| id.as_str().to_owned()).collect();
+        let status = preflight_status.to_owned();
+        self.write_with(move |tx, _| {
+            let mut updated = 0usize;
+            for id in &ids {
+                updated += tx.execute(
+                    "UPDATE file_change SET preflight_status = ?1 WHERE id = ?2",
+                    params![status, id],
+                )?;
+            }
+            Ok(updated)
+        })
+    }
+
+    pub fn complete_prepared_file_change(
+        &self,
+        req: CompletePreparedFileChangeRequest,
+    ) -> Result<u64, StoreError> {
+        if req.change_id.as_str().trim().is_empty()
+            || req.session_id.as_str().trim().is_empty()
+            || req.event_id.as_str().trim().is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "change_id, session_id, and event_id must not be empty".to_owned(),
+            ));
+        }
+
+        self.write_with_config(move |tx, cfg, created| {
+            let existing: Option<(String, String, String)> = tx
+                .query_row(
+                    "SELECT workspace_id, operation, phase FROM file_change WHERE id = ?1",
+                    params![req.change_id.as_str()],
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+                )
+                .optional()?;
+            let Some((fc_ws, operation, phase)) = existing else {
+                return Err(StoreError::NotFound {
+                    entity: "file_change",
+                    id: req.change_id.to_string(),
+                });
+            };
+            if phase != "prepared" {
+                return Err(StoreError::InvalidArgument(format!(
+                    "file_change {} is in phase '{}', expected 'prepared'",
+                    req.change_id, phase
+                )));
+            }
+
+            let session_ws: Option<String> = tx
+                .query_row(
+                    "SELECT workspace_id FROM session WHERE id = ?1",
+                    params![req.session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(session_ws) = session_ws else {
+                return Err(StoreError::NotFound {
+                    entity: "session",
+                    id: req.session_id.to_string(),
+                });
+            };
+            if session_ws != fc_ws {
+                return Err(StoreError::InvalidArgument(format!(
+                    "session {} belongs to workspace {}, not {}",
+                    req.session_id, session_ws, fc_ws
+                )));
+            }
+
+            let after_has = req.after_bytes.is_some();
+            match (operation.as_str(), after_has) {
+                ("create" | "replace", true) | ("delete", false) => {}
+                _ => {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "invalid after_bytes presence ({after_has}) for applied operation {operation}"
+                    )));
+                }
+            }
+
+            let current_seq: i64 = tx
+                .query_row(
+                    "SELECT last_seq FROM stream WHERE id = ?1",
+                    params![req.session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?
+                .ok_or_else(|| StoreError::NotFound {
+                    entity: "stream",
+                    id: req.session_id.to_string(),
+                })?;
+
+            let budget = cfg.disk_budget();
+            let (after_exists, after_blob_hash, after_blake3) = match &req.after_bytes {
+                Some(bytes) => {
+                    let blob = put_blob_in_tx_with_budget(
+                        tx,
+                        &cfg.root_dir,
+                        bytes,
+                        "application/octet-stream",
+                        req.at_ms,
+                        budget,
+                        created,
+                    )?;
+                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
+                }
+                None => (0i64, None, None),
+            };
+
+            let next_seq = current_seq + 1;
+            tx.execute(
+                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                params![next_seq, req.session_id.as_str()],
+            )?;
+            tx.execute(
+                "INSERT INTO event (
+                    event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                 ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
+                params![
+                    req.event_id.as_str(),
+                    req.session_id.as_str(),
+                    next_seq,
+                    req.at_ms,
+                    "{}"
+                ],
+            )?;
+            let gseq = tx.last_insert_rowid() as u64;
+
+            tx.execute(
+                "UPDATE file_change
+                 SET after_exists = ?1,
+                     after_blob_hash = ?2,
+                     after_blake3 = ?3,
+                     unified_diff = ?4,
+                     phase = 'applied',
+                     completed_gseq = ?5
+                 WHERE id = ?6 AND phase = 'prepared'",
+                params![
+                    after_exists,
+                    after_blob_hash,
+                    after_blake3,
+                    req.unified_diff,
+                    gseq as i64,
+                    req.change_id.as_str(),
+                ],
+            )?;
+            Ok(gseq)
+        })
+    }
+
+    pub fn mark_prepared_file_change_uncertain(
+        &self,
+        change_id: &ChangeId,
+        session_id: &SessionId,
+        event_id: &EventId,
+        at_ms: i64,
+    ) -> Result<bool, StoreError> {
+        let change_str = change_id.as_str().to_owned();
+        let sess_str = session_id.as_str().to_owned();
+        let ev_str = event_id.as_str().to_owned();
+        self.write_with(move |tx, _| {
+            let changed = tx.execute(
+                "UPDATE file_change SET phase = 'uncertain' WHERE id = ?1 AND phase = 'prepared'",
+                params![change_str],
+            )?;
+            if changed == 0 {
+                return Ok(false);
+            }
+            let current_seq: Option<i64> = tx
+                .query_row(
+                    "SELECT last_seq FROM stream WHERE id = ?1",
+                    params![sess_str],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(seq) = current_seq {
+                let next_seq = seq + 1;
+                tx.execute(
+                    "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                    params![next_seq, sess_str],
+                )?;
+                tx.execute(
+                    "INSERT INTO event (
+                        event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, 'file.change', 1, ?4, ?5)",
+                    params![ev_str, sess_str, next_seq, at_ms, "{}"],
+                )?;
+            }
+            Ok(true)
+        })
+    }
+
+    pub fn delete_prepared_file_change(&self, change_id: &ChangeId) -> Result<bool, StoreError> {
+        let id = change_id.as_str().to_owned();
+        self.write_with(move |tx, _| {
+            let deleted = tx.execute(
+                "DELETE FROM file_change WHERE id = ?1 AND phase = 'prepared'",
+                params![id],
+            )?;
+            Ok(deleted > 0)
+        })
+    }
+
+    pub fn get_file_change_status(
+        &self,
+        change_id: &ChangeId,
+    ) -> Result<Option<(String, String)>, StoreError> {
+        self.read_with(|conn| {
+            conn.query_row(
+                "SELECT phase, preflight_status FROM file_change WHERE id = ?1",
+                params![change_id.as_str()],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()
+            .map_err(StoreError::from)
+        })
+    }
+
+    pub fn count_file_changes_in_phase(
+        &self,
+        workspace_id: &WorkspaceId,
+        phase: &str,
+    ) -> Result<usize, StoreError> {
+        self.read_with(|conn| {
+            let count: i64 = conn.query_row(
+                "SELECT COUNT(*) FROM file_change WHERE workspace_id = ?1 AND phase = ?2",
+                params![workspace_id.as_str(), phase],
+                |row| row.get(0),
+            )?;
+            Ok(count as usize)
+        })
     }
 }
 

@@ -732,3 +732,121 @@ fn read_pool_concurrency_empty_blob_and_shutdown() {
     let after_shutdown = store.put_blob(b"after", "text/plain");
     assert!(matches!(after_shutdown, Err(StoreError::ChannelClosed)));
 }
+
+#[test]
+fn file_change_prepared_lifecycle_and_preflight_status_update() {
+    use harness_store::CompletePreparedFileChangeRequest;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, ws, sess) = setup_base(&store);
+
+    let chg_apply = ChangeId::new("fc-life-apply");
+    store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: chg_apply.clone(),
+            workspace_id: ws.clone(),
+            session_id: sess.clone(),
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: "src/a.rs".to_owned(),
+            path_key: "src/a.rs".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: None,
+            unified_diff: String::new(),
+            phase: "prepared".to_owned(),
+            event_id: EventId::new("ev-prep-1"),
+            at_ms: 100,
+        })
+        .expect("record prepared");
+    assert_eq!(
+        store.get_file_change_status(&chg_apply).expect("get"),
+        Some(("prepared".to_owned(), "not_run".to_owned()))
+    );
+
+    store
+        .complete_prepared_file_change(CompletePreparedFileChangeRequest {
+            change_id: chg_apply.clone(),
+            session_id: sess.clone(),
+            after_bytes: Some(b"hello".to_vec()),
+            unified_diff: "+hello".to_owned(),
+            event_id: EventId::new("ev-apply-1"),
+            at_ms: 101,
+        })
+        .expect("complete prepared -> applied");
+    assert_eq!(
+        store.get_file_change_status(&chg_apply).expect("get"),
+        Some(("applied".to_owned(), "not_run".to_owned()))
+    );
+
+    let updated = store
+        .update_file_change_preflight_status(&[chg_apply.clone()], "passed")
+        .expect("update preflight_status");
+    assert_eq!(updated, 1);
+    assert_eq!(
+        store.get_file_change_status(&chg_apply).expect("get"),
+        Some(("applied".to_owned(), "passed".to_owned()))
+    );
+
+    let bad_status = store.update_file_change_preflight_status(&[chg_apply.clone()], "bogus");
+    assert!(matches!(bad_status, Err(StoreError::InvalidArgument(_))));
+
+    // Abort / delete & uncertain transitions from prepared:
+    let chg_abort = ChangeId::new("fc-life-abort");
+    store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: chg_abort.clone(),
+            workspace_id: ws.clone(),
+            session_id: sess.clone(),
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: "src/b.rs".to_owned(),
+            path_key: "src/b.rs".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: None,
+            unified_diff: String::new(),
+            phase: "prepared".to_owned(),
+            event_id: EventId::new("ev-prep-2"),
+            at_ms: 102,
+        })
+        .expect("record abort candidate");
+    assert!(store
+        .delete_prepared_file_change(&chg_abort)
+        .expect("delete prepared"));
+    assert_eq!(store.get_file_change_status(&chg_abort).expect("get"), None);
+
+    let chg_unc = ChangeId::new("fc-life-unc");
+    store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: chg_unc.clone(),
+            workspace_id: ws.clone(),
+            session_id: sess.clone(),
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: "src/c.rs".to_owned(),
+            path_key: "src/c.rs".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: None,
+            unified_diff: String::new(),
+            phase: "prepared".to_owned(),
+            event_id: EventId::new("ev-prep-3"),
+            at_ms: 103,
+        })
+        .expect("record uncertain candidate");
+    assert!(store
+        .mark_prepared_file_change_uncertain(
+            &chg_unc,
+            &sess,
+            &EventId::new("ev-unc-3"),
+            104
+        )
+        .expect("mark uncertain"));
+    assert_eq!(
+        store.get_file_change_status(&chg_unc).expect("get"),
+        Some(("uncertain".to_owned(), "not_run".to_owned()))
+    );
+    assert_eq!(store.count_file_changes_in_phase(&ws, "prepared").expect("count"), 0);
+}

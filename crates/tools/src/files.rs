@@ -40,21 +40,93 @@ pub fn compute_blake3(bytes: &[u8]) -> (String, String) {
 /// Strip Windows "\\?\" verbatim prefixes so canonical and standard paths compare uniformly.
 fn strip_verbatim_prefix(path: &Path) -> PathBuf {
     let s = path.to_string_lossy();
-    if let Some(rest) = s.strip_prefix(r"\\?\UNC\") {
-        return PathBuf::from(format!(r"\\{rest}"));
+    for unc_prefix in [r"\\?\UNC\", r"\??\UNC\"] {
+        if let Some(rest) = s.strip_prefix(unc_prefix) {
+            return PathBuf::from(format!(r"\\{rest}"));
+        }
     }
-    if let Some(rest) = s.strip_prefix(r"\\?\") {
-        return PathBuf::from(rest);
+    for prefix in [r"\\?\", r"\??\"] {
+        if let Some(rest) = s.strip_prefix(prefix) {
+            return PathBuf::from(rest);
+        }
     }
     path.to_path_buf()
 }
 
-/// 将路径解析并限制在 workspace_root 之内，防止路径穿越、悬挂符号链接逃逸与 Windows Verbatim 误判。
-/// Resolve a user path inside workspace_root, guarding against traversal, dangling symlinks, and Windows verbatim prefixes.
+#[derive(Clone, Debug)]
+enum PathStep {
+    Segment(String),
+    ParentDir,
+}
+
+fn push_steps_reversed(queue: &mut Vec<PathStep>, steps: Vec<PathStep>) {
+    for step in steps.into_iter().rev() {
+        queue.push(step);
+    }
+}
+
+fn components_to_steps<'a>(
+    comps: impl Iterator<Item = Component<'a>>,
+    raw_path: &str,
+) -> Result<Vec<PathStep>, ToolsError> {
+    let mut steps = Vec::new();
+    for comp in comps {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => {
+                steps.push(PathStep::Segment(os.to_string_lossy().into_owned()));
+            }
+            Component::ParentDir => steps.push(PathStep::ParentDir),
+            Component::RootDir | Component::Prefix(_) => {
+                return Err(ToolsError::PathEscape {
+                    path: raw_path.to_owned(),
+                });
+            }
+        }
+    }
+    Ok(steps)
+}
+
+fn strip_root_prefix_preserve_steps(path: &Path, base: &Path) -> Option<Vec<PathStep>> {
+    let p_comps: Vec<Component<'_>> = path.components().collect();
+    let b_comps: Vec<Component<'_>> = base.components().collect();
+    if p_comps.len() < b_comps.len() {
+        return None;
+    }
+    for (pc, bc) in p_comps.iter().zip(b_comps.iter()) {
+        let ps = pc.as_os_str().to_string_lossy();
+        let bs = bc.as_os_str().to_string_lossy();
+        let eq = if cfg!(windows) {
+            ps.eq_ignore_ascii_case(&bs)
+        } else {
+            ps == bs
+        };
+        if !eq {
+            return None;
+        }
+    }
+    let mut steps = Vec::new();
+    for comp in &p_comps[b_comps.len()..] {
+        match comp {
+            Component::CurDir => {}
+            Component::Normal(os) => {
+                steps.push(PathStep::Segment(os.to_string_lossy().into_owned()));
+            }
+            Component::ParentDir => steps.push(PathStep::ParentDir),
+            Component::RootDir | Component::Prefix(_) => return None,
+        }
+    }
+    Some(steps)
+}
+
+/// 将路径解析并限制在 workspace_root 之内，逐组件与逐跳追踪软链（含多跳悬挂软链与软链前后 '..' 真实解析）。
+/// Resolve user_path inside workspace_root, chasing symlinks (including multi-hop dangling links and physical '..') up to 40 hops.
 pub fn resolve_workspace_path(
     workspace_root: &Path,
     user_path: &str,
 ) -> Result<WorkspacePath, ToolsError> {
+    const MAX_SYMLINK_HOPS: usize = 40;
+
     if user_path.is_empty() || user_path.contains('\0') {
         return Err(ToolsError::InvalidArgument(
             "path must be non-empty and free of NUL bytes".to_owned(),
@@ -65,113 +137,101 @@ pub fn resolve_workspace_path(
     let root_lexical = strip_verbatim_prefix(&normalize_lexical(workspace_root));
     let candidate = Path::new(user_path);
 
-    let initial_rel = if candidate.is_absolute() {
-        let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
-        if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &root_canon) {
-            rel
-        } else if let Ok(rel) = strip_prefix_case_aware(&norm_candidate, &root_lexical) {
-            rel
+    let initial_steps: Vec<PathStep> = if candidate.is_absolute() {
+        let clean_cand = strip_verbatim_prefix(candidate);
+        if let Some(steps) = strip_root_prefix_preserve_steps(&clean_cand, &root_canon)
+            .or_else(|| strip_root_prefix_preserve_steps(&clean_cand, &root_lexical))
+        {
+            steps
         } else {
-            return Err(ToolsError::PathEscape {
-                path: user_path.to_owned(),
-            });
+            let norm_candidate = strip_verbatim_prefix(&normalize_lexical(candidate));
+            let rel = strip_prefix_case_aware(&norm_candidate, &root_canon)
+                .or_else(|()| strip_prefix_case_aware(&norm_candidate, &root_lexical))
+                .map_err(|()| ToolsError::PathEscape {
+                    path: user_path.to_owned(),
+                })?;
+            rel.into_iter().map(PathStep::Segment).collect()
         }
     } else {
-        let mut stack: Vec<String> = Vec::new();
-        for comp in candidate.components() {
-            match comp {
-                Component::CurDir => {}
-                Component::Normal(os) => {
-                    stack.push(os.to_string_lossy().into_owned());
-                }
-                Component::ParentDir => {
-                    if stack.pop().is_none() {
-                        return Err(ToolsError::PathEscape {
-                            path: user_path.to_owned(),
-                        });
-                    }
-                }
-                Component::RootDir | Component::Prefix(_) => {
+        // 相对路径保留 ParentDir('..')，等待前序软链组件展开后再按真实路径弹栈。
+        // Preserve ParentDir ('..') until preceding symlink components expand physically.
+        components_to_steps(candidate.components(), user_path)?
+    };
+
+    let mut cur = root_canon.clone();
+    let mut cur_rel: Vec<String> = Vec::new();
+    let mut symlink_hops = 0usize;
+    let mut queue: Vec<PathStep> = Vec::new();
+    push_steps_reversed(&mut queue, initial_steps);
+
+    while let Some(step) = queue.pop() {
+        match step {
+            PathStep::ParentDir => {
+                if cur_rel.pop().is_none() {
                     return Err(ToolsError::PathEscape {
                         path: user_path.to_owned(),
                     });
                 }
+                cur.pop();
             }
-        }
-        stack
-    };
+            PathStep::Segment(part) => {
+                cur.push(&part);
+                cur_rel.push(part);
 
-    // 从 root_canon 逐组件推进，使用 symlink_metadata 检测实体与悬挂符号链接，防止逃出工作区；
-    // 若最终或中间组件是工作区内合法软链，将真实目标路径作为 abs 与 key 避免覆写软链与分裂 path_key。
-    // Walk component-by-component from root_canon using symlink_metadata to catch dangling symlinks
-    // and normalize in-workspace symlinks to their real target path.
-    let mut cur = root_canon.clone();
-    let mut chase_symlinks = true;
-    let mut symlink_hops = 0usize;
-
-    let mut queue: Vec<String> = initial_rel.into_iter().rev().collect();
-    while let Some(part) = queue.pop() {
-        cur.push(&part);
-        if !chase_symlinks {
-            continue;
-        }
-        match fs::symlink_metadata(&cur) {
-            Ok(meta) => {
-                if is_reparse_or_symlink(&meta) {
-                    symlink_hops += 1;
-                    if symlink_hops > 32 {
-                        return Err(ToolsError::PathEscape {
-                            path: user_path.to_owned(),
-                        });
-                    }
-                    match fs::canonicalize(&cur) {
-                        Ok(target_canon) => {
-                            let target_clean = strip_verbatim_prefix(&target_canon);
-                            if strip_prefix_case_aware(&target_clean, &root_canon).is_err() {
+                match fs::symlink_metadata(&cur) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink(&meta) {
+                            symlink_hops += 1;
+                            if symlink_hops > MAX_SYMLINK_HOPS {
                                 return Err(ToolsError::PathEscape {
                                     path: user_path.to_owned(),
                                 });
                             }
-                            cur = target_clean;
-                        }
-                        Err(_) => {
-                            // 悬挂符号链接：读取链接目标并检验目标及最近已存在祖先均在 root_canon 内。
-                            // Dangling symlink: read link target and verify target + ancestor remain inside root_canon.
                             let link_target = fs::read_link(&cur)?;
-                            let resolved = if link_target.is_absolute() {
-                                strip_verbatim_prefix(&normalize_lexical(&link_target))
+                            cur.pop();
+                            cur_rel.pop();
+
+                            if link_target.is_absolute() {
+                                let clean_target = strip_verbatim_prefix(&link_target);
+                                let target_steps =
+                                    strip_root_prefix_preserve_steps(&clean_target, &root_canon)
+                                        .or_else(|| {
+                                            strip_root_prefix_preserve_steps(
+                                                &clean_target,
+                                                &root_lexical,
+                                            )
+                                        })
+                                        .ok_or_else(|| ToolsError::PathEscape {
+                                            path: user_path.to_owned(),
+                                        })?;
+                                cur = root_canon.clone();
+                                cur_rel.clear();
+                                push_steps_reversed(&mut queue, target_steps);
                             } else {
-                                let parent = cur.parent().unwrap_or(&root_canon);
-                                strip_verbatim_prefix(&normalize_lexical(&parent.join(&link_target)))
-                            };
-                            let rel_inside = strip_prefix_case_aware(&resolved, &root_canon)
+                                let target_steps =
+                                    components_to_steps(link_target.components(), user_path)?;
+                                push_steps_reversed(&mut queue, target_steps);
+                            }
+                        } else {
+                            let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
+                            let canon_rel = strip_prefix_case_aware(&canon, &root_canon)
                                 .map_err(|()| ToolsError::PathEscape {
                                     path: user_path.to_owned(),
                                 })?;
-                            verify_existing_ancestor(&root_canon, &resolved, user_path)?;
-                            cur = root_canon.clone();
-                            for seg in rel_inside {
-                                cur.push(seg);
-                            }
-                            chase_symlinks = false;
+                            cur = canon;
+                            cur_rel = canon_rel;
                         }
                     }
-                } else {
-                    let canon = strip_verbatim_prefix(&fs::canonicalize(&cur)?);
-                    if strip_prefix_case_aware(&canon, &root_canon).is_err() {
-                        return Err(ToolsError::PathEscape {
-                            path: user_path.to_owned(),
-                        });
+                    Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                        // 尚未存在的末端组件：仍保持在后续 '..' / verify_existing_ancestor 控制下。
                     }
-                    cur = canon;
+                    Err(err) => return Err(ToolsError::Io(err)),
                 }
             }
-            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                chase_symlinks = false;
-            }
-            Err(err) => return Err(ToolsError::Io(err)),
         }
     }
+
+    verify_existing_ancestor(&root_canon, &cur, user_path)?;
 
     let final_rel = strip_prefix_case_aware(&strip_verbatim_prefix(&cur), &root_canon)
         .map_err(|()| ToolsError::PathEscape {
@@ -195,7 +255,6 @@ pub fn resolve_workspace_path(
         key,
     })
 }
-
 pub(crate) fn is_reparse_or_symlink(meta: &fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
         return true;
@@ -217,12 +276,27 @@ fn verify_existing_ancestor(
     raw_user_path: &str,
 ) -> Result<(), ToolsError> {
     let mut probe = abs.to_path_buf();
-    while !probe.exists() {
-        if !probe.pop() {
-            break;
+    let meta = loop {
+        match fs::symlink_metadata(&probe) {
+            Ok(m) => break Some(m),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                if !probe.pop() {
+                    break None;
+                }
+            }
+            Err(_) => {
+                return Err(ToolsError::PathEscape {
+                    path: raw_user_path.to_owned(),
+                });
+            }
         }
-    }
-    if probe.exists() {
+    };
+    if let Some(m) = meta {
+        if is_reparse_or_symlink(&m) {
+            return Err(ToolsError::PathEscape {
+                path: raw_user_path.to_owned(),
+            });
+        }
         let canon = strip_verbatim_prefix(&fs::canonicalize(&probe)?);
         if strip_prefix_case_aware(&canon, root_canon).is_err() {
             return Err(ToolsError::PathEscape {
@@ -1027,27 +1101,27 @@ pub fn build_unified_diff(path_display: &str, before: &str, after: &str) -> Stri
         .to_string()
 }
 
-/// 原子写入磁盘文件（同目录临时文件 + flush/sync + rename）。
-/// Atomically write bytes to disk via sibling temp file + flush/sync + rename.
+/// 原子写入磁盘文件（供内部显式回滚复原使用，外部哈希已在 rollback_entries 中校验）。
+/// Atomically write bytes to disk (used by internal rollback after external-modification check).
 pub fn atomic_write_bytes(abs_path: &Path, bytes: &[u8]) -> Result<(), ToolsError> {
-    atomic_write_bytes_inner(abs_path, None, true, bytes)
+    atomic_write_bytes_inner(abs_path, None, false, bytes)
 }
 
-/// 带 rename 前置 CAS 校验的原子写入：收窄 prepare_change 与落盘之间的 TOCTOU 竞态窗口。
-/// Atomic write with pre-rename CAS re-check to close the TOCTOU window after SQLite prepare I/O.
+/// 带 rename 前置无条件 CAS 校验的原子写入：即使上层传入 force: true（只放行修订号前置检查），
+/// 落盘前仍必须核实磁盘真实状态与已采样的写前快照 expected_before_blake3 一致，防止无快照覆盖外部数据。
+/// Atomic write with unconditional pre-rename CAS re-check against the sampled pre-write snapshot.
 pub fn atomic_write_bytes_cas(
     abs_path: &Path,
     expected_before_blake3: Option<&str>,
-    force: bool,
     bytes: &[u8],
 ) -> Result<(), ToolsError> {
-    atomic_write_bytes_inner(abs_path, expected_before_blake3, force, bytes)
+    atomic_write_bytes_inner(abs_path, expected_before_blake3, true, bytes)
 }
 
 fn atomic_write_bytes_inner(
     abs_path: &Path,
     expected_before_blake3: Option<&str>,
-    force: bool,
+    verify_cas: bool,
     bytes: &[u8],
 ) -> Result<(), ToolsError> {
     let parent = abs_path.parent().ok_or_else(|| {
@@ -1073,9 +1147,9 @@ fn atomic_write_bytes_inner(
         f.sync_all()?;
         drop(f);
 
-        // 在 rename 前最后一刻复核目标文件未在 prepare I/O 窗口期间被外部进程篡改。
-        // Re-verify target BLAKE3 immediately before rename to guard against external writes during prepare I/O.
-        if !force {
+        // 在 rename 前最后一刻无条件复核目标与写前快照一致，关闭 prepare I/O 窗口期的 TOCTOU 竞态。
+        // Unconditionally re-verify disk state matches expected_before_blake3 right before rename.
+        if verify_cas {
             match expected_before_blake3 {
                 Some(exp) => {
                     let meta = fs::symlink_metadata(abs_path).map_err(|_| {
@@ -1088,7 +1162,7 @@ fn atomic_write_bytes_inner(
                             json!({ "path": abs_path.display().to_string(), "expected_blake3": exp }),
                         )
                     })?;
-                    if !meta.is_file() {
+                    if !meta.is_file() || is_reparse_or_symlink(&meta) {
                         return Err(ToolsError::rejected(
                             RejectionCode::StaleRevision,
                             format!(

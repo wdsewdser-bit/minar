@@ -1,17 +1,22 @@
 //! 批次级双层静默预检门禁（SPEC 4.4 / W04）：
-//! Tier 1 遵循“拿不准就放行（宁可标 skipped 绝不误报 Failed）”原则，优先调用可注入的语言自带语法检查工具，
-//! 找不到工具时退化为保守词法检查并在遇到歧义结构时直接 skipped；Tier 2 为可注入的编译/类型检查入口。
+//! Tier 1 遵循“拿不准就放行（宁可标 skipped 绝不误报 Failed）”原则：
+//! - rs 优先通过 stdin 喂给 rustfmt（按 Cargo.toml 读取 edition，找不到回退 2021，不传路径避免追踪未创建的 mod 文件）；
+//! - js/mjs/cjs 优先通过 node --check -- <path> 检查；
+//! - 外部进程带超时预算（默认 10s，超时强制 kill 并标 skipped）；仅解析出明确语法错误才判 Failed；
+//! - 找不到工具时退化为保守词法检查，无可靠手段语言直接标 skipped。
 //! Batch two-tier silent preflight gate (SPEC 4.4 / W04).
 
-use std::io::ErrorKind;
+use std::io::{ErrorKind, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Command, ExitStatus, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
 use crate::journal::ChangeOperation;
+
+const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Preflight execution status (aligned with SQLite file_change.preflight_status).
@@ -92,30 +97,240 @@ pub enum SyntaxToolOutcome {
         line: Option<usize>,
         message: String,
     },
-    /// 当前语言无工具、或机器未安装/不可用（调用方应放行或进入保守检查）。
-    /// No tool configured or binary unavailable on host (caller falls back conservatively or skips).
+    /// 工具超时、组件缺失或出现非语法类失败原因：直接标 skipped，绝不误报 Failed 且不退回保守报错。
+    /// Timed out, missing component, or non-syntax failure -> treat as Skipped without failing.
+    Skipped,
+    /// 机器上未安装对应二进制或该语言未配置工具（可进入保守检查或直接标 skipped）。
+    /// Binary missing or language has no native runner configured.
     Unavailable,
 }
 
 /// 可注入的语言自带语法检查执行器（便于测试 mock node/rustfmt，无需真实子进程）。
 /// Injectable native syntax tool runner (allows deterministic mocking of node/rustfmt in tests).
 pub trait SyntaxToolRunner: Send + Sync {
-    fn check_syntax(&self, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome;
+    fn check_syntax(
+        &self,
+        workspace_root: &Path,
+        ext_lower: &str,
+        file_path: &Path,
+    ) -> SyntaxToolOutcome;
+}
+
+/// 外部子进程限时执行结果 / Result of bounded-timeout external command execution.
+#[derive(Clone, Debug)]
+pub enum CommandExecOutcome {
+    Completed {
+        status: ExitStatus,
+        stderr: String,
+    },
+    NotFound,
+    TimedOut,
+    SpawnFailed,
+}
+
+/// 带超时上限与 stdin 投喂的跨平台子进程执行器；超时立即 kill 并 wait 回收子进程。
+/// Cross-platform bounded-timeout command runner with optional stdin; kills and reaps on timeout.
+pub fn run_command_with_timeout(
+    mut cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+) -> CommandExecOutcome {
+    if stdin_bytes.is_some() {
+        cmd.stdin(Stdio::piped());
+    } else {
+        cmd.stdin(Stdio::null());
+    }
+    cmd.stdout(Stdio::null());
+    cmd.stderr(Stdio::piped());
+
+    let mut child = match cmd.spawn() {
+        Ok(c) => c,
+        Err(err) if err.kind() == ErrorKind::NotFound => return CommandExecOutcome::NotFound,
+        Err(_) => return CommandExecOutcome::SpawnFailed,
+    };
+
+    if let Some(bytes) = stdin_bytes {
+        if let Some(mut stdin) = child.stdin.take() {
+            let owned = bytes.to_vec();
+            std::thread::spawn(move || {
+                let _ = stdin.write_all(&owned);
+            });
+        }
+    }
+
+    let stderr_handle = child.stderr.take().map(|mut pipe| {
+        std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = pipe.read_to_end(&mut buf);
+            String::from_utf8_lossy(&buf).into_owned()
+        })
+    });
+
+    let deadline = Instant::now() + timeout;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break Some(st),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    break None;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break None;
+            }
+        }
+    };
+
+    match status {
+        Some(st) => {
+            let stderr = stderr_handle
+                .and_then(|h| h.join().ok())
+                .unwrap_or_default();
+            CommandExecOutcome::Completed { status: st, stderr }
+        }
+        // 超时后子进程已被 kill + wait；直接返回 TimedOut，不再阻塞等待可能继承管道的后代进程。
+        None => CommandExecOutcome::TimedOut,
+    }
+}
+
+/// 解析 CLI 输出决定是语法错误还是直接放行（便于测试和工具输出分类）。
+/// Classify rustfmt stderr: Failed only on clear parser syntax errors; otherwise Skipped.
+pub fn classify_rustfmt_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
+    if status_success {
+        return SyntaxToolOutcome::Passed;
+    }
+    if stderr.contains("is not installed")
+        || stderr.contains("failed to resolve mod")
+        || stderr.contains("no such subcommand")
+        || stderr.contains("unknown toolchain")
+    {
+        return SyntaxToolOutcome::Skipped;
+    }
+    if stderr.contains("error:") && stderr.contains("-->") {
+        let line = parse_rustfmt_error_line(stderr);
+        let message = stderr
+            .lines()
+            .find(|l| l.trim_start().starts_with("error"))
+            .unwrap_or("Rust syntax check failed")
+            .trim()
+            .to_owned();
+        return SyntaxToolOutcome::Failed { line, message };
+    }
+    SyntaxToolOutcome::Skipped
+}
+
+/// 分类 node --check 输出：仅明确包含 SyntaxError 时判 Failed，其余非 0 退出放行为 Skipped。
+/// Classify node --check stderr: Failed only on explicit SyntaxError; otherwise Skipped.
+pub fn classify_node_output(status_success: bool, stderr: &str) -> SyntaxToolOutcome {
+    if status_success {
+        return SyntaxToolOutcome::Passed;
+    }
+    if stderr.contains("SyntaxError") {
+        let line = parse_node_error_line(stderr);
+        let message = stderr
+            .lines()
+            .find(|l| l.contains("SyntaxError"))
+            .unwrap_or("JavaScript syntax error")
+            .trim()
+            .to_owned();
+        return SyntaxToolOutcome::Failed { line, message };
+    }
+    SyntaxToolOutcome::Skipped
+}
+
+/// 从 file_path 向上至 workspace_root 读取最近的 Cargo.toml edition，未找到时回退 "2021"。
+/// Resolve Rust edition from nearest Cargo.toml up to workspace_root (defaulting to "2021").
+pub fn detect_rust_edition(workspace_root: &Path, file_path: &Path) -> String {
+    let mut dir = file_path.parent();
+    while let Some(cur) = dir {
+        let manifest = cur.join("Cargo.toml");
+        if manifest.is_file() {
+            if let Ok(content) = std::fs::read_to_string(&manifest) {
+                if let Some(ed) = parse_edition_from_cargo_toml(&content) {
+                    return ed;
+                }
+            }
+        }
+        if cur == workspace_root {
+            break;
+        }
+        dir = cur.parent();
+    }
+    let root_manifest = workspace_root.join("Cargo.toml");
+    if root_manifest.is_file() {
+        if let Ok(content) = std::fs::read_to_string(root_manifest) {
+            if let Some(ed) = parse_edition_from_cargo_toml(&content) {
+                return ed;
+            }
+        }
+    }
+    "2021".to_owned()
+}
+
+fn parse_edition_from_cargo_toml(content: &str) -> Option<String> {
+    for raw_line in content.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if let Some(rest) = line.strip_prefix("edition") {
+            let after_eq = rest.trim_start().strip_prefix('=')?;
+            let val = after_eq.trim().trim_matches('"').trim_matches('\'');
+            if matches!(val, "2015" | "2018" | "2021" | "2024") {
+                return Some(val.to_owned());
+            }
+        }
+    }
+    None
+}
+
+/// 将外部文件路径转换为安全 CLI 参数（防止 '-' 开头文件名被当作选项注入）。
+/// Make a file path safe against '-' flag injection (prepend './' when starting with '-').
+pub fn safe_cli_path_arg(path: &Path) -> PathBuf {
+    let s = path.to_string_lossy();
+    if s.starts_with('-') {
+        PathBuf::from(format!("./{s}"))
+    } else {
+        path.to_path_buf()
+    }
 }
 
 /// 默认系统语法工具执行器：
-/// - js/mjs/cjs 优先尝试 node --check
-/// - rs 优先尝试 rustfmt --edition 2021 --emit stdout（仅做 AST 语法解析，不因格式差异误报错）
-/// - 找不到可执行文件或其他无可靠轻检查工具的语言一律返回 Unavailable（不阻塞）
-/// Default host syntax tool runner (node --check for JS; rustfmt AST parse for Rust; Unavailable if missing).
-#[derive(Clone, Debug, Default)]
-pub struct SystemSyntaxToolRunner;
+/// - js/mjs/cjs：node --check -- <safe_path>（仅 SyntaxError 判 Failed，其余判 Skipped）
+/// - rs：通过 stdin 喂给 rustfmt --edition <Cargo.toml edition> --emit stdout（不追踪 mod xxx;）
+/// - 进程带超时（默认 10s，超时 kill 并判 Skipped）
+/// Default host syntax tool runner with timeout, stdin rustfmt (edition-aware), and option barrier.
+#[derive(Clone, Debug)]
+pub struct SystemSyntaxToolRunner {
+    timeout: Duration,
+}
+
+impl Default for SystemSyntaxToolRunner {
+    fn default() -> Self {
+        Self {
+            timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
+        }
+    }
+}
+
+impl SystemSyntaxToolRunner {
+    pub fn with_timeout(timeout: Duration) -> Self {
+        Self { timeout }
+    }
+}
 
 impl SyntaxToolRunner for SystemSyntaxToolRunner {
-    fn check_syntax(&self, ext_lower: &str, file_path: &Path) -> SyntaxToolOutcome {
+    fn check_syntax(
+        &self,
+        workspace_root: &Path,
+        ext_lower: &str,
+        file_path: &Path,
+    ) -> SyntaxToolOutcome {
         match ext_lower {
-            "js" | "mjs" | "cjs" => run_node_check(file_path),
-            "rs" => run_rustfmt_syntax_check(file_path),
+            "js" | "mjs" | "cjs" => run_node_check(file_path, self.timeout),
+            "rs" => run_rustfmt_syntax_check(workspace_root, file_path, self.timeout),
             _ => SyntaxToolOutcome::Unavailable,
         }
     }
@@ -127,69 +342,56 @@ impl SyntaxToolRunner for SystemSyntaxToolRunner {
 pub struct UnavailableSyntaxToolRunner;
 
 impl SyntaxToolRunner for UnavailableSyntaxToolRunner {
-    fn check_syntax(&self, _ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+    fn check_syntax(
+        &self,
+        _workspace_root: &Path,
+        _ext_lower: &str,
+        _file_path: &Path,
+    ) -> SyntaxToolOutcome {
         SyntaxToolOutcome::Unavailable
     }
 }
 
-fn run_node_check(file_path: &Path) -> SyntaxToolOutcome {
-    let output = match Command::new("node")
-        .arg("--check")
-        .arg(file_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == ErrorKind::NotFound => return SyntaxToolOutcome::Unavailable,
-        Err(_) => return SyntaxToolOutcome::Unavailable,
-    };
+fn run_node_check(file_path: &Path, timeout: Duration) -> SyntaxToolOutcome {
+    let safe_path = safe_cli_path_arg(file_path);
+    let mut cmd = Command::new("node");
+    cmd.arg("--check").arg("--").arg(safe_path);
 
-    if output.status.success() {
-        return SyntaxToolOutcome::Passed;
+    match run_command_with_timeout(cmd, None, timeout) {
+        CommandExecOutcome::Completed { status, stderr } => {
+            classify_node_output(status.success(), &stderr)
+        }
+        CommandExecOutcome::NotFound => SyntaxToolOutcome::Unavailable,
+        CommandExecOutcome::TimedOut | CommandExecOutcome::SpawnFailed => {
+            SyntaxToolOutcome::Skipped
+        }
     }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let line = parse_node_error_line(&stderr);
-    let message = stderr
-        .lines()
-        .find(|l| l.contains("SyntaxError") || l.contains("Error"))
-        .or_else(|| stderr.lines().next())
-        .unwrap_or("JavaScript syntax check failed")
-        .trim()
-        .to_owned();
-    SyntaxToolOutcome::Failed { line, message }
 }
 
-fn run_rustfmt_syntax_check(file_path: &Path) -> SyntaxToolOutcome {
-    let output = match Command::new("rustfmt")
-        .args(["--edition", "2021", "--emit", "stdout"])
-        .arg(file_path)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::piped())
-        .output()
-    {
-        Ok(out) => out,
-        Err(err) if err.kind() == ErrorKind::NotFound => return SyntaxToolOutcome::Unavailable,
-        Err(_) => return SyntaxToolOutcome::Unavailable,
+fn run_rustfmt_syntax_check(
+    workspace_root: &Path,
+    file_path: &Path,
+    timeout: Duration,
+) -> SyntaxToolOutcome {
+    let Ok(bytes) = std::fs::read(file_path) else {
+        return SyntaxToolOutcome::Skipped;
     };
+    let edition = detect_rust_edition(workspace_root, file_path);
 
-    if output.status.success() {
-        return SyntaxToolOutcome::Passed;
+    // 经 stdin 喂源码，不传磁盘文件路径，彻底避免 rustfmt 因 mod xxx; 找不到子模块或参数注入报错。
+    // Feed source via stdin (never pass file path) so unresolved mod xxx never triggers false failures.
+    let mut cmd = Command::new("rustfmt");
+    cmd.args(["--edition", edition.as_str(), "--emit", "stdout"]);
+
+    match run_command_with_timeout(cmd, Some(&bytes), timeout) {
+        CommandExecOutcome::Completed { status, stderr } => {
+            classify_rustfmt_output(status.success(), &stderr)
+        }
+        CommandExecOutcome::NotFound => SyntaxToolOutcome::Unavailable,
+        CommandExecOutcome::TimedOut | CommandExecOutcome::SpawnFailed => {
+            SyntaxToolOutcome::Skipped
+        }
     }
-
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let line = parse_rustfmt_error_line(&stderr);
-    let message = stderr
-        .lines()
-        .find(|l| l.starts_with("error"))
-        .or_else(|| stderr.lines().next())
-        .unwrap_or("Rust syntax check failed")
-        .trim()
-        .to_owned();
-    SyntaxToolOutcome::Failed { line, message }
 }
 
 fn parse_node_error_line(stderr: &str) -> Option<usize> {
@@ -244,13 +446,13 @@ impl SyntaxPreflightChecker {
 impl Default for SyntaxPreflightChecker {
     fn default() -> Self {
         Self {
-            tool_runner: Arc::new(SystemSyntaxToolRunner),
+            tool_runner: Arc::new(SystemSyntaxToolRunner::default()),
         }
     }
 }
 
 impl PreflightChecker for SyntaxPreflightChecker {
-    fn check_tier1(&self, _workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
+    fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
         let mut diagnostics = Vec::new();
         let mut any_skipped = false;
 
@@ -280,7 +482,10 @@ impl PreflightChecker for SyntaxPreflightChecker {
                 continue;
             }
 
-            match self.tool_runner.check_syntax(&ext_lower, &file.abs_path) {
+            match self
+                .tool_runner
+                .check_syntax(workspace_root, &ext_lower, &file.abs_path)
+            {
                 SyntaxToolOutcome::Passed => {}
                 SyntaxToolOutcome::Failed { line, message } => {
                     diagnostics.push(PreflightDiagnostic {
@@ -290,12 +495,13 @@ impl PreflightChecker for SyntaxPreflightChecker {
                         message,
                     });
                 }
+                SyntaxToolOutcome::Skipped => {
+                    any_skipped = true;
+                }
                 SyntaxToolOutcome::Unavailable => {
                     let is_rust = ext_lower == "rs";
                     let is_js = matches!(ext_lower.as_str(), "js" | "mjs" | "cjs");
                     if !is_rust && !is_js {
-                        // 没有可靠轻检查手段的语言（含 ts/tsx/jsx/py 等无工具时）直接标 skipped。
-                        // Languages without a reliable tool available are marked skipped, never failed.
                         any_skipped = true;
                         continue;
                     }
@@ -486,8 +692,6 @@ fn check_delimiter_balance_conservative(src: &str, is_rust: bool, is_js: bool) -
                     continue;
                 }
                 if is_js && b == b'/' {
-                    // JS 中的单斜杠可能是正则字面量（如 /[(]/），保守起见直接放行。
-                    // Standalone '/' in JS may start a regex literal; bail conservatively.
                     return LexicalBalance::Uncertain;
                 }
                 if is_rust && looks_like_rust_raw_string(bytes, i) {
@@ -495,17 +699,13 @@ fn check_delimiter_balance_conservative(src: &str, is_rust: bool, is_js: bool) -
                 }
                 if b == b'\'' {
                     if is_js {
-                        // JS 单引号恒为字符串字面量 / In JS, single quote is unambiguously a string literal.
                         state = State::SingleQuote { start_line: line };
                         i += 1;
                         continue;
                     }
-                    // Rust 单引号存在生命周期/字符字面量歧义，无工具时一律标 skipped 不误报。
-                    // Any single quote in Rust without native parser -> mark Uncertain (skipped) to prevent false positives.
                     return LexicalBalance::Uncertain;
                 }
                 if b == b'\x60' {
-                    // 模板字符串等反引号结构一律放行 / Backtick / template literals -> Uncertain.
                     return LexicalBalance::Uncertain;
                 }
                 if b == b'"' {

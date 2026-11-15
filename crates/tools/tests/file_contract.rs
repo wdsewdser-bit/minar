@@ -12,11 +12,13 @@ use std::time::Duration;
 use harness_store::{Store, StoreConfig};
 use harness_tools::files::atomic_write_bytes_cas;
 use harness_tools::{
-    compute_blake3, run_preflight_gate, BatchOptions, ChangeOperation, ChangePhase,
+    classify_node_output, classify_rustfmt_output, compute_blake3, detect_rust_edition,
+    resolve_workspace_path, run_command_with_timeout, run_preflight_gate, safe_cli_path_arg,
+    BatchOptions, ChangeJournal, ChangeOperation, ChangePhase, CommandExecOutcome,
     DefaultPreflightChecker, EditHunk, GrepOptions, PreflightChecker, PreflightDiagnostic,
     PreflightStatus, ReadOptions, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    TierCheckResult, ToolGateway, ToolsError, TouchedFile, UnavailableSyntaxToolRunner,
-    WriteOptions,
+    SystemSyntaxToolRunner, TierCheckResult, ToolGateway, ToolsError, TouchedFile,
+    UnavailableSyntaxToolRunner, WriteOptions,
 };
 use harness_types::{HarnessFeatures, RejectionCode, RevertMode};
 use serde_json::json;
@@ -858,7 +860,12 @@ fn preflight_tier1_skip_on_uncertainty_never_false_positives_and_supports_inject
         fail_ext: &'static str,
     }
     impl SyntaxToolRunner for MockToolRunner {
-        fn check_syntax(&self, ext_lower: &str, _file_path: &Path) -> SyntaxToolOutcome {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
             if ext_lower == self.fail_ext {
                 SyntaxToolOutcome::Failed {
                     line: Some(3),
@@ -1470,8 +1477,760 @@ fn atomic_write_bytes_cas_blocks_pre_rename_external_write() {
 
     // 模拟在 prepare 与 rename 之间外部进程抢先修改文件 / Simulate concurrent external write before rename.
     fx.seed_file("src/cas.txt", b"v2");
-    let cas_err = atomic_write_bytes_cas(&abs, Some(&v1_hash), false, b"v3")
+    let cas_err = atomic_write_bytes_cas(&abs, Some(&v1_hash), b"v3")
         .expect_err("pre-rename CAS mismatch must reject");
     assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
     assert_eq!(fx.read_disk("src/cas.txt"), b"v2");
 }
+#[test]
+fn preflight_rustfmt_stdin_respects_cargo_edition_and_allows_missing_mod() {
+    let fx = TestFixture::new();
+    fx.seed_file(
+        "Cargo.toml",
+        b"[package]\nname = \"demo_r2\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    fx.seed_file(
+        "src/lib.rs",
+        b"pub mod missing_sub;\npub fn ok() { let _ = gen { yield 1; }; }\n",
+    );
+
+    let file_path = fx.workspace_root.join("src/lib.rs");
+    assert_eq!(detect_rust_edition(&fx.workspace_root, &file_path), "2024");
+    assert_eq!(
+        detect_rust_edition(&fx.workspace_root, &fx.workspace_root.join("unrelated/foo.rs")),
+        "2024"
+    );
+
+    // 确认组件缺失、无法解析子模块或未知非零退出一律判 Skipped；仅真实 syntax error + --> 判 Failed。
+    assert_eq!(
+        classify_rustfmt_output(
+            false,
+            "error: toolchain 'stable-x86_64' does not have the component 'rustfmt' for target 'x86_64'; 'rustfmt' is not installed"
+        ),
+        SyntaxToolOutcome::Skipped
+    );
+    assert_eq!(
+        classify_rustfmt_output(
+            false,
+            "error: couldn't read src\\missing_sub.rs: The system cannot find the file specified. (os error 2)"
+        ),
+        SyntaxToolOutcome::Skipped
+    );
+    assert!(matches!(
+        classify_rustfmt_output(
+            false,
+            "error: expected one of `;` or `as`, found keyword `fn`\n --> stdin:2:1\n"
+        ),
+        SyntaxToolOutcome::Failed { line: Some(2), .. }
+    ));
+
+    // 若宿主机装有支持 2024 的 rustfmt，验证真实 stdin 执行不因 missing_sub 或 2024 gen 报错。
+    let runner = SystemSyntaxToolRunner::default();
+    let outcome = runner.check_syntax(&fx.workspace_root, "rs", &file_path);
+    assert!(
+        matches!(
+            outcome,
+            SyntaxToolOutcome::Passed | SyntaxToolOutcome::Skipped | SyntaxToolOutcome::Unavailable
+        ),
+        "rustfmt stdin on missing_sub + edition 2024 must never false-positive fail: {outcome:?}"
+    );
+}
+
+#[test]
+fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
+    let fx = TestFixture::new();
+    fx.seed_file("-v.js", b"const ok = 1;\n");
+    fx.seed_file("-bad.js", b"const broken = (\n");
+
+    // 1. 以 '-' 开头的文件名必须经过 ./ 保护，且真实调用 node --check -- ./-v.js 不得误触发帮助退出。
+    assert_eq!(
+        safe_cli_path_arg(Path::new("-v.js")),
+        PathBuf::from("./-v.js")
+    );
+    assert_eq!(
+        classify_node_output(false, "Error: Cannot find module './foo.js'\n"),
+        SyntaxToolOutcome::Skipped
+    );
+    assert!(matches!(
+        classify_node_output(false, "SyntaxError: Unexpected end of input\n"),
+        SyntaxToolOutcome::Failed { .. }
+    ));
+
+    let runner = SystemSyntaxToolRunner::default();
+    let ok_outcome = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-v.js"));
+    if ok_outcome != SyntaxToolOutcome::Unavailable {
+        assert_eq!(
+            ok_outcome,
+            SyntaxToolOutcome::Passed,
+            "'-v.js' valid JS must pass under node --check with '--' & './' protection"
+        );
+        let bad_outcome =
+            runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-bad.js"));
+        assert!(
+            matches!(bad_outcome, SyntaxToolOutcome::Failed { .. }),
+            "'-bad.js' invalid JS must fail under node --check: {bad_outcome:?}"
+        );
+    }
+
+    // 2. 子进程超时必须 kill 并返回 TimedOut（对应 Tier 1 Skipped）。
+    #[cfg(windows)]
+    let slow_cmd = {
+        let mut c = std::process::Command::new("ping");
+        c.args(["-n", "6", "127.0.0.1"]);
+        c
+    };
+    #[cfg(not(windows))]
+    let slow_cmd = {
+        let mut c = std::process::Command::new("sleep");
+        c.arg("5");
+        c
+    };
+    let timeout_res = run_command_with_timeout(slow_cmd, None, Duration::from_millis(80));
+    assert!(
+        matches!(timeout_res, CommandExecOutcome::TimedOut),
+        "slow external checker must return TimedOut instead of hanging: {timeout_res:?}"
+    );
+}
+
+#[test]
+fn resolve_workspace_path_rejects_two_hop_dangling_symlink_escape_and_physical_dotdot() {
+    let fx = TestFixture::new();
+    let outside_dir = fx._tmp.path().join("outside_hop_root");
+    let outside_sub = outside_dir.join("sub");
+    fs::create_dir_all(&outside_sub).expect("create outside_hop_root/sub");
+
+    // 构造两跳路径：workspace/hop1 -> outside_hop_root，workspace/hop2 -> hop1/sub，再删掉 outside_hop_root/sub 使两跳链成为悬挂软链。
+    let hop1 = fx.workspace_root.join("hop1");
+    let hop2 = fx.workspace_root.join("hop2");
+    if let Err(reason) = create_dir_link_or_junction(&hop1, &outside_dir) {
+        eprintln!("skip symlink test on host without link privilege (hop1): {reason}");
+        return;
+    }
+    if let Err(reason) = create_dir_link_or_junction(&hop2, &hop1.join("sub")) {
+        eprintln!("skip symlink test on host without link privilege (hop2): {reason}");
+        return;
+    }
+
+    // 验证 .. 在遇到软链时不作纯词法消除：workspace/hop1/../outside_secret.txt 在物理上会先进入 outside_dir 再回退到 tmp 根目录。
+    let err_dotdot = resolve_workspace_path(&fx.workspace_root, "hop1/../outside_secret.txt")
+        .expect_err("physical '..' after symlink must not collapse lexically into workspace");
+    assert!(matches!(err_dotdot, ToolsError::PathEscape { .. }));
+
+    // 删掉 outside_sub 与 outside_dir，使 hop2 -> hop1/sub 成为两跳悬挂软链，然后请求 hop2/new_escape.txt。
+    fs::remove_dir(&outside_sub).expect("remove outside_sub");
+    fs::remove_dir(&outside_dir).expect("remove outside_dir");
+
+    let err_dangling = resolve_workspace_path(&fx.workspace_root, "hop2/new_escape.txt")
+        .expect_err("two-hop dangling symlink escaping workspace must be rejected with PathEscape");
+    assert!(matches!(err_dangling, ToolsError::PathEscape { .. }));
+}
+
+#[test]
+fn force_write_cas_and_stale_abort_cleanup_and_preflight_sqlite_sync() {
+    let fx = TestFixture::new();
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+
+    let checker_pass = Arc::new(FakePreflightChecker::new(
+        TierCheckResult::Passed,
+        TierCheckResult::Passed,
+    ));
+    let mut gw = ToolGateway::with_checker(
+        &fx.workspace_root,
+        fx.open_store(),
+        features.clone(),
+        checker_pass,
+    );
+    let (ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+    // 1. STALE_REVISION 中止清理验证：在 prepare 与 write 之间模拟磁盘外部并发篡改，abort 后 SQLite 无任何 prepared 残留。
+    fx.seed_file("src/abort_me.txt", b"initial");
+    let wp = resolve_workspace_path(&fx.workspace_root, "src/abort_me.txt").expect("resolve");
+    let mut direct_journal =
+        ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id);
+    let idx = direct_journal
+        .prepare_change(
+            None,
+            &wp,
+            ChangeOperation::Replace,
+            Some(b"initial"),
+        )
+        .expect("prepare change in SQLite");
+    assert_eq!(
+        fx.open_store()
+            .count_file_changes_in_phase(&ws_id, "prepared")
+            .expect("count prepared"),
+        1
+    );
+
+    let (initial_hash, _) = compute_blake3(b"initial");
+    fx.seed_file("src/abort_me.txt", b"external_raced");
+    let cas_err = atomic_write_bytes_cas(&wp.abs, Some(&initial_hash), b"stale_write")
+        .expect_err("pre-rename CAS must reject concurrent write even for force callers");
+    assert_eq!(cas_err.rejection_code(), Some(RejectionCode::StaleRevision));
+    direct_journal.abort_prepared_change(idx);
+    assert_eq!(
+        fx.open_store()
+            .count_file_changes_in_phase(&ws_id, "prepared")
+            .expect("count prepared after abort"),
+        0,
+        "STALE_REVISION abort must leave zero prepared rows in SQLite"
+    );
+
+    // 2. 新建文件的 pre-rename CAS（before = None）在 rename 前被外部创建同类文件时也必须拒写。
+    let absent_abs = fx.workspace_root.join("src/race_create.rs");
+    fx.seed_file("src/race_create.rs", b"external_created_first");
+    let force_race_err = atomic_write_bytes_cas(&absent_abs, None, b"agent_force_write")
+        .expect_err("CAS with expected_before=None must reject externally created file");
+    assert_eq!(
+        force_race_err.rejection_code(),
+        Some(RejectionCode::StaleRevision)
+    );
+    assert_eq!(fx.read_disk("src/race_create.rs"), b"external_created_first");
+
+    // 3. ToolGateway force:true 新建 + commit_batch 通过后，SQLite file_change.preflight_status 同步更新为 passed，且 0 prepared 残留。
+    gw.begin_batch(BatchOptions::default())
+        .expect("begin batch 1");
+    gw.write(
+        "src/force_ok.rs",
+        "pub fn ok_file() -> i32 { 1 }\n",
+        WriteOptions {
+            expected_rev: None,
+            force: true,
+        },
+    )
+    .expect("force write ok_file");
+    let report_pass = gw.commit_batch().expect("commit passed batch");
+    assert_eq!(
+        report_pass.preflight.as_ref().expect("preflight outcome").status,
+        PreflightStatus::Passed
+    );
+
+    let store_check = fx.open_store();
+    assert_eq!(
+        store_check
+            .count_file_changes_in_phase(&ws_id, "prepared")
+            .expect("zero prepared after pass commit"),
+        0
+    );
+    let passed_cid = &gw.journal().entries().last().expect("applied entry").change_id;
+    assert_eq!(
+        store_check
+            .get_file_change_status(passed_cid)
+            .expect("query file_change status"),
+        Some(("applied".to_owned(), "passed".to_owned()))
+    );
+
+    // 4. 真实 Tier 1 失败批次后，SQLite file_change.preflight_status 同步更新为 failed（不回滚磁盘、禁 squash）。
+    let checker_fail = Arc::new(FakePreflightChecker::new(
+        TierCheckResult::Failed {
+            diagnostics: vec![PreflightDiagnostic {
+                tier: 1,
+                path: Some("src/force_fail.rs".to_owned()),
+                line: Some(1),
+                message: "syntax error".to_owned(),
+            }],
+        },
+        TierCheckResult::Passed,
+    ));
+    let fx2 = TestFixture::new();
+    let mut gw_fail = ToolGateway::with_checker(
+        &fx2.workspace_root,
+        fx2.open_store(),
+        features,
+        checker_fail,
+    );
+    let (ws2, _sess2) = gw_fail.bootstrap_session().expect("bootstrap session 2");
+    gw_fail
+        .begin_batch(BatchOptions::default())
+        .expect("begin batch 2");
+    gw_fail
+        .write(
+            "src/force_fail.rs",
+            "pub fn bad_file( {\n",
+            WriteOptions {
+                expected_rev: None,
+                force: true,
+            },
+        )
+        .expect("force write bad_file");
+    let report_fail = gw_fail.commit_batch().expect("commit failed batch");
+    assert_eq!(
+        report_fail.preflight.as_ref().expect("preflight outcome").status,
+        PreflightStatus::Failed
+    );
+    let store_check2 = fx2.open_store();
+    assert_eq!(
+        store_check2
+            .count_file_changes_in_phase(&ws2, "prepared")
+            .expect("zero prepared after fail commit"),
+        0
+    );
+    let failed_cid = &gw_fail
+        .journal()
+        .entries()
+        .last()
+        .expect("failed batch entry")
+        .change_id;
+    assert_eq!(
+        store_check2
+            .get_file_change_status(failed_cid)
+            .expect("query failed file_change status"),
+        Some(("applied".to_owned(), "failed".to_owned()))
+    );
+}
+#[test]
+fn round3_two_hop_dangling_symlink_gw_write_rejected() {
+    let fx = TestFixture::new();
+    let outside_dir = fx._tmp.path().join("outside_nonexistent_dir");
+    let outside_sub = outside_dir.join("sub");
+    fs::create_dir_all(&outside_sub).expect("create temp dirs to construct dangling chain");
+
+    let escape_dir = fx.workspace_root.join("escape_dir");
+    let chain = fx.workspace_root.join("chain");
+    if let Err(reason) = create_dir_link_or_junction(&escape_dir, &outside_dir) {
+        eprintln!("skip round3_two_hop_dangling_symlink_gw_write_rejected (escape_dir): {reason}");
+        return;
+    }
+    if let Err(reason) = create_dir_link_or_junction(&chain, &escape_dir.join("sub")) {
+        eprintln!("skip round3_two_hop_dangling_symlink_gw_write_rejected (chain): {reason}");
+        return;
+    }
+
+    // 删除目标目录，构成两跳悬挂软链：chain -> escape_dir/sub -> outside_nonexistent_dir/sub。
+    fs::remove_dir(&outside_sub).expect("remove outside_sub");
+    fs::remove_dir(&outside_dir).expect("remove outside_dir");
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let err = gw
+        .write("chain/evil.txt", "pwned", WriteOptions::default())
+        .expect_err("gw.write through two-hop dangling symlink must reject with PathEscape");
+    assert!(matches!(err, ToolsError::PathEscape { .. }));
+    assert!(
+        !outside_dir.exists() && !outside_sub.exists(),
+        "outside target directory must not be created through two-hop dangling symlink"
+    );
+}
+
+#[test]
+fn round3_relative_dotdot_after_symlink_not_collapsed_lexically() {
+    let fx = TestFixture::new();
+    let outside_dir = fx._tmp.path().join("outside_anchor_dir");
+    fs::create_dir_all(&outside_dir).expect("create outside_anchor_dir");
+    let hop1 = fx.workspace_root.join("hop1");
+    if let Err(reason) = create_dir_link_or_junction(&hop1, &outside_dir) {
+        eprintln!("skip round3_relative_dotdot_after_symlink_not_collapsed_lexically: {reason}");
+        return;
+    }
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let err = gw
+        .write(
+            "hop1/../outside_secret.txt",
+            "escaped_via_dotdot",
+            WriteOptions::default(),
+        )
+        .expect_err("hop1/../outside_secret.txt must expand hop1 before resolving '..'");
+    assert!(matches!(err, ToolsError::PathEscape { .. }));
+    assert!(
+        !fx._tmp.path().join("outside_secret.txt").exists(),
+        "physical '..' after symlink must not write outside workspace"
+    );
+}
+
+#[test]
+fn round3_preflight_missing_mod_submodule_not_failed() {
+    let fx = TestFixture::new();
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(
+        SystemSyntaxToolRunner::default(),
+    )));
+    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+    gw.begin_batch(BatchOptions::default()).expect("begin batch");
+    gw.write(
+        "src/lib.rs",
+        "pub mod missing_sub;\npub fn ok() {}\n",
+        WriteOptions::default(),
+    )
+    .expect("write lib.rs with uncreated submodule");
+
+    let report = gw.commit_batch().expect("commit batch");
+    let preflight = report.preflight.expect("preflight outcome present");
+    assert_ne!(
+        preflight.status,
+        PreflightStatus::Failed,
+        "valid lib.rs with 'pub mod missing_sub;' must not fail Tier 1 preflight: {preflight:?}"
+    );
+    assert!(report.squash_allowed);
+    assert_eq!(report.rejection_code, None);
+}
+
+#[test]
+fn round3_preflight_rust_2024_gen_syntax_not_failed() {
+    let fx = TestFixture::new();
+    fx.seed_file(
+        "Cargo.toml",
+        b"[package]\nname = \"r2024_gen\"\nversion = \"0.1.0\"\nedition = \"2024\"\n",
+    );
+    assert_eq!(
+        detect_rust_edition(&fx.workspace_root, &fx.workspace_root.join("src/lib.rs")),
+        "2024"
+    );
+
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(
+        SystemSyntaxToolRunner::default(),
+    )));
+    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+    gw.begin_batch(BatchOptions::default()).expect("begin batch");
+    gw.write(
+        "src/lib.rs",
+        "pub fn g() { let _ = gen { yield 1; }; }\n",
+        WriteOptions::default(),
+    )
+    .expect("write Rust 2024 gen block");
+
+    let report = gw.commit_batch().expect("commit batch");
+    let preflight = report.preflight.expect("preflight outcome present");
+    assert_ne!(
+        preflight.status,
+        PreflightStatus::Failed,
+        "Rust 2024 'gen' block must not false-positive fail Tier 1: {preflight:?}"
+    );
+    assert!(report.squash_allowed);
+    assert_eq!(report.rejection_code, None);
+}
+
+#[test]
+fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
+    assert_eq!(
+        classify_rustfmt_output(
+            false,
+            "error: toolchain 'stable-x86_64-pc-windows-msvc' does not have the component 'rustfmt' for target 'x86_64-pc-windows-msvc'; 'rustfmt' is not installed"
+        ),
+        SyntaxToolOutcome::Skipped
+    );
+
+    struct MissingComponentRunner;
+    impl SyntaxToolRunner for MissingComponentRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            classify_rustfmt_output(
+                false,
+                "error: the 'rustfmt' binary is not installed for this toolchain",
+            )
+        }
+    }
+
+    let fx = TestFixture::new();
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+
+    // 1. 组件缺失 -> Tier 1 标 Skipped，允许 squash。
+    let checker_missing = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(MissingComponentRunner)));
+    let mut gw_missing = ToolGateway::with_checker(
+        &fx.workspace_root,
+        fx.open_store(),
+        features.clone(),
+        checker_missing,
+    );
+    gw_missing
+        .begin_batch(BatchOptions::default())
+        .expect("begin batch missing component");
+    gw_missing
+        .write("src/comp.rs", "pub fn x() {}\n", WriteOptions::default())
+        .expect("write comp.rs");
+    let rep_missing = gw_missing.commit_batch().expect("commit missing component");
+    assert_eq!(
+        rep_missing.preflight.as_ref().expect("outcome").status,
+        PreflightStatus::Skipped
+    );
+    assert!(rep_missing.squash_allowed);
+
+    // 2. 工具完全不可用（UnavailableSyntaxToolRunner）-> 无误报 Failed。
+    let fx2 = TestFixture::new();
+    let checker_unavail = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(
+        UnavailableSyntaxToolRunner,
+    )));
+    let mut gw_unavail = ToolGateway::with_checker(
+        &fx2.workspace_root,
+        fx2.open_store(),
+        features,
+        checker_unavail,
+    );
+    gw_unavail
+        .begin_batch(BatchOptions::default())
+        .expect("begin batch unavailable");
+    gw_unavail
+        .write("src/unavail.rs", "pub fn x() {}\n", WriteOptions::default())
+        .expect("write unavail.rs");
+    let rep_unavail = gw_unavail.commit_batch().expect("commit unavailable");
+    assert_ne!(
+        rep_unavail.preflight.as_ref().expect("outcome").status,
+        PreflightStatus::Failed
+    );
+    assert!(rep_unavail.squash_allowed);
+}
+
+#[test]
+fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
+    struct SlowSubprocessRunner;
+    impl SyntaxToolRunner for SlowSubprocessRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            #[cfg(windows)]
+            let mut cmd = {
+                let mut c = std::process::Command::new("ping");
+                c.args(["-n", "6", "127.0.0.1"]);
+                c
+            };
+            #[cfg(not(windows))]
+            let mut cmd = {
+                let mut c = std::process::Command::new("sleep");
+                c.arg("5");
+                c
+            };
+            let _ = &mut cmd;
+            match run_command_with_timeout(cmd, None, Duration::from_millis(60)) {
+                CommandExecOutcome::TimedOut => SyntaxToolOutcome::Skipped,
+                CommandExecOutcome::Completed { status, stderr } => {
+                    classify_rustfmt_output(status.success(), &stderr)
+                }
+                CommandExecOutcome::NotFound | CommandExecOutcome::SpawnFailed => {
+                    SyntaxToolOutcome::Unavailable
+                }
+            }
+        }
+    }
+
+    let fx = TestFixture::new();
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+    let checker = Arc::new(SyntaxPreflightChecker::with_runner(Arc::new(SlowSubprocessRunner)));
+    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+    gw.begin_batch(BatchOptions::default()).expect("begin batch");
+    gw.write("src/slow.rs", "pub fn slow() {}\n", WriteOptions::default())
+        .expect("write slow.rs");
+
+    let start = std::time::Instant::now();
+    let report = gw.commit_batch().expect("commit timed out preflight batch");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "timed out subprocess must be killed promptly"
+    );
+    assert_eq!(
+        report.preflight.expect("preflight").status,
+        PreflightStatus::Skipped
+    );
+    assert!(report.squash_allowed);
+    assert_eq!(report.rejection_code, None);
+}
+
+#[test]
+fn round3_preflight_dash_prefixed_filename_not_treated_as_option() {
+    assert_eq!(
+        safe_cli_path_arg(Path::new("-v.js")),
+        PathBuf::from("./-v.js")
+    );
+    assert_eq!(
+        safe_cli_path_arg(Path::new("--config-path=foo.js")),
+        PathBuf::from("./--config-path=foo.js")
+    );
+
+    let fx = TestFixture::new();
+    let features = HarnessFeatures {
+        enable_silent_preflight: true,
+        ..Default::default()
+    };
+    let runner = Arc::new(SystemSyntaxToolRunner::default());
+    let checker = Arc::new(SyntaxPreflightChecker::with_runner(runner.clone()));
+    let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+    gw.begin_batch(BatchOptions::default()).expect("begin batch");
+    gw.write("-v.js", "const ok = 1;\n", WriteOptions::default())
+        .expect("write -v.js");
+
+    let report = gw.commit_batch().expect("commit -v.js");
+    let preflight = report.preflight.expect("preflight outcome");
+    assert_ne!(
+        preflight.status,
+        PreflightStatus::Failed,
+        "valid '-v.js' must never be parsed as CLI flag or fail Tier 1: {preflight:?}"
+    );
+    assert!(report.squash_allowed);
+
+    // 若系统安装有 node，确认合法 '-v.js' 明确 Passed 且非法 '-bad.js' 真实 SyntaxError 仍被检出 Failed。
+    let direct_ok = runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-v.js"));
+    if direct_ok != SyntaxToolOutcome::Unavailable {
+        assert_eq!(direct_ok, SyntaxToolOutcome::Passed);
+        fx.seed_file("-bad.js", b"const broken = (\n");
+        let direct_bad =
+            runner.check_syntax(&fx.workspace_root, "js", &fx.workspace_root.join("-bad.js"));
+        assert!(matches!(direct_bad, SyntaxToolOutcome::Failed { .. }));
+    }
+}
+
+#[test]
+fn round3_force_write_pre_rename_cas_detects_external_create_and_overwrite() {
+    let fx = TestFixture::new();
+
+    // 1. 新增文件窗口期（写前快照为 None）：外部抢先创建并写入 "user_data" 后，CAS 必须拒写，不得无快照覆盖或回滚误删。
+    let new_abs = fx.workspace_root.join("src/new.rs");
+    fx.seed_file("src/new.rs", b"user_data");
+    let create_race_err = atomic_write_bytes_cas(&new_abs, None, b"agent_v1")
+        .expect_err("force write CAS with before=None must reject externally created file");
+    assert_eq!(
+        create_race_err.rejection_code(),
+        Some(RejectionCode::StaleRevision)
+    );
+    assert_eq!(fx.read_disk("src/new.rs"), b"user_data");
+
+    // 2. 已有文件在采样后被外部篡改：CAS 必须检出 STALE_REVISION，保留外部内容。
+    fx.seed_file("src/old.rs", b"v1");
+    let (v1_hash, _) = compute_blake3(b"v1");
+    fx.seed_file("src/old.rs", b"external_user_edit");
+    let overwrite_race_err = atomic_write_bytes_cas(&fx.workspace_root.join("src/old.rs"), Some(&v1_hash), b"agent_force")
+        .expect_err("force write CAS must reject externally modified file");
+    assert_eq!(
+        overwrite_race_err.rejection_code(),
+        Some(RejectionCode::StaleRevision)
+    );
+    assert_eq!(fx.read_disk("src/old.rs"), b"external_user_edit");
+
+    // 3. 无外部并发冲突时，ToolGateway force:true 正常写入成功。
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    gw.write(
+        "src/clean_force.rs",
+        "pub fn clean_force() {}\n",
+        WriteOptions {
+            expected_rev: None,
+            force: true,
+        },
+    )
+    .expect("clean force write succeeds");
+    assert_eq!(fx.read_disk("src/clean_force.rs"), b"pub fn clean_force() {}\n");
+}
+
+#[test]
+fn round3_stale_revision_abort_cleans_prepared_in_memory_and_sqlite() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let (ws_id, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+    fx.seed_file("src/a.rs", b"before_content");
+    let wp = resolve_workspace_path(&fx.workspace_root, "src/a.rs").expect("resolve src/a.rs");
+    let (before_hash, _) = compute_blake3(b"before_content");
+
+    let mut journal = ChangeJournal::with_session(fx.open_store(), ws_id.clone(), sess_id);
+    let idx = journal
+        .prepare_change(None, &wp, ChangeOperation::Replace, Some(b"before_content"))
+        .expect("insert prepared row");
+    assert_eq!(journal.entries().len(), 1);
+    assert_eq!(journal.entries()[idx].phase, ChangePhase::Prepared);
+    assert_eq!(
+        fx.open_store()
+            .count_file_changes_in_phase(&ws_id, "prepared")
+            .expect("count prepared before cas"),
+        1
+    );
+
+    // 外部写入导致 rename 前置 CAS 返回 StaleRevision，中止并清理 prepared 记录。
+    fx.seed_file("src/a.rs", b"concurrent_external_change");
+    let err = atomic_write_bytes_cas(&wp.abs, Some(&before_hash), b"agent_after")
+        .expect_err("CAS mismatch yields StaleRevision");
+    assert_eq!(err.rejection_code(), Some(RejectionCode::StaleRevision));
+    journal.abort_prepared_change(idx);
+
+    assert!(
+        journal.entries().is_empty(),
+        "aborted prepared entry must be removed from in-memory journal"
+    );
+    assert_eq!(
+        fx.open_store()
+            .count_file_changes_in_phase(&ws_id, "prepared")
+            .expect("count prepared after abort"),
+        0,
+        "aborted prepared row must not remain in SQLite file_change"
+    );
+    assert_eq!(fx.read_disk("src/a.rs"), b"concurrent_external_change");
+}
+
+#[test]
+fn round3_set_preflight_status_updates_sqlite_file_change_column() {
+    fn verify_status(tier1: TierCheckResult, expected_col: &str) {
+        let fx = TestFixture::new();
+        let features = HarnessFeatures {
+            enable_silent_preflight: true,
+            ..Default::default()
+        };
+        let checker = Arc::new(FakePreflightChecker::new(tier1, TierCheckResult::Passed));
+        let mut gw = ToolGateway::with_checker(&fx.workspace_root, fx.open_store(), features, checker);
+        let (ws_id, _sess_id) = gw.bootstrap_session().expect("bootstrap session");
+
+        gw.begin_batch(BatchOptions::default()).expect("begin batch");
+        gw.write(
+            "src/status_sync.rs",
+            "pub fn s() -> i32 { 42 }\n",
+            WriteOptions::default(),
+        )
+        .expect("write file");
+
+        let cid_before = gw.journal().entries().last().expect("entry before commit").change_id.clone();
+        assert_eq!(
+            fx.open_store()
+                .get_file_change_status(&cid_before)
+                .expect("status before commit"),
+            Some(("applied".to_owned(), "not_run".to_owned()))
+        );
+
+        let _report = gw.commit_batch().expect("commit batch");
+        let store = fx.open_store();
+        assert_eq!(
+            store
+                .count_file_changes_in_phase(&ws_id, "prepared")
+                .expect("zero prepared"),
+            0
+        );
+        assert_eq!(
+            store
+                .get_file_change_status(&cid_before)
+                .expect("status after commit"),
+            Some(("applied".to_owned(), expected_col.to_owned()))
+        );
+    }
+
+    verify_status(TierCheckResult::Passed, "passed");
+    verify_status(TierCheckResult::TimedOut, "skipped");
+    verify_status(
+        TierCheckResult::Failed {
+            diagnostics: vec![PreflightDiagnostic {
+                tier: 1,
+                path: Some("src/status_sync.rs".to_owned()),
+                line: Some(1),
+                message: "synthetic syntax failure".to_owned(),
+            }],
+        },
+        "failed",
+    );
+}
+
+

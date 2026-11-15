@@ -8,7 +8,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_store::{
-    AppendEventRequest, CreateSessionRequest, IdempotentCommand, RecordFileChangeRequest, Store,
+    AppendEventRequest, CompletePreparedFileChangeRequest, CreateSessionRequest, IdempotentCommand,
+    RecordFileChangeRequest, Store, StoreError,
 };
 use harness_types::{
     BlobRef, ChangeId, CommandId, DeviceId, DeviceScope, EventId, RejectionCode, SessionId,
@@ -255,7 +256,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             self.store.record_file_change(RecordFileChangeRequest {
-                change_id: ChangeId::new(format!("{}-prepared", change_id.as_str())),
+                change_id: change_id.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 session_id: ctx.session_id.clone(),
                 call_id: None,
@@ -303,8 +304,8 @@ impl ChangeJournal {
         }
     }
 
-    /// 将已落盘的 Applied 变更持久化进 harness-store（blob 与 file_change 审计记录）。
-    /// Persist Applied blob and file_change audit record into harness-store.
+    /// 将已落盘的 Applied 变更持久化进 harness-store（原地终结 prepared 行至 applied，无残留 prepared）。
+    /// Persist Applied state in harness-store by transitioning prepared -> applied in-place.
     pub fn persist_applied_in_store(
         &self,
         entry_idx: usize,
@@ -319,25 +320,58 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            self.store.record_file_change(RecordFileChangeRequest {
-                change_id: entry.change_id.clone(),
-                workspace_id: ctx.workspace_id.clone(),
-                session_id: ctx.session_id.clone(),
-                call_id: None,
-                source_checkpoint_id: None,
-                path_display: entry.path_display.clone(),
-                path_key: entry.path_key.clone(),
-                operation: entry.operation.as_str().to_owned(),
-                before_bytes: before_bytes.map(|b| b.to_vec()),
-                after_bytes: after_bytes.map(|b| b.to_vec()),
-                unified_diff: unified_diff.to_owned(),
-                phase: ChangePhase::Applied.as_str().to_owned(),
-                event_id: EventId::new(format!("ev-fc-{ev_seq}")),
-                at_ms: now_unix_ms(),
-            })?;
+            let event_id = EventId::new(format!("ev-fc-{ev_seq}"));
+            let now_ms = now_unix_ms();
+            match self.store.complete_prepared_file_change(
+                CompletePreparedFileChangeRequest {
+                    change_id: entry.change_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    after_bytes: after_bytes.map(|b| b.to_vec()),
+                    unified_diff: unified_diff.to_owned(),
+                    event_id: event_id.clone(),
+                    at_ms: now_ms,
+                },
+            ) {
+                Ok(_) => {}
+                Err(StoreError::NotFound { entity: "file_change", .. }) => {
+                    self.store.record_file_change(RecordFileChangeRequest {
+                        change_id: entry.change_id.clone(),
+                        workspace_id: ctx.workspace_id.clone(),
+                        session_id: ctx.session_id.clone(),
+                        call_id: None,
+                        source_checkpoint_id: None,
+                        path_display: entry.path_display.clone(),
+                        path_key: entry.path_key.clone(),
+                        operation: entry.operation.as_str().to_owned(),
+                        before_bytes: before_bytes.map(|b| b.to_vec()),
+                        after_bytes: after_bytes.map(|b| b.to_vec()),
+                        unified_diff: unified_diff.to_owned(),
+                        phase: ChangePhase::Applied.as_str().to_owned(),
+                        event_id,
+                        at_ms: now_ms,
+                    })?;
+                }
+                Err(err) => return Err(ToolsError::Store(err)),
+            }
         }
 
         Ok(())
+    }
+
+    /// rename 前置 CAS 检出 STALE_REVISION 中止时清理 prepared 记录（内存 + SQLite），确保无残留 prepared。
+    /// Clean up prepared record in both memory and SQLite when pre-rename CAS aborts with STALE_REVISION.
+    pub fn abort_prepared_change(&mut self, entry_idx: usize) {
+        let Some(entry) = self.entries.get(entry_idx).cloned() else {
+            return;
+        };
+        if self.session_ctx.is_some() {
+            let _ = self.store.delete_prepared_file_change(&entry.change_id);
+        }
+        if entry_idx + 1 == self.entries.len() {
+            self.entries.pop();
+        } else {
+            self.entries.remove(entry_idx);
+        }
     }
 
     /// 兼容旧调用的二阶段提交辅助方法：先标内存 Applied，再持久化到 store。
@@ -369,27 +403,40 @@ impl ChangeJournal {
         let cloned = entry.clone();
 
         if let Some(ctx) = &self.session_ctx {
-            let before_bytes = cloned
-                .before_blob
-                .as_ref()
-                .and_then(|b| self.store.get_blob(&b.blake3).ok().flatten());
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let _ = self.store.record_file_change(RecordFileChangeRequest {
-                change_id: ChangeId::new(format!("{}-uncertain-{seq}", cloned.change_id.as_str())),
-                workspace_id: ctx.workspace_id.clone(),
-                session_id: ctx.session_id.clone(),
-                call_id: None,
-                source_checkpoint_id: None,
-                path_display: cloned.path_display,
-                path_key: cloned.path_key,
-                operation: cloned.operation.as_str().to_owned(),
-                before_bytes,
-                after_bytes: None,
-                unified_diff: String::new(),
-                phase: ChangePhase::Uncertain.as_str().to_owned(),
-                event_id: EventId::new(format!("ev-fc-uncertain-{seq}")),
-                at_ms: now_unix_ms(),
-            });
+            let ev_id = EventId::new(format!("ev-fc-uncertain-{seq}"));
+            let now_ms = now_unix_ms();
+            let transitioned = self
+                .store
+                .mark_prepared_file_change_uncertain(
+                    &cloned.change_id,
+                    &ctx.session_id,
+                    &ev_id,
+                    now_ms,
+                )
+                .unwrap_or(false);
+            if !transitioned {
+                let before_bytes = cloned
+                    .before_blob
+                    .as_ref()
+                    .and_then(|b| self.store.get_blob(&b.blake3).ok().flatten());
+                let _ = self.store.record_file_change(RecordFileChangeRequest {
+                    change_id: ChangeId::new(format!("{}-uncertain-{seq}", cloned.change_id.as_str())),
+                    workspace_id: ctx.workspace_id.clone(),
+                    session_id: ctx.session_id.clone(),
+                    call_id: None,
+                    source_checkpoint_id: None,
+                    path_display: cloned.path_display,
+                    path_key: cloned.path_key,
+                    operation: cloned.operation.as_str().to_owned(),
+                    before_bytes,
+                    after_bytes: None,
+                    unified_diff: String::new(),
+                    phase: ChangePhase::Uncertain.as_str().to_owned(),
+                    event_id: ev_id,
+                    at_ms: now_ms,
+                });
+            }
         }
     }
 
@@ -401,12 +448,17 @@ impl ChangeJournal {
         indices: &[usize],
         outcome: &PreflightOutcome,
     ) {
+        let mut change_ids = Vec::with_capacity(indices.len());
         for &idx in indices {
             if let Some(entry) = self.entries.get_mut(idx) {
                 entry.preflight_status = outcome.status;
+                change_ids.push(entry.change_id.clone());
             }
         }
         if let Some(ctx) = &self.session_ctx {
+            let _ = self
+                .store
+                .update_file_change_preflight_status(&change_ids, outcome.status.as_str());
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let now_ms = now_unix_ms();
             let device_id = match &ctx.device_id {

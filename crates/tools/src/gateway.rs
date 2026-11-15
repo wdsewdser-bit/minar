@@ -260,13 +260,13 @@ impl ToolGateway {
         if let Err(err) = atomic_write_bytes_cas(
             &prepared.wp.abs,
             Some(&prepared.before_blake3),
-            false,
             &prepared.after_bytes,
         ) {
             if err.rejection_code() == Some(RejectionCode::StaleRevision) {
                 if let Some(batch) = self.active_batch.as_mut() {
                     batch.entry_indices.pop();
                 }
+                self.journal.abort_prepared_change(entry_idx);
                 return Err(err);
             }
             self.journal.mark_uncertain(entry_idx);
@@ -365,13 +365,13 @@ impl ToolGateway {
         if let Err(err) = atomic_write_bytes_cas(
             &prepared.wp.abs,
             prepared.before_blake3.as_deref(),
-            prepared.force,
             &prepared.after_bytes,
         ) {
             if err.rejection_code() == Some(RejectionCode::StaleRevision) {
                 if let Some(batch) = self.active_batch.as_mut() {
                     batch.entry_indices.pop();
                 }
+                self.journal.abort_prepared_change(entry_idx);
                 return Err(err);
             }
             self.journal.mark_uncertain(entry_idx);

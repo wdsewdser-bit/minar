@@ -23,9 +23,11 @@ pub use journal::{
     ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
 };
 pub use preflight::{
-    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
+    classify_node_output, classify_rustfmt_output, detect_rust_edition, run_command_with_timeout,
+    run_preflight_gate, safe_cli_path_arg, CommandExecOutcome, DefaultPreflightChecker,
+    PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
+    SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner,
+    TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
 };
 
 /// 工具层统一错误类型 / Unified error type for harness-tools.

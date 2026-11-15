@@ -15,8 +15,9 @@ pub use queries::{
     SearchMessagesQuery,
 };
 pub use writer::{
-    AppendEventRequest, AppendEventResult, CommandOutcome, CreateCheckpointRequest,
-    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand,
+    AppendEventRequest, AppendEventResult, CommandOutcome, CompletePreparedFileChangeRequest,
+    CreateCheckpointRequest, CreateSessionRequest, CreateSessionResult, DiskSpaceStatus,
+    IdempotentCommand,
     MessageSearchEntry, RecordFileChangeRequest, RecordMessageRequest, RecordMessageResult,
     Store, StoreConfig,
 };
