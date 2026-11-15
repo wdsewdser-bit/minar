@@ -452,3 +452,365 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
   assert.ok(state.notices.some((n) => n.includes("CAPABILITY_UNSUPPORTED")));
   client.disconnect();
 });
+
+import {
+  bootstrapSessionSubscription,
+  sendComposerDraft,
+} from "../src/rpcCore.ts";
+import { isMethodUnsupported } from "../src/stateCore.ts";
+
+async function connectMockClient(
+  initOverrides: Partial<InitializeResult> = {},
+): Promise<{ client: HarnessRpcClient; ws: MockWebSocket }> {
+  MockWebSocket.instances = [];
+  const client = new HarnessRpcClient({
+    url: "ws://127.0.0.1:8787/rpc",
+    WebSocketImpl: MockWebSocket as any,
+    reconnectDelayMs: 50000,
+  });
+  const cp = client.connect();
+  const ws = MockWebSocket.instances[0];
+  ws.open();
+  const initReq = JSON.parse(ws.sent[0]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: initReq.id,
+    result: {
+      server_instance_id: "srv-1",
+      protocol: { major: 1, minor: 0 },
+      device: { id: "dev-1", scopes: ["read", "send", "approve", "manage", "exec"] },
+      limits: { max_frame_bytes: 1048576 },
+      capabilities: {
+        methods: ["event.subscribe", "session.events"],
+        ephemeral_blocks_v1: true,
+      },
+      log_epoch: "epoch-1",
+      ...initOverrides,
+    },
+  });
+  await cp;
+  return { client, ws };
+}
+
+test("7. duplicate chunk is idempotent and missing middle chunk keeps isReady false", () => {
+  const assembler = new BaselineAssembler();
+  const c0 = {
+    subscription_key: "sub-1",
+    cut_gseq: "20",
+    chunk_index: "0",
+    complete: false,
+    timeline: [makeEvent("10", "1", "session.created", { title: "A" })],
+    live_blocks: [],
+  };
+  const c2 = {
+    subscription_key: "sub-1",
+    cut_gseq: "20",
+    chunk_index: "2",
+    complete: true,
+    timeline: [makeEvent("20", "3", "session.changed", { patch: { title: "C" } })],
+    live_blocks: [],
+  };
+
+  assembler.pushChunk(c0);
+  // Duplicate chunk 0
+  assembler.pushChunk(c0);
+  assembler.pushChunk(c2);
+  assembler.markSynced("sub-1", "20");
+
+  // Middle chunk 1 is missing -> must NOT be ready
+  assert.equal(assembler.isReady(), false);
+
+  // Now chunk 1 arrives
+  assembler.pushChunk({
+    subscription_key: "sub-1",
+    cut_gseq: "20",
+    chunk_index: "1",
+    complete: false,
+    timeline: [makeEvent("15", "2", "session.changed", { patch: { title: "B" } })],
+    live_blocks: [],
+  });
+  assert.equal(assembler.isReady(), true);
+
+  const merged = assembler.commit();
+  assert.equal(merged.timeline.length, 3);
+  assert.deepEqual(
+    merged.timeline.map((e) => e.gseq),
+    ["10", "15", "20"],
+  );
+});
+
+for (const [code, codeName] of [
+  [-32011, "RESET_REQUIRED"],
+  [-32012, "CURSOR_EXPIRED"],
+  [-32013, "CURSOR_AHEAD"],
+] as const) {
+  test(`8. resume receiving ${codeName} (${code}) clears cursor and falls back to baseline`, async () => {
+    const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
+    client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+
+    const subP = client.subscribe(["sess-1"], true);
+    const req1 = JSON.parse(ws.sent[1]);
+    assert.equal(req1.params.mode, "resume");
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: req1.id,
+      error: { code, message: codeName, data: { code_name: codeName } },
+    });
+
+    // Should automatically send baseline subscribe
+    await new Promise((r) => setTimeout(r, 0));
+    const req2 = JSON.parse(ws.sent[2]);
+    assert.equal(req2.params.mode, "baseline");
+    assert.equal(client.appliedCursor, null);
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: req2.id,
+      result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "15" },
+    });
+    const res = await subP;
+    assert.equal(res.mode, "baseline");
+    client.disconnect();
+  });
+}
+
+test("9. log_epoch change skips resume and goes directly to baseline", async () => {
+  const { client, ws } = await connectMockClient({ log_epoch: "epoch-2" });
+  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+
+  const subP = client.subscribe(["sess-1"], true);
+  const req1 = JSON.parse(ws.sent[1]);
+  assert.equal(req1.params.mode, "baseline");
+  assert.equal(req1.params.cursor, undefined);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: req1.id,
+    result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "1" },
+  });
+  await subP;
+  client.disconnect();
+});
+
+test("10. late stream.delta, stream.snapshot, message.started after finalized do not resurrect live block, and old rev is ignored", () => {
+  let state = createInitialState();
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvent("1", "1", "message.started", { message_id: "m1", role: "assistant" }),
+  });
+  state = reduceState(state, {
+    type: "stream.delta",
+    delta: { session_id: "sess-1", message_id: "m1", rev: "5", delta: "Final text" },
+  });
+  // Old rev delta ignored
+  state = reduceState(state, {
+    type: "stream.delta",
+    delta: { session_id: "sess-1", message_id: "m1", rev: "3", text: "Stale text" },
+  });
+  assert.equal(state.sessions["sess-1"].liveBlocks["m1"].text, "Final text");
+
+  // Finalize
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvent("2", "2", "message.finalized", { message_id: "m1", role: "assistant" }),
+  });
+  assert.equal(state.sessions["sess-1"].liveBlocks["m1"], undefined);
+
+  // Late delta, snapshot, and message.started must NOT resurrect
+  state = reduceState(state, {
+    type: "stream.delta",
+    delta: { session_id: "sess-1", message_id: "m1", rev: "6", delta: "Zombie" },
+  });
+  state = reduceState(state, {
+    type: "stream.snapshot",
+    block: { session_id: "sess-1", message_id: "m1", rev: "6", text: "Zombie" },
+  });
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvent("3", "3", "message.started", { message_id: "m1", role: "assistant" }),
+  });
+  assert.equal(state.sessions["sess-1"].liveBlocks["m1"], undefined);
+  assert.equal(state.sessions["sess-1"].messages[0].text, "Final text");
+});
+
+test("11. disconnect mid-resume does not advance appliedCursor", async () => {
+  const { client, ws } = await connectMockClient({ log_epoch: "epoch-1" });
+  client.appliedCursor = { subscription_key: "sub-k", log_epoch: "epoch-1", gseq: "10" };
+
+  const subP = client.subscribe(["sess-1"], true);
+  const req1 = JSON.parse(ws.sent[1]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: req1.id,
+    result: { subscription_key: "sub-k", mode: "resume", cut_gseq: "15" },
+  });
+  await subP;
+
+  // Replay event arrives before subscription.synced
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    method: "event",
+    params: makeEvent("12", "2", "session.changed", { patch: { title: "Mid" } }),
+  });
+  // Disconnect before subscription.synced
+  ws.close(1006, "dropped");
+
+  assert.equal(client.appliedCursor?.gseq, "10");
+  client.disconnect();
+});
+
+test("12. bootstrapSessionSubscription subscribes to session.list ids and falls back to [] on CAPABILITY_UNSUPPORTED", async () => {
+  // Case A: session.list returns sessions
+  {
+    const { client, ws } = await connectMockClient();
+    const bootP = bootstrapSessionSubscription(client);
+    const listReq = JSON.parse(ws.sent[1]);
+    assert.equal(listReq.method, "session.list");
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: listReq.id,
+      result: { items: [{ session_id: "s-2" }, { session_id: "s-1" }] },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const subReq = JSON.parse(ws.sent[2]);
+    assert.equal(subReq.method, "event.subscribe");
+    assert.deepEqual(subReq.params.session_ids, ["s-1", "s-2"]);
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: subReq.id,
+      result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "0" },
+    });
+    const ids = await bootP;
+    assert.deepEqual(ids, ["s-2", "s-1"]);
+    client.disconnect();
+  }
+
+  // Case B: session.list returns CAPABILITY_UNSUPPORTED -> falls back to []
+  {
+    const { client, ws } = await connectMockClient();
+    const bootP = bootstrapSessionSubscription(client);
+    const listReq = JSON.parse(ws.sent[1]);
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: listReq.id,
+      error: {
+        code: -32007,
+        message: "CAPABILITY_UNSUPPORTED",
+        data: { code_name: "CAPABILITY_UNSUPPORTED" },
+      },
+    });
+    await new Promise((r) => setTimeout(r, 0));
+    const subReq = JSON.parse(ws.sent[2]);
+    assert.deepEqual(subReq.params.session_ids, []);
+    ws.receiveJson({
+      jsonrpc: "2.0",
+      id: subReq.id,
+      result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "0" },
+    });
+    const ids = await bootP;
+    assert.deepEqual(ids, []);
+    client.disconnect();
+  }
+});
+
+test("13. advertised capabilities.methods marks unadvertised methods unavailable initially", () => {
+  const advertised = ["event.subscribe", "session.events"];
+  assert.equal(isMethodUnsupported(advertised, {}, "event.subscribe"), false);
+  assert.equal(isMethodUnsupported(advertised, {}, "turn.send"), true);
+  assert.equal(isMethodUnsupported(advertised, {}, "tier.set"), true);
+  assert.equal(isMethodUnsupported([], { "tier.set": true }, "tier.set"), true);
+});
+
+test("14. composer input is preserved when turn.send fails and cleared on success", async () => {
+  const { client, ws } = await connectMockClient();
+  let draft = "hello world";
+
+  // Failure preserves draft
+  const failP = sendComposerDraft(
+    client,
+    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue" },
+    () => {
+      draft = "";
+    },
+  );
+  const req1 = JSON.parse(ws.sent[1]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: req1.id,
+    error: { code: -32007, message: "CAPABILITY_UNSUPPORTED", data: { code_name: "CAPABILITY_UNSUPPORTED" } },
+  });
+  await assert.rejects(failP);
+  assert.equal(draft, "hello world");
+
+  // Success clears draft
+  const okP = sendComposerDraft(
+    client,
+    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue" },
+    () => {
+      draft = "";
+    },
+  );
+  const req2 = JSON.parse(ws.sent[2]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: req2.id,
+    result: { input_id: "in-1", seq: "1", status: "queued", effective_at: "next_turn" },
+  });
+  await okP;
+  assert.equal(draft, "");
+  client.disconnect();
+});
+
+test("15. concurrent clicks on once/always/reject for same permission send only one command", async () => {
+  const { client, ws } = await connectMockClient();
+  const dedupeKey = "permission.reply:perm-42";
+
+  const pOnce = client.mutate(
+    "permission.reply",
+    { permission_id: "perm-42", decision: "once" },
+    { dedupeKey },
+  );
+  const pAlways = client.mutate(
+    "permission.reply",
+    { permission_id: "perm-42", decision: "always" },
+    { dedupeKey },
+  );
+  const pReject = client.mutate(
+    "permission.reply",
+    { permission_id: "perm-42", decision: "reject" },
+    { dedupeKey },
+  );
+
+  assert.equal(pOnce, pAlways);
+  assert.equal(pOnce, pReject);
+  // Only initialize + 1 permission.reply
+  assert.equal(ws.sent.length, 2);
+
+  const req = JSON.parse(ws.sent[1]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: req.id,
+    result: { status: "applied", decision: "once", seq: "5" },
+  });
+  await Promise.all([pOnce, pAlways, pReject]);
+  client.disconnect();
+});
+
+test("16. baseline.commit restores cacheTtlRemainingMs from usage.recorded", () => {
+  let state = createInitialState();
+  state = reduceState(state, {
+    type: "baseline.commit",
+    logEpoch: "epoch-1",
+    baseline: {
+      subscriptionKey: "sub-1",
+      cutGseq: "5",
+      timeline: [
+        makeEvent("4", "4", "usage.recorded", {
+          usage_id: "u1",
+          cache_ttl_remaining_ms: 245000,
+        }),
+      ],
+      liveBlocks: [],
+    },
+  });
+  assert.equal(state.cacheTtlRemainingMs, 245000);
+  assert.equal(state.cacheTtlObservedAtMs, 1794614400000);
+});

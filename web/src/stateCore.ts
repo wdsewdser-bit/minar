@@ -17,6 +17,16 @@ import type {
   TimelineMessage,
 } from "./types.ts";
 
+export function isMethodUnsupported(
+  advertisedMethods: string[],
+  unsupportedMethods: Record<string, boolean>,
+  method: string,
+): boolean {
+  if (unsupportedMethods[method]) return true;
+  if (advertisedMethods.length > 0 && !advertisedMethods.includes(method)) return true;
+  return false;
+}
+
 export function compareDecimal(a: string, b: string): number {
   const ba = BigInt(a || "0");
   const bb = BigInt(b || "0");
@@ -216,7 +226,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     case "message.started": {
       const messageId = String(d.message_id ?? "");
       const role = String(d.role ?? "assistant");
-      if (messageId && !next.liveBlocks[messageId]) {
+      const alreadyFinalized = next.messages.some(
+        (m) => m.message_id === messageId && m.finalized,
+      );
+      if (messageId && !alreadyFinalized && !next.liveBlocks[messageId]) {
         next = {
           ...next,
           liveBlocks: {
@@ -386,6 +399,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         compareDecimal(a.gseq, b.gseq),
       );
       let nextQuotaBuckets = { ...state.quotaBuckets };
+      let nextCacheTtlRemainingMs = state.cacheTtlRemainingMs;
+      let nextCacheTtlObservedAtMs = state.cacheTtlObservedAtMs;
 
       for (const evt of sortedTimeline) {
         if (evt.type === "quota.updated") {
@@ -393,6 +408,10 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           if (qb.quota_bucket_id) {
             nextQuotaBuckets[qb.quota_bucket_id] = qb;
           }
+        }
+        if (evt.type === "usage.recorded" && typeof evt.data?.cache_ttl_remaining_ms === "number") {
+          nextCacheTtlRemainingMs = evt.data.cache_ttl_remaining_ms;
+          nextCacheTtlObservedAtMs = evt.at_ms ?? Date.now();
         }
         const sid = evt.stream_id || "global";
         if (sid === "global") continue;
@@ -402,6 +421,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
       for (const block of baseline.liveBlocks) {
         const cur = nextSessions[block.session_id] ?? createEmptySession(block.session_id);
+        if (cur.messages.some((m) => m.message_id === block.message_id && m.finalized)) {
+          continue;
+        }
         nextSessions[block.session_id] = {
           ...cur,
           liveBlocks: {
@@ -422,6 +444,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         sessions: nextSessions,
         activeSessionId,
         quotaBuckets: nextQuotaBuckets,
+        cacheTtlRemainingMs: nextCacheTtlRemainingMs,
+        cacheTtlObservedAtMs: nextCacheTtlObservedAtMs,
         cursor: {
           subscription_key: baseline.subscriptionKey,
           log_epoch: logEpoch,
@@ -486,6 +510,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "stream.delta": {
       const d = action.delta;
       const session = state.sessions[d.session_id] ?? createEmptySession(d.session_id);
+      if (session.messages.some((m) => m.message_id === d.message_id && m.finalized)) {
+        return state;
+      }
       const prev = session.liveBlocks[d.message_id];
       if (prev && compareDecimal(d.rev, prev.rev) < 0) {
         return state;
@@ -517,6 +544,9 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "stream.snapshot": {
       const b = action.block;
       const session = state.sessions[b.session_id] ?? createEmptySession(b.session_id);
+      if (session.messages.some((m) => m.message_id === b.message_id && m.finalized)) {
+        return state;
+      }
       const prev = session.liveBlocks[b.message_id];
       if (prev && compareDecimal(b.rev, prev.rev) < 0) {
         return state;

@@ -1,4 +1,5 @@
 import { For, Show, createSignal } from "solid-js";
+import { isMethodUnsupported } from "./state.tsx";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -25,6 +26,7 @@ export interface SettingsProps {
   availableModels: ModelPoolItem[];
   features: HarnessFeatures;
   activePreset: FeaturePreset | null;
+  advertisedMethods?: string[];
   unsupportedMethods: Record<string, boolean>;
   onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo) => Promise<void>;
   onApplyPreset: (preset: FeaturePreset, features: HarnessFeatures) => Promise<void>;
@@ -37,8 +39,10 @@ export function Settings(props: SettingsProps) {
   const [savingKey, setSavingKey] = createSignal<string | null>(null);
   const [feedback, setFeedback] = createSignal<string | null>(null);
 
-  const tierUnavailable = () => Boolean(props.unsupportedMethods["tier.set"]);
-  const featuresUnavailable = () => Boolean(props.unsupportedMethods["features.set"]);
+  const tierUnavailable = () =>
+    isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
+  const featuresUnavailable = () =>
+    isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
 
   const providers = () => {
     const set = new Set<string>(["agy", "claude", "deepseek", "openai"]);

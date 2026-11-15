@@ -201,6 +201,7 @@ export class HarnessRpcClient {
   private reconnectAttempts = 0;
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private activeSubscribeMode: "baseline" | "resume" = "baseline";
+  private subscribePhase: "idle" | "baseline_pending" | "resume_pending" | "live" = "idle";
   private subscribedSessions: string[] = [];
   private includeGlobal = true;
 
@@ -338,11 +339,15 @@ export class HarnessRpcClient {
     }, delay);
   }
 
+  getSubscribedSessions(): string[] {
+    return [...this.subscribedSessions];
+  }
+
   async subscribe(
     sessionIds: string[],
     includeGlobal = true,
   ): Promise<{ subscription_key: string; mode: "baseline" | "resume"; cut_gseq: string }> {
-    this.subscribedSessions = [...sessionIds].sort();
+    this.subscribedSessions = Array.from(new Set(sessionIds)).sort();
     this.includeGlobal = includeGlobal;
     this.assembler.discard();
 
@@ -353,6 +358,7 @@ export class HarnessRpcClient {
 
     if (canResume && this.appliedCursor) {
       this.activeSubscribeMode = "resume";
+      this.subscribePhase = "resume_pending";
       try {
         return await this.call("event.subscribe", {
           session_ids: this.subscribedSessions,
@@ -369,12 +375,14 @@ export class HarnessRpcClient {
         ) {
           this.appliedCursor = null;
         } else {
+          this.subscribePhase = "idle";
           throw err;
         }
       }
     }
 
     this.activeSubscribeMode = "baseline";
+    this.subscribePhase = "baseline_pending";
     return await this.call("event.subscribe", {
       session_ids: this.subscribedSessions,
       include_global: includeGlobal,
@@ -473,6 +481,7 @@ export class HarnessRpcClient {
         this.assembler.pushChunk(params as SnapshotChunk);
         if (this.assembler.isReady()) {
           const baseline = this.assembler.commit();
+          this.subscribePhase = "live";
           this.appliedCursor = {
             subscription_key: baseline.subscriptionKey,
             log_epoch: logEpoch,
@@ -490,6 +499,7 @@ export class HarnessRpcClient {
           this.assembler.markSynced(subKey, gseq);
           if (this.assembler.isReady()) {
             const baseline = this.assembler.commit();
+            this.subscribePhase = "live";
             this.appliedCursor = {
               subscription_key: baseline.subscriptionKey,
               log_epoch: epoch,
@@ -502,6 +512,7 @@ export class HarnessRpcClient {
             });
           }
         } else {
+          this.subscribePhase = "live";
           this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
           this.opts.onNotification?.({
             type: "resume.synced",
@@ -516,6 +527,7 @@ export class HarnessRpcClient {
         const subKey = String(params.subscription_key ?? "");
         const gseq = String(params.gseq ?? "0");
         const epoch = String(params.log_epoch ?? logEpoch);
+        this.subscribePhase = "live";
         this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
         this.opts.onNotification?.({
           type: "watermark",
@@ -527,7 +539,7 @@ export class HarnessRpcClient {
       }
       case "event": {
         const evt = params as DurableEvent;
-        if (this.appliedCursor && evt.gseq) {
+        if (this.subscribePhase === "live" && this.appliedCursor && evt.gseq) {
           if (BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq)) {
             this.appliedCursor = {
               ...this.appliedCursor,
@@ -587,6 +599,47 @@ export async function pairConsume(
     throw new Error(`/auth/pair/consume failed: ${res.status}`);
   }
   return await res.json();
+}
+
+export async function bootstrapSessionSubscription(
+  client: HarnessRpcClient,
+  onError?: (err: unknown) => void,
+): Promise<string[]> {
+  let ids: string[] = [];
+  try {
+    const res = await client.call<{ items?: Array<{ session_id: string }> }>("session.list", {});
+    if (Array.isArray(res?.items)) {
+      ids = res.items.map((item) => item.session_id).filter(Boolean);
+    }
+  } catch (err) {
+    if (!(err instanceof RpcError && err.isCapabilityUnsupported)) {
+      onError?.(err);
+    }
+  }
+  await client.subscribe(ids, true);
+  return ids;
+}
+
+export async function sendComposerDraft(
+  client: HarnessRpcClient,
+  params: {
+    session_id: string;
+    expected_seq: string;
+    text: string;
+    delivery: "queue" | "steer";
+  },
+  onClear: () => void,
+): Promise<boolean> {
+  const trimmed = params.text.trim();
+  if (!trimmed) return false;
+  await client.mutate("turn.send", {
+    session_id: params.session_id,
+    expected_seq: params.expected_seq,
+    content: [{ type: "text", text: trimmed }],
+    delivery: params.delivery,
+  });
+  onClear();
+  return true;
 }
 
 export async function logoutSession(csrfToken: string, baseUrl = ""): Promise<void> {

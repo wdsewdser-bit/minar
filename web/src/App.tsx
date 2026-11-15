@@ -3,12 +3,14 @@ import { Settings } from "./Settings.tsx";
 import {
   HarnessRpcClient,
   RpcError,
+  bootstrapSessionSubscription,
   fetchAuthSession,
+  sendComposerDraft,
   logoutSession,
   pairConsume,
 } from "./rpc.tsx";
 import { buildTierSetParams } from "./settingsCore.ts";
-import { createAppStore } from "./state.tsx";
+import { createAppStore, isMethodUnsupported } from "./state.tsx";
 import type {
   AuthSessionInfo,
   FeaturePreset,
@@ -43,6 +45,7 @@ export function App() {
   const [targetCheckpointId, setTargetCheckpointId] = createSignal("cp-latest");
   const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
   const [showPinMobile, setShowPinMobile] = createSignal(false);
+  const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
 
   const wsUrl = () => {
@@ -69,9 +72,23 @@ export function App() {
         case "baseline.commit":
           dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
           break;
-        case "event":
+        case "event": {
           dispatch({ type: "event.received", event: note.event });
+          const newSid =
+            note.event.type === "session.created"
+              ? String(note.event.data?.session_id ?? note.event.stream_id ?? "")
+              : note.event.stream_id;
+          if (
+            newSid &&
+            newSid !== "global" &&
+            !client.getSubscribedSessions().includes(newSid)
+          ) {
+            void safeRpc(() =>
+              client.subscribe([...client.getSubscribedSessions(), newSid], true),
+            );
+          }
           break;
+        }
         case "stream.snapshot":
           dispatch({ type: "stream.snapshot", block: note.block });
           break;
@@ -102,25 +119,33 @@ export function App() {
     },
   });
 
-  async function safeRpc<T>(fn: () => Promise<T>): Promise<T | null> {
+  async function safeRpc<T>(
+    fn: () => Promise<T>,
+  ): Promise<{ ok: true; value: T } | { ok: false }> {
     try {
-      return await fn();
+      const value = await fn();
+      return { ok: true, value };
     } catch (err) {
       if (err instanceof RpcError && err.isCapabilityUnsupported) {
-        return null;
+        return { ok: false };
       }
       dispatch({
         type: "notice.push",
         message: err instanceof Error ? err.message : String(err),
       });
-      return null;
+      return { ok: false };
     }
   }
 
   async function connectAndBootstrap() {
     try {
       await client.connect();
-      await client.subscribe([], true);
+      await bootstrapSessionSubscription(client, (err) => {
+        dispatch({
+          type: "notice.push",
+          message: err instanceof Error ? err.message : String(err),
+        });
+      });
       // Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
       await safeRpc(async () => {
         const tiersRes = await client.call<{
@@ -246,18 +271,20 @@ export function App() {
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
     const s = activeSession();
-    const text = composerText().trim();
-    if (!text) return;
+    if (!composerText().trim()) return;
     const sid = s?.session_id ?? "default";
     await safeRpc(() =>
-      client.mutate("turn.send", {
-        session_id: sid,
-        expected_seq: s?.lastSeq ?? "0",
-        content: [{ type: "text", text }],
-        delivery: delivery(),
-      }),
+      sendComposerDraft(
+        client,
+        {
+          session_id: sid,
+          expected_seq: s?.lastSeq ?? "0",
+          text: composerText(),
+          delivery: delivery(),
+        },
+        () => setComposerText(""),
+      ),
     );
-    setComposerText("");
   };
 
   const handleStopRun = async () => {
@@ -277,16 +304,25 @@ export function App() {
   };
 
   const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
-    await safeRpc(() =>
-      client.mutate(
-        "permission.reply",
-        {
-          permission_id: permissionId,
-          decision,
-        },
-        { dedupeKey: `permission.reply:${permissionId}:${decision}` },
-      ),
-    );
+    setSubmittingPermissions((prev) => ({ ...prev, [permissionId]: true }));
+    try {
+      await safeRpc(() =>
+        client.mutate(
+          "permission.reply",
+          {
+            permission_id: permissionId,
+            decision,
+          },
+          { dedupeKey: `permission.reply:${permissionId}` },
+        ),
+      );
+    } finally {
+      setSubmittingPermissions((prev) => {
+        const next = { ...prev };
+        delete next[permissionId];
+        return next;
+      });
+    }
   };
 
   const handleRevert = async (mode: RevertMode) => {
@@ -320,17 +356,30 @@ export function App() {
   };
 
   const handleCreateSession = async () => {
-    await safeRpc(() =>
-      client.mutate("session.create", {
+    const res = await safeRpc(() =>
+      client.mutate<{ session_id?: string }>("session.create", {
         workspace_id: "default",
         title: `会话 / Session ${sessionList().length + 1}`,
         baseline_tier: "med",
         policy_id: "default",
       }),
     );
+    if (res.ok && res.value?.session_id) {
+      const sid = res.value.session_id;
+      if (!client.getSubscribedSessions().includes(sid)) {
+        await safeRpc(() =>
+          client.subscribe([...client.getSubscribedSessions(), sid], true),
+        );
+      }
+    }
   };
 
-  const isUnsupported = (method: string) => Boolean(state().connection.unsupportedMethods[method]);
+  const isUnsupported = (method: string) =>
+    isMethodUnsupported(
+      state().connection.advertisedMethods,
+      state().connection.unsupportedMethods,
+      method,
+    );
 
   return (
     <div class="app-shell">
@@ -438,6 +487,7 @@ export function App() {
             availableModels={state().availableModels}
             features={state().features}
             activePreset={state().activePreset}
+            advertisedMethods={state().connection.advertisedMethods}
             unsupportedMethods={state().connection.unsupportedMethods}
             onSaveTier={async (scope, binding) => {
               dispatch({
@@ -720,7 +770,10 @@ export function App() {
                 <button
                   type="button"
                   class="btn-primary btn-sm"
-                  disabled={isUnsupported("permission.reply")}
+                  disabled={
+                    isUnsupported("permission.reply") ||
+                    Boolean(submittingPermissions()[perm.permission_id])
+                  }
                   onClick={() => handlePermissionReply(perm.permission_id, "once")}
                 >
                   允许一次 / Once
@@ -728,7 +781,10 @@ export function App() {
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
-                  disabled={isUnsupported("permission.reply")}
+                  disabled={
+                    isUnsupported("permission.reply") ||
+                    Boolean(submittingPermissions()[perm.permission_id])
+                  }
                   onClick={() => handlePermissionReply(perm.permission_id, "always")}
                 >
                   总是 / Always
@@ -736,7 +792,10 @@ export function App() {
                 <button
                   type="button"
                   class="btn-danger btn-sm"
-                  disabled={isUnsupported("permission.reply")}
+                  disabled={
+                    isUnsupported("permission.reply") ||
+                    Boolean(submittingPermissions()[perm.permission_id])
+                  }
                   onClick={() => handlePermissionReply(perm.permission_id, "reject")}
                 >
                   拒绝 / Reject
