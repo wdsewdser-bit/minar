@@ -814,3 +814,39 @@ test("16. baseline.commit restores cacheTtlRemainingMs from usage.recorded", () 
   assert.equal(state.cacheTtlRemainingMs, 245000);
   assert.equal(state.cacheTtlObservedAtMs, 1794614400000);
 });
+
+async function connectedClient() {
+  MockWebSocket.instances = [];
+  const client = new HarnessRpcClient({ url: "ws://127.0.0.1:8787/rpc", WebSocketImpl: MockWebSocket as any, reconnectDelayMs: 50000, onNotification: () => {} });
+  const p = client.connect();
+  const ws = MockWebSocket.instances[0];
+  ws.open();
+  const init = JSON.parse(ws.sent[0]);
+  ws.receiveJson({ jsonrpc: "2.0", id: init.id, result: { server_instance_id: "s", protocol: { major: 1, minor: 0 }, device: { id: "d", scopes: ["read"] }, limits: { max_frame_bytes: 1048576 }, capabilities: { methods: ["event.subscribe"], ephemeral_blocks_v1: true }, log_epoch: "e1" } });
+  await p;
+  return { client, ws };
+}
+
+test("19. rejected baseline subscribe resets phase instead of sticking at baseline_pending", async () => {
+  const { client, ws } = await connectedClient();
+  const sub = client.subscribe(["sess-1"], true);
+  const req = JSON.parse(ws.sent[1]);
+  ws.receiveJson({ jsonrpc: "2.0", id: req.id, error: { code: -32602, message: "bad", data: { code_name: "INVALID_PARAMS" } } });
+  await assert.rejects(sub);
+  assert.equal((client as any).subscribePhase, "idle");
+});
+
+test("20. burst of new sessions coalesces into one in-flight subscribe", async () => {
+  const { client, ws } = await connectedClient();
+  const a = client.addSessions(["s-a"]);
+  const b = client.addSessions(["s-b"]);
+  assert.equal(client.isSessionTracked("s-b"), true);
+  await Promise.resolve(); await Promise.resolve();
+  const subs = ws.sent.slice(1).map((s: string) => JSON.parse(s)).filter((m: any) => m.method === "event.subscribe");
+  assert.equal(subs.length, 1);
+  assert.deepEqual(subs[0].params.session_ids, ["s-a", "s-b"]);
+  ws.receiveJson({ jsonrpc: "2.0", id: subs[0].id, result: { subscription_key: "k", mode: "baseline", cut_gseq: "1" } });
+  await Promise.all([a, b]);
+  const after = ws.sent.slice(1).map((s: string) => JSON.parse(s)).filter((m: any) => m.method === "event.subscribe");
+  assert.equal(after.length, 1);
+});

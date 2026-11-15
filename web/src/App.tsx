@@ -81,11 +81,9 @@ export function App() {
           if (
             newSid &&
             newSid !== "global" &&
-            !client.getSubscribedSessions().includes(newSid)
+            !client.isSessionTracked(newSid)
           ) {
-            void safeRpc(() =>
-              client.subscribe([...client.getSubscribedSessions(), newSid], true),
-            );
+            void safeRpc(() => client.addSessions([newSid]));
           }
           break;
         }

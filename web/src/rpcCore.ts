@@ -275,6 +275,7 @@ export class HarnessRpcClient {
       const onClose = (ev: { code?: number; reason?: string }) => {
         // Discard any incomplete baseline chunks on disconnect
         this.assembler.discard();
+        this.subscribePhase = "idle";
         this.initResult = null;
         for (const [, p] of this.pending) {
           p.reject(new Error(`WebSocket closed (${ev?.code ?? 1006})`));
@@ -305,6 +306,7 @@ export class HarnessRpcClient {
       this.reconnectTimer = null;
     }
     this.assembler.discard();
+    this.subscribePhase = "idle";
     if (this.ws) {
       try {
         this.ws.close(1000, "client disconnect");
@@ -383,11 +385,52 @@ export class HarnessRpcClient {
 
     this.activeSubscribeMode = "baseline";
     this.subscribePhase = "baseline_pending";
-    return await this.call("event.subscribe", {
-      session_ids: this.subscribedSessions,
-      include_global: includeGlobal,
-      mode: "baseline",
-    });
+    try {
+      return await this.call("event.subscribe", {
+        session_ids: this.subscribedSessions,
+        include_global: includeGlobal,
+        mode: "baseline",
+      });
+    } catch (err) {
+      // 被拒时复位，避免阶段卡在 baseline_pending 使游标永不前进。
+      // Reset on rejection so the phase never sticks at baseline_pending.
+      this.subscribePhase = "idle";
+      throw err;
+    }
+  }
+
+  private pendingSessionAdds = new Set<string>();
+  private addSessionsInFlight: Promise<void> | null = null;
+
+  /**
+   * 合并多个“追加会话订阅”请求，同一时刻只有一个 subscribe 在飞，避免互相丢弃分块。
+   * Coalesce session-add requests: one subscribe in flight at a time so they never discard each other's chunks.
+   */
+  addSessions(ids: string[]): Promise<void> {
+    for (const id of ids) {
+      if (id && id !== "global" && !this.subscribedSessions.includes(id)) this.pendingSessionAdds.add(id);
+    }
+    if (this.addSessionsInFlight) return this.addSessionsInFlight;
+    if (this.pendingSessionAdds.size === 0) return Promise.resolve();
+    const run = async (): Promise<void> => {
+      try {
+        while (this.pendingSessionAdds.size > 0) {
+          await Promise.resolve(); // 让同一批事件先汇集 / let a burst accumulate
+          const next = [...this.subscribedSessions, ...this.pendingSessionAdds];
+          this.pendingSessionAdds.clear();
+          await this.subscribe(next, this.includeGlobal);
+        }
+      } finally {
+        this.addSessionsInFlight = null;
+      }
+    };
+    this.addSessionsInFlight = run();
+    return this.addSessionsInFlight;
+  }
+
+  /** 已订阅或排队待订阅的会话 / Sessions subscribed or queued for subscription. */
+  isSessionTracked(id: string): boolean {
+    return this.subscribedSessions.includes(id) || this.pendingSessionAdds.has(id);
   }
 
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
