@@ -131,6 +131,96 @@
       "expected_rejection_codes": [
         "INVALID_NOTE_EVIDENCE"
       ]
+    },
+    {
+      "name": "regression_8_space_indented_pseudo_closing_fence",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        1
+      ],
+      "input": "代码示例如下：\n```rust\nfn demo() {\n    // 函数体内缩进 8 空格的字符串或文档注释：\n        ```\n        <note kind=\"decision\" task=\"fake\" evidence=\"1\">代码块内的假笔记</note>\n}\n```\n<note kind=\"decision\" task=\"real\" status=\"done\" evidence=\"1\">正文末尾的真实笔记</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": "real",
+          "status": "done",
+          "evidence_seq": 1,
+          "content": "正文末尾的真实笔记"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "regression_multiline_inline_code_containing_tilde_fence",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        1
+      ],
+      "input": "请勿在行内写 `foo\n    ~~~\nbar`，结论：<note kind=\"decision\" evidence=\"1\">真实笔记</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": null,
+          "status": null,
+          "evidence_seq": 1,
+          "content": "真实笔记"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "regression_stray_backtick_inside_note_before_external_inline_code",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        1
+      ],
+      "input": "<note kind=\"decision\" evidence=\"1\">勿用 ` 符号</note> 见 `README.md`",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": null,
+          "status": null,
+          "evidence_seq": 1,
+          "content": "勿用 ` 符号"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "regression_unclosed_note_open_does_not_swallow_code_block_or_next_note",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        1
+      ],
+      "input": "若正文中写了未闭合的 <note 属性，再看代码：\n```xml\n<note kind=\"decision\">code</note>\n```\n<note kind=\"decision\" task=\"real\" evidence=\"1\">真实结论</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": "real",
+          "status": null,
+          "evidence_seq": 1,
+          "content": "真实结论"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "regression_unclosed_note_tag_does_not_swallow_subsequent_note",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        1
+      ],
+      "input": "<note kind=\"decision\">未闭合的笔记\n\n<note kind=\"decision\" task=\"real2\" evidence=\"1\">真实结论2</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": "real2",
+          "status": null,
+          "evidence_seq": 1,
+          "content": "真实结论2"
+        }
+      ],
+      "expected_rejection_codes": []
     }
   ]
 }

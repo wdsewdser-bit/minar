@@ -1,5 +1,9 @@
 //! 代码块感知 <note> 提取器与 rationale / thinking 安全摘除（SPEC 4.3 & 1.8）。
 //! Code-fence-aware <note> extractor and rationale / thinking stripper (SPEC 4.3 & 1.8).
+//!
+//! 使用 `pulldown-cmark`（CommonMark 合规）获取代码块与行内代码的精确字节区间，
+//! 杜绝手写正则/状态机在缩进闭合围栏或跨行行内代码上的误判。
+//! Uses `pulldown-cmark` (CommonMark-compliant) offset_iter for code block and inline code ranges.
 
 use std::collections::BTreeSet;
 
@@ -7,7 +11,10 @@ use harness_types::backend::RequestCapabilities;
 use harness_types::errors::{RejectionCode, RejectionError};
 use harness_types::events::{Block, Message, NoteTag};
 use harness_types::features::HarnessFeatures;
+use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
+
+use crate::normalize_newlines;
 
 /// 最小有效 rationale 字符数（不含空白字符）/ Minimum non-whitespace chars for rationale (SPEC 1.8).
 pub const MIN_RATIONALE_CHARS: usize = 15;
@@ -19,8 +26,14 @@ pub struct NoteExtractionResult {
     pub notes: Vec<NoteTag>,
     /// 非法 evidence_seq 等反向拒绝诊断信息 / Deterministic diagnostics (e.g. INVALID_NOTE_EVIDENCE).
     pub diagnostics: Vec<RejectionError>,
-    /// 剥离有效 <note> 标签后的正文文本（开关关闭时原样保留）/ Text with extracted <note> tags stripped.
+    /// 剥离有效 <note> 标签后的正文文本（开关关闭时保留归一化文本）/ Text with extracted <note> tags stripped.
     pub cleaned_text: String,
+}
+
+struct CodeMasks {
+    code_blocks: Vec<(usize, usize)>,
+    inline_codes: Vec<(usize, usize)>,
+    all_masked: Vec<(usize, usize)>,
 }
 
 /// 当 enable_inline_notes 开启时提取正文 <note>（跳过围栏代码块与行内代码），不校验证据序号集。
@@ -40,20 +53,22 @@ pub fn extract_notes_with_seqs(
 }
 
 fn extract_notes_internal(
-    text: &str,
+    raw_text: &str,
     features: &HarnessFeatures,
     valid_session_seqs: Option<&BTreeSet<u64>>,
 ) -> NoteExtractionResult {
-    // 开关关闭时直接原样透传，不解析也不剥离 <note> / Pass through unchanged when disabled.
+    let text = normalize_newlines(raw_text);
+
+    // 开关关闭时直接透传归一化文本，不解析也不剥离 <note> / Pass through normalized text when disabled.
     if !features.enable_inline_notes {
         return NoteExtractionResult {
             notes: Vec::new(),
             diagnostics: Vec::new(),
-            cleaned_text: text.to_string(),
+            cleaned_text: text,
         };
     }
 
-    let masked_ranges = compute_code_masked_ranges(text);
+    let masks = compute_code_masks(&text);
     let mut notes = Vec::new();
     let mut diagnostics = Vec::new();
     let mut remove_ranges: Vec<(usize, usize)> = Vec::new();
@@ -61,62 +76,55 @@ fn extract_notes_internal(
     let bytes = text.as_bytes();
     let mut i = 0usize;
     while i < bytes.len() {
-        if is_offset_masked(i, &masked_ranges) {
-            i = advance_char(text, i);
+        if is_offset_masked(i, &masks.all_masked) {
+            i = advance_char(&text, i);
             continue;
         }
 
-        if bytes[i] == b'<' && text[i..].starts_with("<note") {
+        if is_note_open_at(&text, i) {
             let after_tag = i + "<note".len();
-            let valid_boundary = after_tag < bytes.len()
-                && (bytes[after_tag].is_ascii_whitespace()
-                    || bytes[after_tag] == b'>'
-                    || text[after_tag..].starts_with("/>"));
+            if let Some((attr_end, self_closing)) =
+                find_tag_close(&text, after_tag, &masks.all_masked)
+            {
+                let attr_str = &text[after_tag..attr_end];
+                let open_end = if self_closing {
+                    attr_end + 2
+                } else {
+                    attr_end + 1
+                };
 
-            if valid_boundary {
-                if let Some((attr_end, self_closing)) = find_tag_close(text, after_tag) {
-                    let attr_str = &text[after_tag..attr_end];
-                    let open_end = if self_closing {
-                        attr_end + 2 // skip "/>"
-                    } else {
-                        attr_end + 1 // skip ">"
-                    };
-
-                    if self_closing {
-                        let (note, diag) =
-                            build_note_tag(attr_str, "", valid_session_seqs);
-                        notes.push(note);
-                        if let Some(d) = diag {
-                            diagnostics.push(d);
-                        }
-                        remove_ranges.push((i, open_end));
-                        i = open_end;
-                        continue;
-                    } else if let Some((body_end, close_end)) =
-                        find_closing_note_tag(text, open_end, &masked_ranges)
-                    {
-                        let body = text[open_end..body_end].trim();
-                        let (note, diag) =
-                            build_note_tag(attr_str, body, valid_session_seqs);
-                        notes.push(note);
-                        if let Some(d) = diag {
-                            diagnostics.push(d);
-                        }
-                        remove_ranges.push((i, close_end));
-                        i = close_end;
-                        continue;
+                if self_closing {
+                    let (note, diag) = build_note_tag(attr_str, "", valid_session_seqs);
+                    notes.push(note);
+                    if let Some(d) = diag {
+                        diagnostics.push(d);
                     }
+                    remove_ranges.push((i, open_end));
+                    i = open_end;
+                    continue;
+                } else if let Some((body_end, close_end)) =
+                    find_closing_note_tag(&text, open_end, &masks)
+                {
+                    let body = text[open_end..body_end].trim();
+                    let (note, diag) = build_note_tag(attr_str, body, valid_session_seqs);
+                    notes.push(note);
+                    if let Some(d) = diag {
+                        diagnostics.push(d);
+                    }
+                    remove_ranges.push((i, close_end));
+                    i = close_end;
+                    continue;
                 }
             }
         }
 
-        i = advance_char(text, i);
+        i = advance_char(&text, i);
     }
 
     let cleaned_text = if remove_ranges.is_empty() {
-        text.to_string()
+        text
     } else {
-        strip_ranges(text, &remove_ranges)
+        strip_ranges(&text, &remove_ranges)
     };
 
     NoteExtractionResult {
@@ -126,181 +134,44 @@ fn extract_notes_internal(
     }
 }
 
-/// 计算文本中所有 Markdown 围栏代码块（``` 与 ~~~，含缩进与未闭合围栏）及行内代码片段的字节掩码区间。
-/// Compute sorted non-overlapping byte intervals [start, end) covering all fenced & inline code.
-fn compute_code_masked_ranges(text: &str) -> Vec<(usize, usize)> {
-    let fenced = find_fenced_code_ranges(text);
-    let mut all = fenced.clone();
-
-    // 在非围栏区块内扫描行内反引号代码片段 / Scan inline backtick code spans outside fenced blocks.
-    let mut cursor = 0usize;
-    for (f_start, f_end) in &fenced {
-        if cursor < *f_start {
-            collect_inline_code_ranges(text, cursor, *f_start, &mut all);
-        }
-        cursor = (*f_end).max(cursor);
-    }
-    if cursor < text.len() {
-        collect_inline_code_ranges(text, cursor, text.len(), &mut all);
-    }
-
-    merge_sorted_ranges(all)
-}
-
-/// 状态机扫描 Markdown 围栏代码块（支持 ``` / ~~~、任意前导缩进、长度匹配、未闭合延伸至 EOF）。
-/// State machine for Markdown fenced code blocks (supports ``` / ~~~, indentation, unclosed fences).
-fn find_fenced_code_ranges(text: &str) -> Vec<(usize, usize)> {
-    let mut ranges = Vec::new();
+fn is_note_open_at(text: &str, offset: usize) -> bool {
     let bytes = text.as_bytes();
-    let mut line_start = 0usize;
-
-    struct OpenFence {
-        ch: u8,
-        len: usize,
-        start_offset: usize,
-    }
-    let mut active: Option<OpenFence> = None;
-
-    while line_start < bytes.len() {
-        let mut line_end = line_start;
-        while line_end < bytes.len() && bytes[line_end] != b'\n' {
-            line_end += 1;
-        }
-        let line_end_with_nl = if line_end < bytes.len() && bytes[line_end] == b'\n' {
-            line_end + 1
-        } else {
-            line_end
-        };
-
-        let line = &text[line_start..line_end];
-        let trimmed_ws = line.trim_start_matches(|c| c == ' ' || c == '\t');
-        let trimmed = trimmed_ws.trim_end_matches('\r');
-
-        match &active {
-            None => {
-                if let Some((ch, len, rest)) = parse_fence_opener(trimmed) {
-                    // CommonMark 规则：反引号围栏的 info string 不能包含反引号（否则属于单行行内代码）。
-                    // CommonMark rule: backtick fence info strings cannot contain backticks (inline span).
-                    if !(ch == b'`' && rest.contains('`')) {
-                        active = Some(OpenFence {
-                            ch,
-                            len,
-                            start_offset: line_start,
-                        });
-                    }
-                }
-            }
-            Some(fence) => {
-                if is_fence_closer(trimmed, fence.ch, fence.len) {
-                    ranges.push((fence.start_offset, line_end_with_nl));
-                    active = None;
-                }
-            }
-        }
-
-        line_start = line_end_with_nl;
-    }
-
-    // 未闭合围栏一直屏蔽到文本末尾 / Unclosed fence masks all remaining bytes through EOF.
-    if let Some(fence) = active {
-        ranges.push((fence.start_offset, text.len()));
-    }
-
-    ranges
-}
-
-fn parse_fence_opener(trimmed: &str) -> Option<(u8, usize, &str)> {
-    let bytes = trimmed.as_bytes();
-    if bytes.is_empty() {
-        return None;
-    }
-    let ch = bytes[0];
-    if ch != b'`' && ch != b'~' {
-        return None;
-    }
-    let len = bytes.iter().take_while(|&&b| b == ch).count();
-    if len >= 3 {
-        Some((ch, len, &trimmed[len..]))
-    } else {
-        None
-    }
-}
-
-fn is_fence_closer(trimmed: &str, ch: u8, min_len: usize) -> bool {
-    let bytes = trimmed.as_bytes();
-    let len = bytes.iter().take_while(|&&b| b == ch).count();
-    if len < min_len {
+    if bytes.get(offset) != Some(&b'<') || !text[offset..].starts_with("<note") {
         return false;
     }
-    bytes[len..].iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+    let after = offset + "<note".len();
+    after < bytes.len()
+        && (bytes[after].is_ascii_whitespace()
+            || bytes[after] == b'>'
+            || text[after..].starts_with("/>"))
 }
 
-/// 在区间 [region_start, region_end) 内扫描行内反引号代码（跨单行或同段落多行，不跨空行）。
-/// Scan inline backtick code spans within [region_start, region_end), stopping at blank lines.
-fn collect_inline_code_ranges(
-    text: &str,
-    region_start: usize,
-    region_end: usize,
-    out: &mut Vec<(usize, usize)>,
-) {
-    let bytes = text.as_bytes();
-    let mut i = region_start;
-    while i < region_end {
-        // 跳过正文中的反斜杠转义，避免 \` 误开行内代码 / Skip backslash escapes outside code spans.
-        if bytes[i] == b'\\' && i + 1 < region_end {
-            i = advance_char(text, i + 1);
-            continue;
-        }
-        if bytes[i] == b'`' {
-            let mut k = 0usize;
-            while i + k < region_end && bytes[i + k] == b'`' {
-                k += 1;
-            }
-            if let Some(close_end) = find_matching_backtick_run(bytes, i + k, region_end, k) {
-                out.push((i, close_end));
-                i = close_end;
-                continue;
-            } else {
-                // 未找到匹配闭合反引号：按字面量处理，继续向后扫描 / Unmatched run is literal text.
-                i += k;
-                continue;
-            }
-        }
-        i += 1;
-    }
-}
+/// 使用 `pulldown-cmark` 单趟取得全部代码块与行内代码字节区间。
+/// Collect all CommonMark code block and inline code byte ranges via `pulldown-cmark` offset_iter.
+fn compute_code_masks(text: &str) -> CodeMasks {
+    let mut code_blocks = Vec::new();
+    let mut inline_codes = Vec::new();
+    let mut all = Vec::new();
 
-fn find_matching_backtick_run(
-    bytes: &[u8],
-    mut pos: usize,
-    region_end: usize,
-    target_len: usize,
-) -> Option<usize> {
-    while pos < region_end {
-        // 遇到空行（段落边界）则终止查找，防止未闭合反引号吞噬后续段落 / Stop at blank line boundary.
-        if bytes[pos] == b'\n' {
-            let mut j = pos + 1;
-            while j < region_end && (bytes[j] == b' ' || bytes[j] == b'\t' || bytes[j] == b'\r') {
-                j += 1;
+    for (event, range) in Parser::new_ext(text, Options::empty()).into_offset_iter() {
+        match event {
+            Event::Start(Tag::CodeBlock(_)) => {
+                code_blocks.push((range.start, range.end));
+                all.push((range.start, range.end));
             }
-            if j < region_end && bytes[j] == b'\n' {
-                return None;
+            Event::Code(_) => {
+                inline_codes.push((range.start, range.end));
+                all.push((range.start, range.end));
             }
+            _ => {}
         }
-        if bytes[pos] == b'`' {
-            let mut run = 0usize;
-            while pos + run < region_end && bytes[pos + run] == b'`' {
-                run += 1;
-            }
-            if run == target_len {
-                return Some(pos + run);
-            }
-            pos += run;
-            continue;
-        }
-        pos += 1;
     }
-    None
+
+    CodeMasks {
+        code_blocks: merge_sorted_ranges(code_blocks),
+        inline_codes: merge_sorted_ranges(inline_codes),
+        all_masked: merge_sorted_ranges(all),
+    }
 }
 
 fn merge_sorted_ranges(mut ranges: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
@@ -331,6 +202,17 @@ fn is_offset_masked(offset: usize, masked: &[(usize, usize)]) -> bool {
     }
 }
 
+fn enclosing_range(offset: usize, masked: &[(usize, usize)]) -> Option<(usize, usize)> {
+    let idx = masked.partition_point(|&(start, _)| start <= offset);
+    if idx == 0 {
+        None
+    } else if offset < masked[idx - 1].1 {
+        Some(masked[idx - 1])
+    } else {
+        None
+    }
+}
+
 fn advance_char(text: &str, offset: usize) -> usize {
     text[offset..]
         .chars()
@@ -339,13 +221,20 @@ fn advance_char(text: &str, offset: usize) -> usize {
         .unwrap_or(text.len())
 }
 
-/// 查找 <note ...> 起始标签的闭合 '>' 或 '/>'（忽略引号内 '>'）。
-/// Find closing '>' or '/>' of <note ...>, respecting quoted attribute values.
-fn find_tag_close(text: &str, start: usize) -> Option<(usize, bool)> {
+/// 查找 `<note ...>` 起始标签闭合 `>` 或 `/>`：遇到掩码区间或非引号 `<` 立即放弃，防止跨块吞并。
+/// Find closing `>` or `/>` of `<note ...>`, aborting on masked regions or unquoted `<`.
+fn find_tag_close(
+    text: &str,
+    start: usize,
+    masked_ranges: &[(usize, usize)],
+) -> Option<(usize, bool)> {
     let bytes = text.as_bytes();
     let mut i = start;
     let mut quote: Option<u8> = None;
     while i < bytes.len() {
+        if is_offset_masked(i, masked_ranges) {
+            return None;
+        }
         let b = bytes[i];
         match quote {
             Some(q) => {
@@ -356,6 +245,9 @@ fn find_tag_close(text: &str, start: usize) -> Option<(usize, bool)> {
             None => {
                 if b == b'"' || b == b'\'' {
                     quote = Some(b);
+                } else if b == b'<' {
+                    // 未引号包裹的 `<` 说明前一个 `<note` 未闭合，绝不吞并后续标签 / Unclosed <note abort.
+                    return None;
                 } else if b == b'/' && i + 1 < bytes.len() && bytes[i + 1] == b'>' {
                     return Some((i, true));
                 } else if b == b'>' {
@@ -368,16 +260,65 @@ fn find_tag_close(text: &str, start: usize) -> Option<(usize, bool)> {
     None
 }
 
+/// 在 `open_end` 之后查找匹配的 `</note>`；若先遇到新的未掩码 `<note` 起始标签则放弃。
+/// Find matching `</note>` after `open_end`, aborting if an unmasked `<note` appears first.
 fn find_closing_note_tag(
+    text: &str,
+    open_end: usize,
+    masks: &CodeMasks,
+) -> Option<(usize, usize)> {
+    let next_note_limit = find_next_unmasked_note_open(text, open_end, &masks.all_masked)
+        .unwrap_or(text.len());
+    let window = &text[..next_note_limit];
+
+    // 1. 优先在 [open_end, next_note_limit) 中寻找完全未被代码块与行内代码掩码的 `</note>`
+    let mut pos = open_end;
+    while pos < window.len() {
+        if let Some(rel) = window[pos..].find("</note>") {
+            let abs = pos + rel;
+            if !is_offset_masked(abs, &masks.all_masked) {
+                return Some((abs, abs + "</note>".len()));
+            }
+            pos = abs + 1;
+        } else {
+            break;
+        }
+    }
+
+    // 2. 若未找到未掩码 `</note>`，检查是否有仅因标签体内孤立反引号与标签外反引号错位配对导致的 `</note>`
+    // 2. Fallback: handle stray backtick inside <note> body paired across </note> with external backtick.
+    let mut pos = open_end;
+    while pos < window.len() {
+        if let Some(rel) = window[pos..].find("</note>") {
+            let abs = pos + rel;
+            let close_end = abs + "</note>".len();
+            if !is_offset_masked(abs, &masks.code_blocks) {
+                if let Some((span_start, span_end)) = enclosing_range(abs, &masks.inline_codes) {
+                    // 仅当该行内跨度起点在标签体内、且终点超出 `</note>` 之后才视为跨边界错配。
+                    if span_start >= open_end && span_end > close_end {
+                        return Some((abs, close_end));
+                    }
+                }
+            }
+            pos = abs + 1;
+        } else {
+            break;
+        }
+    }
+
+    None
+}
+
+fn find_next_unmasked_note_open(
     text: &str,
     mut pos: usize,
     masked_ranges: &[(usize, usize)],
-) -> Option<(usize, usize)> {
+) -> Option<usize> {
     while pos < text.len() {
-        let rel = text[pos..].find("</note>")?;
+        let rel = text[pos..].find("<note")?;
         let abs = pos + rel;
-        if !is_offset_masked(abs, masked_ranges) {
-            return Some((abs, abs + "</note>".len()));
+        if !is_offset_masked(abs, masked_ranges) && is_note_open_at(text, abs) {
+            return Some(abs);
         }
         pos = abs + 1;
     }
@@ -477,10 +418,7 @@ fn parse_attributes(input: &str) -> Vec<(String, String)> {
             break;
         }
         let key_start = i;
-        while i < bytes.len()
-            && !bytes[i].is_ascii_whitespace()
-            && bytes[i] != b'='
-        {
+        while i < bytes.len() && !bytes[i].is_ascii_whitespace() && bytes[i] != b'=' {
             i += 1;
         }
         let key = input[key_start..i].trim().to_ascii_lowercase();
@@ -490,7 +428,7 @@ fn parse_attributes(input: &str) -> Vec<(String, String)> {
         if i >= bytes.len() || bytes[i] != b'=' {
             continue;
         }
-        i += 1; // skip '='
+        i += 1;
         while i < bytes.len() && bytes[i].is_ascii_whitespace() {
             i += 1;
         }
@@ -564,14 +502,8 @@ pub fn validate_rationale(
     Ok(())
 }
 
-/// 窗口内历史 thinking 安全摘除（SPEC 4.3）。
-/// Safely strip historical `Block::Reasoning` blocks within the active window.
-///
-/// 规则 / Rules:
-/// - `enable_rationale == false`：完整保留原始 `thinking` 块；
-/// - `enable_rationale == true` 且 `can_strip_thinking_in_window == false`（订阅桥接）：窗口内不剥离历史 thinking，
-///   仅在 Rewind-Squash 或抽骨换窗边界自然丢弃；
-/// - `enable_rationale == true` 且 `can_strip_thinking_in_window == true`（原生 API）：剥离已封口消息（`complete == true`）中的 `Block::Reasoning`。
+/// 窗口内历史 thinking 安全摘除（SPEC 4.3）：剥离 `Block::Reasoning` 后清空失效的 `canonical_bytes_ref`，并移除空消息。
+/// Safely strip historical `Block::Reasoning` blocks within the active window, invalidating stale `canonical_bytes_ref` and pruning empty messages.
 pub fn strip_historical_thinking(
     messages: &[Message],
     features: &HarnessFeatures,
@@ -583,15 +515,23 @@ pub fn strip_historical_thinking(
 
     messages
         .iter()
-        .map(|msg| {
+        .filter_map(|msg| {
             if !msg.complete {
-                return msg.clone();
+                return Some(msg.clone());
             }
             let mut cloned = msg.clone();
+            let before_len = cloned.blocks.len();
             cloned
                 .blocks
                 .retain(|b| !matches!(b, Block::Reasoning { .. }));
-            cloned
+            if cloned.blocks.len() != before_len {
+                cloned.canonical_bytes_ref = None;
+            }
+            if cloned.blocks.is_empty() {
+                None
+            } else {
+                Some(cloned)
+            }
         })
         .collect()
 }

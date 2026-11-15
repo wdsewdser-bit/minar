@@ -1,14 +1,16 @@
 //! 15k 三级抽骨记忆塔（含 Pin 永驻）、图片 TTL 折叠与按比例换窗决策（SPEC 4.1 & DESIGN 5.7）。
 //! 15k 3-tier skeletal memory tower (with permanent Pins), image TTL folding, and ratio-based handoff (SPEC 4.1 & DESIGN 5.7).
 
-use std::collections::BTreeSet;
-
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
-use harness_types::events::{Block, Message, Role};
+use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::{ContextLimits, HarnessFeatures};
+use pulldown_cmark::{CodeBlockKind, Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
 
-use crate::estimate_tokens;
+use crate::{
+    count_token_chars, estimate_tokens, normalize_message, normalize_newlines,
+    truncate_to_token_budget,
+};
 
 /// 默认图片活跃窗口保留轮数（DESIGN 5.x：保留 3 轮后自动折叠）。
 /// Default active-window retention turns for images before TTL folding.
@@ -64,6 +66,37 @@ pub struct HandoffDecision {
     pub action: HandoffAction,
 }
 
+/// 计算模型有效上下文上限：优先复用 `ContextLimits::effective_limit`；
+/// 若小窗口模型扣减 20k 换窗预留后归零但 `model_window > max_output_reserve`，则按可用空间的 75% 保底，避免死循环换窗。
+/// Compute effective context limit with safe small-window fallback when `model_window <= max_output_reserve + 20_000`.
+pub fn effective_context_limit(
+    limits: &ContextLimits,
+    model_window: u64,
+    max_output_reserve: u64,
+) -> u64 {
+    let standard = limits.effective_limit(model_window, max_output_reserve);
+    if standard > 0 {
+        return standard;
+    }
+    let available = model_window.saturating_sub(max_output_reserve);
+    if available == 0 {
+        return 0;
+    }
+    (available.saturating_mul(3) / 4)
+        .max(1)
+        .min(limits.limit_tokens)
+}
+
+/// 将 f32 十进制配置比例转为精确百万分比（ppm），并用 u128 交叉相乘判定 `usage / limit >= ratio`，消除 IEEE-754 精度误差。
+/// Exact integer cross-multiplication against rounded ppm to avoid f32->f64 threshold boundary drift.
+fn meets_ratio_threshold(usage: u64, effective_limit: u64, ratio: f32) -> bool {
+    if effective_limit == 0 {
+        return usage > 0;
+    }
+    let ratio_ppm = ((ratio as f64) * 1_000_000.0).round().clamp(0.0, 1_000_000.0) as u128;
+    (usage as u128).saturating_mul(1_000_000) >= (effective_limit as u128).saturating_mul(ratio_ppm)
+}
+
 /// 按有效上限比例评估是否需要换窗（DESIGN 5.7：不写死 55k Token，全部按 effective_limit 比例）。
 /// Evaluate handoff trigger strictly using ratios of `effective_limit` (DESIGN 5.7).
 pub fn evaluate_handoff(
@@ -75,7 +108,7 @@ pub fn evaluate_handoff(
     current_usage_tokens: u64,
     idle_secs: u64,
 ) -> HandoffDecision {
-    let effective_limit = limits.effective_limit(model_window, max_output_reserve);
+    let effective_limit = effective_context_limit(limits, model_window, max_output_reserve);
     let usage_ratio = if effective_limit == 0 {
         if current_usage_tokens > 0 { 1.0 } else { 0.0 }
     } else {
@@ -91,12 +124,18 @@ pub fn evaluate_handoff(
         };
     }
 
-    let action = if usage_ratio >= limits.thresholds.force as f64 {
+    let action = if effective_limit == 0 {
+        HandoffAction::None
+    } else if meets_ratio_threshold(current_usage_tokens, effective_limit, limits.thresholds.force) {
         HandoffAction::ForceHandoff {
             reason: HandoffReason::ForceThreshold,
         }
     } else if idle_secs > capabilities.cache_ttl_secs
-        && usage_ratio >= limits.cache_expiry_handoff_ratio as f64
+        && meets_ratio_threshold(
+            current_usage_tokens,
+            effective_limit,
+            limits.cache_expiry_handoff_ratio,
+        )
     {
         HandoffAction::ForceHandoff {
             reason: HandoffReason::CacheExpired,
@@ -104,13 +143,13 @@ pub fn evaluate_handoff(
     } else if capabilities.squash_strategy == SquashStrategy::MicroWindowRebuild
         && limits
             .agy_micro_window_ratio
-            .map(|r| usage_ratio >= r as f64)
+            .map(|r| meets_ratio_threshold(current_usage_tokens, effective_limit, r))
             .unwrap_or(false)
     {
         HandoffAction::MicroWindowRebuild
-    } else if usage_ratio >= limits.thresholds.urge as f64 {
+    } else if meets_ratio_threshold(current_usage_tokens, effective_limit, limits.thresholds.urge) {
         HandoffAction::Urge
-    } else if usage_ratio >= limits.thresholds.hint as f64 {
+    } else if meets_ratio_threshold(current_usage_tokens, effective_limit, limits.thresholds.hint) {
         HandoffAction::Hint
     } else {
         HandoffAction::None
@@ -275,10 +314,11 @@ impl SkeletalTower {
 }
 
 /// 图片 TTL 折叠（纯函数）：截图在活跃窗口保留 `image_ttl_turns`（默认 3）轮后，
-/// 自动替换为 `[图片附件 #rev_short: 已在第 #seq 轮识别 -> 摘要]`。
+/// 自动替换为 `[图片附件 #rev_short: 已在第 #seq 轮识别 -> 摘要]`；
+/// `is_pinned == true` 的消息永不折叠图片，且折叠后同步清理失效的 `canonical_bytes_ref`。
 ///
-/// Pure image TTL folding: images aged >= `image_ttl_turns` user turns are replaced with
-/// `[图片附件 #rev_short: 已在第 #seq 轮识别 -> summary]`.
+/// Pure image TTL folding: images aged >= `image_ttl_turns` user turns on non-pinned messages
+/// are replaced with `[图片附件 #rev_short: 已在第 #seq 轮识别 -> summary]` and clear `canonical_bytes_ref`.
 pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Message> {
     if messages.is_empty() {
         return Vec::new();
@@ -298,16 +338,21 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
         .iter()
         .enumerate()
         .map(|(idx, msg)| {
+            let mut cloned = normalize_message(msg);
+            if cloned.is_pinned {
+                return cloned;
+            }
             let age = latest_turn.saturating_sub(msg_turn_ordinals[idx]);
             if age < image_ttl_turns {
-                return msg.clone();
+                return cloned;
             }
-            let mut cloned = msg.clone();
+            let mut folded_any = false;
             cloned.blocks = cloned
                 .blocks
                 .into_iter()
                 .map(|b| match b {
                     Block::Image { blob, alt_text } => {
+                        folded_any = true;
                         let summary = alt_text
                             .as_deref()
                             .map(str::trim)
@@ -323,108 +368,140 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
                     other => other,
                 })
                 .collect();
+            if folded_any {
+                cloned.canonical_bytes_ref = None;
+            }
             cloned
         })
         .collect()
 }
 
-/// 抽骨脱水：超过 15 行的 Markdown 围栏代码块替换为 `[代码片段已归档 -> #seq]`（DESIGN 5.7）。
-/// Dehydrate fenced code blocks exceeding 15 body lines to `[代码片段已归档 -> #seq]`.
-pub fn dehydrate_long_code_blocks(text: &str, seq: u64) -> String {
-    let bytes = text.as_bytes();
+/// 抽骨脱水：使用 `pulldown-cmark` 识别 CommonMark 围栏代码块（杜绝缩进伪闭合），
+/// 超过 15 行的代码块替换为 `[代码片段已归档 -> #seq]`（DESIGN 5.7），并统一归一化为 `\n`。
+/// Dehydrate CommonMark fenced code blocks exceeding 15 body lines using `pulldown-cmark`.
+pub fn dehydrate_long_code_blocks(raw_text: &str, seq: u64) -> String {
+    let text = normalize_newlines(raw_text);
+    if text.is_empty() {
+        return String::new();
+    }
+
+    let mut fenced_ranges: Vec<(usize, usize)> = Vec::new();
+    for (event, range) in Parser::new_ext(&text, Options::empty()).into_offset_iter() {
+        if let Event::Start(Tag::CodeBlock(CodeBlockKind::Fenced(_))) = event {
+            fenced_ranges.push((range.start, range.end));
+        }
+    }
+
+    if fenced_ranges.is_empty() {
+        return text.trim_end().to_string();
+    }
+
+    // 去重并排序区间（避免嵌套重复事件）/ Sort & deduplicate ranges.
+    fenced_ranges.sort_unstable();
+    fenced_ranges.dedup();
+
     let mut out = String::with_capacity(text.len());
-    let mut line_start = 0usize;
-
-    struct ActiveFence {
-        ch: u8,
-        len: usize,
-        start_offset: usize,
-        body_lines: usize,
-    }
-    let mut active: Option<ActiveFence> = None;
-
-    while line_start < bytes.len() {
-        let mut line_end = line_start;
-        while line_end < bytes.len() && bytes[line_end] != b'\n' {
-            line_end += 1;
+    let mut cursor = 0usize;
+    for (start, end) in fenced_ranges {
+        if start < cursor {
+            continue;
         }
-        let line_end_with_nl = if line_end < bytes.len() && bytes[line_end] == b'\n' {
-            line_end + 1
-        } else {
-            line_end
-        };
-
-        let line = &text[line_start..line_end];
-        let trimmed = line
-            .trim_start_matches(|c| c == ' ' || c == '\t')
-            .trim_end_matches('\r');
-
-        match &mut active {
-            None => {
-                if let Some((ch, len, rest)) = parse_fence_start(trimmed) {
-                    if !(ch == b'`' && rest.contains('`')) {
-                        active = Some(ActiveFence {
-                            ch,
-                            len,
-                            start_offset: line_start,
-                            body_lines: 0,
-                        });
-                        line_start = line_end_with_nl;
-                        continue;
-                    }
-                }
-                out.push_str(&text[line_start..line_end_with_nl]);
+        out.push_str(&text[cursor..start]);
+        let block_slice = &text[start..end];
+        if fenced_block_body_lines(block_slice) > CODE_BLOCK_DEHYDRATE_LINE_LIMIT {
+            if block_slice.ends_with('\n') {
+                out.push_str(&format!("[代码片段已归档 -> #{}]\n", seq));
+            } else {
+                out.push_str(&format!("[代码片段已归档 -> #{}]", seq));
             }
-            Some(fence) => {
-                if is_fence_end(trimmed, fence.ch, fence.len) {
-                    if fence.body_lines > CODE_BLOCK_DEHYDRATE_LINE_LIMIT {
-                        out.push_str(&format!("[代码片段已归档 -> #{}]\n", seq));
-                    } else {
-                        out.push_str(&text[fence.start_offset..line_end_with_nl]);
-                    }
-                    active = None;
-                } else {
-                    fence.body_lines += 1;
-                }
-            }
-        }
-
-        line_start = line_end_with_nl;
-    }
-
-    // 处理未闭合围栏 / Handle unclosed fence at EOF.
-    if let Some(fence) = active {
-        if fence.body_lines > CODE_BLOCK_DEHYDRATE_LINE_LIMIT {
-            out.push_str(&format!("[代码片段已归档 -> #{}]", seq));
         } else {
-            out.push_str(&text[fence.start_offset..]);
+            out.push_str(block_slice);
         }
+        cursor = end;
+    }
+    if cursor < text.len() {
+        out.push_str(&text[cursor..]);
     }
 
     out.trim_end().to_string()
 }
 
-fn parse_fence_start(trimmed: &str) -> Option<(u8, usize, &str)> {
-    let bytes = trimmed.as_bytes();
-    let &ch = bytes.first()?;
-    if ch != b'`' && ch != b'~' {
-        return None;
+fn fenced_block_body_lines(block_slice: &str) -> usize {
+    let trimmed_nl = block_slice.strip_suffix('\n').unwrap_or(block_slice);
+    let lines: Vec<&str> = trimmed_nl.split('\n').collect();
+    if lines.len() <= 1 {
+        return 0;
     }
-    let len = bytes.iter().take_while(|&&b| b == ch).count();
-    if len >= 3 {
-        Some((ch, len, &trimmed[len..]))
+    let opener_trimmed = lines[0].trim_start_matches(' ');
+    let Some(&fence_ch) = opener_trimmed.as_bytes().first() else {
+        return lines.len().saturating_sub(1);
+    };
+    let open_len = opener_trimmed
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| b == fence_ch)
+        .count();
+
+    let last_line = lines[lines.len() - 1];
+    let leading_spaces = last_line.bytes().take_while(|&b| b == b' ').count();
+    let last_trimmed = &last_line[leading_spaces..];
+    let close_len = last_trimmed
+        .as_bytes()
+        .iter()
+        .take_while(|&&b| b == fence_ch)
+        .count();
+    let is_valid_closer = leading_spaces <= 3
+        && close_len >= open_len
+        && last_trimmed[close_len..]
+            .bytes()
+            .all(|b| b == b' ' || b == b'\t');
+
+    if is_valid_closer {
+        lines.len().saturating_sub(2)
     } else {
-        None
+        lines.len().saturating_sub(1)
     }
 }
 
-fn is_fence_end(trimmed: &str, ch: u8, min_len: usize) -> bool {
-    let bytes = trimmed.as_bytes();
-    let len = bytes.iter().take_while(|&&b| b == ch).count();
-    if len < min_len {
-        return false;
+/// 行拼接精确预算追踪器（将行间 `\n` 纳入计算，与 `estimate_tokens(&lines.join("\n"))` 100% 吻合）。
+/// Exact newline-aware token accumulator matching `estimate_tokens(&lines.join("\n"))`.
+#[derive(Default)]
+struct LineTokenTracker {
+    lines: Vec<String>,
+    ascii_chars: u64,
+    non_ascii_chars: u64,
+}
+
+impl LineTokenTracker {
+    fn push(&mut self, line: String) {
+        let (a, na) = count_token_chars(&line);
+        if !self.lines.is_empty() {
+            self.ascii_chars += 1; // "\n"
+        }
+        self.ascii_chars += a;
+        self.non_ascii_chars += na;
+        self.lines.push(line);
     }
-    bytes[len..].iter().all(|&b| b == b' ' || b == b'\t' || b == b'\r')
+
+    fn tokens_if_push(&self, line: &str) -> u64 {
+        let (a, na) = count_token_chars(line);
+        let sep = u64::from(!self.lines.is_empty());
+        (self.ascii_chars + sep + a).div_ceil(4) + (self.non_ascii_chars + na)
+    }
+
+    fn current_tokens(&self) -> u64 {
+        if self.lines.is_empty() {
+            0
+        } else {
+            self.ascii_chars.div_ceil(4) + self.non_ascii_chars
+        }
+    }
+
+    fn finish(self) -> (String, u64) {
+        let text = self.lines.join("\n");
+        let tokens = estimate_tokens(&text);
+        (text, tokens)
+    }
 }
 
 /// 构建 15k 三级抽骨记忆塔（纯函数，字节确定性输出）。
@@ -437,23 +514,40 @@ pub fn build_skeletal_tower(
         return SkeletalTower::disabled();
     }
 
-    // -------------------------------------------------------------------------
-    // Tier 1: 核心账本 + 📌 Pin 永驻项 + 活跃 <note> + 热文件工作集
-    // -------------------------------------------------------------------------
-    let (tier1_text, tier1_tokens, pinned_overflow) = build_tier1(input);
+    let normalized_messages: Vec<Message> = input.messages.iter().map(normalize_message).collect();
 
     // -------------------------------------------------------------------------
-    // Tier 2: 远古历史章节卡目录（保留 user_quotes 与 [start_seq..end_seq]）
+    // Tier 1: 核心账本 + 📌 Pin 永驻项（含 Pin 消息）+ 未闭合优先 <note> + 热文件
     // -------------------------------------------------------------------------
-    let (tier2_text, tier2_tokens) = build_tier2(&input.chapter_cards, input.budget.tier2_tokens);
+    let (tier1_text, tier1_tokens, pinned_overflow) = build_tier1(input, &normalized_messages);
+
+    // 受 budget.total_tokens (默认 15k) 总闸门约束：若 Tier 1 Pin 溢出则压减后续层级预算
+    // Enforce total_tokens gate across Tier 1 -> Tier 2 -> Tier 3.
+    let remaining_after_t1 = input.budget.total_tokens.saturating_sub(tier1_tokens);
+    let effective_t2_budget = input.budget.tier2_tokens.min(remaining_after_t1);
 
     // -------------------------------------------------------------------------
-    // Tier 3: 近期完整抽骨纯文字对话流（100% 剥离机器载荷，保留用户原文/助手正文/单行路标）
+    // Tier 2: 远古历史章节卡目录（连续后缀，保留 user_quotes 与 [start_seq..end_seq]）
+    // -------------------------------------------------------------------------
+    let (tier2_text, tier2_tokens) = build_tier2(&input.chapter_cards, effective_t2_budget);
+
+    // 预留至多 2 个跨层分隔符 `\n\n` (~1 tok) 以确保渲染后总 Token 不突破 total_tokens
+    let section_sep_reserve = if tier2_text.is_empty() { 1 } else { 2 };
+    let remaining_after_t2 = input
+        .budget
+        .total_tokens
+        .saturating_sub(tier1_tokens)
+        .saturating_sub(tier2_tokens)
+        .saturating_sub(section_sep_reserve);
+    let effective_t3_budget = input.budget.tier3_tokens.min(remaining_after_t2);
+
+    // -------------------------------------------------------------------------
+    // Tier 3: 近期完整抽骨纯文字对话流（连续后缀不跳孔 + 必留最后一轮用户输入 + Pin 永驻）
     // -------------------------------------------------------------------------
     let (tier3_text, tier3_tokens, chapter_compression_candidate_seqs) = build_tier3(
-        &input.messages,
+        &normalized_messages,
         input.image_ttl_turns,
-        input.budget.tier3_tokens,
+        effective_t3_budget,
         features,
     );
 
@@ -468,7 +562,7 @@ pub fn build_skeletal_tower(
         sections.push(tier3_text.clone());
     }
     let rendered_text = sections.join("\n\n");
-    let total_tokens = tier1_tokens + tier2_tokens + tier3_tokens;
+    let total_tokens = estimate_tokens(&rendered_text);
 
     SkeletalTower {
         enabled: true,
@@ -485,76 +579,127 @@ pub fn build_skeletal_tower(
     }
 }
 
-fn build_tier1(input: &SkeletalTowerInput) -> (String, u64, bool) {
-    let mut lines: Vec<String> = vec!["[L3.1 核心账本与 Pin 永驻]".to_string()];
-    let mut used = estimate_tokens(&lines[0]);
+fn build_tier1(input: &SkeletalTowerInput, normalized_messages: &[Message]) -> (String, u64, bool) {
+    let mut tracker = LineTokenTracker::default();
+    tracker.push("[L3.1 核心账本与 Pin 永驻]".to_string());
 
     // 1. 📌 所有 Pin 永驻项无条件先行写入（绝不因预算淘汰）
-    // 1. All pinned items are unconditionally preserved first (never evicted).
+    // 1. All pinned items (PinnedItem, pinned notes, pinned files, pinned messages) are never evicted.
     let mut sorted_pins = input.pinned_items.clone();
-    sorted_pins.sort_by(|a, b| a.source_seq.cmp(&b.source_seq).then_with(|| a.id.cmp(&b.id)));
+    sorted_pins.sort_by(|a, b| {
+        a.source_seq
+            .cmp(&b.source_seq)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.content.cmp(&b.content))
+    });
     for pin in &sorted_pins {
         let seq_hint = pin
             .source_seq
             .map(|s| format!(" @#{}", s))
             .unwrap_or_default();
-        let line = format!("- 📌 [PIN:{}{}] {}: {}", pin.kind, seq_hint, pin.title, pin.content);
-        used += estimate_tokens(&line);
-        lines.push(line);
+        let line = format!(
+            "- 📌 [PIN:{}{}] {}: {}",
+            normalize_newlines(&pin.kind),
+            seq_hint,
+            normalize_newlines(&pin.title),
+            normalize_newlines(&pin.content)
+        );
+        tracker.push(line);
     }
 
-    let mut pinned_notes: Vec<&LedgerNoteEntry> = input
-        .notes
-        .iter()
-        .filter(|n| n.is_pinned)
-        .collect();
-    pinned_notes.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut pinned_notes: Vec<&LedgerNoteEntry> =
+        input.notes.iter().filter(|n| n.is_pinned).collect();
+    pinned_notes.sort_by(|a, b| {
+        b.evidence_seq
+            .cmp(&a.evidence_seq)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.content.cmp(&b.content))
+    });
     for n in pinned_notes {
-        let line = format_note_line(n);
-        used += estimate_tokens(&line);
-        lines.push(line);
+        tracker.push(format_note_line(n));
     }
 
-    let mut pinned_files: Vec<&HotFileEntry> = input
-        .hot_files
-        .iter()
-        .filter(|f| f.is_pinned)
-        .collect();
-    pinned_files.sort_by(|a, b| a.path_display.cmp(&b.path_display));
+    let mut pinned_files: Vec<&HotFileEntry> =
+        input.hot_files.iter().filter(|f| f.is_pinned).collect();
+    pinned_files.sort_by(|a, b| {
+        a.path_display
+            .cmp(&b.path_display)
+            .then_with(|| a.rev_short.cmp(&b.rev_short))
+            .then_with(|| a.last_touched_seq.cmp(&b.last_touched_seq))
+    });
     for f in pinned_files {
-        let line = format!("- 📌 [FILE] {} (rev: {}, seq: #{})", f.path_display, f.rev_short, f.last_touched_seq);
-        used += estimate_tokens(&line);
-        lines.push(line);
+        tracker.push(format!(
+            "- 📌 [FILE] {} (rev: {}, seq: #{})",
+            normalize_newlines(&f.path_display),
+            f.rev_short,
+            f.last_touched_seq
+        ));
     }
 
-    let pinned_overflow = used > input.budget.tier1_tokens;
-
-    // 2. 非 Pin 核心账本摘要、活跃 <note> 与热文件在剩余预算内填充
-    // 2. Fill remaining Tier 1 budget with core summary, active notes, and hot files.
-    if !input.core_ledger_summary.trim().is_empty() {
-        let summary_line = format!("摘要: {}", input.core_ledger_summary.trim());
-        let cost = estimate_tokens(&summary_line);
-        if used + cost <= input.budget.tier1_tokens || lines.len() == 1 {
-            used += cost;
-            lines.push(summary_line);
+    // 消息级 Pin 永驻索引：保护未重复写入 pinned_items 的 Message { is_pinned: true }
+    let mut pinned_msgs: Vec<&Message> = normalized_messages
+        .iter()
+        .filter(|m| m.is_pinned)
+        .collect();
+    pinned_msgs.sort_by(|a, b| a.seq.cmp(&b.seq).then_with(|| a.id.0.cmp(&b.id.0)));
+    for m in pinned_msgs {
+        if let Some(rendered) = render_pinned_message(m) {
+            tracker.push(format!("- 📌 [MSG #{}] {}", m.seq, rendered));
         }
     }
 
+    let pinned_overflow = tracker.current_tokens() > input.budget.tier1_tokens;
+
+    // 2. 核心账本摘要：严格受 tier1_tokens 预算限制（超限按 char 边界截断）
+    // 2. Core ledger summary: strictly capped within remaining tier1_tokens via char-safe truncation.
+    let summary = normalize_newlines(input.core_ledger_summary.trim());
+    if !summary.is_empty() {
+        let full_line = format!("摘要: {}", summary);
+        if tracker.tokens_if_push(&full_line) <= input.budget.tier1_tokens {
+            tracker.push(full_line);
+        } else {
+            let remaining = input
+                .budget
+                .tier1_tokens
+                .saturating_sub(tracker.current_tokens())
+                .saturating_sub(1); // 换行分隔余量
+            let prefix_cost = estimate_tokens("摘要: ");
+            if remaining > prefix_cost {
+                let truncated = truncate_to_token_budget(&summary, remaining - prefix_cost);
+                if !truncated.is_empty() {
+                    let line = format!("摘要: {}", truncated);
+                    if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
+                        tracker.push(line);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. 非 Pin 笔记：未闭合任务（todo/active/blocked）绝对优先，其后按 evidence_seq 降序（最新优先）填充
+    // 3. Non-pinned notes: unclosed tasks (todo/active/blocked) first, then descending by evidence_seq.
     let mut active_notes: Vec<&LedgerNoteEntry> = input
         .notes
         .iter()
         .filter(|n| !n.is_pinned && n.status.as_deref() != Some("revoked"))
         .collect();
-    active_notes.sort_by(|a, b| a.evidence_seq.cmp(&b.evidence_seq).then_with(|| a.id.cmp(&b.id)));
+    active_notes.sort_by(|a, b| {
+        note_task_priority(a)
+            .cmp(&note_task_priority(b))
+            .then_with(|| b.evidence_seq.cmp(&a.evidence_seq))
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.content.cmp(&b.content))
+    });
     for n in active_notes {
         let line = format_note_line(n);
-        let cost = estimate_tokens(&line);
-        if used + cost <= input.budget.tier1_tokens {
-            used += cost;
-            lines.push(line);
+        if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
+            tracker.push(line);
         }
     }
 
+    // 4. 非 Pin 热文件工作集（按最近访问 seq 降序，全序兜底）
     let mut hot_files: Vec<&HotFileEntry> = input
         .hot_files
         .iter()
@@ -564,23 +709,98 @@ fn build_tier1(input: &SkeletalTowerInput) -> (String, u64, bool) {
         b.last_touched_seq
             .cmp(&a.last_touched_seq)
             .then_with(|| a.path_display.cmp(&b.path_display))
+            .then_with(|| a.rev_short.cmp(&b.rev_short))
     });
     for f in hot_files {
-        let line = format!("- [HOT] {} (rev: {}, seq: #{})", f.path_display, f.rev_short, f.last_touched_seq);
-        let cost = estimate_tokens(&line);
-        if used + cost <= input.budget.tier1_tokens {
-            used += cost;
-            lines.push(line);
+        let line = format!(
+            "- [HOT] {} (rev: {}, seq: #{})",
+            normalize_newlines(&f.path_display),
+            f.rev_short,
+            f.last_touched_seq
+        );
+        if tracker.tokens_if_push(&line) <= input.budget.tier1_tokens {
+            tracker.push(line);
         }
     }
 
-    let text = lines.join("\n");
-    let tokens = estimate_tokens(&text);
+    let (text, tokens) = tracker.finish();
     (text, tokens, pinned_overflow)
+}
+
+fn note_task_priority(n: &LedgerNoteEntry) -> u8 {
+    match n.status.as_deref() {
+        Some("todo" | "active" | "blocked") => 0,
+        _ => 1,
+    }
+}
+
+fn render_pinned_message(msg: &Message) -> Option<String> {
+    let mut parts = Vec::new();
+    for block in &msg.blocks {
+        match block {
+            Block::Text { text } => {
+                let t = text.trim();
+                if !t.is_empty() {
+                    parts.push(t.to_string());
+                }
+            }
+            Block::Image { blob, alt_text } => {
+                let alt = alt_text.as_deref().unwrap_or("原始图像");
+                parts.push(format!("[PIN图像 #{}: {}]", blob.rev_short, alt));
+            }
+            Block::ToolUse { name, rationale, .. } => {
+                let rat = rationale
+                    .as_deref()
+                    .map(|r| format!(" ({})", r.trim()))
+                    .unwrap_or_default();
+                parts.push(format!("[工具 {}#{}{}]", name, msg.seq, rat));
+            }
+            Block::SystemSquash { summary, .. } => {
+                if !summary.trim().is_empty() {
+                    parts.push(summary.trim().to_string());
+                }
+            }
+            Block::Reasoning { .. } | Block::ToolResult { .. } | Block::PrefetchedContext { .. } => {}
+        }
+    }
+    for n in &msg.extracted_notes {
+        parts.push(format_extracted_note(n));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join(" | "))
+    }
 }
 
 fn format_note_line(n: &LedgerNoteEntry) -> String {
     let pin_prefix = if n.is_pinned { "📌 " } else { "" };
+    let task = n
+        .task_key
+        .as_deref()
+        .map(|t| format!(" task={}", normalize_newlines(t)))
+        .unwrap_or_default();
+    let status = n
+        .status
+        .as_deref()
+        .map(|s| format!(" status={}", normalize_newlines(s)))
+        .unwrap_or_default();
+    let ev = n
+        .evidence_seq
+        .map(|e| format!(" evidence=#{}", e))
+        .unwrap_or_default();
+    format!(
+        "- {}[note:{}{}{}{}] {}",
+        pin_prefix,
+        normalize_newlines(&n.kind),
+        task,
+        status,
+        ev,
+        normalize_newlines(&n.content)
+    )
+}
+
+fn format_extracted_note(n: &NoteTag) -> String {
     let task = n
         .task_key
         .as_deref()
@@ -595,7 +815,7 @@ fn format_note_line(n: &LedgerNoteEntry) -> String {
         .evidence_seq
         .map(|e| format!(" evidence=#{}", e))
         .unwrap_or_default();
-    format!("- {}[note:{}{}{}{}] {}", pin_prefix, n.kind, task, status, ev, n.content)
+    format!("[note:{}{}{}{}] {}", n.kind, task, status, ev, n.content)
 }
 
 fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
@@ -608,29 +828,44 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
             .cmp(&b.start_seq)
             .then_with(|| a.end_seq.cmp(&b.end_seq))
             .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.title.cmp(&b.title))
+            .then_with(|| a.outcome_summary.cmp(&b.outcome_summary))
     });
 
     let header = "[L3.2 远古历史章节卡]".to_string();
-    let header_cost = estimate_tokens(&header);
-    let mut used = header_cost;
+    let (h_ascii, h_non_ascii) = count_token_chars(&header);
+    let mut ascii_acc = h_ascii;
+    let mut non_ascii_acc = h_non_ascii;
     let mut selected_rev = Vec::new();
 
-    // 从最近章节往前挑选，确保紧接 Tier 3 的连续性，再恢复时间正序。
-    // Select newest cards first within budget for continuity with Tier 3, then restore chronological order.
+    // 倒序滑动窗口遇到第一条放不下的章节卡立即 break，保证连续后缀无时间空洞。
+    // Reverse window breaks on first card exceeding budget to preserve contiguous suffix.
     for card in sorted.iter().rev() {
         let quotes = if card.user_quotes.is_empty() {
             String::new()
         } else {
-            format!(" | 用户原话: {}", card.user_quotes.join(" / "))
+            let norm_quotes: Vec<String> =
+                card.user_quotes.iter().map(|q| normalize_newlines(q)).collect();
+            format!(" | 用户原话: {}", norm_quotes.join(" / "))
         };
         let line = format!(
             "- [#{}-#{}] {}: {}{}",
-            card.start_seq, card.end_seq, card.title, card.outcome_summary, quotes
+            card.start_seq,
+            card.end_seq,
+            normalize_newlines(&card.title),
+            normalize_newlines(&card.outcome_summary),
+            quotes
         );
-        let cost = card.token_count.max(estimate_tokens(&line));
-        if used + cost <= budget_tokens {
-            used += cost;
+        let (la, lna) = count_token_chars(&line);
+        let next_tokens =
+            (ascii_acc + 1 + la).div_ceil(4) + (non_ascii_acc + lna);
+        let declared_tokens = (ascii_acc.div_ceil(4) + non_ascii_acc).saturating_add(card.token_count);
+        if next_tokens.max(declared_tokens) <= budget_tokens {
+            ascii_acc += 1 + la;
+            non_ascii_acc += lna;
             selected_rev.push(line);
+        } else {
+            break;
         }
     }
 
@@ -645,6 +880,13 @@ fn build_tier2(cards: &[ChapterCard], budget_tokens: u64) -> (String, u64) {
     (text, tokens)
 }
 
+struct RenderedTier3Msg {
+    seq: u64,
+    is_user: bool,
+    is_pinned: bool,
+    line: String,
+}
+
 fn build_tier3(
     messages: &[Message],
     image_ttl_turns: u64,
@@ -656,11 +898,16 @@ fn build_tier3(
     }
 
     let folded = fold_expired_images(messages, image_ttl_turns);
-    let mut rendered_msgs: Vec<(u64, String)> = Vec::new();
+    let mut rendered_msgs: Vec<RenderedTier3Msg> = Vec::new();
 
     for msg in &folded {
         if let Some(line) = skeletonize_message(msg, features) {
-            rendered_msgs.push((msg.seq, line));
+            rendered_msgs.push(RenderedTier3Msg {
+                seq: msg.seq,
+                is_user: msg.role == Role::User,
+                is_pinned: msg.is_pinned,
+                line,
+            });
         }
     }
 
@@ -669,35 +916,137 @@ fn build_tier3(
     }
 
     let header = "[L3.3 近期抽骨对话流]".to_string();
-    let mut used = estimate_tokens(&header);
-    let mut kept_rev: Vec<String> = Vec::new();
-    let mut kept_seqs: BTreeSet<u64> = BTreeSet::new();
+    let (h_ascii, h_non_ascii) = count_token_chars(&header);
+    if h_ascii.div_ceil(4) + h_non_ascii > budget_tokens {
+        let candidates = rendered_msgs
+            .iter()
+            .filter(|m| !m.is_pinned)
+            .map(|m| m.seq)
+            .collect();
+        return (String::new(), 0, candidates);
+    }
 
-    for (seq, line) in rendered_msgs.iter().rev() {
-        let cost = estimate_tokens(line);
-        if used + cost <= budget_tokens {
-            used += cost;
-            kept_rev.push(line.clone());
-            kept_seqs.insert(*seq);
+    let last_user_idx = rendered_msgs.iter().rposition(|m| m.is_user);
+    let mut kept_flags = vec![false; rendered_msgs.len()];
+    let mut used_ascii = h_ascii;
+    let mut used_non_ascii = h_non_ascii;
+
+    // 1. 预先统计若全部放在倒序窗口中的 Pin 项，先在倒序扫描中遇首条放不下的非 Pin 消息即 break
+    // 1. Reverse scan: break on first non-pinned message that exceeds budget (preserving contiguous suffix).
+    let mut break_at: Option<usize> = None;
+    for idx in (0..rendered_msgs.len()).rev() {
+        let item = &rendered_msgs[idx];
+        let (la, lna) = count_token_chars(&item.line);
+        let next_tokens = (used_ascii + 1 + la).div_ceil(4) + (used_non_ascii + lna);
+
+        if item.is_pinned {
+            // Pin 消息永驻：绝不淘汰、绝不触发 break
+            kept_flags[idx] = true;
+            used_ascii += 1 + la;
+            used_non_ascii += lna;
+            continue;
+        }
+
+        if next_tokens <= budget_tokens {
+            kept_flags[idx] = true;
+            used_ascii += 1 + la;
+            used_non_ascii += lna;
+        } else {
+            // 若恰好遇到最后一轮用户输入且尚未收录，按 char 边界截断保留后立即 break
+            if Some(idx) == last_user_idx {
+                let current_tokens = used_ascii.div_ceil(4) + used_non_ascii;
+                let remaining = budget_tokens.saturating_sub(current_tokens).saturating_sub(1);
+                if remaining > 0 {
+                    rendered_msgs[idx].line =
+                        truncate_to_token_budget(&rendered_msgs[idx].line, remaining);
+                } else {
+                    let fallback_budget = (budget_tokens / 2).max(1);
+                    rendered_msgs[idx].line =
+                        truncate_to_token_budget(&rendered_msgs[idx].line, fallback_budget);
+                }
+                kept_flags[idx] = true;
+            }
+            break_at = Some(idx);
+            break;
         }
     }
 
+    // 2. 确保更早位置的 is_pinned 消息也永驻保留，且若因后续助手消息先耗尽预算而未到达 last_user_idx，强制保底保留 last_user_idx
+    // 2. Ensure earlier pinned messages remain permanent AND guarantee last_user_idx is never dropped.
+    if let Some(stop_idx) = break_at {
+        for idx in (0..stop_idx).rev() {
+            if rendered_msgs[idx].is_pinned {
+                kept_flags[idx] = true;
+            }
+        }
+        if let Some(lu_idx) = last_user_idx {
+            if !kept_flags[lu_idx] {
+                // 释放后续非 Pin 助手/工具消息让出连续后缀空间或直接截断保留最后一轮用户输入
+                let mut non_pin_after: Vec<usize> = ((lu_idx + 1)..rendered_msgs.len())
+                    .filter(|&i| kept_flags[i] && !rendered_msgs[i].is_pinned)
+                    .collect();
+                non_pin_after.sort_unstable();
+                // 若即使清空非 Pin 后续消息前已超限，留一半预算给 last_user_idx 截断保留
+                let mut curr_tokens = recompute_kept_tokens(&header, &rendered_msgs, &kept_flags);
+                while curr_tokens >= budget_tokens {
+                    if let Some(evict_idx) = non_pin_after.pop() {
+                        kept_flags[evict_idx] = false;
+                        curr_tokens = recompute_kept_tokens(&header, &rendered_msgs, &kept_flags);
+                    } else {
+                        break;
+                    }
+                }
+                let remaining = budget_tokens.saturating_sub(curr_tokens).saturating_sub(1);
+                let target_budget = if remaining > 4 {
+                    remaining
+                } else {
+                    (budget_tokens / 2).max(1)
+                };
+                rendered_msgs[lu_idx].line =
+                    truncate_to_token_budget(&rendered_msgs[lu_idx].line, target_budget);
+                kept_flags[lu_idx] = true;
+            }
+        }
+    }
+
+    // 3. 按元素下标追踪淘汰候选集（修复同 seq 消息去重漏记缺陷）
     let candidate_seqs: Vec<u64> = rendered_msgs
         .iter()
-        .filter(|(seq, _)| !kept_seqs.contains(seq))
-        .map(|(seq, _)| *seq)
+        .enumerate()
+        .filter(|(idx, _)| !kept_flags[*idx])
+        .map(|(_, m)| m.seq)
         .collect();
 
-    if kept_rev.is_empty() {
+    let kept_lines: Vec<String> = rendered_msgs
+        .into_iter()
+        .enumerate()
+        .filter_map(|(idx, m)| if kept_flags[idx] { Some(m.line) } else { None })
+        .collect();
+
+    if kept_lines.is_empty() {
         return (String::new(), 0, candidate_seqs);
     }
 
-    kept_rev.reverse();
     let mut lines = vec![header];
-    lines.extend(kept_rev);
+    lines.extend(kept_lines);
     let text = lines.join("\n");
     let tokens = estimate_tokens(&text);
     (text, tokens, candidate_seqs)
+}
+
+fn recompute_kept_tokens(
+    header: &str,
+    rendered_msgs: &[RenderedTier3Msg],
+    kept_flags: &[bool],
+) -> u64 {
+    let mut tracker = LineTokenTracker::default();
+    tracker.push(header.to_string());
+    for (idx, item) in rendered_msgs.iter().enumerate() {
+        if kept_flags[idx] {
+            tracker.push(item.line.clone());
+        }
+    }
+    tracker.current_tokens()
 }
 
 fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<String> {
@@ -715,13 +1064,15 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
             // Strip machine payloads: thinking, raw tool_result, prefetched slices.
             Block::Reasoning { .. } | Block::ToolResult { .. } | Block::PrefetchedContext { .. } => {}
             Block::Text { text } => {
-                let dehydrated = if msg.role == Role::Assistant {
-                    dehydrate_long_code_blocks(text, msg.seq)
+                let normalized = normalize_newlines(text);
+                // Pin 消息永不脱水长代码块；非 Pin 助手消息按 15 行阈值脱水
+                let processed = if msg.role == Role::Assistant && !msg.is_pinned {
+                    dehydrate_long_code_blocks(&normalized, msg.seq)
                 } else {
-                    text.trim().to_string()
+                    normalized.trim().to_string()
                 };
-                if !dehydrated.is_empty() {
-                    parts.push(dehydrated);
+                if !processed.is_empty() {
+                    parts.push(processed);
                 }
             }
             Block::ToolUse { name, rationale, .. } => {
@@ -730,7 +1081,7 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
                     .as_deref()
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
-                    .map(|s| format!(" ({})", s))
+                    .map(|s| format!(" ({})", normalize_newlines(s)))
                     .unwrap_or_default();
                 parts.push(format!(
                     "[已执行 #{}: {}{} -> 查详情调 h.history({{seq:{}}})]",
@@ -743,15 +1094,34 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
                     .map(str::trim)
                     .filter(|s| !s.is_empty())
                     .unwrap_or("已归档图像");
-                parts.push(format!(
-                    "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
-                    blob.rev_short, msg.seq, summary
-                ));
+                if msg.is_pinned {
+                    parts.push(format!("[📌 保留图像 #{}: {}]", blob.rev_short, summary));
+                } else {
+                    parts.push(format!(
+                        "[图片附件 #{}: 已在第 #{} 轮识别 -> {}]",
+                        blob.rev_short, msg.seq, summary
+                    ));
+                }
             }
             Block::SystemSquash { summary, .. } => {
-                if !summary.trim().is_empty() {
-                    parts.push(summary.trim().to_string());
+                let s = normalize_newlines(summary.trim());
+                if !s.is_empty() {
+                    parts.push(s);
                 }
+            }
+        }
+    }
+
+    // 若消息已剥离正文内联标签但携带了 extracted_notes，补回抽骨骨架中的笔记结晶
+    // Restore extracted_notes into skeleton if body text no longer carries inline <note> tags.
+    if !msg.extracted_notes.is_empty() {
+        let joined = parts.join("\n");
+        for note in &msg.extracted_notes {
+            let norm_content = normalize_newlines(&note.content);
+            if !joined.contains(&format!("<note")) || !joined.contains(&norm_content) {
+                let mut cloned_note = note.clone();
+                cloned_note.content = norm_content;
+                parts.push(format_extracted_note(&cloned_note));
             }
         }
     }
@@ -759,6 +1129,13 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
     if parts.is_empty() {
         None
     } else {
-        Some(format!("[#{} {}] {}", msg.seq, role_label, parts.join("\n")))
+        let pin_tag = if msg.is_pinned { " 📌PIN" } else { "" };
+        Some(format!(
+            "[#{} {}{}] {}",
+            msg.seq,
+            role_label,
+            pin_tag,
+            parts.join("\n")
+        ))
     }
 }

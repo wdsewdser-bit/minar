@@ -11,13 +11,12 @@ use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::estimate_message_tokens;
-use crate::estimate_tokens;
 use crate::note_parser::strip_historical_thinking;
 use crate::skeletal_tower::{
-    build_skeletal_tower, fold_expired_images, SkeletalTowerInput, TowerBudget,
-    DEFAULT_IMAGE_TTL_TURNS,
+    build_skeletal_tower, effective_context_limit, fold_expired_images, SkeletalTowerInput,
+    TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
+use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
 
 /// Layer 1 推荐体积上限（SPEC 4.1：<= 1,800 Tokens）/ Layer 1 recommended budget ceiling.
 pub const LAYER1_SOFT_CAP_TOKENS: u64 = 1_800;
@@ -145,9 +144,11 @@ struct CanonicalPrefix<'a> {
 /// 四层三明治确定性拼装纯函数（SPEC 4.1 & DESIGN 5.3）。
 /// Pure deterministic 4-layer sandwich assembly function (SPEC 4.1 & DESIGN 5.3).
 pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
-    let effective_limit = input
-        .limits
-        .effective_limit(input.model_window, input.max_output_reserve);
+    let effective_limit = effective_context_limit(
+        &input.limits,
+        input.model_window,
+        input.max_output_reserve,
+    );
     let tower_budget = TowerBudget::for_effective_limit(effective_limit);
 
     let tools_schema = tool_surface(input.features.tool_surface_mode);
@@ -240,8 +241,9 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
 fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     let mut sections = Vec::new();
     sections.push("[Layer 1: 全局核提示词]".to_string());
-    if !input.core_discipline.trim().is_empty() {
-        sections.push(input.core_discipline.trim().to_string());
+    let core = normalize_newlines(input.core_discipline.trim());
+    if !core.is_empty() {
+        sections.push(core);
     }
 
     // 附带工具面摘要（按 tool_surface_mode 切换）/ Include active tool surface mode & tool names.
@@ -283,17 +285,20 @@ fn build_layer2(input: &SandwichInput) -> String {
     let mut sections = Vec::new();
     sections.push("[Layer 2: 项目静态锚点]".to_string());
 
-    if !input.project_instructions.trim().is_empty() {
-        sections.push(format!(
-            "项目规范:\n{}",
-            input.project_instructions.trim()
-        ));
+    let proj = normalize_newlines(input.project_instructions.trim());
+    if !proj.is_empty() {
+        sections.push(format!("项目规范:\n{}", proj));
     }
-    if !input.directory_tree.trim().is_empty() {
-        sections.push(format!("目录树:\n{}", input.directory_tree.trim()));
+    let tree = normalize_newlines(input.directory_tree.trim());
+    if !tree.is_empty() {
+        sections.push(format!("目录树:\n{}", tree));
     }
     if !input.mcp_skills_index.is_empty() {
-        let mut sorted = input.mcp_skills_index.clone();
+        let mut sorted: Vec<String> = input
+            .mcp_skills_index
+            .iter()
+            .map(|s| normalize_newlines(s))
+            .collect();
         sorted.sort();
         sorted.dedup();
         sections.push(format!("已挂载 MCP/Skills:\n{}", sorted.join("\n")));
@@ -307,8 +312,10 @@ fn build_layer2(input: &SandwichInput) -> String {
                 Tier::High => "high",
                 Tier::XHigh => "xhigh",
             };
-            let mut sorted_models = models.clone();
+            let mut sorted_models: Vec<String> =
+                models.iter().map(|m| normalize_newlines(m)).collect();
             sorted_models.sort();
+            sorted_models.dedup();
             tier_lines.push(format!("- {}: {}", tier_name, sorted_models.join(", ")));
         }
         sections.push(format!("可用四档模型别名:\n{}", tier_lines.join("\n")));
@@ -322,7 +329,7 @@ fn build_layer3(input: &SandwichInput, tower_budget: TowerBudget) -> Option<Stri
         return None;
     }
     if let Some(ref sealed) = input.sealed_layer3_text {
-        return Some(sealed.clone());
+        return Some(normalize_newlines(sealed));
     }
     if let Some(ref tower_input) = input.skeletal_tower {
         let mut scoped_input = tower_input.clone();
@@ -336,57 +343,86 @@ fn build_layer3(input: &SandwichInput, tower_budget: TowerBudget) -> Option<Stri
 }
 
 fn build_layer4(input: &SandwichInput) -> Vec<Message> {
-    // 1. 图片 TTL 折叠 / Fold expired images after TTL turns.
-    let after_images = fold_expired_images(&input.window_messages, input.image_ttl_turns);
+    // 0. 跨平台换行符归一化 / Normalize newlines across all input messages.
+    let normalized: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
+
+    // 1. 图片 TTL 折叠（跳过 is_pinned，清理失效 canonical_bytes_ref）/ Fold expired images.
+    let after_images = fold_expired_images(&normalized, input.image_ttl_turns);
 
     // 2. 按 enable_rationale 与 can_strip_thinking_in_window 决定是否剥离历史 thinking
     // 2. Strip historical thinking only when enabled AND backend supports in-window stripping.
     let after_thinking =
         strip_historical_thinking(&after_images, &input.features, &input.capabilities);
 
-    // 3. 按开关裁剪 PrefetchedContext 与 SystemSquash 块 / Crop blocks per feature toggles.
+    // 3. 按开关裁剪 PrefetchedContext 与 SystemSquash 块，清理失效 canonical_bytes_ref 并移除空消息
+    // 3. Crop blocks per feature toggles, invalidate stale canonical_bytes_ref, drop empty messages.
     let mut out: Vec<Message> = after_thinking
         .into_iter()
-        .map(|mut msg| {
+        .filter_map(|mut msg| {
+            let before_len = msg.blocks.len();
             msg.blocks.retain(|b| match b {
                 Block::PrefetchedContext { .. } => input.features.enable_prefetch,
                 Block::SystemSquash { .. } => input.features.enable_rewind_squash,
                 _ => true,
             });
-            msg
+            if msg.blocks.len() != before_len {
+                msg.canonical_bytes_ref = None;
+            }
+            if msg.blocks.is_empty() {
+                None
+            } else {
+                Some(msg)
+            }
         })
         .collect();
 
-    // 4. 若 enable_prefetch 开启且有本轮预取切片，挂载到最新用户消息末尾
-    // 4. Attach prefetched slices to latest user message when enable_prefetch is true.
-    if input.features.enable_prefetch && !input.prefetched_slices.is_empty() {
+    let normalized_slices: Vec<PrefetchedSlice> = input
+        .prefetched_slices
+        .iter()
+        .map(|s| {
+            let mut c = s.clone();
+            c.verbatim_lines = normalize_newlines(&c.verbatim_lines);
+            c.reason = normalize_newlines(&c.reason);
+            c
+        })
+        .collect();
+
+    // 4. 严禁原地修改已封口或非末尾的用户消息：仅当末尾为未封口 Role::User 时追加，否则追加新末尾用户消息
+    // 4. Never mutate sealed/earlier messages: attach only to trailing incomplete User message, else append.
+    if input.features.enable_prefetch && !normalized_slices.is_empty() {
         let slice_block = Block::PrefetchedContext {
-            slices: input.prefetched_slices.clone(),
+            slices: normalized_slices,
         };
-        if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == Role::User) {
-            last_user.blocks.push(slice_block);
-        } else {
-            out.push(synthetic_user_message(0, vec![slice_block]));
-        }
+        append_to_active_tail_user(&mut out, slice_block);
     }
 
-    // 5. 追加实时 [USER STEER] 插话 / Append [USER STEER] interjections.
     if !input.user_steer_notes.is_empty() {
         let steer_text = input
             .user_steer_notes
             .iter()
-            .map(|s| format!("[USER STEER] {}", s.trim()))
+            .map(|s| format!("[USER STEER] {}", normalize_newlines(s.trim())))
             .collect::<Vec<_>>()
             .join("\n");
-        let steer_block = Block::Text { text: steer_text };
-        if let Some(last_user) = out.iter_mut().rev().find(|m| m.role == Role::User) {
-            last_user.blocks.push(steer_block);
-        } else {
-            out.push(synthetic_user_message(0, vec![steer_block]));
-        }
+        append_to_active_tail_user(&mut out, Block::Text { text: steer_text });
     }
 
     out
+}
+
+fn append_to_active_tail_user(out: &mut Vec<Message>, block: Block) {
+    let can_append_in_place = out
+        .last()
+        .map(|m| m.role == Role::User && !m.complete)
+        .unwrap_or(false);
+    if can_append_in_place {
+        if let Some(last) = out.last_mut() {
+            last.blocks.push(block);
+            last.canonical_bytes_ref = None;
+        }
+    } else {
+        let next_seq = out.iter().map(|m| m.seq).max().unwrap_or(0) + 1;
+        out.push(synthetic_user_message(next_seq, vec![block]));
+    }
 }
 
 fn synthetic_user_message(seq: u64, blocks: Vec<Block>) -> Message {

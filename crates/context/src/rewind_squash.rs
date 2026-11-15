@@ -1,12 +1,16 @@
 //! 基于写前快照的事务级 Rewind-Squash 组装器（SPEC 4.4 & DESIGN 5.6）。
 //! Transaction-level Rewind-Squash assembler with readonly guard & batch preflight gate (SPEC 4.4 & DESIGN 5.6).
 
+use std::collections::BTreeSet;
+
 use harness_types::backend::{BackendCommand, RequestCapabilities, SquashStrategy};
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, Provenance, Role};
+use harness_types::events::{Block, Message, NoteTag, Provenance, Role};
 use harness_types::features::HarnessFeatures;
 use harness_types::ids::{CheckpointId, MessageId};
 use serde::{Deserialize, Serialize};
+
+use crate::{normalize_message, normalize_newlines};
 
 /// 自动标记微事务起点（is_tx_start）的探查 + 思考累计 Token 阈值（SPEC 4.4）。
 /// Cumulative exploration + thinking token threshold to auto-mark tx_start_checkpoint_id.
@@ -23,7 +27,8 @@ pub fn should_mark_tx_start(
     if current_tx_start.is_some() {
         return None;
     }
-    if exploration_output_tokens.saturating_add(thinking_tokens) <= DEFAULT_TX_START_THRESHOLD_TOKENS {
+    if exploration_output_tokens.saturating_add(thinking_tokens) <= DEFAULT_TX_START_THRESHOLD_TOKENS
+    {
         return None;
     }
     latest_sealed_checkpoint_id.cloned()
@@ -106,6 +111,12 @@ pub enum SquashOutcome {
 
 /// 组装事务级 Rewind-Squash 折叠结果（纯函数，字节确定性）。
 /// Pure, byte-deterministic Rewind-Squash assembler.
+///
+/// 边界与安全规则：
+/// 1. 仅折叠 `(effective_cut_seq, through_seq]` 区间，`seq > through_seq` 的消息原样保留；
+/// 2. 边界处严格校验 `ToolUse` / `ToolResult` `call_id` 配对，若被切断则自动前移边界至配对完整处；
+/// 3. 区间内 `is_pinned == true` 的消息与最后一轮 `Role::User` 输入必须保留；
+/// 4. 被折叠消息中的 `extracted_notes`（尤其 todo/active/blocked）完整汇入 `SystemSquash`。
 pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     if !input.features.enable_rewind_squash {
         return SquashOutcome::SkippedDisabled;
@@ -165,9 +176,116 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         SquashStrategy::NativeArrayRewind | SquashStrategy::MicroWindowRebuild => None,
     };
 
-    // 4. 确定性生成 system_squash 折叠文本（DESIGN 5.6 标准格式）
-    // 4. Deterministically format the system_squash summary.
-    let summary = format_system_squash_summary(input, preflight_skipped_timeout);
+    let normalized_msgs: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
+
+    // 4. 计算不割裂 ToolUse/ToolResult 配对的前置边界 `cut_seq`（必要时前移边界）
+    // 4. Compute pairing-safe prefix cut boundary (moving backward if ToolUse/ToolResult would split).
+    let cut_limit = compute_pairing_safe_prefix_cut(
+        &normalized_msgs,
+        input.tx_start_through_seq.min(input.through_seq),
+        input.through_seq,
+    );
+
+    let is_in_prefix = |m: &Message| -> bool {
+        match cut_limit {
+            Some(cut) => m.seq <= cut,
+            None => false,
+        }
+    };
+    let is_in_interval = |m: &Message| -> bool {
+        !is_in_prefix(m) && m.seq <= input.through_seq
+    };
+    let is_in_suffix = |m: &Message| -> bool { m.seq > input.through_seq };
+
+    // 5. 确定区间内必须保留的消息（Pin 永驻消息、最后一轮用户输入、以及与保留消息配对的工具消息）
+    // 5. Preserve pinned messages, last user message in interval, and call_id pairing partners.
+    let mut keep_flags: Vec<bool> = normalized_msgs
+        .iter()
+        .map(|m| is_in_prefix(m) || is_in_suffix(m) || m.is_pinned)
+        .collect();
+
+    if let Some(last_user_idx) = normalized_msgs
+        .iter()
+        .rposition(|m| is_in_interval(m) && m.role == Role::User)
+    {
+        keep_flags[last_user_idx] = true;
+    }
+
+    // 闭环补全任何已保留消息的 ToolUse / ToolResult 配对伙伴，避免留下孤立 call_id
+    // Fixed-point closure on call_id so no kept ToolUse or ToolResult is ever orphaned.
+    loop {
+        let mut kept_uses: BTreeSet<String> = BTreeSet::new();
+        let mut kept_results: BTreeSet<String> = BTreeSet::new();
+        for (idx, m) in normalized_msgs.iter().enumerate() {
+            if !keep_flags[idx] {
+                continue;
+            }
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { call_id, .. } => {
+                        kept_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        kept_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let unmatched: BTreeSet<String> = kept_uses
+            .symmetric_difference(&kept_results)
+            .cloned()
+            .collect();
+        if unmatched.is_empty() {
+            break;
+        }
+
+        let mut added = false;
+        for (idx, m) in normalized_msgs.iter().enumerate() {
+            if keep_flags[idx] || !is_in_interval(m) {
+                continue;
+            }
+            let carries_partner = m.blocks.iter().any(|b| match b {
+                Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
+                    unmatched.contains(&call_id.0)
+                }
+                _ => false,
+            });
+            if carries_partner {
+                keep_flags[idx] = true;
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    // 6. 汇总被折叠消息的 extracted_notes（未闭合任务 todo/active/blocked 优先）汇入 SystemSquash
+    // 6. Collect extracted_notes from squashed interval messages (unresolved tasks first) into SystemSquash.
+    let mut squashed_notes: Vec<NoteTag> = Vec::new();
+    for (idx, m) in normalized_msgs.iter().enumerate() {
+        if is_in_interval(m) && !keep_flags[idx] {
+            for note in &m.extracted_notes {
+                squashed_notes.push(note.clone());
+            }
+        }
+    }
+    squashed_notes.sort_by(|a, b| {
+        note_priority(a)
+            .cmp(&note_priority(b))
+            .then_with(|| a.evidence_seq.cmp(&b.evidence_seq))
+            .then_with(|| a.kind.cmp(&b.kind))
+            .then_with(|| a.task_key.cmp(&b.task_key))
+            .then_with(|| a.status.cmp(&b.status))
+            .then_with(|| a.content.cmp(&b.content))
+    });
+    squashed_notes.dedup();
+
+    // 7. 确定性生成 system_squash 折叠文本（DESIGN 5.6 标准格式 + 笔记结晶）
+    // 7. Deterministically format system_squash summary.
+    let summary = format_system_squash_summary(input, preflight_skipped_timeout, &squashed_notes);
     let system_squash_block = Block::SystemSquash {
         summary: summary.clone(),
         squashed_through_seq: input.through_seq,
@@ -179,38 +297,54 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
         system_squash: summary.clone(),
     };
 
-    // 5. 生成回退后的消息序列（NativeArrayRewind 直接生效，其余轨道作逻辑参考）
-    // 5. Build rewound message list up to tx_start_through_seq plus synthetic SystemSquash.
-    let mut rewound_messages: Vec<Message> = input
-        .window_messages
-        .iter()
-        .filter(|m| m.seq <= input.tx_start_through_seq)
-        .map(|m| {
-            if input.features.enable_rationale && input.capabilities.can_strip_thinking_in_window {
-                let mut cloned = m.clone();
-                cloned
-                    .blocks
-                    .retain(|b| !matches!(b, Block::Reasoning { .. }));
-                cloned
-            } else {
-                m.clone()
-            }
-        })
-        .collect();
+    // 8. 组装最终消息流：[前缀] + [区间内保留消息] + [SystemSquash] + [seq > through_seq 后续消息]
+    // 8. Assemble rewound message sequence, clearing stale canonical_bytes_ref on modified messages.
+    let mut rewound_messages: Vec<Message> = Vec::new();
+    let mut inserted_squash = false;
 
-    rewound_messages.push(Message {
+    let synth_squash = Message {
         id: MessageId(format!("squash_{}_{}", input.from_seq, input.through_seq)),
         seq: input.through_seq,
         role: Role::System,
         blocks: vec![system_squash_block.clone()],
-        extracted_notes: Vec::new(),
+        extracted_notes: squashed_notes,
         skeletal_summary: summary.clone(),
         canonical_bytes_ref: None,
         source: Provenance::CoreSynthetic,
         is_pinned: false,
         complete: true,
         native_items: Vec::new(),
-    });
+    };
+
+    for (idx, m) in normalized_msgs.into_iter().enumerate() {
+        if is_in_suffix(&m) && !inserted_squash {
+            rewound_messages.push(synth_squash.clone());
+            inserted_squash = true;
+        }
+        if !keep_flags[idx] {
+            continue;
+        }
+        let mut msg = m;
+        if !is_in_suffix(&msg)
+            && input.features.enable_rationale
+            && input.capabilities.can_strip_thinking_in_window
+            && msg.complete
+        {
+            let before_len = msg.blocks.len();
+            msg.blocks.retain(|b| !matches!(b, Block::Reasoning { .. }));
+            if msg.blocks.len() != before_len {
+                msg.canonical_bytes_ref = None;
+            }
+            if msg.blocks.is_empty() {
+                continue;
+            }
+        }
+        rewound_messages.push(msg);
+    }
+
+    if !inserted_squash {
+        rewound_messages.push(synth_squash);
+    }
 
     SquashOutcome::Executed {
         command,
@@ -221,9 +355,91 @@ pub fn assemble_rewind_squash(input: &RewindSquashInput) -> SquashOutcome {
     }
 }
 
+/// 计算不破坏 `ToolUse` / `ToolResult` 配对的前置截断 seq；返回 `None` 表示前缀需为空（全部入折叠区间配对处理）。
+/// Find largest `cut <= initial_cut` such that no ToolUse/ToolResult in `<= cut` has its partner in `(cut, through_seq]`.
+fn compute_pairing_safe_prefix_cut(
+    messages: &[Message],
+    initial_cut: u64,
+    through_seq: u64,
+) -> Option<u64> {
+    let mut cut = Some(initial_cut);
+    while let Some(c) = cut {
+        let mut prefix_uses: BTreeSet<String> = BTreeSet::new();
+        let mut prefix_results: BTreeSet<String> = BTreeSet::new();
+        for m in messages.iter().filter(|m| m.seq <= c) {
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { call_id, .. } => {
+                        prefix_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        prefix_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        let mut interval_uses: BTreeSet<String> = BTreeSet::new();
+        let mut interval_results: BTreeSet<String> = BTreeSet::new();
+        for m in messages.iter().filter(|m| m.seq > c && m.seq <= through_seq) {
+            for b in &m.blocks {
+                match b {
+                    Block::ToolUse { call_id, .. } => {
+                        interval_uses.insert(call_id.0.clone());
+                    }
+                    Block::ToolResult { call_id, .. } => {
+                        interval_results.insert(call_id.0.clone());
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 若前缀中的 ToolUse 在折叠区间有 ToolResult（或反之），则前缀边界割裂了工具配对
+        let split_ids: BTreeSet<String> = prefix_uses
+            .intersection(&interval_results)
+            .chain(prefix_results.intersection(&interval_uses))
+            .cloned()
+            .collect();
+
+        if split_ids.is_empty() {
+            return Some(c);
+        }
+
+        let earliest_bad_seq = messages
+            .iter()
+            .filter(|m| m.seq <= c)
+            .filter(|m| {
+                m.blocks.iter().any(|b| match b {
+                    Block::ToolUse { call_id, .. } | Block::ToolResult { call_id, .. } => {
+                        split_ids.contains(&call_id.0)
+                    }
+                    _ => false,
+                })
+            })
+            .map(|m| m.seq)
+            .min();
+
+        match earliest_bad_seq {
+            Some(0) | None => return None,
+            Some(seq) => cut = Some(seq - 1),
+        }
+    }
+    None
+}
+
+fn note_priority(n: &NoteTag) -> u8 {
+    match n.status.as_deref() {
+        Some("todo" | "active" | "blocked") => 0,
+        _ => 1,
+    }
+}
+
 fn format_system_squash_summary(
     input: &RewindSquashInput,
     preflight_skipped_timeout: bool,
+    squashed_notes: &[NoteTag],
 ) -> String {
     let mut lines = Vec::new();
     lines.push(format!(
@@ -231,16 +447,16 @@ fn format_system_squash_summary(
         input.from_seq, input.through_seq
     ));
 
-    let rationale_text = if input.rationales.is_empty() {
+    let norm_rationales: Vec<String> = input
+        .rationales
+        .iter()
+        .map(|r| normalize_newlines(r.trim()))
+        .filter(|r| !r.is_empty())
+        .collect();
+    let rationale_text = if norm_rationales.is_empty() {
         "无额外思考结晶".to_string()
     } else {
-        input
-            .rationales
-            .iter()
-            .map(|r| r.trim())
-            .filter(|r| !r.is_empty())
-            .collect::<Vec<_>>()
-            .join("；")
+        norm_rationales.join("；")
     };
     lines.push(format!("- 思考结晶 (Rationale): {}", rationale_text));
 
@@ -261,13 +477,30 @@ fn format_system_squash_summary(
             preflight_tag
         ));
     } else {
-        let mut sorted_diffs = input.file_diffs.clone();
+        let mut sorted_diffs: Vec<SquashedFileDiff> = input
+            .file_diffs
+            .iter()
+            .map(|d| SquashedFileDiff {
+                path: normalize_newlines(&d.path),
+                operation: normalize_newlines(&d.operation),
+                pre_rev_short: d.pre_rev_short.clone(),
+                post_rev_short: d.post_rev_short.clone(),
+                lines_added: d.lines_added,
+                lines_removed: d.lines_removed,
+                unified_diff_excerpt: normalize_newlines(&d.unified_diff_excerpt),
+            })
+            .collect();
         sorted_diffs.sort_by(|a, b| {
             a.path
                 .cmp(&b.path)
+                .then_with(|| a.operation.cmp(&b.operation))
                 .then_with(|| a.pre_rev_short.cmp(&b.pre_rev_short))
                 .then_with(|| a.post_rev_short.cmp(&b.post_rev_short))
+                .then_with(|| a.lines_added.cmp(&b.lines_added))
+                .then_with(|| a.lines_removed.cmp(&b.lines_removed))
+                .then_with(|| a.unified_diff_excerpt.cmp(&b.unified_diff_excerpt))
         });
+        sorted_diffs.dedup();
         for d in sorted_diffs {
             lines.push(format!(
                 "- 快照变更摘要 (Snapshot Diff): {} {} (+{}/-{}, pre_rev: {} -> post_rev: {}, {})",
@@ -283,6 +516,31 @@ fn format_system_squash_summary(
                 lines.push(format!("  diff: {}", d.unified_diff_excerpt.trim()));
             }
         }
+    }
+
+    for note in squashed_notes {
+        let task = note
+            .task_key
+            .as_deref()
+            .map(|t| format!(" task={}", t))
+            .unwrap_or_default();
+        let status = note
+            .status
+            .as_deref()
+            .map(|s| format!(" status={}", s))
+            .unwrap_or_default();
+        let ev = note
+            .evidence_seq
+            .map(|e| format!(" evidence=#{}", e))
+            .unwrap_or_default();
+        lines.push(format!(
+            "- 事务笔记结晶 (<note:{}{}{}{}>): {}",
+            note.kind,
+            task,
+            status,
+            ev,
+            normalize_newlines(note.content.trim())
+        ));
     }
 
     lines.join("\n")
