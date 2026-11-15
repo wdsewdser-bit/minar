@@ -6,8 +6,9 @@ use std::{
 };
 
 use harness_providers::{
-    AnthropicConfig, AnthropicProvider, ChatCompletionsConfig, ChatCompletionsDialect,
-    ChatCompletionsProvider, RequestProvider, ResponsesConfig, ResponsesProvider,
+    AgyBridge, AgyBridgeConfig, AnthropicConfig, AnthropicProvider, ChatCompletionsConfig,
+    ChatCompletionsDialect, ChatCompletionsProvider, RequestProvider, ResponsesConfig,
+    ResponsesProvider,
 };
 use harness_server::{
     replay::Dispatcher,
@@ -93,6 +94,19 @@ impl Default for AppConfig {
                     api_key_env: "DEEPSEEK_API_KEY".to_owned(),
                     models: vec!["deepseek-chat".to_owned(), "deepseek-reasoner".to_owned()],
                 },
+                ProviderConfig {
+                    id: "agy".to_owned(),
+                    kind: "agy".to_owned(),
+                    base_url: "cli://agy".to_owned(),
+                    api_key_env: String::new(),
+                    models: vec![
+                        "gemini-4-hydrogen-low".to_owned(),
+                        "gemini-4-hydrogen-medium".to_owned(),
+                        "gemini-4-hydrogen-high".to_owned(),
+                        "gemini-4-helium-high".to_owned(),
+                        "argon-4-high".to_owned(),
+                    ],
+                },
             ],
             tiers: TierConfigMap {
                 low: TierBindingConfig {
@@ -162,10 +176,27 @@ impl AppConfig {
     /// Build ProviderRegistry by reading API keys from env vars; missing keys do not panic.
     pub fn build_registry(&self, dispatcher: Dispatcher) -> Arc<ProviderRegistry> {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
+        let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig::default()));
+        registry.set_agy_bridge(agy_bridge);
         for p in &self.providers {
-            let key = std::env::var(&p.api_key_env)
-                .ok()
-                .filter(|v| !v.trim().is_empty());
+            if p.kind == "agy" {
+                registry.register(ProviderEntry {
+                    id: p.id.clone(),
+                    kind: p.kind.clone(),
+                    base_url: p.base_url.clone(),
+                    models: p.models.clone(),
+                    has_key: true,
+                    provider: None,
+                });
+                continue;
+            }
+            let key = if p.api_key_env.trim().is_empty() {
+                None
+            } else {
+                std::env::var(&p.api_key_env)
+                    .ok()
+                    .filter(|v| !v.trim().is_empty())
+            };
             let has_key = key.is_some();
             let provider: Option<Arc<dyn RequestProvider>> = key.as_ref().and_then(|api_key| {
                 match p.kind.as_str() {

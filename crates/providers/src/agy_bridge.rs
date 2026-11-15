@@ -1,0 +1,1944 @@
+//! AGY official CLI bridge (`agy-bridge`), agent.md lifecycle, dual-bucket quota, and Steer/Cancel (W14).
+//!
+//! 只走官方 `agy` CLI（stdin/stdout stream-json），不使用 `agy acp`，不抓包/反代。
+
+use std::collections::{HashMap, HashSet};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::process::{Child, Command, Stdio};
+use std::sync::{Arc, Mutex};
+use std::task::{Context, Poll};
+use std::time::Duration;
+
+use futures_core::Stream;
+use harness_types::{
+    BackendAck, BackendCommand, BackendEvent, CallId, ModelEvent, OpenSession, OpenedBackend,
+    ProviderError, ProviderId, QuotaBucketId, RequestCapabilities, ThinkingLevel, TokenUsage,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, Notify, Semaphore};
+use tokio_util::sync::CancellationToken;
+
+use crate::{resolve_quota_bucket, BackendControl, BackendStream, BoxFuture, SessionBackendFactory};
+
+/// 默认并发回合上限 / Default max concurrent agy turn processes.
+pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
+/// 工具步活跃时 Steer/Cancel 的默认宽限期 / Default grace period while a tool step is ACTIVE.
+pub const DEFAULT_TOOL_GRACE_PERIOD: Duration = Duration::from_secs(10);
+/// 暴露给 agy 的 harness MCP 服务器名 / Registered MCP server name for harness.
+pub const HARNESS_MCP_SERVER_NAME: &str = "harness";
+/// 经 MCP 暴露并逐项在 --settings 中放行的经典工具名 / Classic tools exposed via harness MCP.
+pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash"];
+/// 退出码 0 缺失结构时附带的原始输出最大样本字节数 / Max raw stdout sample bytes for SCHEMA_DRIFT.
+const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
+
+/// AGY 桥接配置 / Configuration for `AgyBridge`.
+#[derive(Clone, Debug)]
+pub struct AgyBridgeConfig {
+    pub agy_bin: Option<PathBuf>,
+    pub agents_dir: Option<PathBuf>,
+    pub brain_dir: Option<PathBuf>,
+    pub mcp_config_path: Option<PathBuf>,
+    pub mcp_server_script: Option<PathBuf>,
+    pub max_concurrent_turns: usize,
+    pub tool_grace_period: Duration,
+    pub rate_limit_max_retries: usize,
+    pub rate_limit_initial_backoff: Duration,
+    pub auto_register_mcp: bool,
+    pub extra_allow_rules: Vec<String>,
+}
+
+impl Default for AgyBridgeConfig {
+    fn default() -> Self {
+        Self {
+            agy_bin: None,
+            agents_dir: default_agents_dir(),
+            brain_dir: default_brain_dir(),
+            mcp_config_path: default_mcp_config_path(),
+            mcp_server_script: default_mcp_server_script(),
+            max_concurrent_turns: DEFAULT_AGY_MAX_CONCURRENT_TURNS,
+            tool_grace_period: DEFAULT_TOOL_GRACE_PERIOD,
+            rate_limit_max_retries: 2,
+            rate_limit_initial_backoff: Duration::from_millis(500),
+            auto_register_mcp: true,
+            extra_allow_rules: Vec::new(),
+        }
+    }
+}
+
+/// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token passed to `agy`.
+#[derive(Clone)]
+pub struct AgyMcpSessionEnv {
+    pub endpoint: String,
+    pub token: String,
+    /// 可选工具取消句柄：仅在真正强杀进程树时取消（宽限期内保持不取消）。
+    pub tool_cancel: Option<CancellationToken>,
+    /// 回调更新当前活跃工具取消令牌（每次回合更新）。
+    pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
+}
+
+impl std::fmt::Debug for AgyMcpSessionEnv {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AgyMcpSessionEnv")
+            .field("endpoint", &self.endpoint)
+            .field("has_token", &(!self.token.is_empty()))
+            .finish()
+    }
+}
+
+/// `agy --print=/usage` 单个时间窗配额 / Single quota window from `agy /usage`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub id: String,
+    pub name: String,
+    pub window: String,
+    pub remaining_fraction: f64,
+    pub reset_time: String,
+}
+
+/// AGY 配额桶（`agy:gemini` 或 `agy:argon`）/ Dual-bucket quota entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgyBucketQuota {
+    pub bucket_id: QuotaBucketId,
+    pub five_hour: Option<QuotaWindow>,
+    pub weekly: Option<QuotaWindow>,
+}
+
+impl AgyBucketQuota {
+    pub fn is_exhausted(&self) -> bool {
+        let fh_zero = self
+            .five_hour
+            .as_ref()
+            .is_some_and(|w| w.remaining_fraction <= 0.0);
+        let wk_zero = self
+            .weekly
+            .as_ref()
+            .is_some_and(|w| w.remaining_fraction <= 0.0);
+        fh_zero || wk_zero
+    }
+
+    pub fn earliest_reset_time(&self) -> Option<&str> {
+        let fh_zero = self
+            .five_hour
+            .as_ref()
+            .filter(|w| w.remaining_fraction <= 0.0)
+            .map(|w| w.reset_time.as_str());
+        let wk_zero = self
+            .weekly
+            .as_ref()
+            .filter(|w| w.remaining_fraction <= 0.0)
+            .map(|w| w.reset_time.as_str());
+        fh_zero
+            .or(wk_zero)
+            .or_else(|| self.five_hour.as_ref().map(|w| w.reset_time.as_str()))
+            .or_else(|| self.weekly.as_ref().map(|w| w.reset_time.as_str()))
+    }
+}
+
+/// `agy --print=/usage --output-format json` 完整快照 / Parsed AGY dual-bucket usage snapshot.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct AgyQuotaSnapshot {
+    pub gemini: AgyBucketQuota,
+    pub argon: AgyBucketQuota,
+    pub raw_groups: Value,
+}
+
+impl AgyQuotaSnapshot {
+    pub fn bucket_for_model(&self, model_id: &str) -> &AgyBucketQuota {
+        let resolved = bucket_for_model(model_id);
+        if resolved.as_str() == "agy:argon" {
+            &self.argon
+        } else {
+            &self.gemini
+        }
+    }
+}
+
+/// 根据模型名解析配额桶（`4a`/`argon` -> `agy:argon`，其余 -> `agy:gemini`）。
+pub fn bucket_for_model(model_id: &str) -> QuotaBucketId {
+    resolve_quota_bucket(&ProviderId::new("agy"), model_id, None, None)
+}
+
+fn user_home_dir() -> Option<PathBuf> {
+    std::env::var_os("USERPROFILE")
+        .or_else(|| std::env::var_os("HOME"))
+        .map(PathBuf::from)
+}
+
+pub fn default_agents_dir() -> Option<PathBuf> {
+    user_home_dir().map(|h| h.join(".gemini").join("config").join("agents"))
+}
+
+pub fn default_brain_dir() -> Option<PathBuf> {
+    user_home_dir().map(|h| h.join(".gemini").join("antigravity-cli").join("brain"))
+}
+
+pub fn default_mcp_config_path() -> Option<PathBuf> {
+    user_home_dir().map(|h| h.join(".gemini").join("config").join("mcp_config.json"))
+}
+
+pub fn default_mcp_server_script() -> Option<PathBuf> {
+    let candidates = [
+        PathBuf::from("bridge/mcp/harness-tools.mjs"),
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/mcp/harness-tools.mjs"),
+    ];
+    for c in candidates {
+        if c.is_file() {
+            return Some(std::fs::canonicalize(&c).unwrap_or(c));
+        }
+    }
+    None
+}
+
+/// 解析官方 `agy` 可执行文件位置 / Resolve `agy` binary path.
+pub fn resolve_agy_bin(configured: Option<&Path>) -> PathBuf {
+    if let Some(p) = configured {
+        return p.to_path_buf();
+    }
+    if let Ok(env_bin) = std::env::var("HARNESS_AGY_BIN") {
+        let trimmed = env_bin.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
+    }
+    #[cfg(windows)]
+    if let Some(local) = std::env::var_os("LOCALAPPDATA") {
+        let candidate = PathBuf::from(local).join("agy").join("bin").join("agy.exe");
+        if candidate.is_file() {
+            return candidate;
+        }
+    }
+    PathBuf::from("agy")
+}
+
+/// 会话专用 agent 目录名（`harness-<session_id>`）/ Safe session agent name.
+pub fn agent_name_for_session(session_id: &str) -> String {
+    let sanitized: String = session_id
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    let trimmed = sanitized.trim_matches('_');
+    if trimmed.is_empty() {
+        "harness-session".to_owned()
+    } else {
+        format!("harness-{trimmed}")
+    }
+}
+
+/// 生成精简 `agent.md`（frontmatter 含 `excludeDefaultComponents: true`，绝不写 tools 白名单与 mcpServers）。
+pub fn build_agent_markdown(
+    agent_name: &str,
+    system_layers: &[String],
+    workspace_root: &str,
+) -> String {
+    let mut out = String::new();
+    out.push_str("---\n");
+    out.push_str(&format!("name: {agent_name}\n"));
+    out.push_str("description: Harness session execution agent (auto-generated)\n");
+    out.push_str("mainAgent: true\n");
+    out.push_str("excludeDefaultComponents: true\n");
+    out.push_str("---\n\n");
+
+    out.push_str(&format!("Working directory (workspace_root): {workspace_root}\n\n"));
+
+    out.push_str("## Harness MCP Tools (call_mcp_tool)\n");
+    out.push_str("You do NOT have built-in file or command execution tools. To inspect or modify files or run commands, you MUST use `call_mcp_tool` with:\n");
+    out.push_str("- `ServerName`: `\"harness\"`\n");
+    out.push_str("- `ToolName`: one of `read`, `write`, `edit`, `glob`, `grep`, `bash`\n");
+    out.push_str("- `Arguments`: JSON object matching the tool schema below:\n");
+    out.push_str("  - `read`: `{\"path\": string, \"start\"?: integer, \"end\"?: integer, \"outline_only\"?: boolean, \"rationale\"?: string}`\n");
+    out.push_str("  - `write`: `{\"path\": string, \"content\": string, \"expected_rev\"?: string, \"force\"?: boolean, \"rationale\"?: string}`\n");
+    out.push_str("  - `edit`: `{\"path\": string, \"edits\": [{\"start\": integer, \"end\": integer, \"old_anchor\": string, \"new_text\": string}], \"expected_rev\": string, \"rationale\"?: string}`\n");
+    out.push_str("  - `glob`: `{\"pattern\": string, \"path\"?: string, \"max_files\"?: integer, \"rationale\"?: string}`\n");
+    out.push_str("  - `grep`: `{\"pattern\": string, \"path\"?: string, \"glob\"?: string, \"context_lines\"?: integer, \"max_matches\"?: integer, \"rationale\"?: string}`\n");
+    out.push_str("  - `bash`: `{\"cmd\": string, \"cwd\"?: string, \"timeout_ms\"?: integer, \"rationale\"?: string}`\n");
+    out.push_str("All relative paths resolve inside `workspace_root`; paths outside `workspace_root` are rejected.\n");
+
+    for layer in system_layers {
+        let trimmed = layer.trim();
+        if !trimmed.is_empty() {
+            out.push('\n');
+            out.push_str(trimmed);
+            out.push('\n');
+        }
+    }
+    out
+}
+
+/// 写入会话专用 `<agents_dir>/harness-<session_id>/agent.md`。
+pub fn write_session_agent(
+    agents_dir: &Path,
+    session_id: &str,
+    content: &str,
+) -> Result<PathBuf, ProviderError> {
+    let agent_name = agent_name_for_session(session_id);
+    let dir = agents_dir.join(&agent_name);
+    std::fs::create_dir_all(&dir).map_err(|e| ProviderError::Transport {
+        message: format!("failed to create agent dir {}: {e}", dir.display()),
+        retryable: false,
+    })?;
+    let file = dir.join("agent.md");
+    std::fs::write(&file, content).map_err(|e| ProviderError::Transport {
+        message: format!("failed to write {}: {e}", file.display()),
+        retryable: false,
+    })?;
+    Ok(file)
+}
+
+/// 删除会话专用 `<agents_dir>/harness-<session_id>` 目录。
+pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Result<()> {
+    let dir = agents_dir.join(agent_name_for_session(session_id));
+    if dir.exists() {
+        std::fs::remove_dir_all(dir)?;
+    }
+    Ok(())
+}
+
+/// 守护进程启动清理：仅删除 `harness-*` 前缀目录，绝不触碰 `cc-delegate-*` 等其他目录。
+pub fn cleanup_stale_harness_agents(agents_dir: &Path) -> std::io::Result<usize> {
+    if !agents_dir.exists() {
+        return Ok(0);
+    }
+    let mut removed = 0usize;
+    for entry in std::fs::read_dir(agents_dir)? {
+        let entry = entry?;
+        let file_name = entry.file_name();
+        let Some(name) = file_name.to_str() else {
+            continue;
+        };
+        if !name.starts_with("harness-") {
+            continue;
+        }
+        let ft = entry.file_type()?;
+        if ft.is_dir() {
+            std::fs::remove_dir_all(entry.path())?;
+            removed += 1;
+        }
+    }
+    Ok(removed)
+}
+
+fn normalize_path_for_compare(p: &Path) -> String {
+    let mut s = p.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = s.strip_prefix("//?/") {
+        s = stripped.to_owned();
+    }
+    #[cfg(windows)]
+    {
+        s = s.to_ascii_lowercase();
+    }
+    s
+}
+
+/// 检查 `~/.gemini/config/mcp_config.json` 是否缺失或需要更新 `harness` MCP 注册。
+pub fn check_mcp_config_needs_registration(mcp_config_path: &Path, script_path: &Path) -> bool {
+    let Ok(raw) = std::fs::read_to_string(mcp_config_path) else {
+        return true;
+    };
+    let Ok(cfg) = serde_json::from_str::<Value>(&raw) else {
+        return true;
+    };
+    let Some(entry) = cfg.get("mcpServers").and_then(|s| s.get(HARNESS_MCP_SERVER_NAME)) else {
+        return true;
+    };
+    if entry.get("disabled").and_then(Value::as_bool) == Some(true) {
+        return true;
+    }
+    if entry.get("command").and_then(Value::as_str) != Some("node") {
+        return true;
+    }
+    let Some(first_arg) = entry
+        .get("args")
+        .and_then(Value::as_array)
+        .and_then(|a| a.first())
+        .and_then(Value::as_str)
+    else {
+        return true;
+    };
+    normalize_path_for_compare(Path::new(first_arg)) != normalize_path_for_compare(script_path)
+}
+
+/// 确保全局 MCP 配置已注册 `harness`，仅在缺失或路径变化时调用注册回调（不动其他服务器）。
+pub fn ensure_harness_mcp_registered_with<F>(
+    mcp_config_path: &Path,
+    script_path: &Path,
+    register_fn: F,
+) -> Result<bool, ProviderError>
+where
+    F: FnOnce(&str) -> Result<(), ProviderError>,
+{
+    if !check_mcp_config_needs_registration(mcp_config_path, script_path) {
+        return Ok(false);
+    }
+    let abs = std::fs::canonicalize(script_path).unwrap_or_else(|_| script_path.to_path_buf());
+    let mut formatted = abs.to_string_lossy().replace('\\', "/");
+    if let Some(stripped) = formatted.strip_prefix("//?/") {
+        formatted = stripped.to_owned();
+    }
+    register_fn(&formatted)?;
+    Ok(true)
+}
+
+/// 生成每回合 `--settings` JSON：逐个放行 `mcp(harness/<tool>)`，绝不用 `--dangerously-skip-permissions`。
+pub fn build_turn_settings_json(extra_allow_rules: &[String]) -> String {
+    let mut allow: Vec<String> = HARNESS_MCP_TOOLS
+        .iter()
+        .map(|t| format!("mcp({HARNESS_MCP_SERVER_NAME}/{t})"))
+        .collect();
+    for rule in extra_allow_rules {
+        if !allow.iter().any(|existing| existing == rule) {
+            allow.push(rule.clone());
+        }
+    }
+    json!({
+        "permissions": {
+            "allow": allow
+        }
+    })
+    .to_string()
+}
+
+/// 构造单回合 `agy` CLI 参数（必须显式 `--model`，`--print=` 必须空值）。
+pub fn build_turn_argv(
+    model_id: &str,
+    agent_name: &str,
+    conversation_id: Option<&str>,
+    settings_json: &str,
+) -> Result<Vec<String>, ProviderError> {
+    if model_id.trim().is_empty() {
+        return Err(ProviderError::Protocol {
+            message: "agy-bridge requires explicit --model to avoid Argon default".to_owned(),
+        });
+    }
+    let mut args = vec![
+        "--print=".to_owned(),
+        "--input-format".to_owned(),
+        "stream-json".to_owned(),
+        "--output-format".to_owned(),
+        "stream-json".to_owned(),
+        "--model".to_owned(),
+        model_id.to_owned(),
+        "--agent".to_owned(),
+        agent_name.to_owned(),
+    ];
+    if let Some(conv) = conversation_id.filter(|s| !s.trim().is_empty()) {
+        args.push("--conversation".to_owned());
+        args.push(conv.to_owned());
+    }
+    args.push("--settings".to_owned());
+    args.push(settings_json.to_owned());
+    Ok(args)
+}
+
+/// 编码经 stdin 发送的一行 user 事件 / Encode single-line NDJSON user prompt for stdin.
+pub fn encode_stdin_user_message(prompt: &str) -> String {
+    let mut line = serde_json::to_string(&json!({
+        "event": "user",
+        "message": { "content": prompt }
+    }))
+    .unwrap_or_else(|_| "{\"event\":\"user\",\"message\":{\"content\":\"\"}}".to_owned());
+    line.push('\n');
+    line
+}
+
+/// 被中断后的续接前缀 / Prefix prepended on the resumed turn after user interruption.
+pub fn format_interrupted_resume_prefix(
+    last_active_tool: Option<&str>,
+    new_prompt: &str,
+) -> String {
+    let tool = last_active_tool
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("无");
+    format!(
+        "上一回合被用户中断，最后活跃工具为 {tool}，不要盲目重跑非幂等命令。\n\n{new_prompt}"
+    )
+}
+
+/// 解析 `agy --print=/usage --output-format json` 输出为 `agy:gemini` 与 `agy:argon` 双桶。
+pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError> {
+    let v: Value = serde_json::from_str(raw.trim()).map_err(|e| ProviderError::Protocol {
+        message: format!("failed to parse agy /usage json: {e}"),
+    })?;
+    let cmd_name = v
+        .get("command")
+        .and_then(|c| c.get("name"))
+        .and_then(Value::as_str);
+    if cmd_name != Some("usage") {
+        return Err(ProviderError::Protocol {
+            message: format!("unexpected /usage command response: {cmd_name:?}"),
+        });
+    }
+    let groups = v
+        .get("command")
+        .and_then(|c| c.get("data"))
+        .and_then(|d| d.get("groups"))
+        .and_then(Value::as_array)
+        .ok_or_else(|| ProviderError::Protocol {
+            message: "agy /usage output missing command.data.groups".to_owned(),
+        })?;
+
+    let mut gemini = AgyBucketQuota {
+        bucket_id: QuotaBucketId::new("agy:gemini"),
+        five_hour: None,
+        weekly: None,
+    };
+    let mut argon = AgyBucketQuota {
+        bucket_id: QuotaBucketId::new("agy:argon"),
+        five_hour: None,
+        weekly: None,
+    };
+
+    for group in groups {
+        let gname = group.get("name").and_then(Value::as_str).unwrap_or("");
+        let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
+            continue;
+        };
+        for b in buckets {
+            let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+            let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+            let window = b.get("window").and_then(Value::as_str).unwrap_or("").to_owned();
+            let remaining_fraction = b
+                .get("remaining_fraction")
+                .and_then(Value::as_f64)
+                .unwrap_or(0.0);
+            let reset_time = b
+                .get("reset_time")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_owned();
+            let qw = QuotaWindow {
+                id: id.clone(),
+                name,
+                window: window.clone(),
+                remaining_fraction,
+                reset_time,
+            };
+
+            if gname.eq_ignore_ascii_case("Gemini Models")
+                || id.starts_with("gemini-5h")
+                || id == "gemini-weekly"
+            {
+                if window == "5h" || id.contains("5h") {
+                    gemini.five_hour = Some(qw);
+                } else if window == "weekly" || id.contains("weekly") {
+                    gemini.weekly = Some(qw);
+                }
+            } else if gname.to_ascii_lowercase().contains("argon") || id.contains("argon") {
+                if window == "5h" || id.contains("5h") {
+                    argon.five_hour = Some(qw);
+                } else {
+                    argon.weekly = Some(qw);
+                }
+            }
+        }
+    }
+
+    Ok(AgyQuotaSnapshot {
+        gemini,
+        argon,
+        raw_groups: Value::Array(groups.clone()),
+    })
+}
+
+/// Best-effort 只读尾随 `transcript_full.jsonl` 中的思考正文（不写文件、不阻塞）。
+pub fn read_new_thinking_from_transcript(
+    brain_dir: &Path,
+    conv_id: &str,
+    seen_steps: &mut HashSet<u64>,
+) -> Vec<String> {
+    if conv_id.trim().is_empty() {
+        return Vec::new();
+    }
+    let path = brain_dir
+        .join(conv_id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript_full.jsonl");
+    let Ok(file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+        return Vec::new();
+    };
+    let reader = BufReader::new(file);
+    let mut out = Vec::new();
+    for line in reader.lines().map_while(Result::ok) {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            continue;
+        };
+        let step_idx = v
+            .get("step_index")
+            .and_then(Value::as_u64)
+            .unwrap_or(u64::MAX);
+        if step_idx != u64::MAX && seen_steps.contains(&step_idx) {
+            continue;
+        }
+        let thinking = v
+            .get("thinking")
+            .or_else(|| v.get("thought"))
+            .or_else(|| v.get("thinking_text"))
+            .or_else(|| v.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(text) = thinking {
+            if step_idx != u64::MAX {
+                seen_steps.insert(step_idx);
+            }
+            out.push(text.to_owned());
+        }
+    }
+    out
+}
+
+/// 将 `call_mcp_tool`（或直接内置名）还原为 harness 工具名与参数。
+pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) {
+    if raw_name == "call_mcp_tool" {
+        let server = params
+            .get("ServerName")
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let tool = params
+            .get("ToolName")
+            .and_then(Value::as_str)
+            .unwrap_or("call_mcp_tool");
+        let args = params
+            .get("Arguments")
+            .cloned()
+            .unwrap_or_else(|| json!({}));
+        if server == HARNESS_MCP_SERVER_NAME || server.is_empty() {
+            (tool.to_owned(), args)
+        } else {
+            (format!("{server}/{tool}"), args)
+        }
+    } else if let Some(rest) = raw_name.strip_prefix("mcp_harness_") {
+        (rest.to_owned(), params.clone())
+    } else {
+        (raw_name.to_owned(), params.clone())
+    }
+}
+
+fn is_rate_limit_text(s: &str) -> bool {
+    let lower = s.to_ascii_lowercase();
+    lower.contains("resource_exhausted")
+        || lower.contains("429")
+        || lower.contains("rate limit")
+        || lower.contains("rate_limit")
+        || lower.contains("quota exceeded")
+}
+
+fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> String {
+    if s.len() <= max_bytes {
+        return s.to_owned();
+    }
+    let mut end = max_bytes;
+    while end > 0 && !s.is_char_boundary(end) {
+        end -= 1;
+    }
+    s[..end].to_owned()
+}
+
+/// 无状态/流式 `agy` `stream-json` 解析器 / Stateful parser for `agy` stream-json output lines.
+pub struct AgyStreamParser {
+    model_id: String,
+    agy_version: String,
+    brain_dir: Option<PathBuf>,
+    pub conversation_id: Option<String>,
+    pub saw_init: bool,
+    pub saw_result: bool,
+    emitted_conv_checkpoint: bool,
+    emitted_text_any: bool,
+    emitted_usage_any: bool,
+    pub active_tool: Option<String>,
+    pub last_active_tool: Option<String>,
+    pub last_tool_command: Option<String>,
+    pub denied_actions: Vec<Value>,
+    pub rate_limited_message: Option<String>,
+    seen_thinking_steps: HashSet<u64>,
+    raw_sample: String,
+}
+
+impl AgyStreamParser {
+    pub fn new(
+        model_id: impl Into<String>,
+        agy_version: impl Into<String>,
+        brain_dir: Option<PathBuf>,
+    ) -> Self {
+        Self {
+            model_id: model_id.into(),
+            agy_version: agy_version.into(),
+            brain_dir,
+            conversation_id: None,
+            saw_init: false,
+            saw_result: false,
+            emitted_conv_checkpoint: false,
+            emitted_text_any: false,
+            emitted_usage_any: false,
+            active_tool: None,
+            last_active_tool: None,
+            last_tool_command: None,
+            denied_actions: Vec::new(),
+            rate_limited_message: None,
+            seen_thinking_steps: HashSet::new(),
+            raw_sample: String::new(),
+        }
+    }
+
+    fn append_raw_sample(&mut self, line: &str) {
+        if self.raw_sample.len() >= SCHEMA_DRIFT_SAMPLE_MAX_BYTES {
+            return;
+        }
+        let rem = SCHEMA_DRIFT_SAMPLE_MAX_BYTES - self.raw_sample.len();
+        if line.len() < rem {
+            self.raw_sample.push_str(line);
+            self.raw_sample.push('\n');
+        } else {
+            self.raw_sample.push_str(&truncate_utf8_bytes(line, rem));
+        }
+    }
+
+    fn maybe_capture_conv(
+        &mut self,
+        conv: Option<&str>,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        let Some(c) = conv.map(str::trim).filter(|s| !s.is_empty()) else {
+            return;
+        };
+        if self.conversation_id.is_none() {
+            self.conversation_id = Some(c.to_owned());
+        }
+        if !self.emitted_conv_checkpoint {
+            self.emitted_conv_checkpoint = true;
+            out.push(Ok(BackendEvent::CheckpointCaptured {
+                backend_checkpoint_ref: c.to_owned(),
+            }));
+        }
+    }
+
+    fn map_usage(&self, u: &Value) -> TokenUsage {
+        let input_tokens = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output_tokens = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cache_read_tokens = u.get("cache_read_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let thinking_tokens = u.get("thinking_tokens").and_then(Value::as_u64);
+        TokenUsage {
+            input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens: 0,
+            reasoning_tokens: thinking_tokens,
+            cache_write_known: false,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
+            quota_bucket_id: Some(bucket_for_model(&self.model_id)),
+        }
+    }
+
+    /// 喂入一行 JSONL，返回映射出的 `BackendEvent` 列表。
+    pub fn feed_line(&mut self, line: &str) -> Vec<Result<BackendEvent, ProviderError>> {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            return Vec::new();
+        }
+        self.append_raw_sample(trimmed);
+
+        let Ok(v) = serde_json::from_str::<Value>(trimmed) else {
+            return Vec::new();
+        };
+        let Some(event_name) = v.get("event").and_then(Value::as_str) else {
+            return Vec::new();
+        };
+
+        let mut out = Vec::new();
+        match event_name {
+            "init" => {
+                self.saw_init = true;
+                self.maybe_capture_conv(v.get("conversation_id").and_then(Value::as_str), &mut out);
+            }
+            "step_update" => {
+                let Some(su) = v.get("step_update") else {
+                    return out;
+                };
+                self.maybe_capture_conv(su.get("conversation_id").and_then(Value::as_str), &mut out);
+                let step_type = su.get("step_type").and_then(Value::as_str).unwrap_or("");
+                let state = su.get("state").and_then(Value::as_str).unwrap_or("");
+                let step_index = su.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+
+                match step_type {
+                    "agent_response" => {
+                        if (state == "ACTIVE" || state == "DONE")
+                            && su
+                                .get("text_delta")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        {
+                            let delta = su["text_delta"].as_str().unwrap_or("").to_owned();
+                            self.emitted_text_any = true;
+                            out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta { text: delta })));
+                        }
+                        if state == "DONE" {
+                            if let (Some(bdir), Some(cid)) =
+                                (self.brain_dir.as_deref(), self.conversation_id.as_deref())
+                            {
+                                for t in read_new_thinking_from_transcript(
+                                    bdir,
+                                    cid,
+                                    &mut self.seen_thinking_steps,
+                                ) {
+                                    out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta {
+                                        text: t,
+                                    })));
+                                }
+                            }
+                            if let Some(u) = su.get("usage") {
+                                self.emitted_usage_any = true;
+                                out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
+                                    usage: self.map_usage(u),
+                                })));
+                            }
+                        }
+                    }
+                    "tool" => {
+                        let conv_prefix = self.conversation_id.as_deref().unwrap_or("unknown");
+                        let call_id = CallId::new(format!("{conv_prefix}:{step_index}"));
+                        let info = su.get("tool_info").unwrap_or(&Value::Null);
+                        let raw_tool = su
+                            .get("tool_name")
+                            .and_then(Value::as_str)
+                            .or_else(|| info.get("name").and_then(Value::as_str))
+                            .unwrap_or("tool");
+                        let params = info.get("parameters").unwrap_or(&Value::Null);
+                        if let Some(cmd_line) = params.get("CommandLine").and_then(Value::as_str) {
+                            self.last_tool_command = Some(cmd_line.to_owned());
+                        }
+                        let (restored_name, restored_input) = restore_mcp_tool_call(raw_tool, params);
+
+                        if state == "ACTIVE" {
+                            self.active_tool = Some(restored_name.clone());
+                            self.last_active_tool = Some(restored_name.clone());
+                            out.push(Ok(BackendEvent::Model(ModelEvent::ToolCall {
+                                call_id,
+                                name: restored_name,
+                                input: restored_input,
+                            })));
+                        } else if state == "DONE" || state == "ERROR" {
+                            self.active_tool = None;
+                            if state == "ERROR" {
+                                if let Some(msg) = info
+                                    .get("error")
+                                    .and_then(|e| e.get("message"))
+                                    .and_then(Value::as_str)
+                                {
+                                    if is_rate_limit_text(msg) {
+                                        self.rate_limited_message = Some(msg.to_owned());
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            "result" => {
+                self.saw_result = true;
+                let Some(res) = v.get("result") else {
+                    return out;
+                };
+                self.maybe_capture_conv(res.get("conversation_id").and_then(Value::as_str), &mut out);
+
+                let denied = res
+                    .get("denied_actions")
+                    .and_then(Value::as_array)
+                    .cloned()
+                    .unwrap_or_default();
+                if !denied.is_empty() {
+                    self.denied_actions = denied.clone();
+                    let summary: Vec<String> = denied
+                        .iter()
+                        .map(|d| {
+                            let act = d.get("action").and_then(Value::as_str).unwrap_or("unknown");
+                            let disp = d
+                                .get("display_name")
+                                .and_then(Value::as_str)
+                                .unwrap_or(act);
+                            format!("{act}({disp})")
+                        })
+                        .collect();
+                    let cmd_hint = self
+                        .last_tool_command
+                        .as_deref()
+                        .map(|c| format!("; command={c}"))
+                        .unwrap_or_default();
+                    out.push(Ok(BackendEvent::Warning {
+                        message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
+                    }));
+                    if !self.emitted_usage_any {
+                        if let Some(u) = res.get("usage") {
+                            self.emitted_usage_any = true;
+                            out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
+                                usage: self.map_usage(u),
+                            })));
+                        }
+                    }
+                    out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
+                        finish_reason: "denied".to_owned(),
+                        native_finish_reason: Some("denied_actions".to_owned()),
+                    })));
+                    return out;
+                }
+
+                let status = res.get("status").and_then(Value::as_str).unwrap_or("");
+                if status != "SUCCESS" {
+                    let err_msg = res
+                        .get("error")
+                        .and_then(Value::as_str)
+                        .or_else(|| res.get("response").and_then(Value::as_str))
+                        .unwrap_or(status)
+                        .to_owned();
+                    if is_rate_limit_text(&err_msg) {
+                        self.rate_limited_message = Some(err_msg.clone());
+                    }
+                    out.push(Err(ProviderError::Protocol {
+                        message: format!("agy turn failed (status={status}): {err_msg}"),
+                    }));
+                    return out;
+                }
+
+                if !self.emitted_text_any {
+                    if let Some(resp) = res.get("response").and_then(Value::as_str) {
+                        if !resp.is_empty() {
+                            self.emitted_text_any = true;
+                            out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
+                                text: resp.to_owned(),
+                            })));
+                        }
+                    }
+                }
+                if !self.emitted_usage_any {
+                    if let Some(u) = res.get("usage") {
+                        self.emitted_usage_any = true;
+                        out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
+                            usage: self.map_usage(u),
+                        })));
+                    }
+                }
+                out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
+                    finish_reason: "stop".to_owned(),
+                    native_finish_reason: Some("SUCCESS".to_owned()),
+                })));
+            }
+            _ => {}
+        }
+        out
+    }
+
+    /// 进程退出时收尾判定（Interrupted / SCHEMA_DRIFT / 异常退出）。
+    pub fn finish_on_exit(
+        &mut self,
+        exit_code: Option<i32>,
+        we_killed: bool,
+        stderr: &str,
+    ) -> Vec<Result<BackendEvent, ProviderError>> {
+        let mut out = Vec::new();
+        let has_init_or_conv = self.saw_init || self.conversation_id.is_some();
+
+        if we_killed && !self.saw_result {
+            out.push(Ok(BackendEvent::StateChanged {
+                state: "interrupted".to_owned(),
+            }));
+            out.push(Err(ProviderError::Cancelled));
+            return out;
+        }
+
+        if exit_code == Some(0) && (!has_init_or_conv || !self.saw_result) {
+            let mut missing = Vec::new();
+            if !has_init_or_conv {
+                missing.push("init/conversation_id");
+            }
+            if !self.saw_result {
+                missing.push("result");
+            }
+            let sample = truncate_utf8_bytes(&self.raw_sample, SCHEMA_DRIFT_SAMPLE_MAX_BYTES);
+            out.push(Err(ProviderError::Protocol {
+                message: format!(
+                    "SCHEMA_DRIFT (agy {}): exit 0 missing {}; sample={}",
+                    self.agy_version,
+                    missing.join(" & "),
+                    sample
+                ),
+            }));
+            return out;
+        }
+
+        if !self.saw_result {
+            if is_rate_limit_text(stderr) {
+                self.rate_limited_message = Some(stderr.to_owned());
+            }
+            let tail: String = stderr
+                .chars()
+                .rev()
+                .take(400)
+                .collect::<Vec<_>>()
+                .into_iter()
+                .rev()
+                .collect();
+            out.push(Err(ProviderError::Protocol {
+                message: format!(
+                    "agy exited ({exit_code:?}) without result (agy {}): {tail}",
+                    self.agy_version
+                ),
+            }));
+        }
+        out
+    }
+}
+
+/// 进程树终止（Windows `taskkill /T /F`，非 Windows `SIGTERM`）/ Kill process tree.
+pub fn kill_process_tree(pid: u32) {
+    #[cfg(windows)]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let _ = Command::new("taskkill")
+            .args(["/PID", &pid.to_string(), "/T", "/F"])
+            .creation_flags(CREATE_NO_WINDOW)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = Command::new("kill")
+            .args(["-TERM", &pid.to_string()])
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+}
+
+/// 抽象进程执行接口，便于单元测试注入假 `agy` 进程与 `/usage` 输出。
+pub trait AgyCommandRunner: Send + Sync + 'static {
+    fn version(&self, agy_bin: &Path) -> Result<String, ProviderError>;
+    fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError>;
+    fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError>;
+    fn spawn_turn(
+        &self,
+        agy_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        stdin_payload: &str,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError>;
+}
+
+pub struct SpawnedAgyTurn {
+    pub pid: u32,
+    pub stdout_lines: mpsc::UnboundedReceiver<String>,
+    pub stderr_handle: std::thread::JoinHandle<String>,
+    pub wait_handle: std::thread::JoinHandle<Option<i32>>,
+    pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
+}
+
+pub struct SystemAgyCommandRunner;
+
+impl AgyCommandRunner for SystemAgyCommandRunner {
+    fn version(&self, agy_bin: &Path) -> Result<String, ProviderError> {
+        let mut cmd = Command::new(agy_bin);
+        cmd.arg("--version");
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| ProviderError::Transport {
+            message: format!("failed to run agy --version: {e}"),
+            retryable: false,
+        })?;
+        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+        if text.is_empty() {
+            Ok(String::from_utf8_lossy(&out.stderr).trim().to_owned())
+        } else {
+            Ok(text)
+        }
+    }
+
+    fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError> {
+        let mut cmd = Command::new(agy_bin);
+        cmd.args(["--print=/usage", "--output-format", "json"]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| ProviderError::Transport {
+            message: format!("failed to run agy /usage: {e}"),
+            retryable: true,
+        })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            return Err(ProviderError::Transport {
+                message: format!("agy /usage exited {}: {}", out.status, err.trim()),
+                retryable: true,
+            });
+        }
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    }
+
+    fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
+        let mut cmd = Command::new(agy_bin);
+        cmd.args(["mcp", "add", HARNESS_MCP_SERVER_NAME, "node", script_path]);
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let out = cmd.output().map_err(|e| ProviderError::Transport {
+            message: format!("failed to run agy mcp add: {e}"),
+            retryable: false,
+        })?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr);
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            return Err(ProviderError::Transport {
+                message: format!("agy mcp add failed: {} {}", err.trim(), stdout.trim()),
+                retryable: false,
+            });
+        }
+        Ok(())
+    }
+
+    fn spawn_turn(
+        &self,
+        agy_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        stdin_payload: &str,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError> {
+        let mut cmd = Command::new(agy_bin);
+        cmd.args(args)
+            .current_dir(cwd)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        for (k, v) in env_vars {
+            cmd.env(k, v);
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::process::CommandExt;
+            cmd.creation_flags(0x0800_0000);
+        }
+        let mut child: Child = cmd.spawn().map_err(|e| ProviderError::Transport {
+            message: format!("failed to spawn agy ({}): {e}", agy_bin.display()),
+            retryable: false,
+        })?;
+        let pid = child.id();
+
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(stdin_payload.as_bytes());
+            let _ = stdin.flush();
+            drop(stdin);
+        }
+
+        let stdout = child.stdout.take();
+        let stderr = child.stderr.take();
+        let (tx, rx) = mpsc::unbounded_channel();
+
+        std::thread::spawn(move || {
+            if let Some(out) = stdout {
+                let mut reader = BufReader::new(out);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) | Err(_) => break,
+                        Ok(_) => {
+                            if tx.send(line.clone()).is_err() {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let stderr_handle = std::thread::spawn(move || {
+            let mut buf = Vec::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_end(&mut buf);
+            }
+            let s = String::from_utf8_lossy(&buf).into_owned();
+            if s.len() > 8192 {
+                s[s.len() - 8192..].to_owned()
+            } else {
+                s
+            }
+        });
+
+        let wait_handle = std::thread::spawn(move || child.wait().ok().and_then(|st| st.code()));
+
+        Ok(SpawnedAgyTurn {
+            pid,
+            stdout_lines: rx,
+            stderr_handle,
+            wait_handle,
+            kill_fn: Box::new(kill_process_tree),
+        })
+    }
+}
+
+#[derive(Clone, Debug)]
+struct AgySessionState {
+    #[allow(dead_code)]
+    session_id: String,
+    model_id: String,
+    thinking: ThinkingLevel,
+    workspace_root: String,
+    system_layers: Vec<String>,
+    conversation_id: Option<String>,
+    was_interrupted: bool,
+    last_active_tool: Option<String>,
+    extra_allow_rules: Vec<String>,
+}
+
+#[derive(Clone)]
+struct ActiveTurnControl {
+    run_id: String,
+    cancel_tx: mpsc::UnboundedSender<()>,
+    cancel_started: Arc<std::sync::atomic::AtomicBool>,
+    done: Arc<Notify>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+}
+
+struct ChannelBackendStream {
+    rx: mpsc::UnboundedReceiver<Result<BackendEvent, ProviderError>>,
+}
+
+impl Stream for ChannelBackendStream {
+    type Item = Result<BackendEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        self.rx.poll_recv(cx)
+    }
+}
+
+/// AGY 官方 CLI 订阅桥接控制器 / Official `agy` CLI bridge controller.
+pub struct AgyBridge {
+    config: AgyBridgeConfig,
+    runner: Arc<dyn AgyCommandRunner>,
+    agy_version: Mutex<Option<String>>,
+    mcp_checked: Mutex<bool>,
+    concurrency: Arc<Semaphore>,
+    sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
+    active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+}
+
+impl AgyBridge {
+    pub fn new(config: AgyBridgeConfig) -> Self {
+        Self::with_runner(config, Arc::new(SystemAgyCommandRunner))
+    }
+
+    pub fn with_runner(config: AgyBridgeConfig, runner: Arc<dyn AgyCommandRunner>) -> Self {
+        let permits = config.max_concurrent_turns.max(1);
+        Self {
+            config,
+            runner,
+            agy_version: Mutex::new(None),
+            mcp_checked: Mutex::new(false),
+            concurrency: Arc::new(Semaphore::new(permits)),
+            sessions: Arc::new(Mutex::new(HashMap::new())),
+            active_turns: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    pub fn config(&self) -> &AgyBridgeConfig {
+        &self.config
+    }
+
+    /// 记录并返回 `agy --version` / Record and return `agy --version`.
+    pub fn record_version(&self) -> Result<String, ProviderError> {
+        {
+            let guard = self.agy_version.lock().expect("agy_version");
+            if let Some(v) = guard.as_ref() {
+                return Ok(v.clone());
+            }
+        }
+        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
+        let ver = self.runner.version(&bin)?;
+        *self.agy_version.lock().expect("agy_version") = Some(ver.clone());
+        Ok(ver)
+    }
+
+    pub fn cached_version(&self) -> Option<String> {
+        self.agy_version.lock().expect("agy_version").clone()
+    }
+
+    /// 启动时清理残留的 `harness-*` agent 目录 / Clean up leftover `harness-*` agent dirs.
+    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> {
+        let Some(dir) = self.config.agents_dir.as_deref() else {
+            return Ok(0);
+        };
+        cleanup_stale_harness_agents(dir)
+    }
+
+    /// 确保 `harness` MCP 服务器已全局注册（不动其他服务器）。
+    pub fn ensure_mcp_registered(&self) -> Result<bool, ProviderError> {
+        if !self.config.auto_register_mcp {
+            return Ok(false);
+        }
+        {
+            let checked = self.mcp_checked.lock().expect("mcp_checked");
+            if *checked {
+                return Ok(false);
+            }
+        }
+        let (Some(cfg_path), Some(script_path)) = (
+            self.config.mcp_config_path.as_deref(),
+            self.config.mcp_server_script.as_deref(),
+        ) else {
+            return Ok(false);
+        };
+        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
+        let runner = Arc::clone(&self.runner);
+        let added = ensure_harness_mcp_registered_with(cfg_path, script_path, |abs_script| {
+            runner.mcp_add(&bin, abs_script)
+        })?;
+        *self.mcp_checked.lock().expect("mcp_checked") = true;
+        Ok(added)
+    }
+
+    /// 查询 `agy --print=/usage --output-format json` 并解析双桶配额。
+    pub fn query_usage(&self) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
+        let runner = Arc::clone(&self.runner);
+        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
+        Box::pin(async move {
+            let raw = tokio::task::spawn_blocking(move || runner.usage(&bin))
+                .await
+                .map_err(|e| ProviderError::Transport {
+                    message: format!("usage task panicked: {e}"),
+                    retryable: true,
+                })??;
+            parse_agy_usage_json(&raw)
+        })
+    }
+
+    pub fn session_conversation_id(&self, session_id: &str) -> Option<String> {
+        let st = {
+            let sessions = self.sessions.lock().expect("sessions");
+            sessions.get(session_id).cloned()?
+        };
+        let conv_id = st.lock().expect("session_state").conversation_id.clone();
+        conv_id
+    }
+
+    pub fn session_interrupted_info(&self, session_id: &str) -> (bool, Option<String>) {
+        let sessions = self.sessions.lock().expect("sessions");
+        let Some(st) = sessions.get(session_id) else {
+            return (false, None);
+        };
+        let g = st.lock().expect("session_state");
+        (g.was_interrupted, g.last_active_tool.clone())
+    }
+
+    pub fn is_turn_cancelling(&self, session_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .is_some_and(|c| c.cancel_started.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    pub fn has_active_turn(&self, session_id: &str) -> bool {
+        self.active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .is_some_and(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
+    }
+
+    /// 向活跃回合发送 Steer/Cancel 信号（首次尊重工具宽限期，二次立即强杀）。
+    pub fn signal_session_cancel(&self, session_id: &str) -> bool {
+        let ctrl = self
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .cloned();
+        if let Some(c) = ctrl {
+            let _ = c.cancel_tx.send(());
+            true
+        } else {
+            false
+        }
+    }
+
+    /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态。
+    pub fn close_session(&self, session_id: &str) {
+        self.signal_session_cancel(session_id);
+        self.sessions.lock().expect("sessions").remove(session_id);
+        if let Some(dir) = self.config.agents_dir.as_deref() {
+            let _ = remove_session_agent(dir, session_id);
+        }
+    }
+
+    fn ensure_session_state(
+        &self,
+        session_id: &str,
+        model_id: &str,
+        workspace_root: &str,
+        system_layers: &[String],
+    ) -> Arc<Mutex<AgySessionState>> {
+        let mut map = self.sessions.lock().expect("sessions");
+        let entry = map
+            .entry(session_id.to_owned())
+            .or_insert_with(|| {
+                Arc::new(Mutex::new(AgySessionState {
+                    session_id: session_id.to_owned(),
+                    model_id: model_id.to_owned(),
+                    thinking: ThinkingLevel::Medium,
+                    workspace_root: workspace_root.to_owned(),
+                    system_layers: system_layers.to_vec(),
+                    conversation_id: None,
+                    was_interrupted: false,
+                    last_active_tool: None,
+                    extra_allow_rules: Vec::new(),
+                }))
+            })
+            .clone();
+        {
+            let mut g = entry.lock().expect("session_state");
+            if !model_id.is_empty() {
+                g.model_id = model_id.to_owned();
+            }
+            if !workspace_root.is_empty() {
+                g.workspace_root = workspace_root.to_owned();
+            }
+            if !system_layers.is_empty() {
+                g.system_layers = system_layers.to_vec();
+            }
+        }
+        entry
+    }
+
+    /// 启动单个 AGY 回合（自动管理 agent.md、stdin prompt、429 刷新 /usage 与退避、Steer/Cancel 宽限杀树）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_turn(
+        &self,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        model_id: impl Into<String>,
+        workspace_root: impl Into<String>,
+        system_layers: Vec<String>,
+        user_prompt: impl Into<String>,
+        mcp_env: Option<AgyMcpSessionEnv>,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        let session_id = session_id.into();
+        let run_id = run_id.into();
+        let model_id = model_id.into();
+        let workspace_root = workspace_root.into();
+        let user_prompt = user_prompt.into();
+        let config = self.config.clone();
+        let runner = Arc::clone(&self.runner);
+        let concurrency = Arc::clone(&self.concurrency);
+        let active_turns = Arc::clone(&self.active_turns);
+
+        let agy_version = self
+            .record_version()
+            .unwrap_or_else(|_| "unknown".to_owned());
+        let mcp_reg_res = self.ensure_mcp_registered();
+        let session_state = self.ensure_session_state(
+            &session_id,
+            &model_id,
+            &workspace_root,
+            &system_layers,
+        );
+
+        Box::pin(async move {
+            mcp_reg_res?;
+            if model_id.trim().is_empty() {
+                return Err(ProviderError::Protocol {
+                    message: "agy-bridge requires explicit model_id".to_owned(),
+                });
+            }
+
+            let prev_turn = {
+                active_turns
+                    .lock()
+                    .expect("active_turns")
+                    .get(&session_id)
+                    .cloned()
+            };
+            if let Some(prev) = prev_turn {
+                if !prev.finished.load(std::sync::atomic::Ordering::Acquire) {
+                    if !prev.cancel_started.swap(true, std::sync::atomic::Ordering::AcqRel) {
+                        let _ = prev.cancel_tx.send(());
+                    }
+                    tokio::select! {
+                        _ = prev.done.notified() => {}
+                        _ = tokio::time::sleep(config.tool_grace_period + Duration::from_secs(2)) => {}
+                    }
+                }
+            }
+
+            let permit = concurrency
+                .acquire_owned()
+                .await
+                .map_err(|_| ProviderError::Protocol {
+                    message: "agy concurrency semaphore closed".to_owned(),
+                })?;
+
+            let agent_name = agent_name_for_session(&session_id);
+            if let Some(agents_dir) = config.agents_dir.as_deref() {
+                let md = build_agent_markdown(&agent_name, &system_layers, &workspace_root);
+                write_session_agent(agents_dir, &session_id, &md)?;
+            }
+
+            let (conv_id, effective_prompt, mut allow_rules) = {
+                let mut g = session_state.lock().expect("session_state");
+                let prompt = if g.was_interrupted {
+                    g.was_interrupted = false;
+                    let tool = g.last_active_tool.take();
+                    format_interrupted_resume_prefix(tool.as_deref(), &user_prompt)
+                } else {
+                    user_prompt.clone()
+                };
+                let mut rules = config.extra_allow_rules.clone();
+                for r in &g.extra_allow_rules {
+                    if !rules.contains(r) {
+                        rules.push(r.clone());
+                    }
+                }
+                (g.conversation_id.clone(), prompt, rules)
+            };
+            allow_rules.sort();
+            allow_rules.dedup();
+            let settings_json = build_turn_settings_json(&allow_rules);
+            let stdin_payload = encode_stdin_user_message(&effective_prompt);
+
+            let mut env_vars = Vec::new();
+            let turn_tool_cancel = CancellationToken::new();
+            if let Some(ref mcp) = mcp_env {
+                env_vars.push(("HARNESS_MCP_ENDPOINT".to_owned(), mcp.endpoint.clone()));
+                env_vars.push(("HARNESS_MCP_TOKEN".to_owned(), mcp.token.clone()));
+                if let Some(ref cb) = mcp.on_turn_tool_cancel {
+                    cb(turn_tool_cancel.clone());
+                }
+            }
+
+            let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
+            let cancel_started_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let done_notify = Arc::new(Notify::new());
+            let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            {
+                active_turns.lock().expect("active_turns").insert(
+                    session_id.clone(),
+                    ActiveTurnControl {
+                        run_id: run_id.clone(),
+                        cancel_tx,
+                        cancel_started: Arc::clone(&cancel_started_flag),
+                        done: Arc::clone(&done_notify),
+                        finished: Arc::clone(&finished_flag),
+                    },
+                );
+            }
+
+            let bin = resolve_agy_bin(config.agy_bin.as_deref());
+            let cwd = PathBuf::from(&workspace_root);
+
+            tokio::spawn(async move {
+                let _permit = permit;
+                let mut attempt = 0usize;
+                let mut current_conv = conv_id;
+
+                loop {
+                    let args = match build_turn_argv(
+                        &model_id,
+                        &agent_name,
+                        current_conv.as_deref(),
+                        &settings_json,
+                    ) {
+                        Ok(a) => a,
+                        Err(e) => {
+                            let _ = ev_tx.send(Err(e));
+                            break;
+                        }
+                    };
+
+                    let spawned = match runner.spawn_turn(&bin, &args, &cwd, &stdin_payload, &env_vars)
+                    {
+                        Ok(s) => s,
+                        Err(e) => {
+                            let _ = ev_tx.send(Err(e));
+                            break;
+                        }
+                    };
+
+                    let SpawnedAgyTurn {
+                        pid,
+                        mut stdout_lines,
+                        stderr_handle,
+                        wait_handle,
+                        kill_fn,
+                    } = spawned;
+
+                    let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
+                    std::thread::spawn(move || {
+                        let code = wait_handle.join().ok().flatten();
+                        let stderr = stderr_handle.join().unwrap_or_default();
+                        let _ = exit_tx.send((code, stderr));
+                    });
+
+                    let mut parser = AgyStreamParser::new(
+                        model_id.clone(),
+                        agy_version.clone(),
+                        config.brain_dir.clone(),
+                    );
+                    parser.conversation_id = current_conv.clone();
+
+                    let mut we_killed = false;
+                    let mut grace_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
+                    let mut cancel_signal_count = 0usize;
+                    let mut exit_info: Option<(Option<i32>, String)> = None;
+                    let mut pending_rate_limit: Option<String> = None;
+                    let mut stdout_closed = false;
+
+                    loop {
+                        tokio::select! {
+                            maybe_line = stdout_lines.recv(), if !stdout_closed => {
+                                match maybe_line {
+                                    Some(line) => {
+                                        let was_tool_active = parser.active_tool.is_some();
+                                        let events = parser.feed_line(&line);
+                                        if let Some(ref cid) = parser.conversation_id {
+                                            current_conv = Some(cid.clone());
+                                            session_state.lock().expect("session_state").conversation_id = Some(cid.clone());
+                                        }
+                                        if grace_deadline.is_some() && was_tool_active && parser.active_tool.is_none() && !we_killed {
+                                            we_killed = true;
+                                            turn_tool_cancel.cancel();
+                                            if let Some(ref mcp) = mcp_env {
+                                                if let Some(ref tc) = mcp.tool_cancel {
+                                                    tc.cancel();
+                                                }
+                                            }
+                                            kill_fn(pid);
+                                        }
+                                        if let Some(rl) = parser.rate_limited_message.take() {
+                                            pending_rate_limit = Some(rl);
+                                        } else {
+                                            for item in events {
+                                                let _ = ev_tx.send(item);
+                                            }
+                                        }
+                                    }
+                                    None => {
+                                        stdout_closed = true;
+                                        if exit_info.is_some() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            res = &mut exit_rx, if exit_info.is_none() => {
+                                exit_info = Some(res.unwrap_or((None, String::new())));
+                                if stdout_closed {
+                                    break;
+                                }
+                            }
+                            _ = cancel.cancelled(), if cancel_signal_count == 0 => {
+                                cancel_signal_count = 1;
+                                cancel_started_flag.store(true, std::sync::atomic::Ordering::Release);
+                                if parser.active_tool.is_none() {
+                                    we_killed = true;
+                                    turn_tool_cancel.cancel();
+                                    kill_fn(pid);
+                                } else {
+                                    grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
+                                }
+                            }
+                            Some(()) = cancel_rx.recv() => {
+                                cancel_signal_count += 1;
+                                cancel_started_flag.store(true, std::sync::atomic::Ordering::Release);
+                                if cancel_signal_count >= 2 || parser.active_tool.is_none() {
+                                    we_killed = true;
+                                    turn_tool_cancel.cancel();
+                                    if let Some(ref mcp) = mcp_env {
+                                        if let Some(ref tc) = mcp.tool_cancel {
+                                            tc.cancel();
+                                        }
+                                    }
+                                    kill_fn(pid);
+                                } else if grace_deadline.is_none() {
+                                    grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
+                                }
+                            }
+                            _ = async {
+                                if let Some(ref mut g) = grace_deadline {
+                                    g.as_mut().await;
+                                }
+                            }, if grace_deadline.is_some() => {
+                                grace_deadline = None;
+                                if !we_killed {
+                                    we_killed = true;
+                                    turn_tool_cancel.cancel();
+                                    if let Some(ref mcp) = mcp_env {
+                                        if let Some(ref tc) = mcp.tool_cancel {
+                                            tc.cancel();
+                                        }
+                                    }
+                                    kill_fn(pid);
+                                }
+                            }
+                        }
+                    }
+
+                    while let Ok(line) = stdout_lines.try_recv() {
+                        let events = parser.feed_line(&line);
+                        if let Some(ref cid) = parser.conversation_id {
+                            current_conv = Some(cid.clone());
+                            session_state
+                                .lock()
+                                .expect("session_state")
+                                .conversation_id = Some(cid.clone());
+                        }
+                        if let Some(rl) = parser.rate_limited_message.take() {
+                            pending_rate_limit = Some(rl);
+                        } else {
+                            for item in events {
+                                let _ = ev_tx.send(item);
+                            }
+                        }
+                    }
+
+                    let (exit_code, stderr) = exit_info.unwrap_or((None, String::new()));
+                    if we_killed && !parser.saw_result {
+                        let mut g = session_state.lock().expect("session_state");
+                        g.was_interrupted = true;
+                        g.last_active_tool =
+                            parser.active_tool.clone().or(parser.last_active_tool.clone());
+                    }
+
+                    let tail_events = parser.finish_on_exit(exit_code, we_killed, &stderr);
+                    if let Some(rl) = parser.rate_limited_message.take() {
+                        pending_rate_limit = Some(rl);
+                    }
+
+                    if let Some(rl_msg) = pending_rate_limit {
+                        let bucket_id = bucket_for_model(&model_id);
+                        let bin_usage = bin.clone();
+                        let runner_usage = Arc::clone(&runner);
+                        let snap = tokio::task::spawn_blocking(move || runner_usage.usage(&bin_usage))
+                            .await
+                            .ok()
+                            .and_then(Result::ok)
+                            .and_then(|raw| parse_agy_usage_json(&raw).ok());
+
+                        let (exhausted, reset_time) = match &snap {
+                            Some(s) => {
+                                let b = s.bucket_for_model(&model_id);
+                                (b.is_exhausted(), b.earliest_reset_time().map(str::to_owned))
+                            }
+                            None => (false, None),
+                        };
+
+                        if !exhausted
+                            && attempt < config.rate_limit_max_retries
+                            && !we_killed
+                            && !cancel.is_cancelled()
+                        {
+                            let shift = attempt.min(6) as u32;
+                            let delay = config.rate_limit_initial_backoff.saturating_mul(1 << shift);
+                            attempt += 1;
+                            tokio::select! {
+                                _ = tokio::time::sleep(delay) => continue,
+                                _ = cancel.cancelled() => {
+                                    let _ = ev_tx.send(Err(ProviderError::Cancelled));
+                                    break;
+                                }
+                            }
+                        }
+
+                        let _ = ev_tx.send(Err(ProviderError::RateLimited {
+                            message: format!(
+                                "RESOURCE_EXHAUSTED for {} (reset_time={:?}): {}",
+                                bucket_id.as_str(),
+                                reset_time,
+                                rl_msg
+                            ),
+                            retry_after_ms: None,
+                        }));
+                        break;
+                    }
+
+                    for item in tail_events {
+                        let _ = ev_tx.send(item);
+                    }
+                    break;
+                }
+
+                finished_flag.store(true, std::sync::atomic::Ordering::Release);
+                done_notify.notify_waiters();
+                let mut turns = active_turns.lock().expect("active_turns");
+                if turns.get(&session_id).is_some_and(|c| c.run_id == run_id) {
+                    turns.remove(&session_id);
+                }
+            });
+
+            Ok(Box::pin(ChannelBackendStream { rx: ev_rx }) as BackendStream)
+        })
+    }
+}
+
+impl SessionBackendFactory for AgyBridge {
+    fn open(&self, spec: OpenSession) -> BoxFuture<Result<OpenedBackend, ProviderError>> {
+        let sid = spec.session_id.as_str().to_owned();
+        let ver_res = self.record_version();
+        let reg_res = self.ensure_mcp_registered();
+        let state = self.ensure_session_state(
+            &sid,
+            &spec.model_id,
+            &spec.workspace_root,
+            &spec.system_layers,
+        );
+        {
+            let mut g = state.lock().expect("session_state");
+            g.thinking = spec.thinking;
+            if let Some(ref cp) = spec.resume_checkpoint_ref {
+                g.conversation_id = Some(cp.clone());
+            }
+        }
+        let agent_write_res = self.config.agents_dir.as_deref().map(|dir| {
+            let md = build_agent_markdown(
+                &agent_name_for_session(&sid),
+                &spec.system_layers,
+                &spec.workspace_root,
+            );
+            write_session_agent(dir, &sid, &md)
+        });
+
+        Box::pin(async move {
+            let _ = ver_res?;
+            let _ = reg_res?;
+            if let Some(res) = agent_write_res {
+                res?;
+            }
+            Ok(OpenedBackend {
+                session_id: spec.session_id,
+                provider_id: spec.provider_id,
+                capabilities: RequestCapabilities::agy_cli(),
+                backend_session_ref: spec.resume_checkpoint_ref,
+            })
+        })
+    }
+}
+
+impl BackendControl for AgyBridge {
+    fn command(&self, cmd: BackendCommand) -> BoxFuture<Result<BackendAck, ProviderError>> {
+        match cmd {
+            BackendCommand::CancelStep { run_id, .. } => {
+                let matched_sid = {
+                    let turns = self.active_turns.lock().expect("active_turns");
+                    turns
+                        .iter()
+                        .find(|(_, c)| c.run_id == run_id.as_str())
+                        .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
+                };
+                if let Some((sid, tx)) = matched_sid {
+                    let _ = tx.send(());
+                    Box::pin(async move {
+                        Ok(BackendAck {
+                            accepted: true,
+                            ack_ref: Some(sid),
+                            detail: Some("cancel signaled".to_owned()),
+                        })
+                    })
+                } else {
+                    Box::pin(async move {
+                        Ok(BackendAck {
+                            accepted: false,
+                            ack_ref: None,
+                            detail: Some("no active turn for run_id".to_owned()),
+                        })
+                    })
+                }
+            }
+            BackendCommand::Steer { run_id, text: _ } => {
+                let matched_sid = {
+                    let turns = self.active_turns.lock().expect("active_turns");
+                    turns
+                        .iter()
+                        .find(|(_, c)| c.run_id == run_id.as_str())
+                        .map(|(sid, c)| (sid.clone(), c.cancel_tx.clone()))
+                };
+                if let Some((sid, tx)) = matched_sid {
+                    let _ = tx.send(());
+                    Box::pin(async move {
+                        Ok(BackendAck {
+                            accepted: true,
+                            ack_ref: Some(sid),
+                            detail: Some("steer interrupt signaled".to_owned()),
+                        })
+                    })
+                } else {
+                    Box::pin(async move {
+                        Ok(BackendAck {
+                            accepted: false,
+                            ack_ref: None,
+                            detail: Some("no active turn to steer".to_owned()),
+                        })
+                    })
+                }
+            }
+            BackendCommand::RewindTo { .. } => Box::pin(async move {
+                Err(ProviderError::CapabilityUnsupported {
+                    capability: "rewind_to".to_owned(),
+                })
+            }),
+            BackendCommand::UpdateThinking { thinking } => {
+                let sessions = self.sessions.lock().expect("sessions");
+                for st in sessions.values() {
+                    st.lock().expect("session_state").thinking = thinking;
+                }
+                Box::pin(async move {
+                    Ok(BackendAck {
+                        accepted: true,
+                        ack_ref: None,
+                        detail: None,
+                    })
+                })
+            }
+            BackendCommand::Shutdown => {
+                let sids: Vec<String> = self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .keys()
+                    .cloned()
+                    .collect();
+                for sid in &sids {
+                    self.close_session(sid);
+                }
+                Box::pin(async move {
+                    Ok(BackendAck {
+                        accepted: true,
+                        ack_ref: None,
+                        detail: Some(format!("closed {} session(s)", sids.len())),
+                    })
+                })
+            }
+        }
+    }
+}

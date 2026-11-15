@@ -1,0 +1,897 @@
+use std::collections::VecDeque;
+use std::path::{Path, PathBuf};
+use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::task::Context;
+use std::time::{Duration, Instant};
+
+use futures_core::Stream;
+use harness_providers::agy_bridge::{
+    agent_name_for_session, build_agent_markdown, build_turn_argv, build_turn_settings_json,
+    cleanup_stale_harness_agents, encode_stdin_user_message, ensure_harness_mcp_registered_with,
+    parse_agy_usage_json, read_new_thinking_from_transcript, AgyBridge, AgyBridgeConfig,
+    AgyCommandRunner, AgyStreamParser, SpawnedAgyTurn,
+};
+use harness_providers::{BackendControl, SessionBackendFactory};
+use harness_types::{
+    BackendCommand, BackendEvent, ModelEvent, OpenSession, ProviderError, ProviderId, RunId,
+    SessionId, StepId, ThinkingLevel,
+};
+use serde_json::json;
+use tokio::sync::mpsc;
+use tokio_util::sync::CancellationToken;
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        static SEQ: AtomicUsize = AtomicUsize::new(0);
+        let id = SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "harness_agy_test_{prefix}_{}_{}",
+            std::process::id(),
+            id
+        ));
+        let _ = std::fs::remove_dir_all(&path);
+        std::fs::create_dir_all(&path).expect("create temp dir");
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.path);
+    }
+}
+
+fn fixture_path(rel: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../bridge/agy/fixtures")
+        .join(rel)
+}
+
+fn read_fixture(rel: &str) -> String {
+    std::fs::read_to_string(fixture_path(rel)).expect("read fixture")
+}
+
+async fn next_item<S: Stream + Unpin>(s: &mut S) -> Option<S::Item> {
+    std::future::poll_fn(|cx: &mut Context<'_>| Pin::new(&mut *s).poll_next(cx)).await
+}
+
+#[test]
+fn parses_sanitized_lean_and_think_fixtures_and_dual_bucket_usage() {
+    let lean = read_fixture("sanitized/01-lean.jsonl");
+    let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    let mut events = Vec::new();
+    for line in lean.lines() {
+        events.extend(parser.feed_line(line));
+    }
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref }) if backend_checkpoint_ref == "f7d5bff2-cdc9-4057-a260-84f0e83f7aef")));
+    assert!(events
+        .iter()
+        .any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "OK.")));
+    let usage = events
+        .iter()
+        .find_map(|e| match e {
+            Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("usage event");
+    assert_eq!(usage.input_tokens, 415);
+    assert_eq!(usage.output_tokens, 43);
+    assert_eq!(usage.reasoning_tokens, Some(37));
+    assert!(!usage.cache_write_known, "AGY cache_write must be unknown");
+    assert_eq!(
+        usage.quota_bucket_id.as_ref().map(|b| b.as_str()),
+        Some("agy:gemini")
+    );
+    assert!(events.iter().any(|e| matches!(
+        e,
+        Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, .. })) if finish_reason == "stop"
+    )));
+
+    // Argon model maps to agy:argon
+    let think = read_fixture("sanitized/01-think-t1.jsonl");
+    let mut argon_parser = AgyStreamParser::new("gemini-4-argon-medium", "1.5.9", None);
+    let mut argon_events = Vec::new();
+    for line in think.lines() {
+        argon_events.extend(argon_parser.feed_line(line));
+    }
+    let argon_usage = argon_events
+        .iter()
+        .find_map(|e| match e {
+            Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some(usage.clone()),
+            _ => None,
+        })
+        .expect("argon usage");
+    assert_eq!(argon_usage.reasoning_tokens, Some(306));
+    assert_eq!(
+        argon_usage.quota_bucket_id.as_ref().map(|b| b.as_str()),
+        Some("agy:argon")
+    );
+}
+
+#[test]
+fn maps_call_id_and_restores_call_mcp_tool_for_harness_and_other_servers() {
+    // 1. Real w14d/q4-mcp-skip fixture (ServerName: "ptc")
+    let q4 = read_fixture("w14d/q4-mcp-skip.jsonl");
+    let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    let mut events = Vec::new();
+    for line in q4.lines() {
+        events.extend(parser.feed_line(line));
+    }
+    let tc = events
+        .iter()
+        .find_map(|e| match e {
+            Ok(BackendEvent::Model(ModelEvent::ToolCall {
+                call_id,
+                name,
+                input,
+            })) => Some((call_id.clone(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .expect("tool call");
+    assert_eq!(tc.0.as_str(), "100c264e-2b69-4918-93cc-2a2678974eab:2");
+    assert_eq!(tc.1, "ptc/run_code");
+    assert!(tc.2.get("code").is_some());
+
+    // 2. Harness MCP server call restores to direct harness tool name ("write")
+    let mut h_parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    let line = serde_json::to_string(&json!({
+        "event": "step_update",
+        "step_update": {
+            "conversation_id": "conv-abc",
+            "step_index": 7,
+            "state": "ACTIVE",
+            "step_type": "tool",
+            "tool_name": "call_mcp_tool",
+            "tool_info": {
+                "name": "call_mcp_tool",
+                "parameters": {
+                    "ServerName": "harness",
+                    "ToolName": "write",
+                    "Arguments": { "path": "foo.txt", "content": "bar" }
+                }
+            }
+        }
+    }))
+    .unwrap();
+    let evs = h_parser.feed_line(&line);
+    let restored = evs
+        .iter()
+        .find_map(|e| match e {
+            Ok(BackendEvent::Model(ModelEvent::ToolCall {
+                call_id,
+                name,
+                input,
+            })) => Some((call_id.as_str().to_owned(), name.clone(), input.clone())),
+            _ => None,
+        })
+        .expect("restored harness tool call");
+    assert_eq!(restored.0, "conv-abc:7");
+    assert_eq!(restored.1, "write");
+    assert_eq!(restored.2, json!({ "path": "foo.txt", "content": "bar" }));
+}
+
+#[test]
+fn reports_denied_actions_and_tolerates_unknown_events() {
+    for rel in [
+        "w14c/p2-cmd-default.jsonl",
+        "w14c/p3-deny.jsonl",
+        "w14d/q3-mcp-noskip.jsonl",
+    ] {
+        let raw = read_fixture(rel);
+        let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+        let mut events = Vec::new();
+        for line in raw.lines() {
+            events.extend(parser.feed_line(line));
+        }
+        assert!(
+            events.iter().any(|e| matches!(e, Ok(BackendEvent::Warning { message }) if message.contains("DENIED_ACTIONS"))),
+            "expected DENIED_ACTIONS warning for {rel}"
+        );
+        assert!(
+            events.iter().any(|e| matches!(
+                e,
+                Ok(BackendEvent::Model(ModelEvent::Finished { finish_reason, native_finish_reason }))
+                    if finish_reason == "denied" && native_finish_reason.as_deref() == Some("denied_actions")
+            )),
+            "expected denied finish for {rel}"
+        );
+    }
+
+    // Unknown event & unknown step_type are tolerantly ignored
+    let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    assert!(parser
+        .feed_line(r#"{"event":"future_telemetry","foo":123}"#)
+        .is_empty());
+    let evs = parser.feed_line(
+        r#"{"event":"step_update","step_update":{"conversation_id":"c1","step_index":1,"state":"DONE","step_type":"future_step"}}"#,
+    );
+    assert!(matches!(
+        evs.first(),
+        Some(Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref })) if backend_checkpoint_ref == "c1"
+    ));
+}
+
+#[test]
+fn detects_schema_drift_with_2kb_sample_and_agy_version() {
+    // Case 1: exit 0 without result (e.g. truncated stream)
+    let big_pad = "Z".repeat(4096);
+    let mut p1 = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9-test", None);
+    p1.feed_line(&format!(
+        r#"{{"event":"init","conversation_id":"conv-drift","pad":"{big_pad}"}}"#
+    ));
+    let tail = p1.finish_on_exit(Some(0), false, "");
+    let err = tail
+        .into_iter()
+        .find_map(Result::err)
+        .expect("expected SCHEMA_DRIFT error");
+    let msg = err.to_string();
+    assert!(msg.contains("SCHEMA_DRIFT"), "msg={msg}");
+    assert!(msg.contains("1.5.9-test"), "msg={msg}");
+    assert!(msg.contains("result"), "msg={msg}");
+    let sample_part = msg.split("sample=").nth(1).unwrap_or("");
+    assert!(sample_part.len() <= 2048, "sample exceeded 2KB: {}", sample_part.len());
+
+    // Case 2: exit 0 with result that lacks init/conversation_id
+    let mut p2 = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9-test", None);
+    p2.feed_line(r#"{"event":"result","result":{"conversation_id":"","status":"SUCCESS","response":"hi"}}"#);
+    let tail2 = p2.finish_on_exit(Some(0), false, "");
+    let err2 = tail2
+        .into_iter()
+        .find_map(Result::err)
+        .expect("expected SCHEMA_DRIFT for missing init/conversation_id");
+    assert!(err2.to_string().contains("SCHEMA_DRIFT"));
+    assert!(err2.to_string().contains("init/conversation_id"));
+}
+
+#[test]
+fn parses_usage_fixture_into_gemini_and_argon_buckets() {
+    let raw = read_fixture("w14p/usage.json");
+    let snap = parse_agy_usage_json(&raw).expect("parse usage.json");
+    assert_eq!(snap.gemini.bucket_id.as_str(), "agy:gemini");
+    let g_5h = snap.gemini.five_hour.as_ref().expect("gemini 5h");
+    assert!((g_5h.remaining_fraction - 0.7535403370857239).abs() < 1e-6);
+    assert_eq!(g_5h.reset_time, "2026-11-16T02:03:19Z");
+    let g_wk = snap.gemini.weekly.as_ref().expect("gemini weekly");
+    assert!((g_wk.remaining_fraction - 0.4871891140937805).abs() < 1e-6);
+    assert_eq!(g_wk.reset_time, "2026-11-22T11:03:19Z");
+
+    assert_eq!(snap.argon.bucket_id.as_str(), "agy:argon");
+    let a_wk = snap.argon.weekly.as_ref().expect("argon weekly");
+    assert!((a_wk.remaining_fraction - 0.28697025775909424).abs() < 1e-6);
+    assert_eq!(a_wk.reset_time, "2026-11-22T10:00:02Z");
+}
+
+#[test]
+fn builds_stripped_agent_md_and_cleans_only_harness_prefix_dirs() {
+    let tmp = TempDir::new("agents");
+    let agents_dir = &tmp.path;
+
+    let agent_name = agent_name_for_session("ses_123/abc");
+    assert_eq!(agent_name, "harness-ses_123_abc");
+    let md = build_agent_markdown(&agent_name, &["Be terse.".to_owned()], "D:/work");
+    assert!(md.contains("mainAgent: true"));
+    assert!(md.contains("excludeDefaultComponents: true"));
+    assert!(!md.contains("mcpServers:"));
+    assert!(!md.contains("\ntools:"));
+    assert!(md.contains("call_mcp_tool"));
+    assert!(md.contains("\"harness\""));
+    assert!(md.contains("read") && md.contains("write") && md.contains("bash"));
+
+    std::fs::create_dir_all(agents_dir.join("harness-old-1")).unwrap();
+    std::fs::write(agents_dir.join("harness-old-1/agent.md"), "stale").unwrap();
+    std::fs::create_dir_all(agents_dir.join("harness-old-2")).unwrap();
+    std::fs::create_dir_all(agents_dir.join("cc-delegate-work")).unwrap();
+    std::fs::write(agents_dir.join("cc-delegate-work/agent.md"), "keep me").unwrap();
+    std::fs::create_dir_all(agents_dir.join("other-agent")).unwrap();
+
+    let removed = cleanup_stale_harness_agents(agents_dir).expect("cleanup");
+    assert_eq!(removed, 2);
+    assert!(!agents_dir.join("harness-old-1").exists());
+    assert!(!agents_dir.join("harness-old-2").exists());
+    assert!(agents_dir.join("cc-delegate-work/agent.md").is_file());
+    assert!(agents_dir.join("other-agent").is_dir());
+}
+
+#[test]
+fn mcp_registration_checks_existing_and_preserves_other_servers() {
+    let tmp = TempDir::new("mcp_cfg");
+    let cfg_path = tmp.path.join("mcp_config.json");
+    let script_path = tmp.path.join("harness-tools.mjs");
+    std::fs::write(&script_path, "// mock").unwrap();
+    let abs = std::fs::canonicalize(&script_path).unwrap();
+    let abs_norm = abs.to_string_lossy().replace('\\', "/");
+    let abs_norm = abs_norm.strip_prefix("//?/").unwrap_or(&abs_norm).to_owned();
+
+    // Missing config -> registers once
+    let mut calls = 0usize;
+    let added = ensure_harness_mcp_registered_with(&cfg_path, &script_path, |p| {
+        calls += 1;
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({
+                "mcpServers": {
+                    "ptc": { "command": "node", "args": ["C:/ptc/server.mjs"], "disabled": false },
+                    "harness": { "command": "node", "args": [p], "disabled": false }
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+        Ok(())
+    })
+    .unwrap();
+    assert!(added);
+    assert_eq!(calls, 1);
+
+    // Already matching -> skips
+    let added2 = ensure_harness_mcp_registered_with(&cfg_path, &script_path, |_| {
+        calls += 1;
+        Ok(())
+    })
+    .unwrap();
+    assert!(!added2);
+    assert_eq!(calls, 1);
+
+    let cfg: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+    assert_eq!(cfg["mcpServers"]["ptc"]["args"][0], "C:/ptc/server.mjs");
+    assert_eq!(
+        cfg["mcpServers"]["harness"]["args"][0]
+            .as_str()
+            .unwrap()
+            .replace('\\', "/")
+            .to_ascii_lowercase(),
+        abs_norm.to_ascii_lowercase()
+    );
+}
+
+#[test]
+fn argv_and_settings_use_empty_print_explicit_model_and_per_tool_allow() {
+    let settings = build_turn_settings_json(&[]);
+    assert!(!settings.contains("dangerously"));
+    for t in ["read", "write", "edit", "glob", "grep", "bash"] {
+        assert!(settings.contains(&format!("mcp(harness/{t})")), "missing {t}");
+    }
+    let argv = build_turn_argv(
+        "gemini-4-hydrogen-low",
+        "harness-ses1",
+        Some("conv-99"),
+        &settings,
+    )
+    .unwrap();
+    assert_eq!(argv[0], "--print=");
+    assert!(argv.windows(2).any(|w| w == ["--input-format", "stream-json"]));
+    assert!(argv.windows(2).any(|w| w == ["--output-format", "stream-json"]));
+    assert!(argv.windows(2).any(|w| w == ["--model", "gemini-4-hydrogen-low"]));
+    assert!(argv.windows(2).any(|w| w == ["--conversation", "conv-99"]));
+
+    assert!(build_turn_argv("", "harness-ses1", None, &settings).is_err());
+
+    let stdin_line = encode_stdin_user_message("hello world");
+    let v: serde_json::Value = serde_json::from_str(stdin_line.trim()).unwrap();
+    assert_eq!(v["event"], "user");
+    assert_eq!(v["message"]["content"], "hello world");
+}
+
+#[test]
+fn reads_transcript_thinking_readonly_and_nonblocking() {
+    let tmp = TempDir::new("brain");
+    let mut seen = std::collections::HashSet::new();
+    // Missing file -> empty, no error
+    assert!(read_new_thinking_from_transcript(&tmp.path, "conv-x", &mut seen).is_empty());
+
+    let logs_dir = tmp.path.join("conv-x/.system_generated/logs");
+    std::fs::create_dir_all(&logs_dir).unwrap();
+    let tf = logs_dir.join("transcript_full.jsonl");
+    std::fs::write(
+        &tf,
+        concat!(
+            r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"step1 thought"}"#, "\n",
+            r#"{"step_index":2,"type":"PLANNER_RESPONSE","content":"plain"}"#, "\n",
+            r#"{"step_index":3,"type":"PLANNER_RESPONSE","reasoning":"step3 thought"}"#, "\n"
+        ),
+    )
+    .unwrap();
+    let t1 = read_new_thinking_from_transcript(&tmp.path, "conv-x", &mut seen);
+    assert_eq!(t1, vec!["step1 thought", "step3 thought"]);
+    // Already seen -> empty on second read
+    assert!(read_new_thinking_from_transcript(&tmp.path, "conv-x", &mut seen).is_empty());
+}
+
+// ── Mock AgyCommandRunner for Steer/Cancel, Grace Period, Interrupted & 429 ──
+
+struct ScriptedSpawn {
+    lines: Vec<String>,
+    delay_between_lines: Duration,
+    hold_open_after_lines: bool,
+    finish_tool_after: Option<(Duration, String)>,
+    exit_code: Option<i32>,
+    stderr: String,
+}
+
+#[derive(Clone)]
+struct RecordedCall {
+    args: Vec<String>,
+    stdin_payload: String,
+}
+
+struct MockRunner {
+    version_str: String,
+    usage_responses: Mutex<VecDeque<String>>,
+    spawns: Mutex<VecDeque<ScriptedSpawn>>,
+    recorded_calls: Mutex<Vec<RecordedCall>>,
+    kill_count: Arc<AtomicUsize>,
+}
+
+impl MockRunner {
+    fn new() -> Self {
+        Self {
+            version_str: "1.5.9-mock".to_owned(),
+            usage_responses: Mutex::new(VecDeque::new()),
+            spawns: Mutex::new(VecDeque::new()),
+            recorded_calls: Mutex::new(Vec::new()),
+            kill_count: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl AgyCommandRunner for MockRunner {
+    fn version(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
+        Ok(self.version_str.clone())
+    }
+
+    fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
+        Ok(self
+            .usage_responses
+            .lock()
+            .unwrap()
+            .pop_front()
+            .unwrap_or_else(|| read_fixture("w14p/usage.json")))
+    }
+
+    fn mcp_add(&self, _agy_bin: &Path, _script_path: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+
+    fn spawn_turn(
+        &self,
+        _agy_bin: &Path,
+        args: &[String],
+        _cwd: &Path,
+        stdin_payload: &str,
+        _env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError> {
+        self.recorded_calls.lock().unwrap().push(RecordedCall {
+            args: args.to_vec(),
+            stdin_payload: stdin_payload.to_owned(),
+        });
+        let script = self
+            .spawns
+            .lock()
+            .unwrap()
+            .pop_front()
+            .expect("scripted spawn");
+
+        let (tx, rx) = mpsc::unbounded_channel();
+        let killed = Arc::new(AtomicBool::new(false));
+        let killed_thread = Arc::clone(&killed);
+        let kill_counter = Arc::clone(&self.kill_count);
+
+        let (done_tx, done_rx) = std::sync::mpsc::channel();
+        let killed_wait = Arc::clone(&killed);
+        let exit_code = script.exit_code;
+        let stderr = script.stderr.clone();
+
+        std::thread::spawn(move || {
+            for line in script.lines {
+                if killed_thread.load(Ordering::Acquire) {
+                    break;
+                }
+                let _ = tx.send(line);
+                if !script.delay_between_lines.is_zero() {
+                    std::thread::sleep(script.delay_between_lines);
+                }
+            }
+            if let Some((after, done_line)) = script.finish_tool_after {
+                let start = Instant::now();
+                while start.elapsed() < after {
+                    if killed_thread.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                if !killed_thread.load(Ordering::Acquire) {
+                    let _ = tx.send(done_line);
+                }
+            }
+            if script.hold_open_after_lines {
+                let start = Instant::now();
+                while !killed_thread.load(Ordering::Acquire) && start.elapsed() < Duration::from_secs(5) {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            }
+            let _ = done_tx.send(());
+        });
+
+        let wait_handle = std::thread::spawn(move || {
+            let _ = done_rx.recv();
+            if killed_wait.load(Ordering::Acquire) {
+                Some(1)
+            } else {
+                exit_code
+            }
+        });
+        let stderr_handle = std::thread::spawn(move || stderr);
+
+        Ok(SpawnedAgyTurn {
+            pid: 99999,
+            stdout_lines: rx,
+            stderr_handle,
+            wait_handle,
+            kill_fn: Box::new(move |_pid| {
+                kill_counter.fetch_add(1, Ordering::SeqCst);
+                killed.store(true, Ordering::Release);
+            }),
+        })
+    }
+}
+
+#[tokio::test]
+async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume_prefix() {
+    let tmp = TempDir::new("steer");
+    let agents_dir = tmp.path.join("agents");
+    let work_dir = tmp.path.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let runner = Arc::new(MockRunner::new());
+    // Turn 1: active tool step ("bash"), stays open until killed after grace period
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":0,"state":"DONE","step_type":"user_input"}}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"sleep 30"}}}}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::from_millis(10),
+        hold_open_after_lines: true,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    // Turn 2: resumed after interruption
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":2,"state":"ACTIVE","step_type":"agent_response","text_delta":"resumed ok"}}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":2,"state":"DONE","step_type":"agent_response","usage":{"input_tokens":10,"output_tokens":5,"thinking_tokens":2,"cache_read_tokens":5,"total_tokens":15}}}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-steer-1","status":"SUCCESS","response":"resumed ok"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(agents_dir.clone()),
+        auto_register_mcp: false,
+        tool_grace_period: Duration::from_millis(180),
+        ..AgyBridgeConfig::default()
+    };
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+
+    let cancel = CancellationToken::new();
+    let mut s1 = bridge
+        .run_turn(
+            "ses-steer",
+            "run-1",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "run command",
+            None,
+            cancel.clone(),
+        )
+        .await
+        .unwrap();
+
+    // Wait until tool call arrives
+    let mut saw_tool = false;
+    while let Some(ev) = next_item(&mut s1).await {
+        if matches!(ev, Ok(BackendEvent::Model(ModelEvent::ToolCall { name, .. })) if name == "bash") {
+            saw_tool = true;
+            break;
+        }
+    }
+    assert!(saw_tool);
+
+    // First cancel enters tool grace period (180ms); should NOT kill immediately
+    let t_cancel = Instant::now();
+    cancel.cancel();
+    let mut saw_interrupted = false;
+    let mut saw_cancelled = false;
+    while let Some(ev) = next_item(&mut s1).await {
+        match ev {
+            Ok(BackendEvent::StateChanged { state }) if state == "interrupted" => {
+                saw_interrupted = true;
+            }
+            Err(ProviderError::Cancelled) => {
+                saw_cancelled = true;
+                break;
+            }
+            _ => {}
+        }
+    }
+    assert!(saw_interrupted);
+    assert!(saw_cancelled);
+    assert!(t_cancel.elapsed() >= Duration::from_millis(140), "grace period bypassed");
+    assert_eq!(runner.kill_count.load(Ordering::SeqCst), 1);
+
+    // Turn 2 resumes with --conversation conv-steer-1 and interrupted prefix
+    let mut s2 = bridge
+        .run_turn(
+            "ses-steer",
+            "run-2",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "continue safely",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut text2 = String::new();
+    while let Some(ev) = next_item(&mut s2).await {
+        if let Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) = ev {
+            text2.push_str(&text);
+        }
+    }
+    assert_eq!(text2, "resumed ok");
+
+    {
+        let calls = runner.recorded_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        assert!(calls[1]
+            .args
+            .windows(2)
+            .any(|w| w == ["--conversation", "conv-steer-1"]));
+        let stdin_json: serde_json::Value = serde_json::from_str(calls[1].stdin_payload.trim()).unwrap();
+        let sent = stdin_json["message"]["content"].as_str().unwrap();
+        assert!(
+            sent.starts_with("上一回合被用户中断，最后活跃工具为 bash，不要盲目重跑非幂等命令"),
+            "unexpected resume prefix: {sent}"
+        );
+        assert!(sent.ends_with("continue safely"));
+    }
+
+    // Second-cancel immediate kill test during grace period:
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-steer-1","step_index":3,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"write","Arguments":{"path":"a.txt","content":"1"}}}}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::from_millis(10),
+        hold_open_after_lines: true,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let cfg_long_grace = AgyBridgeConfig {
+        agents_dir: Some(agents_dir),
+        auto_register_mcp: false,
+        tool_grace_period: Duration::from_secs(10),
+        ..AgyBridgeConfig::default()
+    };
+    let bridge2 = AgyBridge::with_runner(cfg_long_grace, runner.clone());
+    let mut s3 = bridge2
+        .run_turn(
+            "ses-fastkill",
+            "run-3",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "write file",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while let Some(ev) = next_item(&mut s3).await {
+        if matches!(ev, Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {
+            break;
+        }
+    }
+    let t0 = Instant::now();
+    // 1st signal enters 10s grace period; 2nd signal kills immediately!
+    assert!(bridge2.signal_session_cancel("ses-fastkill"));
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(bridge2.signal_session_cancel("ses-fastkill"));
+    while let Some(ev) = next_item(&mut s3).await {
+        if matches!(ev, Err(ProviderError::Cancelled)) {
+            break;
+        }
+    }
+    assert!(t0.elapsed() < Duration::from_secs(2), "2nd cancel did not kill immediately");
+}
+
+#[tokio::test]
+async fn handles_429_resource_exhausted_with_usage_refresh_and_backoff_or_rate_limited() {
+    let tmp = TempDir::new("ratelimit");
+    let work_dir = tmp.path.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    // Case 1: quota still > 0 -> backoff retry succeeds
+    let runner = Arc::new(MockRunner::new());
+    runner.usage_responses.lock().unwrap().push_back(read_fixture("w14p/usage.json"));
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"result","result":{"conversation_id":"conv-rl","status":"ERROR","error":"429 RESOURCE_EXHAUSTED: transient"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(1),
+        stderr: String::new(),
+    });
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-rl","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"recovered"}}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-rl","status":"SUCCESS","response":"recovered"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        rate_limit_max_retries: 2,
+        rate_limit_initial_backoff: Duration::from_millis(20),
+        ..AgyBridgeConfig::default()
+    };
+    let bridge = AgyBridge::with_runner(cfg.clone(), runner.clone());
+    let mut s = bridge
+        .run_turn(
+            "ses-rl-1",
+            "run-1",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "hi",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut got = String::new();
+    while let Some(ev) = next_item(&mut s).await {
+        if let Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) = ev {
+            got.push_str(&text);
+        }
+    }
+    assert_eq!(got, "recovered");
+
+    // Case 2: bucket exhausted (remaining_fraction = 0.0) -> immediate RateLimited error with reset_time
+    let exhausted_usage = serde_json::to_string(&json!({
+        "command": {
+            "name": "usage",
+            "data": {
+                "groups": [{
+                    "name": "Gemini Models",
+                    "buckets": [{
+                        "id": "gemini-5h",
+                        "name": "Five Hour Limit Remaining",
+                        "window": "5h",
+                        "remaining_fraction": 0.0,
+                        "reset_time": "2026-11-16T05:00:00Z"
+                    }]
+                }]
+            }
+        }
+    }))
+    .unwrap();
+    let runner2 = Arc::new(MockRunner::new());
+    runner2.usage_responses.lock().unwrap().push_back(exhausted_usage);
+    runner2.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"result","result":{"conversation_id":"conv-rl2","status":"ERROR","error":"RESOURCE_EXHAUSTED"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(1),
+        stderr: String::new(),
+    });
+    let bridge2 = AgyBridge::with_runner(cfg, runner2);
+    let mut s2 = bridge2
+        .run_turn(
+            "ses-rl-2",
+            "run-2",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "hi",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut rl_err = None;
+    while let Some(ev) = next_item(&mut s2).await {
+        if let Err(e) = ev {
+            rl_err = Some(e);
+            break;
+        }
+    }
+    match rl_err.expect("rate limited error") {
+        ProviderError::RateLimited { message, .. } => {
+            assert!(message.contains("agy:gemini"), "msg={message}");
+            assert!(message.contains("2026-11-16T05:00:00Z"), "msg={message}");
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+}
+
+#[tokio::test]
+async fn session_backend_factory_and_backend_control_lifecycle() {
+    let tmp = TempDir::new("factory");
+    let agents_dir = tmp.path.join("agents");
+    let runner = Arc::new(MockRunner::new());
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(agents_dir.clone()),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    };
+    let bridge = AgyBridge::with_runner(cfg, runner);
+
+    let opened = bridge
+        .open(OpenSession {
+            session_id: SessionId::new("ses-open-1"),
+            provider_id: ProviderId::new("agy"),
+            model_id: "gemini-4-hydrogen-low".to_owned(),
+            thinking: ThinkingLevel::Medium,
+            workspace_root: tmp.path.to_string_lossy().into_owned(),
+            system_layers: vec!["Follow strict rules.".to_owned()],
+            tools_schema: json!({}),
+            resume_checkpoint_ref: None,
+        })
+        .await
+        .expect("open");
+    assert!(!opened.capabilities.rewind_available);
+    assert!(!opened.capabilities.reports_cache_write);
+    assert!(agents_dir.join("harness-ses-open-1/agent.md").is_file());
+
+    let rewind_res = bridge
+        .command(BackendCommand::RewindTo {
+            checkpoint_id: harness_types::CheckpointId::new("cp-1"),
+            backend_checkpoint_ref: None,
+            system_squash: "s".to_owned(),
+        })
+        .await;
+    assert!(matches!(
+        rewind_res,
+        Err(ProviderError::CapabilityUnsupported { .. })
+    ));
+
+    let ack = bridge
+        .command(BackendCommand::CancelStep {
+            run_id: RunId::new("missing-run"),
+            step_id: StepId::new("step-1"),
+        })
+        .await
+        .unwrap();
+    assert!(!ack.accepted);
+
+    let shutdown = bridge.command(BackendCommand::Shutdown).await.unwrap();
+    assert!(shutdown.accepted);
+    assert!(!agents_dir.join("harness-ses-open-1").exists());
+}

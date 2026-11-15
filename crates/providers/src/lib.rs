@@ -1,6 +1,7 @@
 //! harness-providers：原生 API Adapters、SSE 流解析、能力表与异步后端 Trait（SPEC 3.2、W07）。
 //! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
+pub mod agy_bridge;
 pub mod anthropic;
 pub mod capabilities;
 pub mod chat_completions;
@@ -23,6 +24,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
+pub use agy_bridge::{
+    AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv,
+    AgyQuotaSnapshot, AgyStreamParser, QuotaWindow, SpawnedAgyTurn,
+    DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD, HARNESS_MCP_SERVER_NAME,
+    HARNESS_MCP_TOOLS,
+};
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
     resolve_openai_reasoning_effort, validate_anthropic_effort, AnthropicMaxEffort,

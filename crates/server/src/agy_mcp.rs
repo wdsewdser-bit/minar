@@ -1,0 +1,335 @@
+//! W14 共享 MCP 工具 loopback 端点（仅供 `bridge/mcp/harness-tools.mjs` 经本机回环调用）。
+//! 所有工具执行复用 `SessionToolRunner`（同一 PermissionManager 审批、ToolGateway 沙箱与快照、file_change 记录）。
+
+use std::collections::HashMap;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use axum::extract::State;
+use axum::http::{HeaderMap, StatusCode};
+use axum::routing::post;
+use axum::{Json, Router};
+use harness_runtime::actor::ToolRunner;
+use harness_types::CallId;
+use serde::Deserialize;
+use serde_json::{json, Value};
+use tokio_util::sync::CancellationToken;
+
+use crate::auth;
+
+const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash"];
+
+#[derive(Clone)]
+struct SessionMcpRegistration {
+    token: String,
+    workspace_root: PathBuf,
+    tool_runner: Arc<dyn ToolRunner>,
+    turn_cancel: Arc<Mutex<CancellationToken>>,
+}
+
+struct AgyMcpInner {
+    sessions: Mutex<HashMap<String, SessionMcpRegistration>>,
+    token_index: Mutex<HashMap<String, String>>,
+    endpoint: Mutex<Option<String>>,
+    start_lock: Mutex<()>,
+    call_seq: AtomicU64,
+}
+
+/// 进程内 loopback HTTP 服务端：把 MCP 工具调用转发给对应会话的 `ToolRunner`。
+#[derive(Clone)]
+pub struct AgyMcpServer {
+    inner: Arc<AgyMcpInner>,
+}
+
+impl Default for AgyMcpServer {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AgyMcpServer {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(AgyMcpInner {
+                sessions: Mutex::new(HashMap::new()),
+                token_index: Mutex::new(HashMap::new()),
+                endpoint: Mutex::new(None),
+                start_lock: Mutex::new(()),
+                call_seq: AtomicU64::new(1),
+            }),
+        }
+    }
+
+    /// 确保回环服务器在 `127.0.0.1:0` 上已启动并返回完整 URL（如 `http://127.0.0.1:54321/mcp/tool`）。
+    pub fn ensure_started(&self) -> Result<String, String> {
+        if let Some(ep) = self.inner.endpoint.lock().expect("endpoint").clone() {
+            return Ok(ep);
+        }
+        let _guard = self.inner.start_lock.lock().expect("start_lock");
+        if let Some(ep) = self.inner.endpoint.lock().expect("endpoint").clone() {
+            return Ok(ep);
+        }
+
+        let rt = tokio::runtime::Handle::try_current()
+            .map_err(|_| "tokio runtime not active for AgyMcpServer".to_owned())?;
+        let std_listener = std::net::TcpListener::bind("127.0.0.1:0")
+            .map_err(|e| format!("bind agy mcp loopback failed: {e}"))?;
+        std_listener
+            .set_nonblocking(true)
+            .map_err(|e| format!("set_nonblocking failed: {e}"))?;
+        let addr = std_listener
+            .local_addr()
+            .map_err(|e| format!("local_addr failed: {e}"))?;
+        let ep = format!("http://{addr}/mcp/tool");
+
+        let inner = Arc::clone(&self.inner);
+        let _enter = rt.enter();
+        let listener = tokio::net::TcpListener::from_std(std_listener)
+            .map_err(|e| format!("tokio TcpListener::from_std failed: {e}"))?;
+        let app = Router::new()
+            .route("/mcp/tool", post(handle_mcp_tool))
+            .with_state(inner);
+        rt.spawn(async move {
+            let _ = axum::serve(listener, app).await;
+        });
+
+        *self.inner.endpoint.lock().expect("endpoint") = Some(ep.clone());
+        Ok(ep)
+    }
+
+    /// 为会话注册 MCP loopback 访问凭证（若已注册则更新 tool_runner/workspace_root 并复用 token）。
+    pub fn register_session(
+        &self,
+        session_id: &str,
+        workspace_root: PathBuf,
+        tool_runner: Arc<dyn ToolRunner>,
+    ) -> String {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(existing) = sessions.get_mut(session_id) {
+            existing.workspace_root = workspace_root;
+            existing.tool_runner = tool_runner;
+            return existing.token.clone();
+        }
+        let token = auth::random_secret()
+            .unwrap_or_else(|_| format!("mcp_tok_{}_{}", session_id, self.inner.call_seq.fetch_add(1, Ordering::Relaxed)));
+        self.inner
+            .token_index
+            .lock()
+            .expect("token_index")
+            .insert(token.clone(), session_id.to_owned());
+        sessions.insert(
+            session_id.to_owned(),
+            SessionMcpRegistration {
+                token: token.clone(),
+                workspace_root,
+                tool_runner,
+                turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
+            },
+        );
+        token
+    }
+
+    /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
+    pub fn unregister_session(&self, session_id: &str) {
+        let removed = self
+            .inner
+            .sessions
+            .lock()
+            .expect("mcp_sessions")
+            .remove(session_id);
+        if let Some(reg) = removed {
+            reg.turn_cancel.lock().expect("turn_cancel").cancel();
+            self.inner
+                .token_index
+                .lock()
+                .expect("token_index")
+                .remove(&reg.token);
+        }
+    }
+
+    /// 获取当前会话的 `(HARNESS_MCP_ENDPOINT, HARNESS_MCP_TOKEN)` 与工作区路径。
+    pub fn session_env(&self, session_id: &str) -> Result<(String, String, PathBuf), String> {
+        let endpoint = self.ensure_started()?;
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions
+            .get(session_id)
+            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
+    }
+
+    /// 更新当前活跃回合的 `tool_cancel`（使 tools 在 Steer 宽限期内不提前被取消）。
+    pub fn set_turn_cancel(&self, session_id: &str, cancel: CancellationToken) {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(reg) = sessions.get(session_id) {
+            *reg.turn_cancel.lock().expect("turn_cancel") = cancel;
+        }
+    }
+}
+
+#[derive(Deserialize)]
+struct McpToolRequest {
+    #[serde(alias = "name")]
+    tool: String,
+    #[serde(default)]
+    arguments: Value,
+    #[serde(default)]
+    call_id: Option<String>,
+}
+
+async fn handle_mcp_tool(
+    State(inner): State<Arc<AgyMcpInner>>,
+    headers: HeaderMap,
+    Json(req): Json<McpToolRequest>,
+) -> (StatusCode, Json<Value>) {
+    let token = headers
+        .get("x-harness-mcp-token")
+        .and_then(|v| v.to_str().ok())
+        .map(str::trim)
+        .unwrap_or("");
+    if token.is_empty() {
+        return (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "ok": false,
+                "is_error": true,
+                "output": "MCP_UNAUTHORIZED: missing X-Harness-Mcp-Token"
+            })),
+        );
+    }
+
+    let reg = {
+        let sid = inner
+            .token_index
+            .lock()
+            .expect("token_index")
+            .get(token)
+            .cloned();
+        let Some(sid) = sid else {
+            return (
+                StatusCode::UNAUTHORIZED,
+                Json(json!({
+                    "ok": false,
+                    "is_error": true,
+                    "output": "MCP_UNAUTHORIZED: invalid or expired session token"
+                })),
+            );
+        };
+        let sessions = inner.sessions.lock().expect("mcp_sessions");
+        match sessions.get(&sid) {
+            Some(r) if r.token == token => r.clone(),
+            _ => {
+                return (
+                    StatusCode::UNAUTHORIZED,
+                    Json(json!({
+                        "ok": false,
+                        "is_error": true,
+                        "output": "MCP_UNAUTHORIZED: session closed"
+                    })),
+                );
+            }
+        }
+    };
+
+    if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(json!({
+                "ok": false,
+                "is_error": true,
+                "output": format!("CAPABILITY_UNSUPPORTED: tool '{}' is not exposed by harness MCP", req.tool)
+            })),
+        );
+    }
+
+    let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
+    let call_id = CallId::new(req.call_id.unwrap_or_else(|| format!("mcp_{seq}")));
+    let args = if req.arguments.is_null() {
+        json!({})
+    } else {
+        req.arguments
+    };
+    let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
+    let exec_res = reg
+        .tool_runner
+        .execute(call_id, req.tool, args, cancel)
+        .await;
+
+    (
+        StatusCode::OK,
+        Json(json!({
+            "ok": !exec_res.is_error,
+            "is_error": exec_res.is_error,
+            "output": exec_res.output,
+        })),
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_runtime::actor::{BoxFuture, ToolExecResult};
+
+    struct EchoToolRunner;
+
+    impl ToolRunner for EchoToolRunner {
+        fn execute(
+            &self,
+            call_id: CallId,
+            name: String,
+            input: Value,
+            _cancel: CancellationToken,
+        ) -> BoxFuture<ToolExecResult> {
+            Box::pin(async move {
+                ToolExecResult {
+                    output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
+                    is_error: false,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                }
+            })
+        }
+    }
+
+    async fn raw_post(addr: &str, token: &str, body_json: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_json}",
+            body_json.len()
+        );
+        stream.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = Vec::new();
+        stream.read_to_end(&mut raw).await.unwrap();
+        let text = String::from_utf8_lossy(&raw).into_owned();
+        let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+        let status = head
+            .lines()
+            .next()
+            .and_then(|l| l.split_whitespace().nth(1))
+            .and_then(|s| s.parse::<u16>().ok())
+            .unwrap_or(0);
+        (status, body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn loopback_rejects_bad_token_and_forwards_allowed_tool() {
+        let srv = AgyMcpServer::new();
+        let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner));
+        let (ep, tok2, _) = srv.session_env("s1").unwrap();
+        assert_eq!(tok, tok2);
+        let addr = ep.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();
+
+        let (st1, _) = raw_post(addr, "wrong-token", r#"{"tool":"read","arguments":{"path":"a.txt"}}"#).await;
+        assert_eq!(st1, 401);
+
+        let (st2, body2) = raw_post(addr, &tok, r#"{"tool":"read","arguments":{"path":"Cargo.toml"}}"#).await;
+        assert_eq!(st2, 200);
+        let body: Value = serde_json::from_str(body2.trim()).unwrap();
+        assert_eq!(body["ok"], true);
+        assert!(body["output"].as_str().unwrap().contains("Cargo.toml"));
+    }
+}

@@ -60,6 +60,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store = Store::open(StoreConfig::new(data))?;
     let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
     let registry = cfg.build_registry(server.dispatcher.clone());
+    if let Some(agy) = registry.agy_bridge() {
+        let _ = agy.cleanup_stale_agents();
+    }
     let runtime = Arc::new(RuntimeService::new(
         store,
         server.dispatcher.clone(),

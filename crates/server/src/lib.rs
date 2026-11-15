@@ -1,4 +1,5 @@
 //! W06：仅回环监听的认证 RPC 服务 / W06: authenticated RPC service bound exclusively to loopback.
+pub mod agy_mcp;
 pub mod auth;
 pub mod replay;
 pub mod rpc;

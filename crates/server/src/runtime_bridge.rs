@@ -18,7 +18,7 @@ use std::{
 
 use futures_util::{Stream, StreamExt};
 use harness_context::{extract_notes_with_seqs, validate_rationale};
-use harness_providers::RequestProvider;
+use harness_providers::{AgyBridge, AgyMcpSessionEnv, BackendStream, RequestProvider};
 use harness_runtime::{
     actor::{
         BoxFuture, ModelStream, RuntimeBackend, SessionActorConfig, SessionActorHandle,
@@ -43,8 +43,8 @@ use harness_types::{
         StepId, WorkspaceId,
     },
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
-    HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent, PreparedRequest,
-    Provenance, ProviderError, RequestCapabilities, Role,
+    BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent,
+    PreparedRequest, Provenance, ProviderError, RequestCapabilities, Role,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -163,10 +163,52 @@ impl Stream for LiveBridgeStream {
 }
 
 /// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
+struct AgyModelStreamAdapter {
+    inner: BackendStream,
+    dispatcher: Dispatcher,
+    session_id: String,
+    run_id: String,
+}
+
+impl Stream for AgyModelStreamAdapter {
+    type Item = std::result::Result<ModelEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(ev))) => match ev {
+                    // MCP 工具已在 agy CLI 回合内经 SessionToolRunner 执行；绝不再交给 SessionActor 重复执行。
+                    BackendEvent::Model(ModelEvent::ToolCall { .. }) => continue,
+                    BackendEvent::Model(m) => return Poll::Ready(Some(Ok(m))),
+                    BackendEvent::Warning { message } => {
+                        append_observed_event(
+                            &self.dispatcher,
+                            &self.session_id,
+                            "provider.warning",
+                            Some(&self.run_id),
+                            json!({ "message": message }),
+                            None,
+                            auth::now_ms(),
+                        );
+                        continue;
+                    }
+                    BackendEvent::StateChanged { .. } => continue,
+                    BackendEvent::CheckpointCaptured { .. } => continue,
+                },
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
+
 pub struct ProviderRegistry {
     providers: Mutex<BTreeMap<String, ProviderEntry>>,
     dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
+    agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
+    agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
 }
 
 impl ProviderRegistry {
@@ -175,7 +217,21 @@ impl ProviderRegistry {
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
+            agy_bridge: Mutex::new(None),
+            agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
         }
+    }
+
+    pub fn set_agy_bridge(&self, bridge: Arc<AgyBridge>) {
+        *self.agy_bridge.lock().expect("agy_bridge") = Some(bridge);
+    }
+
+    pub fn agy_bridge(&self) -> Option<Arc<AgyBridge>> {
+        self.agy_bridge.lock().expect("agy_bridge").clone()
+    }
+
+    pub fn agy_mcp(&self) -> Arc<crate::agy_mcp::AgyMcpServer> {
+        Arc::clone(&self.agy_mcp)
     }
 
     pub fn register(&self, entry: ProviderEntry) {
@@ -200,11 +256,13 @@ impl ProviderRegistry {
         let map = self.providers.lock().expect("providers");
         let mut items = Vec::new();
         for entry in map.values() {
-            let caps = entry
-                .provider
-                .as_ref()
-                .map(|p| p.capabilities())
-                .unwrap_or_default();
+            let caps = if let Some(p) = entry.provider.as_ref() {
+                p.capabilities()
+            } else if entry.kind == "agy" {
+                RequestCapabilities::agy_cli()
+            } else {
+                RequestCapabilities::default()
+            };
             for m in &entry.models {
                 items.push(ModelPoolItem {
                     provider_id: ProviderId::new(&entry.id),
@@ -248,13 +306,12 @@ impl RuntimeBackend for ProviderRegistry {
         let provider = self.get_provider(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
+        let agy_bridge = self.agy_bridge();
+        let agy_mcp = Arc::clone(&self.agy_mcp);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
-            })?;
-            let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
-                message: format!("API key missing for provider {}", entry.id),
             })?;
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
@@ -300,6 +357,69 @@ impl RuntimeBackend for ProviderRegistry {
                     auth::now_ms(),
                 );
             }
+            if entry.kind == "agy" {
+                let agy = agy_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
+                    capability: "agy_bridge".to_owned(),
+                })?;
+                let (endpoint, token, ws_root) = agy_mcp
+                    .session_env(&session_id)
+                    .map_err(|message| ProviderError::Protocol { message })?;
+                let agy_mcp_cb = Arc::clone(&agy_mcp);
+                let sid_cb = session_id.clone();
+                let mcp_env = AgyMcpSessionEnv {
+                    endpoint,
+                    token,
+                    tool_cancel: None,
+                    on_turn_tool_cancel: Some(Arc::new(move |tc| {
+                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                    })),
+                };
+                let user_prompt = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .map(|m| {
+                        m.blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let stream = agy
+                    .run_turn(
+                        &session_id,
+                        &run_id_ev,
+                        &request.model_id,
+                        ws_root.to_string_lossy().into_owned(),
+                        request.system_layers,
+                        &user_prompt,
+                        Some(mcp_env),
+                        cancel,
+                    )
+                    .await?;
+                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                    inner: stream,
+                    dispatcher: dispatcher.clone(),
+                    session_id: session_id.clone(),
+                    run_id: run_id_ev,
+                });
+                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
+                    inner,
+                    dispatcher,
+                    session_id,
+                    step_id,
+                    live_state,
+                });
+                return Ok(wrapped);
+            }
+            let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
+                message: format!("API key missing for provider {}", entry.id),
+            })?;
             // W12: compact_2 (ultra_saver) exposes run_code + effort per SPEC 5.1;
             // classic_tools filters out unwired classic tools (subagent/history) and injects rationale.
             if request.tools_schema["mode"].as_str() == Some("classic_tools") {
@@ -1908,6 +2028,12 @@ impl RuntimeService {
             Arc::clone(&self.permissions),
         ));
 
+        self.registry.agy_mcp().register_session(
+            session_id,
+            workspace_root.clone(),
+            Arc::clone(&tool_runner) as Arc<dyn ToolRunner>,
+        );
+
         let handle = SessionActorHandle::spawn(cfg, Arc::clone(&self.registry), tool_runner)
             .map_err(|_| Error::internal())?;
         sessions.insert(
@@ -2717,6 +2843,12 @@ impl RuntimeService {
                 *st.policy_id.lock().expect("policy") = pid;
             }
         }
+        if archived_upd == Some(true) {
+            self.registry.agy_mcp().unregister_session(&session_id);
+            if let Some(agy) = self.registry.agy_bridge() {
+                agy.close_session(&session_id);
+            }
+        }
 
         Ok(out)
     }
@@ -2747,6 +2879,11 @@ impl RuntimeService {
             .get("skip_prefetch")
             .and_then(Value::as_bool)
             .unwrap_or(false);
+        let delivery = params
+            .get("delivery")
+            .and_then(Value::as_str)
+            .unwrap_or("queue")
+            .to_owned();
 
         let tier_ov = params
             .get("tier_override")
@@ -2784,7 +2921,7 @@ impl RuntimeService {
         let payload_str = serde_json::to_string(&json!({
             "input_id": inp_tx,
             "content_ref": content_ref,
-            "requested_delivery": "queue",
+            "requested_delivery": delivery,
             "device_id": dev_tx,
         }))?;
         let body_hash = content_ref.blake3.clone();
@@ -2835,6 +2972,18 @@ impl RuntimeService {
         })?;
 
         if !was_replayed {
+            if delivery == "steer" {
+                let was_cancelling = self
+                    .registry
+                    .agy_bridge()
+                    .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
+                let actor_cancelled = handle.cancel_active_turn().await.unwrap_or(false);
+                if let Some(agy) = self.registry.agy_bridge() {
+                    if was_cancelling || (!actor_cancelled && agy.has_active_turn(&session_id)) {
+                        agy.signal_session_cancel(&session_id);
+                    }
+                }
+            }
             let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
                 Some(harness_types::ModelSelector {
                     tier: tier_ov,
@@ -3145,10 +3294,19 @@ impl RuntimeService {
             .to_owned();
 
         let handle = self.ensure_session(&session_id)?;
+        let was_cancelling = self
+            .registry
+            .agy_bridge()
+            .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
         let cancelled = handle
             .cancel_run(RunId::new(&run_id))
             .await
             .map_err(|_| Error::internal())?;
+        if let Some(agy) = self.registry.agy_bridge() {
+            if was_cancelling || (!cancelled && agy.has_active_turn(&session_id)) {
+                agy.signal_session_cancel(&session_id);
+            }
+        }
         let op_id = format!("op_{}", auth::random_secret()?);
         let status = if cancelled {
             "requested"

@@ -1,0 +1,315 @@
+// Shared zero-dependency stdio MCP server for Harness (W14 / W13b).
+// Exposes classic tools (read, write, edit, glob, grep, bash) ONLY when
+// HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are present in the environment.
+import http from 'node:http';
+import https from 'node:https';
+import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+
+export const HARNESS_TOOLS = [
+  {
+    name: 'read',
+    description: 'Read file lines or symbol outline within workspace with BLAKE3 short revision.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside workspace.' },
+        start: { type: 'integer', minimum: 1, description: '1-based start line.' },
+        end: { type: 'integer', minimum: 1, description: '1-based inclusive end line.' },
+        outline_only: { type: 'boolean', description: 'Return symbol outline only.' },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['path'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'write',
+    description: 'Write file contents within workspace (optional expected_rev CAS guard).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside workspace.' },
+        content: { type: 'string', description: 'Full file content to write.' },
+        expected_rev: { type: 'string', description: 'Optional 8-char BLAKE3 revision guard.' },
+        force: { type: 'boolean', description: 'Force overwrite if creating/replacing.' },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['path', 'content'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'edit',
+    description: 'Apply line-anchored edits guarded by expected_rev (BLAKE3[0..8]).',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        path: { type: 'string', description: 'Relative path inside workspace.' },
+        edits: {
+          type: 'array',
+          items: {
+            type: 'object',
+            properties: {
+              start: { type: 'integer', minimum: 1 },
+              end: { type: 'integer', minimum: 1 },
+              old_anchor: { type: 'string' },
+              new_text: { type: 'string' },
+            },
+            required: ['start', 'end', 'old_anchor', 'new_text'],
+            additionalProperties: false,
+          },
+        },
+        expected_rev: { type: 'string', description: 'Required 8-char BLAKE3 revision from read.' },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['path', 'edits', 'expected_rev'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'glob',
+    description: 'Find workspace files matching a glob pattern.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Glob pattern.' },
+        path: { type: 'string', description: 'Optional relative subdirectory.' },
+        max_files: { type: 'integer', minimum: 1, description: 'Optional max files limit.' },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'grep',
+    description: 'Search workspace files with regex pattern and optional glob filter.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        pattern: { type: 'string', description: 'Regex pattern.' },
+        path: { type: 'string', description: 'Optional relative path or file.' },
+        glob: { type: 'string', description: 'Optional glob filter.' },
+        context_lines: { type: 'integer', minimum: 0 },
+        max_matches: { type: 'integer', minimum: 1 },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['pattern'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'bash',
+    description: 'Execute a shell command inside workspace.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        cmd: { type: 'string', description: 'Command string to execute.' },
+        cwd: { type: 'string', description: 'Optional relative working directory.' },
+        timeout_ms: { type: 'integer', minimum: 100 },
+        shell: { type: 'string', enum: ['powershell', 'pwsh', 'cmd', 'sh'] },
+        rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+      },
+      required: ['cmd'],
+      additionalProperties: false,
+    },
+  },
+];
+
+export function hasHarnessEnv(env = process.env) {
+  const endpoint = String(env.HARNESS_MCP_ENDPOINT ?? '').trim();
+  const token = String(env.HARNESS_MCP_TOKEN ?? '').trim();
+  return endpoint.length > 0 && token.length > 0;
+}
+
+export function forwardToolCall(endpoint, token, payload) {
+  return new Promise((resolve) => {
+    let parsedUrl;
+    try {
+      parsedUrl = new URL(endpoint);
+    } catch (err) {
+      resolve({
+        content: [{ type: 'text', text: `MCP_INVALID_ENDPOINT: ${err?.message ?? err}` }],
+        isError: true,
+      });
+      return;
+    }
+
+    const body = JSON.stringify(payload);
+    const mod = parsedUrl.protocol === 'https:' ? https : http;
+    const req = mod.request(
+      parsedUrl,
+      {
+        method: 'POST',
+        headers: {
+          'Content-Type': 'application/json',
+          'Content-Length': Buffer.byteLength(body),
+          'X-Harness-Mcp-Token': token,
+        },
+      },
+      (res) => {
+        const chunks = [];
+        res.on('data', (chunk) => chunks.push(chunk));
+        res.on('end', () => {
+          const raw = Buffer.concat(chunks).toString('utf8');
+          let data = null;
+          try {
+            data = raw ? JSON.parse(raw) : null;
+          } catch {
+            data = null;
+          }
+          if (res.statusCode >= 200 && res.statusCode < 300 && data && typeof data === 'object') {
+            const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
+            const isError = typeof data.is_error === 'boolean' ? data.is_error : !data.ok;
+            resolve({
+              content: [{ type: 'text', text }],
+              isError,
+            });
+            return;
+          }
+          const detail = data?.output ?? (raw || res.statusMessage || 'unknown error');
+          resolve({
+            content: [{ type: 'text', text: `MCP_HTTP_${res.statusCode}: ${detail}` }],
+            isError: true,
+          });
+        });
+      },
+    );
+
+    // Block indefinitely while permission approval is pending in serve.
+    req.setTimeout(0);
+    req.on('error', (err) => {
+      resolve({
+        content: [{ type: 'text', text: `MCP_TRANSPORT_ERROR: ${err?.message ?? err}` }],
+        isError: true,
+      });
+    });
+    req.end(body);
+  });
+}
+
+export function createMcpHandler(env = process.env) {
+  return async function handleMessage(msg) {
+    if (!msg || typeof msg !== 'object') return null;
+    const { id, method, params } = msg;
+    if (id === undefined || id === null) return null;
+
+    if (method === 'initialize') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          protocolVersion: typeof params?.protocolVersion === 'string' ? params.protocolVersion : '2024-11-05',
+          capabilities: { tools: {} },
+          serverInfo: { name: 'harness-tools', version: '0.1.0' },
+        },
+      };
+    }
+
+    if (method === 'ping') {
+      return { jsonrpc: '2.0', id, result: {} };
+    }
+
+    if (method === 'tools/list') {
+      return {
+        jsonrpc: '2.0',
+        id,
+        result: {
+          tools: hasHarnessEnv(env) ? HARNESS_TOOLS : [],
+        },
+      };
+    }
+
+    if (method === 'tools/call') {
+      if (!hasHarnessEnv(env)) {
+        return {
+          jsonrpc: '2.0',
+          id,
+          result: {
+            content: [
+              {
+                type: 'text',
+                text: 'HARNESS_MCP_UNAVAILABLE: HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are required',
+              },
+            ],
+            isError: true,
+          },
+        };
+      }
+      const endpoint = String(env.HARNESS_MCP_ENDPOINT).trim();
+      const token = String(env.HARNESS_MCP_TOKEN).trim();
+      const name = String(params?.name ?? '');
+      const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
+      const result = await forwardToolCall(endpoint, token, {
+        name,
+        arguments: args,
+        call_id: String(id),
+      });
+      return { jsonrpc: '2.0', id, result };
+    }
+
+    return {
+      jsonrpc: '2.0',
+      id,
+      error: { code: -32601, message: `method not found: ${method}` },
+    };
+  };
+}
+
+function runStdioServer() {
+  const handle = createMcpHandler(process.env);
+  const send = (obj) => {
+    if (obj) process.stdout.write(JSON.stringify(obj) + '\n');
+  };
+
+  let buf = '';
+  let pending = 0;
+  let ended = false;
+  const maybeExit = () => {
+    if (ended && pending === 0) process.exit(0);
+  };
+
+  process.stdin.setEncoding('utf8');
+  process.stdin.on('data', (chunk) => {
+    buf += chunk;
+    let idx;
+    while ((idx = buf.indexOf('\n')) >= 0) {
+      const line = buf.slice(0, idx).trim();
+      buf = buf.slice(idx + 1);
+      if (!line) continue;
+      let msg;
+      try {
+        msg = JSON.parse(line);
+      } catch {
+        send({ jsonrpc: '2.0', id: null, error: { code: -32700, message: 'parse error' } });
+        continue;
+      }
+      pending += 1;
+      handle(msg)
+        .then((resp) => send(resp))
+        .catch((err) => {
+          if (msg && msg.id !== undefined && msg.id !== null) {
+            send({ jsonrpc: '2.0', id: msg.id, error: { code: -32603, message: String(err?.message ?? err) } });
+          }
+        })
+        .finally(() => {
+          pending -= 1;
+          maybeExit();
+        });
+    }
+  });
+
+  process.stdin.on('end', () => {
+    ended = true;
+    maybeExit();
+  });
+}
+
+const isMain =
+  typeof process.argv[1] === 'string' &&
+  path.resolve(process.argv[1]).toLowerCase() === path.resolve(fileURLToPath(import.meta.url)).toLowerCase();
+
+if (isMain) {
+  runStdioServer();
+}
