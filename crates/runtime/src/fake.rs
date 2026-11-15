@@ -8,7 +8,9 @@ use std::task::{Context, Poll};
 use std::time::Duration;
 
 use futures_core::Stream;
-use harness_types::{CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities};
+use harness_types::{
+    CallId, ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage,
+};
 use serde_json::Value;
 use tokio::sync::Notify;
 use tokio_util::sync::CancellationToken;
@@ -34,6 +36,33 @@ impl FakeStepScript {
             events: vec![
                 Ok(ModelEvent::TextDelta {
                     text: content.into(),
+                }),
+                Ok(ModelEvent::Finished {
+                    finish_reason: "stop".to_string(),
+                    native_finish_reason: None,
+                }),
+            ],
+            delay: None,
+            on_start: None,
+            wait_for_release: None,
+        }
+    }
+
+    /// 返回纯文本与指定 `cache_read_tokens` 用量统计 / Emit text delta, usage with cache_read_tokens, and finish.
+    pub fn text_with_cache_read(content: impl Into<String>, cache_read_tokens: u64) -> Self {
+        Self {
+            events: vec![
+                Ok(ModelEvent::TextDelta {
+                    text: content.into(),
+                }),
+                Ok(ModelEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: cache_read_tokens + 200,
+                        output_tokens: 64,
+                        cache_read_tokens,
+                        cache_write_tokens: 0,
+                        reasoning_tokens: None,
+                    },
                 }),
                 Ok(ModelEvent::Finished {
                     finish_reason: "stop".to_string(),

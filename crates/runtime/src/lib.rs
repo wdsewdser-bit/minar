@@ -5,11 +5,16 @@
 //! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
 
 pub mod actor;
+pub mod cache_guard;
 pub mod fake;
 pub mod policy;
 pub mod slump_guard;
 pub mod tier_router;
 
+pub use cache_guard::{
+    CacheDowngradeEvent, CacheInvalidationGuard, ModelChannelKey, PendingSwitchCheck,
+    CACHE_DROP_THRESHOLD_PERCENT, CACHE_INVALIDATION_WARNING_CODE,
+};
 pub use actor::{
     RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot,
     SessionActorState, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest,

@@ -15,10 +15,10 @@ use futures_core::Stream;
 use harness_types::events::{PreflightCompileStatus, RunStatus};
 use harness_types::features::tool_surface;
 use harness_types::{
-    BlobRef, Block, CallId, DeviceId, EpochId, HarnessFeatures, InputId, Message, MessageId,
-    ModelEvent, ModelSelector, OverrideDuration, PersistentEvent, PreparedRequest, Provenance,
-    ProviderError, QuotaBucketId, RejectionError, RequestCapabilities, Role, RunId, SessionId,
-    StepId, ThinkingLevel, Tier,
+    BlobRef, Block, CallId, DeviceId, EpochId, EphemeralNotification, HarnessFeatures, InputId,
+    Message, MessageId, ModelEvent, ModelSelector, OverrideDuration, PersistentEvent,
+    PreparedRequest, Provenance, ProviderId, ProviderError, QuotaBucketId, RejectionError,
+    RequestCapabilities, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -27,6 +27,7 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::cache_guard::CacheDowngradeEvent;
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision};
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
@@ -156,6 +157,12 @@ impl SessionActorConfig {
             max_steps_per_turn: 32,
         }
     }
+
+    /// 设置估计的上下文窗口 Token 数（用于路径 A/B 路由判断）/ Set estimated window token count.
+    pub fn with_estimated_window_tokens(mut self, tokens: u64) -> Self {
+        self.estimated_window_tokens = tokens;
+        self
+    }
 }
 
 /// 提交给会话 Actor 的回合请求 / Turn submission payload.
@@ -222,7 +229,10 @@ pub struct TurnOutcome {
     pub hot_cache_preserved: bool,
     pub squash_triggered: bool,
     pub applied_file_changes: usize,
+    pub override_outcomes: Vec<OverrideOutcome>,
     pub slump_escalations: Vec<SlumpEscalation>,
+    pub cache_downgrades: Vec<CacheDowngradeEvent>,
+    pub warnings: Vec<EphemeralNotification>,
     pub rejections: Vec<RejectionError>,
     pub tool_outputs: Vec<ToolOutputRecord>,
     pub events: Vec<PersistentEvent>,
@@ -397,6 +407,7 @@ struct QueuedTurn {
 struct StepModelOutput {
     text: String,
     tool_calls: Vec<CollectedToolCall>,
+    last_usage: Option<TokenUsage>,
 }
 
 #[derive(Clone, Debug)]
@@ -423,7 +434,12 @@ struct ActiveTurn {
     applied_file_changes: usize,
     explicit_squash_requested: bool,
     preflight_status: Option<PreflightCompileStatus>,
+    step_provider_id: ProviderId,
+    step_model_id: String,
+    override_outcomes: Vec<OverrideOutcome>,
     slump_escalations: Vec<SlumpEscalation>,
+    cache_downgrades: Vec<CacheDowngradeEvent>,
+    warnings: Vec<EphemeralNotification>,
     rejections: Vec<RejectionError>,
     tool_outputs: Vec<ToolOutputRecord>,
     events: Vec<PersistentEvent>,
@@ -572,6 +588,7 @@ where
 
         let caps = self.backend.capabilities();
         let mut initial_events = Vec::new();
+        let mut initial_overrides = Vec::new();
         if let Some(selector) = queued.request.override_selector.clone() {
             match self.tier_router.apply_override(
                 selector,
@@ -579,7 +596,8 @@ where
                 self.estimated_window_tokens,
             ) {
                 Ok(outcome) => {
-                    initial_events.push(outcome.event);
+                    initial_events.push(outcome.event.clone());
+                    initial_overrides.push(outcome);
                 }
                 Err(rej) => {
                     let _ = self.tier_router.on_turn_finished();
@@ -635,7 +653,12 @@ where
             applied_file_changes: 0,
             explicit_squash_requested: explicit_squash,
             preflight_status: None,
+            step_provider_id: active.provider_id,
+            step_model_id: active.model_id,
+            override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
+            cache_downgrades: Vec::new(),
+            warnings: Vec::new(),
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
             events: initial_events,
@@ -657,6 +680,8 @@ where
 
     fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
         let active = self.tier_router.active().clone();
+        turn.step_provider_id = active.provider_id.clone();
+        turn.step_model_id = active.model_id.clone();
         let step_num = turn.steps_executed + 1;
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
@@ -698,6 +723,17 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
+                        if let Some(usage) = output.last_usage {
+                            if let Some(alert) = self.tier_router.observe_usage(
+                                &turn.step_provider_id,
+                                &turn.step_model_id,
+                                usage.cache_read_tokens,
+                            ) {
+                                turn.warnings.push(alert.notification.clone());
+                                turn.cache_downgrades.push(alert);
+                            }
+                        }
+
                         if !output.text.is_empty() {
                             if !turn.assistant_text.is_empty() {
                                 turn.assistant_text.push('\n');
@@ -895,7 +931,7 @@ where
                     self.estimated_window_tokens,
                 ) {
                     Ok(outcome) => {
-                        turn.events.push(outcome.event);
+                        turn.events.push(outcome.event.clone());
                         let msg = json!({
                             "ok": true,
                             "active_tier": outcome.active.tier,
@@ -905,6 +941,7 @@ where
                             "routing_mode": outcome.routing_mode,
                         })
                         .to_string();
+                        turn.override_outcomes.push(outcome);
                         (msg, false)
                     }
                     Err(rej) => {
@@ -1011,7 +1048,10 @@ where
                 hot_cache_preserved,
                 squash_triggered,
                 applied_file_changes: turn.applied_file_changes,
+                override_outcomes: turn.override_outcomes,
                 slump_escalations: turn.slump_escalations,
+                cache_downgrades: turn.cache_downgrades,
+                warnings: turn.warnings,
                 rejections: turn.rejections,
                 tool_outputs: turn.tool_outputs,
                 events: turn.events,
@@ -1083,6 +1123,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
     let mut text = String::new();
     let mut tool_calls = Vec::new();
+    let mut last_usage = None;
 
     loop {
         let next_item = tokio::select! {
@@ -1093,7 +1134,9 @@ async fn execute_backend_step<B: RuntimeBackend>(
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { .. })) => {}
-            Some(Ok(ModelEvent::Usage { .. })) => {}
+            Some(Ok(ModelEvent::Usage { usage })) => {
+                last_usage = Some(usage);
+            }
             Some(Ok(ModelEvent::ToolCall {
                 call_id,
                 name,
@@ -1110,7 +1153,11 @@ async fn execute_backend_step<B: RuntimeBackend>(
         }
     }
 
-    Ok(StepModelOutput { text, tool_calls })
+    Ok(StepModelOutput {
+        text,
+        tool_calls,
+        last_usage,
+    })
 }
 
 fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {

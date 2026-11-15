@@ -6,12 +6,14 @@ use std::time::Duration;
 
 use harness_runtime::{
     evaluate_idle_squash_policy, FakeBackend, FakeStepScript, FakeToolRunner, IdleSquashContext,
-    RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState,
-    SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
-    ToolExecResult, TurnRequest, RUN_FINISHED_REASON_EMPTY_RESPONSE,
-    RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
+    ModelChannelKey, RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle,
+    SessionActorState, SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter,
+    TierRouterConfig, ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
+    RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
 };
-use harness_types::events::{PersistentEvent, PreflightCompileStatus, RunStatus};
+use harness_types::events::{
+    EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus,
+};
 use harness_types::{
     CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError,
     ProviderId, RejectionCode, RequestCapabilities, SessionId, ThinkingLevel, Tier,
@@ -1162,6 +1164,372 @@ async fn empty_model_response_has_distinct_run_finished_reason_from_readonly_tur
     assert!(empty_out.hot_cache_preserved);
     assert!(!readonly_out.squash_triggered);
     assert!(readonly_out.hot_cache_preserved);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+fn lossless_backend_with_opus_baseline() -> (Arc<FakeBackend>, SessionActorConfig) {
+    let mut caps = RequestCapabilities::native_api(300);
+    caps.lossless_thinking_switch = true;
+    let backend = Arc::new(FakeBackend::new(caps));
+
+    let mut router_cfg = test_router_config(Tier::High);
+    let claude = ProviderId("claude".to_string());
+    let bedrock = ProviderId("bedrock".to_string());
+    router_cfg.enabled_pool.push(ModelPoolItem {
+        provider_id: claude.clone(),
+        model_id: "haiku".to_string(),
+        alias: "claude/haiku".to_string(),
+        default_thinking: ThinkingLevel::Off,
+        supports_vision: false,
+        context_window: 200_000,
+        max_output_tokens: 8_192,
+    });
+    router_cfg.enabled_pool.push(ModelPoolItem {
+        provider_id: bedrock,
+        model_id: "opus".to_string(),
+        alias: "bedrock/opus".to_string(),
+        default_thinking: ThinkingLevel::High,
+        supports_vision: true,
+        context_window: 200_000,
+        max_output_tokens: 16_384,
+    });
+
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-cache-guard".to_string()),
+        HarnessFeatures::ultra_saver(),
+        router_cfg,
+    )
+    .with_estimated_window_tokens(12_000);
+    (backend, cfg)
+}
+
+#[tokio::test]
+async fn cache_guard_downgrades_on_60_percent_drop_warns_and_routes_next_switch_to_path_b() {
+    let (backend, cfg) = lossless_backend_with_opus_baseline();
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm baseline", 10_000),
+        FakeStepScript::text_with_cache_read("after thinking switch (60% drop)", 4_000),
+        FakeStepScript::text_with_cache_read("next turn path B", 4_000),
+    ]);
+
+    let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    // Turn 1：建立基线 cache_read = 10_000。
+    let t1 = actor
+        .submit_turn(TurnRequest::new("turn 1"))
+        .await
+        .expect("t1");
+    assert!(t1.cache_downgrades.is_empty());
+    assert!(t1.warnings.is_empty());
+
+    // Turn 2：同模型仅切思考（High -> XHigh），首次走路径 A (InPlace)，但实测暴跌 60% -> 降级并告警。
+    let switch_sel = ModelSelector {
+        tier: None,
+        explicit_model: None,
+        thinking: Some(ThinkingLevel::XHigh),
+        duration: OverrideDuration::Turn,
+    };
+    let t2 = actor
+        .submit_turn(TurnRequest::new("turn 2").with_override(switch_sel.clone()))
+        .await
+        .expect("t2");
+    assert_eq!(t2.override_outcomes.len(), 1);
+    assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+    assert_eq!(t2.cache_downgrades.len(), 1);
+    assert_eq!(
+        t2.cache_downgrades[0].key,
+        ModelChannelKey::new(ProviderId("claude".into()), "opus")
+    );
+    assert_eq!(t2.cache_downgrades[0].drop_percent, 60);
+    assert_eq!(t2.warnings.len(), 1);
+    assert!(matches!(
+        &t2.warnings[0],
+        EphemeralNotification::ServerWarning { code, .. }
+            if code == CACHE_INVALIDATION_WARNING_CODE
+    ));
+
+    // Turn 3：同一模型+通道再次切思考，必须读到降级后的 false 而走路径 B (ShadowConsultAndInject)。
+    let t3 = actor
+        .submit_turn(TurnRequest::new("turn 3").with_override(switch_sel))
+        .await
+        .expect("t3");
+    assert_eq!(t3.override_outcomes.len(), 1);
+    assert_eq!(
+        t3.override_outcomes[0].routing_mode,
+        RoutingMode::ShadowConsultAndInject
+    );
+    assert!(t3.cache_downgrades.is_empty());
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cache_guard_does_not_downgrade_on_40_percent_drop() {
+    let (backend, cfg) = lossless_backend_with_opus_baseline();
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm baseline", 10_000),
+        FakeStepScript::text_with_cache_read("40% drop is within threshold", 6_000),
+        FakeStepScript::text_with_cache_read("next switch still path A", 6_000),
+    ]);
+
+    let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    let _ = actor.submit_turn(TurnRequest::new("t1")).await.expect("t1");
+    let switch_sel = ModelSelector {
+        tier: None,
+        explicit_model: None,
+        thinking: Some(ThinkingLevel::XHigh),
+        duration: OverrideDuration::Turn,
+    };
+    let t2 = actor
+        .submit_turn(TurnRequest::new("t2").with_override(switch_sel.clone()))
+        .await
+        .expect("t2");
+    assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+    assert!(t2.cache_downgrades.is_empty());
+    assert!(t2.warnings.is_empty());
+
+    // 下一次切换仍应保持路径 A (InPlace)。
+    let t3 = actor
+        .submit_turn(TurnRequest::new("t3").with_override(switch_sel))
+        .await
+        .expect("t3");
+    assert_eq!(t3.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[test]
+fn cache_guard_isolates_opus_downgrade_from_haiku_and_other_backend_same_model() {
+    let (_, cfg) = lossless_backend_with_opus_baseline();
+    let mut router = TierRouter::new(cfg.router_config).expect("router");
+    let mut caps = RequestCapabilities::native_api(300);
+    caps.lossless_thinking_switch = true;
+
+    let claude = ProviderId("claude".into());
+    let bedrock = ProviderId("bedrock".into());
+
+    // 预热 claude/opus 后切思考并发生 60% 暴跌，仅降级 ("claude", "opus")。
+    assert!(router.observe_usage(&claude, "opus", 10_000).is_none());
+    let ov1 = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("ov1");
+    assert_eq!(ov1.routing_mode, RoutingMode::InPlace);
+    let alert = router.observe_usage(&claude, "opus", 4_000);
+    assert!(alert.is_some());
+    let _ = router.on_turn_finished();
+
+    assert!(!router.effective_lossless_thinking_switch(&claude, "opus", &caps));
+    assert!(router.effective_lossless_thinking_switch(&claude, "haiku", &caps));
+    assert!(router.effective_lossless_thinking_switch(&bedrock, "opus", &caps));
+
+    // claude/opus 再次切思考走路径 B。
+    let opus_again = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/opus".into()),
+                thinking: Some(ThinkingLevel::Medium),
+                duration: OverrideDuration::Turn,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("opus again");
+    assert_eq!(opus_again.routing_mode, RoutingMode::ShadowConsultAndInject);
+    let _ = router.on_turn_finished();
+
+    // 切到 claude/haiku（Pinned）后同模型切思考仍走路径 A。
+    let _ = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/haiku".into()),
+                thinking: Some(ThinkingLevel::Off),
+                duration: OverrideDuration::Pinned,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("pin haiku");
+    let haiku_switch = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::Low),
+                duration: OverrideDuration::Turn,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("haiku switch");
+    assert_eq!(haiku_switch.routing_mode, RoutingMode::InPlace);
+    let _ = router.on_turn_finished();
+
+    // 切到另一后端同名模型 bedrock/opus（Pinned）后同模型切思考也仍走路径 A。
+    let _ = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: Some("bedrock/opus".into()),
+                thinking: Some(ThinkingLevel::High),
+                duration: OverrideDuration::Pinned,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("pin bedrock opus");
+    let bedrock_switch = router
+        .apply_override(
+            ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            },
+            &caps,
+            12_000,
+        )
+        .expect("bedrock switch");
+    assert_eq!(bedrock_switch.routing_mode, RoutingMode::InPlace);
+}
+
+#[tokio::test]
+async fn cache_guard_no_switch_drop_does_not_downgrade() {
+    let (backend, cfg) = lossless_backend_with_opus_baseline();
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("ttl expired without switch", 1_000),
+        FakeStepScript::text_with_cache_read("cross-model borrow", 500),
+        FakeStepScript::text_with_cache_read("still lossless", 10_000),
+    ]);
+
+    let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    let _ = actor.submit_turn(TurnRequest::new("t1")).await.expect("t1");
+    // Turn 2：无切换，即使 cache_read 跌 90% 也不降级。
+    let t2 = actor.submit_turn(TurnRequest::new("t2")).await.expect("t2");
+    assert!(t2.cache_downgrades.is_empty());
+    assert!(t2.warnings.is_empty());
+
+    // Turn 3：跨模型借调 claude/fable（走路径 B），也不降级。
+    let cross_sel = ModelSelector {
+        tier: None,
+        explicit_model: Some("claude/fable".into()),
+        thinking: Some(ThinkingLevel::Medium),
+        duration: OverrideDuration::Turn,
+    };
+    let t3 = actor
+        .submit_turn(TurnRequest::new("t3").with_override(cross_sel))
+        .await
+        .expect("t3");
+    assert_eq!(
+        t3.override_outcomes[0].routing_mode,
+        RoutingMode::ShadowConsultAndInject
+    );
+    assert!(t3.cache_downgrades.is_empty());
+
+    // Turn 4：之后对 claude/opus 做同模型切思考仍走路径 A (InPlace)。
+    let t4 = actor
+        .submit_turn(TurnRequest::new("t4").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("t4");
+    assert_eq!(t4.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cache_guard_cold_start_zero_does_not_false_positive() {
+    let (backend, cfg) = lossless_backend_with_opus_baseline();
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // 冷启动前 cache_read = 0，切思考后仍为 0，不得误判降级。
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("cold switch", 0),
+        FakeStepScript::text_with_cache_read("second switch still path A", 0),
+    ]);
+
+    let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+
+    let switch_sel = ModelSelector {
+        tier: None,
+        explicit_model: None,
+        thinking: Some(ThinkingLevel::XHigh),
+        duration: OverrideDuration::Turn,
+    };
+    let t1 = actor
+        .submit_turn(TurnRequest::new("t1").with_override(switch_sel.clone()))
+        .await
+        .expect("t1");
+    assert_eq!(t1.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+    assert!(t1.cache_downgrades.is_empty());
+    assert!(t1.warnings.is_empty());
+
+    let t2 = actor
+        .submit_turn(TurnRequest::new("t2").with_override(switch_sel))
+        .await
+        .expect("t2");
+    assert_eq!(t2.override_outcomes[0].routing_mode, RoutingMode::InPlace);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn cache_guard_backend_declared_false_is_not_monitored() {
+    let mut caps = RequestCapabilities::native_api(300);
+    caps.lossless_thinking_switch = false;
+    let backend = Arc::new(FakeBackend::new(caps));
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // 小窗口（< 4k）下即使原位切换，由于后端已声明 lossless_thinking_switch = false，也不参与监控与告警。
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-declared-false".into()),
+        HarnessFeatures::ultra_saver(),
+        test_router_config(Tier::High),
+    )
+    .with_estimated_window_tokens(1_000);
+
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("dropped", 1_000),
+    ]);
+
+    let actor = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
+    let _ = actor.submit_turn(TurnRequest::new("t1")).await.expect("t1");
+    let t2 = actor
+        .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("t2");
+    assert!(t2.cache_downgrades.is_empty());
+    assert!(t2.warnings.is_empty());
 
     actor.shutdown().await.expect("shutdown");
 }

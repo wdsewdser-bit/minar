@@ -11,6 +11,8 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
+use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard};
+
 /// 大上下文窗口下触发「影子会诊注入」的 Token 阈值（SPEC 0.6）。
 /// Context window token threshold above which cross-model or non-lossless turn overrides
 /// switch to `ShadowConsultAndInject` instead of in-place switching (SPEC 0.6).
@@ -89,6 +91,7 @@ pub struct TierRouter {
     active_override_duration: Option<OverrideDuration>,
     tier_bindings: BTreeMap<Tier, TierBindingInfo>,
     enabled_pool: Vec<ModelPoolItem>,
+    cache_guard: CacheInvalidationGuard,
 }
 
 impl TierRouter {
@@ -128,6 +131,7 @@ impl TierRouter {
             active_override_duration: None,
             tier_bindings,
             enabled_pool: config.enabled_pool,
+            cache_guard: CacheInvalidationGuard::new(),
         })
     }
 
@@ -151,6 +155,43 @@ impl TierRouter {
         self.enabled_pool.iter().map(|m| m.alias.clone()).collect()
     }
 
+    /// 返回关联的缓存失效守卫只读引用 / Return a reference to the `CacheInvalidationGuard`.
+    pub fn cache_guard(&self) -> &CacheInvalidationGuard {
+        &self.cache_guard
+    }
+
+    /// 返回关联的缓存失效守卫可变引用 / Return a mutable reference to the `CacheInvalidationGuard`.
+    pub fn cache_guard_mut(&mut self) -> &mut CacheInvalidationGuard {
+        &mut self.cache_guard
+    }
+
+    /// 查询当前「模型 + 通道」的有效 `lossless_thinking_switch`（已计入动态降级）。
+    /// Query effective `lossless_thinking_switch` for a model+channel after dynamic downgrades.
+    pub fn effective_lossless_thinking_switch(
+        &self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        capabilities: &RequestCapabilities,
+    ) -> bool {
+        self.cache_guard.effective_lossless_thinking_switch(
+            provider_id,
+            model_id,
+            capabilities.lossless_thinking_switch,
+        )
+    }
+
+    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级。
+    /// Observe `cache_read_tokens` for a completed step and trigger downgrade if needed.
+    pub fn observe_usage(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        cache_read_tokens: u64,
+    ) -> Option<CacheDowngradeEvent> {
+        self.cache_guard
+            .observe_usage(provider_id, model_id, cache_read_tokens)
+    }
+
     /// 校验并应用一次模型/思考越级请求（SPEC 0.6 & 1.8 `UNAVAILABLE_MODEL_OVERRIDE`）。
     /// Validate and apply a `ModelSelector` override (SPEC 0.6 & 1.8 `UNAVAILABLE_MODEL_OVERRIDE`).
     pub fn apply_override(
@@ -162,11 +203,15 @@ impl TierRouter {
         let target = self.resolve_selector(&selector)?;
         let previous = self.active.clone();
 
+        let effective_lossless = self.cache_guard.effective_lossless_thinking_switch(
+            &target.provider_id,
+            &target.model_id,
+            capabilities.lossless_thinking_switch,
+        );
         let model_changed = target.provider_id != self.baseline.provider_id
             || target.model_id != self.baseline.model_id;
         let thinking_changed = target.thinking != self.baseline.thinking;
-        let invalidates_cache =
-            model_changed || (thinking_changed && !capabilities.lossless_thinking_switch);
+        let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
 
         let routing_mode = match selector.duration {
             OverrideDuration::Pinned => RoutingMode::InPlace,
@@ -182,6 +227,25 @@ impl TierRouter {
         let requires_skeletal_handoff = selector.duration == OverrideDuration::Pinned
             && invalidates_cache
             && estimated_window_tokens > PINNED_HANDOFF_WINDOW_THRESHOLD;
+
+        // 仅当后端有效支持无损切思考、且相对当前活跃模型发生「同模型、仅改思考强度」的原位切换时挂起监控；
+        // 跨模型借调或走影子会诊时不挂起监控（并清除旧挂起以免误判）。
+        let same_as_previous_model =
+            target.provider_id == previous.provider_id && target.model_id == previous.model_id;
+        let thinking_changed_from_prev = target.thinking != previous.thinking;
+        if routing_mode == RoutingMode::InPlace
+            && same_as_previous_model
+            && thinking_changed_from_prev
+            && effective_lossless
+        {
+            self.cache_guard.arm_in_place_thinking_switch(
+                &target.provider_id,
+                &target.model_id,
+                capabilities.lossless_thinking_switch,
+            );
+        } else {
+            self.cache_guard.clear_pending();
+        }
 
         let replaced_existing_override = match selector.duration {
             OverrideDuration::Pinned => {
@@ -243,6 +307,7 @@ impl TierRouter {
     /// Called unconditionally at turn end (succeeded, failed, or cancelled) to revert
     /// `Turn` / `Once` overrides back to `baseline`, while preserving `Pinned` switches.
     pub fn on_turn_finished(&mut self) -> RevertOutcome {
+        self.cache_guard.clear_pending();
         match self.active_override_duration {
             Some(OverrideDuration::Turn) | Some(OverrideDuration::Once) => {
                 self.revert_to_baseline("turn_idle_revert")
