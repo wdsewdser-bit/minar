@@ -1,8 +1,10 @@
-// 安全尾部思考块剥离器：仅在 Idle 边界且进程退出后执行；写前备份、原子重命名、写后校验与失败自动还原。
-// Safe tail thinking stripper: Idle-only after process exit; pre-write backup, atomic rename, post-verify, auto-restore on failure.
+// 安全尾部思考块剥离器：仅在 Idle 边界且进程退出后执行；写前备份、原子重命名、TOCTOU 复核、写后校验与失败自动还原。
+// Safe tail thinking stripper: Idle-only after exit; pre-write backup, atomic rename, mtime/size guard, post-verify, auto-restore.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+
+export const DEFAULT_MAX_BACKUPS = 3;
 
 export class StripForbiddenError extends Error {
   constructor(message, details = {}) {
@@ -22,28 +24,42 @@ export class StripVerificationError extends Error {
   }
 }
 
+export class StripConcurrentWriteError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'StripConcurrentWriteError';
+    this.code = 'CONCURRENT_TRANSCRIPT_MODIFICATION';
+    this.details = details;
+  }
+}
+
 /**
- * 判断转写条目是否为“真实用户输入”（排除 tool_result 与 isMeta 等合成条目）。
- * Determine whether a transcript entry is a real user prompt (excluding tool_result and isMeta synthetic entries).
+ * 判断转写条目是否为“真实用户输入”：
+ * - 排除 isMeta、toolUseResult 与包含 tool_result 块的条目（即使附带 <system-reminder> text 块）
+ * - 识别纯字符串以及图片/文档等非纯文本真实用户输入块
+ *
+ * Determine whether a transcript entry is a real user prompt:
+ * - Excludes isMeta, toolUseResult, and entries containing tool_result (even if paired with <system-reminder> text)
+ * - Recognizes string prompts as well as non-text user inputs (image, document, etc.)
  */
 export function isRealUserEntry(entry) {
-  if (!entry || entry.type !== 'user' || entry.isMeta === true || !entry.message) {
+  if (!entry || entry.type !== 'user' || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
     return false;
   }
   const content = entry.message.content;
   if (typeof content === 'string') {
-    return true;
+    return content.length > 0;
   }
   if (Array.isArray(content)) {
-    return content.some((c) => c && c.type === 'text');
+    if (content.length === 0) return false;
+    if (content.some((c) => c && c.type === 'tool_result')) {
+      return false;
+    }
+    return content.some((c) => c && typeof c.type === 'string' && !isThinkingBlock(c));
   }
   return false;
 }
 
-/**
- * 解析 JSONL 文本为条目数组；任何一行解析失败均立即报错。
- * Parse JSONL text into entries; throws immediately if any non-empty line is invalid JSON.
- */
 export function parseTranscriptJsonl(rawText) {
   if (typeof rawText !== 'string') {
     throw new Error('Transcript content must be a string');
@@ -71,11 +87,39 @@ function isThinkingBlock(block) {
 }
 
 /**
- * 纯函数：计算剥离最后一个真实用户输入之后的助手思考块，并重挂被删条目的子条目 parentUuid。
- * Pure transform: strip assistant thinking blocks after the last real user prompt and relink parentUuid across dropped entries.
+ * 检查最后一个真实用户输入之后的转写尾部是否存在未闭合的 tool_use。
+ * Detect any unclosed tool_use in the transcript tail after lastRealUserIdx.
  */
-export function stripTailFromEntries(entries) {
+export function findUnclosedTailTools(entries, lastRealUserIdx) {
+  const openTools = new Set();
+  for (let i = lastRealUserIdx + 1; i < entries.length; i++) {
+    const e = entries[i];
+    if (e.type === 'assistant' && Array.isArray(e.message?.content)) {
+      for (const c of e.message.content) {
+        if (c?.type === 'tool_use' && c.id) {
+          openTools.add(c.id);
+        }
+      }
+    } else if (e.type === 'user' && Array.isArray(e.message?.content)) {
+      for (const c of e.message.content) {
+        if (c?.type === 'tool_result' && c.tool_use_id) {
+          openTools.delete(c.tool_use_id);
+        }
+      }
+    }
+  }
+  return [...openTools];
+}
+
+/**
+ * 纯函数：剥离最后一个真实用户输入之后的助手思考块，并保护受保护 UUID（如 last_assistant_uuid）与链尾不被删空。
+ * Pure transform: strip tail assistant thinking blocks, preserving protected UUIDs (e.g. last_assistant_uuid) and unclosed tool guard.
+ */
+export function stripTailFromEntries(entries, options = {}) {
+  const { protectedUuids = [] } = options;
+  const protectedSet = new Set((protectedUuids || []).filter(Boolean));
   const cloned = deepClone(entries);
+
   let lastRealUserIdx = -1;
   for (let i = 0; i < cloned.length; i++) {
     if (isRealUserEntry(cloned[i])) {
@@ -90,24 +134,54 @@ export function stripTailFromEntries(entries) {
       strippedBlocks: 0,
       droppedEntries: 0,
       droppedUuids: new Map(),
+      preservedUuids: new Set(),
       entries: cloned,
     };
   }
 
+  const unclosedTools = findUnclosedTailTools(cloned, lastRealUserIdx);
+  if (unclosedTools.length > 0) {
+    throw new StripForbiddenError(
+      `Refusing to strip transcript containing unclosed tool_use in tail: ${unclosedTools.join(', ')}`,
+      { unclosedTools }
+    );
+  }
+
+  // 找出最后一条助手条目 UUID：若其仅有思考块且受保护或位于链尾无后续非思考子节点，则保留以防悬空
+  let lastAssistantIdx = -1;
+  for (let i = cloned.length - 1; i > lastRealUserIdx; i--) {
+    if (cloned[i]?.type === 'assistant') {
+      lastAssistantIdx = i;
+      break;
+    }
+  }
+
   let strippedBlocks = 0;
   const droppedUuids = new Map();
+  const preservedUuids = new Set();
   const out = [];
 
   for (let i = 0; i < cloned.length; i++) {
     const entry = cloned[i];
     if (i > lastRealUserIdx && entry.type === 'assistant' && Array.isArray(entry.message?.content)) {
-      const beforeLen = entry.message.content.length;
-      const filtered = entry.message.content.filter((c) => !isThinkingBlock(c));
-      const removedHere = beforeLen - filtered.length;
-      if (removedHere > 0) {
-        strippedBlocks += removedHere;
-        entry.message.content = filtered;
-        if (filtered.length === 0) {
+      const nonThinking = entry.message.content.filter((c) => !isThinkingBlock(c));
+      const hasThinking = nonThinking.length < entry.message.content.length;
+
+      if (hasThinking) {
+        const wouldEmpty = nonThinking.length === 0;
+        const isProtected = Boolean(entry.uuid && protectedSet.has(entry.uuid));
+        const isTerminalAssistantTip = i === lastAssistantIdx && wouldEmpty;
+
+        // 若删除思考块会清空已上报的 last_assistant_uuid 或链尾条目，保留该条目不动以防 UUID 悬空
+        if (wouldEmpty && (isProtected || isTerminalAssistantTip)) {
+          if (entry.uuid) preservedUuids.add(entry.uuid);
+          out.push(entry);
+          continue;
+        }
+
+        strippedBlocks += entry.message.content.length - nonThinking.length;
+        entry.message.content = nonThinking;
+        if (nonThinking.length === 0) {
           if (entry.uuid) {
             droppedUuids.set(entry.uuid, entry.parentUuid ?? null);
           }
@@ -118,8 +192,6 @@ export function stripTailFromEntries(entries) {
     out.push(entry);
   }
 
-  // 解析跨多个被删条目的祖先 parentUuid，带环保护。
-  // Resolve surviving ancestor parentUuid across consecutive dropped entries with cycle protection.
   const resolveParent = (startUuid) => {
     let cur = startUuid;
     const seen = new Set();
@@ -145,6 +217,7 @@ export function stripTailFromEntries(entries) {
     strippedBlocks,
     droppedEntries: droppedUuids.size,
     droppedUuids,
+    preservedUuids,
     entries: out,
   };
 }
@@ -154,17 +227,16 @@ function stableEqual(a, b) {
 }
 
 /**
- * 写后校验：
- * 1) 条目可解析且结构合法
- * 2) parentUuid 链连续、不指向已删条目且无环
- * 3) 仅最后一个真实用户输入之后的 thinking/redacted_thinking 块被删除，其余内容完全一致
- *
- * Post-write verification:
- * 1) Valid parsed JSON entries
- * 2) Continuous parentUuid chain with no dangling dropped refs and no cycles
- * 3) Only thinking/redacted_thinking blocks after lastRealUserIdx removed; everything else identical
+ * 写后校验：JSON 可解析、parentUuid 链连续无环、仅允许范围内的尾轮思考块被移除。
+ * Post-write verification: valid JSON, continuous acyclic parentUuid chain, only expected tail thinking blocks removed.
  */
-export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastRealUserIdx, droppedUuids }) {
+export function verifyStrippedTranscript({
+  beforeEntries,
+  afterEntries,
+  lastRealUserIdx,
+  droppedUuids,
+  preservedUuids = new Set(),
+}) {
   if (!Array.isArray(afterEntries)) {
     throw new Error('afterEntries must be an array');
   }
@@ -172,7 +244,6 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
   const beforeUuidSet = new Set(beforeEntries.map((e) => e.uuid).filter(Boolean));
   const afterUuidSet = new Set(afterEntries.map((e) => e.uuid).filter(Boolean));
 
-  // 检查 parentUuid 连续性与无环 / Verify parentUuid continuity and acyclicity
   const parentByUuid = new Map();
   for (const e of afterEntries) {
     if (e.uuid) parentByUuid.set(e.uuid, e.parentUuid ?? null);
@@ -180,7 +251,6 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
       if (droppedUuids && droppedUuids.has(e.parentUuid)) {
         throw new Error(`Dangling parentUuid pointing to dropped entry: ${e.parentUuid}`);
       }
-      // 若修改前父链在文件内可达，则修改后父节点必须仍在文件内
       if (beforeUuidSet.has(e.parentUuid) && !afterUuidSet.has(e.parentUuid)) {
         throw new Error(`Broken parentUuid chain: missing ancestor ${e.parentUuid}`);
       }
@@ -198,7 +268,6 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
     }
   }
 
-  // 构建 afterEntries 按索引与 uuid 的对照 / Match entries before & after
   let afterIdx = 0;
   for (let i = 0; i < beforeEntries.length; i++) {
     const b = beforeEntries[i];
@@ -211,9 +280,16 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
     }
 
     if (b.type === 'assistant' && Array.isArray(b.message?.content)) {
+      if (b.uuid && preservedUuids.has(b.uuid)) {
+        const a = afterEntries[afterIdx++];
+        const bRelinked = a ? { ...b, parentUuid: a.parentUuid } : b;
+        if (!a || !stableEqual(bRelinked, a)) {
+          throw new Error(`Protected assistant entry ${b.uuid} was unexpectedly modified`);
+        }
+        continue;
+      }
       const nonThinking = b.message.content.filter((c) => !isThinkingBlock(c));
       if (nonThinking.length === 0) {
-        // 原条目全部是 thinking，应被整体删除
         if (b.uuid && afterUuidSet.has(b.uuid)) {
           throw new Error(`Empty thinking-only entry ${b.uuid} should have been dropped`);
         }
@@ -232,7 +308,6 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
       if (!stableEqual(nonThinking, a.message.content)) {
         throw new Error(`Non-thinking content changed in assistant entry ${a.uuid || i}`);
       }
-      // 比较除 message.content 与 parentUuid 外的其他字段
       const bRest = { ...b, parentUuid: a.parentUuid, message: { ...b.message, content: nonThinking } };
       if (!stableEqual(bRest, a)) {
         throw new Error(`Unexpected field mutation in assistant entry ${a.uuid || i}`);
@@ -255,8 +330,31 @@ export function verifyStrippedTranscript({ beforeEntries, afterEntries, lastReal
 }
 
 /**
- * 原地安全剥离 .jsonl 尾部思考块（写前备份 + 临时文件原子重命名 + 写后校验 + 失败还原）。
- * Safely strip tail thinking blocks in-place (pre-write backup + temp file atomic rename + post-verify + auto-restore).
+ * 轮转历史 .bak-* 备份，只保留最近 maxBackups 份以防磁盘膨胀。
+ * Rotate historical .bak-* backups, keeping only the most recent maxBackups copies.
+ */
+function rotateBackups(dir, baseName, maxBackups, fsOps) {
+  if (!Number.isInteger(maxBackups) || maxBackups < 1) return [];
+  const prefix = `${baseName}.bak-`;
+  const candidates = fsOps
+    .readdirSync(dir)
+    .filter((f) => f.startsWith(prefix))
+    .sort(); // ISO 时间戳前缀可直接按字典序升序排列
+  const removed = [];
+  while (candidates.length > maxBackups) {
+    const oldest = candidates.shift();
+    const oldestPath = path.join(dir, oldest);
+    try {
+      fsOps.unlinkSync(oldestPath);
+      removed.push(oldestPath);
+    } catch { /* ignore cleanup error */ }
+  }
+  return removed;
+}
+
+/**
+ * 原地安全剥离 .jsonl 尾部思考块（状态门禁 + 先备份 + 原子 write/rename + mtime/size TOCTOU 复核 + 写后校验还原 + 备份轮转）。
+ * Safely strip tail thinking blocks in-place (guard + backup + temp write + mtime/size check + atomic rename + verify/restore + backup rotation).
  */
 export function stripTailFile(filePath, options = {}) {
   const {
@@ -265,9 +363,11 @@ export function stripTailFile(filePath, options = {}) {
     dryRun = false,
     fsOps = fs,
     verifyHook = null,
+    beforeRenameHook = null,
+    protectedUuids = [],
+    maxBackups = DEFAULT_MAX_BACKUPS,
   } = options;
 
-  // 1. 状态与工具循环保护 / State & tool-loop guard
   if (guard) {
     const { state, activeProcess, activeQuery, hasOpenTools } = guard;
     if (state !== 'Idle' || activeProcess || activeQuery || hasOpenTools) {
@@ -282,9 +382,10 @@ export function stripTailFile(filePath, options = {}) {
     throw new Error(`Transcript file not found: ${filePath}`);
   }
 
+  const initialStat = fsOps.statSync(filePath);
   const originalRaw = fsOps.readFileSync(filePath, 'utf8');
   const beforeEntries = parseTranscriptJsonl(originalRaw);
-  const plan = stripTailFromEntries(beforeEntries);
+  const plan = stripTailFromEntries(beforeEntries, { protectedUuids });
 
   if (!plan.changed) {
     return {
@@ -311,42 +412,51 @@ export function stripTailFile(filePath, options = {}) {
     };
   }
 
-  // 2. 先备份 / Create backup before modifying target
+  // 1. 先备份 / Pre-write backup
   const ts = new Date().toISOString().replace(/[:.]/g, '-');
   const suffix = `bak-${ts}-${crypto.randomBytes(3).toString('hex')}`;
   const targetDir = path.dirname(filePath);
   const baseName = path.basename(filePath);
-  let backupPath;
+  const actualBackupDir = backupDir || targetDir;
   if (backupDir) {
     fsOps.mkdirSync(backupDir, { recursive: true });
-    backupPath = path.join(backupDir, `${baseName}.${suffix}`);
-  } else {
-    backupPath = path.join(targetDir, `${baseName}.${suffix}`);
   }
+  const backupPath = path.join(actualBackupDir, `${baseName}.${suffix}`);
   fsOps.writeFileSync(backupPath, originalRaw, 'utf8');
 
-  // 3. 写入同目录临时文件后原子 rename / Write temp file in same dir, then atomic rename
+  // 2. 写同目录临时文件 -> 并发修改复核(mtimeMs/size) -> 原子 rename
   const newRaw = plan.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
   const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
 
   try {
     fsOps.writeFileSync(tmpPath, newRaw, 'utf8');
+    if (beforeRenameHook) {
+      beforeRenameHook({ filePath, tmpPath, backupPath });
+    }
+    const currentStat = fsOps.statSync(filePath);
+    if (currentStat.mtimeMs !== initialStat.mtimeMs || currentStat.size !== initialStat.size) {
+      throw new StripConcurrentWriteError(
+        `Transcript modified concurrently before rename (mtime ${initialStat.mtimeMs}->${currentStat.mtimeMs}, size ${initialStat.size}->${currentStat.size})`,
+        { initialStat, currentStat }
+      );
+    }
     fsOps.renameSync(tmpPath, filePath);
   } catch (writeErr) {
-    // 写入或重命名失败：清理临时文件，确保原文件完好；若原文件已被动过则从备份还原
     try {
       if (fsOps.existsSync(tmpPath)) fsOps.unlinkSync(tmpPath);
     } catch { /* ignore cleanup failure */ }
-    try {
-      const current = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
-      if (current !== originalRaw) {
-        fsOps.writeFileSync(filePath, originalRaw, 'utf8');
-      }
-    } catch { /* ignore */ }
+    if (!(writeErr instanceof StripConcurrentWriteError)) {
+      try {
+        const current = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
+        if (current !== originalRaw) {
+          fsOps.writeFileSync(filePath, originalRaw, 'utf8');
+        }
+      } catch { /* ignore */ }
+    }
     throw writeErr;
   }
 
-  // 4. 写后回读校验，失败立即从备份还原 / Read back and verify; auto-restore from backup on any failure
+  // 3. 写后校验，失败则从备份原子还原并清理恢复临时文件
   try {
     const writtenRaw = fsOps.readFileSync(filePath, 'utf8');
     const afterEntries = parseTranscriptJsonl(writtenRaw);
@@ -355,19 +465,23 @@ export function stripTailFile(filePath, options = {}) {
       afterEntries,
       lastRealUserIdx: plan.lastRealUserIdx,
       droppedUuids: plan.droppedUuids,
+      preservedUuids: plan.preservedUuids,
     });
     if (verifyHook) {
       verifyHook({ filePath, beforeEntries, afterEntries, plan });
     }
   } catch (verifyErr) {
     let restored = false;
+    const restoreTmp = path.join(targetDir, `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
     try {
       const backupRaw = fsOps.readFileSync(backupPath, 'utf8');
-      const restoreTmp = path.join(targetDir, `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
       fsOps.writeFileSync(restoreTmp, backupRaw, 'utf8');
       fsOps.renameSync(restoreTmp, filePath);
       restored = fsOps.readFileSync(filePath, 'utf8') === originalRaw;
     } catch {
+      try {
+        if (fsOps.existsSync(restoreTmp)) fsOps.unlinkSync(restoreTmp);
+      } catch { /* ignore */ }
       restored = false;
     }
     throw new StripVerificationError(
@@ -375,6 +489,9 @@ export function stripTailFile(filePath, options = {}) {
       { restored, backupPath, reason: verifyErr.message }
     );
   }
+
+  // 4. 成功后轮转历史备份，防止磁盘膨胀 / Rotate old backups on success
+  rotateBackups(actualBackupDir, baseName, maxBackups, fsOps);
 
   return {
     changed: true,
@@ -387,10 +504,6 @@ export function stripTailFile(filePath, options = {}) {
   };
 }
 
-/**
- * 剥离后下一轮缓存命中核对：若 cache_read 未命中前缀，告警并退化关闭本会话尾部剥离。
- * Post-strip cache-hit check: if next turn misses prefix cache, return degrade=true to disable tail strip for this session.
- */
 export function verifyPostStripCacheHit({
   prevCacheRead = 0,
   prevCacheWrite = 0,

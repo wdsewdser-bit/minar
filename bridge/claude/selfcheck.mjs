@@ -1,54 +1,115 @@
-// 启动自检：检测 CLI 版本、Agent SDK 可用性、resumeSessionAt / --resume-session-at 可用性与基础结构就绪情况。
-// Startup self-check: CLI version, Agent SDK availability, resumeSessionAt / --resume-session-at support, never silent on failure.
+// 启动自检：用 require.resolve/import.meta.resolve 定位 SDK、禁止 cmd.exe 拼接、隔离标志探测 CLI。
+// Startup self-check: locate SDK via require.resolve/import.meta.resolve, forbid cmd.exe wrapper, isolate CLI probe.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
 import { createRequire } from 'node:module';
+import { fileURLToPath } from 'node:url';
 import { stripTailFromEntries } from './jsonl_strip.mjs';
 
 const require = createRequire(import.meta.url);
 
-/**
- * 解析本机 claude 可执行文件路径（Windows 优先解析真实 claude.exe 以避开 .cmd EINVAL）。
- * Resolve claude CLI executable path (on Windows, prefer claude.exe to avoid .cmd EINVAL with shell:false).
- */
-export function resolveClaudeExecutable(explicitPath = null) {
-  if (explicitPath) return explicitPath;
-  if (process.env.CLAUDE_EXE) return process.env.CLAUDE_EXE;
+export const SELFCHECK_LEAN_ENV = Object.freeze({
+  CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
+  CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
+  CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
+  CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: '1',
+});
 
-  if (process.platform === 'win32') {
-    const appData = process.env.APPDATA;
-    if (appData) {
-      const npmExe = path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
-      if (fs.existsSync(npmExe)) return npmExe;
-    }
-    const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
-    for (const dir of pathDirs) {
-      const directExe = path.join(dir, 'claude.exe');
-      if (fs.existsSync(directExe)) return directExe;
-      const npmSiblingExe = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
-      if (fs.existsSync(npmSiblingExe)) return npmSiblingExe;
-    }
-    return 'claude.exe';
+export class UnsafeExecutableError extends Error {
+  constructor(message, details = {}) {
+    super(message);
+    this.name = 'UnsafeExecutableError';
+    this.code = 'UNSAFE_EXECUTABLE';
+    this.details = details;
   }
-  return 'claude';
+}
+
+function resolveCmdShimToExe(cmdPath) {
+  if (!cmdPath || typeof cmdPath !== 'string') return null;
+  const dir = path.dirname(cmdPath);
+  const candidate = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+  if (fs.existsSync(candidate)) return candidate;
+  return null;
 }
 
 /**
- * 默认命令行执行器（不联网、不读取用户会话，带超时保护）。
- * Default CLI runner (offline, no session access, timeout-guarded).
+ * 解析并校验 claude 可执行文件路径：
+ * Windows 下严格解析为直接可执行 .exe（拒绝回退 cmd.exe /d /s /c 防止参数注入）。
+ * Resolve claude executable strictly to a direct binary (.exe on Windows, never cmd.exe wrapper).
+ */
+export function resolveClaudeExecutable(explicitPath = null) {
+  const rawCandidate = explicitPath || process.env.CLAUDE_EXE || null;
+
+  if (process.platform !== 'win32') {
+    return rawCandidate || 'claude';
+  }
+
+  if (rawCandidate) {
+    if (/\.(cmd|bat)$/i.test(rawCandidate)) {
+      const exe = resolveCmdShimToExe(rawCandidate);
+      if (exe) return exe;
+      throw new UnsafeExecutableError(`Refusing .cmd/.bat wrapper on Windows without claude.exe target: ${rawCandidate}`, {
+        candidate: rawCandidate,
+      });
+    }
+    if (path.isAbsolute(rawCandidate) || rawCandidate.toLowerCase().endsWith('.exe')) {
+      return rawCandidate;
+    }
+    // 裸命令名（如 "claude"）按 PATH 解析为 .exe
+  }
+
+  const appData = process.env.APPDATA;
+  if (appData && (!rawCandidate || rawCandidate === 'claude' || rawCandidate === 'claude.exe')) {
+    const npmExe = path.join(appData, 'npm', 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    if (fs.existsSync(npmExe)) return npmExe;
+  }
+
+  const pathDirs = (process.env.PATH || '').split(path.delimiter).filter(Boolean);
+  for (const dir of pathDirs) {
+    const directExe = path.join(dir, 'claude.exe');
+    if (fs.existsSync(directExe)) return directExe;
+    const siblingExe = path.join(dir, 'node_modules', '@anthropic-ai', 'claude-code', 'bin', 'claude.exe');
+    if (fs.existsSync(siblingExe)) return siblingExe;
+  }
+
+  if (rawCandidate) {
+    return rawCandidate.toLowerCase().endsWith('.exe') ? rawCandidate : `${rawCandidate}.exe`;
+  }
+  return 'claude.exe';
+}
+
+/**
+ * 断言可执行文件在 Windows 下绝非 .cmd/.bat（禁止经 cmd.exe 启动）。
+ * Assert executable on Windows is never a .cmd/.bat wrapper.
+ */
+export function assertDirectExecutable(executable) {
+  if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
+    throw new UnsafeExecutableError(`Refusing to spawn .cmd/.bat wrapper via cmd.exe: ${executable}`, {
+      executable,
+    });
+  }
+}
+
+/**
+ * 默认离线命令行执行器（直调可执行文件，绝不经 cmd.exe）。
+ * Default offline CLI runner (direct execFile, never cmd.exe).
  */
 export function defaultCliRunner(executable, args, options = {}) {
-  const { timeoutMs = 5000, input = '', env = process.env } = options;
+  const { timeoutMs = 5000, input = '', env = process.env, cwd = os.tmpdir() } = options;
   return new Promise((resolve) => {
-    const isCmd = process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable);
-    const cmd = isCmd ? (process.env.ComSpec || 'cmd.exe') : executable;
-    const cmdArgs = isCmd ? ['/d', '/s', '/c', executable, ...args] : args;
+    try {
+      assertDirectExecutable(executable);
+    } catch (err) {
+      resolve({ code: 1, stdout: '', stderr: '', spawnError: err.message });
+      return;
+    }
 
     const child = execFile(
-      cmd,
-      cmdArgs,
-      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env, maxBuffer: 1024 * 1024 },
+      executable,
+      args,
+      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env, cwd, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         resolve({
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,
@@ -64,14 +125,28 @@ export function defaultCliRunner(executable, args, options = {}) {
   });
 }
 
+function locateInstalledSdkDir() {
+  let entryPath = null;
+  try {
+    entryPath = require.resolve('@anthropic-ai/claude-agent-sdk');
+  } catch {
+    if (typeof import.meta.resolve === 'function') {
+      const resolvedUrl = import.meta.resolve('@anthropic-ai/claude-agent-sdk');
+      entryPath = resolvedUrl.startsWith('file://') ? fileURLToPath(resolvedUrl) : resolvedUrl;
+    }
+  }
+  return entryPath ? path.dirname(entryPath) : null;
+}
+
 /**
- * 检测 @anthropic-ai/claude-agent-sdk 可用性与 resumeSessionAt 支持。
- * Check @anthropic-ai/claude-agent-sdk availability and resumeSessionAt support.
+ * 检测 @anthropic-ai/claude-agent-sdk 可用性与 resumeSessionAt 支持（修复 exports 限制）。
+ * Check @anthropic-ai/claude-agent-sdk availability & resumeSessionAt support (avoids ERR_PACKAGE_PATH_NOT_EXPORTED).
  */
 export async function checkSdkAvailability(options = {}) {
   const {
     sdkModuleLoader = () => import('@anthropic-ai/claude-agent-sdk'),
     sdkInspector = null,
+    sdkDirResolver = locateInstalledSdkDir,
   } = options;
 
   try {
@@ -95,15 +170,15 @@ export async function checkSdkAvailability(options = {}) {
       };
     }
 
-    // 检查已安装 SDK 的 package.json 与类型/源码中是否包含 resumeSessionAt
-    // Inspect installed SDK package.json & d.ts/mjs for resumeSessionAt support
     let version = mod.VERSION || null;
-    let resumeSupported = false;
-    try {
-      const pkgPath = require.resolve('@anthropic-ai/claude-agent-sdk/package.json');
-      const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
-      version = pkg.version || version;
-      const sdkDir = path.dirname(pkgPath);
+    let resumeSupported = Boolean(mod.supportsResumeSessionAt);
+    const sdkDir = sdkDirResolver();
+    if (sdkDir && fs.existsSync(sdkDir)) {
+      const pkgPath = path.join(sdkDir, 'package.json');
+      if (fs.existsSync(pkgPath)) {
+        const pkg = JSON.parse(fs.readFileSync(pkgPath, 'utf8'));
+        version = pkg.version || version;
+      }
       const dtsPath = path.join(sdkDir, 'sdk.d.ts');
       const mjsPath = path.join(sdkDir, 'sdk.mjs');
       if (fs.existsSync(dtsPath)) {
@@ -111,9 +186,6 @@ export async function checkSdkAvailability(options = {}) {
       } else if (fs.existsSync(mjsPath)) {
         resumeSupported = fs.readFileSync(mjsPath, 'utf8').includes('resumeSessionAt');
       }
-    } catch {
-      // 若为虚拟/内存注入模块且带 capabilities 提示，按其声明读取
-      resumeSupported = Boolean(mod.supportsResumeSessionAt);
     }
 
     return {
@@ -133,17 +205,31 @@ export async function checkSdkAvailability(options = {}) {
 }
 
 /**
- * 检测本机 claude CLI 版本与隐藏参数 --resume-session-at 支持（零网络请求）。
- * Check local claude CLI version and hidden --resume-session-at flag support (zero network requests).
+ * 检测本机 claude CLI 版本与隐藏参数 --resume-session-at 支持（注入 LEAN_ENV 与隔离标志，零网络请求）。
+ * Check local claude CLI version and --resume-session-at support with LEAN_ENV & isolation flags (zero network calls).
  */
 export async function checkCliAvailability(options = {}) {
+  let cliExecutable;
+  try {
+    cliExecutable = resolveClaudeExecutable(options.cliExecutable);
+  } catch (err) {
+    return {
+      available: false,
+      executable: options.cliExecutable || null,
+      version: null,
+      resume_session_at_supported: false,
+      error: err.message,
+    };
+  }
+
   const {
-    cliExecutable = resolveClaudeExecutable(),
     cliRunner = defaultCliRunner,
     timeoutMs = 5000,
+    cwd = os.tmpdir(),
   } = options;
 
-  const verRes = await cliRunner(cliExecutable, ['--version'], { timeoutMs });
+  const isolatedEnv = { ...process.env, ...SELFCHECK_LEAN_ENV };
+  const verRes = await cliRunner(cliExecutable, ['--version'], { timeoutMs, env: isolatedEnv, cwd });
   if (verRes.spawnError || (verRes.code !== 0 && !verRes.stdout.trim())) {
     return {
       available: false,
@@ -158,12 +244,22 @@ export async function checkCliAvailability(options = {}) {
   const verMatch = rawVer.match(/(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/);
   const version = verMatch ? verMatch[1] : rawVer || null;
 
-  // 不带 --resume 且 stdin 为空地探测 --resume-session-at：CLI 会在发起任何网络请求前校验参数依赖
-  // Probe --resume-session-at without --resume and with empty stdin: CLI validates flag before any network call
+  // 注入隔离参数 + 空 stdin + 不传 --resume：CLI 会在发起任何请求前校验 --resume-session-at 依赖
   const flagRes = await cliRunner(
     cliExecutable,
-    ['-p', '--resume-session-at', '00000000-0000-4000-8000-000000000000'],
-    { timeoutMs, input: '' }
+    [
+      '-p',
+      '--setting-sources',
+      'project',
+      '--strict-mcp-config',
+      '--tools',
+      '',
+      '--disable-slash-commands',
+      '--no-chrome',
+      '--resume-session-at',
+      '00000000-0000-4000-8000-000000000000',
+    ],
+    { timeoutMs, input: '', env: isolatedEnv, cwd }
   );
 
   if (flagRes.spawnError) {
@@ -179,7 +275,7 @@ export async function checkCliAvailability(options = {}) {
   const combined = `${flagRes.stdout}\n${flagRes.stderr}`;
   const unknownOption = /unknown option|unrecognized option/i.test(combined);
   const requiresResume = /--resume-session-at requires --resume/i.test(combined);
-  const resumeSupported = !unknownOption && (requiresResume || flagRes.code === 0);
+  const resumeSupported = !unknownOption && requiresResume;
 
   return {
     available: true,
@@ -190,10 +286,6 @@ export async function checkCliAvailability(options = {}) {
   };
 }
 
-/**
- * 内存自检尾部剥离转写逻辑（不碰磁盘/用户目录）。
- * In-memory self-check of transcript tail-strip structure logic (touches zero files).
- */
 function checkTranscriptStripReadiness() {
   try {
     const sample = [
@@ -208,22 +300,20 @@ function checkTranscriptStripReadiness() {
   }
 }
 
-/**
- * 执行完整启动自检，汇总能力位与显式告警（任何失败均不静默）。
- * Run full startup self-check, returning capability flags and explicit warnings (never silent).
- */
 export async function runSelfCheck(options = {}) {
   const {
     sdkModuleLoader,
     sdkInspector,
-    cliExecutable = resolveClaudeExecutable(options.cliExecutable),
+    sdkDirResolver,
+    cliExecutable,
     cliRunner = defaultCliRunner,
     timeoutMs = 5000,
+    cwd = os.tmpdir(),
   } = options;
 
   const [sdk, cli] = await Promise.all([
-    checkSdkAvailability({ sdkModuleLoader, sdkInspector }),
-    checkCliAvailability({ cliExecutable, cliRunner, timeoutMs }),
+    checkSdkAvailability({ sdkModuleLoader, sdkInspector, sdkDirResolver }),
+    checkCliAvailability({ cliExecutable, cliRunner, timeoutMs, cwd }),
   ]);
 
   const warnings = [];

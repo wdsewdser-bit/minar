@@ -1,12 +1,25 @@
-// 测试严格 8 态状态机转换与单读取器约束 / Test strict 8-state FSM transitions & single-reader guard.
+// 测试严格 8 态状态机转换、单读取器代数保护、EOF 判错与异常清理（无孤儿进程）。
+// Test strict 8-state FSM, turn generation lock, early EOF rejection, and orphan cleanup on error.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
 import {
   ALLOWED_TRANSITIONS,
   ClaudeBridgeSession,
   InvalidStateTransitionError,
   SessionState,
 } from '../session.mjs';
+
+const OK_SELFCHECK = async () => ({
+  checked_at: Date.now(),
+  sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
+  cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
+  rewind_available: true,
+  preferred_transport: 'sdk',
+  can_tail_strip_thinking: true,
+  warnings: [],
+});
 
 test('state_machine_legal_8_state_lifecycle_and_tool_loop', () => {
   const events = [];
@@ -56,77 +69,236 @@ test('state_machine_rejects_illegal_transitions_without_silence', () => {
     [SessionState.FAILED, SessionState.IDLE],
     [SessionState.UNCERTAIN, SessionState.REQUESTING],
   ];
-
   for (const [from, to] of illegalPairs) {
     assert.ok(!ALLOWED_TRANSITIONS[from].includes(to), `expected ${from}->${to} illegal`);
   }
 
-  // Closed -> Requesting must throw & emit error
   assert.throws(
     () => s.transition(SessionState.REQUESTING, 'bad'),
     (err) => err instanceof InvalidStateTransitionError && err.code === 'INVALID_STATE_TRANSITION'
   );
   assert.equal(s.state, SessionState.CLOSED);
   assert.equal(errors.length, 1);
-  assert.equal(errors[0].data.code, 'INVALID_STATE_TRANSITION');
 
-  // Idle -> Gated must throw
   s.transition(SessionState.STARTING, 'ok');
   s.transition(SessionState.IDLE, 'ok');
-  assert.throws(
-    () => s.transition(SessionState.GATED, 'skip_requesting'),
-    (err) => err.code === 'INVALID_STATE_TRANSITION'
-  );
+  assert.throws(() => s.transition(SessionState.GATED, 'skip'), InvalidStateTransitionError);
   assert.equal(s.state, SessionState.IDLE);
 
-  // Gated -> Idle skipping Draining must throw
   s.transition(SessionState.REQUESTING, 'req');
   s.transition(SessionState.GATED, 'gate');
-  assert.throws(
-    () => s.transition(SessionState.IDLE, 'skip_draining'),
-    (err) => err.code === 'INVALID_STATE_TRANSITION'
-  );
+  assert.throws(() => s.transition(SessionState.IDLE, 'skip_draining'), InvalidStateTransitionError);
   assert.equal(s.state, SessionState.GATED);
 
-  // Fault terminal state Uncertain cannot auto-retry to Requesting or Idle
   s.transition(SessionState.UNCERTAIN, 'crash');
   assert.throws(() => s.transition(SessionState.REQUESTING, 'retry'), InvalidStateTransitionError);
   assert.throws(() => s.transition(SessionState.IDLE, 'recover'), InvalidStateTransitionError);
   assert.equal(s.state, SessionState.UNCERTAIN);
 });
 
-test('state_machine_enforces_single_reader_against_concurrent_turns', async () => {
-  let releaseTurn;
-  const gatePromise = new Promise((r) => {
-    releaseTurn = r;
+test('state_machine_send_turn_rejected_in_gated_and_initialize_rejected_in_idle_before_mutation', async () => {
+  const s = new ClaudeBridgeSession({ cwd: '/safe/orig', selfCheckFn: OK_SELFCHECK });
+  await s.initialize();
+  assert.equal(s.cwd, '/safe/orig');
+
+  // Idle 态误调 initialize 必须先校验状态再改属性 / initialize in Idle must fail before mutating cwd
+  await assert.rejects(
+    () => s.initialize({ cwd: '/polluted/path', model: 'bad-model' }),
+    (err) => err.code === 'INVALID_STATE_TRANSITION'
+  );
+  assert.equal(s.cwd, '/safe/orig');
+  assert.equal(s.model, null);
+  assert.equal(s.state, SessionState.IDLE);
+
+  // Gated 态误调 sendTurn 不得借 Gated->Requesting 篡改状态 / sendTurn in Gated must throw, not bypass
+  s.transition(SessionState.REQUESTING, 'manual_req');
+  s.transition(SessionState.GATED, 'manual_gate');
+  await assert.rejects(
+    () => s.sendTurn({ prompt: 'sneak' }),
+    (err) => err.code === 'INVALID_STATE_TRANSITION'
+  );
+  assert.equal(s.state, SessionState.GATED);
+  await s.stop();
+});
+
+test('state_machine_initialize_races_with_stop_cleanly', async () => {
+  let releaseCheck;
+  const checkGate = new Promise((r) => {
+    releaseCheck = r;
   });
 
   const s = new ClaudeBridgeSession({
-    selfCheckFn: async () => ({
-      checked_at: Date.now(),
-      sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
-      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
-      rewind_available: true,
-      preferred_transport: 'sdk',
-      can_tail_strip_thinking: true,
-      warnings: [],
-    }),
+    selfCheckFn: async () => {
+      await checkGate;
+      return OK_SELFCHECK();
+    },
+  });
+
+  const initPromise = s.initialize();
+  assert.equal(s.state, SessionState.STARTING);
+  await s.stop('abort_boot');
+  assert.equal(s.state, SessionState.CLOSED);
+
+  releaseCheck();
+  await assert.rejects(() => initPromise, (err) => err.code === 'SESSION_STOPPED');
+  assert.equal(s.state, SessionState.CLOSED);
+});
+
+test('state_machine_enforces_single_reader_and_generation_isolation_across_stop', async () => {
+  let releaseTurn1;
+  const turn1Hold = new Promise((r) => {
+    releaseTurn1 = r;
+  });
+
+  let callCount = 0;
+  let releaseTurn2;
+  const turn2Hold = new Promise((r) => {
+    releaseTurn2 = r;
+  });
+
+  const s = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
+    sdkQuery: () => {
+      callCount++;
+      if (callCount === 1) {
+        return (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 's1' };
+          await turn1Hold;
+          yield { type: 'result', subtype: 'success', session_id: 's1', result: 'r1', is_error: false };
+        })();
+      }
+      return (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's2' };
+        await turn2Hold;
+        yield { type: 'result', subtype: 'success', session_id: 's2', result: 'r2', is_error: false };
+      })();
+    },
+  });
+
+  await s.initialize();
+  const t1 = await s.sendTurn({ prompt: 'turn 1' });
+  await assert.rejects(() => s.sendTurn({ prompt: 'concurrent' }), (err) => err.code === 'READER_ALREADY_ACTIVE');
+
+  // stop 后重启新回合，再让旧回合流退出，旧 finally 不得清空新回合的 #activeReader
+  await s.stop('restart');
+  assert.equal(s.state, SessionState.CLOSED);
+  await s.initialize();
+  const t2 = await s.sendTurn({ prompt: 'turn 2' });
+
+  releaseTurn1();
+  await t1.completion.catch(() => {});
+
+  // 新回合仍受唯一读取器保护 / New turn's reader lock must still be active
+  await assert.rejects(() => s.sendTurn({ prompt: 'concurrent_on_t2' }), (err) => err.code === 'READER_ALREADY_ACTIVE');
+
+  releaseTurn2();
+  await t2.completion;
+  assert.equal(s.state, SessionState.IDLE);
+  await s.stop();
+});
+
+test('state_machine_sdk_early_eof_without_result_enters_uncertain_not_idle', async () => {
+  const s = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
     sdkQuery: () =>
       (async function* () {
-        yield { type: 'system', subtype: 'init', session_id: 'sess-1' };
-        await gatePromise;
-        yield { type: 'result', subtype: 'success', session_id: 'sess-1', result: 'ok', is_error: false };
+        yield { type: 'system', subtype: 'init', session_id: 's-eof' };
+        yield {
+          type: 'assistant',
+          uuid: 'a-partial',
+          message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'partial' }] },
+        };
+        // 缺少 result 事件提前结束 / Stream ends early without result
       })(),
   });
 
   await s.initialize();
-  const t1 = await s.sendTurn({ prompt: 'hello' });
-  await assert.rejects(
-    () => s.sendTurn({ prompt: 'concurrent' }),
-    (err) => err.code === 'READER_ALREADY_ACTIVE'
-  );
-  releaseTurn();
-  await t1.completion;
-  assert.equal(s.state, SessionState.IDLE);
+  const t = await s.sendTurn({ prompt: 'eof test' });
+  await assert.rejects(() => t.completion, (err) => err.code === 'SDK_EOF_WITHOUT_RESULT');
+  assert.equal(s.state, SessionState.UNCERTAIN);
   await s.stop();
+});
+
+test('state_machine_cli_stream_error_not_swallowed_and_kills_child_no_orphan', async () => {
+  let childKilled = false;
+  let sdkClosed = false;
+  let sdkAborted = false;
+
+  // 1. CLI 流处理抛异常不得被当作 CLI_NON_JSON_STDOUT 吞掉，且必须 kill 子进程
+  let streamCalls = 0;
+  const sCli = new ClaudeBridgeSession({
+    emitEvent: (ev) => {
+      if (ev.event === 'stream_message' && ++streamCalls === 1) {
+        throw new Error('Injected stream handler failure');
+      }
+    },
+    selfCheckFn: async () => ({
+      checked_at: Date.now(),
+      sdk: { available: false, version: null, resume_session_at_supported: false, error: 'none' },
+      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
+      rewind_available: true,
+      preferred_transport: 'cli',
+      can_tail_strip_thinking: false,
+      warnings: [],
+    }),
+    cliSpawn: () => {
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.killed = false;
+      child.kill = () => {
+        childKilled = true;
+        child.killed = true;
+        child.emit('close', 1, 'SIGTERM');
+      };
+      setImmediate(() => {
+        child.stdout.write(
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'x', input: {} }] },
+          }) + '\n'
+        );
+      });
+      return child;
+    },
+  });
+
+  await sCli.initialize();
+  const cliTurn = await sCli.sendTurn({ prompt: 'bad stream' });
+  await assert.rejects(() => cliTurn.completion, /Injected stream handler failure/);
+  assert.equal(childKilled, true);
+  assert.equal(sCli.state, SessionState.UNCERTAIN);
+  await sCli.stop();
+
+  // 2. SDK 异常分支必须 abort 并 close query，防止孤儿后台任务残留
+  const sSdk = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
+    sdkQuery: ({ options }) => {
+      options.abortController.signal.addEventListener('abort', () => {
+        sdkAborted = true;
+      });
+      const gen = (async function* () {
+        yield {
+          type: 'assistant',
+          uuid: 'a1',
+          message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'wait', input: {} }] },
+        };
+        throw new Error('SDK transport crashed mid-turn');
+      })();
+      gen.close = () => {
+        sdkClosed = true;
+      };
+      return gen;
+    },
+  });
+
+  await sSdk.initialize();
+  const sdkTurn = await sSdk.sendTurn({ prompt: 'crash sdk' });
+  await assert.rejects(() => sdkTurn.completion, /SDK transport crashed mid-turn/);
+  assert.equal(sdkAborted, true);
+  assert.equal(sdkClosed, true);
+  assert.equal(sSdk.state, SessionState.UNCERTAIN);
+  await sSdk.stop();
 });

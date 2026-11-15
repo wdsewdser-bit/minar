@@ -1,15 +1,11 @@
-// Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞控制分发。
-// Claude bridge main process: stdio private JSON-line protocol, single stdin reader, non-blocking dispatch.
+// Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞控制分发与在途排空退出。
+// Claude bridge main process: stdio private JSON-line protocol, single stdin reader, non-blocking dispatch, graceful EOF drain.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeBridgeSession } from './session.mjs';
 
 export const PROTOCOL_VERSION = '1.0';
 
-/**
- * 创建桥接协议服务端（可绑定真实 process.stdin/stdout 或测试内存流）。
- * Create bridge protocol server bound to stdio or in-memory test streams.
- */
 export function createBridgeServer({
   stdin = process.stdin,
   stdout = process.stdout,
@@ -45,6 +41,20 @@ export function createBridgeServer({
     });
   };
 
+  const inFlight = new Set();
+  const trackDispatch = (req) => {
+    const p = dispatch(req);
+    inFlight.add(p);
+    p.finally(() => inFlight.delete(p));
+    return p;
+  };
+
+  async function waitForInFlight() {
+    while (inFlight.size > 0) {
+      await Promise.allSettled([...inFlight]);
+    }
+  }
+
   async function dispatch(req) {
     const id = req?.id ?? null;
     const op = req?.op;
@@ -74,12 +84,8 @@ export function createBridgeServer({
 
         case 'send_turn':
         case 'rewind': {
-          // send_turn 不阻塞唯一 stdin 读取器；异步完成并推送 turn_completed / error 事件
-          // send_turn does not block the single stdin reader; emits turn_completed / error asynchronously
           const turnHandle = await session.sendTurn(params);
-          turnHandle.completion.catch(() => {
-            // 终态错误已在 session.#runTurnLoop 内通过 error 事件上报，防止未捕获拒绝
-          });
+          turnHandle.completion.catch(() => {});
           sendResponse(id, {
             accepted: turnHandle.accepted,
             turn_id: turnHandle.turn_id,
@@ -97,7 +103,12 @@ export function createBridgeServer({
 
         case 'interrupt': {
           const res = await session.interrupt(params.reason || 'rpc_interrupt');
-          sendResponse(id, res);
+          sendResponse(id, {
+            interrupted: res.interrupted,
+            transport: res.transport,
+            ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
+            ...(res.request_id ? { request_id: res.request_id } : {}),
+          });
           break;
         }
 
@@ -124,13 +135,11 @@ export function createBridgeServer({
     }
   }
 
-  // 唯一 stdin 行读取器：永不阻塞在任何单个回合上
-  // Single stdin line reader: never awaits turn completion before reading subsequent control frames
   let buffer = '';
   let closed = false;
 
   const onData = (chunk) => {
-    buffer += String(chunk);
+    buffer += typeof chunk === 'string' ? chunk : Buffer.from(chunk).toString('utf8');
     let nl;
     while ((nl = buffer.indexOf('\n')) >= 0) {
       const line = buffer.slice(0, nl).trim();
@@ -143,8 +152,7 @@ export function createBridgeServer({
         sendError(null, { code: 'INVALID_JSON', message: `Malformed JSON request: ${err.message}` });
         continue;
       }
-      // 立即异步派发，不 await，保证 Gate 期间控制消息零阻塞
-      void dispatch(parsed);
+      void trackDispatch(parsed);
     }
   };
 
@@ -153,7 +161,7 @@ export function createBridgeServer({
       const rest = buffer.trim();
       buffer = '';
       try {
-        void dispatch(JSON.parse(rest));
+        void trackDispatch(JSON.parse(rest));
       } catch (err) {
         sendError(null, { code: 'INVALID_JSON', message: `Malformed trailing JSON request: ${err.message}` });
       }
@@ -179,10 +187,9 @@ export function createBridgeServer({
   stdin.on('end', onEnd);
   stdin.on('error', onError);
 
-  return { session, cleanup, writeLine };
+  return { session, cleanup, writeLine, waitForInFlight };
 }
 
-// 仅作为主模块直接运行时挂载 stdio / Attach stdio only when invoked as main entrypoint
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   let exitScheduled = false;
@@ -195,10 +202,13 @@ if (isMain) {
     },
   });
 
+  // stdin EOF 时先等待在途 dispatch 完成，再停机退出，防止响应未写出即退出或与 stop 竞态
   process.stdin.on('end', () => {
-    if (!exitScheduled) {
-      exitScheduled = true;
-      void server.session.stop('stdin_eof').finally(() => process.exit(0));
-    }
+    if (exitScheduled) return;
+    exitScheduled = true;
+    void (async () => {
+      await server.waitForInFlight();
+      await server.session.stop('stdin_eof');
+    })().finally(() => process.exit(0));
   });
 }

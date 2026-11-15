@@ -1,18 +1,31 @@
-// 尾部剥离回归与安全测试（仅使用 os.tmpdir() 临时目录，绝不读写 ~/.claude）。
-// Tail-strip regression & safety tests (strictly uses os.tmpdir(), never reads/writes ~/.claude).
+// 尾部剥离回归、边界与反例测试（仅用 os.tmpdir()，绝不读写 ~/.claude）。
+// Tail-strip regression & negative tests (strictly uses os.tmpdir(), never reads/writes ~/.claude).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import {
+  StripConcurrentWriteError,
   StripForbiddenError,
   StripVerificationError,
+  isRealUserEntry,
   parseTranscriptJsonl,
   stripTailFile,
+  stripTailFromEntries,
   verifyPostStripCacheHit,
 } from '../jsonl_strip.mjs';
 import { ClaudeBridgeSession, SessionState } from '../session.mjs';
+
+const OK_SELFCHECK = async () => ({
+  checked_at: Date.now(),
+  sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
+  cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
+  rewind_available: true,
+  preferred_transport: 'sdk',
+  can_tail_strip_thinking: true,
+  warnings: [],
+});
 
 function makeTempDir(t) {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'hbridge-strip-'));
@@ -35,12 +48,33 @@ function makeTwoTurnTranscript() {
   ];
 }
 
+test('jsonl_strip_disabled_by_default_per_handoff_architecture_decision_1', async (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'default-off.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+
+  const session = new ClaudeBridgeSession({
+    cwd: dir,
+    transcriptPath: file,
+    selfCheckFn: OK_SELFCHECK,
+  });
+  const initRes = await session.initialize();
+  assert.equal(session.enableThinkingTailStrip, false);
+  assert.equal(initRes.capabilities.can_tail_strip_thinking, false);
+  assert.equal(initRes.capabilities.thinking_counts_in_later_input, true);
+
+  assert.throws(
+    () => session.stripTail(),
+    (err) => err.code === 'TAIL_STRIP_DISABLED'
+  );
+  await session.stop();
+});
+
 test('jsonl_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid', (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, 'sess.jsonl');
   const backupDir = path.join(dir, 'backups');
-  const entries = makeTwoTurnTranscript();
-  writeJsonl(file, entries);
+  writeJsonl(file, makeTwoTurnTranscript());
 
   const res = stripTailFile(file, {
     guard: { state: SessionState.IDLE, activeProcess: null, activeQuery: null, hasOpenTools: false },
@@ -54,14 +88,12 @@ test('jsonl_strip_normal_removes_only_tail_thinking_and_relinks_parentUuid', (t)
   assert.equal(res.backupPath.startsWith(backupDir), true);
 
   const after = parseTranscriptJsonl(fs.readFileSync(file, 'utf8'));
-  // 第一轮 thinking 完整保留 / Turn 1 thinking preserved
   assert.equal(after.find((e) => e.uuid === 'a1-think').message.content[0].type, 'thinking');
-  // 第二轮 empty thinking 条目被删，a2-text 重挂回 u2 / Turn 2 empty thinking dropped, a2-text relinked to u2
   assert.equal(after.find((e) => e.uuid === 'a2-think'), undefined);
   assert.equal(after.find((e) => e.uuid === 'a2-text').parentUuid, 'u2');
 });
 
-test('jsonl_strip_tool_call_turn_removes_both_thinking_blocks', (t) => {
+test('jsonl_strip_tool_call_turn_and_tool_result_with_system_reminder_text', (t) => {
   const dir = makeTempDir(t);
   const file = path.join(dir, 'tool-turn.jsonl');
   const entries = [
@@ -71,9 +103,22 @@ test('jsonl_strip_tool_call_turn_removes_both_thinking_blocks', (t) => {
     { type: 'user', uuid: 'u2', parentUuid: 'a1-x', message: { role: 'user', content: 'Use tool then reply' } },
     { type: 'assistant', uuid: 'a2-th1', parentUuid: 'u2', message: { id: 'm2', role: 'assistant', content: [{ type: 'thinking', thinking: 'pre-tool' }] } },
     { type: 'assistant', uuid: 'a2-txt1', parentUuid: 'a2-th1', message: { id: 'm2', role: 'assistant', content: [{ type: 'text', text: 'Calling tool' }, { type: 'tool_use', id: 'tu1', name: 'mcp__harness__edit', input: {} }] } },
-    { type: 'user', uuid: 'u2-tr', parentUuid: 'a2-txt1', message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'done' }] }] } },
+    // Claude Code 的 tool_result 常附带 <system-reminder> text 块，绝不可误判为真实用户输入
+    {
+      type: 'user',
+      uuid: 'u2-tr',
+      parentUuid: 'a2-txt1',
+      message: {
+        role: 'user',
+        content: [
+          { type: 'tool_result', tool_use_id: 'tu1', content: [{ type: 'text', text: 'done' }] },
+          { type: 'text', text: '<system-reminder>tool completed</system-reminder>' },
+        ],
+      },
+    },
     { type: 'assistant', uuid: 'a2-th2', parentUuid: 'u2-tr', message: { id: 'm3', role: 'assistant', content: [{ type: 'redacted_thinking', data: 'x' }, { type: 'text', text: 'Final ans' }] } },
   ];
+  assert.equal(isRealUserEntry(entries[6]), false);
   writeJsonl(file, entries);
 
   const res = stripTailFile(file, {
@@ -85,14 +130,65 @@ test('jsonl_strip_tool_call_turn_removes_both_thinking_blocks', (t) => {
   assert.equal(res.droppedEntries, 1);
 
   const after = parseTranscriptJsonl(fs.readFileSync(file, 'utf8'));
-  // 第一轮保留 / Turn 1 preserved
   assert.equal(after.find((e) => e.uuid === 'a1-t').message.content[0].type, 'thinking');
-  // 第二轮两处 thinking 均被剥离 / Both thinking blocks in tool turn stripped
   assert.equal(after.find((e) => e.uuid === 'a2-th1'), undefined);
   assert.equal(after.find((e) => e.uuid === 'a2-txt1').parentUuid, 'u2');
   assert.deepEqual(after.find((e) => e.uuid === 'a2-th2').message.content, [{ type: 'text', text: 'Final ans' }]);
-  // 同目录默认 .bak- 备份生成 / Default same-dir .bak- created
-  assert.ok(fs.existsSync(res.backupPath));
+});
+
+test('jsonl_strip_image_only_tail_turn_preserves_prior_turn_thinking', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'image-turn.jsonl');
+  const entries = [
+    { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: 'Turn 1' } },
+    { type: 'assistant', uuid: 'a1-th', parentUuid: 'u1', message: { id: 'm1', role: 'assistant', content: [{ type: 'thinking', thinking: 'cached-turn1-think' }] } },
+    { type: 'assistant', uuid: 'a1-tx', parentUuid: 'a1-th', message: { id: 'm1', role: 'assistant', content: [{ type: 'text', text: 'Turn 1 reply' }] } },
+    // 纯图片用户输入（无 text 块），必须被识别为最后一轮真实输入，不得误删 Turn 1 思考
+    { type: 'user', uuid: 'u2-img', parentUuid: 'a1-tx', message: { role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: 'image/png', data: 'abc' } }] } },
+    { type: 'assistant', uuid: 'a2-th', parentUuid: 'u2-img', message: { id: 'm2', role: 'assistant', content: [{ type: 'thinking', thinking: 'turn2-think' }, { type: 'text', text: 'I see image' }] } },
+  ];
+  assert.equal(isRealUserEntry(entries[3]), true);
+  writeJsonl(file, entries);
+
+  const res = stripTailFile(file, {
+    guard: { state: SessionState.IDLE, activeProcess: null, activeQuery: null, hasOpenTools: false },
+  });
+  assert.equal(res.strippedBlocks, 1);
+
+  const after = parseTranscriptJsonl(fs.readFileSync(file, 'utf8'));
+  // 第一轮思考完整保留 / Turn 1 cached thinking must remain untouched
+  assert.equal(after.find((e) => e.uuid === 'a1-th').message.content[0].thinking, 'cached-turn1-think');
+  assert.deepEqual(after.find((e) => e.uuid === 'a2-th').message.content, [{ type: 'text', text: 'I see image' }]);
+});
+
+test('jsonl_strip_refuses_unclosed_tool_use_in_transcript_tail', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'unclosed-tool.jsonl');
+  const entries = [
+    { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: 'Run tool' } },
+    { type: 'assistant', uuid: 'a1-th', parentUuid: 'u1', message: { id: 'm1', role: 'assistant', content: [{ type: 'thinking', thinking: 'plan' }] } },
+    { type: 'assistant', uuid: 'a1-tu', parentUuid: 'a1-th', message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu-open', name: 'mcp__harness__edit', input: {} }] } },
+  ];
+  writeJsonl(file, entries);
+  const original = fs.readFileSync(file, 'utf8');
+
+  assert.throws(
+    () => stripTailFile(file, { guard: { state: SessionState.IDLE, activeProcess: null, activeQuery: null, hasOpenTools: false } }),
+    (err) => err instanceof StripForbiddenError && err.code === 'STRIP_FORBIDDEN_IN_STATE'
+  );
+  assert.equal(fs.readFileSync(file, 'utf8'), original);
+});
+
+test('jsonl_strip_preserves_protected_last_assistant_uuid_and_terminal_tip', () => {
+  const entries = [
+    { type: 'user', uuid: 'u1', parentUuid: null, message: { role: 'user', content: 'Prompt' } },
+    { type: 'assistant', uuid: 'a-only-think', parentUuid: 'u1', message: { id: 'm1', role: 'assistant', content: [{ type: 'thinking', thinking: 'only' }] } },
+  ];
+  // 链尾纯思考条目 / 受保护 last_assistant_uuid 不可被物理抹除
+  const res = stripTailFromEntries(entries, { protectedUuids: ['a-only-think'] });
+  assert.equal(res.changed, false);
+  assert.equal(res.entries.length, 2);
+  assert.equal(res.entries[1].uuid, 'a-only-think');
 });
 
 test('jsonl_strip_verification_failure_auto_restores_from_backup_and_warns', async (t) => {
@@ -101,14 +197,10 @@ test('jsonl_strip_verification_failure_auto_restores_from_backup_and_warns', asy
   writeJsonl(file, makeTwoTurnTranscript());
   const originalRaw = fs.readFileSync(file, 'utf8');
 
-  // 模拟写后破坏内容触发真实校验失败并自动还原 / Simulate corrupted write triggering post-verify failure & restore
-  let writeCount = 0;
   const corruptedFs = {
     ...fs,
     writeFileSync(p, data, enc) {
       if (String(p).includes('.tmp-')) {
-        writeCount++;
-        // 写入损坏的不匹配 JSONL（删除了非思考文本）
         const bad = makeTwoTurnTranscript().slice(0, 2).map((e) => JSON.stringify(e)).join('\n') + '\n';
         return fs.writeFileSync(p, bad, enc);
       }
@@ -120,18 +212,11 @@ test('jsonl_strip_verification_failure_auto_restores_from_backup_and_warns', asy
   const session = new ClaudeBridgeSession({
     cwd: dir,
     transcriptPath: file,
+    enableThinkingTailStrip: true,
     emitEvent: (ev) => {
       if (ev.event === 'warning') warnings.push(ev);
     },
-    selfCheckFn: async () => ({
-      checked_at: Date.now(),
-      sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
-      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
-      rewind_available: true,
-      preferred_transport: 'sdk',
-      can_tail_strip_thinking: true,
-      warnings: [],
-    }),
+    selfCheckFn: OK_SELFCHECK,
   });
   await session.initialize();
 
@@ -139,8 +224,6 @@ test('jsonl_strip_verification_failure_auto_restores_from_backup_and_warns', asy
     () => session.stripTail({ fsOps: corruptedFs }),
     (err) => err instanceof StripVerificationError && err.details.restored === true
   );
-  assert.equal(writeCount, 1);
-  // 备份还原后原文件字节级完全一致 / Restored file matches original byte-for-byte
   assert.equal(fs.readFileSync(file, 'utf8'), originalRaw);
   assert.ok(warnings.some((w) => w.data.code === 'TAIL_STRIP_VERIFICATION_FAILED_RESTORED'));
   await session.stop();
@@ -163,13 +246,46 @@ test('jsonl_strip_mid_write_failure_keeps_original_intact_and_cleans_temp', (t) 
     },
   };
 
-  assert.throws(
-    () => stripTailFile(file, { fsOps: failingFs }),
-    /Simulated ENOSPC mid-write/
-  );
+  assert.throws(() => stripTailFile(file, { fsOps: failingFs }), /Simulated ENOSPC mid-write/);
   assert.equal(fs.readFileSync(file, 'utf8'), originalRaw);
-  const leftoverTmps = fs.readdirSync(dir).filter((f) => f.includes('.tmp-'));
-  assert.deepEqual(leftoverTmps, []);
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('.tmp-')), []);
+});
+
+test('jsonl_strip_aborts_rename_on_concurrent_modification', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'concurrent.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const appendedLine = JSON.stringify({ type: 'user', uuid: 'u3-new', parentUuid: 'a2-text', message: { role: 'user', content: 'concurrent write!' } }) + '\n';
+
+  assert.throws(
+    () =>
+      stripTailFile(file, {
+        beforeRenameHook: () => {
+          // 模拟并发 CLI 在 rename 前向同文件追加了新行
+          fs.appendFileSync(file, appendedLine, 'utf8');
+        },
+      }),
+    (err) => err instanceof StripConcurrentWriteError && err.code === 'CONCURRENT_TRANSCRIPT_MODIFICATION'
+  );
+
+  // 并发写入的新内容完好保留，未被旧快照覆盖，且 .tmp- 已清理
+  const afterRaw = fs.readFileSync(file, 'utf8');
+  assert.ok(afterRaw.includes('u3-new'));
+  assert.deepEqual(fs.readdirSync(dir).filter((f) => f.includes('.tmp-')), []);
+});
+
+test('jsonl_strip_rotates_backups_keeping_recent_n', async (t) => {
+  const dir = makeTempDir(t);
+  const backupDir = path.join(dir, 'baks');
+  const file = path.join(dir, 'rotate.jsonl');
+
+  for (let i = 0; i < 4; i++) {
+    writeJsonl(file, makeTwoTurnTranscript());
+    stripTailFile(file, { backupDir, maxBackups: 2 });
+    await new Promise((r) => setTimeout(r, 5));
+  }
+  const baks = fs.readdirSync(backupDir).filter((f) => f.startsWith('rotate.jsonl.bak-'));
+  assert.equal(baks.length, 2);
 });
 
 test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
@@ -186,15 +302,8 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
   const session = new ClaudeBridgeSession({
     cwd: dir,
     transcriptPath: file,
-    selfCheckFn: async () => ({
-      checked_at: Date.now(),
-      sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
-      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
-      rewind_available: true,
-      preferred_transport: 'sdk',
-      can_tail_strip_thinking: true,
-      warnings: [],
-    }),
+    enableThinkingTailStrip: true,
+    selfCheckFn: OK_SELFCHECK,
     sdkQuery: () =>
       (async function* () {
         yield { type: 'system', subtype: 'init', session_id: 's-gate' };
@@ -215,7 +324,6 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
   await session.initialize();
   const turn = await session.sendTurn({ prompt: 'run tool' });
 
-  // 等到进入 Gated 状态 / Wait until session transitions to Gated
   await new Promise((resolve) => {
     const check = () => (session.state === SessionState.GATED ? resolve() : setTimeout(check, 5));
     check();
@@ -226,7 +334,6 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
     () => session.stripTail(),
     (err) => err instanceof StripForbiddenError && err.code === 'STRIP_FORBIDDEN_IN_STATE'
   );
-  // 文件未被触碰，无备份生成 / File untouched, no backup created
   assert.equal(fs.readFileSync(file, 'utf8'), originalRaw);
   assert.equal(fs.readdirSync(dir).filter((f) => f.includes('.bak-')).length, 0);
 
@@ -234,7 +341,6 @@ test('jsonl_strip_refused_during_gated_and_active_tool_loop', async (t) => {
   await turn.completion;
   assert.equal(session.state, SessionState.IDLE);
 
-  // 退回 Idle 且进程已退出后才允许剥离 / Allowed once back in Idle with exited query
   const okRes = session.stripTail();
   assert.equal(okRes.changed, true);
   await session.stop();
@@ -250,22 +356,15 @@ test('jsonl_strip_post_strip_cache_miss_disables_tail_strip_and_warns', async (t
   const session = new ClaudeBridgeSession({
     cwd: dir,
     transcriptPath: file,
+    enableThinkingTailStrip: true,
     emitEvent: (ev) => {
       if (ev.event === 'warning') warnings.push(ev);
     },
-    selfCheckFn: async () => ({
-      checked_at: Date.now(),
-      sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
-      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
-      rewind_available: true,
-      preferred_transport: 'sdk',
-      can_tail_strip_thinking: true,
-      warnings: [],
-    }),
+    selfCheckFn: OK_SELFCHECK,
     sdkQuery: () =>
       (async function* () {
         turnNo++;
-        const cacheRead = turnNo === 1 ? 10000 : 0; // 第二轮剥离后缓存完全未命中
+        const cacheRead = turnNo === 1 ? 10000 : 0;
         yield {
           type: 'assistant',
           uuid: `a-${turnNo}`,

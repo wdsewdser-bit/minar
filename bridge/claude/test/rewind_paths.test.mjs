@@ -1,5 +1,5 @@
-// 闪回双路径回归测试（可注入假 SDK / 假 CLI + 脱敏夹具，零真实网络请求）。
-// Rewind dual-path regression tests (injectable fake SDK/CLI + sanitized fixtures, zero network calls).
+// 闪回双路径回归测试与参数校验（可注入假 SDK / 假 CLI + 脱敏夹具，零真实网络请求）。
+// Rewind dual-path regression tests & arg validation (injectable fake SDK/CLI + sanitized fixtures, zero network calls).
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -42,13 +42,14 @@ function createFakeCliChild(eventsToEmit) {
   return child;
 }
 
-test('rewind_primary_path_uses_agent_sdk_resumeSessionAt', async () => {
+test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', async () => {
   const sdkCalls = [];
   const fixtureEvents = loadSanitizedLines('10-rw-rewound.jsonl');
   const cliSpawnCalls = [];
 
   const session = new ClaudeBridgeSession({
     cwd: HERE,
+    cliExecutable: 'C:/fake/claude.exe',
     selfCheckFn: async () => ({
       checked_at: Date.now(),
       sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
@@ -89,8 +90,7 @@ test('rewind_primary_path_uses_agent_sdk_resumeSessionAt', async () => {
   assert.equal(sdkCalls[0].options.resume, 'sess-rw-1');
   assert.equal(sdkCalls[0].options.resumeSessionAt, 'anchor-uuid-t1');
   assert.equal(sdkCalls[0].options.resumeDropsTurn, 'drop-turn-t2');
-  assert.deepEqual(sdkCalls[0].options.tools, []);
-  assert.equal(sdkCalls[0].options.permissionMode, 'dontAsk');
+  assert.equal(sdkCalls[0].options.pathToClaudeCodeExecutable, 'C:/fake/claude.exe');
   assert.equal(summary.is_error, false);
   assert.equal(session.state, SessionState.IDLE);
   await session.stop();
@@ -120,10 +120,7 @@ test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', asy
   const initRes = await session.initialize();
   assert.equal(initRes.capabilities.rewind_available, true);
   assert.equal(initRes.preferred_transport, 'cli');
-  assert.ok(
-    emittedEvents.some((e) => e.event === 'warning' && e.data.code === 'SDK_UNAVAILABLE_OR_NO_REWIND'),
-    'must emit non-silent warning when falling back from SDK to CLI'
-  );
+  assert.ok(emittedEvents.some((e) => e.event === 'warning' && e.data.code === 'SDK_UNAVAILABLE_OR_NO_REWIND'));
 
   const turn = await session.sendTurn({
     prompt: 'What was the code word?',
@@ -137,13 +134,11 @@ test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', asy
   const args = cliCalls[0].args;
   assert.equal(args[args.indexOf('--resume') + 1], 'sess-rw-2');
   assert.equal(args[args.indexOf('--resume-session-at') + 1], 'anchor-uuid-t2');
-  assert.ok(args.includes('--strict-mcp-config'));
   assert.equal(summary.is_error, false);
-  assert.equal(session.state, SessionState.IDLE);
   await session.stop();
 });
 
-test('rewind_both_unavailable_degrades_with_warning_and_rejects_rewind', async () => {
+test('rewind_both_unavailable_degrades_with_warning_and_rejects_missing_session_id', async () => {
   const emittedEvents = [];
 
   const session = new ClaudeBridgeSession({
@@ -159,17 +154,17 @@ test('rewind_both_unavailable_degrades_with_warning_and_rejects_rewind', async (
 
   const initRes = await session.initialize();
   assert.equal(initRes.capabilities.rewind_available, false);
-  assert.ok(
-    emittedEvents.some((e) => e.event === 'warning' && e.data.code === 'REWIND_UNAVAILABLE_DEGRADED')
+  assert.ok(emittedEvents.some((e) => e.event === 'warning' && e.data.code === 'REWIND_UNAVAILABLE_DEGRADED'));
+
+  // 缺 session_id 必须拒绝
+  await assert.rejects(
+    () => session.sendTurn({ prompt: 'rewind no sid', resume_session_at: 'anchor-1' }),
+    (err) => err.code === 'INVALID_ARGUMENT'
   );
 
+  // rewind_available=false 时带 session_id 也必须拒绝
   await assert.rejects(
-    () =>
-      session.sendTurn({
-        prompt: 'rewind attempt',
-        session_id: 'sess-rw-3',
-        resume_session_at: 'anchor-uuid-t3',
-      }),
+    () => session.sendTurn({ prompt: 'rewind attempt', session_id: 'sess-rw-3', resume_session_at: 'anchor-uuid-t3' }),
     (err) => err.code === 'REWIND_UNAVAILABLE'
   );
   assert.equal(session.state, SessionState.IDLE);

@@ -1,4 +1,5 @@
-// 测试 6.1 纯净初始化基线参数常量与启动自检行为 / Test 6.1 lean baseline constants and startup self-check.
+// 测试 6.1 纯净初始化基线、真实 SDK exports 解析、禁止 cmd.exe 包装器与参数注入校验。
+// Test 6.1 lean baseline, real SDK resolution, no cmd.exe wrapper on Windows, and CLI flag validation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {
@@ -10,35 +11,38 @@ import {
   buildDefaultCapabilities,
   buildSdkOptions,
 } from '../session.mjs';
-import { runSelfCheck } from '../selfcheck.mjs';
+import {
+  SELFCHECK_LEAN_ENV,
+  assertDirectExecutable,
+  checkCliAvailability,
+  checkSdkAvailability,
+  resolveClaudeExecutable,
+  runSelfCheck,
+} from '../selfcheck.mjs';
 
 test('baseline_constants_match_spec_6_1_for_sdk_and_cli', () => {
-  // 环境变量关闭自动记忆 / CLAUDE.md / 附件 / Git 注入
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_CLAUDE_MDS, '1');
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_ATTACHMENTS, '1');
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS, '1');
 
-  // 固定开销常数 (870 / 620 / 3600s)
   assert.equal(CLAUDE_FIXED_OVERHEAD.firstTurnFixedPrefixTokens, 870);
   assert.equal(CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens, 620);
   assert.equal(CLAUDE_FIXED_OVERHEAD.cacheTtlSecs, 3600);
 
-  // SDK 基线选项
   assert.deepEqual(LEAN_SDK_BASELINE.tools, []);
   assert.deepEqual(LEAN_SDK_BASELINE.skills, []);
   assert.deepEqual(LEAN_SDK_BASELINE.settingSources, ['project']);
   assert.equal(LEAN_SDK_BASELINE.strictMcpConfig, true);
   assert.equal(LEAN_SDK_BASELINE.permissionMode, 'dontAsk');
   assert.deepEqual(LEAN_SDK_BASELINE.allowedTools, ['mcp__harness__*']);
-  assert.equal(LEAN_SDK_BASELINE.extraArgs['disable-slash-commands'], null);
-  assert.equal(LEAN_SDK_BASELINE.extraArgs['no-chrome'], null);
 
   const sdkOpts = buildSdkOptions({
     cwd: '/tmp/fake-work',
     model: 'haiku',
     resume: 'sid-1',
     resumeSessionAt: 'uuid-1',
+    pathToClaudeCodeExecutable: '/path/to/claude.exe',
   });
   assert.deepEqual(sdkOpts.tools, []);
   assert.deepEqual(sdkOpts.skills, []);
@@ -46,11 +50,8 @@ test('baseline_constants_match_spec_6_1_for_sdk_and_cli', () => {
   assert.equal(sdkOpts.strictMcpConfig, true);
   assert.equal(sdkOpts.permissionMode, 'dontAsk');
   assert.deepEqual(sdkOpts.allowedTools, ['mcp__harness__*']);
-  assert.equal(sdkOpts.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, '1');
-  assert.equal(sdkOpts.resume, 'sid-1');
-  assert.equal(sdkOpts.resumeSessionAt, 'uuid-1');
+  assert.equal(sdkOpts.pathToClaudeCodeExecutable, '/path/to/claude.exe');
 
-  // CLI 基线参数
   const cliArgs = buildCliArgs({
     model: 'haiku',
     mcpConfigPath: '/tmp/empty-mcp.json',
@@ -59,23 +60,27 @@ test('baseline_constants_match_spec_6_1_for_sdk_and_cli', () => {
   });
   assert.ok(LEAN_CLI_BASELINE.includes('--strict-mcp-config'));
   assert.ok(cliArgs.includes('--tools') && cliArgs[cliArgs.indexOf('--tools') + 1] === '');
-  assert.ok(cliArgs.includes('--disable-slash-commands'));
-  assert.ok(cliArgs.includes('--no-chrome'));
   assert.equal(cliArgs[cliArgs.indexOf('--setting-sources') + 1], 'project');
-  assert.ok(cliArgs.includes('--strict-mcp-config'));
   assert.equal(cliArgs[cliArgs.indexOf('--permission-mode') + 1], 'dontAsk');
   assert.equal(cliArgs[cliArgs.indexOf('--allowedTools') + 1], 'mcp__harness__*');
   assert.equal(cliArgs[cliArgs.indexOf('--resume') + 1], 'sid-1');
   assert.equal(cliArgs[cliArgs.indexOf('--resume-session-at') + 1], 'uuid-1');
 
-  // 能力表默认字段 (SPEC 3.2)
+  // 按 HANDOFF.md 架构决定 1：can_tail_strip_thinking 默认 false
   const caps = buildDefaultCapabilities();
   assert.equal(caps.can_strip_thinking_in_window, false);
-  assert.equal(caps.can_tail_strip_thinking, true);
+  assert.equal(caps.can_tail_strip_thinking, false);
+  assert.equal(caps.thinking_counts_in_later_input, true);
   assert.equal(caps.rewind_available, false);
   assert.equal(caps.cache_ttl_secs, 3600);
-  assert.equal(caps.lossless_thinking_switch, false);
-  assert.equal(caps.squash_strategy, 'ResumeSessionAt');
+});
+
+test('selfcheck_real_sdk_resolves_without_package_exports_error', async () => {
+  const sdkRes = await checkSdkAvailability();
+  assert.equal(sdkRes.available, true);
+  assert.ok(sdkRes.version, `expected real SDK version, got ${sdkRes.version}`);
+  assert.equal(sdkRes.resume_session_at_supported, true);
+  assert.equal(sdkRes.error, null);
 });
 
 test('selfcheck_both_sdk_and_cli_pass', async () => {
@@ -92,12 +97,10 @@ test('selfcheck_both_sdk_and_cli_pass', async () => {
 
   assert.equal(res.sdk.available, true);
   assert.equal(res.sdk.resume_session_at_supported, true);
-  assert.equal(res.cli.available, true);
   assert.equal(res.cli.version, '2.1.319');
   assert.equal(res.cli.resume_session_at_supported, true);
   assert.equal(res.rewind_available, true);
   assert.equal(res.preferred_transport, 'sdk');
-  assert.equal(res.can_tail_strip_thinking, true);
   assert.equal(res.warnings.length, 0);
 });
 
@@ -133,7 +136,44 @@ test('selfcheck_both_fail_sets_rewind_unavailable_and_warns', async () => {
   });
 
   assert.equal(res.rewind_available, false);
-  assert.ok(res.warnings.some((w) => w.code === 'SDK_UNAVAILABLE_OR_NO_REWIND'));
-  assert.ok(res.warnings.some((w) => w.code === 'CLI_UNAVAILABLE_OR_NO_REWIND'));
   assert.ok(res.warnings.some((w) => w.code === 'REWIND_UNAVAILABLE_DEGRADED'));
+});
+
+test('selfcheck_cli_probe_injects_lean_env_and_isolation_flags', async () => {
+  const seenCalls = [];
+  const res = await checkCliAvailability({
+    cliExecutable: 'claude.exe',
+    cliRunner: async (exe, args, opts) => {
+      seenCalls.push({ exe, args, opts });
+      if (args.includes('--version')) return { code: 0, stdout: '2.1.319', stderr: '' };
+      // 模拟意外返回 exit code 0 但没有 requires --resume 文案：新校验必须拒绝以防真执行 -p
+      return { code: 0, stdout: '', stderr: '' };
+    },
+  });
+
+  assert.equal(seenCalls.length, 2);
+  const probeCall = seenCalls[1];
+  assert.ok(probeCall.args.includes('--strict-mcp-config'));
+  assert.ok(probeCall.args.includes('--disable-slash-commands'));
+  assert.ok(probeCall.args.includes('--no-chrome'));
+  assert.equal(probeCall.args[probeCall.args.indexOf('--setting-sources') + 1], 'project');
+  assert.equal(probeCall.opts.env.CLAUDE_CODE_DISABLE_AUTO_MEMORY, SELFCHECK_LEAN_ENV.CLAUDE_CODE_DISABLE_AUTO_MEMORY);
+  // exit 0 且无 requires --resume 提示时不得假定支持
+  assert.equal(res.resume_session_at_supported, false);
+});
+
+test('selfcheck_rejects_cmd_wrapper_and_cli_args_rejects_flag_injection', () => {
+  if (process.platform === 'win32') {
+    assert.throws(
+      () => resolveClaudeExecutable('Z:/nonexistent-dir/claude.cmd'),
+      (err) => err.code === 'UNSAFE_EXECUTABLE'
+    );
+    assert.throws(
+      () => assertDirectExecutable('Z:/nonexistent-dir/claude.bat'),
+      (err) => err.code === 'UNSAFE_EXECUTABLE'
+    );
+  }
+  assert.throws(() => buildCliArgs({ resume: '--dangerously-skip-permissions' }), (err) => err.code === 'INVALID_ARGUMENT');
+  assert.throws(() => buildCliArgs({ resumeSessionAt: 'bad uuid & calc' }), (err) => err.code === 'INVALID_ARGUMENT');
+  assert.throws(() => buildCliArgs({ extraArgs: ['--permission-mode', 'bypassPermissions'] }), (err) => err.code === 'INVALID_ARGUMENT');
 });

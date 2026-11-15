@@ -1,20 +1,38 @@
-// Claude 订阅桥接可行性探针（只用 Haiku）。Feasibility probes for the Claude subscription bridge (Haiku only).
-// 用法 / usage: node bridge/claude/probe.mjs <lean|thinking|rewind|effort|handoff|ttl|gate|all>
+// 用法 / usage: node bridge/claude/probe.mjs <lean|thinking|rewind|effort|handoff|gate|all>
 // 每次请求的真实 usage 来自 stream-json 的 assistant 事件；原始输出写入 bridge/claude/fixtures/raw/。
 import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
+import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const RAW = path.join(HERE, 'fixtures', 'raw');
-fs.mkdirSync(RAW, { recursive: true });
-// 空白工作目录，避免加载项目 CLAUDE.md / settings。Empty cwd: no project memory/settings.
-const WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'hprobe-'));
 const MODEL = process.env.PROBE_MODEL || 'haiku';
-const EMPTY_MCP = path.join(WORK, 'empty-mcp.json');
-fs.writeFileSync(EMPTY_MCP, JSON.stringify({ mcpServers: {} }));
+
+let WORK = null;
+const PLACEHOLDER_EMPTY_MCP = path.join(HERE, 'empty-mcp.json');
+let EMPTY_MCP = PLACEHOLDER_EMPTY_MCP;
+
+// 延迟初始化临时工作目录，避免被其他模块 import 时产生磁盘副作用
+// Lazy-init temp workdir so importing probe.mjs has zero filesystem side effects.
+function ensureWorkEnv() {
+  fs.mkdirSync(RAW, { recursive: true });
+  if (!WORK) {
+    WORK = fs.mkdtempSync(path.join(os.tmpdir(), 'hprobe-'));
+    EMPTY_MCP = path.join(WORK, 'empty-mcp.json');
+    fs.writeFileSync(EMPTY_MCP, JSON.stringify({ mcpServers: {} }));
+  }
+  return { WORK, EMPTY_MCP };
+}
+
+function cleanupWorkEnv() {
+  if (WORK) {
+    try { fs.rmSync(WORK, { recursive: true, force: true }); } catch { /* ignore */ }
+    WORK = null;
+  }
+}
 
 // 精简前缀参数 / lean-prefix flags
 export const LEAN = [
@@ -37,7 +55,9 @@ export function run(label, prompt, extra = [], { input = null, onEvent = null, t
     const viaStdin = input === null && prompt.length > 20000;
     if (viaStdin) { args.push('--input-format', 'stream-json'); input = (c) => c.stdin.end(JSON.stringify({ type: 'user', message: { role: 'user', content: prompt } }) + '\n'); }
     else if (input === null) args.push(prompt);
-    const child = spawn(process.env.CLAUDE_EXE || 'claude.exe', args, { cwd: WORK, shell: false, windowsHide: true, env: { ...process.env, ...LEAN_ENV, ...env } });
+    const { WORK: workDir, EMPTY_MCP: activeMcp } = ensureWorkEnv();
+    const resolvedArgs = args.map((a) => ((a === EMPTY_MCP || a === PLACEHOLDER_EMPTY_MCP) && activeMcp ? activeMcp : a));
+    const child = spawn(process.env.CLAUDE_EXE || 'claude.exe', resolvedArgs, { cwd: workDir, shell: false, windowsHide: true, env: { ...process.env, ...LEAN_ENV, ...env } });
     let buf = ''; const events = []; let err = '';
     const timer = setTimeout(() => child.kill(), timeoutMs);
     child.stdout.on('data', (d) => {
@@ -53,6 +73,7 @@ export function run(label, prompt, extra = [], { input = null, onEvent = null, t
     child.on('close', (code) => {
       clearTimeout(timer);
       const n = String(++seqNo).padStart(2, '0');
+      ensureWorkEnv();
       fs.writeFileSync(path.join(RAW, `${n}-${label}.jsonl`), events.map((e) => JSON.stringify(e)).join('\n'));
       resolve(summarize(label, events, code, err));
     });
@@ -190,7 +211,8 @@ const scenarios = {
   },
   // 6. Gate：工具挂起时取消与插话 / interrupt & steer while a tool call is pending
   async gate() {
-    const mcp = path.join(WORK, 'gate-mcp.json');
+    const { WORK: workDir } = ensureWorkEnv();
+    const mcp = path.join(workDir, 'gate-mcp.json');
     fs.writeFileSync(mcp, JSON.stringify({ mcpServers: { gate: { command: 'node', args: [path.join(HERE, 'gate-mcp.mjs')] } } }));
     const flags = ['--setting-sources', 'project', '--strict-mcp-config', '--mcp-config', mcp, '--tools', '',
       '--disable-slash-commands', '--no-chrome', '--allowedTools', 'mcp__gate__wait_gate',
@@ -292,7 +314,8 @@ Object.assign(scenarios, {
   },
   // 3.2 含工具调用的回合 / turn with think → tool → think
   async tailstriptool() {
-    const mcp = path.join(WORK, 'gate-mcp.json');
+    const { WORK: workDir2 } = ensureWorkEnv();
+    const mcp = path.join(workDir2, 'gate-mcp.json');
     fs.writeFileSync(mcp, JSON.stringify({ mcpServers: { gate: { command: 'node', args: [path.join(HERE, 'gate-mcp.mjs')] } } }));
     const flags = ['--setting-sources', 'project', '--strict-mcp-config', '--mcp-config', mcp, '--tools', '',
       '--disable-slash-commands', '--no-chrome', '--allowedTools', 'mcp__gate__wait_gate', ...TH,
@@ -311,6 +334,17 @@ Object.assign(scenarios, {
   },
 });
 
-const which = process.argv[2] || 'all';
-const order = which === 'all' ? ['lean', 'thinking', 'rewind', 'effort', 'handoff', 'gate'] : which.split(',');
-for (const k of order) { console.log(`=== ${k}`); await scenarios[k](); }
+const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
+if (isMain) {
+  const which = process.argv[2] || 'all';
+  const order = which === 'all' ? ['lean', 'thinking', 'rewind', 'effort', 'handoff', 'gate'] : which.split(',');
+  ensureWorkEnv();
+  try {
+    for (const k of order) {
+      console.log(`=== ${k}`);
+      await scenarios[k]();
+    }
+  } finally {
+    cleanupWorkEnv();
+  }
+}

@@ -20,9 +20,6 @@ export class AsyncInputQueue {
   #waiters;
   #ended;
 
-  /**
-   * 推入一条用户文本消息 / Push a user text message into the stream.
-   */
   pushUserText(text, sessionId = '') {
     if (this.#ended) {
       throw new Error('Cannot push to ended AsyncInputQueue');
@@ -41,9 +38,6 @@ export class AsyncInputQueue {
     }
   }
 
-  /**
-   * 结束输入流 / Close the input stream cleanly.
-   */
   end() {
     if (this.#ended) return;
     this.#ended = true;
@@ -185,18 +179,28 @@ export class TurnTracker {
     this.startedAt = Date.now();
     this.usageByMessageId = new Map();
     this.assistantUuids = [];
+    this.anchorUuids = [];
     this.lastAssistantUuid = null;
     this.resultEvent = null;
     this.sawToolUse = false;
+    this.sawAnyOutput = false;
     this.interrupted = false;
   }
 
   recordAssistantMessage(ev) {
     if (!ev?.message) return;
-    const kinds = Array.isArray(ev.message.content) ? ev.message.content.map((c) => c.type) : [];
+    this.sawAnyOutput = true;
+    const content = Array.isArray(ev.message.content) ? ev.message.content : [];
+    const kinds = content.map((c) => c.type);
+    const hasNonThinking = kinds.some((k) => k !== 'thinking' && k !== 'redacted_thinking');
     if (ev.uuid) {
-      this.assistantUuids.push({ uuid: ev.uuid, kinds });
-      this.lastAssistantUuid = ev.uuid;
+      this.assistantUuids.push({ uuid: ev.uuid, kinds, anchorable: hasNonThinking });
+      if (hasNonThinking) {
+        this.anchorUuids.push(ev.uuid);
+        this.lastAssistantUuid = ev.uuid;
+      } else if (!this.lastAssistantUuid) {
+        this.lastAssistantUuid = ev.uuid;
+      }
     }
     if (kinds.includes('tool_use')) {
       this.sawToolUse = true;
