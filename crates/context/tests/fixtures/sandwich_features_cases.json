@@ -1,0 +1,151 @@
+{
+  "cases": [
+    {
+      "name": "ultra_saver_native_api_strips_thinking_and_keeps_all_layers",
+      "preset": "ultra_saver",
+      "patch": {},
+      "backend": "native_api",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "compact_2",
+        "[INLINE_NOTES_SPEC]",
+        "[RATIONALE_SPEC]"
+      ],
+      "expected_layer1_excludes": [],
+      "expect_thinking_present": false,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "vanilla_classic_crops_layer3_specs_prefetch_squash_and_keeps_thinking",
+      "preset": "vanilla_classic",
+      "patch": {},
+      "backend": "native_api",
+      "expected_system_layer_count": 2,
+      "expected_layer1_contains": [
+        "classic_tools"
+      ],
+      "expected_layer1_excludes": [
+        "[INLINE_NOTES_SPEC]",
+        "[RATIONALE_SPEC]"
+      ],
+      "expect_thinking_present": true,
+      "expect_prefetch_present": false,
+      "expect_squash_present": false,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "toggle_inline_notes_off_only",
+      "preset": "ultra_saver",
+      "patch": {
+        "enable_inline_notes": false
+      },
+      "backend": "native_api",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "[RATIONALE_SPEC]"
+      ],
+      "expected_layer1_excludes": [
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expect_thinking_present": false,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "toggle_rationale_off_preserves_thinking",
+      "preset": "ultra_saver",
+      "patch": {
+        "enable_rationale": false
+      },
+      "backend": "native_api",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [
+        "[RATIONALE_SPEC]"
+      ],
+      "expect_thinking_present": true,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "toggle_skeletal_handoff_off_drops_layer3",
+      "preset": "ultra_saver",
+      "patch": {
+        "enable_skeletal_handoff": false
+      },
+      "backend": "native_api",
+      "expected_system_layer_count": 2,
+      "expected_layer1_contains": [
+        "[INLINE_NOTES_SPEC]",
+        "[RATIONALE_SPEC]"
+      ],
+      "expected_layer1_excludes": [],
+      "expect_thinking_present": false,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "toggle_rewind_squash_off_crops_system_squash",
+      "preset": "ultra_saver",
+      "patch": {
+        "enable_rewind_squash": false
+      },
+      "backend": "native_api",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [],
+      "expect_thinking_present": false,
+      "expect_prefetch_present": true,
+      "expect_squash_present": false,
+      "expect_claude_overhead": 0,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "claude_bridge_keeps_thinking_in_window_and_counts_fixed_overhead",
+      "preset": "ultra_saver",
+      "patch": {},
+      "backend": "claude_first_turn",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "[INLINE_NOTES_SPEC]",
+        "[RATIONALE_SPEC]"
+      ],
+      "expected_layer1_excludes": [],
+      "expect_thinking_present": true,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 870,
+      "expect_meets_min_cache": true
+    },
+    {
+      "name": "claude_bridge_continuation_counts_250_overhead",
+      "preset": "ultra_saver",
+      "patch": {},
+      "backend": "claude_continuation",
+      "expected_system_layer_count": 3,
+      "expected_layer1_contains": [
+        "[INLINE_NOTES_SPEC]"
+      ],
+      "expected_layer1_excludes": [],
+      "expect_thinking_present": true,
+      "expect_prefetch_present": true,
+      "expect_squash_present": true,
+      "expect_claude_overhead": 250,
+      "expect_meets_min_cache": true
+    }
+  ]
+}

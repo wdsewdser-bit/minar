@@ -1,0 +1,131 @@
+{
+  "handoff_cases": [
+    {
+      "name": "below_hint_returns_none",
+      "enable_skeletal_handoff": true,
+      "backend": "native_300",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 80000,
+      "idle_secs": 10,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "none"
+    },
+    {
+      "name": "at_50_percent_returns_hint",
+      "enable_skeletal_handoff": true,
+      "backend": "native_300",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 82000,
+      "idle_secs": 10,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "hint"
+    },
+    {
+      "name": "at_75_percent_returns_urge",
+      "enable_skeletal_handoff": true,
+      "backend": "native_300",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 123000,
+      "idle_secs": 10,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "urge"
+    },
+    {
+      "name": "at_90_percent_returns_force",
+      "enable_skeletal_handoff": true,
+      "backend": "native_300",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 147600,
+      "idle_secs": 10,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "force_threshold"
+    },
+    {
+      "name": "idle_past_ttl_and_over_25_percent_triggers_cache_expired_handoff",
+      "enable_skeletal_handoff": true,
+      "backend": "claude_3600",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 42000,
+      "idle_secs": 3601,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "cache_expired"
+    },
+    {
+      "name": "idle_past_ttl_but_under_25_percent_does_not_force_handoff",
+      "enable_skeletal_handoff": true,
+      "backend": "claude_3600",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 40000,
+      "idle_secs": 4000,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "none"
+    },
+    {
+      "name": "agy_explicit_micro_window_ratio_triggers_rebuild",
+      "enable_skeletal_handoff": true,
+      "backend": "agy",
+      "limit_tokens": 120000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 50000,
+      "idle_secs": 10,
+      "agy_micro_window_ratio": 0.4,
+      "expected_effective_limit": 120000,
+      "expected_action": "micro_window_rebuild"
+    },
+    {
+      "name": "feature_disabled_returns_disabled",
+      "enable_skeletal_handoff": false,
+      "backend": "native_300",
+      "limit_tokens": 256000,
+      "model_window": 200000,
+      "max_output_reserve": 16000,
+      "current_usage_tokens": 150000,
+      "idle_secs": 5000,
+      "agy_micro_window_ratio": null,
+      "expected_effective_limit": 164000,
+      "expected_action": "disabled"
+    }
+  ],
+  "budget_scaling_cases": [
+    {
+      "effective_limit": 164000,
+      "expected_total": 15000,
+      "expected_t1": 2000,
+      "expected_t2": 3000,
+      "expected_t3": 10000
+    },
+    {
+      "effective_limit": 60000,
+      "expected_total": 15000,
+      "expected_t1": 2000,
+      "expected_t2": 3000,
+      "expected_t3": 10000
+    },
+    {
+      "effective_limit": 30000,
+      "expected_total": 7500,
+      "expected_t1": 1000,
+      "expected_t2": 1500,
+      "expected_t3": 5000
+    }
+  ]
+}

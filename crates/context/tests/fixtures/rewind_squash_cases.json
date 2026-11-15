@@ -1,0 +1,100 @@
+{
+  "cases": [
+    {
+      "name": "readonly_tx_without_explicit_flag_rejects_auto_squash",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "native_api",
+      "has_checkpoint": true,
+      "has_applied_file_writes": false,
+      "explicit_squash_requested": false,
+      "preflight": "not_run",
+      "expected_outcome": "rejected",
+      "expected_rejection_code": "READONLY_TX_NO_AUTO_SQUASH"
+    },
+    {
+      "name": "readonly_tx_with_explicit_squash_executes",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "native_api",
+      "has_checkpoint": true,
+      "has_applied_file_writes": false,
+      "explicit_squash_requested": true,
+      "preflight": "passed",
+      "expected_outcome": "executed",
+      "expected_rejection_code": null
+    },
+    {
+      "name": "preflight_failed_disallows_squash",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "native_api",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": true,
+      "preflight": "failed",
+      "expected_outcome": "rejected",
+      "expected_rejection_code": "PREFLIGHT_FAILED_NO_SQUASH"
+    },
+    {
+      "name": "preflight_timeout_marks_skipped_and_executes",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "native_api",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": true,
+      "preflight": "skipped_timeout",
+      "expected_outcome": "executed_skipped_timeout",
+      "expected_rejection_code": null
+    },
+    {
+      "name": "claude_bridge_available_uses_resume_session_at",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "claude_available",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": false,
+      "preflight": "passed",
+      "expected_outcome": "executed_with_native_ref",
+      "expected_rejection_code": null
+    },
+    {
+      "name": "claude_bridge_unavailable_degrades_with_warning",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "claude_unavailable",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": false,
+      "preflight": "passed",
+      "expected_outcome": "degraded",
+      "expected_rejection_code": null
+    },
+    {
+      "name": "agy_bridge_degrades_to_handoff_only",
+      "enable_rewind_squash": true,
+      "enable_silent_preflight": true,
+      "backend": "agy",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": true,
+      "preflight": "passed",
+      "expected_outcome": "degraded",
+      "expected_rejection_code": null
+    },
+    {
+      "name": "feature_disabled_skips_rewind_squash",
+      "enable_rewind_squash": false,
+      "enable_silent_preflight": true,
+      "backend": "native_api",
+      "has_checkpoint": true,
+      "has_applied_file_writes": true,
+      "explicit_squash_requested": true,
+      "preflight": "passed",
+      "expected_outcome": "skipped_disabled",
+      "expected_rejection_code": null
+    }
+  ]
+}

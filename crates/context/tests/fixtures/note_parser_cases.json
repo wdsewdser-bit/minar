@@ -1,0 +1,136 @@
+{
+  "cases": [
+    {
+      "name": "valid_prose_multiline_with_inline_code_in_body",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        10,
+        18
+      ],
+      "input": "分析完成，修复了锁顺序。\n\n<note kind=\"progress\" task=\"auth-fix\" status=\"done\" evidence=\"18\">\n修复 `timer.rs:52` 权限等待期间未暂停超时计数的问题。\n已排除在 Node 侧拦截方案。\n</note>",
+      "expected_notes": [
+        {
+          "kind": "progress",
+          "task_key": "auth-fix",
+          "status": "done",
+          "evidence_seq": 18,
+          "content": "修复 `timer.rs:52` 权限等待期间未暂停超时计数的问题。\n已排除在 Node 侧拦截方案。"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "skip_backtick_and_tilde_fenced_blocks",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        18
+      ],
+      "input": "示例一：\n```xml\n<note kind=\"decision\" task=\"fake1\" evidence=\"18\">do not extract</note>\n```\n\n示例二：\n~~~markdown\n<note kind=\"constraint\" task=\"fake2\" evidence=\"18\">do not extract</note>\n~~~\n\n真实结论：\n<note kind=\"decision\" task=\"real\" status=\"active\" evidence=\"18\">real note</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": "real",
+          "status": "active",
+          "evidence_seq": 18,
+          "content": "real note"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "skip_indented_and_4backtick_nested_fences",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        7
+      ],
+      "input": "- 列表缩进围栏：\n    ```xml\n    <note kind=\"decision\">indented backtick</note>\n    ```\n\n\t~~~text\n\t<note kind=\"decision\">tab tilde</note>\n\t~~~\n\n````markdown\n内部三反引号不应提前闭合：\n```\n<note kind=\"decision\">inside 4-backtick fence</note>\n````\n\n<note kind=\"constraint\" evidence=\"7\">valid after fences</note>",
+      "expected_notes": [
+        {
+          "kind": "constraint",
+          "task_key": null,
+          "status": null,
+          "evidence_seq": 7,
+          "content": "valid after fences"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "skip_unclosed_fences_to_eof",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        5
+      ],
+      "input": "<note kind=\"progress\" evidence=\"5\">before unclosed</note>\n\n   ```rust\n// 未闭合围栏一直延续到 EOF\n<note kind=\"decision\" evidence=\"5\">inside unclosed backtick fence</note>",
+      "expected_notes": [
+        {
+          "kind": "progress",
+          "task_key": null,
+          "status": null,
+          "evidence_seq": 5,
+          "content": "before unclosed"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "skip_unclosed_tilde_fence_to_eof",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        5
+      ],
+      "input": "~~~\n<note kind=\"decision\" evidence=\"5\">inside unclosed tilde</note>",
+      "expected_notes": [],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "skip_inline_code_spans_single_double_triple",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        12
+      ],
+      "input": "行内单反引号：`<note kind=\"decision\">inline1</note>`。\n双反引号：``<note kind=\"decision\">`inline2`</note>``。\n单行三反引号：```<note kind=\"decision\">inline3</note>```。\n转义反引号后紧跟真实标签：\\`not code\\` <note kind=\"reasoning\" evidence=\"12\">real after escaped</note>",
+      "expected_notes": [
+        {
+          "kind": "reasoning",
+          "task_key": null,
+          "status": null,
+          "evidence_seq": 12,
+          "content": "real after escaped"
+        }
+      ],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "feature_disabled_skips_extraction",
+      "enable_inline_notes": false,
+      "valid_session_seqs": [
+        18
+      ],
+      "input": "<note kind=\"progress\" evidence=\"18\">should not extract</note>",
+      "expected_notes": [],
+      "expected_rejection_codes": []
+    },
+    {
+      "name": "invalid_note_evidence_clears_seq_and_marks_unverified",
+      "enable_inline_notes": true,
+      "valid_session_seqs": [
+        10,
+        18
+      ],
+      "input": "<note kind=\"decision\" task=\"x\" status=\"done\" evidence=\"999\">keep text even if evidence invalid</note>",
+      "expected_notes": [
+        {
+          "kind": "decision",
+          "task_key": "x",
+          "status": "unverified_evidence",
+          "evidence_seq": null,
+          "content": "keep text even if evidence invalid"
+        }
+      ],
+      "expected_rejection_codes": [
+        "INVALID_NOTE_EVIDENCE"
+      ]
+    }
+  ]
+}
