@@ -22,6 +22,8 @@ impl PrefetchEvents for Events {
 }
 struct Fake {
     delay: Duration,
+    generation_delay: Duration,
+    generation_dropped: Arc<AtomicBool>,
     decision: Result<PrefetchDecision, String>,
     prompts: Mutex<Vec<PrefetchPrompt>>,
     vision: Mutex<Vec<ResolvedVision>>,
@@ -40,6 +42,8 @@ impl Fake {
     fn new(decision: PrefetchDecision) -> Self {
         Self {
             delay: Duration::ZERO,
+            generation_delay: Duration::ZERO,
+            generation_dropped: Arc::new(AtomicBool::new(false)),
             decision: Ok(decision),
             prompts: Mutex::new(vec![]),
             vision: Mutex::new(vec![]),
@@ -65,6 +69,21 @@ impl PrefetchModel for Fake {
                 std::fs::write(path, text).unwrap();
             }
             result
+        })
+    }
+    fn generate_slices(
+        &self,
+        _: PrefetchPrompt,
+        slices: Vec<SliceCoordinate>,
+    ) -> PrefetchFuture<Result<Vec<SliceCoordinate>, String>> {
+        let delay = self.generation_delay;
+        let flag = self.generation_dropped.clone();
+        Box::pin(async move {
+            let _guard = DropFlag(flag);
+            if !delay.is_zero() {
+                tokio::time::sleep(delay).await;
+            }
+            Ok(slices)
         })
     }
     fn supports_vision(&self, _: &harness_runtime::ResolvedModelTarget) -> bool {
@@ -195,14 +214,16 @@ async fn pass_returns_immediately_not_after_fast_budget() {
 #[tokio::test(start_paused = true)]
 async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
     let dir = TempDir::new().unwrap();
-    let mut f = Fake::new(PrefetchDecision::Pass);
-    f.delay = Duration::from_secs(99);
+    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
+    f.delay = Duration::from_millis(200);
+    f.generation_delay = Duration::from_secs(99);
     let f = Arc::new(f);
     let start = tokio::time::Instant::now();
     let out = run(f.clone(), input(&dir)).await;
     assert_eq!(out.action, PrefetchAction::Timeout);
     assert_eq!(start.elapsed(), HARD_TIMEOUT);
     assert!(f.dropped.load(Ordering::SeqCst));
+    assert!(f.generation_dropped.load(Ordering::SeqCst));
     let mut blocks = vec![Block::Text {
         text: "continue turn".into(),
     }];
@@ -216,6 +237,43 @@ async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
             ..
         }
     ));
+}
+#[tokio::test(start_paused = true)]
+async fn late_pass_is_cancelled_at_300ms() {
+    let dir = TempDir::new().unwrap();
+    let mut f = Fake::new(PrefetchDecision::Pass);
+    f.delay = Duration::from_millis(800);
+    let f = Arc::new(f);
+    let start = tokio::time::Instant::now();
+    let out = run(f.clone(), input(&dir)).await;
+    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
+    assert!(f.dropped.load(Ordering::SeqCst));
+    assert!(!f.generation_dropped.load(Ordering::SeqCst));
+}
+#[tokio::test(start_paused = true)]
+async fn no_action_before_deadline_passes_without_generating_slices() {
+    let dir = TempDir::new().unwrap();
+    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
+    f.delay = Duration::from_secs(99);
+    let f = Arc::new(f);
+    let start = tokio::time::Instant::now();
+    let out = run(f.clone(), input(&dir)).await;
+    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
+    assert!(f.dropped.load(Ordering::SeqCst));
+    assert!(!f.generation_dropped.load(Ordering::SeqCst));
+    assert!(out.slices.is_empty());
+}
+#[tokio::test]
+async fn opted_in_prefetch_can_generate_after_300ms() {
+    let dir = TempDir::new().unwrap();
+    let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
+    f.delay = Duration::from_millis(20);
+    f.generation_delay = Duration::from_millis(350);
+    let out = run(Arc::new(f), input(&dir)).await;
+    assert_eq!(out.action, PrefetchAction::Prefetch);
+    assert_eq!(out.slices.len(), 1);
 }
 #[tokio::test]
 async fn coordinates_are_real_verbatim_lines_with_raw_byte_revision() {

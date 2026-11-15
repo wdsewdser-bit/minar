@@ -7,7 +7,7 @@ use crate::{
     ResponsesStreamDecoder,
 };
 use harness_types::{PreparedRequest, ProviderError, RequestCapabilities, WireRequest};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use tokio_util::sync::CancellationToken;
 #[derive(Clone, Debug, Default)]
 pub struct ChatGptConfig {
@@ -111,30 +111,48 @@ impl RequestProvider for ChatGptProvider {
             if request.provider_id.0 != "chatgpt" {
                 return Err(provider_auth(AuthError::IdentityMismatch));
             }
-            let token = tokio::select! {
+            let mut credential = tokio::select! {
                 biased;
                 _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-                result = auth.access_token(unix_now()) => result.map_err(provider_auth)?,
+                result = auth.access_credential(unix_now()) => result.map_err(provider_auth)?,
             };
-            let spec = HttpRequestSpec {
-                url,
-                headers: vec![
-                    ("content-type".into(), "application/json".into()),
-                    ("authorization".into(), format!("Bearer {token}")),
-                ],
-                body: request.payload,
-            };
-            let response =
-                match post_sse_with_retry(&transport, spec, &config.retry_policy, cancel.clone())
-                    .await
-                {
-                    Ok(r) => r,
-                    Err(ProviderError::AuthRequired { .. }) => {
-                        auth.reject_credentials().await;
-                        return Err(provider_auth(AuthError::Permanent));
-                    }
-                    Err(e) => return Err(e),
+            let mut refreshed = false;
+            let response = loop {
+                let spec = HttpRequestSpec {
+                    url: url.clone(),
+                    headers: vec![
+                        ("content-type".into(), "application/json".into()),
+                        (
+                            "authorization".into(),
+                            format!("Bearer {}", credential.token),
+                        ),
+                    ],
+                    body: request.payload.clone(),
                 };
+                match post_preserving_auth_status(&transport, spec, &config.retry_policy, cancel.clone()).await {
+                    Ok(r) => break r,
+                    Err(RequestFailure::Status(failure)) if failure.status == 403 => {
+                        // 模型权限不足只拒绝本次请求，不使账号凭据失效。
+                        // Model permission denial rejects only this request, never the account credentials.
+                        return Err(ProviderError::CapabilityUnsupported { capability: format!("HTTP 403: permission denied for model {}", request.model_id) });
+                    }
+                    Err(RequestFailure::Status(failure)) if failure.status == 401 && !refreshed => {
+                        let result = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                            result = auth.refresh_rejected(credential.generation, unix_now()) => result.map_err(provider_auth)?,
+                        };
+                        match result {
+                            Some(next) => { credential = next; refreshed = true; }
+                            None => return Err(ProviderError::AuthRequired { message: "HTTP 401 for superseded credentials; current authorization unchanged".into() }),
+                        }
+                    }
+                    Err(RequestFailure::Status(failure)) => return Err(ProviderError::AuthRequired {
+                        message: format!("HTTP {}: request credentials rejected after refresh; no account fallback", failure.status),
+                    }),
+                    Err(RequestFailure::Provider(e)) => return Err(e),
+                }
+            };
             Ok(sse_bytes_to_model_stream_with_idle_timeout(
                 response.stream,
                 ResponsesStreamDecoder::new(config.default_quota_bucket_id),
@@ -142,6 +160,57 @@ impl RequestProvider for ChatGptProvider {
                 config.http_timeouts.stream_idle_timeout,
             ))
         })
+    }
+}
+/// 在 W07 的通用错误映射之前保存结构化状态；不解析错误消息文本。
+/// Preserve structured status before W07's generic error mapping; never parse message text.
+struct StatusTransport {
+    inner: Arc<dyn HttpTransport>,
+    auth_failure: Arc<Mutex<Option<crate::HttpStatusFailure>>>,
+}
+impl HttpTransport for StatusTransport {
+    fn post_sse(
+        &self,
+        req: HttpRequestSpec,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<crate::HttpSseResponse, crate::HttpTransportError>> {
+        let inner = Arc::clone(&self.inner);
+        let failure = Arc::clone(&self.auth_failure);
+        Box::pin(async move {
+            let result = inner.post_sse(req, cancel).await;
+            if let Err(crate::HttpTransportError::Status(status)) = &result {
+                if matches!(status.status, 401 | 403) {
+                    *failure.lock().expect("status lock poisoned") = Some(status.clone());
+                }
+            }
+            result
+        })
+    }
+}
+enum RequestFailure {
+    Status(crate::HttpStatusFailure),
+    Provider(ProviderError),
+}
+async fn post_preserving_auth_status(
+    transport: &Arc<dyn HttpTransport>,
+    req: HttpRequestSpec,
+    policy: &crate::RetryPolicy,
+    cancel: CancellationToken,
+) -> Result<crate::HttpSseResponse, RequestFailure> {
+    let auth_failure = Arc::new(Mutex::new(None));
+    let scoped: Arc<dyn HttpTransport> = Arc::new(StatusTransport {
+        inner: Arc::clone(transport),
+        auth_failure: Arc::clone(&auth_failure),
+    });
+    let result = post_sse_with_retry(&scoped, req, policy, cancel).await;
+    let failure = auth_failure.lock().expect("status lock poisoned").take();
+    match result {
+        Ok(response) => Ok(response),
+        Err(ProviderError::Cancelled) => Err(RequestFailure::Provider(ProviderError::Cancelled)),
+        Err(e) => Err(match failure {
+            Some(f) => RequestFailure::Status(f),
+            None => RequestFailure::Provider(e),
+        }),
     }
 }
 fn provider_auth(e: AuthError) -> ProviderError {

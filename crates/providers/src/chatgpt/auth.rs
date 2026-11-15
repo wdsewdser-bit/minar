@@ -79,6 +79,13 @@ struct State {
     cached: Option<TokenSet>,
     terminal: Option<AuthError>,
     transient: Option<Instant>,
+    generation: u64,
+}
+/// 请求持有的凭据版本；不派生 Debug，避免泄漏令牌。
+/// Credential version leased to a request; no Debug implementation to expose tokens.
+pub(super) struct AccessCredential {
+    pub token: String,
+    pub generation: u64,
 }
 pub struct AuthManager {
     enabled: bool,
@@ -126,12 +133,19 @@ impl AuthManager {
                 .map_err(|_| AuthError::Temporary)??;
         self.validate(&tokens, unix_now())?;
         self.keyring.store(&tokens)?;
+        state.generation += 1;
         state.cached = Some(tokens);
         state.terminal = None;
         state.transient = None;
         Ok(())
     }
     pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
+        self.access_credential(now_secs).await.map(|c| c.token)
+    }
+    pub(super) async fn access_credential(
+        &self,
+        now_secs: u64,
+    ) -> Result<AccessCredential, AuthError> {
         if !self.enabled {
             return Err(AuthError::Disabled);
         }
@@ -153,10 +167,43 @@ impl AuthManager {
             return Err(AuthError::InvalidTokens);
         }
         if tokens.expires_at_secs > now_secs.saturating_add(30) {
-            let access = tokens.access_token.clone();
+            let token = tokens.access_token.clone();
             state.cached = Some(tokens);
-            return Ok(access);
+            return Ok(AccessCredential {
+                token,
+                generation: state.generation,
+            });
         }
+        self.refresh_locked(&mut state, tokens, now_secs).await
+    }
+    /// 401 仅刷新发出该请求的版本；迟到的旧 401 不修改新授权。
+    /// A 401 refreshes only the request's generation; a stale 401 never alters a newer authorization.
+    pub(super) async fn refresh_rejected(
+        &self,
+        generation: u64,
+        now_secs: u64,
+    ) -> Result<Option<AccessCredential>, AuthError> {
+        let mut state = self.state.lock().await;
+        if state.generation != generation {
+            return Ok(None);
+        }
+        if let Some(e) = &state.terminal {
+            return Err(e.clone());
+        }
+        if state.transient.is_some_and(|until| Instant::now() < until) {
+            return Err(AuthError::Temporary);
+        }
+        let tokens = state.cached.clone().ok_or(AuthError::LoginRequired)?;
+        self.refresh_locked(&mut state, tokens, now_secs)
+            .await
+            .map(Some)
+    }
+    async fn refresh_locked(
+        &self,
+        state: &mut State,
+        tokens: TokenSet,
+        now_secs: u64,
+    ) -> Result<AccessCredential, AuthError> {
         // 取消/超时可能已消耗轮换令牌，保留显式不确定错误，不重放。
         // Cancellation/timeout may consume a rotated token; retain an explicit uncertain error, never replay.
         state.terminal = Some(AuthError::RefreshUncertain);
@@ -183,14 +230,15 @@ impl AuthManager {
             state.terminal = Some(e.clone());
             return Err(e);
         }
-        let access = next.access_token.clone();
+        let token = next.access_token.clone();
+        state.generation += 1;
         state.cached = Some(next);
         state.terminal = None;
         state.transient = None;
-        Ok(access)
-    }
-    pub async fn reject_credentials(&self) {
-        self.state.lock().await.terminal = Some(AuthError::Permanent);
+        Ok(AccessCredential {
+            token,
+            generation: state.generation,
+        })
     }
     fn validate_identity(&self, tokens: &TokenSet) -> Result<(), AuthError> {
         if tokens.issuer != self.issuer || tokens.account_id != self.account {

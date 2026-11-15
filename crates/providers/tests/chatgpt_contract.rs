@@ -609,11 +609,273 @@ async fn experimental_adapter_reuses_responses_and_401_is_permanent_without_iden
         }
     }
     assert_eq!(h.calls.load(Ordering::SeqCst), 1);
-    assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
+    assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
     let seen = h.seen.lock().unwrap();
     assert_eq!(seen[0].url, "https://approved.example/responses");
     assert!(seen[0]
         .headers
         .contains(&("authorization".into(), "Bearer access-old".into())));
     assert!(!format!("{:?}", seen[0]).contains("access-old"));
+}
+
+/// 结构化 HTTP 状态与授权换代的离线回归测试。
+/// Offline regressions for structured HTTP status and authorization generations.
+#[cfg(feature = "chatgpt-experimental")]
+mod status_and_generation {
+    use super::*;
+    use futures_core::Stream;
+    use std::{
+        collections::VecDeque,
+        future::poll_fn,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::sync::Notify;
+
+    enum Reply {
+        Status(u16),
+        Success,
+        Delayed401(Arc<Notify>),
+    }
+    struct ScriptedHttp {
+        replies: Mutex<VecDeque<Reply>>,
+        seen: Mutex<Vec<HttpRequestSpec>>,
+        started: Notify,
+    }
+    impl ScriptedHttp {
+        fn new(replies: Vec<Reply>) -> Arc<Self> {
+            Arc::new(Self {
+                replies: Mutex::new(replies.into()),
+                seen: Mutex::new(vec![]),
+                started: Notify::new(),
+            })
+        }
+    }
+    struct CompletedStream(bool);
+    impl Stream for CompletedStream {
+        type Item = Result<bytes::Bytes, ProviderError>;
+        fn poll_next(mut self: Pin<&mut Self>, _: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            if std::mem::replace(&mut self.0, false) {
+                Poll::Ready(Some(Ok(bytes::Bytes::from_static(b"event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"r\",\"status\":\"completed\",\"output\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"))))
+            } else {
+                Poll::Ready(None)
+            }
+        }
+    }
+    impl HttpTransport for ScriptedHttp {
+        fn post_sse(
+            &self,
+            req: HttpRequestSpec,
+            _: CancellationToken,
+        ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+            self.seen.lock().unwrap().push(req);
+            let reply = self
+                .replies
+                .lock()
+                .unwrap()
+                .pop_front()
+                .expect("unexpected HTTP request");
+            self.started.notify_one();
+            Box::pin(async move {
+                let status = match reply {
+                    Reply::Success => {
+                        return Ok(HttpSseResponse {
+                            status: 200,
+                            stream: Box::pin(CompletedStream(true)),
+                        })
+                    }
+                    Reply::Status(code) => code,
+                    Reply::Delayed401(release) => {
+                        release.notified().await;
+                        401
+                    }
+                };
+                // body 故意误导，确保代码只依据结构化状态分支。
+                // Deliberately misleading body ensures branching uses structured status only.
+                Err(HttpTransportError::Status(HttpStatusFailure {
+                    status,
+                    retry_after_ms: None,
+                    body: "HTTP 401 invalid_grant private upstream text".into(),
+                }))
+            })
+        }
+    }
+    fn provider(a: Arc<AuthManager>, h: Arc<ScriptedHttp>) -> Arc<ChatGptProvider> {
+        Arc::new(
+            ChatGptProvider::with_transport(
+                ChatGptConfig {
+                    enabled: true,
+                    responses_url: "https://approved.example/responses".into(),
+                },
+                a,
+                h,
+            )
+            .unwrap(),
+        )
+    }
+    fn model_request(p: &ChatGptProvider, model: &str) -> WireRequest {
+        let mut request = prepared();
+        request.model_id = model.into();
+        if model == "gpt-5-mini" {
+            request.thinking = harness_types::ThinkingLevel::Low;
+        }
+        p.prepare(request).unwrap()
+    }
+    async fn assert_success(result: Result<harness_providers::ModelStream, ProviderError>) {
+        let mut stream = match result {
+            Ok(s) => s,
+            Err(e) => panic!("request unexpectedly failed: {e}"),
+        };
+        let mut count = 0;
+        while let Some(event) = poll_fn(|cx| stream.as_mut().poll_next(cx)).await {
+            assert!(event.is_ok(), "unexpected stream failure: {event:?}");
+            count += 1;
+        }
+        assert!(count > 0);
+    }
+    fn header(req: &HttpRequestSpec) -> &str {
+        &req.headers
+            .iter()
+            .find(|(name, _)| name == "authorization")
+            .unwrap()
+            .1
+    }
+    #[tokio::test]
+    async fn model_a_403_does_not_prevent_model_b_with_same_credentials() {
+        let h = ScriptedHttp::new(vec![Reply::Status(403), Reply::Success]);
+        let t = Arc::new(OAuthFake::new(Err(AuthError::Permanent)));
+        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let p = provider(a.clone(), h.clone());
+        match p
+            .start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+            .await
+        {
+            Err(ProviderError::CapabilityUnsupported { capability }) => {
+                assert!(capability.contains("HTTP 403"))
+            }
+            _ => panic!("expected model permission rejection"),
+        }
+        assert_success(
+            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        assert_eq!(a.access_token(unix_now()).await.unwrap(), "access-old");
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(header(&seen[0]), header(&seen[1]));
+        assert_eq!(seen[1].body["model"], "gpt-5-mini");
+    }
+    #[tokio::test]
+    async fn current_401_refreshes_and_retries_once_without_permanent_invalidation() {
+        let h = ScriptedHttp::new(vec![Reply::Status(401), Reply::Success]);
+        let mut next = token(unix_now() + 3600);
+        next.access_token = "access-refreshed".into();
+        let k = memory(Some(token(unix_now() + 3600)));
+        let t = Arc::new(OAuthFake::new(Ok(next)));
+        let a = manager(true, k.clone(), t.clone());
+        let p = provider(a.clone(), h.clone());
+        assert_success(
+            p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(k.writes.load(Ordering::SeqCst), 1);
+        assert_eq!(
+            a.access_token(unix_now()).await.unwrap(),
+            "access-refreshed"
+        );
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(seen.len(), 2);
+        assert_eq!(header(&seen[0]), "Bearer access-old");
+        assert_eq!(header(&seen[1]), "Bearer access-refreshed");
+    }
+    #[tokio::test]
+    async fn late_old_401_cannot_invalidate_explicit_reauthorization() {
+        let release = Arc::new(Notify::new());
+        let h = ScriptedHttp::new(vec![Reply::Delayed401(release.clone()), Reply::Success]);
+        let mut next = token(unix_now() + 3600);
+        next.access_token = "access-new-login".into();
+        let t = Arc::new(OAuthFake::new(Ok(next)));
+        let k = memory(Some(token(unix_now() + 3600)));
+        let a = manager(true, k.clone(), t.clone());
+        let p = provider(a.clone(), h.clone());
+        let old = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+                    .await
+            })
+        };
+        h.started.notified().await;
+        let (attempt, url) = AuthorizationAttempt::begin(config()).unwrap();
+        a.complete_authorization(attempt, &callback(&url))
+            .await
+            .unwrap();
+        *t.outcome.lock().unwrap() = Err(AuthError::Permanent);
+        release.notify_one();
+        assert!(
+            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
+        );
+        assert_success(
+            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        assert_eq!(
+            a.access_token(unix_now()).await.unwrap(),
+            "access-new-login"
+        );
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 0);
+        assert_eq!(t.exchanges.load(Ordering::SeqCst), 1);
+        assert_eq!(k.writes.load(Ordering::SeqCst), 1);
+        let seen = h.seen.lock().unwrap();
+        assert_eq!(header(&seen[0]), "Bearer access-old");
+        assert_eq!(header(&seen[1]), "Bearer access-new-login");
+    }
+    #[tokio::test]
+    async fn late_old_401_cannot_invalidate_new_refresh_generation() {
+        let release = Arc::new(Notify::new());
+        let h = ScriptedHttp::new(vec![
+            Reply::Delayed401(release.clone()),
+            Reply::Status(401),
+            Reply::Success,
+            Reply::Success,
+        ]);
+        let mut next = token(unix_now() + 3600);
+        next.access_token = "access-refreshed".into();
+        let t = Arc::new(OAuthFake::new(Ok(next)));
+        let a = manager(true, memory(Some(token(unix_now() + 3600))), t.clone());
+        let p = provider(a.clone(), h.clone());
+        let old = {
+            let p = p.clone();
+            tokio::spawn(async move {
+                p.start(model_request(&p, "gpt-4.1"), CancellationToken::new())
+                    .await
+            })
+        };
+        h.started.notified().await;
+        assert_success(
+            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        release.notify_one();
+        assert!(
+            matches!(old.await.unwrap(), Err(ProviderError::AuthRequired { message }) if message.contains("superseded"))
+        );
+        assert_success(
+            p.start(model_request(&p, "gpt-5-mini"), CancellationToken::new())
+                .await,
+        )
+        .await;
+        assert_eq!(
+            a.access_token(unix_now()).await.unwrap(),
+            "access-refreshed"
+        );
+        assert_eq!(t.refreshes.load(Ordering::SeqCst), 1);
+        assert_eq!(h.seen.lock().unwrap().len(), 4);
+    }
 }
