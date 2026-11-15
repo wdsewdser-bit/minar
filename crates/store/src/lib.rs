@@ -1,0 +1,84 @@
+//! harness-store: SQLite persistence, content-addressed blobs, migrations, and FTS5 queries (W02).
+
+pub mod blobs;
+pub mod migrate;
+pub mod queries;
+pub mod writer;
+
+use harness_types::RpcErrorCode;
+use thiserror::Error;
+
+pub use blobs::{BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
+pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
+pub use queries::{
+    EventRecord, FileChangeRecord, MessageRecord, MessageSearchHit, RevertPlanQueryResult,
+    SearchMessagesQuery,
+};
+pub use writer::{
+    AppendEventRequest, AppendEventResult, CommandOutcome, CreateCheckpointRequest,
+    CreateSessionRequest, CreateSessionResult, DiskSpaceStatus, IdempotentCommand,
+    MessageSearchEntry, RecordFileChangeRequest, RecordMessageRequest, RecordMessageResult,
+    Store, StoreConfig,
+};
+
+#[derive(Debug, Error)]
+pub enum StoreError {
+    #[error("revision conflict on stream {stream_id}: expected seq {expected_seq}, actual {actual_seq}")]
+    RevisionConflict {
+        stream_id: String,
+        expected_seq: u64,
+        actual_seq: u64,
+    },
+    #[error("command conflict for device {device_id} command {command_id}")]
+    CommandConflict {
+        device_id: String,
+        command_id: String,
+    },
+    #[error("{entity} not found: {id}")]
+    NotFound {
+        entity: &'static str,
+        id: String,
+    },
+    #[error("migration version {version} checksum mismatch: expected {expected}, found {actual}")]
+    MigrationChecksumMismatch {
+        version: i64,
+        expected: String,
+        actual: String,
+    },
+    #[error("insufficient disk space: available {available_bytes} bytes, required {required_bytes} bytes")]
+    StorageFull {
+        available_bytes: u64,
+        required_bytes: u64,
+    },
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("store writer thread closed")]
+    ChannelClosed,
+    #[error("sqlite error: {0}")]
+    Sqlite(#[from] rusqlite::Error),
+    #[error("io error: {0}")]
+    Io(#[from] std::io::Error),
+    #[error("json error: {0}")]
+    Json(#[from] serde_json::Error),
+}
+
+impl StoreError {
+    pub fn rpc_code(&self) -> RpcErrorCode {
+        match self {
+            Self::RevisionConflict { .. } => RpcErrorCode::RevisionConflict,
+            Self::CommandConflict { .. } => RpcErrorCode::CommandConflict,
+            Self::NotFound { .. } => RpcErrorCode::NotFound,
+            Self::StorageFull { .. } => RpcErrorCode::StorageFull,
+            Self::InvalidArgument(_) => RpcErrorCode::InvalidParams,
+            Self::MigrationChecksumMismatch { .. }
+            | Self::ChannelClosed
+            | Self::Sqlite(_)
+            | Self::Io(_)
+            | Self::Json(_) => RpcErrorCode::InternalError,
+        }
+    }
+
+    pub fn code_name(&self) -> &'static str {
+        self.rpc_code().name()
+    }
+}

@@ -1,0 +1,734 @@
+use std::sync::{Arc, Barrier};
+use std::time::Instant;
+
+use harness_store::{
+    apply_migrations_with, sql_checksum, AppendEventRequest, BlobStorageKind,
+    CreateCheckpointRequest, CreateSessionRequest, IdempotentCommand, MessageSearchEntry,
+    Migration, RecordFileChangeRequest, RecordMessageRequest, SearchMessagesQuery, Store,
+    StoreConfig, StoreError, INLINE_BLOB_THRESHOLD, MIGRATIONS,
+};
+use harness_types::{
+    BlobRef, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, MessageId,
+    RevertMode, RpcErrorCode, SessionId, StreamId, Tier, WorkspaceId,
+};
+use rusqlite::Connection;
+use serde_json::json;
+use tempfile::TempDir;
+
+fn setup_base(store: &Store) -> (DeviceId, WorkspaceId, SessionId) {
+    let device_id = DeviceId::new("dev-1");
+    let workspace_id = WorkspaceId::new("ws-1");
+    let session_id = SessionId::new("sess-1");
+
+    store
+        .register_device(
+            device_id.clone(),
+            "test-device",
+            "native",
+            "tok-hash-1",
+            &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
+            1_000,
+        )
+        .expect("register device");
+    store
+        .create_workspace(workspace_id.clone(), "D:/Harness", "d:/harness", 1_000)
+        .expect("create workspace");
+    let created = store
+        .create_session(CreateSessionRequest {
+            session_id: session_id.clone(),
+            workspace_id: workspace_id.clone(),
+            title: "contract session".to_owned(),
+            baseline_tier: Tier::Med,
+            backend_id: "fake".to_owned(),
+            model_id: "fake-model".to_owned(),
+            features_json: json!({}),
+            policy_json: json!({}),
+            settings_json: json!({}),
+            created_at_ms: 1_001,
+            event_id: EventId::new("ev-session-created"),
+            command: None,
+        })
+        .expect("create session");
+    assert_eq!(created.result.seq, 1);
+
+    (device_id, workspace_id, session_id)
+}
+
+#[test]
+fn migration_idempotent_and_checksum_tamper_rejected() {
+    let tmp = TempDir::new().expect("tempdir");
+    let root = tmp.path().to_path_buf();
+
+    {
+        let store = Store::open(StoreConfig::new(&root)).expect("first open");
+        assert!(root.join("database.sqlite").exists());
+        assert!(root.join("blobs").is_dir());
+        assert!(root.join("exports").is_dir());
+        assert_eq!(store.read_pool_size(), 2);
+
+        let (checksum, mode, fk, sync): (String, String, i64, i64) = store
+            .read_with(|conn| {
+                let c: String = conn.query_row(
+                    "SELECT checksum FROM schema_migration WHERE version = 1",
+                    [],
+                    |r| r.get(0),
+                )?;
+                let m: String = conn.query_row("PRAGMA journal_mode;", [], |r| r.get(0))?;
+                let f: i64 = conn.query_row("PRAGMA foreign_keys;", [], |r| r.get(0))?;
+                let s: i64 = conn.query_row("PRAGMA synchronous;", [], |r| r.get(0))?;
+                Ok((c, m, f, s))
+            })
+            .expect("read pragmas");
+        assert_eq!(checksum, sql_checksum(MIGRATIONS[0].sql));
+        assert_eq!(mode.to_lowercase(), "wal");
+        assert_eq!(fk, 1);
+        assert_eq!(sync, 2); // FULL = 2
+        store.shutdown().expect("shutdown");
+    }
+
+    // Reopen must be idempotent.
+    {
+        let store = Store::open(StoreConfig::new(&root)).expect("second open idempotent");
+        store.flush().expect("flush");
+        store.shutdown().expect("shutdown");
+    }
+
+    // Tamper stored checksum in schema_migration.
+    {
+        let conn = Connection::open(root.join("database.sqlite")).expect("raw open");
+        conn.execute(
+            "UPDATE schema_migration SET checksum = 'tampered-deadbeef' WHERE version = 1",
+            [],
+        )
+        .expect("tamper checksum");
+    }
+
+    let err = match Store::open(StoreConfig::new(&root)) {
+        Ok(_) => panic!("tampered checksum must fail"),
+        Err(e) => e,
+    };
+    assert!(matches!(
+        err,
+        StoreError::MigrationChecksumMismatch { version: 1, .. }
+    ));
+
+    // Also verify apply_migrations_with rejects modified SQL text for an applied version.
+    let tmp2 = TempDir::new().expect("tempdir 2");
+    let mut conn2 = Connection::open(tmp2.path().join("m2.sqlite")).expect("open m2");
+    apply_migrations_with(&mut conn2, MIGRATIONS).expect("apply v1");
+    let altered = [Migration {
+        version: 1,
+        sql: "CREATE TABLE dummy(id TEXT PRIMARY KEY);",
+    }];
+    let err2 = apply_migrations_with(&mut conn2, &altered).expect_err("altered sql must fail");
+    assert!(matches!(
+        err2,
+        StoreError::MigrationChecksumMismatch { version: 1, .. }
+    ));
+}
+
+#[test]
+fn concurrent_command_idempotency_across_8_threads() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (device_id, _ws, session_id) = setup_base(&store);
+
+    let threads = 8;
+    let rounds = 10;
+
+    for round in 0..rounds {
+        let expected_seq = 1 + round as u64;
+        let cmd_id = CommandId::new(format!("cmd-round-{round}"));
+        let event_id = EventId::new(format!("ev-round-{round}"));
+        let barrier = Arc::new(Barrier::new(threads));
+        let mut handles = Vec::with_capacity(threads);
+
+        for tid in 0..threads {
+            let store_c = store.clone();
+            let device_c = device_id.clone();
+            let session_c = session_id.clone();
+            let cmd_c = cmd_id.clone();
+            let ev_c = event_id.clone();
+            let barrier_c = Arc::clone(&barrier);
+
+            handles.push(std::thread::spawn(move || {
+                barrier_c.wait();
+                store_c
+                    .append_event_idempotent(
+                        IdempotentCommand {
+                            device_id: device_c,
+                            command_id: cmd_c,
+                            method: "turn.send".to_owned(),
+                            params_hash: format!("hash-{round}"),
+                            expected_seq: Some(expected_seq),
+                            created_at_ms: 2_000 + round as i64 + tid as i64,
+                        },
+                        AppendEventRequest {
+                            event_id: ev_c,
+                            stream_id: StreamId::new(session_c.as_str()),
+                            event_type: "input.enqueued".to_owned(),
+                            event_version: 1,
+                            at_ms: 2_000 + round as i64,
+                            operation_id: None,
+                            run_id: None,
+                            payload_json: json!({"round": round}),
+                        },
+                    )
+                    .expect("idempotent append must succeed")
+            }));
+        }
+
+        let mut outcomes = Vec::with_capacity(threads);
+        for h in handles {
+            outcomes.push(h.join().expect("thread join"));
+        }
+
+        let fresh_count = outcomes.iter().filter(|o| !o.replayed).count();
+        let replay_count = outcomes.iter().filter(|o| o.replayed).count();
+        assert_eq!(fresh_count, 1, "exactly one thread must execute fresh write");
+        assert_eq!(replay_count, threads - 1);
+
+        let first = &outcomes[0];
+        for o in &outcomes {
+            assert_eq!(o.accepted_gseq, first.accepted_gseq);
+            assert_eq!(o.result, first.result);
+        }
+        assert_eq!(first.result.seq, expected_seq + 1);
+    }
+
+    // Total seq should be 1 (session.created) + 10 rounds = 11.
+    let last_seq = store
+        .get_stream_last_seq(session_id.as_str())
+        .expect("get last seq")
+        .expect("stream exists");
+    assert_eq!(last_seq, 11);
+
+    let events = store
+        .list_events(session_id.as_str(), 0, 100)
+        .expect("list events");
+    assert_eq!(events.len(), 11);
+
+    // Same command_id with different params_hash must fail with CommandConflict.
+    let conflict = store
+        .append_event_idempotent(
+            IdempotentCommand {
+                device_id,
+                command_id: CommandId::new("cmd-round-0"),
+                method: "turn.send".to_owned(),
+                params_hash: "different-hash".to_owned(),
+                expected_seq: Some(1),
+                created_at_ms: 9_999,
+            },
+            AppendEventRequest {
+                event_id: EventId::new("ev-unused"),
+                stream_id: StreamId::new(session_id.as_str()),
+                event_type: "input.enqueued".to_owned(),
+                event_version: 1,
+                at_ms: 9_999,
+                operation_id: None,
+                run_id: None,
+                payload_json: json!({}),
+            },
+        )
+        .expect_err("different params must conflict");
+    assert!(matches!(conflict, StoreError::CommandConflict { .. }));
+    assert_eq!(conflict.rpc_code(), RpcErrorCode::CommandConflict);
+}
+
+#[test]
+fn expected_seq_revision_conflict() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (device_id, _ws, session_id) = setup_base(&store);
+
+    let err = store
+        .append_event_idempotent(
+            IdempotentCommand {
+                device_id: device_id.clone(),
+                command_id: CommandId::new("cmd-stale-1"),
+                method: "session.update".to_owned(),
+                params_hash: "p1".to_owned(),
+                expected_seq: Some(99),
+                created_at_ms: 3_000,
+            },
+            AppendEventRequest {
+                event_id: EventId::new("ev-stale-1"),
+                stream_id: StreamId::new(session_id.as_str()),
+                event_type: "session.changed".to_owned(),
+                event_version: 1,
+                at_ms: 3_000,
+                operation_id: None,
+                run_id: None,
+                payload_json: json!({}),
+            },
+        )
+        .expect_err("stale expected_seq must fail");
+
+    assert!(matches!(
+        err,
+        StoreError::RevisionConflict {
+            expected_seq: 99,
+            actual_seq: 1,
+            ..
+        }
+    ));
+    assert_eq!(err.rpc_code(), RpcErrorCode::RevisionConflict);
+    assert_eq!(err.code_name(), "REVISION_CONFLICT");
+
+    // Failed command must not advance seq or poison command_dedupe.
+    assert_eq!(
+        store
+            .get_stream_last_seq(session_id.as_str())
+            .expect("last seq"),
+        Some(1)
+    );
+    let ok = store
+        .append_event_idempotent(
+            IdempotentCommand {
+                device_id,
+                command_id: CommandId::new("cmd-stale-1"),
+                method: "session.update".to_owned(),
+                params_hash: "p1".to_owned(),
+                expected_seq: Some(1),
+                created_at_ms: 3_001,
+            },
+            AppendEventRequest {
+                event_id: EventId::new("ev-stale-1"),
+                stream_id: StreamId::new(session_id.as_str()),
+                event_type: "session.changed".to_owned(),
+                event_version: 1,
+                at_ms: 3_001,
+                operation_id: None,
+                run_id: None,
+                payload_json: json!({}),
+            },
+        )
+        .expect("retry with correct expected_seq must succeed");
+    assert!(!ok.replayed);
+    assert_eq!(ok.result.seq, 2);
+}
+
+#[test]
+fn blobs_inline_file_dedup_and_disk_fail_closed() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+
+    // 1. Exactly 32 KiB -> inline
+    let inline_bytes = vec![0x41u8; INLINE_BLOB_THRESHOLD];
+    let inline_ref = store
+        .put_blob(&inline_bytes, "text/plain")
+        .expect("put inline blob");
+    assert_eq!(inline_ref, BlobRef::from_bytes(&inline_bytes, "text/plain"));
+    assert_eq!(inline_ref.rev_short, inline_ref.blake3[..8]);
+
+    let meta_inline = store
+        .get_blob_meta(&inline_ref.blake3)
+        .expect("get meta")
+        .expect("exists");
+    assert_eq!(meta_inline.storage, BlobStorageKind::Inline);
+    assert_eq!(meta_inline.relpath, None);
+    assert!(!tmp.path().join("blobs").join(&inline_ref.blake3).exists());
+    assert_eq!(
+        store
+            .get_blob(&inline_ref.blake3)
+            .expect("read inline")
+            .expect("bytes"),
+        inline_bytes
+    );
+
+    // 2. 32 KiB + 1 -> file under blobs/<blake3>
+    let file_bytes = vec![0x42u8; INLINE_BLOB_THRESHOLD + 1];
+    let file_ref = store
+        .put_blob(&file_bytes, "application/octet-stream")
+        .expect("put file blob");
+    let meta_file = store
+        .get_blob_meta(&file_ref.blake3)
+        .expect("get meta")
+        .expect("exists");
+    assert_eq!(meta_file.storage, BlobStorageKind::File);
+    assert_eq!(
+        meta_file.relpath.as_deref(),
+        Some(format!("blobs/{}", file_ref.blake3).as_str())
+    );
+    let blob_path = tmp.path().join("blobs").join(&file_ref.blake3);
+    assert!(blob_path.exists());
+    assert_eq!(
+        store
+            .get_blob(&file_ref.blake3)
+            .expect("read file blob")
+            .expect("bytes"),
+        file_bytes
+    );
+
+    // No leftover temp files in blobs/.
+    let entries: Vec<String> = std::fs::read_dir(tmp.path().join("blobs"))
+        .expect("read blobs dir")
+        .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(entries, vec![file_ref.blake3.clone()]);
+
+    // 3. Deduplication: putting identical content again returns same ref and keeps 1 row & 1 file.
+    let file_ref_dup = store
+        .put_blob(&file_bytes, "application/octet-stream")
+        .expect("put duplicate blob");
+    assert_eq!(file_ref_dup, file_ref);
+    let blob_count: i64 = store
+        .read_with(|conn| {
+            conn.query_row("SELECT COUNT(*) FROM blob", [], |r| r.get(0))
+                .map_err(StoreError::from)
+        })
+        .expect("count blobs");
+    assert_eq!(blob_count, 2);
+
+    // 4. Disk space warning (< 2 GiB) & fail-closed (< 1 GiB)
+    let tmp_low = TempDir::new().expect("tempdir low");
+    let mut cfg_low = StoreConfig::new(tmp_low.path());
+    cfg_low.simulated_free_bytes = Some(512 * 1024 * 1024); // 512 MiB < 1 GiB
+    let store_low = Store::open(cfg_low).expect("open low-space store");
+    let status = store_low.disk_space_status().expect("disk status");
+    assert!(status.warning_below_threshold);
+    assert!(status.fail_closed);
+
+    let full_err = store_low
+        .put_blob(&file_bytes, "application/octet-stream")
+        .expect_err("large blob must fail closed under 1 GiB");
+    assert!(matches!(full_err, StoreError::StorageFull { .. }));
+    assert_eq!(full_err.rpc_code(), RpcErrorCode::StorageFull);
+}
+
+#[test]
+fn three_way_revert_queries() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, workspace_id, session_id) = setup_base(&store);
+
+    // seq 2: msg1 before checkpoint
+    let m1 = store
+        .record_message(RecordMessageRequest {
+            message_id: MessageId::new("msg-1"),
+            session_id: session_id.clone(),
+            run_id: None,
+            role: "user".to_owned(),
+            body_bytes: b"hello 1".to_vec(),
+            media_type: "text/plain".to_owned(),
+            skeletal_summary: "hello 1".to_owned(),
+            rationale_text: String::new(),
+            is_pinned: false,
+            complete: true,
+            at_ms: 1_100,
+            event_id: EventId::new("ev-msg-1"),
+        })
+        .expect("msg1");
+    assert_eq!(m1.seq, 2);
+
+    // seq 3: file_change 1 before checkpoint
+    let fc1_gseq = store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: ChangeId::new("fc-1"),
+            workspace_id: workspace_id.clone(),
+            session_id: session_id.clone(),
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: "src/a.rs".to_owned(),
+            path_key: "src/a.rs".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: Some(b"v1".to_vec()),
+            unified_diff: "+v1".to_owned(),
+            phase: "applied".to_owned(),
+            event_id: EventId::new("ev-fc-1"),
+            at_ms: 1_200,
+        })
+        .expect("fc1");
+
+    // Checkpoint 1 at seq=3, file_change_cut = fc1_gseq
+    let cp1 = store
+        .create_checkpoint(CreateCheckpointRequest {
+            checkpoint_id: CheckpointId::new("cp-1"),
+            session_id: session_id.clone(),
+            through_seq: 3,
+            through_gseq: fc1_gseq,
+            epoch_no: 1,
+            basis_checkpoint_id: None,
+            context_spec_json: json!({"v": 1}),
+            context_hash: "ctx-hash-1".to_owned(),
+            file_change_cut: fc1_gseq,
+            is_tx_start: false,
+            has_applied_writes: true,
+            created_at_ms: 1_250,
+        })
+        .expect("cp1");
+
+    // seq 4: msg2 after cp1
+    let m2 = store
+        .record_message(RecordMessageRequest {
+            message_id: MessageId::new("msg-2"),
+            session_id: session_id.clone(),
+            run_id: None,
+            role: "assistant".to_owned(),
+            body_bytes: b"reply 2".to_vec(),
+            media_type: "text/plain".to_owned(),
+            skeletal_summary: "reply 2".to_owned(),
+            rationale_text: "plan".to_owned(),
+            is_pinned: false,
+            complete: true,
+            at_ms: 1_300,
+            event_id: EventId::new("ev-msg-2"),
+        })
+        .expect("msg2");
+    assert_eq!(m2.seq, 4);
+
+    // seq 5: file_change 2 after cp1
+    let fc2_gseq = store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: ChangeId::new("fc-2"),
+            workspace_id: workspace_id.clone(),
+            session_id: session_id.clone(),
+            call_id: None,
+            source_checkpoint_id: Some(cp1.clone()),
+            path_display: "src/a.rs".to_owned(),
+            path_key: "src/a.rs".to_owned(),
+            operation: "replace".to_owned(),
+            before_bytes: Some(b"v1".to_vec()),
+            after_bytes: Some(b"v2".to_vec()),
+            unified_diff: "-v1
++v2".to_owned(),
+            phase: "applied".to_owned(),
+            event_id: EventId::new("ev-fc-2"),
+            at_ms: 1_400,
+        })
+        .expect("fc2");
+
+    // seq 6: msg3 after cp1
+    store
+        .record_message(RecordMessageRequest {
+            message_id: MessageId::new("msg-3"),
+            session_id: session_id.clone(),
+            run_id: None,
+            role: "user".to_owned(),
+            body_bytes: b"hello 3".to_vec(),
+            media_type: "text/plain".to_owned(),
+            skeletal_summary: "hello 3".to_owned(),
+            rationale_text: String::new(),
+            is_pinned: false,
+            complete: true,
+            at_ms: 1_500,
+            event_id: EventId::new("ev-msg-3"),
+        })
+        .expect("msg3");
+
+    // seq 7: file_change 3 after cp1
+    let fc3_gseq = store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: ChangeId::new("fc-3"),
+            workspace_id,
+            session_id: session_id.clone(),
+            call_id: None,
+            source_checkpoint_id: Some(cp1.clone()),
+            path_display: "src/b.rs".to_owned(),
+            path_key: "src/b.rs".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: Some(b"b1".to_vec()),
+            unified_diff: "+b1".to_owned(),
+            phase: "applied".to_owned(),
+            event_id: EventId::new("ev-fc-3"),
+            at_ms: 1_600,
+        })
+        .expect("fc3");
+
+    // 1. ContextOnly
+    let ctx_only = store
+        .query_revert_plan(&session_id, &cp1, RevertMode::ContextOnly)
+        .expect("context_only");
+    assert_eq!(ctx_only.through_seq, 3);
+    assert_eq!(
+        ctx_only
+            .messages_after
+            .iter()
+            .map(|m| m.id.as_str())
+            .collect::<Vec<_>>(),
+        vec!["msg-2", "msg-3"]
+    );
+    assert_eq!(
+        ctx_only
+            .events_after
+            .iter()
+            .map(|e| e.seq)
+            .collect::<Vec<_>>(),
+        vec![4, 5, 6, 7]
+    );
+    assert!(ctx_only.file_changes_after.is_empty());
+
+    // 2. FilesOnly (ordered newest first for reverse replay)
+    let files_only = store
+        .query_revert_plan(&session_id, &cp1, RevertMode::FilesOnly)
+        .expect("files_only");
+    assert!(files_only.messages_after.is_empty());
+    assert!(files_only.events_after.is_empty());
+    assert_eq!(files_only.file_changes_after.len(), 2);
+    assert_eq!(files_only.file_changes_after[0].id.as_str(), "fc-3");
+    assert_eq!(files_only.file_changes_after[0].prepared_gseq, fc3_gseq);
+    assert!(!files_only.file_changes_after[0].before_exists);
+    assert_eq!(
+        files_only.file_changes_after[0].after_blake3.as_deref(),
+        Some(BlobRef::from_bytes(b"b1", "application/octet-stream").blake3.as_str())
+    );
+    assert_eq!(files_only.file_changes_after[1].id.as_str(), "fc-2");
+    assert_eq!(files_only.file_changes_after[1].prepared_gseq, fc2_gseq);
+    let expected_v1_hash = BlobRef::from_bytes(b"v1", "application/octet-stream").blake3;
+    let expected_v2_hash = BlobRef::from_bytes(b"v2", "application/octet-stream").blake3;
+    assert_eq!(
+        files_only.file_changes_after[1].before_blake3.as_deref(),
+        Some(expected_v1_hash.as_str())
+    );
+    assert_eq!(
+        files_only.file_changes_after[1].after_blake3.as_deref(),
+        Some(expected_v2_hash.as_str())
+    );
+    assert_eq!(
+        store
+            .get_blob(
+                files_only.file_changes_after[1]
+                    .before_blob_hash
+                    .as_deref()
+                    .expect("before blob")
+            )
+            .expect("get v1")
+            .as_deref(),
+        Some(b"v1".as_slice())
+    );
+
+    // 3. Both
+    let both = store
+        .query_revert_plan(&session_id, &cp1, RevertMode::Both)
+        .expect("both");
+    assert_eq!(both.messages_after.len(), 2);
+    assert_eq!(both.events_after.len(), 4);
+    assert_eq!(both.file_changes_after.len(), 2);
+}
+
+#[test]
+fn fts5_search_10k_rows_under_50ms() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, _ws, session_id) = setup_base(&store);
+
+    let mut entries = Vec::with_capacity(10_000);
+    for seq in 1u64..=10_000 {
+        let has_target = matches!(seq, 100 | 4210 | 4235 | 4249 | 9000);
+        let skeletal = if has_target {
+            format!("step {seq}: verified nexus_rollback_token anchor state")
+        } else {
+            format!("step {seq}: routine compilation diagnostics and cache hit check")
+        };
+        let rationale = if seq % 5 == 0 {
+            format!("rationale {seq}: common_probe_marker for window evaluation")
+        } else {
+            format!("rationale {seq}: steady progress")
+        };
+        entries.push(MessageSearchEntry {
+            message_id: MessageId::new(format!("m-{seq}")),
+            session_id: session_id.clone(),
+            seq,
+            skeletal_text: skeletal,
+            rationale_text: rationale,
+        });
+    }
+
+    let inserted = store
+        .index_message_search_batch(entries)
+        .expect("batch insert 10k rows");
+    assert_eq!(inserted, 10_000);
+
+    // Query keyword + seq range [4200, 4250]
+    let start = Instant::now();
+    let hits = store
+        .search_messages(&SearchMessagesQuery {
+            session_id: Some(session_id.clone()),
+            query: "nexus_rollback_token".to_owned(),
+            from_seq: Some(4200),
+            to_seq: Some(4250),
+            limit: 50,
+        })
+        .expect("fts5 search");
+    let elapsed = start.elapsed();
+
+    let mut hit_seqs: Vec<u64> = hits.iter().map(|h| h.seq).collect();
+    hit_seqs.sort_unstable();
+    assert_eq!(hit_seqs, vec![4210, 4235, 4249]);
+    for h in &hits {
+        assert!(h.snippet.contains("nexus_rollback_token"));
+    }
+    assert!(
+        elapsed.as_millis() < 50,
+        "FTS5 range query took {:?}, expected < 50ms",
+        elapsed
+    );
+
+    // Also test a denser term matching 2,000 rows constrained to [5000, 5050].
+    let start2 = Instant::now();
+    let hits2 = store
+        .search_messages(&SearchMessagesQuery {
+            session_id: Some(session_id),
+            query: "common_probe_marker".to_owned(),
+            from_seq: Some(5000),
+            to_seq: Some(5050),
+            limit: 100,
+        })
+        .expect("fts5 dense search");
+    let elapsed2 = start2.elapsed();
+    assert_eq!(hits2.len(), 11); // 5000, 5005, ..., 5050
+    assert!(
+        elapsed2.as_millis() < 50,
+        "FTS5 dense range query took {:?}, expected < 50ms",
+        elapsed2
+    );
+}
+
+#[test]
+fn read_pool_concurrency_empty_blob_and_shutdown() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open store");
+    let (_dev, _ws, session_id) = setup_base(&store);
+
+    // 0-byte blob must store inline cleanly
+    let empty_ref = store.put_blob(b"", "application/octet-stream").expect("empty blob");
+    let empty_meta = store
+        .get_blob_meta(&empty_ref.blake3)
+        .expect("meta")
+        .expect("exists");
+    assert_eq!(empty_meta.storage, BlobStorageKind::Inline);
+    assert_eq!(
+        store.get_blob(&empty_ref.blake3).expect("read empty"),
+        Some(Vec::new())
+    );
+
+    // 4 concurrent readers sharing 2 read-only connections
+    let barrier = Arc::new(Barrier::new(4));
+    let mut readers = Vec::new();
+    for _ in 0..4 {
+        let s = store.clone();
+        let b = Arc::clone(&barrier);
+        let sid = session_id.clone();
+        readers.push(std::thread::spawn(move || {
+            b.wait();
+            for _ in 0..10 {
+                let seq = s
+                    .get_stream_last_seq(sid.as_str())
+                    .expect("read seq")
+                    .expect("exists");
+                assert_eq!(seq, 1);
+            }
+        }));
+    }
+    for r in readers {
+        r.join().expect("reader join");
+    }
+
+    store.flush().expect("flush");
+    store.shutdown().expect("shutdown");
+
+    let after_shutdown = store.put_blob(b"after", "text/plain");
+    assert!(matches!(after_shutdown, Err(StoreError::ChannelClosed)));
+}

@@ -1,0 +1,84 @@
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::StoreError;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Migration {
+    pub version: i64,
+    pub sql: &'static str,
+}
+
+pub const MIGRATIONS: &[Migration] = &[Migration {
+    version: 1,
+    sql: include_str!("../migrations/0001_init.sql"),
+}];
+
+pub fn sql_checksum(sql: &str) -> String {
+    blake3::hash(sql.as_bytes()).to_hex().to_string()
+}
+
+pub fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
+    apply_migrations_with(conn, MIGRATIONS)
+}
+
+pub fn apply_migrations_with(
+    conn: &mut Connection,
+    migrations: &[Migration],
+) -> Result<(), StoreError> {
+    conn.execute_batch("PRAGMA foreign_keys = ON; PRAGMA busy_timeout = 5000;")?;
+
+    let mut sorted: Vec<Migration> = migrations.to_vec();
+    sorted.sort_by_key(|m| m.version);
+
+    for m in sorted {
+        let has_table: bool = conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migration')",
+                [],
+                |row| row.get::<_, i64>(0),
+            )?
+            != 0;
+
+        let expected = sql_checksum(m.sql);
+        if has_table {
+            let existing: Option<String> = conn
+                .query_row(
+                    "SELECT checksum FROM schema_migration WHERE version = ?1",
+                    params![m.version],
+                    |row| row.get(0),
+                )
+                .optional()?;
+
+            if let Some(actual) = existing {
+                if actual != expected {
+                    return Err(StoreError::MigrationChecksumMismatch {
+                        version: m.version,
+                        expected,
+                        actual,
+                    });
+                }
+                continue;
+            }
+        }
+
+        let tx = conn.transaction()?;
+        tx.execute_batch(m.sql)?;
+        let now_ms = now_unix_ms();
+        tx.execute(
+            "INSERT INTO schema_migration (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
+            params![m.version, expected, now_ms],
+        )?;
+        tx.commit()?;
+    }
+
+    Ok(())
+}
+
+fn now_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
