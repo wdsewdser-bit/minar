@@ -7,7 +7,6 @@
 pub mod actor;
 pub mod cache_guard;
 pub mod fake;
-mod persistence;
 pub mod policy;
 pub mod slump_guard;
 pub mod tier_router;

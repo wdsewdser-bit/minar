@@ -116,9 +116,9 @@ impl TierRouter {
             tier_bindings.insert(info.tier, info);
         }
 
-        let baseline_binding = tier_bindings
-            .get(&config.baseline_tier)
-            .ok_or(TierRouterError::MissingBaselineBinding(config.baseline_tier))?;
+        let baseline_binding = tier_bindings.get(&config.baseline_tier).ok_or(
+            TierRouterError::MissingBaselineBinding(config.baseline_tier),
+        )?;
 
         let alias = config
             .enabled_pool
@@ -193,8 +193,8 @@ impl TierRouter {
         )
     }
 
-    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（返回延迟持久化任务供 `spawn_blocking`）。
-    /// Observe `cache_read_tokens` and return optional deferred store task for `spawn_blocking`.
+    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（返回同步存储事务）。
+    /// Observe `cache_read_tokens` and return an optional synchronous store transaction.
     pub fn observe_usage_deferred(
         &mut self,
         provider_id: &ProviderId,
@@ -503,8 +503,10 @@ impl TierRouter {
 
         let previous = self.active.clone();
         let target = if let Some(med_binding) = self.tier_bindings.get(&Tier::Med) {
-            let alias = self
-                .find_alias(&med_binding.primary.provider_id, &med_binding.primary.model_id);
+            let alias = self.find_alias(
+                &med_binding.primary.provider_id,
+                &med_binding.primary.model_id,
+            );
             ResolvedModelTarget {
                 tier: Tier::Med,
                 provider_id: med_binding.primary.provider_id.clone(),
@@ -527,17 +529,16 @@ impl TierRouter {
             &target.model_id,
             capabilities.lossless_thinking_switch,
         );
-        let model_changed = target.provider_id != previous.provider_id
-            || target.model_id != previous.model_id;
+        let model_changed =
+            target.provider_id != previous.provider_id || target.model_id != previous.model_id;
         let thinking_changed = target.thinking != previous.thinking;
         let invalidates_cache = model_changed || (thinking_changed && !effective_lossless);
-        let routing_mode = if invalidates_cache
-            && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD
-        {
-            RoutingMode::ShadowConsultAndInject
-        } else {
-            RoutingMode::InPlace
-        };
+        let routing_mode =
+            if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
+                RoutingMode::ShadowConsultAndInject
+            } else {
+                RoutingMode::InPlace
+            };
         self.cache_guard.clear_pending();
 
         let had_temp = self.active_override_duration.is_some();

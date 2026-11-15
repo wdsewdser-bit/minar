@@ -30,9 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache_guard::{
     CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
-    PersistDowngradeTask,
 };
-use crate::persistence::{Dispatch, Operation, PersistenceWorker};
 use crate::policy::{
     evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
 };
@@ -52,9 +50,8 @@ pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
-/// 关闭收敛截止时间（超时报告未收敛并继续监管）/ Shutdown deadline, not an I/O cancellation guarantee.
+/// 关闭时等待已 abort 的步骤/工具任务退出的上限 / Bounded wait for aborted step/tool tasks.
 const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
-const DEFAULT_INITIALIZATION_BYTE_BUDGET: usize = 1024 * 1024;
 
 /// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -151,12 +148,6 @@ pub enum RuntimeError {
     EmptyTurnInput,
     #[error("session actor is closed")]
     ActorClosed,
-    /// Only successful shutdown guarantees zero subsequent persistence effects.
-    /// Timeout retains supervision; already dispatched synchronous I/O may finish.
-    #[error(
-        "session shutdown has not converged; in-flight persistence may still have side effects"
-    )]
-    ShutdownNotConverged,
     #[error("rejected: {0}")]
     Rejected(#[from] RejectionError),
     #[error("max steps per turn ({0}) exceeded")]
@@ -178,7 +169,6 @@ pub struct SessionActorConfig {
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
     pub max_pending_turns: usize,
-    initialization_byte_budget: usize,
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
 }
 
@@ -210,7 +200,6 @@ impl SessionActorConfig {
             estimated_window_tokens: 0,
             max_steps_per_turn: 32,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
-            initialization_byte_budget: DEFAULT_INITIALIZATION_BYTE_BUDGET,
             downgrade_store: None,
         }
     }
@@ -218,12 +207,6 @@ impl SessionActorConfig {
     /// 设置排队回合上限（反压保护）/ Set max queued pending turns capacity.
     pub fn with_max_pending_turns(mut self, max_pending_turns: usize) -> Self {
         self.max_pending_turns = max_pending_turns;
-        self
-    }
-
-    /// Bound retained initialization commands by owned allocation bytes (default 1 MiB).
-    pub fn with_initialization_byte_budget(mut self, bytes: usize) -> Self {
-        self.initialization_byte_budget = bytes;
         self
     }
 
@@ -395,17 +378,17 @@ impl SessionActorHandle {
         B: RuntimeBackend,
         T: ToolRunner,
     {
-        let router = TierRouter::new_with_guard(
-            config.router_config.clone(),
-            CacheInvalidationGuard::new(),
-        )?;
+        // Initialization completes synchronously before a handle is exposed.
+        // The tiny downgrade file uses path-scoped in-process and OS file locks.
+        let guard = match config.downgrade_store {
+            Some((store, version, clock)) => {
+                CacheInvalidationGuard::with_store(version, clock, store)
+            }
+            None => CacheInvalidationGuard::new(),
+        };
+        let router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_status_tx, shutdown_status) = watch::channel(None);
-        let persistence = config
-            .downgrade_store
-            .as_ref()
-            .map(|(store, _, _)| PersistenceWorker::start(store))
-            .transpose()?;
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -417,10 +400,7 @@ impl SessionActorHandle {
             max_pending_turns: config.max_pending_turns,
             backend,
             tools,
-            pending_store_init: config.downgrade_store,
-            persistence,
             shutdown_status: shutdown_status_tx,
-            initialization_byte_budget: config.initialization_byte_budget,
             pending_turns: VecDeque::new(),
             active_turn: None,
             hot_cache_preserved: true,
@@ -569,10 +549,9 @@ impl SessionActorHandle {
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
-    /// Stop admission immediately and supervise all tasks to completion. Only Ok
-    /// guarantees no subsequent persistence effects. ShutdownNotConverged means
-    /// already dispatched synchronous I/O may finish later; repeated shutdown
-    /// observes the shared status, never mistakes a closed mailbox for success.
+    /// Close admission, cancel the turn, abort step/tool tasks and wait up to the
+    /// deadline. Timeout only logs a warning; tools own process-tree termination
+    /// via the cancellation token. Persistence is always synchronous.
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
         let (reply, _ignored) = oneshot::channel();
         let mut status = self.shutdown_status.clone();
@@ -609,15 +588,9 @@ struct CollectedToolCall {
     input: Value,
 }
 
-struct PendingDowngradeTurnState {
-    output: StepModelOutput,
-    event: CacheDowngradeEvent,
-}
-
 enum InFlightPhase {
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
     RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
-    PersistingDowngrade(JoinHandle<(PendingDowngradeTurnState, Result<(), String>)>),
 }
 
 struct ActiveTurn {
@@ -659,10 +632,7 @@ struct SessionActor<B, T> {
     max_pending_turns: usize,
     backend: Arc<B>,
     tools: Arc<T>,
-    pending_store_init: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
-    persistence: Option<PersistenceWorker>,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
-    initialization_byte_budget: usize,
     pending_turns: VecDeque<QueuedTurn>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -682,92 +652,6 @@ where
 {
     async fn run_loop(mut self, mut rx: mpsc::Receiver<ActorCommand>) {
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
-        let mut early_cmds: VecDeque<ActorCommand> = VecDeque::new();
-
-        // The same dedicated worker owns load/write/clear and its path reservation.
-        if let Some((store, version, clock)) = self.pending_store_init.take() {
-            let (loaded_tx, mut loaded_rx) = oneshot::channel();
-            let load_store = Arc::clone(&store);
-            let load_version = version.clone();
-            let load_clock = Arc::clone(&clock);
-            self.persistence
-                .as_ref()
-                .expect("persistence worker")
-                .enqueue(Operation::Load, move |dispatch| {
-                    if matches!(dispatch, Dispatch::Run) {
-                        let _ = loaded_tx.send(load_store.load(&load_version, load_clock.now_ms()));
-                    }
-                });
-            let mut early_bytes = 0usize;
-            let mut early_turns = 0usize;
-            let mut aborted_during_init = false;
-            loop {
-                tokio::select! {
-                    res = &mut loaded_rx => {
-                        match res {
-                            Ok(loaded) => self.tier_router.cache_guard_mut().apply_loaded_state(
-                                version, clock, store, loaded,
-                            ),
-                            Err(_) => aborted_during_init = true,
-                        }
-                        break;
-                    }
-                    maybe_cmd = rx.recv() => {
-                        match maybe_cmd {
-                            Some(ActorCommand::Shutdown { reply }) => {
-                                // Close before any await, including a slow initialization load.
-                                rx.close();
-                                shutdown_reply = Some(reply);
-                                aborted_during_init = true;
-                                break;
-                            }
-                            Some(other) => {
-                                let bytes = initialization_command_bytes(&other);
-                                let is_turn = matches!(other, ActorCommand::SubmitTurn { .. });
-                                if early_cmds.len() >= self.max_pending_turns.max(1)
-                                    || (is_turn && early_turns >= self.max_pending_turns)
-                                    || bytes > self.initialization_byte_budget.saturating_sub(early_bytes)
-                                {
-                                    reply_error_to_command(other, RuntimeError::QueueFull {
-                                        capacity: self.max_pending_turns,
-                                    });
-                                } else {
-                                    early_bytes += bytes;
-                                    early_turns += usize::from(is_turn);
-                                    early_cmds.push_back(other);
-                                }
-                            }
-                            None => {
-                                rx.close();
-                                aborted_during_init = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-            }
-            if aborted_during_init {
-                while let Some(early) = early_cmds.pop_front() {
-                    reply_closed_to_command(early);
-                }
-                self.shutdown_and_drain(&mut rx).await;
-                if let Some(tx) = shutdown_reply.take() {
-                    let _ = tx.send(());
-                }
-                return;
-            }
-        }
-
-        while let Some(early) = early_cmds.pop_front() {
-            if let Some(sr) = self.handle_command(early).await {
-                shutdown_reply = sr;
-                self.shutdown_and_drain(&mut rx).await;
-                if let Some(tx) = shutdown_reply.take() {
-                    let _ = tx.send(());
-                }
-                return;
-            }
-        }
 
         loop {
             match self.active_turn.take() {
@@ -810,11 +694,7 @@ where
 
     async fn shutdown_and_drain(&mut self, rx: &mut mpsc::Receiver<ActorCommand>) {
         rx.close();
-        // Stop dispatch before waiting for anything. Queued jobs are rejected,
-        // never flushed on shutdown. An already admitted synchronous job may finish.
-        if let Some(worker) = self.persistence.as_mut() {
-            worker.stop();
-        }
+        // All persistence calls have already returned. Only Actor tasks need supervision.
         let mut phase = self.active_turn.take().map(|mut turn| {
             turn.cancel.cancel();
             let _ = self.tier_router.on_turn_finished();
@@ -831,7 +711,6 @@ where
             reply_closed_to_command(rem);
         }
         self.state = SessionActorState::Closed;
-        let persistence = &mut self.persistence;
         let converge = async {
             if let Some(phase) = phase.as_mut() {
                 match phase {
@@ -843,14 +722,7 @@ where
                         h.abort();
                         let _ = h.await;
                     }
-                    InFlightPhase::PersistingDowngrade(h) => {
-                        h.abort();
-                        let _ = h.await;
-                    }
                 }
-            }
-            if let Some(worker) = persistence.as_mut() {
-                worker.join().await;
             }
         };
         tokio::pin!(converge);
@@ -858,11 +730,7 @@ where
             .await
             .is_err()
         {
-            self.shutdown_status
-                .send_replace(Some(Err(RuntimeError::ShutdownNotConverged)));
-            // Keep the future and every handle, rather than detach/forget them.
-            // Only successful shutdown guarantees zero later persistence effects.
-            converge.await;
+            tracing::warn!(session_id = %self.session_id.0, "timed out waiting for aborted session step/tool tasks; cancellation remains signalled");
         }
         self.shutdown_status.send_replace(Some(Ok(())));
     }
@@ -999,66 +867,19 @@ where
                 model_id,
                 reply,
             } => {
-                if self
-                    .persistence
-                    .as_ref()
-                    .is_some_and(|worker| !worker.available())
-                {
-                    let _ = reply.send(Err(RuntimeError::QueueFull {
-                        capacity: crate::persistence::CAPACITY,
-                    }));
-                } else if let Some((store, version, now_ms)) = self
+                let result = self
                     .tier_router
-                    .clear_capability_downgrade_in_memory(&provider_id, &model_id)
-                {
-                    let key =
-                        crate::cache_guard::ModelChannelKey::new(provider_id.clone(), &model_id);
-                    self.persistence
-                        .as_ref()
-                        .expect("persistence worker")
-                        .enqueue(Operation::Clear(key), move |dispatch| {
-                            let result = match dispatch {
-                                Dispatch::Run => store
-                                    .clear_channel(&provider_id, &model_id, &version, now_ms)
-                                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())),
-                                Dispatch::Rejected(error) => Err(error),
-                                Dispatch::Obsolete => unreachable!("clear cannot be obsolete"),
-                            };
-                            let _ = reply.send(result);
-                        });
-                } else {
-                    let _ = reply.send(Ok(()));
-                }
+                    .clear_capability_downgrade(&provider_id, &model_id)
+                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
+                let _ = reply.send(result);
                 None
             }
             ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                if self
-                    .persistence
-                    .as_ref()
-                    .is_some_and(|worker| !worker.available())
-                {
-                    let _ = reply.send(Err(RuntimeError::QueueFull {
-                        capacity: crate::persistence::CAPACITY,
-                    }));
-                } else if let Some(store) =
-                    self.tier_router.clear_all_capability_downgrades_in_memory()
-                {
-                    self.persistence
-                        .as_ref()
-                        .expect("persistence worker")
-                        .enqueue(Operation::ClearAll, move |dispatch| {
-                            let result = match dispatch {
-                                Dispatch::Run => store
-                                    .clear_all()
-                                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())),
-                                Dispatch::Rejected(error) => Err(error),
-                                Dispatch::Obsolete => unreachable!("clear cannot be obsolete"),
-                            };
-                            let _ = reply.send(result);
-                        });
-                } else {
-                    let _ = reply.send(Ok(()));
-                }
+                let result = self
+                    .tier_router
+                    .clear_all_capability_downgrades()
+                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
+                let _ = reply.send(result);
                 None
             }
             ActorCommand::Snapshot { reply } => {
@@ -1276,49 +1097,13 @@ where
                     Ok(output) => {
                         if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
                             if let Some(ref usage) = output.last_usage {
-                                if let Some((alert, maybe_task)) =
-                                    self.tier_router.observe_usage_deferred(
-                                        &turn.step_provider_id,
-                                        &turn.step_model_id,
-                                        usage.cache_read_tokens,
-                                    )
-                                {
-                                    if let Some(task) = maybe_task {
-                                        let pending_state = PendingDowngradeTurnState {
-                                            output,
-                                            event: alert,
-                                        };
-                                        let key = crate::cache_guard::ModelChannelKey::new(
-                                            task.provider_id().clone(),
-                                            task.model_id(),
-                                        );
-                                        let (reply, result) = oneshot::channel();
-                                        self.persistence
-                                            .as_ref()
-                                            .expect("persistence worker")
-                                            .enqueue(Operation::Write(key), move |dispatch| {
-                                                let res = match dispatch {
-                                                    Dispatch::Run => {
-                                                        task.execute().map_err(|e| e.to_string())
-                                                    }
-                                                    Dispatch::Obsolete => Ok(()),
-                                                    Dispatch::Rejected(error) => {
-                                                        Err(error.to_string())
-                                                    }
-                                                };
-                                                let _ = reply.send(res);
-                                            });
-                                        // This task only waits for a reply; aborting it cannot
-                                        // detach disk I/O, which is owned by the worker above.
-                                        let handle = tokio::spawn(async move {
-                                            let res = result.await.unwrap_or_else(|_| {
-                                                Err("persistence worker failed".into())
-                                            });
-                                            (pending_state, res)
-                                        });
-                                        turn.phase = InFlightPhase::PersistingDowngrade(handle);
-                                        self.active_turn = Some(turn);
-                                        return;
+                                if let Some(alert) = self.tier_router.observe_usage(
+                                    &turn.step_provider_id,
+                                    &turn.step_model_id,
+                                    usage.cache_read_tokens,
+                                ) {
+                                    if let Some(warning) = &alert.persist_warning {
+                                        turn.warnings.push(warning.clone());
                                     }
                                     turn.events.push(alert.persistent_event.clone());
                                     turn.warnings.push(alert.notification.clone());
@@ -1330,32 +1115,6 @@ where
                         return;
                     }
                 }
-            }
-            InFlightDone::PersistedDowngrade { state, res } => {
-                let Some(mut state) = state else {
-                    let err_msg = res
-                        .err()
-                        .unwrap_or_else(|| "downgrade persist task panicked".into());
-                    self.finish_turn(turn, RunStatus::Failed, Some(err_msg));
-                    return;
-                };
-                if let Err(err_msg) = res {
-                    let pw = PersistDowngradeTask::make_persist_failed_warning(
-                        &state.event.key.provider_id,
-                        &state.event.key.model_id,
-                        &err_msg,
-                    );
-                    state.event.persist_warning = Some(pw.clone());
-                    turn.warnings.push(pw);
-                }
-                turn.events.push(state.event.persistent_event.clone());
-                turn.warnings.push(state.event.notification.clone());
-                turn.cache_downgrades.push(state.event);
-                if turn.cancel.is_cancelled() {
-                    self.finish_turn(turn, RunStatus::Cancelled, None);
-                    return;
-                }
-                self.continue_after_step_output(turn, state.output);
             }
             InFlightDone::ToolsPanicked(msg) => {
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
@@ -1742,10 +1501,6 @@ enum InFlightDone {
     Step(Result<StepModelOutput, ProviderError>),
     Tools(Vec<(CollectedToolCall, ToolExecResult)>),
     ToolsPanicked(String),
-    PersistedDowngrade {
-        state: Option<PendingDowngradeTurnState>,
-        res: Result<(), String>,
-    },
 }
 
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
@@ -1760,16 +1515,6 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
         InFlightPhase::RunningTools(handle) => match handle.await {
             Ok(items) => InFlightDone::Tools(items),
             Err(join_err) => InFlightDone::ToolsPanicked(format!("tool task panicked: {join_err}")),
-        },
-        InFlightPhase::PersistingDowngrade(handle) => match handle.await {
-            Ok((state, res)) => InFlightDone::PersistedDowngrade {
-                state: Some(state),
-                res,
-            },
-            Err(join_err) => InFlightDone::PersistedDowngrade {
-                state: None,
-                res: Err(format!("downgrade persist task panicked: {join_err}")),
-            },
         },
     }
 }
@@ -1803,42 +1548,6 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
             drop(reply);
         }
     }
-}
-
-fn initialization_command_bytes(cmd: &ActorCommand) -> usize {
-    // Charge retained allocation CAPACITY, not just serialized length: an empty
-    // String/Vec can own megabytes. Counting is allocation-free and never scans
-    // input text, so rejection itself does not monopolize the Actor.
-    fn selector_bytes(selector: &ModelSelector) -> usize {
-        selector.explicit_model.as_ref().map_or(0, String::capacity)
-    }
-    let payload = match cmd {
-        ActorCommand::SubmitTurn { request, .. } => {
-            let mut bytes = request
-                .user_input
-                .capacity()
-                .saturating_add(
-                    request
-                        .system_layers
-                        .capacity()
-                        .saturating_mul(std::mem::size_of::<String>()),
-                )
-                .saturating_add(request.override_selector.as_ref().map_or(0, selector_bytes));
-            for layer in &request.system_layers {
-                bytes = bytes.saturating_add(layer.capacity());
-            }
-            bytes
-        }
-        ActorCommand::SetEffort { selector, .. }
-        | ActorCommand::UpdateBaseline { selector, .. } => selector_bytes(selector),
-        ActorCommand::ClearCapabilityDowngrade {
-            provider_id,
-            model_id,
-            ..
-        } => provider_id.0.capacity().saturating_add(model_id.capacity()),
-        _ => 0,
-    };
-    std::mem::size_of::<ActorCommand>().saturating_add(payload)
 }
 
 async fn execute_backend_step<B: RuntimeBackend>(
@@ -1978,24 +1687,4 @@ fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
         thinking,
         duration,
     })
-}
-
-#[cfg(test)]
-mod initialization_tests {
-    use super::*;
-
-    #[test]
-    fn initialization_byte_accounting_includes_spare_allocations_and_command_overhead() {
-        let (reply, _) = oneshot::channel();
-        let mut request = TurnRequest::new(String::with_capacity(8192));
-        request.system_layers = Vec::with_capacity(128);
-        request.system_layers.push(String::with_capacity(4096));
-        let dynamic = request.user_input.capacity()
-            + request.system_layers.capacity() * std::mem::size_of::<String>()
-            + request.system_layers[0].capacity();
-        let command = ActorCommand::SubmitTurn { request, reply };
-        let bytes = initialization_command_bytes(&command);
-        assert_eq!(bytes, std::mem::size_of::<ActorCommand>() + dynamic);
-        assert!(bytes > 8192 + 4096);
-    }
 }

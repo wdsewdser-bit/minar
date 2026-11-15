@@ -2,12 +2,12 @@
 //! Cache invalidation guard: per-(model, backend-channel, capability-table-version) runtime monitoring
 //! and cross-session atomic JSON persistence for `lossless_thinking_switch` downgrades.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_types::{EphemeralNotification, PersistentEvent, ProviderId};
@@ -178,13 +178,6 @@ pub struct CapabilityDowngradeLoadResult {
 
 /// 能力降级跨会话存储抽象 / Cross-session persistence trait for capability downgrades.
 pub trait CapabilityDowngradeStore: Send + Sync + 'static {
-    /// Stable identity for Actor persistence ownership. File-backed wrappers must
-    /// forward this identity so successors wait for an older unjoined worker.
-    /// Without an identity, only Actors sharing the same Arc are serialized.
-    fn persistence_identity(&self) -> Option<String> {
-        None
-    }
-
     /// 加载当前能力表版本下未过期（<= 7 天）的降级记录；文件损坏时返回空列表并附带告警，绝不崩溃。
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult;
 
@@ -213,11 +206,83 @@ pub trait CapabilityDowngradeStore: Send + Sync + 'static {
 /// Fault-injection hook invoked after writing the temp file and before atomic `rename`.
 pub type BeforeRenameHook = Arc<dyn Fn(&Path) -> std::io::Result<()> + Send + Sync>;
 
+// Locks cover individual synchronous transactions, never an Actor lifetime.
+// Only weak entries are registered; the last store instance removes its entry.
+static PATH_LOCKS: OnceLock<Mutex<HashMap<String, Weak<Mutex<()>>>>> = OnceLock::new();
+
+fn path_lock_key(path: &Path) -> String {
+    let absolute = std::path::absolute(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut base = absolute.as_path();
+    let mut suffix = Vec::new();
+    let mut resolved = loop {
+        if let Ok(path) = base.canonicalize() {
+            break path;
+        }
+        match (base.file_name(), base.parent()) {
+            (Some(name), Some(parent)) => {
+                suffix.push(name.to_owned());
+                base = parent;
+            }
+            _ => {
+                suffix.clear();
+                break absolute.clone();
+            }
+        }
+    };
+    for component in suffix.into_iter().rev() {
+        resolved.push(component);
+    }
+    let key = resolved.to_string_lossy().into_owned();
+    if cfg!(windows) {
+        key.to_lowercase()
+    } else {
+        key
+    }
+}
+
+struct PathIoLock {
+    key: String,
+    inner: Arc<Mutex<()>>,
+}
+impl PathIoLock {
+    fn new(path: &Path) -> Self {
+        let key = path_lock_key(path);
+        let mut locks = PATH_LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("path lock registry");
+        let inner = locks.get(&key).and_then(Weak::upgrade).unwrap_or_else(|| {
+            let lock = Arc::new(Mutex::new(()));
+            locks.insert(key.clone(), Arc::downgrade(&lock));
+            lock
+        });
+        Self { key, inner }
+    }
+}
+impl std::ops::Deref for PathIoLock {
+    type Target = Mutex<()>;
+    fn deref(&self) -> &Self::Target {
+        &self.inner
+    }
+}
+impl Drop for PathIoLock {
+    fn drop(&mut self) {
+        let mut locks = PATH_LOCKS
+            .get_or_init(Default::default)
+            .lock()
+            .expect("path lock registry");
+        // New instances take this same registry lock before upgrading the Weak.
+        if Arc::strong_count(&self.inner) == 1 {
+            locks.remove(&self.key);
+        }
+    }
+}
+
 /// 基于本地 JSON 文件的默认 `CapabilityDowngradeStore`（临时文件 + `rename` 原子替换）。
 /// Default local JSON `CapabilityDowngradeStore` using temp-file + `rename` atomic replacement.
 pub struct FileCapabilityDowngradeStore {
     path: PathBuf,
-    io_lock: Mutex<()>,
+    io_lock: PathIoLock,
     before_rename_hook: Option<BeforeRenameHook>,
     lock_timeout: Duration,
 }
@@ -225,9 +290,10 @@ pub struct FileCapabilityDowngradeStore {
 impl FileCapabilityDowngradeStore {
     /// 使用指定状态文件路径构造存储实例（推荐路径见 `default_capability_downgrades_path`）。
     pub fn new(path: impl Into<PathBuf>) -> Self {
+        let path = path.into();
         Self {
-            path: path.into(),
-            io_lock: Mutex::new(()),
+            io_lock: PathIoLock::new(&path),
+            path,
             before_rename_hook: None,
             lock_timeout: DEFAULT_CAPABILITY_STORE_LOCK_TIMEOUT,
         }
@@ -470,31 +536,6 @@ impl FileCapabilityDowngradeStore {
 }
 
 impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
-    fn persistence_identity(&self) -> Option<String> {
-        // Resolve existing ancestors too, including symlinked parents of a not-yet
-        // created state file. Lexical normalization handles relative path aliases.
-        let absolute = std::path::absolute(&self.path).ok()?;
-        let mut base = absolute.as_path();
-        let mut suffix = Vec::new();
-        let canonical = loop {
-            if let Ok(path) = base.canonicalize() {
-                break path;
-            }
-            suffix.push(base.file_name()?.to_owned());
-            base = base.parent()?;
-        };
-        let mut path = canonical;
-        for component in suffix.into_iter().rev() {
-            path.push(component);
-        }
-        let key = path.to_string_lossy().into_owned();
-        Some(if cfg!(windows) {
-            key.to_lowercase()
-        } else {
-            key
-        })
-    }
-
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult {
         let _guard = self.io_lock.lock().expect("store io_lock");
         let _file_lock = match self.acquire_process_lock() {
@@ -604,7 +645,7 @@ pub struct CacheDowngradeEvent {
     pub persist_warning: Option<EphemeralNotification>,
 }
 
-/// 可投递至阻塞持久化执行器的事务 / Deferred transaction for a blocking persistence executor.
+/// 同步执行的降级写入事务 / Synchronous downgrade write transaction.
 #[derive(Clone)]
 pub struct PersistDowngradeTask {
     store: Arc<dyn CapabilityDowngradeStore>,
@@ -613,8 +654,8 @@ pub struct PersistDowngradeTask {
 }
 
 impl PersistDowngradeTask {
-    /// 执行写入持久化存储（同步阻塞 I/O；Actor 仅在专用持久化线程中调用）。
-    /// Execute blocking I/O; the Actor calls this only on its dedicated persistence thread.
+    /// 同步完成读、合并与原子写回；调用返回后无后台存储操作。
+    /// Complete persistence synchronously, with no detached I/O after return.
     pub fn execute(self) -> std::io::Result<()> {
         self.store.upsert(
             self.record.clone(),
@@ -793,7 +834,7 @@ impl CacheInvalidationGuard {
     }
 
     /// 将在后台阻塞线程加载完成的结果注入守卫（供 `SessionActor` 异步启动使用）。
-    /// Hydrate guard with store and preload result from the dedicated persistence worker.
+    /// Hydrate guard with a synchronously loaded store result.
     pub fn apply_loaded_state(
         &mut self,
         capability_table_version: impl Into<String>,
@@ -812,7 +853,7 @@ impl CacheInvalidationGuard {
         self.startup_warnings = load_result.warnings;
     }
 
-    /// 仅更新内存降级集合并返回待在有序持久化执行器中执行的清理凭据。
+    /// 仅更新内存降级集合并返回同步清理凭据。
     pub fn clear_channel_in_memory(
         &mut self,
         provider_id: &ProviderId,
@@ -829,7 +870,7 @@ impl CacheInvalidationGuard {
         })
     }
 
-    /// 仅清空内存降级集合并返回持久化句柄以供有序执行器清理。
+    /// 仅清空内存降级集合并返回同步清理句柄。
     pub fn clear_all_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
         self.downgraded.clear();
         self.store.as_ref().map(Arc::clone)
@@ -895,8 +936,8 @@ impl CacheInvalidationGuard {
         });
     }
 
-    /// 仅执行内存态观测与降级裁决，把持久化存储写入封装成 `PersistDowngradeTask` 交由异步层 `spawn_blocking`。
-    /// Perform in-memory usage observation and return deferred persistence task for `spawn_blocking`.
+    /// 仅执行内存态观测与降级裁决，返回供调用者同步执行的持久化事务。
+    /// Observe in-memory usage and return a transaction for synchronous execution.
     pub fn observe_usage_deferred(
         &mut self,
         provider_id: &ProviderId,
@@ -992,5 +1033,100 @@ impl CacheInvalidationGuard {
             }
         }
         Some(event)
+    }
+}
+
+#[cfg(test)]
+mod path_lock_tests {
+    use super::*;
+    use crate::{
+        FakeBackend, FakeToolRunner, SessionActorConfig, SessionActorHandle, TierRouterConfig,
+    };
+    use harness_types::{
+        HarnessFeatures, RequestCapabilities, SessionId, ThinkingLevel, Tier, TierBindingInfo,
+        TierBindingTarget,
+    };
+
+    fn actor(path: &Path) -> SessionActorHandle {
+        let session_id = SessionId("path-lock-cycle".into());
+        let config = TierRouterConfig {
+            session_id: session_id.clone(),
+            baseline_tier: Tier::Low,
+            tier_bindings: vec![TierBindingInfo {
+                tier: Tier::Low,
+                primary: TierBindingTarget {
+                    provider_id: ProviderId("test".into()),
+                    model_id: "model".into(),
+                    default_thinking: ThinkingLevel::Off,
+                },
+                fallback: None,
+            }],
+            enabled_pool: Vec::new(),
+        };
+        SessionActorHandle::spawn(
+            SessionActorConfig::new(session_id, HarnessFeatures::default(), config)
+                .with_downgrade_store(
+                    Arc::new(FileCapabilityDowngradeStore::new(path)),
+                    "v1",
+                    Arc::new(ManualClock::new(0)),
+                ),
+            Arc::new(FakeBackend::new(RequestCapabilities::default())),
+            Arc::new(FakeToolRunner::new()),
+        )
+        .expect("spawn")
+    }
+
+    #[tokio::test]
+    async fn alternating_same_path_actors_reuse_one_lock_and_registry_returns_to_empty() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let key = path_lock_key(&path);
+        let mut a = actor(&path);
+        for _ in 0..32 {
+            let b = actor(&path);
+            b.snapshot().await.expect("b initializes while a lives");
+            a.clear_all_capability_downgrades().await.expect("a write");
+            b.clear_all_capability_downgrades().await.expect("b write");
+            a.shutdown().await.expect("close a");
+            drop(a);
+            let c = actor(&path);
+            c.snapshot().await.expect("c initializes while b lives");
+            b.shutdown().await.expect("close b");
+            drop(b);
+            let locks = PATH_LOCKS.get().expect("registry").lock().expect("locks");
+            let entry = locks.get(&key).expect("one active path entry");
+            assert_eq!(
+                entry.strong_count(),
+                1,
+                "only the surviving store owns this lock"
+            );
+            drop(locks);
+            a = c;
+        }
+        a.shutdown().await.expect("final close");
+        drop(a);
+        assert!(
+            !PATH_LOCKS
+                .get()
+                .expect("registry")
+                .lock()
+                .expect("locks")
+                .contains_key(&key),
+            "no per-path entry remains after all actors exit"
+        );
+    }
+
+    #[test]
+    fn same_path_instances_share_lock_but_other_paths_are_independent() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let a = FileCapabilityDowngradeStore::new(&path);
+        let b = FileCapabilityDowngradeStore::new(dir.path().join(".").join("state.json"));
+        let other = FileCapabilityDowngradeStore::new(dir.path().join("other.json"));
+        assert!(Arc::ptr_eq(&a.io_lock.inner, &b.io_lock.inner));
+        assert!(!Arc::ptr_eq(&a.io_lock.inner, &other.io_lock.inner));
+        let _guard = a.io_lock.lock().expect("a lock");
+        assert!(b.io_lock.try_lock().is_err());
+        assert!(other.io_lock.try_lock().is_ok());
     }
 }

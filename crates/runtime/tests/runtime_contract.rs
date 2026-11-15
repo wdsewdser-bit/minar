@@ -3009,151 +3009,39 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     );
 }
 
-#[tokio::test(flavor = "current_thread")]
-async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_cancel() {
-    let tmp = tempfile::tempdir().expect("tempdir");
-    let store_path = default_capability_downgrades_path(tmp.path());
-    let file_store = Arc::new(
-        FileCapabilityDowngradeStore::new(&store_path)
-            .with_lock_timeout(Duration::from_millis(250)),
+#[tokio::test]
+async fn synchronous_store_held_file_lock_times_out_with_persist_warning() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.json");
+    let store = Arc::new(
+        FileCapabilityDowngradeStore::new(&path).with_lock_timeout(Duration::from_millis(50)),
     );
-    let lock_path = file_store.lock_path();
-    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
-
-    let mut caps = RequestCapabilities::default();
-    caps.lossless_thinking_switch = true;
-    let backend = Arc::new(FakeBackend::new(caps.clone()));
-    backend.push_scripts([
-        FakeStepScript::text_with_cache_read("warm", 10_000),
-        FakeStepScript::text_with_cache_read("drop1", 2_000),
-    ]);
-
-    let mut cfg = SessionActorConfig::new(
-        SessionId("sess-lock-timeout".into()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    )
-    .with_downgrade_store(
-        Arc::clone(&file_store) as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        Arc::clone(&clock) as Arc<dyn Clock>,
-    );
-    cfg.router_config.baseline_tier = Tier::High;
-    let handle =
-        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
-
-    // Turn 1 建立 10_000 基线（未持锁）。
-    assert!(handle
+    let actor = disk_actor(Arc::clone(&store) as Arc<dyn CapabilityDowngradeStore>);
+    actor
         .submit_turn(TurnRequest::new("warm"))
         .await
-        .expect("warm ok")
-        .cache_downgrades
-        .is_empty());
-
-    // 长期持有旁路文件锁，模拟另一进程持锁未放。
-    let held_lock = std::fs::OpenOptions::new()
+        .expect("warm");
+    let lock = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(&lock_path)
-        .expect("open lock");
-    held_lock.lock().expect("hold OS lock");
-
-    let rx2 = handle
-        .submit_turn_channel(TurnRequest::new("drop").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
+        .open(store.lock_path())
+        .expect("lock file");
+    lock.lock().expect("hold lock");
+    let outcome = actor
+        .submit_turn(disk_switch())
         .await
-        .expect("submit2");
-
-    // 等到进入 PersistingDowngrade（spawn_blocking 正在轮询 250ms 锁超时），验证单线程 Tokio 下 cancel 仍立即响应。
-    tokio::time::sleep(Duration::from_millis(30)).await;
-    let t0 = std::time::Instant::now();
-    let cancelled = handle.cancel_active_turn().await.expect("cancel returns");
-    let cancel_elapsed = t0.elapsed();
-    assert!(
-        cancelled,
-        "active turn should accept cancel during PersistingDowngrade"
-    );
-    assert!(
-        cancel_elapsed < Duration::from_millis(120),
-        "cancel_active_turn must not be blocked by file lock wait: {:?}",
-        cancel_elapsed
-    );
-
-    let o2 = rx2.await.expect("recv2").expect("outcome2");
-    assert_eq!(o2.status, RunStatus::Cancelled);
-    assert!(
-        o2.warnings.iter().any(|w| matches!(
-            w,
-            EphemeralNotification::ServerWarning { code, .. }
-                if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
-        )),
-        "expected persist timeout warning on cancelled turn: {:?}",
-        o2.warnings
-    );
-
-    drop(held_lock);
-    handle.shutdown().await.expect("shutdown");
-
-    // 同步/非取消场景超时同样返回持久化失败告警且不阻塞回合完成。
-    let backend2 = Arc::new(FakeBackend::new(caps));
-    backend2.push_scripts([
-        FakeStepScript::text_with_cache_read("warm", 10_000),
-        FakeStepScript::text_with_cache_read("drop2", 2_000),
-    ]);
-    let mut cfg2 = SessionActorConfig::new(
-        SessionId("sess-lock-timeout-2".into()),
-        HarnessFeatures::default(),
-        test_router_config(Tier::Low),
-    )
-    .with_downgrade_store(
-        Arc::clone(&file_store) as Arc<dyn CapabilityDowngradeStore>,
-        "v1",
-        clock as Arc<dyn Clock>,
-    );
-    cfg2.router_config.baseline_tier = Tier::High;
-    let handle2 =
-        SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new())).expect("spawn2");
-    assert!(handle2
-        .submit_turn(TurnRequest::new("warm"))
+        .expect("disk timeout is a warning");
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.warnings.iter().any(|warning| matches!(warning,
+        EphemeralNotification::ServerWarning { code, .. } if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE)));
+    drop(lock);
+    actor
+        .snapshot()
         .await
-        .expect("warm2")
-        .cache_downgrades
-        .is_empty());
-
-    let held_lock2 = std::fs::OpenOptions::new()
-        .read(true)
-        .write(true)
-        .create(true)
-        .truncate(false)
-        .open(&lock_path)
-        .expect("open lock2");
-    held_lock2.lock().expect("hold lock2");
-
-    let o3 = handle2
-        .submit_turn(
-            TurnRequest::new("drop-succeed").with_override(ModelSelector {
-                tier: None,
-                explicit_model: None,
-                thinking: Some(ThinkingLevel::XHigh),
-                duration: OverrideDuration::Turn,
-            }),
-        )
-        .await
-        .expect("turn succeeds despite persist timeout");
-    assert_eq!(o3.status, RunStatus::Succeeded);
-    assert!(o3.warnings.iter().any(|w| matches!(
-        w,
-        EphemeralNotification::ServerWarning { code, .. }
-            if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
-    )));
-    assert_eq!(o3.cache_downgrades.len(), 1);
-    drop(held_lock2);
+        .expect("responsive after bounded synchronous I/O");
+    actor.shutdown().await.expect("shutdown");
 }
 
 #[tokio::test]
@@ -3514,97 +3402,6 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
     );
 }
 
-// A deterministic slow disk: gates are outside the file lock, so independent
-// spawn_blocking operations would overtake one another in the old implementation.
-#[derive(Default)]
-struct DiskGate {
-    entered: Notify,
-    released: Mutex<bool>,
-    wake: std::sync::Condvar,
-}
-impl DiskGate {
-    fn block(&self) {
-        self.entered.notify_one();
-        let guard = self.released.lock().expect("gate");
-        let (guard, _) = self
-            .wake
-            .wait_timeout_while(guard, Duration::from_secs(20), |v| !*v)
-            .expect("gate wait");
-        assert!(*guard, "test did not release slow storage");
-    }
-    async fn entered(&self) {
-        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
-            .await
-            .expect("storage entered");
-    }
-    fn release(&self) {
-        *self.released.lock().expect("gate") = true;
-        self.wake.notify_all();
-    }
-}
-struct SlowDisk {
-    file: FileCapabilityDowngradeStore,
-    load: Option<Arc<DiskGate>>,
-    write: Option<Arc<DiskGate>>,
-    clear: Option<Arc<DiskGate>>,
-    operations: Mutex<Vec<&'static str>>,
-}
-impl SlowDisk {
-    fn new(path: &std::path::Path) -> Self {
-        Self {
-            file: FileCapabilityDowngradeStore::new(path),
-            load: None,
-            write: None,
-            clear: None,
-            operations: Mutex::new(Vec::new()),
-        }
-    }
-}
-impl CapabilityDowngradeStore for SlowDisk {
-    fn persistence_identity(&self) -> Option<String> {
-        self.file.persistence_identity()
-    }
-    fn load(&self, version: &str, now: i64) -> harness_runtime::CapabilityDowngradeLoadResult {
-        if let Some(gate) = &self.load {
-            gate.block();
-        }
-        self.operations.lock().expect("operations").push("load");
-        self.file.load(version, now)
-    }
-    fn upsert(&self, record: DowngradeRecord, version: &str, now: i64) -> std::io::Result<()> {
-        if let Some(gate) = &self.write {
-            gate.block();
-        }
-        self.operations.lock().expect("operations").push("write");
-        self.file.upsert(record, version, now)
-    }
-    fn clear_channel(
-        &self,
-        provider: &ProviderId,
-        model: &str,
-        version: &str,
-        now: i64,
-    ) -> std::io::Result<()> {
-        if let Some(gate) = &self.clear {
-            gate.block();
-        }
-        self.operations
-            .lock()
-            .expect("operations")
-            .push("clear_channel");
-        self.file.clear_channel(provider, model, version, now)
-    }
-    fn clear_all(&self) -> std::io::Result<()> {
-        if let Some(gate) = &self.clear {
-            gate.block();
-        }
-        self.operations
-            .lock()
-            .expect("operations")
-            .push("clear_all");
-        self.file.clear_all()
-    }
-}
 fn disk_actor(store: Arc<dyn CapabilityDowngradeStore>) -> SessionActorHandle {
     let (backend, cfg) = lossless_backend_with_opus_baseline();
     backend.push_scripts([
@@ -3637,326 +3434,117 @@ async fn assert_restart_routing(path: &std::path::Path, expected: RoutingMode) {
 }
 
 #[tokio::test]
-async fn slow_write_then_channel_or_global_clear_stays_cleared_after_restart() {
+async fn two_live_actors_share_path_and_both_initialize_read_and_write() {
+    let dir = tempfile::tempdir().expect("tempdir");
+    let path = dir.path().join("state.json");
+    let first = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+    let second = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+    first.snapshot().await.expect("first initialized");
+    second
+        .snapshot()
+        .await
+        .expect("second initialized while first lives");
+    first
+        .submit_turn(TurnRequest::new("warm a"))
+        .await
+        .expect("warm a");
+    second
+        .submit_turn(TurnRequest::new("warm b"))
+        .await
+        .expect("warm b");
+    assert_eq!(
+        first
+            .submit_turn(disk_switch())
+            .await
+            .expect("write a")
+            .cache_downgrades
+            .len(),
+        1
+    );
+    second
+        .clear_all_capability_downgrades()
+        .await
+        .expect("b clears a");
+    assert_eq!(
+        second
+            .submit_turn(disk_switch())
+            .await
+            .expect("write b")
+            .cache_downgrades
+            .len(),
+        1
+    );
+    // A third live session synchronously reads B's committed downgrade.
+    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
+    first
+        .clear_capability_downgrade(ProviderId("claude".into()), "opus")
+        .await
+        .expect("a clears b");
+    assert_restart_routing(&path, RoutingMode::InPlace).await;
+    first.shutdown().await.expect("shutdown a");
+    second.snapshot().await.expect("b survives a closing");
+    second.shutdown().await.expect("shutdown b");
+}
+
+#[tokio::test]
+async fn synchronous_write_then_channel_or_global_clear_stays_cleared_after_restart() {
     for all in [false, true] {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let path = temp.path().join("state.json");
-        let gate = Arc::new(DiskGate::default());
-        let mut disk = SlowDisk::new(&path);
-        disk.write = Some(Arc::clone(&gate));
-        let disk = Arc::new(disk);
-        let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
         actor
             .submit_turn(TurnRequest::new("warm"))
             .await
             .expect("warm");
-        let turn = actor
-            .submit_turn_channel(disk_switch())
-            .await
-            .expect("switch");
-        gate.entered().await;
-        let clear_actor = actor.clone();
-        let clear = tokio::spawn(async move {
-            if all {
-                clear_actor.clear_all_capability_downgrades().await
-            } else {
-                clear_actor
-                    .clear_capability_downgrade(ProviderId("claude".into()), "opus")
-                    .await
-            }
-        });
-        // Barrier: clear was processed while the old write was in-flight.
-        tokio::task::yield_now().await;
-        actor.snapshot().await.expect("barrier");
-        assert!(!clear.is_finished(), "clear must not overtake a slow write");
-        gate.release();
-        clear.await.expect("clear task").expect("clear");
-        turn.await.expect("turn reply").expect("turn");
+        actor.submit_turn(disk_switch()).await.expect("write");
+        if all {
+            actor
+                .clear_all_capability_downgrades()
+                .await
+                .expect("clear all");
+        } else {
+            actor
+                .clear_capability_downgrade(ProviderId("claude".into()), "opus")
+                .await
+                .expect("clear channel");
+        }
         actor.shutdown().await.expect("shutdown");
-        assert!(disk.file.read_raw_entries().expect("read").is_empty());
+        let store = FileCapabilityDowngradeStore::new(&path);
+        assert!(store.read_raw_entries().expect("read").is_empty());
         assert_restart_routing(&path, RoutingMode::InPlace).await;
     }
 }
 
 #[tokio::test]
-async fn slow_clear_then_new_downgrade_survives_restart() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let path = temp.path().join("state.json");
-    let gate = Arc::new(DiskGate::default());
-    let mut disk = SlowDisk::new(&path);
-    disk.clear = Some(Arc::clone(&gate));
-    let disk = Arc::new(disk);
-    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
-    actor
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("warm");
-    let h = actor.clone();
-    let clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
-    gate.entered().await;
-    let turn = actor
-        .submit_turn_channel(disk_switch())
-        .await
-        .expect("switch");
-    // Waiting for a storage reply must not block control commands.
-    actor.snapshot().await.expect("responsive during clear");
-    gate.release();
-    clear.await.expect("clear task").expect("clear");
-    assert_eq!(
-        turn.await
-            .expect("turn reply")
-            .expect("turn")
-            .cache_downgrades
-            .len(),
-        1
-    );
-    actor.shutdown().await.expect("shutdown");
-    assert_eq!(disk.file.read_raw_entries().expect("read").len(), 1);
-    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-}
-
-#[tokio::test]
-async fn successful_shutdown_joins_slow_clear_before_new_actor_writes() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let path = temp.path().join("state.json");
-    let gate = Arc::new(DiskGate::default());
-    let mut disk = SlowDisk::new(&path);
-    disk.clear = Some(Arc::clone(&gate));
-    let disk = Arc::new(disk);
-    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
-    actor
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("warm");
-    actor.submit_turn(disk_switch()).await.expect("downgrade");
-    let h = actor.clone();
-    let clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
-    gate.entered().await;
-    let h = actor.clone();
-    let mut shutdown = tokio::spawn(async move { h.shutdown().await });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut shutdown)
+async fn synchronous_clear_then_new_write_survives_restart() {
+    for all in [false, true] {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.json");
+        let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+        actor
+            .submit_turn(TurnRequest::new("warm"))
             .await
-            .is_err()
-    );
-    assert_eq!(actor.snapshot().await, Err(RuntimeError::ActorClosed));
-    gate.release();
-    clear
-        .await
-        .expect("clear task")
-        .expect("in-flight clear completed");
-    shutdown
-        .await
-        .expect("shutdown task")
-        .expect("joined successfully");
-    actor.shutdown().await.expect("idempotent success");
-    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-    successor
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("new warm");
-    successor
-        .submit_turn(disk_switch())
-        .await
-        .expect("new write");
-    successor.shutdown().await.expect("new shutdown");
-    assert_eq!(
-        *disk.operations.lock().expect("operations"),
-        vec!["load", "write", "clear_all"]
-    );
-    assert_eq!(
-        disk.file
-            .read_raw_entries()
-            .expect("new record survives old clear")
-            .len(),
-        1
-    );
-    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
-}
-
-#[tokio::test]
-async fn shutdown_timeout_discards_queued_storage_and_same_path_successor_waits() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let path = temp.path().join("state.json");
-    let gate = Arc::new(DiskGate::default());
-    let mut disk = SlowDisk::new(&path);
-    disk.write = Some(Arc::clone(&gate));
-    let disk = Arc::new(disk);
-    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
-    actor
-        .submit_turn(TurnRequest::new("warm"))
-        .await
-        .expect("warm");
-    let turn = actor
-        .submit_turn_channel(disk_switch())
-        .await
-        .expect("switch");
-    gate.entered().await;
-    let h = actor.clone();
-    let queued_clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
-    tokio::task::yield_now().await;
-    actor.snapshot().await.expect("clear admitted");
-    assert_eq!(
-        actor.shutdown().await,
-        Err(RuntimeError::ShutdownNotConverged)
-    );
-    assert_eq!(
-        actor.shutdown().await,
-        Err(RuntimeError::ShutdownNotConverged)
-    );
-    assert_eq!(
-        actor.submit_turn(TurnRequest::new("closed")).await,
-        Err(RuntimeError::ActorClosed)
-    );
-    assert_eq!(
-        turn.await.expect("turn reply"),
-        Err(RuntimeError::ActorClosed)
-    );
-    assert!(!path.exists(), "in-flight write is still gated");
-
-    // Different File store instance, same path. New initialization cannot race
-    // the predecessor's late write even though the predecessor reported timeout.
-    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-    let mut snapshot = Box::pin(successor.snapshot());
-    assert!(
-        tokio::time::timeout(Duration::from_millis(40), &mut snapshot)
-            .await
-            .is_err()
-    );
-    gate.release();
-    tokio::time::timeout(Duration::from_secs(5), snapshot)
-        .await
-        .expect("successor started")
-        .expect("snapshot");
-    assert_eq!(
-        queued_clear.await.expect("clear task"),
-        Err(RuntimeError::ActorClosed)
-    );
-    assert_eq!(
-        *disk.operations.lock().expect("operations"),
-        vec!["load", "write"]
-    );
-    assert_eq!(disk.file.read_raw_entries().expect("late write").len(), 1);
-    // Successor clears AFTER old I/O has ended. No late old write can resurrect it.
-    successor
-        .clear_all_capability_downgrades()
-        .await
-        .expect("new clear");
-    successor.shutdown().await.expect("successful shutdown");
-    assert!(disk
-        .file
-        .read_raw_entries()
-        .expect("read after success")
-        .is_empty());
-    assert_restart_routing(&path, RoutingMode::InPlace).await;
-}
-
-#[tokio::test]
-async fn initializing_shutdown_closes_admission_before_waiting_for_slow_load() {
-    let temp = tempfile::tempdir().expect("tempdir");
-    let gate = Arc::new(DiskGate::default());
-    let path = temp.path().join("state.json");
-    let mut disk = SlowDisk::new(&path);
-    disk.load = Some(Arc::clone(&gate));
-    let actor = disk_actor(Arc::new(disk));
-    gate.entered().await;
-    let pending = actor
-        .submit_turn_channel(TurnRequest::new("buffered"))
-        .await
-        .expect("submit");
-    let h = actor.clone();
-    let shutdown = tokio::spawn(async move { h.shutdown().await });
-    assert_eq!(
-        tokio::time::timeout(Duration::from_secs(1), pending)
-            .await
-            .expect("early rejection")
-            .expect("reply"),
-        Err(RuntimeError::ActorClosed)
-    );
-    assert_eq!(actor.snapshot().await, Err(RuntimeError::ActorClosed));
-    assert_eq!(
-        shutdown.await.expect("shutdown task"),
-        Err(RuntimeError::ShutdownNotConverged)
-    );
-    gate.release();
-    // A successor's initialization is also a deterministic join barrier: do not
-    // tear down this test runtime while the slow loader is still touching files.
-    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
-    successor.snapshot().await.expect("old loader fully exited");
-    successor.shutdown().await.expect("successor shutdown");
-}
-
-#[tokio::test]
-async fn initialization_flood_obeys_count_byte_and_zero_capacity_limits() {
-    for (limit, budget, accepted) in [(2, 4096, 2), (64, 1024, 1), (0, 4096, 0), (64, 0, 0)] {
-        let temp = tempfile::tempdir().expect("tempdir");
-        let gate = Arc::new(DiskGate::default());
-        let mut disk = SlowDisk::new(&temp.path().join("state.json"));
-        disk.load = Some(Arc::clone(&gate));
-        let (backend, cfg) = lossless_backend_with_opus_baseline();
-        backend.push_scripts((0..accepted).map(|_| FakeStepScript::text("ok")));
-        let cfg = cfg
-            .with_max_pending_turns(limit)
-            .with_initialization_byte_budget(budget)
-            .with_downgrade_store(
-                Arc::new(disk),
-                "v1",
-                Arc::new(ManualClock::new(1_700_000_000_000)),
-            );
-        let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
-            .expect("spawn");
-        gate.entered().await;
-        let mut pending = Vec::new();
-        for _ in 0..accepted {
-            pending.push(
-                actor
-                    .submit_turn_channel(TurnRequest::new("small"))
-                    .await
-                    .expect("small"),
-            );
+            .expect("warm");
+        if all {
+            actor
+                .clear_all_capability_downgrades()
+                .await
+                .expect("clear all");
+        } else {
+            actor
+                .clear_capability_downgrade(ProviderId("claude".into()), "opus")
+                .await
+                .expect("clear channel");
         }
-        for _ in 0..100 {
-            let result = actor.submit_turn(TurnRequest::new("x".repeat(8192))).await;
-            assert_eq!(result, Err(RuntimeError::QueueFull { capacity: limit }));
-        }
-        if budget == 1024 {
-            let mut spare = String::with_capacity(8192);
-            spare.push('x');
-            assert_eq!(
-                actor.submit_turn(TurnRequest::new(spare)).await,
-                Err(RuntimeError::QueueFull { capacity: limit })
-            );
-            let mut request = TurnRequest::new("small but owns a large empty vector");
-            request.system_layers = Vec::with_capacity(8192);
-            assert_eq!(
-                actor.submit_turn(request).await,
-                Err(RuntimeError::QueueFull { capacity: limit })
-            );
-            let selector = ModelSelector {
-                tier: None,
-                explicit_model: Some("x".repeat(8192)),
-                thinking: None,
-                duration: OverrideDuration::Turn,
-            };
-            assert_eq!(
-                actor.set_effort(selector).await,
-                Err(RuntimeError::QueueFull { capacity: limit })
-            );
-        }
-        if limit == 2 {
-            assert_eq!(
-                actor.submit_turn(TurnRequest::new("small overflow")).await,
-                Err(RuntimeError::QueueFull { capacity: limit })
-            );
-            assert_eq!(
-                actor.snapshot().await,
-                Err(RuntimeError::QueueFull { capacity: limit })
-            );
-        }
-        gate.release();
-        for reply in pending {
-            reply.await.expect("reply").expect("accepted turn");
-        }
+        actor.submit_turn(disk_switch()).await.expect("write");
         actor.shutdown().await.expect("shutdown");
+        assert_eq!(
+            FileCapabilityDowngradeStore::new(&path)
+                .read_raw_entries()
+                .expect("read")
+                .len(),
+            1
+        );
+        assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
     }
 }
