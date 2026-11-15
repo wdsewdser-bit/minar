@@ -415,6 +415,8 @@ export class ClaudeBridgeSession {
   #idleWaiters;
   #turnGeneration;
   #initGeneration;
+  #stopPromise = null;
+  #safeRewindAnchors = new Map();
 
   emit(event, data = {}) {
     this.#emitEvent({
@@ -480,84 +482,59 @@ export class ClaudeBridgeSession {
    * 终止底层子进程并等待其真正退出；超时尚未退出则强杀并告警（Windows 使用 taskkill /T /F 清进程树）。
    * Terminate active child process and wait for actual exit; force-kill tree on timeout and warn.
    */
-  async #terminateActiveChildAndWait(child) {
+  async #terminateActiveChildAndWait(child, owns = () => true) {
     if (!child) return { exited: true, forced: false };
-    const alreadyExited = () =>
-      Boolean(
-        child._bridgeExited ||
-        (child.exitCode !== null && child.exitCode !== undefined) ||
-        (child.signalCode !== null && child.signalCode !== undefined)
-      );
+    const alreadyExited = () => Boolean(child._bridgeExited ||
+      child.exitCode != null || child.signalCode != null);
+    const windowsTree = process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0;
+    if (!windowsTree && alreadyExited()) return { exited: true, forced: false };
 
-    if (alreadyExited()) {
-      return { exited: true, forced: false };
-    }
-
-    let exitResolved = false;
+    let onExit;
     const waitExit = new Promise((resolve) => {
-      const done = () => {
-        if (exitResolved) return;
-        exitResolved = true;
-        resolve(true);
-      };
-      child.once?.('close', done);
-      child.once?.('exit', done);
-      if (alreadyExited()) done();
+      onExit = () => resolve(true);
+      child.once?.('close', onExit);
+      child.once?.('exit', onExit);
+      if (alreadyExited()) onExit();
     });
-
+    const wait = async (promise, ms) => {
+      let timer;
+      try {
+        return await Promise.race([promise,
+          new Promise((resolve) => { timer = setTimeout(() => resolve(false), ms); })]);
+      } finally { clearTimeout(timer); }
+    };
     try {
-      child.kill?.();
-    } catch { /* ignore */ }
-
-    const graceMs = Math.max(10, this.killGraceTimeoutMs);
-    const exitedInGrace = await Promise.race([
-      waitExit,
-      new Promise((resolve) => setTimeout(() => resolve(false), graceMs).unref?.()),
-    ]);
-    if (exitedInGrace || alreadyExited()) {
-      return { exited: true, forced: false };
+      if (windowsTree) {
+        // Windows 首次终止即整树清理，绝不先 kill 父进程留下孤儿。
+        // First termination is a direct, shell-free taskkill /T /F.
+        try {
+          const tk = this.#taskkillSpawn(child.pid);
+          await wait(new Promise((resolve) => {
+            tk.once('close', resolve);
+            tk.once('error', resolve);
+          }), 1000);
+          if (!owns()) return { exited: false, stale: true };
+        } catch { /* Exit confirmation below remains mandatory. */ }
+      } else {
+        try { child.kill?.(); } catch { /* confirm below */ }
+        const exited = await wait(waitExit, Math.max(10, this.killGraceTimeoutMs));
+        if (!owns()) return { exited: false, stale: true };
+        if (exited || alreadyExited()) return { exited: true, forced: false };
+        this.emitWarning('CHILD_KILL_TIMEOUT_FORCE_TREE',
+          'Child did not exit in the grace period; forcing termination', { pid: child.pid ?? null });
+        try { child.kill?.('SIGKILL'); } catch { /* confirm below */ }
+      }
+      const exited = await wait(waitExit, 300);
+      if (!owns()) return { exited: false, stale: true };
+      if (!exited && !alreadyExited()) {
+        this.emitWarning('CHILD_FORCE_KILL_UNCONFIRMED',
+          'Child exit could not be confirmed after force kill; retaining process handle', { pid: child.pid ?? null });
+      }
+      return { exited: Boolean(exited || alreadyExited()), forced: true };
+    } finally {
+      child.off?.('close', onExit);
+      child.off?.('exit', onExit);
     }
-
-    this.emitWarning(
-      'CHILD_KILL_TIMEOUT_FORCE_TREE',
-      `Child process (pid=${child.pid ?? 'unknown'}) did not exit within ${graceMs}ms; forcing termination`,
-      { pid: child.pid ?? null, timeoutMs: graceMs }
-    );
-
-    if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
-      try {
-        const tk = this.#taskkillSpawn(child.pid);
-        await new Promise((resolve) => {
-          const t = setTimeout(resolve, 1000);
-          t.unref?.();
-          tk?.once?.('close', () => {
-            clearTimeout(t);
-            resolve();
-          });
-          tk?.once?.('error', () => {
-            clearTimeout(t);
-            resolve();
-          });
-        });
-      } catch { /* ignore */ }
-    } else {
-      try {
-        child.kill?.('SIGKILL');
-      } catch { /* ignore */ }
-    }
-
-    const exitedAfterForce = await Promise.race([
-      waitExit,
-      new Promise((resolve) => setTimeout(() => resolve(false), 300).unref?.()),
-    ]);
-    if (!exitedAfterForce && !alreadyExited()) {
-      this.emitWarning(
-        'CHILD_FORCE_KILL_UNCONFIRMED',
-        `Child process (pid=${child.pid ?? 'unknown'}) exit could not be confirmed after force kill`,
-        { pid: child.pid ?? null }
-      );
-    }
-    return { exited: Boolean(exitedAfterForce || alreadyExited()), forced: true };
   }
 
   async initialize(params = {}) {
@@ -668,11 +645,9 @@ export class ClaudeBridgeSession {
     }
 
     const useSafeAnchor = Boolean(params.use_safe_anchor);
-    const resumeSessionAt =
-      params.resume_session_at ||
-      params.resumeSessionAt ||
-      (useSafeAnchor ? this.lastTurnSummary?.safe_rewind_anchor : null) ||
-      null;
+    const explicitAnchor = params.resume_session_at ?? params.resumeSessionAt;
+    const resumeSessionAt = explicitAnchor ??
+      (useSafeAnchor ? this.lastTurnSummary?.safe_rewind_anchor : null);
     const resumeDropsTurn = params.resume_drops_turn || params.resumeDropsTurn || undefined;
     const targetSessionId = params.session_id || params.sessionId || this.sessionId;
 
@@ -700,19 +675,12 @@ export class ClaudeBridgeSession {
           { resume_session_at: resumeSessionAt, rewind_available: false }
         );
       }
-      // 若同会话上轮记录显示该 UUID 处于未闭合 tool_use 边界，拒绝用于闪回
-      if (this.lastTurnSummary?.session_id === targetSessionId && Array.isArray(this.lastTurnSummary.assistant_uuids)) {
-        const matched = this.lastTurnSummary.assistant_uuids.find((u) => u.uuid === resumeSessionAt);
-        if (matched && matched.tool_closed === false) {
-          throw new BridgeError(
-            'UNSAFE_REWIND_ANCHOR',
-            `Refusing rewind to anchor ${resumeSessionAt} with unclosed tool_use`,
-            {
-              resume_session_at: resumeSessionAt,
-              safe_rewind_anchor: this.lastTurnSummary.safe_rewind_anchor ?? null,
-            }
-          );
-        }
+      // 显式 UUID 与自动选择走同一白名单：只接受本桥接实际观测、工具闭合的 safe_rewind_anchor。
+      // Explicit UUIDs never bypass the observed tool-closed safe_rewind_anchor registry.
+      if (!this.#safeRewindAnchors.get(targetSessionId)?.has(resumeSessionAt)) {
+        throw new BridgeError('UNSAFE_REWIND_ANCHOR',
+          'Rewind requires an observed tool-closed safe_rewind_anchor for this session',
+          { resume_session_at: resumeSessionAt, session_id: targetSessionId });
       }
     }
 
@@ -782,6 +750,7 @@ export class ClaudeBridgeSession {
     // 使用与 stop() 共享的单一单调代数 #turnGeneration
     const turnGen = ++this.#turnGeneration;
     this.#activeReader = true;
+    let retainChild = false;
 
     try {
       if (turnParams.transport === 'sdk') {
@@ -820,7 +789,15 @@ export class ClaudeBridgeSession {
         this.#activeQuery?.close?.();
       } catch { /* ignore */ }
       if (this.#activeChild) {
-        await this.#terminateActiveChildAndWait(this.#activeChild);
+        const child = this.#activeChild;
+        const owns = () => this.#turnGeneration === turnGen && this.#activeChild === child;
+        const termination = await this.#terminateActiveChildAndWait(child, owns);
+        if (!owns()) return null;
+        retainChild = !termination.exited;
+        if (retainChild) {
+          err = new BridgeError('CHILD_FORCE_KILL_UNCONFIRMED', 'Child exit not confirmed; process handle retained');
+          if (this.state !== SessionState.FAILED) this.transition(SessionState.FAILED, err.message);
+        }
       }
 
       // 在清理过程中若代际已被 stop()/重启推进，放弃后续状态迁移
@@ -860,7 +837,7 @@ export class ClaudeBridgeSession {
       if (this.#turnGeneration === turnGen) {
         this.#activeReader = false;
         this.#activeQuery = null;
-        this.#activeChild = null;
+        if (!retainChild) this.#activeChild = null;
         this.#activeInputQueue = null;
         this.#activeAbortController = null;
       }
@@ -1172,6 +1149,12 @@ export class ClaudeBridgeSession {
       last_assistant_uuid: turn?.lastAssistantUuid || null,
       safe_rewind_anchor: turn?.safeRewindAnchor || null,
     };
+    if (summary.session_id && summary.safe_rewind_anchor &&
+        summary.assistant_uuids.some((u) => u.uuid === summary.safe_rewind_anchor && u.tool_closed === true)) {
+      let anchors = this.#safeRewindAnchors.get(summary.session_id);
+      if (!anchors) this.#safeRewindAnchors.set(summary.session_id, anchors = new Set());
+      anchors.add(summary.safe_rewind_anchor);
+    }
     this.lastTurnSummary = summary;
     this.activeTurn = null;
     this.emit('turn_completed', summary);
@@ -1335,44 +1318,56 @@ export class ClaudeBridgeSession {
     }
   }
 
-  async stop(reason = 'shutdown') {
-    if (this.state === SessionState.CLOSED) {
-      return { state: this.state };
-    }
-    this.#initGeneration++;
-    this.#turnGeneration++;
+  stop(reason = 'shutdown') {
+    if (this.#stopPromise) return this.#stopPromise;
+    if (this.state === SessionState.CLOSED) return Promise.resolve({ state: this.state });
+    const promise = Promise.resolve().then(() => this.#stopOwned(reason, promise));
+    this.#stopPromise = promise;
+    // An old completion must never clear a newer stop's promise.
+    const clear = () => { if (this.#stopPromise === promise) this.#stopPromise = null; };
+    promise.then(clear, clear);
+    return promise;
+  }
 
-    if (this.state !== SessionState.STOPPING) {
-      this.transition(SessionState.STOPPING, reason);
+  async #stopOwned(reason, promise) {
+    const initGen = ++this.#initGeneration;
+    const turnGen = ++this.#turnGeneration;
+    const child = this.#activeChild;
+    const query = this.#activeQuery;
+    const queue = this.#activeInputQueue;
+    const abort = this.#activeAbortController;
+    const owns = () => this.#initGeneration === initGen && this.#turnGeneration === turnGen &&
+      this.#activeChild === child && this.#activeQuery === query &&
+      this.#activeInputQueue === queue && this.#activeAbortController === abort;
+    if (this.state !== SessionState.STOPPING) this.transition(SessionState.STOPPING, reason);
+    try { abort?.abort(); } catch { /* ignore */ }
+    try { queue?.end(); } catch { /* ignore */ }
+    try { query?.close?.(); } catch { /* ignore */ }
+    if (!owns()) return { state: this.state };
+    if (child) {
+      const result = await this.#terminateActiveChildAndWait(child, owns);
+      if (!owns()) return { state: this.state };
+      if (!result.exited) {
+        this.transition(SessionState.FAILED, 'child_exit_unconfirmed');
+        const err = new BridgeError('CHILD_FORCE_KILL_UNCONFIRMED', 'Child exit not confirmed; process handle retained');
+        this.#rejectIdleWaiters(err);
+        this.pendingRequests.rejectAll(err);
+        throw err;
+      }
     }
-
-    try {
-      this.#activeAbortController?.abort();
-    } catch { /* ignore */ }
-    try {
-      this.#activeInputQueue?.end();
-    } catch { /* ignore */ }
-    if (this.#activeQuery && typeof this.#activeQuery.close === 'function') {
-      try {
-        this.#activeQuery.close();
-      } catch { /* ignore */ }
-    }
-    if (this.#activeChild) {
-      await this.#terminateActiveChildAndWait(this.#activeChild);
-    }
-
     this.#activeReader = false;
     this.#activeQuery = null;
     this.#activeChild = null;
     this.#activeInputQueue = null;
     this.#activeAbortController = null;
-
     this.pendingTools.clear();
-    this.pendingRequests.rejectAll(new BridgeError('SESSION_STOPPED', `Session stopped: ${reason}`));
-    this.#rejectIdleWaiters(new BridgeError('SESSION_STOPPED', `Session stopped: ${reason}`));
-
+    const err = new BridgeError('SESSION_STOPPED', 'Session stopped: ' + reason);
+    this.pendingRequests.rejectAll(err);
+    this.#rejectIdleWaiters(err);
+    // Release before Closed observers can synchronously restart the session.
+    if (this.#stopPromise === promise) this.#stopPromise = null;
     this.transition(SessionState.CLOSED, reason);
-    return { state: this.state };
+    return { state: SessionState.CLOSED };
   }
 
   getStatus() {

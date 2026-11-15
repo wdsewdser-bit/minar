@@ -401,11 +401,12 @@ test('state_machine_child_exit_wait_and_force_tree_kill_on_timeout', async () =>
   const t = await s.sendTurn({ prompt: 'hang child' });
   await assert.rejects(() => t.completion, /Simulated stream failure/);
 
-  assert.ok(killSignals.includes('SIGTERM'));
-  assert.ok(warnings.some((w) => w.data.code === 'CHILD_KILL_TIMEOUT_FORCE_TREE'));
   if (process.platform === 'win32') {
     assert.deepEqual(taskkillPids, [43210]);
+    assert.deepEqual(killSignals, []); // First operation must kill the entire tree.
   } else {
+    assert.ok(killSignals.includes('SIGTERM'));
+    assert.ok(warnings.some((w) => w.data.code === 'CHILD_KILL_TIMEOUT_FORCE_TREE'));
     assert.ok(killSignals.includes('SIGKILL'));
   }
   assert.equal(s.state, SessionState.UNCERTAIN);

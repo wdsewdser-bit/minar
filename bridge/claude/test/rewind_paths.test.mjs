@@ -75,10 +75,13 @@ test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', 
   assert.equal(initRes.capabilities.rewind_available, true);
   assert.equal(initRes.preferred_transport, 'sdk');
 
+  const seed = await session.sendTurn({ prompt: 'seed' });
+  const safe = await seed.completion;
+  sdkCalls.length = 0;
   const turn = await session.sendTurn({
     prompt: 'What was the code word?',
-    session_id: 'sess-rw-1',
-    resume_session_at: 'anchor-uuid-t1',
+    session_id: safe.session_id,
+    resume_session_at: safe.safe_rewind_anchor,
     resume_drops_turn: 'drop-turn-t2',
   });
   const summary = await turn.completion;
@@ -87,8 +90,8 @@ test('rewind_primary_path_uses_agent_sdk_resumeSessionAt_and_forwards_cli_exe', 
   assert.equal(turn.rewind_used, true);
   assert.equal(sdkCalls.length, 1);
   assert.equal(cliSpawnCalls.length, 0);
-  assert.equal(sdkCalls[0].options.resume, 'sess-rw-1');
-  assert.equal(sdkCalls[0].options.resumeSessionAt, 'anchor-uuid-t1');
+  assert.equal(sdkCalls[0].options.resume, safe.session_id);
+  assert.equal(sdkCalls[0].options.resumeSessionAt, safe.safe_rewind_anchor);
   assert.equal(sdkCalls[0].options.resumeDropsTurn, 'drop-turn-t2');
   assert.equal(sdkCalls[0].options.pathToClaudeCodeExecutable, 'C:/fake/claude.exe');
   assert.equal(summary.is_error, false);
@@ -122,18 +125,21 @@ test('rewind_fallback_path_uses_cli_resume_session_at_when_sdk_unavailable', asy
   assert.equal(initRes.preferred_transport, 'cli');
   assert.ok(emittedEvents.some((e) => e.event === 'warning' && e.data.code === 'SDK_UNAVAILABLE_OR_NO_REWIND'));
 
+  const seed = await session.sendTurn({ prompt: 'seed' });
+  const safe = await seed.completion;
+  cliCalls.length = 0;
   const turn = await session.sendTurn({
     prompt: 'What was the code word?',
-    session_id: 'sess-rw-2',
-    resume_session_at: 'anchor-uuid-t2',
+    session_id: safe.session_id,
+    resume_session_at: safe.safe_rewind_anchor,
   });
   const summary = await turn.completion;
 
   assert.equal(turn.transport, 'cli');
   assert.equal(cliCalls.length, 1);
   const args = cliCalls[0].args;
-  assert.equal(args[args.indexOf('--resume') + 1], 'sess-rw-2');
-  assert.equal(args[args.indexOf('--resume-session-at') + 1], 'anchor-uuid-t2');
+  assert.equal(args[args.indexOf('--resume') + 1], safe.session_id);
+  assert.equal(args[args.indexOf('--resume-session-at') + 1], safe.safe_rewind_anchor);
   assert.equal(summary.is_error, false);
   await session.stop();
 });

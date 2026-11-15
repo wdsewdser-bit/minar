@@ -12,8 +12,10 @@ export function createBridgeServer({
   stderr = process.stderr,
   sessionOptions = {},
   onShutdown = null,
+  flushTimeoutMs = 5000,
 } = {}) {
   const inFlightWrites = new Set();
+  const writeWaiters = new Set();
 
   const writeLine = (obj) => {
     if (stdout.writableEnded || stdout.destroyed) return Promise.resolve();
@@ -57,17 +59,28 @@ export function createBridgeServer({
     });
 
     inFlightWrites.add(p);
+    for (const notify of writeWaiters) notify();
     p.finally(() => inFlightWrites.delete(p));
     return p;
   };
 
-  async function flushStdout(timeoutMs = 5000) {
+  async function flushStdout(timeoutMs = flushTimeoutMs) {
+    const deadline = Date.now() + timeoutMs;
     while (inFlightWrites.size > 0) {
-      const done = await Promise.race([
-        Promise.allSettled([...inFlightWrites]).then(() => true),
-        new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs).unref?.()),
-      ]);
-      if (!done) break;
+      let timer;
+      let done;
+      try {
+        done = await Promise.race([
+          Promise.allSettled([...inFlightWrites]).then(() => true),
+          new Promise((resolve) => { timer = setTimeout(() => resolve(false), Math.max(0, deadline - Date.now())); }),
+        ]);
+      } finally { clearTimeout(timer); }
+      if (!done) {
+        const err = new Error('stdout flush timed out; output may be truncated');
+        err.code = 'STDOUT_FLUSH_TIMEOUT';
+        stderr.write('[claude-bridge] STDOUT_FLUSH_TIMEOUT: ' + err.message + '\n');
+        throw err;
+      }
     }
   }
 
@@ -102,7 +115,15 @@ export function createBridgeServer({
 
   async function waitForInFlight() {
     while (inFlight.size > 0) {
-      await Promise.allSettled([...inFlight]);
+      // Dispatches can await stdout callbacks. Wake on newly queued writes so EOF
+      // also enforces the flush deadline when a response is produced later.
+      let notify;
+      const writeQueued = new Promise((resolve) => { notify = resolve; });
+      writeWaiters.add(notify);
+      try {
+        if (inFlightWrites.size > 0) await flushStdout();
+        else await Promise.race([Promise.allSettled([...inFlight]), writeQueued]);
+      } finally { writeWaiters.delete(notify); }
     }
   }
 
@@ -135,7 +156,7 @@ export function createBridgeServer({
 
         case 'send_turn':
         case 'rewind': {
-          const turnHandle = await session.sendTurn(params);
+          const turnHandle = await session.sendTurn(op === 'rewind' ? { ...params, use_safe_anchor: true } : params);
           turnHandle.completion.catch(() => {});
           await sendResponse(id, {
             accepted: turnHandle.accepted,
@@ -172,10 +193,11 @@ export function createBridgeServer({
         case 'shutdown':
         case 'stop': {
           const res = await session.stop(params.reason || 'rpc_shutdown');
-          await sendResponse(id, res);
-          await flushStdout();
+          void sendResponse(id, res);
+          let exitCode = 0;
+          try { await flushStdout(); } catch { exitCode = 1; }
           cleanup();
-          if (onShutdown) onShutdown();
+          if (onShutdown) onShutdown(exitCode);
           break;
         }
 
@@ -242,14 +264,31 @@ export function createBridgeServer({
   return { session, cleanup, writeLine, waitForInFlight, flushStdout };
 }
 
+// Shared executable exit path, injectable for offline timeout regression tests.
+export async function finishBridgeOnEof(server, { exit = (code) => process.exit(code), stderr = process.stderr } = {}) {
+  let exitCode = 0;
+  try {
+    // Drain already queued writes first: an in-flight dispatch can itself be awaiting a stuck write.
+    await server.flushStdout();
+    await server.waitForInFlight();
+    await server.session.stop('stdin_eof');
+    await server.flushStdout();
+  } catch (err) {
+    exitCode = 1;
+    if (err.code !== 'STDOUT_FLUSH_TIMEOUT') stderr.write('[claude-bridge] shutdown failed: ' + err.message + '\n');
+  }
+  server.cleanup();
+  exit(exitCode);
+}
+
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
 if (isMain) {
   let exitScheduled = false;
   const server = createBridgeServer({
-    onShutdown: () => {
+    onShutdown: (exitCode) => {
       if (!exitScheduled) {
         exitScheduled = true;
-        void server.flushStdout().finally(() => process.exit(0));
+        process.exit(exitCode);
       }
     },
   });
@@ -257,10 +296,6 @@ if (isMain) {
   process.stdin.on('end', () => {
     if (exitScheduled) return;
     exitScheduled = true;
-    void (async () => {
-      await server.waitForInFlight();
-      await server.session.stop('stdin_eof');
-      await server.flushStdout();
-    })().finally(() => process.exit(0));
+    void finishBridgeOnEof(server);
   });
 }
