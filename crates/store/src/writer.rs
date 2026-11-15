@@ -1,4 +1,3 @@
-use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -634,7 +633,8 @@ impl Store {
                 )
                 .optional()?;
             if let Some(existing_key) = existing_by_id {
-                if existing_key == normalized_key {
+                let norm_existing = normalize_workspace_path_key(&existing_key)?;
+                if norm_existing == normalized_key {
                     return Ok(());
                 }
                 return Err(StoreError::InvalidArgument(format!(
@@ -643,18 +643,20 @@ impl Store {
                 )));
             }
 
-            let existing_by_key: Option<String> = tx
-                .query_row(
-                    "SELECT id FROM workspace WHERE path_key = ?1",
-                    params![normalized_key],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(existing_id) = existing_by_key {
-                return Err(StoreError::InvalidArgument(format!(
-                    "workspace path_key {} already bound to workspace {}",
-                    normalized_key, existing_id
-                )));
+            let mut ws_stmt = tx.prepare("SELECT id, path_key FROM workspace")?;
+            let mut rows = ws_stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let existing_id: String = row.get(0)?;
+                let existing_key: String = row.get(1)?;
+                if normalize_workspace_path_key(&existing_key)
+                    .map(|k| k == normalized_key)
+                    .unwrap_or(false)
+                {
+                    return Err(StoreError::InvalidArgument(format!(
+                        "workspace path_key {} already bound to workspace {}",
+                        normalized_key, existing_id
+                    )));
+                }
             }
 
             tx.execute(
@@ -984,29 +986,15 @@ impl Store {
             }
         }
         self.write_with_config(move |tx, _, _| {
-            let mut existing_rows: HashMap<String, i64> = HashMap::new();
-            {
-                let mut q = tx.prepare("SELECT message_id, rowid FROM message_search")?;
-                let rows = q.query_map([], |row| {
-                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
-                })?;
-                for r in rows {
-                    let (mid, rid) = r?;
-                    existing_rows.insert(mid, rid);
-                }
-            }
-
             let mut del_stmt =
-                tx.prepare_cached("DELETE FROM message_search WHERE rowid = ?1")?;
+                tx.prepare_cached("DELETE FROM message_search WHERE message_id = ?1")?;
             let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
 
             for entry in &entries {
-                if let Some(old_rowid) = existing_rows.get(entry.message_id.as_str()) {
-                    del_stmt.execute(params![*old_rowid])?;
-                }
+                del_stmt.execute(params![entry.message_id.as_str()])?;
                 ins_stmt.execute(params![
                     entry.message_id.as_str(),
                     entry.session_id.as_str(),
@@ -1014,7 +1002,6 @@ impl Store {
                     entry.skeletal_text,
                     entry.rationale_text,
                 ])?;
-                existing_rows.insert(entry.message_id.as_str().to_owned(), tx.last_insert_rowid());
             }
             Ok(entries.len())
         })
@@ -1124,6 +1111,7 @@ impl Store {
 
     pub fn record_file_change(&self, req: RecordFileChangeRequest) -> Result<u64, StoreError> {
         validate_file_change_params(&req)?;
+        let normalized_path_key = normalize_workspace_path_key(&req.path_key)?;
         self.write_with_config(move |tx, cfg, created| {
             let session_ws: Option<String> = tx
                 .query_row(
@@ -1233,7 +1221,7 @@ impl Store {
                     req.call_id.as_ref().map(|v| v.as_str()),
                     req.source_checkpoint_id.as_ref().map(|v| v.as_str()),
                     req.path_display,
-                    req.path_key,
+                    normalized_path_key,
                     req.operation,
                     before_exists,
                     before_blob_hash,

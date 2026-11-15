@@ -56,25 +56,6 @@ pub struct BlobRecord {
     pub created_at_ms: i64,
 }
 
-pub fn put_blob_in_tx(
-    tx: &Transaction<'_>,
-    root_dir: &Path,
-    bytes: &[u8],
-    media_type: &str,
-    now_ms: i64,
-) -> Result<BlobRef, StoreError> {
-    let mut created = Vec::new();
-    put_blob_in_tx_with_budget(
-        tx,
-        root_dir,
-        bytes,
-        media_type,
-        now_ms,
-        DiskSpaceBudget::default(),
-        &mut created,
-    )
-}
-
 pub(crate) fn put_blob_in_tx_with_budget(
     tx: &Transaction<'_>,
     root_dir: &Path,
@@ -117,10 +98,7 @@ pub(crate) fn put_blob_in_tx_with_budget(
             "file" => {
                 if let Some(rel) = relpath {
                     let path = root_dir.join(&rel);
-                    if fs::metadata(&path)
-                        .map(|m| m.is_file() && m.len() == bytes.len() as u64)
-                        .unwrap_or(false)
-                    {
+                    if is_valid_disk_blob(&path, bytes.len(), &blob_ref.blake3) {
                         return Ok(blob_ref);
                     }
                 }
@@ -153,28 +131,9 @@ pub(crate) fn put_blob_in_tx_with_budget(
         fs::create_dir_all(&blobs_dir)?;
         let final_path = root_dir.join(&relpath);
 
-        let existed_before = final_path.exists();
-        let valid_existing = if existed_before {
-            match fs::metadata(&final_path) {
-                Ok(meta) if meta.is_file() && meta.len() == bytes.len() as u64 => {
-                    match fs::read(&final_path) {
-                        Ok(disk_bytes) => {
-                            blake3::hash(&disk_bytes).to_hex().as_str() == blob_ref.blake3
-                        }
-                        Err(_) => false,
-                    }
-                }
-                _ => false,
-            }
-        } else {
-            false
-        };
-
-        if !valid_existing {
+        if !is_valid_disk_blob(&final_path, bytes.len(), &blob_ref.blake3) {
             write_atomic_blob_file(&blobs_dir, &final_path, &blob_ref.blake3, bytes)?;
-            if !existed_before {
-                created_files.push(final_path);
-            }
+            created_files.push(final_path);
         }
 
         tx.execute(
@@ -196,6 +155,19 @@ pub(crate) fn put_blob_in_tx_with_budget(
     }
 
     Ok(blob_ref)
+}
+
+fn is_valid_disk_blob(path: &Path, expected_len: usize, expected_blake3: &str) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() != expected_len as u64 {
+        return false;
+    }
+    match fs::read(path) {
+        Ok(disk_bytes) => blake3::hash(&disk_bytes).to_hex().as_str() == expected_blake3,
+        Err(_) => false,
+    }
 }
 
 pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
@@ -233,8 +205,7 @@ fn write_atomic_blob_file(
             Ok(()) => Ok(()),
             Err(err) if final_path.exists() => {
                 let _ = fs::remove_file(&tmp_path);
-                let meta = fs::metadata(final_path)?;
-                if meta.len() == bytes.len() as u64 {
+                if is_valid_disk_blob(final_path, bytes.len(), blake3_hex) {
                     Ok(())
                 } else {
                     Err(StoreError::Io(err))

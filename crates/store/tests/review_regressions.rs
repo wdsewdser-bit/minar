@@ -651,17 +651,13 @@ fn medium5_revert_plan_excludes_restored_and_includes_crossing_cut_in_single_sna
         .expect("cp1");
 
     // Simulate fc-cross completing AFTER checkpoint cut (prepared_gseq <= cut, completed_gseq > cut).
+    let b_ref = store
+        .put_blob(b"cross", "application/octet-stream")
+        .expect("put cross blob");
     store
         .write_with({
             let sess = sess.clone();
-            move |tx, root| {
-                let b_ref = harness_store::blobs::put_blob_in_tx(
-                    tx,
-                    root,
-                    b"cross",
-                    "application/octet-stream",
-                    2_100,
-                )?;
+            move |tx, _root| {
                 tx.execute("UPDATE stream SET last_seq = 3 WHERE id = ?1", params![sess.as_str()])?;
                 tx.execute(
                     "INSERT INTO event (event_id, stream_id, seq, type, event_version, at_ms, payload_json)
@@ -1093,4 +1089,234 @@ fn boundary_empty_inputs_rejected_deterministically() {
         ),
         Err(StoreError::NotFound { .. })
     ));
+}
+
+#[test]
+fn round2_workspace_case_variant_rebind_idempotent_and_file_change_path_key_normalized() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
+    let dev = DeviceId::new("dev-r2");
+    store
+        .register_device(dev, "d", "native", "tok-r2", &[DeviceScope::Read], 1_000)
+        .expect("reg");
+
+    // Seed an unnormalized legacy workspace row directly via SQL.
+    store
+        .write_with(|tx, _| {
+            tx.execute(
+                "INSERT INTO workspace (id, path_display, path_key, created_at_ms)
+                 VALUES ('ws-legacy', 'D:/LegacyProj', 'D:/LegacyProj', 100)",
+                [],
+            )?;
+            Ok(())
+        })
+        .expect("seed legacy workspace");
+
+    let ws_legacy = WorkspaceId::new("ws-legacy");
+    let variant_key = if cfg!(windows) {
+        r"d:\legacyproj\"
+    } else {
+        "D:/LegacyProj/"
+    };
+    store
+        .create_workspace(ws_legacy.clone(), "D:/LegacyProj", variant_key, 200)
+        .expect("rebind same workspace with normalized variant must be idempotent");
+
+    let ws_dup = WorkspaceId::new("ws-dup");
+    let dup_err = store
+        .create_workspace(ws_dup, "D:/LegacyProj", variant_key, 201)
+        .expect_err("different workspace id with equivalent normalized path_key must fail");
+    assert!(matches!(dup_err, StoreError::InvalidArgument(_)));
+
+    // record_file_change normalizes path_key identically.
+    let sess = SessionId::new("sess-r2");
+    store
+        .create_session(CreateSessionRequest {
+            session_id: sess.clone(),
+            workspace_id: ws_legacy.clone(),
+            title: "r2".to_owned(),
+            baseline_tier: Tier::Med,
+            backend_id: "b".to_owned(),
+            model_id: "m".to_owned(),
+            features_json: json!({}),
+            policy_json: json!({}),
+            settings_json: json!({}),
+            created_at_ms: 210,
+            event_id: EventId::new("ev-r2-sess"),
+            command: None,
+        })
+        .expect("create sess");
+
+    store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: ChangeId::new("fc-norm-key"),
+            workspace_id: ws_legacy,
+            session_id: sess,
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: r"Src\Sub\File.rs".to_owned(),
+            path_key: r"Src\Sub\File.rs/".to_owned(),
+            operation: "create".to_owned(),
+            before_bytes: None,
+            after_bytes: Some(b"hello".to_vec()),
+            unified_diff: String::new(),
+            phase: "applied".to_owned(),
+            event_id: EventId::new("ev-r2-fc"),
+            at_ms: 220,
+        })
+        .expect("record fc");
+
+    let stored_key: String = store
+        .read_with(|conn| {
+            conn.query_row(
+                "SELECT path_key FROM file_change WHERE id = 'fc-norm-key'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .expect("query path_key");
+    let expected_key = if cfg!(windows) {
+        "src/sub/file.rs"
+    } else {
+        "Src/Sub/File.rs"
+    };
+    assert_eq!(stored_key, expected_key);
+}
+
+#[test]
+fn round2_same_length_tampered_blob_repaired_and_rollback_cleans_rewritten_invalid_file() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
+    let (_d, ws, sess) = setup_base(&store);
+
+    let data = vec![0x42u8; INLINE_BLOB_THRESHOLD + 256];
+    let r1 = store
+        .put_blob(&data, "application/octet-stream")
+        .expect("put valid blob");
+    let blob_path = tmp.path().join("blobs").join(&r1.blake3);
+
+    // 1. Tamper disk file keeping exact same length.
+    let mut tampered = data.clone();
+    tampered[0] ^= 0xFF;
+    assert_eq!(tampered.len(), data.len());
+    fs::write(&blob_path, &tampered).expect("tamper same-length");
+
+    // Re-putting must verify blake3 (not just length) and repair disk file.
+    let r2 = store
+        .put_blob(&data, "application/octet-stream")
+        .expect("put must repair same-length tampered blob");
+    assert_eq!(r2, r1);
+    assert_eq!(fs::read(&blob_path).expect("read repaired"), data);
+
+    // 2. If a corrupted orphan file exists on disk (no DB record), and rewriting it is followed by tx rollback,
+    //    the rewritten file must also be cleaned up (not left behind because existed_before was true).
+    let orphan_data = vec![0x99u8; INLINE_BLOB_THRESHOLD + 512];
+    let orphan_hash = BlobRef::from_bytes(&orphan_data, "application/octet-stream").blake3;
+    let orphan_path = tmp.path().join("blobs").join(&orphan_hash);
+    fs::write(&orphan_path, vec![0x00u8; orphan_data.len()]).expect("seed same-length corrupt orphan");
+
+    let err = store
+        .record_file_change(RecordFileChangeRequest {
+            change_id: ChangeId::new("fc-corrupt-rb"),
+            workspace_id: ws,
+            session_id: sess,
+            call_id: None,
+            source_checkpoint_id: None,
+            path_display: "src/z.bin".to_owned(),
+            path_key: "src/z.bin".to_owned(),
+            operation: "delete".to_owned(),
+            before_bytes: Some(orphan_data),
+            after_bytes: None,
+            unified_diff: String::new(),
+            phase: "applied".to_owned(),
+            event_id: EventId::new("ev-session-created"), // forces rollback after blob write
+            at_ms: 2_000,
+        })
+        .expect_err("colliding event_id must fail and roll back");
+    assert!(matches!(err, StoreError::Sqlite(_)));
+    assert!(
+        !orphan_path.exists(),
+        "rewritten invalid disk file must be cleaned up on tx rollback"
+    );
+}
+
+#[test]
+fn round2_index_message_search_batch_dedups_preexisting_multi_duplicates() {
+    let tmp = TempDir::new().expect("tempdir");
+    let store = Store::open(StoreConfig::new(tmp.path())).expect("open");
+    let (_d, _w, sess) = setup_base(&store);
+
+    // Seed two duplicate rows for the same message_id directly in message_search.
+    store
+        .write_with({
+            let sess = sess.clone();
+            move |tx, _| {
+                for tag in ["legacy_dup_one", "legacy_dup_two"] {
+                    tx.execute(
+                        "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
+                         VALUES ('msg-multi-dup', ?1, 2, ?2, 'old_rationale')",
+                        params![sess.as_str(), tag],
+                    )?;
+                }
+                Ok(())
+            }
+        })
+        .expect("seed duplicate fts rows");
+
+    let pre_count: i64 = store
+        .read_with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .expect("pre count");
+    assert_eq!(pre_count, 2);
+
+    store
+        .index_message_search_batch(vec![MessageSearchEntry {
+            message_id: MessageId::new("msg-multi-dup"),
+            session_id: sess.clone(),
+            seq: 2,
+            skeletal_text: "clean_rebuilt_token".to_owned(),
+            rationale_text: "new_rationale".to_owned(),
+        }])
+        .expect("rebuild message_search");
+
+    let post_count: i64 = store
+        .read_with(|conn| {
+            conn.query_row(
+                "SELECT COUNT(*) FROM message_search WHERE message_id = 'msg-multi-dup'",
+                [],
+                |r| r.get(0),
+            )
+            .map_err(StoreError::from)
+        })
+        .expect("post count");
+    assert_eq!(post_count, 1);
+
+    let hits = store
+        .search_messages(&SearchMessagesQuery {
+            session_id: Some(sess.clone()),
+            query: "clean_rebuilt_token".to_owned(),
+            from_seq: None,
+            to_seq: None,
+            limit: 10,
+        })
+        .expect("search rebuilt");
+    assert_eq!(hits.len(), 1);
+
+    let old_hits = store
+        .search_messages(&SearchMessagesQuery {
+            session_id: Some(sess),
+            query: "legacy_dup_one".to_owned(),
+            from_seq: None,
+            to_seq: None,
+            limit: 10,
+        })
+        .expect("search old");
+    assert!(old_hits.is_empty());
 }
