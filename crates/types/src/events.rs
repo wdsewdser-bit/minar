@@ -1,0 +1,754 @@
+//! 内容寻址 BlobRef、消息/块模型、持久事件信封与瞬时通知（SPEC 1.4, 1.5, 3.1）。
+//! Content-addressed BlobRef, message/block model, persistent events, and ephemeral notifications.
+
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::backend::ControlLevel;
+use crate::features::HarnessFeatures;
+use crate::ids::{
+    ArtifactId, CallId, ChangeId, ChapterId, CheckpointId, DaemonId, DeviceId, EpochId, EventId,
+    GateId, InputId, JobId, MessageId, NoteId, OperationId, PermissionId, PolicyId, ProviderId,
+    QuotaBucketId, RuleId, RunId, ServerInstanceId, SessionId, StepId, StreamId, UsageId,
+    WorkspaceId,
+};
+use crate::tiers::{OverrideDuration, ThinkingLevel, Tier};
+
+/// 全局统一 BLAKE3 内容寻址引用（SPEC 3.1）/ Unified BLAKE3 content-addressed blob reference.
+#[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct BlobRef {
+    /// 64 位小写 BLAKE3 十六进制全哈希（对应 blobs/<blake3>）/ 64-char hex BLAKE3 digest.
+    pub blake3: String,
+    /// 严格等于 blake3[0..8]，用于 h.read / h.edit expected_rev / Strictly blake3[0..8].
+    pub rev_short: String,
+    /// 原始字节长度 / Original byte length.
+    pub bytes: u64,
+    /// 媒体类型 / MIME media type.
+    pub media_type: String,
+}
+
+impl BlobRef {
+    /// 从原始字节与媒体类型计算 BLAKE3 BlobRef / Compute a BLAKE3 BlobRef from raw bytes.
+    pub fn from_bytes(bytes: &[u8], media_type: impl Into<String>) -> Self {
+        let hash = blake3::hash(bytes).to_hex().to_string();
+        let rev_short = hash[..8].to_owned();
+        Self {
+            blake3: hash,
+            rev_short,
+            bytes: bytes.len() as u64,
+            media_type: media_type.into(),
+        }
+    }
+}
+
+/// 正文内联 <note> 提取结构（SPEC 3.1）/ Extracted inline <note> record.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NoteTag {
+    /// "decision" | "progress" | "constraint" | "reasoning"
+    pub kind: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub task_key: Option<String>,
+    /// "todo" | "active" | "done" | "blocked" | "revoked"
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub status: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_seq: Option<u64>,
+    pub content: String,
+}
+
+/// 前置预取器读取的源码切片（SPEC 3.1）/ Verbatim source slice prefetched before turn.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchedSlice {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub rev_short: String,
+    pub verbatim_lines: String,
+    pub reason: String,
+}
+
+/// 消息角色 / Conversation message role.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Role {
+    System,
+    User,
+    Assistant,
+    Tool,
+}
+
+/// 结构化消息内容块 / Structured message content block.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum Block {
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        signature: Option<String>,
+    },
+    ToolUse {
+        call_id: CallId,
+        name: String,
+        input: Value,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+    },
+    ToolResult {
+        call_id: CallId,
+        content: String,
+        is_error: bool,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        artifact_ref: Option<BlobRef>,
+    },
+    Image {
+        blob: BlobRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        alt_text: Option<String>,
+    },
+    PrefetchedContext {
+        slices: Vec<PrefetchedSlice>,
+    },
+    SystemSquash {
+        summary: String,
+        squashed_through_seq: u64,
+    },
+}
+
+/// 消息来源溯源 / Message provenance metadata.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum Provenance {
+    User {
+        device_id: DeviceId,
+    },
+    Model {
+        provider_id: ProviderId,
+        model_id: String,
+        tier: Tier,
+    },
+    CoreSynthetic,
+    Subagent {
+        job_id: JobId,
+    },
+}
+
+/// 后端原生不透明记录项（用于订阅桥接断点恢复）/ Opaque backend-native item.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct NativeItem {
+    pub backend: String,
+    pub kind: String,
+    pub payload: Value,
+}
+
+/// 完整消息实体（SPEC 3.1）/ Full persistent message record (SPEC 3.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct Message {
+    pub id: MessageId,
+    pub seq: u64,
+    pub role: Role,
+    pub blocks: Vec<Block>,
+    pub extracted_notes: Vec<NoteTag>,
+    pub skeletal_summary: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_bytes_ref: Option<BlobRef>,
+    pub source: Provenance,
+    pub is_pinned: bool,
+    pub complete: bool,
+    pub native_items: Vec<NativeItem>,
+}
+
+/// 持久事件公共信封（SPEC 1.4）/ Persistent event notification envelope (SPEC 1.4).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct EventEnvelope {
+    pub event_id: EventId,
+    pub stream_id: StreamId,
+    /// 流内单调递增序号（十进制字符串）/ Per-stream sequence as decimal string.
+    pub seq: String,
+    /// 全局单调递增序号（十进制字符串）/ Global sequence as decimal string.
+    pub gseq: String,
+    pub event_version: u32,
+    pub at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<RunId>,
+    #[serde(flatten)]
+    pub event: PersistentEvent,
+}
+
+/// 全部 35 种持久事件类型名 / All 35 persistent event type names from SPEC 1.4.
+pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
+    "session.created",
+    "session.changed",
+    "effort.changed",
+    "context.activated",
+    "input.enqueued",
+    "prefetch.completed",
+    "input.delivered",
+    "input.cancelled",
+    "run.started",
+    "run.finished",
+    "step.started",
+    "step.finished",
+    "message.started",
+    "message.finalized",
+    "message.checkpoint",
+    "note.recorded",
+    "pin.changed",
+    "chapter.sealed",
+    "tool.state",
+    "preflight.checked",
+    "daemon.changed",
+    "job.changed",
+    "permission.requested",
+    "permission.resolved",
+    "file.change",
+    "checkpoint.sealed",
+    "artifact.updated",
+    "request.prepared",
+    "usage.recorded",
+    "quota.updated",
+    "config.changed",
+    "device.changed",
+    "catalog.changed",
+    "server.recovered",
+    "error.recorded",
+];
+
+/// 上下文纪元激活原因 / Reason for activating a new context epoch.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ContextActivationReason {
+    Initial,
+    RewindSquash,
+    SkeletalHandoff,
+    Revert,
+    ProviderSwitch,
+    FeatureChange,
+}
+
+/// 预取执行结果动作 / Prefetch completion action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PrefetchAction {
+    Pass,
+    Prefetch,
+    Timeout,
+    Disabled,
+}
+
+/// 输入投递方式 / Input delivery mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InputDeliveryMode {
+    Queue,
+    Steer,
+}
+
+/// 输入生效时机 / When delivered input takes effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EffectiveAt {
+    NextStep,
+    NextTurn,
+}
+
+/// 运行结束状态 / Run terminal status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStatus {
+    Succeeded,
+    Failed,
+    Cancelled,
+    Uncertain,
+}
+
+/// 笔记来源 / Source of a recorded ledger note.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum NoteSource {
+    InlineNote,
+    UserRpc,
+}
+
+/// Pin 目标类型 / Target kind for Pin toggling.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinTargetKind {
+    Message,
+    FileSlice,
+    Note,
+}
+
+/// Tier 2 编译预检状态 / Tier-2 compiler/typecheck preflight status.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PreflightCompileStatus {
+    Passed,
+    Failed,
+    Skipped,
+}
+
+/// 守护进程状态 / Managed daemon state.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DaemonState {
+    Running,
+    Stopped,
+    Failed,
+}
+
+/// 文件变更阶段 / File journal phase.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileChangePhase {
+    Prepared,
+    Applied,
+    Uncertain,
+    Restored,
+}
+
+/// 请求可见性 / Request visibility level.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RequestVisibility {
+    Wire,
+    Logical,
+}
+
+/// 设备变更动作 / Device lifecycle action.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum DeviceAction {
+    Paired,
+    Revoked,
+    ScopeChanged,
+}
+
+/// 预取切片引用（用于 prefetch.completed 事件）/ Slice reference in prefetch.completed.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchSliceRef {
+    pub path: String,
+    pub start_line: u32,
+    pub end_line: u32,
+    pub rev_short: String,
+}
+
+/// 配额窗口观察值 / Observed quota window entry.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub id: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub used_percent: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reset_at_ms: Option<i64>,
+    pub source: String,
+    pub observed_at_ms: i64,
+}
+
+/// 持久事件载荷（对应 SPEC 1.4 表全部 35 种事件）/ Persistent event payload variants.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum PersistentEvent {
+    #[serde(rename = "session.created")]
+    SessionCreated {
+        session_id: SessionId,
+        workspace_id: WorkspaceId,
+        title: String,
+        baseline_tier: Tier,
+        active_tier: Tier,
+        backend: String,
+        model: String,
+        thinking: ThinkingLevel,
+        features: HarnessFeatures,
+        policy_id: PolicyId,
+    },
+    #[serde(rename = "session.changed")]
+    SessionChanged {
+        session_id: SessionId,
+        patch: Value,
+        revision_reason: String,
+    },
+    #[serde(rename = "effort.changed")]
+    EffortChanged {
+        session_id: SessionId,
+        previous_tier: Tier,
+        active_tier: Tier,
+        active_model: String,
+        active_thinking: ThinkingLevel,
+        duration: OverrideDuration,
+        reason: String,
+        auto_reverted: bool,
+    },
+    #[serde(rename = "context.activated")]
+    ContextActivated {
+        epoch_id: EpochId,
+        reason: ContextActivationReason,
+        context_spec_ref: BlobRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous_epoch_id: Option<EpochId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tokens_freed: Option<u64>,
+    },
+    #[serde(rename = "input.enqueued")]
+    InputEnqueued {
+        input_id: InputId,
+        content_ref: BlobRef,
+        requested_delivery: InputDeliveryMode,
+        device_id: DeviceId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        budget_ref: Option<BlobRef>,
+    },
+    #[serde(rename = "prefetch.completed")]
+    PrefetchCompleted {
+        input_id: InputId,
+        action: PrefetchAction,
+        slices: Vec<PrefetchSliceRef>,
+        duration_ms: u64,
+        tier: Tier,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+    },
+    #[serde(rename = "input.delivered")]
+    InputDelivered {
+        input_id: InputId,
+        run_id: RunId,
+        effective_at: EffectiveAt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_ack_ref: Option<String>,
+    },
+    #[serde(rename = "input.cancelled")]
+    InputCancelled {
+        input_id: InputId,
+        reason: String,
+    },
+    #[serde(rename = "run.started")]
+    RunStarted {
+        run_id: RunId,
+        input_ids: Vec<InputId>,
+        epoch_id: EpochId,
+        tier: Tier,
+        backend: String,
+        model: String,
+        thinking: ThinkingLevel,
+        budget_ref: BlobRef,
+        authorization_ref: String,
+    },
+    #[serde(rename = "run.finished")]
+    RunFinished {
+        run_id: RunId,
+        status: RunStatus,
+        reason: String,
+        pending_input_ids: Vec<InputId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reverted_to_baseline_tier: Option<String>,
+    },
+    #[serde(rename = "step.started")]
+    StepStarted {
+        run_id: RunId,
+        step_id: StepId,
+        settings: Value,
+        control_level: ControlLevel,
+    },
+    #[serde(rename = "step.finished")]
+    StepFinished {
+        run_id: RunId,
+        step_id: StepId,
+        finish_reason: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        native_finish_reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        gate_id: Option<GateId>,
+    },
+    #[serde(rename = "message.started")]
+    MessageStarted {
+        message_id: MessageId,
+        run_id: RunId,
+        role: Role,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<StepId>,
+    },
+    #[serde(rename = "message.finalized")]
+    MessageFinalized {
+        message_id: MessageId,
+        role: Role,
+        content_ref: BlobRef,
+        extracted_notes: Vec<NoteId>,
+        finish: String,
+        complete: bool,
+    },
+    #[serde(rename = "message.checkpoint")]
+    MessageCheckpoint {
+        message_id: MessageId,
+        rev: u64,
+        unfinished_ref: BlobRef,
+    },
+    #[serde(rename = "note.recorded")]
+    NoteRecorded {
+        note_id: NoteId,
+        session_id: SessionId,
+        kind: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        task_key: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        status: Option<String>,
+        content: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_seq: Option<u64>,
+        is_pinned: bool,
+        source: NoteSource,
+    },
+    #[serde(rename = "pin.changed")]
+    PinChanged {
+        session_id: SessionId,
+        target_kind: PinTargetKind,
+        target_id: String,
+        pinned: bool,
+    },
+    #[serde(rename = "chapter.sealed")]
+    ChapterSealed {
+        chapter_id: ChapterId,
+        session_id: SessionId,
+        start_seq: u64,
+        end_seq: u64,
+        title: String,
+        token_count: u64,
+        card_ref: BlobRef,
+    },
+    #[serde(rename = "tool.state")]
+    ToolState {
+        call_id: CallId,
+        run_id: RunId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        previous: Option<String>,
+        state: String,
+        name: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rationale: Option<String>,
+        squash_requested: bool,
+        args_ref: BlobRef,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        result_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Value>,
+        effect_class: String,
+    },
+    #[serde(rename = "preflight.checked")]
+    PreflightChecked {
+        call_id: CallId,
+        workspace_id: WorkspaceId,
+        tier1_syntax_passed: bool,
+        tier2_compile_status: PreflightCompileStatus,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        diagnostics_summary: Option<String>,
+        duration_ms: u64,
+    },
+    #[serde(rename = "daemon.changed")]
+    DaemonChanged {
+        workspace_id: WorkspaceId,
+        daemon_id: DaemonId,
+        state: DaemonState,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        pid: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        port: Option<u16>,
+        cmd: String,
+    },
+    #[serde(rename = "job.changed")]
+    JobChanged {
+        job_id: JobId,
+        kind: String,
+        state: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<CallId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        preset: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        tier: Option<Tier>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        model_id: Option<String>,
+        output_refs: Vec<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        error: Option<Value>,
+    },
+    #[serde(rename = "permission.requested")]
+    PermissionRequested {
+        permission_id: PermissionId,
+        call_id: CallId,
+        action: String,
+        resources: Vec<String>,
+        rule_matches: Vec<RuleId>,
+        expires_at_ms: i64,
+    },
+    #[serde(rename = "permission.resolved")]
+    PermissionResolved {
+        permission_id: PermissionId,
+        decision: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        by_device_id: Option<DeviceId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        rule_id: Option<RuleId>,
+        reason: String,
+    },
+    #[serde(rename = "file.change")]
+    FileChange {
+        change_id: ChangeId,
+        workspace_id: WorkspaceId,
+        path_key: String,
+        phase: FileChangePhase,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        before_blake3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        after_blake3: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        unified_diff_ref: Option<BlobRef>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<CallId>,
+    },
+    #[serde(rename = "checkpoint.sealed")]
+    CheckpointSealed {
+        checkpoint_id: CheckpointId,
+        through_seq: u64,
+        context_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        backend_checkpoint_ref: Option<String>,
+        file_change_cut: String,
+        is_tx_start: bool,
+    },
+    #[serde(rename = "artifact.updated")]
+    ArtifactUpdated {
+        artifact_id: ArtifactId,
+        kind: String,
+        version: u64,
+        body_ref: BlobRef,
+        hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        basis_checkpoint_id: Option<CheckpointId>,
+    },
+    #[serde(rename = "request.prepared")]
+    RequestPrepared {
+        run_id: RunId,
+        step_id: StepId,
+        artifact_ref: BlobRef,
+        logical_context_hash: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        wire_hash: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        prefix_change: Option<String>,
+        visibility: RequestVisibility,
+    },
+    #[serde(rename = "usage.recorded")]
+    UsageRecorded {
+        usage_id: UsageId,
+        run_id: RunId,
+        request_key: String,
+        quota_bucket_id: QuotaBucketId,
+        normalized: Value,
+        source: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        estimate_policy_id: Option<PolicyId>,
+    },
+    #[serde(rename = "quota.updated")]
+    QuotaUpdated {
+        quota_bucket_id: QuotaBucketId,
+        provider_id: ProviderId,
+        label: String,
+        windows: Vec<QuotaWindow>,
+        unknown_fields: Value,
+    },
+    #[serde(rename = "config.changed")]
+    ConfigChanged {
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        id: Option<String>,
+        revision: u64,
+        changed_keys: Vec<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        template_hashes: Option<Value>,
+    },
+    #[serde(rename = "device.changed")]
+    DeviceChanged {
+        device_id: DeviceId,
+        action: DeviceAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        scopes: Option<Vec<String>>,
+    },
+    #[serde(rename = "catalog.changed")]
+    CatalogChanged {
+        session_id: SessionId,
+        summary_patch: Value,
+    },
+    #[serde(rename = "server.recovered")]
+    ServerRecovered {
+        server_instance_id: ServerInstanceId,
+        interrupted_run_ids: Vec<RunId>,
+        uncertain_job_ids: Vec<JobId>,
+    },
+    #[serde(rename = "error.recorded")]
+    ErrorRecorded {
+        code: String,
+        scope: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        session_id: Option<SessionId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        run_id: Option<RunId>,
+        message_key: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        detail_ref: Option<BlobRef>,
+        retryable: bool,
+    },
+}
+
+/// 非持久瞬时通知（SPEC 1.5）/ Non-persistent ephemeral notifications (SPEC 1.5).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(tag = "type", content = "data")]
+pub enum EphemeralNotification {
+    #[serde(rename = "stream.delta")]
+    StreamDelta {
+        session_id: SessionId,
+        run_id: RunId,
+        message_id: MessageId,
+        rev: u64,
+        channel: String,
+        delta: String,
+    },
+    #[serde(rename = "stream.snapshot")]
+    StreamSnapshot {
+        session_id: SessionId,
+        message_id: MessageId,
+        rev: u64,
+        blocks: Vec<Block>,
+    },
+    #[serde(rename = "job.progress")]
+    JobProgress {
+        job_id: JobId,
+        percent: Option<u8>,
+        tail: String,
+    },
+    #[serde(rename = "subscription.snapshot")]
+    SubscriptionSnapshot {
+        subscription_key: String,
+        cut_gseq: String,
+        sessions: Vec<Value>,
+    },
+    #[serde(rename = "subscription.synced")]
+    SubscriptionSynced {
+        subscription_key: String,
+        cut_gseq: String,
+    },
+    #[serde(rename = "subscription.watermark")]
+    SubscriptionWatermark {
+        subscription_key: String,
+        gseq: String,
+    },
+    #[serde(rename = "server.warning")]
+    ServerWarning {
+        code: String,
+        message: String,
+    },
+}

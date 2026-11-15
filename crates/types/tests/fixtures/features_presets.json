@@ -1,0 +1,35 @@
+{
+  "ultra_saver": {
+    "enable_prefetch": true,
+    "enable_rationale": true,
+    "enable_rewind_squash": true,
+    "enable_silent_preflight": true,
+    "enable_skeletal_handoff": true,
+    "enable_inline_notes": true,
+    "enable_anti_slump": true,
+    "enable_bash_compress": true,
+    "tool_surface_mode": "compact_2"
+  },
+  "balanced": {
+    "enable_prefetch": false,
+    "enable_rationale": false,
+    "enable_rewind_squash": true,
+    "enable_silent_preflight": true,
+    "enable_skeletal_handoff": true,
+    "enable_inline_notes": true,
+    "enable_anti_slump": true,
+    "enable_bash_compress": true,
+    "tool_surface_mode": "classic_tools"
+  },
+  "vanilla_classic": {
+    "enable_prefetch": false,
+    "enable_rationale": false,
+    "enable_rewind_squash": false,
+    "enable_silent_preflight": false,
+    "enable_skeletal_handoff": false,
+    "enable_inline_notes": false,
+    "enable_anti_slump": false,
+    "enable_bash_compress": false,
+    "tool_surface_mode": "classic_tools"
+  }
+}

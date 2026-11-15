@@ -1,0 +1,57 @@
+{
+  "mode": "compact_2",
+  "tools": [
+    {
+      "name": "run_code",
+      "description": "Execute batched JavaScript inside a per-call vm.Context sandbox with globalThis.h host helpers.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "code": {
+            "type": "string",
+            "description": "Async JavaScript body using await h.* host primitives."
+          },
+          "rationale": {
+            "type": "string",
+            "description": "50-150 char reasoning summary (core judgment, ruled-out dead ends, next step). Required when enable_rationale is true."
+          },
+          "squash_transaction": {
+            "type": "boolean",
+            "description": "Explicitly request transaction rewind-squash at Idle boundary."
+          }
+        },
+        "required": ["code"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "effort",
+      "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tier": {
+            "type": "string",
+            "enum": ["low", "med", "high", "xhigh"]
+          },
+          "model": {
+            "type": "string"
+          },
+          "thinking": {
+            "type": "string",
+            "enum": ["off", "low", "medium", "high", "xhigh"]
+          },
+          "duration": {
+            "type": "string",
+            "enum": ["once", "turn", "pinned"]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": ["reason"],
+        "additionalProperties": false
+      }
+    }
+  ]
+}

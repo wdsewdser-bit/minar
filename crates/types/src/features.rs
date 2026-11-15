@@ -1,0 +1,487 @@
+//! 特性模块化开关、预设、上下文上限阈值与双工具面 Schema（SPEC 3.1 & 5.1）。
+//! Feature flags, presets, context limits/thresholds, and dual tool surface schemas (SPEC 3.1 & 5.1).
+
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use thiserror::Error;
+
+/// 顶层工具面模式（默认 compact_2 极限省额）/ Top-level tool surface mode.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ToolSurfaceMode {
+    /// 顶层仅暴露 run_code + effort（默认极限省额）/ Expose only run_code + effort.
+    #[serde(rename = "compact_2")]
+    Compact2,
+    /// 顶层展开 read/edit/write/grep/bash/subagent/effort/history / Classic 8-tool surface.
+    ClassicTools,
+}
+
+/// 特性开关组合预设（对应 RPC features.get / features.set）/ Feature flag preset names.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FeaturePreset {
+    /// 极限省额模式（全部优化开启 + compact_2）/ Maximum token-saving preset.
+    UltraSaver,
+    /// 均衡模式（保留后台折叠与安全护栏，关闭强门禁与前置预取，classic_tools）/ Balanced preset.
+    Balanced,
+    /// 原生经典模式（全部优化关闭 + classic_tools）/ Vanilla classic client parity preset.
+    VanillaClassic,
+}
+
+/// 全功能模块化开关（支持预设一键切换或独立开关）/ Modular feature flags.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessFeatures {
+    /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
+    pub enable_prefetch: bool,
+    /// 强制 rationale 思考结晶并剥离旧 thinking / Mandatory rationale + thinking stripping.
+    pub enable_rationale: bool,
+    /// 微事务检查点闪回折叠 / Checkpoint-based Rewind-Squash compaction.
+    pub enable_rewind_squash: bool,
+    /// 批次级双层静默语法预检 / Batch two-tier silent preflight gate.
+    pub enable_silent_preflight: bool,
+    /// 15k 抽骨换窗与三级章节塔 / 15k skeletal handoff and 3-level chapter tower.
+    pub enable_skeletal_handoff: bool,
+    /// 正文 <note> 流式顺手记 / Code-fence-aware inline <note> extraction.
+    pub enable_inline_notes: bool,
+    /// low 档连续报错自动提档熔断 / Anti-slump auto-escalation from low to med.
+    pub enable_anti_slump: bool,
+    /// bash exit 0 日志静默折叠 / Silent folding of clean bash exit-0 output.
+    pub enable_bash_compress: bool,
+    /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
+    pub tool_surface_mode: ToolSurfaceMode,
+}
+
+impl HarnessFeatures {
+    /// 预设一：极限省额（全部优化开启 + compact_2）/ Preset: ultra_saver.
+    pub fn ultra_saver() -> Self {
+        Self {
+            enable_prefetch: true,
+            enable_rationale: true,
+            enable_rewind_squash: true,
+            enable_silent_preflight: true,
+            enable_skeletal_handoff: true,
+            enable_inline_notes: true,
+            enable_anti_slump: true,
+            enable_bash_compress: true,
+            tool_surface_mode: ToolSurfaceMode::Compact2,
+        }
+    }
+
+    /// 预设二：均衡模式（开启核心自动压缩与安全护栏，关闭强约束与额外预取）/ Preset: balanced.
+    pub fn balanced() -> Self {
+        Self {
+            enable_prefetch: false,
+            enable_rationale: false,
+            enable_rewind_squash: true,
+            enable_silent_preflight: true,
+            enable_skeletal_handoff: true,
+            enable_inline_notes: true,
+            enable_anti_slump: true,
+            enable_bash_compress: true,
+            tool_surface_mode: ToolSurfaceMode::ClassicTools,
+        }
+    }
+
+    /// 预设三：原生经典（全部优化关闭 + classic_tools）/ Preset: vanilla_classic.
+    pub fn vanilla_classic() -> Self {
+        Self {
+            enable_prefetch: false,
+            enable_rationale: false,
+            enable_rewind_squash: false,
+            enable_silent_preflight: false,
+            enable_skeletal_handoff: false,
+            enable_inline_notes: false,
+            enable_anti_slump: false,
+            enable_bash_compress: false,
+            tool_surface_mode: ToolSurfaceMode::ClassicTools,
+        }
+    }
+
+    /// 按预设枚举构造 / Construct from a FeaturePreset.
+    pub fn from_preset(preset: FeaturePreset) -> Self {
+        match preset {
+            FeaturePreset::UltraSaver => Self::ultra_saver(),
+            FeaturePreset::Balanced => Self::balanced(),
+            FeaturePreset::VanillaClassic => Self::vanilla_classic(),
+        }
+    }
+
+    /// 若与已知预设完全一致则返回对应预设名 / Match against known presets if exact.
+    pub fn matching_preset(&self) -> Option<FeaturePreset> {
+        if *self == Self::ultra_saver() {
+            Some(FeaturePreset::UltraSaver)
+        } else if *self == Self::balanced() {
+            Some(FeaturePreset::Balanced)
+        } else if *self == Self::vanilla_classic() {
+            Some(FeaturePreset::VanillaClassic)
+        } else {
+            None
+        }
+    }
+
+    /// 应用部分开关补丁 / Apply a partial feature patch.
+    pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
+        if let Some(v) = patch.enable_prefetch {
+            self.enable_prefetch = v;
+        }
+        if let Some(v) = patch.enable_rationale {
+            self.enable_rationale = v;
+        }
+        if let Some(v) = patch.enable_rewind_squash {
+            self.enable_rewind_squash = v;
+        }
+        if let Some(v) = patch.enable_silent_preflight {
+            self.enable_silent_preflight = v;
+        }
+        if let Some(v) = patch.enable_skeletal_handoff {
+            self.enable_skeletal_handoff = v;
+        }
+        if let Some(v) = patch.enable_inline_notes {
+            self.enable_inline_notes = v;
+        }
+        if let Some(v) = patch.enable_anti_slump {
+            self.enable_anti_slump = v;
+        }
+        if let Some(v) = patch.enable_bash_compress {
+            self.enable_bash_compress = v;
+        }
+        if let Some(v) = patch.tool_surface_mode {
+            self.tool_surface_mode = v;
+        }
+    }
+}
+
+impl Default for HarnessFeatures {
+    fn default() -> Self {
+        Self::ultra_saver()
+    }
+}
+
+/// 特性开关部分补丁（对应 features.set / session.update）/ Partial feature flags patch.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HarnessFeaturesPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_prefetch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_rationale: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_rewind_squash: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_silent_preflight: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_skeletal_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_inline_notes: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_anti_slump: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_bash_compress: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tool_surface_mode: Option<ToolSurfaceMode>,
+}
+
+/// 换窗安全预留 Token 数 / Reserved token headroom for skeletal handoff execution.
+pub const HANDOFF_RESERVE_TOKENS: u64 = 20_000;
+
+/// 上下文换窗比例阈值（相对有效上限）/ Relative context handoff thresholds.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextThresholds {
+    /// 默认 0.50：Idle 边界提示“可以换窗” / Hint threshold (default 0.50).
+    pub hint: f32,
+    /// 默认 0.75：每个 Idle 边界提示并要求下一断点换窗 / Urge threshold (default 0.75).
+    pub urge: f32,
+    /// 默认 0.90：下一个 Idle 边界强制换窗 / Force threshold (default 0.90).
+    pub force: f32,
+}
+
+impl Default for ContextThresholds {
+    fn default() -> Self {
+        Self {
+            hint: 0.50,
+            urge: 0.75,
+            force: 0.90,
+        }
+    }
+}
+
+/// 上下文上限与换窗阈值配置（SPEC 3.1）/ Context limits and handoff ratios (SPEC 3.1).
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextLimits {
+    /// 全局软上限 Token 数，默认 256_000 / Configured context ceiling (default 256_000).
+    pub limit_tokens: u64,
+    /// hint / urge / force 三级比例阈值 / Three-stage handoff thresholds.
+    pub thresholds: ContextThresholds,
+    /// 默认 0.25：闲置超过缓存 TTL 且用量超该比例时换窗 / Cache-expiry handoff ratio.
+    pub cache_expiry_handoff_ratio: f32,
+    /// 默认 0.10：agy-bridge 微窗口重建阈值 / agy-bridge micro-window rebuild ratio.
+    pub agy_micro_window_ratio: f32,
+}
+
+impl Default for ContextLimits {
+    fn default() -> Self {
+        Self {
+            limit_tokens: 256_000,
+            thresholds: ContextThresholds::default(),
+            cache_expiry_handoff_ratio: 0.25,
+            agy_micro_window_ratio: 0.10,
+        }
+    }
+}
+
+/// ContextLimits 校验错误 / Validation error for ContextLimits.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Error)]
+#[error("invalid context limits: {reason}")]
+pub struct ContextLimitsError {
+    pub reason: String,
+}
+
+impl ContextLimits {
+    /// 校验阈值与比例合法性：要求 0 < hint < urge < force < 1 且各比例在 (0, 1)。
+    /// Validate thresholds (0 < hint < urge < force < 1) and ratios in (0, 1).
+    pub fn validate(&self) -> Result<(), ContextLimitsError> {
+        if self.limit_tokens == 0 {
+            return Err(ContextLimitsError {
+                reason: "limit_tokens must be greater than 0".into(),
+            });
+        }
+
+        let ContextThresholds { hint, urge, force } = self.thresholds;
+        if !(hint.is_finite() && urge.is_finite() && force.is_finite()) {
+            return Err(ContextLimitsError {
+                reason: "thresholds must be finite floats".into(),
+            });
+        }
+        if !(0.0 < hint && hint < urge && urge < force && force < 1.0) {
+            return Err(ContextLimitsError {
+                reason: "thresholds must satisfy 0 < hint < urge < force < 1".into(),
+            });
+        }
+
+        let r1 = self.cache_expiry_handoff_ratio;
+        if !r1.is_finite() || !(0.0 < r1 && r1 < 1.0) {
+            return Err(ContextLimitsError {
+                reason: "cache_expiry_handoff_ratio must be in (0, 1)".into(),
+            });
+        }
+
+        let r2 = self.agy_micro_window_ratio;
+        if !r2.is_finite() || !(0.0 < r2 && r2 < 1.0) {
+            return Err(ContextLimitsError {
+                reason: "agy_micro_window_ratio must be in (0, 1)".into(),
+            });
+        }
+
+        Ok(())
+    }
+
+    /// 计算模型有效上下文上限：min(limit_tokens, model_window - max_output_reserve - 20_000)。
+    /// Compute effective limit using saturating subtraction to prevent underflow.
+    pub fn effective_limit(&self, model_window: u64, max_output_reserve: u64) -> u64 {
+        let window_budget = model_window
+            .saturating_sub(max_output_reserve)
+            .saturating_sub(HANDOFF_RESERVE_TOKENS);
+        self.limit_tokens.min(window_budget)
+    }
+}
+
+fn effort_tool_schema() -> Value {
+    json!({
+        "name": "effort",
+        "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "tier": {
+                    "type": "string",
+                    "enum": ["low", "med", "high", "xhigh"]
+                },
+                "model": {
+                    "type": "string"
+                },
+                "thinking": {
+                    "type": "string",
+                    "enum": ["off", "low", "medium", "high", "xhigh"]
+                },
+                "duration": {
+                    "type": "string",
+                    "enum": ["once", "turn", "pinned"]
+                },
+                "reason": {
+                    "type": "string"
+                }
+            },
+            "required": ["reason"],
+            "additionalProperties": false
+        }
+    })
+}
+
+/// 根据工具面模式生成顶层工具清单 Schema（SPEC 5.1）。
+/// Build the top-level tool surface schema for the selected ToolSurfaceMode (SPEC 5.1).
+pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
+    match mode {
+        ToolSurfaceMode::Compact2 => json!({
+            "mode": "compact_2",
+            "tools": [
+                {
+                    "name": "run_code",
+                    "description": "Execute batched JavaScript inside a per-call vm.Context sandbox with globalThis.h host helpers.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "code": {
+                                "type": "string",
+                                "description": "Async JavaScript body using await h.* host primitives."
+                            },
+                            "rationale": {
+                                "type": "string",
+                                "description": "50-150 char reasoning summary (core judgment, ruled-out dead ends, next step). Required when enable_rationale is true."
+                            },
+                            "squash_transaction": {
+                                "type": "boolean",
+                                "description": "Explicitly request transaction rewind-squash at Idle boundary."
+                            }
+                        },
+                        "required": ["code"],
+                        "additionalProperties": false
+                    }
+                },
+                effort_tool_schema()
+            ]
+        }),
+        ToolSurfaceMode::ClassicTools => json!({
+            "mode": "classic_tools",
+            "tools": [
+                {
+                    "name": "read",
+                    "description": "Read file lines or symbol outline with BLAKE3 short revision.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "start": { "type": "integer", "minimum": 1 },
+                            "end": { "type": "integer", "minimum": 1 },
+                            "outline_only": { "type": "boolean" }
+                        },
+                        "required": ["path"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "edit",
+                    "description": "Apply line-anchored edits guarded by expected_rev (BLAKE3[0..8]).",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "edits": {
+                                "type": "array",
+                                "items": {
+                                    "type": "object",
+                                    "properties": {
+                                        "start": { "type": "integer", "minimum": 1 },
+                                        "end": { "type": "integer", "minimum": 1 },
+                                        "old_anchor": { "type": "string" },
+                                        "new_text": { "type": "string" }
+                                    },
+                                    "required": ["start", "end", "old_anchor", "new_text"],
+                                    "additionalProperties": false
+                                }
+                            },
+                            "expected_rev": { "type": "string" }
+                        },
+                        "required": ["path", "edits", "expected_rev"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "write",
+                    "description": "Write file contents with optional expected_rev CAS guard.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "path": { "type": "string" },
+                            "content": { "type": "string" },
+                            "expected_rev": { "type": "string" },
+                            "force": { "type": "boolean" }
+                        },
+                        "required": ["path", "content"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "grep",
+                    "description": "Search workspace files with regex pattern and optional glob filter.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "pattern": { "type": "string" },
+                            "path": { "type": "string" },
+                            "glob": { "type": "string" },
+                            "context_lines": { "type": "integer", "minimum": 0 },
+                            "max_matches": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["pattern"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "bash",
+                    "description": "Execute a shell command in the workspace.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "cmd": { "type": "string" },
+                            "cwd": { "type": "string" },
+                            "timeout_ms": { "type": "integer", "minimum": 1 }
+                        },
+                        "required": ["cmd"],
+                        "additionalProperties": false
+                    }
+                },
+                {
+                    "name": "subagent",
+                    "description": "Dispatch a stateless subagent using a self-contained TaskBrief.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "brief": { "type": "string" },
+                            "preset": { "type": "string" },
+                            "tier": {
+                                "type": "string",
+                                "enum": ["low", "med", "high", "xhigh"]
+                            },
+                            "model": { "type": "string" },
+                            "thinking": {
+                                "type": "string",
+                                "enum": ["off", "low", "medium", "high", "xhigh"]
+                            },
+                            "files": {
+                                "type": "array",
+                                "items": { "type": "string" }
+                            },
+                            "allow_write": { "type": "boolean" }
+                        },
+                        "required": ["brief"],
+                        "additionalProperties": false
+                    }
+                },
+                effort_tool_schema(),
+                {
+                    "name": "history",
+                    "description": "Query session event history by sequence range or keyword.",
+                    "parameters": {
+                        "type": "object",
+                        "properties": {
+                            "seq": { "type": "integer", "minimum": 0 },
+                            "from_seq": { "type": "integer", "minimum": 0 },
+                            "to_seq": { "type": "integer", "minimum": 0 },
+                            "keyword": { "type": "string" }
+                        },
+                        "additionalProperties": false
+                    }
+                }
+            ]
+        }),
+    }
+}

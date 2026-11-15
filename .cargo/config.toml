@@ -1,0 +1,6 @@
+# 磁盘红线：所有构建产物固定放 D:/harness-target，最多 6 个并行编译任务（2026-11-15 用户清出空间后放宽）。
+# Disk budget: single shared target dir, at most 6 parallel jobs.
+[build]
+target-dir = "D:/harness-target"
+jobs = 6
+incremental = false

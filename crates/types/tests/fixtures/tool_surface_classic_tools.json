@@ -1,0 +1,162 @@
+{
+  "mode": "classic_tools",
+  "tools": [
+    {
+      "name": "read",
+      "description": "Read file lines or symbol outline with BLAKE3 short revision.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "start": { "type": "integer", "minimum": 1 },
+          "end": { "type": "integer", "minimum": 1 },
+          "outline_only": { "type": "boolean" }
+        },
+        "required": ["path"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "edit",
+      "description": "Apply line-anchored edits guarded by expected_rev (BLAKE3[0..8]).",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "edits": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "properties": {
+                "start": { "type": "integer", "minimum": 1 },
+                "end": { "type": "integer", "minimum": 1 },
+                "old_anchor": { "type": "string" },
+                "new_text": { "type": "string" }
+              },
+              "required": ["start", "end", "old_anchor", "new_text"],
+              "additionalProperties": false
+            }
+          },
+          "expected_rev": { "type": "string" }
+        },
+        "required": ["path", "edits", "expected_rev"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "write",
+      "description": "Write file contents with optional expected_rev CAS guard.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "path": { "type": "string" },
+          "content": { "type": "string" },
+          "expected_rev": { "type": "string" },
+          "force": { "type": "boolean" }
+        },
+        "required": ["path", "content"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "grep",
+      "description": "Search workspace files with regex pattern and optional glob filter.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": { "type": "string" },
+          "path": { "type": "string" },
+          "glob": { "type": "string" },
+          "context_lines": { "type": "integer", "minimum": 0 },
+          "max_matches": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["pattern"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "bash",
+      "description": "Execute a shell command in the workspace.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "cmd": { "type": "string" },
+          "cwd": { "type": "string" },
+          "timeout_ms": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["cmd"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "subagent",
+      "description": "Dispatch a stateless subagent using a self-contained TaskBrief.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "brief": { "type": "string" },
+          "preset": { "type": "string" },
+          "tier": {
+            "type": "string",
+            "enum": ["low", "med", "high", "xhigh"]
+          },
+          "model": { "type": "string" },
+          "thinking": {
+            "type": "string",
+            "enum": ["off", "low", "medium", "high", "xhigh"]
+          },
+          "files": {
+            "type": "array",
+            "items": { "type": "string" }
+          },
+          "allow_write": { "type": "boolean" }
+        },
+        "required": ["brief"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "effort",
+      "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "tier": {
+            "type": "string",
+            "enum": ["low", "med", "high", "xhigh"]
+          },
+          "model": {
+            "type": "string"
+          },
+          "thinking": {
+            "type": "string",
+            "enum": ["off", "low", "medium", "high", "xhigh"]
+          },
+          "duration": {
+            "type": "string",
+            "enum": ["once", "turn", "pinned"]
+          },
+          "reason": {
+            "type": "string"
+          }
+        },
+        "required": ["reason"],
+        "additionalProperties": false
+      }
+    },
+    {
+      "name": "history",
+      "description": "Query session event history by sequence range or keyword.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "seq": { "type": "integer", "minimum": 0 },
+          "from_seq": { "type": "integer", "minimum": 0 },
+          "to_seq": { "type": "integer", "minimum": 0 },
+          "keyword": { "type": "string" }
+        },
+        "additionalProperties": false
+      }
+    }
+  ]
+}
