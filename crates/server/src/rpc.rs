@@ -1,0 +1,372 @@
+//! JSON-RPC 验证、设备管理和传输屏障 / JSON-RPC validation, device management and transport barriers.
+use crate::{
+    auth::{self, Device},
+    replay::{Subscribe, Subscription},
+    Error, Result, Server,
+};
+use axum::{
+    extract::{
+        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},
+        State,
+    },
+    http::HeaderMap,
+    response::Response,
+};
+use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
+use harness_types::{DeviceScope, InitializeParams, RpcMethod};
+use serde_json::{json, Value};
+use std::{collections::HashMap, sync::Mutex, time::Duration};
+
+// SPEC 没有分配关闭码，采用保守的应用码 / SPEC assigns no close codes; use conservative application codes.
+pub const CLOSE_UNAUTHENTICATED: u16 = 4401;
+pub const CLOSE_PROTOCOL: u16 = 4400;
+pub const CLOSE_RESET: u16 = 4411;
+struct Cached {
+    hash: String,
+    result: Value,
+    at: i64,
+}
+fn canonical(value: &Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let mut keys: Vec<_> = map.keys().collect();
+            keys.sort();
+            Value::Object(
+                keys.into_iter()
+                    .map(|k| (k.clone(), canonical(&map[k])))
+                    .collect(),
+            )
+        }
+        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
+        _ => value.clone(),
+    }
+}
+pub struct RpcService {
+    cache: Mutex<HashMap<(String, String), Cached>>,
+    pub instance_id: String,
+}
+impl Default for RpcService {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+impl RpcService {
+    pub fn new() -> Self {
+        Self {
+            cache: Mutex::default(),
+            instance_id: auth::random_secret().expect("OS entropy unavailable"),
+        }
+    }
+    fn mutation(
+        &self,
+        server: &Server,
+        device: &Device,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let command = params.get("command").ok_or_else(Error::invalid)?;
+        let id = command
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && s.len() <= 256)
+            .ok_or_else(Error::invalid)?;
+        let at = command
+            .get("created_at_ms")
+            .and_then(Value::as_i64)
+            .ok_or_else(Error::invalid)?;
+        let now = auth::now_ms();
+        if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
+            return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
+        }
+        let hash =
+            blake3::hash(serde_json::to_string(&canonical(&json!([method, params])))?.as_bytes())
+                .to_hex()
+                .to_string();
+        let key = (device.id.clone(), id.to_owned());
+        let mut cache = self.cache.lock().expect("RPC commands");
+        if let Some(c) = cache.get(&key) {
+            if c.hash != hash {
+                return Err(Error::rpc(-32009, "COMMAND_CONFLICT"));
+            }
+            return Ok(c.result.clone());
+        }
+        let old=server.auth.store.read_with(|c| {
+            let mut q=c.prepare("SELECT params_hash,accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;let mut rows=q.query((&device.id,id))?;
+            Ok(if let Some(r)=rows.next()? {Some((r.get::<_,String>(0)?,r.get::<_,String>(1)?))}else{None})
+        })?;
+        if let Some((old, result)) = old {
+            if old != hash {
+                return Err(Error::rpc(-32009, "COMMAND_CONFLICT"));
+            }
+            if method == "device.pair.create" {
+                return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
+            }
+            return Ok(serde_json::from_str(&result)?);
+        }
+        let record = auth::RecordedCommand {
+            device_id: device.id.clone(),
+            id: id.to_owned(),
+            method: method.to_owned(),
+            hash: hash.clone(),
+            at: now,
+        };
+        let result = match method {
+            "device.pair.create" => {
+                let scopes = serde_json::from_value(
+                    params.get("scopes").cloned().ok_or_else(Error::invalid)?,
+                )?;
+                let ttl = params
+                    .get("ttl_seconds")
+                    .and_then(Value::as_i64)
+                    .ok_or_else(Error::invalid)?;
+                let (code, expires) =
+                    server
+                        .auth
+                        .create_pair_recorded(device, scopes, ttl, now, Some(record))?;
+                // 配对 URL 不携带秘密，避免浏览器历史与日志泄漏 / Pair URL excludes secrets to avoid history/log leakage.
+                json!({"code":code,"pair_url":"/","expires_at_ms":expires})
+            }
+            "device.revoke" => {
+                let id = params
+                    .get("device_id")
+                    .and_then(Value::as_str)
+                    .ok_or_else(Error::invalid)?;
+                server.auth.revoke_recorded(device, id, now, Some(record))?;
+                json!({"revoked":true})
+            }
+            _ => return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        };
+        cache.retain(|_, c| now.saturating_sub(c.at) < 300_000);
+        if cache.len() >= 4096 {
+            if let Some(key) = cache.keys().next().cloned() {
+                cache.remove(&key);
+            }
+        }
+        cache.insert(
+            key,
+            Cached {
+                hash,
+                result: result.clone(),
+                at: now,
+            },
+        );
+        Ok(result)
+    }
+}
+pub async fn upgrade(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    ws: WebSocketUpgrade,
+) -> Result<Response> {
+    let origin = server.allowlist.check(&headers)?;
+    let device = server
+        .auth
+        .authenticate(&headers, origin.as_deref(), auth::now_ms())?;
+    let protocols = auth::single(&headers, "sec-websocket-protocol")?.ok_or_else(Error::invalid)?;
+    if !protocols.split(',').any(|s| s.trim() == RPC_SUBPROTOCOL) {
+        return Err(Error::invalid());
+    }
+    Ok(ws
+        .protocols([RPC_SUBPROTOCOL])
+        .max_frame_size(MAX_WS_FRAME_BYTES)
+        .max_message_size(MAX_WS_FRAME_BYTES)
+        .on_upgrade(move |socket| run(socket, server, device)))
+}
+fn response(id: Value, result: Result<Value>) -> Value {
+    match result {
+        Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
+        Err(e) => {
+            json!({"jsonrpc":"2.0","id":id,"error":{"code":e.code,"message":e.message,"data":{"code_name":e.message}}})
+        }
+    }
+}
+async fn send(
+    socket: &mut WebSocket,
+    value: Value,
+    revoked: &mut tokio::sync::watch::Receiver<bool>,
+    expires: Option<i64>,
+) -> bool {
+    if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
+        return false;
+    }
+    let text = value.to_string();
+    if text.len() > MAX_WS_FRAME_BYTES {
+        return false;
+    }
+    let delay = expires
+        .map(|e| Duration::from_millis(e.saturating_sub(auth::now_ms()).max(0) as u64))
+        .unwrap_or(Duration::from_secs(24 * 3600 * 365));
+    tokio::select! {biased;
+        _=revoked.changed()=>false,
+        _=tokio::time::sleep(delay),if expires.is_some()=>false,
+        result=tokio::time::timeout(Duration::from_secs(2),socket.send(Message::Text(text.into())))=>matches!(result,Ok(Ok(())))
+    }
+}
+async fn close_failure(
+    socket: &mut WebSocket,
+    revoked: &tokio::sync::watch::Receiver<bool>,
+    expires: Option<i64>,
+) {
+    let code = if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
+        CLOSE_UNAUTHENTICATED
+    } else {
+        CLOSE_RESET
+    };
+    close(socket, code).await;
+}
+async fn close(socket: &mut WebSocket, code: u16) {
+    let _ = tokio::time::timeout(
+        Duration::from_secs(1),
+        socket.send(Message::Close(Some(CloseFrame {
+            code,
+            reason: "connection closed".into(),
+        }))),
+    )
+    .await;
+}
+fn parse(text: &str) -> Result<(String, String, Value)> {
+    let v: Value = serde_json::from_str(text).map_err(|_| Error::rpc(-32700, "PARSE_ERROR"))?;
+    if !v.is_object() || v.get("jsonrpc") != Some(&json!("2.0")) {
+        return Err(Error::rpc(-32600, "INVALID_REQUEST"));
+    }
+    let id = v
+        .get("id")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty() && s.len() <= 256)
+        .ok_or_else(|| Error::rpc(-32600, "INVALID_REQUEST"))?;
+    let method = v
+        .get("method")
+        .and_then(Value::as_str)
+        .ok_or_else(|| Error::rpc(-32600, "INVALID_REQUEST"))?;
+    let params = v.get("params").cloned().unwrap_or_else(|| json!({}));
+    if !params.is_object() {
+        return Err(Error::invalid());
+    }
+    Ok((id.to_owned(), method.to_owned(), params))
+}
+async fn run(mut socket: WebSocket, server: Server, device: Device) {
+    let mut revoked = server.auth.watch(&device);
+    if server.auth.current(&device, auth::now_ms()).is_err() || *revoked.borrow() {
+        close(&mut socket, CLOSE_UNAUTHENTICATED).await;
+        return;
+    }
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let mut initialized = false;
+    let mut subscription: Option<Subscription> = None;
+    let mut tick = tokio::time::interval(Duration::from_millis(30));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {biased;
+            _=revoked.changed()=>{close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;},
+            _=tokio::time::sleep_until(deadline),if !initialized=>{close(&mut socket,CLOSE_PROTOCOL).await;break;},
+            _=tick.tick()=>{
+                if server.auth.current(&device,auth::now_ms()).is_err() {close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;}
+                if let Some(sub)=subscription.as_mut() {
+                    match server.dispatcher.poll(sub) {Ok(messages)=>{for message in messages {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}},Err(_)=>{close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}}
+                }
+            },
+            message=socket.recv()=>{
+                let text=match message {Some(Ok(Message::Text(t)))=>t,Some(Ok(Message::Ping(t)))=>{if socket.send(Message::Pong(t)).await.is_err(){break;}continue;},Some(Ok(Message::Pong(_)))=>continue,Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>{close(&mut socket,CLOSE_PROTOCOL).await;break;}};
+                let (id,method,params)=match parse(&text) {Ok(r)=>r,Err(e)=>{if !send(&mut socket,response(Value::Null,Err(e)),&mut revoked,device.expires_at_ms).await{close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}continue;}};
+                if server.auth.current(&device,auth::now_ms()).is_err(){close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;}
+                let result=if !initialized {
+                    if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
+                        match serde_json::from_value::<InitializeParams>(params.clone()) {
+                            Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
+                                initialized=true;Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":["event.subscribe","session.events","device.pair.create","device.list","device.revoke"],"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
+                            },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
+                        }
+                    }
+                }else if method=="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}
+                else if method=="event.subscribe" {
+                    let replay=serde_json::from_value::<Subscribe>(params.clone()).map_err(Error::from).and_then(|r|server.dispatcher.begin(&device,r));
+                    match replay {Ok(replay)=>{
+                        if !send(&mut socket,response(json!(id),Ok(replay.acceptance)),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
+                        for message in replay.notifications {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}
+                        subscription=Some(replay.subscription);continue;
+                    },Err(e)=>Err(e)}
+                }else{dispatch(&server,&device,&method,params)};
+                if !send(&mut socket,response(json!(id),result),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
+            }
+        }
+    }
+}
+fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+    let known = RpcMethod::ALL
+        .iter()
+        .find(|m| m.as_str() == method)
+        .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
+    // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
+    let scope = match known.as_str() {
+        "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+        | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
+            DeviceScope::Manage
+        }
+        "workspace.restore.plan" | "workspace.restore.apply" | "daemon.control" => {
+            DeviceScope::Exec
+        }
+        "permission.reply" => DeviceScope::Approve,
+        "session.create" | "session.update" | "session.revert" | "session.compact"
+        | "session.archive" | "turn.send" | "turn.interrupt" | "input.cancel" | "features.set"
+        | "pin.toggle" | "job.cancel" | "ledger.update" => DeviceScope::Send,
+        _ => DeviceScope::Read,
+    };
+    device.require(scope)?;
+    match method {
+        "device.pair.create" | "device.revoke" => {
+            server.rpc.mutation(server, device, method, params)
+        }
+        "device.list" => {
+            let items=server.auth.store.read_with(|c|{let mut q=c.prepare("SELECT id,label,scopes_json,created_at_ms,last_seen_at_ms,revoked_at_ms FROM device ORDER BY id")?;let mut rows=q.query([])?;let mut out=Vec::new();while let Some(r)=rows.next()? {out.push(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,"created_at_ms":r.get::<_,i64>(3)?,"last_seen_ms":r.get::<_,Option<i64>>(4)?,"revoked_at_ms":r.get::<_,Option<i64>>(5)?}));}Ok(out)})?;
+            Ok(json!({"items":items}))
+        }
+        "session.events" => {
+            let session = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(Error::invalid)?;
+            if session == "global" {
+                return Err(Error::invalid());
+            }
+            let after = params
+                .get("after_seq")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(Error::invalid)
+                        .and_then(crate::replay::decimal)
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let before = params
+                .get("before_seq")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(Error::invalid)
+                        .and_then(crate::replay::decimal)
+                })
+                .transpose()?;
+            let limit = params
+                .get("limit")
+                .map(|v| v.as_u64().ok_or_else(Error::invalid))
+                .transpose()?
+                .unwrap_or(100);
+            if limit == 0 || limit > 500 {
+                return Err(Error::invalid());
+            }
+            let events = server
+                .auth
+                .store
+                .list_events(session, after, limit as u32)?;
+            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"data":e.payload_json})).collect();
+            let through = server
+                .auth
+                .store
+                .get_stream_last_seq(session)?
+                .ok_or_else(Error::not_found)?;
+            Ok(
+                json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
+            )
+        }
+        _ => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+    }
+}

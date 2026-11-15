@@ -1,0 +1,514 @@
+//! 精确来源校验、哈希凭据和一次性配对 / Exact origins, hashed credentials and one-shot pairing.
+use crate::{Error, Result};
+use axum::http::{HeaderMap, Uri};
+use harness_store::{Store, StoreError};
+use harness_types::DeviceScope;
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::HashMap,
+    path::Path,
+    sync::{Arc, Mutex},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use tokio::sync::watch;
+
+pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
+const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
+pub const COOKIE_NAME: &str = "harness_session";
+pub const ALL_SCOPES: [DeviceScope; 5] = [
+    DeviceScope::Read,
+    DeviceScope::Send,
+    DeviceScope::Approve,
+    DeviceScope::Manage,
+    DeviceScope::Exec,
+];
+
+pub fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("clock before epoch")
+        .as_millis() as i64
+}
+pub fn random_secret() -> Result<String> {
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).map_err(|_| Error::internal())?;
+    Ok(bytes.iter().map(|b| format!("{b:02x}")).collect())
+}
+pub fn digest(domain: &[u8], secret: &str) -> String {
+    let mut h = blake3::Hasher::new();
+    h.update(domain);
+    h.update(secret.as_bytes());
+    h.finalize().to_hex().to_string()
+}
+fn valid_secret(s: &str) -> bool {
+    s.len() == 64
+        && s.bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+}
+
+/// 不信任转发头；远程入口必须显式登记 HTTPS Origin / Never trust forwarded headers; remote origins must use HTTPS.
+#[derive(Clone)]
+pub struct Allowlist {
+    hosts: Vec<String>,
+    origins: Vec<String>,
+}
+impl Allowlist {
+    pub fn new(hosts: Vec<String>, origins: Vec<String>) -> Result<Self> {
+        if hosts.is_empty()
+            || hosts
+                .iter()
+                .any(|h| h.parse::<axum::http::uri::Authority>().is_err() || h.contains('@'))
+        {
+            return Err(Error::invalid());
+        }
+        for o in &origins {
+            let u: Uri = o.parse().map_err(|_| Error::invalid())?;
+            let scheme = u.scheme_str().ok_or_else(Error::invalid)?;
+            let a = u.authority().ok_or_else(Error::invalid)?;
+            let local = matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]");
+            if a.as_str().contains('@')
+                || o != &format!("{scheme}://{a}")
+                || (scheme != "https" && !(scheme == "http" && local))
+            {
+                return Err(Error::invalid());
+            }
+        }
+        Ok(Self { hosts, origins })
+    }
+    pub fn check(&self, h: &HeaderMap) -> Result<Option<String>> {
+        let host = single(h, "host")?.ok_or_else(Error::forbidden)?;
+        if !self.hosts.iter().any(|v| v == host) {
+            return Err(Error::forbidden());
+        }
+        let origin = single(h, "origin")?;
+        if let Some(o) = origin {
+            if !self.origins.iter().any(|v| v == o) {
+                return Err(Error::forbidden());
+            }
+        }
+        Ok(origin.map(str::to_owned))
+    }
+}
+pub fn single<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>> {
+    let mut it = h.get_all(key).iter();
+    let first = it
+        .next()
+        .map(|v| v.to_str().map_err(|_| Error::forbidden()))
+        .transpose()?;
+    if it.next().is_some() {
+        return Err(Error::forbidden());
+    }
+    Ok(first)
+}
+fn cookie(h: &HeaderMap) -> Result<Option<String>> {
+    let Some(raw) = single(h, "cookie")? else {
+        return Ok(None);
+    };
+    let mut found = None;
+    for piece in raw.split(';') {
+        if let Some((k, v)) = piece.trim().split_once('=') {
+            if k == COOKIE_NAME {
+                if found.is_some() {
+                    return Err(Error::unauthenticated());
+                }
+                found = Some(v.to_owned());
+            }
+        }
+    }
+    Ok(found)
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Device {
+    pub id: String,
+    pub label: String,
+    pub scopes: Vec<DeviceScope>,
+    pub auth_revision: u64,
+    pub created_at_ms: i64,
+    pub expires_at_ms: Option<i64>,
+    pub revoked_at_ms: Option<i64>,
+}
+impl Device {
+    pub fn require(&self, scope: DeviceScope) -> Result<()> {
+        if self.scopes.contains(&scope) {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        }
+    }
+}
+#[derive(Serialize)]
+pub struct PairGrant {
+    pub device_id: String,
+    pub scopes: Vec<DeviceScope>,
+    pub expires_at_ms: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+}
+pub(crate) struct RecordedCommand {
+    pub device_id: String,
+    pub id: String,
+    pub method: String,
+    pub hash: String,
+    pub at: i64,
+}
+
+// 审计事件与设备变更同事务提交 / Audit events commit atomically with device changes.
+macro_rules! device_event {
+    ($tx:expr,$event:expr,$id:expr,$action:expr,$scopes:expr,$at:expr) => {{
+        $tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id='global'",[])?;
+        $tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) SELECT ?1,'global',last_seq,'device.changed',1,?2,?3 FROM stream WHERE id='global'",($event,$at,serde_json::json!({"device_id":$id,"action":$action,"scopes":$scopes}).to_string()))?;
+        $tx.last_insert_rowid()
+    }};
+}
+macro_rules! record_command {
+    ($tx:expr,$command:expr,$result:expr,$gseq:expr) => {
+        if let Some(c)=$command {$tx.execute("INSERT INTO command_dedupe(device_id,command_id,method,params_hash,accepted_result_json,accepted_gseq,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",(c.device_id,c.id,c.method,c.hash,$result,$gseq,c.at))?;}
+    };
+}
+#[derive(Clone)]
+pub struct Auth {
+    pub store: Store,
+    connections: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+}
+impl Auth {
+    pub fn new(store: Store) -> Self {
+        Self {
+            store,
+            connections: Arc::default(),
+        }
+    }
+    pub fn bootstrap(&self, secret: &str, at: i64) -> Result<()> {
+        if !valid_secret(secret) {
+            return Err(Error::invalid());
+        }
+        let hash = digest(TOKEN_DOMAIN, secret);
+        self.store.write_with(move |tx,_| {
+            tx.execute("INSERT OR IGNORE INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms) VALUES ('local-admin','Local administrator','native',?1,?2,?3)", (&hash,serde_json::to_string(&ALL_SCOPES)?,at))?;
+            let ok: bool = tx.query_row("SELECT token_hash=?1 FROM device WHERE id='local-admin'",[&hash],|r| r.get(0))?;
+            if !ok { return Err(StoreError::InvalidArgument("administrator key mismatch".into())); } Ok(())
+        })?;
+        Ok(())
+    }
+    pub fn authenticate(
+        &self,
+        headers: &HeaderMap,
+        origin: Option<&str>,
+        at: i64,
+    ) -> Result<Device> {
+        if single(headers, "origin")? != origin {
+            return Err(Error::forbidden());
+        }
+        let token = if origin.is_some() {
+            // 浏览器只认 Cookie，Bearer 不能覆盖它 / Browser credentials are cookie-only, never Bearer.
+            if single(headers, "authorization")?.is_some() {
+                return Err(Error::forbidden());
+            }
+            cookie(headers)?.ok_or_else(Error::unauthenticated)?
+        } else {
+            let raw = single(headers, "authorization")?.ok_or_else(Error::unauthenticated)?;
+            raw.strip_prefix("Bearer ")
+                .ok_or_else(Error::unauthenticated)?
+                .to_owned()
+        };
+        self.by_token(&token, at)
+    }
+    pub fn by_token(&self, token: &str, at: i64) -> Result<Device> {
+        if !valid_secret(token) {
+            return Err(Error::unauthenticated());
+        }
+        let hash = digest(TOKEN_DOMAIN, token);
+        let device = self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT id,label,scopes_json,auth_revision,created_at_ms,expires_at_ms,revoked_at_ms FROM device WHERE token_hash=?1")?;
+            let mut rows = q.query([hash])?;
+            if let Some(r) = rows.next()? { Ok(Some(Device { id:r.get(0)?,label:r.get(1)?,scopes:serde_json::from_str(&r.get::<_,String>(2)?)?,auth_revision:r.get(3)?,created_at_ms:r.get(4)?,expires_at_ms:r.get(5)?,revoked_at_ms:r.get(6)? })) } else { Ok(None) }
+        })?.ok_or_else(Error::unauthenticated)?;
+        if device.revoked_at_ms.is_some() || device.expires_at_ms.is_some_and(|e| at >= e) {
+            return Err(Error::unauthenticated());
+        }
+        Ok(device)
+    }
+    pub fn current(&self, device: &Device, at: i64) -> Result<()> {
+        let valid: bool = self.store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&device.id,device.auth_revision,at),|r|r.get(0))?))?;
+        if valid {
+            Ok(())
+        } else {
+            Err(Error::unauthenticated())
+        }
+    }
+    pub fn watch(&self, device: &Device) -> watch::Receiver<bool> {
+        self.connections
+            .lock()
+            .expect("connection registry")
+            .entry(device.id.clone())
+            .or_insert_with(|| watch::channel(false).0)
+            .subscribe()
+    }
+    pub fn revoke(&self, actor: &Device, id: &str, at: i64) -> Result<()> {
+        self.revoke_recorded(actor, id, at, None)
+    }
+    pub(crate) fn revoke_recorded(
+        &self,
+        actor: &Device,
+        id: &str,
+        at: i64,
+        command: Option<RecordedCommand>,
+    ) -> Result<()> {
+        actor.require(DeviceScope::Manage)?;
+        self.current(actor, at)?;
+        self.revoke_inner(id, at, Some(actor.clone()), command)
+    }
+    pub fn revoke_session(&self, id: &str, at: i64) -> Result<()> {
+        self.revoke_inner(id, at, None, None)
+    }
+    fn revoke_inner(
+        &self,
+        id: &str,
+        at: i64,
+        actor: Option<Device>,
+        command: Option<RecordedCommand>,
+    ) -> Result<()> {
+        let id_owned = id.to_owned();
+        let event_id = random_secret()?;
+        let status=self.store.write_with(move |tx,_| {
+            if let Some(a)=actor {
+                let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&a.id,a.auth_revision,at),|r|r.get(0))?;
+                if !valid {return Ok(-1);}
+            }
+            let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1)",[&id_owned],|r|r.get(0))?;
+            if !exists {return Ok(0);}
+            let changed=tx.execute("UPDATE device SET revoked_at_ms=?2,auth_revision=auth_revision+1 WHERE id=?1 AND revoked_at_ms IS NULL",(&id_owned,at))?;
+            let gseq=if changed>0 {device_event!(tx,event_id,&id_owned,"revoked",serde_json::Value::Null,at)}else{tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event",[],|r|r.get::<_,i64>(0))?};
+            record_command!(tx,command,"{\"revoked\":true}",gseq);Ok(1)
+        })?;
+        if status < 0 {
+            return Err(Error::unauthenticated());
+        }
+        if status == 0 {
+            return Err(Error::not_found());
+        }
+        if let Some(sender) = self
+            .connections
+            .lock()
+            .expect("connection registry")
+            .get(id)
+        {
+            sender.send_replace(true);
+        }
+        Ok(())
+    }
+    pub fn create_pair(
+        &self,
+        actor: &Device,
+        scopes: Vec<DeviceScope>,
+        ttl: i64,
+        at: i64,
+    ) -> Result<(String, i64)> {
+        self.create_pair_recorded(actor, scopes, ttl, at, None)
+    }
+    pub(crate) fn create_pair_recorded(
+        &self,
+        actor: &Device,
+        scopes: Vec<DeviceScope>,
+        ttl: i64,
+        at: i64,
+        command: Option<RecordedCommand>,
+    ) -> Result<(String, i64)> {
+        actor.require(DeviceScope::Manage)?;
+        self.current(actor, at)?;
+        if scopes.is_empty()
+            || scopes.iter().any(|s| !actor.scopes.contains(s))
+            || !(1..=300).contains(&ttl)
+        {
+            return Err(Error::invalid());
+        }
+        let code = random_secret()?;
+        let hash = digest(PAIR_DOMAIN, &code);
+        let actor = actor.clone();
+        let expires = at.checked_add(ttl * 1000).ok_or_else(Error::invalid)?;
+        let created=self.store.write_with(move |tx,_| {
+            let valid:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))",(&actor.id,actor.auth_revision,at),|r|r.get(0))?;
+            if !valid {return Ok(false);}
+            tx.execute("INSERT INTO pair_code(code_hash,created_by_device_id,scopes_json,expires_at_ms) VALUES (?1,?2,?3,?4)",(hash,actor.id,serde_json::to_string(&scopes)?,expires))?;
+            let gseq:i64=tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event",[],|r|r.get(0))?;
+            record_command!(tx,command,"{\"secret_result_expired\":true}",gseq);Ok(true)
+        })?;
+        if !created {
+            return Err(Error::unauthenticated());
+        }
+        Ok((code, expires))
+    }
+    pub fn consume(
+        &self,
+        secret: &str,
+        label: &str,
+        kind: &str,
+        local_origin: bool,
+        at: i64,
+    ) -> Result<(PairGrant, String)> {
+        if !valid_secret(secret)
+            || label.trim().is_empty()
+            || label.len() > 256
+            || !matches!(kind, "web" | "native")
+        {
+            return Err(Error::invalid());
+        }
+        let code_hash = digest(PAIR_DOMAIN, secret);
+        let master_hash = digest(TOKEN_DOMAIN, secret);
+        let token = random_secret()?;
+        let token_hash = digest(TOKEN_DOMAIN, &token);
+        let id = random_secret()?;
+        let label = label.to_owned();
+        let kind = kind.to_owned();
+        let id2 = id.clone();
+        let event_id = random_secret()?;
+        let scopes=self.store.write_with(move |tx,_| {
+            let mut q=tx.prepare("SELECT p.scopes_json,d.scopes_json FROM pair_code p JOIN device d ON d.id=p.created_by_device_id WHERE p.code_hash=?1 AND p.consumed_at_ms IS NULL AND p.expires_at_ms>?2 AND d.revoked_at_ms IS NULL AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?2)")?;
+            let mut rows=q.query((&code_hash,at))?;
+            let scopes=if let Some(r)=rows.next()? {
+                let granted:String=r.get(0)?;let creator:Vec<DeviceScope>=serde_json::from_str(&r.get::<_,String>(1)?)?;let wanted:Vec<DeviceScope>=serde_json::from_str(&granted)?;
+                if wanted.iter().any(|s|!creator.contains(s)) {return Ok(None);}Some(granted)
+            } else {None};drop(rows);drop(q);
+            let is_pair=scopes.is_some();
+            let scopes=match scopes {Some(s)=>s,None=> {
+                let valid: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id='local-admin' AND token_hash=?1 AND revoked_at_ms IS NULL)",[master_hash],|r|r.get(0))?;
+                if !local_origin || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
+            }};
+            tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
+            if is_pair {tx.execute("UPDATE pair_code SET consumed_at_ms=?2,consumed_by_device_id=?3 WHERE code_hash=?1",(code_hash,at,&id2))?;}
+            let scopes:Vec<DeviceScope>=serde_json::from_str(&scopes)?;
+            device_event!(tx,event_id,&id2,"paired",&scopes,at);
+            Ok(Some(scopes))
+        })?.ok_or_else(Error::unauthenticated)?;
+        Ok((
+            PairGrant {
+                device_id: id,
+                scopes,
+                expires_at_ms: None,
+                token: None,
+            },
+            token,
+        ))
+    }
+    pub fn csrf(&self, device: &Device) -> String {
+        // 不持久化第二份秘密；每次进程启动重置 CSRF 种子 / Ephemeral per-process CSRF seed, never persisted.
+        static SEED: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+        let seed = SEED.get_or_init(|| random_secret().expect("OS entropy unavailable"));
+        digest(
+            b"harness.csrf.v1\0",
+            &format!("{seed}:{}:{}", device.id, device.auth_revision),
+        )
+    }
+}
+
+/// 仅在调用者指定的目录操作，测试不访问真实家目录 / Only touch the supplied directory, never the real home in tests.
+pub fn load_or_create_key(directory: &Path) -> Result<String> {
+    use std::{fs, io::Write};
+    fs::create_dir_all(directory).map_err(|_| Error::internal())?;
+    secure_path(directory, true)?;
+    let path = directory.join("auth.key");
+    if path.exists() {
+        secure_path(&path, false)?;
+        let key = fs::read_to_string(&path).map_err(|_| Error::internal())?;
+        if !valid_secret(&key) {
+            return Err(Error::invalid());
+        }
+        return Ok(key);
+    }
+    let key = random_secret()?;
+    let mut opts = fs::OpenOptions::new();
+    opts.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut file = opts.open(&path).map_err(|_| Error::internal())?;
+    file.write_all(key.as_bytes())
+        .map_err(|_| Error::internal())?;
+    file.sync_all().map_err(|_| Error::internal())?;
+    drop(file);
+    secure_path(&path, false)?;
+    Ok(key)
+}
+#[cfg(unix)]
+fn secure_path(path: &Path, directory: bool) -> Result<()> {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(
+        path,
+        std::fs::Permissions::from_mode(if directory { 0o700 } else { 0o400 }),
+    )
+    .map_err(|_| Error::internal())
+}
+#[cfg(windows)]
+fn secure_path(path: &Path, directory: bool) -> Result<()> {
+    use std::{os::windows::ffi::OsStrExt, ptr};
+    use windows_sys::Win32::{
+        Foundation::{CloseHandle, LocalFree},
+        Security::{
+            Authorization::{
+                ConvertSidToStringSidW, ConvertStringSecurityDescriptorToSecurityDescriptorW,
+            },
+            GetTokenInformation, SetFileSecurityW, TokenUser, DACL_SECURITY_INFORMATION,
+            PROTECTED_DACL_SECURITY_INFORMATION, TOKEN_QUERY, TOKEN_USER,
+        },
+        System::Threading::{GetCurrentProcess, OpenProcessToken},
+    };
+    // 所有权限定的受保护 DACL，移除继承 / Protected owner-only DACL, no inherited grants.
+    unsafe {
+        let mut token = ptr::null_mut();
+        if OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) == 0 {
+            return Err(Error::internal());
+        }
+        let mut needed = 0;
+        GetTokenInformation(token, TokenUser, ptr::null_mut(), 0, &mut needed);
+        let mut data = vec![0usize; (needed as usize).div_ceil(std::mem::size_of::<usize>())];
+        let ok = GetTokenInformation(
+            token,
+            TokenUser,
+            data.as_mut_ptr().cast(),
+            needed,
+            &mut needed,
+        );
+        CloseHandle(token);
+        if ok == 0 {
+            return Err(Error::internal());
+        }
+        let user = &*(data.as_ptr().cast::<TOKEN_USER>());
+        let mut sid = ptr::null_mut();
+        if ConvertSidToStringSidW(user.User.Sid, &mut sid) == 0 {
+            return Err(Error::internal());
+        }
+        let mut len = 0;
+        while *sid.add(len) != 0 {
+            len += 1;
+        }
+        let sid_text = String::from_utf16_lossy(std::slice::from_raw_parts(sid, len));
+        LocalFree(sid.cast());
+        let rights = if directory { "OICI;FA" } else { ";FR" };
+        let sddl: Vec<u16> = format!("D:P(A;{rights};;;{sid_text})")
+            .encode_utf16()
+            .chain(Some(0))
+            .collect();
+        let mut sd = ptr::null_mut();
+        if ConvertStringSecurityDescriptorToSecurityDescriptorW(
+            sddl.as_ptr(),
+            1,
+            &mut sd,
+            ptr::null_mut(),
+        ) == 0
+        {
+            return Err(Error::internal());
+        }
+        let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let ok = SetFileSecurityW(
+            wide.as_ptr(),
+            DACL_SECURITY_INFORMATION | PROTECTED_DACL_SECURITY_INFORMATION,
+            sd,
+        );
+        LocalFree(sd);
+        if ok == 0 {
+            return Err(Error::internal());
+        }
+        Ok(())
+    }
+}
