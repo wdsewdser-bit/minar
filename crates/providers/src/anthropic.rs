@@ -20,8 +20,8 @@ use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
 use crate::capabilities::{
-    AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig, ProviderThinkingMode,
-    DEFAULT_NATIVE_CACHE_TTL_SECS,
+    validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
+    CapabilityTable, ChannelTtlConfig, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 use crate::stream::{
     post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
@@ -361,13 +361,14 @@ pub fn build_anthropic_payload_with_options(
     let (mut wire_messages, real_user_wire_indices) =
         convert_anthropic_messages(&req.messages, active_turn_start, strip_client_before_active, image_resolver)?;
 
-    // A5 + A6: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在倒数第二条用户消息之后）。
+    // A5 + A6 + N2: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在倒数第二条用户消息之后，3600s 带 ttl:"1h"）。
     inject_anthropic_cache_breakpoints(
         &mut tools_arr,
         &mut system_blocks,
         &mut wire_messages,
         &real_user_wire_indices,
         config.max_cache_breakpoints,
+        config.cache_ttl_secs,
     );
 
     if !system_blocks.is_empty() {
@@ -401,49 +402,53 @@ fn apply_anthropic_thinking_config(
             }
         },
         None => AnthropicThinkingMode::Adaptive {
-            allow_disabled: true,
-            supports_max_effort: true,
+            off_behavior: AnthropicOffBehavior::Disabled,
+            max_effort: AnthropicMaxEffort::Max,
         },
     };
 
     match mode {
         AnthropicThinkingMode::Adaptive {
-            allow_disabled,
-            supports_max_effort,
+            off_behavior,
+            max_effort,
         } => match req.thinking {
-            ThinkingLevel::Off => {
-                if allow_disabled {
-                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
-                } else {
+            ThinkingLevel::Off => match off_behavior {
+                AnthropicOffBehavior::Unsupported => {
                     return Err(ProviderError::CapabilityUnsupported {
                         capability: format!("thinking=off is not supported by model {}", req.model_id),
                     });
                 }
-            }
+                AnthropicOffBehavior::Disabled => {
+                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                }
+                AnthropicOffBehavior::BetweenTools => {
+                    // claude-sonnet-5-5: Off 映射为纯 {"type": "between_tools"}，不附带其它字段。
+                    payload.insert("thinking".to_owned(), json!({ "type": "between_tools" }));
+                }
+            },
             ThinkingLevel::Low => {
+                validate_anthropic_effort(&req.model_id, max_effort, "low")?;
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "low" }));
             }
             ThinkingLevel::Medium => {
+                validate_anthropic_effort(&req.model_id, max_effort, "medium")?;
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "medium" }));
             }
             ThinkingLevel::High => {
+                validate_anthropic_effort(&req.model_id, max_effort, "high")?;
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "high" }));
             }
             ThinkingLevel::XHigh => {
-                if supports_max_effort {
-                    payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
-                    payload.insert("output_config".to_owned(), json!({ "effort": "max" }));
-                } else {
-                    return Err(ProviderError::CapabilityUnsupported {
-                        capability: format!(
-                            "thinking=xhigh (effort=max) is not supported by model {}",
-                            req.model_id
-                        ),
-                    });
-                }
+                let target_effort = match max_effort {
+                    AnthropicMaxEffort::Max => "max",
+                    AnthropicMaxEffort::High => "high",
+                };
+                validate_anthropic_effort(&req.model_id, max_effort, target_effort)?;
+                payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+                payload.insert("output_config".to_owned(), json!({ "effort": target_effort }));
             }
         },
         AnthropicThinkingMode::Budgeted { allow_disabled } => match req.thinking {
@@ -646,8 +651,13 @@ fn is_cacheable_anthropic_block(block: &Value) -> bool {
     )
 }
 
-fn attach_ephemeral_cache(obj: &mut Map<String, Value>) {
-    obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
+fn attach_ephemeral_cache(obj: &mut Map<String, Value>, cache_ttl_secs: u64) {
+    let val = if cache_ttl_secs >= 3600 {
+        json!({ "type": "ephemeral", "ttl": "1h" })
+    } else {
+        json!({ "type": "ephemeral" })
+    };
+    obj.insert("cache_control".to_owned(), val);
 }
 
 /// 统计 Anthropic 请求体中 `cache_control` 断点的总数 / Count `cache_control` breakpoints in payload.
@@ -680,6 +690,7 @@ fn inject_anthropic_cache_breakpoints(
     messages: &mut [Value],
     real_user_wire_indices: &[usize],
     max_breakpoints: usize,
+    cache_ttl_secs: u64,
 ) {
     // 先清理可能存在的非法 thinking cache_control。
     for msg in messages.iter_mut() {
@@ -700,7 +711,7 @@ fn inject_anthropic_cache_breakpoints(
     // 1. 工具定义尾块 / Tools definition boundary.
     if used < budget {
         if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
-            attach_ephemeral_cache(last_tool);
+            attach_ephemeral_cache(last_tool, cache_ttl_secs);
             used += 1;
         }
     }
@@ -708,13 +719,13 @@ fn inject_anthropic_cache_breakpoints(
     // 2 & 3. 系统提示层边界（若有多层，例如系统提示 + 交接底座，可分别锚定第一层与最后一层；若只有 1 层则锚定该层）。
     if used < budget && system.len() > 1 {
         if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {
-            attach_ephemeral_cache(first_sys);
+            attach_ephemeral_cache(first_sys, cache_ttl_secs);
             used += 1;
         }
     }
     if used < budget {
         if let Some(last_sys) = system.last_mut().and_then(Value::as_object_mut) {
-            attach_ephemeral_cache(last_sys);
+            attach_ephemeral_cache(last_sys, cache_ttl_secs);
             used += 1;
         }
     }
@@ -735,7 +746,7 @@ fn inject_anthropic_cache_breakpoints(
                     .find(|b| is_cacheable_anthropic_block(b))
                     .and_then(Value::as_object_mut)
                 {
-                    attach_ephemeral_cache(target_block);
+                    attach_ephemeral_cache(target_block, cache_ttl_secs);
                     break;
                 }
             }

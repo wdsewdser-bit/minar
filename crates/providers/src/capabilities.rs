@@ -20,14 +20,36 @@ pub const DEFAULT_NATIVE_CACHE_TTL_SECS: u64 = 300;
 pub const DEEPSEEK_FREE_POOL_MODELS: &[&str] = &["ds4.1f", "ds4.1-flash"];
 
 /// Anthropic 模型思考参数协议族 / Anthropic model thinking protocol family.
+/// Anthropic 模型关闭思考（`ThinkingLevel::Off`）时的协议行为 / Anthropic behavior when thinking is Off.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicOffBehavior {
+    /// 不允许关闭（返回 `CapabilityUnsupported`）/ Cannot disable thinking.
+    Unsupported,
+    /// 发送 `thinking: {"type": "disabled"}` / Emit `{"type": "disabled"}`.
+    Disabled,
+    /// 发送 `thinking: {"type": "between_tools"}`（不带其它字段）/ Emit `{"type": "between_tools"}` only.
+    BetweenTools,
+}
+
+/// Anthropic Adaptive 模型允许的最高 effort 档位 / Maximum supported wire effort for Anthropic Adaptive models.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AnthropicMaxEffort {
+    /// 最高允许到 `high`（`sonnet` / `haiku`）/ Capped at `high`.
+    High,
+    /// 支持 `xhigh` / `max`（`opus` / `fable`）/ Supports up to `max`.
+    Max,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum AnthropicThinkingMode {
-    /// 自适应思考（`thinking: {type: adaptive}` + `output_config: {effort}`，Off 时用 `disabled`）。
-    /// Adaptive thinking (`thinking: {type: adaptive}` + `output_config: {effort}`, `disabled` for Off).
+    /// 自适应思考（`thinking: {type: adaptive}` + `output_config: {effort}`）。
+    /// Adaptive thinking (`thinking: {type: adaptive}` + `output_config: {effort}`).
     Adaptive {
-        allow_disabled: bool,
-        supports_max_effort: bool,
+        off_behavior: AnthropicOffBehavior,
+        max_effort: AnthropicMaxEffort,
     },
     /// 传统显式预算模式（`thinking: {type: enabled, budget_tokens}`，仅供旧款自定义模型）。
     /// Legacy explicit token-budget mode (`thinking: {type: enabled, budget_tokens}`).
@@ -125,8 +147,8 @@ impl CapabilityTable {
                 200_000_u64,
                 64_000_u64,
                 AnthropicThinkingMode::Adaptive {
-                    allow_disabled: false,
-                    supports_max_effort: true,
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
                 },
             ),
             (
@@ -135,8 +157,8 @@ impl CapabilityTable {
                 200_000_u64,
                 32_000_u64,
                 AnthropicThinkingMode::Adaptive {
-                    allow_disabled: true,
-                    supports_max_effort: true,
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
                 },
             ),
             (
@@ -145,8 +167,8 @@ impl CapabilityTable {
                 200_000_u64,
                 64_000_u64,
                 AnthropicThinkingMode::Adaptive {
-                    allow_disabled: true,
-                    supports_max_effort: false,
+                    off_behavior: AnthropicOffBehavior::BetweenTools,
+                    max_effort: AnthropicMaxEffort::High,
                 },
             ),
             (
@@ -155,8 +177,8 @@ impl CapabilityTable {
                 200_000_u64,
                 16_384_u64,
                 AnthropicThinkingMode::Adaptive {
-                    allow_disabled: true,
-                    supports_max_effort: false,
+                    off_behavior: AnthropicOffBehavior::Disabled,
+                    max_effort: AnthropicMaxEffort::High,
                 },
             ),
         ];
@@ -204,7 +226,7 @@ impl CapabilityTable {
                 200_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
-                    allow_none: true,
+                    allow_none: false,
                     allow_xhigh: false,
                 },
             ),
@@ -214,7 +236,7 @@ impl CapabilityTable {
                 200_000_u64,
                 16_384_u64,
                 OpenAiReasoningMode::Efforts {
-                    allow_none: true,
+                    allow_none: false,
                     allow_xhigh: false,
                 },
             ),
@@ -397,5 +419,25 @@ pub fn resolve_openai_reasoning_effort(
                 }
             }
         },
+    }
+}
+
+/// 校验 Anthropic Adaptive 模型的显式 wire `effort` 字符串是否被允许（`sonnet`/`haiku` 仅允许 `<= high`）。
+/// Validate explicit Anthropic wire effort string against `AnthropicMaxEffort`.
+pub fn validate_anthropic_effort(
+    model_id: &str,
+    max_effort: AnthropicMaxEffort,
+    effort: &str,
+) -> Result<(), ProviderError> {
+    let allowed = match max_effort {
+        AnthropicMaxEffort::High => matches!(effort, "low" | "medium" | "high"),
+        AnthropicMaxEffort::Max => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
+    };
+    if allowed {
+        Ok(())
+    } else {
+        Err(ProviderError::CapabilityUnsupported {
+            capability: format!("effort={effort} is not supported by model {model_id}"),
+        })
     }
 }

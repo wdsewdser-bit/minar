@@ -24,7 +24,8 @@ use tokio_util::sync::CancellationToken;
 
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
-    resolve_openai_reasoning_effort, AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig,
+    resolve_openai_reasoning_effort, validate_anthropic_effort, AnthropicMaxEffort,
+    AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig,
     DeepSeekThinkingMode, ModelCapabilityEntry, OpenAiReasoningMode, ProviderThinkingMode,
     DEEPSEEK_FREE_POOL_MODELS, DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
@@ -347,6 +348,21 @@ pub fn extract_tool_definitions(tools_schema: &Value) -> Vec<ToolDefinition> {
             })
         })
         .collect()
+}
+
+/// 规范化拼接 `base_url` 与 `/v1/<resource>` 端点，兼容服务根、带 `/v1` 前缀与完整 endpoint 三种写法（N3）。
+/// Normalize and join `base_url` with `/v1/<resource>` without duplicating `/v1` or the resource path (N3).
+pub fn resolve_v1_endpoint(base_url: &str, resource: &str) -> String {
+    let trimmed = base_url.trim().trim_end_matches('/');
+    let res = resource.trim_start_matches('/');
+    let full_suffix = format!("/v1/{res}");
+    if trimmed.ends_with(&full_suffix) || trimmed.ends_with(&format!("/{res}")) {
+        trimmed.to_owned()
+    } else if trimmed.ends_with("/v1") {
+        format!("{trimmed}/{res}")
+    } else {
+        format!("{trimmed}/v1/{res}")
+    }
 }
 
 /// 生成确定性请求幂等键 / Build a deterministic request key for a prepared step.

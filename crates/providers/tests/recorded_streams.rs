@@ -12,12 +12,13 @@ use harness_providers::anthropic::{
     count_cache_breakpoints, ANTHROPIC_CONTEXT_MANAGEMENT_BETA,
 };
 use harness_providers::{
-    parse_retry_after_ms, resolve_quota_bucket, sse_bytes_to_model_stream,
-    sse_bytes_to_model_stream_with_idle_timeout, AnthropicConfig, AnthropicProvider,
-    AnthropicStreamDecoder, BoxFuture, CapabilityTable, ChannelTtlConfig, ChatCompletionsConfig,
-    ChatCompletionsProvider, HttpRequestSpec, HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig,
-    HttpTransport, HttpTransportError, ImageResolver, ModelStream, NormalizedUsage,
-    RequestProvider, ResponsesConfig, ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
+    parse_retry_after_ms, resolve_quota_bucket, resolve_v1_endpoint, sse_bytes_to_model_stream,
+    sse_bytes_to_model_stream_with_idle_timeout, validate_anthropic_effort, AnthropicConfig,
+    AnthropicMaxEffort, AnthropicProvider, AnthropicStreamDecoder, BoxFuture, CapabilityTable,
+    ChannelTtlConfig, ChatCompletionsConfig, ChatCompletionsProvider, HttpRequestSpec,
+    HttpSseResponse, HttpStatusFailure, HttpTimeoutConfig, HttpTransport, HttpTransportError,
+    ImageResolver, ModelStream, NormalizedUsage, RequestProvider, ResponsesConfig,
+    ResponsesProvider, RetryPolicy, SseEventDecoder, SseParser,
 };
 use harness_types::features::tool_surface;
 use harness_types::{
@@ -353,6 +354,7 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
 fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
     let provider = AnthropicProvider::new(anthropic_test_config());
 
+    // claude-opus-5-5: thinking 不能关 (Off -> CapabilityUnsupported); adaptive + low/medium/high/xhigh(max) 均支持
     let mut req_opus = base_prepared_request("anthropic", "claude-opus-5-5");
     req_opus.thinking = ThinkingLevel::High;
     let p_high = provider.build_payload(&req_opus).unwrap();
@@ -365,15 +367,43 @@ fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
     assert_eq!(p_max["output_config"], json!({"effort": "max"}));
 
     req_opus.thinking = ThinkingLevel::Off;
-    let p_off = provider.build_payload(&req_opus).unwrap();
-    assert_eq!(p_off["thinking"], json!({"type": "disabled"}));
-    assert!(p_off.get("output_config").is_none());
+    let err_opus_off = provider.build_payload(&req_opus).unwrap_err();
+    assert!(matches!(err_opus_off, ProviderError::CapabilityUnsupported { .. }));
 
+    // claude-sonnet-5-5: Off -> {"type":"between_tools"}（不带任何其它字段）；XHigh 支持且 effort <= high
     let mut req_sonnet = base_prepared_request("anthropic", "claude-sonnet-5-5");
-    req_sonnet.thinking = ThinkingLevel::XHigh;
-    let err_sonnet = provider.build_payload(&req_sonnet).unwrap_err();
-    assert!(matches!(err_sonnet, ProviderError::CapabilityUnsupported { .. }));
+    req_sonnet.thinking = ThinkingLevel::Off;
+    let p_sonnet_off = provider.build_payload(&req_sonnet).unwrap();
+    assert_eq!(p_sonnet_off["thinking"], json!({"type": "between_tools"}));
+    assert_eq!(p_sonnet_off["thinking"].as_object().unwrap().len(), 1);
+    assert!(p_sonnet_off.get("output_config").is_none());
 
+    req_sonnet.thinking = ThinkingLevel::XHigh;
+    let p_sonnet_xhigh = provider.build_payload(&req_sonnet).unwrap();
+    assert_eq!(p_sonnet_xhigh["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(p_sonnet_xhigh["output_config"], json!({"effort": "high"}));
+    assert!(matches!(
+        validate_anthropic_effort("claude-sonnet-5-5", AnthropicMaxEffort::High, "max"),
+        Err(ProviderError::CapabilityUnsupported { .. })
+    ));
+
+    // claude-haiku-5-5: Off -> {"type":"disabled"}；XHigh 支持且 effort <= high
+    let mut req_haiku = base_prepared_request("anthropic", "claude-haiku-5-5");
+    req_haiku.thinking = ThinkingLevel::Off;
+    let p_haiku_off = provider.build_payload(&req_haiku).unwrap();
+    assert_eq!(p_haiku_off["thinking"], json!({"type": "disabled"}));
+    assert!(p_haiku_off.get("output_config").is_none());
+
+    req_haiku.thinking = ThinkingLevel::XHigh;
+    let p_haiku_xhigh = provider.build_payload(&req_haiku).unwrap();
+    assert_eq!(p_haiku_xhigh["thinking"], json!({"type": "adaptive"}));
+    assert_eq!(p_haiku_xhigh["output_config"], json!({"effort": "high"}));
+    assert!(matches!(
+        validate_anthropic_effort("claude-haiku-5-5", AnthropicMaxEffort::High, "xhigh"),
+        Err(ProviderError::CapabilityUnsupported { .. })
+    ));
+
+    // claude-fable-5-2: Off -> CapabilityUnsupported（绝不发 disabled）
     let mut req_fable = base_prepared_request("anthropic", "claude-fable-5-2");
     req_fable.thinking = ThinkingLevel::Off;
     let err_fable = provider.build_payload(&req_fable).unwrap_err();
@@ -789,17 +819,24 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
 
 #[tokio::test]
 async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
-    // 1. OpenAI 方言：绝不发送 DeepSeek reasoning_content；Off 发 "none"；o3 Off 报错
+    // 1. OpenAI 方言：绝不发送 DeepSeek reasoning_content；gpt-6-sol Off 发 "none"；gpt-5/gpt-5-mini Off 报错
     let oai = ChatCompletionsProvider::with_transport(
         openai_chat_test_config(),
         MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 6),
     );
-    let mut oai_req = base_prepared_request("openai", "gpt-5");
-    oai_req.thinking = ThinkingLevel::Off;
-    let oai_off = oai.prepare(oai_req.clone()).unwrap();
+    let mut oai_sol_req = base_prepared_request("openai", "gpt-6-sol");
+    oai_sol_req.thinking = ThinkingLevel::Off;
+    let oai_off = oai.prepare(oai_sol_req).unwrap();
     assert_eq!(oai_off.payload["reasoning_effort"], "none");
     let oai_msgs = oai_off.payload["messages"].as_array().unwrap();
     assert!(oai_msgs.iter().all(|m| m.get("reasoning_content").is_none()));
+
+    let mut oai_req = base_prepared_request("openai", "gpt-5");
+    oai_req.thinking = ThinkingLevel::Off;
+    assert!(matches!(
+        oai.prepare(oai_req.clone()),
+        Err(ProviderError::CapabilityUnsupported { .. })
+    ));
 
     oai_req.thinking = ThinkingLevel::High;
     let oai_high = oai.prepare(oai_req).unwrap();
@@ -1394,4 +1431,133 @@ async fn cancel_during_retry_backoff_returns_cancelled_immediately() {
         Err(err) => err,
     };
     assert_eq!(err, ProviderError::Cancelled);
+}
+
+#[test]
+fn b3_gpt5_and_gpt5_mini_off_returns_capability_unsupported() {
+    let rsp = ResponsesProvider::new(responses_test_config());
+    let chat = ChatCompletionsProvider::new(openai_chat_test_config());
+
+    for model_id in ["gpt-5", "gpt-5-mini"] {
+        let mut req = base_prepared_request("openai", model_id);
+        req.thinking = ThinkingLevel::Off;
+        assert!(
+            matches!(rsp.build_payload(&req), Err(ProviderError::CapabilityUnsupported { .. })),
+            "Responses {model_id} Off must return CapabilityUnsupported (never minimal)"
+        );
+        assert!(
+            matches!(chat.build_payload(&req), Err(ProviderError::CapabilityUnsupported { .. })),
+            "ChatCompletions {model_id} Off must return CapabilityUnsupported (never minimal)"
+        );
+    }
+}
+
+#[test]
+fn n1_chat_completions_max_tokens_field_by_dialect() {
+    let oai = ChatCompletionsProvider::new(openai_chat_test_config());
+    let oai_req = base_prepared_request("openai", "gpt-5");
+    let p_oai = oai.build_payload(&oai_req).unwrap();
+    assert_eq!(p_oai["max_completion_tokens"], 32_000);
+    assert!(p_oai.get("max_tokens").is_none());
+
+    let ds = ChatCompletionsProvider::new(deepseek_chat_test_config());
+    let ds_req = base_prepared_request("deepseek", "deepseek-chat");
+    let p_ds = ds.build_payload(&ds_req).unwrap();
+    assert_eq!(p_ds["max_tokens"], 32_000);
+    assert!(p_ds.get("max_completion_tokens").is_none());
+}
+
+#[test]
+fn n2_anthropic_cache_control_ttl_1h_vs_default_5m() {
+    // 默认 300s (5m): cache_control 不带 ttl 字段
+    let prov_5m = AnthropicProvider::new(anthropic_test_config());
+    let req = base_prepared_request("anthropic", "claude-opus-5-5");
+    let p_5m = prov_5m.build_payload(&req).unwrap();
+    assert_eq!(prov_5m.capabilities().cache_ttl_secs, 300);
+    assert_eq!(
+        p_5m["tools"].as_array().unwrap().last().unwrap()["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+    assert_eq!(
+        p_5m["system"][0]["cache_control"],
+        json!({"type": "ephemeral"})
+    );
+
+    // cache_ttl_secs = 3600 (1h): 所有断点均带 "ttl": "1h"
+    let mut cfg_1h = anthropic_test_config();
+    cfg_1h.cache_ttl_secs = 3600;
+    let prov_1h = AnthropicProvider::new(cfg_1h);
+    assert_eq!(prov_1h.capabilities().cache_ttl_secs, 3600);
+    let p_1h = prov_1h.build_payload(&req).unwrap();
+    let expected_1h = json!({"type": "ephemeral", "ttl": "1h"});
+    assert_eq!(
+        p_1h["tools"].as_array().unwrap().last().unwrap()["cache_control"],
+        expected_1h
+    );
+    assert_eq!(p_1h["system"][0]["cache_control"], expected_1h);
+    assert_eq!(p_1h["messages"][0]["content"][0]["cache_control"], expected_1h);
+}
+
+#[tokio::test]
+async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
+    assert_eq!(
+        resolve_v1_endpoint("https://api.openai.com", "chat/completions"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_v1_endpoint("https://api.openai.com/v1", "chat/completions"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_v1_endpoint("http://127.0.0.1:8317/v1/", "chat/completions"),
+        "http://127.0.0.1:8317/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_v1_endpoint("http://127.0.0.1:8317/v1/chat/completions", "chat/completions"),
+        "http://127.0.0.1:8317/v1/chat/completions"
+    );
+
+    for (base_url, expected_chat_url, expected_resp_url) in [
+        (
+            "https://api.openai.com",
+            "https://api.openai.com/v1/chat/completions",
+            "https://api.openai.com/v1/responses",
+        ),
+        (
+            "http://127.0.0.1:8317/v1",
+            "http://127.0.0.1:8317/v1/chat/completions",
+            "http://127.0.0.1:8317/v1/responses",
+        ),
+        (
+            "http://127.0.0.1:8317/v1/chat/completions",
+            "http://127.0.0.1:8317/v1/chat/completions",
+            "http://127.0.0.1:8317/v1/responses",
+        ),
+    ] {
+        let mut chat_cfg = openai_chat_test_config();
+        chat_cfg.base_url = base_url.to_owned();
+        let chat_transport = MockTransport::single_stream(fixture_bytes("chat_completions_openai.sse"), 64);
+        let chat = ChatCompletionsProvider::with_transport(chat_cfg, chat_transport.clone());
+        let chat_wire = chat.prepare(base_prepared_request("openai", "gpt-5")).unwrap();
+        let _ = chat.start(chat_wire, CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            chat_transport.seen_requests.lock().unwrap()[0].url,
+            expected_chat_url
+        );
+
+        let mut resp_cfg = responses_test_config();
+        resp_cfg.base_url = if base_url.ends_with("/chat/completions") {
+            "http://127.0.0.1:8317/v1/responses".to_owned()
+        } else {
+            base_url.to_owned()
+        };
+        let resp_transport = MockTransport::single_stream(fixture_bytes("responses_stream.sse"), 64);
+        let resp = ResponsesProvider::with_transport(resp_cfg, resp_transport.clone());
+        let resp_wire = resp.prepare(base_prepared_request("openai", "gpt-6-sol")).unwrap();
+        let _ = resp.start(resp_wire, CancellationToken::new()).await.unwrap();
+        assert_eq!(
+            resp_transport.seen_requests.lock().unwrap()[0].url,
+            expected_resp_url
+        );
+    }
 }

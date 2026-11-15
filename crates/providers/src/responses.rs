@@ -27,8 +27,8 @@ use crate::stream::{
 };
 use crate::{
     active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
-    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
-    PreparedBucketStore, RequestProvider,
+    resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
+    ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
@@ -164,7 +164,7 @@ impl RequestProvider for ResponsesProvider {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
-        let url = format!("{}/v1/responses", self.config.base_url.trim_end_matches('/'));
+        let url = resolve_v1_endpoint(&self.config.base_url, "responses");
         let api_key = self
             .config
             .api_key

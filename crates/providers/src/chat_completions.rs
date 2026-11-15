@@ -28,8 +28,8 @@ use crate::stream::{
 };
 use crate::{
     active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
-    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
-    PreparedBucketStore, RequestProvider,
+    resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
+    ModelStream, PreparedBucketStore, RequestProvider,
 };
 
 /// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
@@ -204,10 +204,7 @@ impl RequestProvider for ChatCompletionsProvider {
         let transport = Arc::clone(&self.transport);
         let retry_policy = self.config.retry_policy.clone();
         let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
-        let url = format!(
-            "{}/v1/chat/completions",
-            self.config.base_url.trim_end_matches('/')
-        );
+        let url = resolve_v1_endpoint(&self.config.base_url, "chat/completions");
         let api_key = self
             .config
             .api_key
@@ -277,7 +274,11 @@ pub fn build_chat_completions_payload_with_options(
 ) -> Result<Value, ProviderError> {
     let mut payload = Map::new();
     payload.insert("model".to_owned(), json!(req.model_id));
-    payload.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
+    let max_tokens_field = match config.dialect {
+        ChatCompletionsDialect::OpenAi => "max_completion_tokens",
+        ChatCompletionsDialect::DeepSeek => "max_tokens",
+    };
+    payload.insert(max_tokens_field.to_owned(), json!(req.max_output_tokens));
     payload.insert("stream".to_owned(), json!(true));
     if config.stream_include_usage {
         payload.insert("stream_options".to_owned(), json!({ "include_usage": true }));
