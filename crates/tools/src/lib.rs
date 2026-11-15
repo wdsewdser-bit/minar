@@ -23,8 +23,8 @@ pub use files::{
     WriteOptions,
 };
 pub use run_code::{
-    NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
-    RunCodeRunner,
+    encode_tools_error_info, NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo,
+    RunCodeExecOutcome, RunCodeHost, RunCodeRunner,
 };
 pub use gateway::{
     BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway,

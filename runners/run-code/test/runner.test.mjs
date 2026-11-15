@@ -386,3 +386,144 @@ test("cancel aborts active call and revokes pending IPC", async (t) => {
   await new Promise((r) => setTimeout(r, 80));
   assert.equal(runner.rpcCalls.length, callsBeforeCancel);
 });
+
+
+test("host realm isolation: no host constructors, no prototype leakage, and constructor escape blocked", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.read") {
+      return { path: msg.args.path, content: "ok" };
+    }
+    throw Object.assign(new Error("denied"), { code: "PERMISSION_DENIED", detail: { path: msg.args?.path } });
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // Call 1: pollute exposed built-in prototypes and test constructor escape attempts
+  const r1 = await runner.exec(
+    "realm-1",
+    `
+      Array.prototype.w12Marker = "call1-arr";
+      Uint8Array.prototype.w12Marker = "call1-u8";
+      Error.prototype.w12Marker = "call1-err";
+      AbortSignal.prototype.w12Marker = "call1-sig";
+
+      function tryCall(fn) {
+        try {
+          return { ok: true, value: fn() };
+        } catch (e) {
+          return { ok: false, name: e.name, message: e.message };
+        }
+      }
+
+      const readRes = await h.read("a.txt");
+      let writeErr = null;
+      try {
+        await h.write("b.txt", "x");
+      } catch (e) {
+        writeErr = {
+          isGuestError: e instanceof Error,
+          code: e.code,
+          detailPath: e.detail && e.detail.path,
+          escape: tryCall(() => e.constructor.constructor("return process")()),
+        };
+      }
+
+      return {
+        hasBridge: "__harnessBridge" in globalThis,
+        hasBuffer: typeof Buffer !== "undefined",
+        hasURL: typeof URL !== "undefined",
+        hasProcess: typeof process !== "undefined",
+        hReadEscape: tryCall(() => h.read.constructor("return process")()),
+        hWriteEscape: tryCall(() => h.write.constructor("return process")()),
+        consoleEscape: tryCall(() => console.log.constructor("return process")()),
+        timerEscape: tryCall(() => setTimeout.constructor("return process")()),
+        signalEscape: tryCall(() => h.signal.constructor.constructor("return process")()),
+        signalMethodEscape: tryCall(() => h.signal.addEventListener.constructor("return process")()),
+        readResIsGuestObj: readRes instanceof Object,
+        timerHandleType: typeof setTimeout(() => {}, 1000),
+        writeErr,
+      };
+    `,
+  );
+  assert.equal(r1.ok, true, JSON.stringify(r1));
+  assert.equal(r1.value.hasBridge, false);
+  assert.equal(r1.value.hasBuffer, false);
+  assert.equal(r1.value.hasURL, false);
+  assert.equal(r1.value.hasProcess, false);
+  assert.equal(r1.value.hReadEscape.ok, false);
+  assert.equal(r1.value.hWriteEscape.ok, false);
+  assert.equal(r1.value.consoleEscape.ok, false);
+  assert.equal(r1.value.timerEscape.ok, false);
+  assert.equal(r1.value.signalEscape.ok, false);
+  assert.equal(r1.value.signalMethodEscape.ok, false);
+  assert.equal(r1.value.readResIsGuestObj, true);
+  assert.equal(r1.value.timerHandleType, "number");
+  assert.equal(r1.value.writeErr.isGuestError, true);
+  assert.equal(r1.value.writeErr.code, "PERMISSION_DENIED");
+  assert.equal(r1.value.writeErr.detailPath, "b.txt");
+  assert.equal(r1.value.writeErr.escape.ok, false);
+
+  // Call 2: none of the prototype markers from Call 1 may survive
+  const r2 = await runner.exec(
+    "realm-2",
+    `
+      return {
+        arr: Array.prototype.w12Marker === undefined,
+        u8: Uint8Array.prototype.w12Marker === undefined,
+        err: Error.prototype.w12Marker === undefined,
+        sig: AbortSignal.prototype.w12Marker === undefined,
+      };
+    `,
+  );
+  assert.equal(r2.ok, true);
+  assert.deepEqual(r2.value, { arr: true, u8: true, err: true, sig: true });
+});
+
+test("unawaited in-flight RPCs are drained before exec_result and errors propagate", async (t) => {
+  let mode = "ok";
+  let completedWrite = false;
+  const runner = new RunnerHarness(async (msg) => {
+    if (msg.tool === "h.write") {
+      if (mode === "hang") {
+        await new Promise(() => {});
+      }
+      await new Promise((r) => setTimeout(r, 35));
+      if (mode === "deny") {
+        throw Object.assign(new Error("PERMISSION_DENIED: rejected"), {
+          code: "PERMISSION_DENIED",
+          detail: { path: msg.args.path },
+        });
+      }
+      completedWrite = true;
+      return { path: msg.args.path, ok: true };
+    }
+    return { ok: true };
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // 1. Approved / succeeded unawaited h.write settles before exec_result
+  mode = "ok";
+  completedWrite = false;
+  const rOk = await runner.exec("drain-ok", `h.write("a.txt", "x"); return "done";`, 1000);
+  assert.equal(rOk.ok, true, JSON.stringify(rOk));
+  assert.equal(rOk.value, "done");
+  assert.equal(completedWrite, true);
+  assert.equal(rOk.drained_rpcs?.length, 1);
+  assert.equal(rOk.drained_rpcs?.[0]?.ok, true);
+
+  // 2. Rejected unawaited h.write fails exec_result with RPC error
+  mode = "deny";
+  completedWrite = false;
+  const rDeny = await runner.exec("drain-deny", `h.write("a.txt", "x"); return "done";`, 1000);
+  assert.equal(rDeny.ok, false);
+  assert.equal(rDeny.error.code, "PERMISSION_DENIED");
+  assert.equal(rDeny.error.detail?.path, "a.txt");
+  assert.equal(completedWrite, false);
+
+  // 3. Hanging unawaited h.write hits overall timeout
+  mode = "hang";
+  const rTimeout = await runner.exec("drain-to", `h.write("a.txt", "x"); return "done";`, 80);
+  assert.equal(rTimeout.ok, false);
+  assert.equal(rTimeout.error.code, "TIMEOUT");
+});

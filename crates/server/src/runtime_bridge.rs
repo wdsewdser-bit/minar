@@ -32,8 +32,8 @@ use harness_runtime::{
 };
 use harness_store::{IdempotentCommand, Store};
 use harness_tools::{
-    BatchOptions, CancelToken, PreflightStatus, RunCodeConfig, RunCodeHost, RunCodeRunner,
-    ToolGateway, ToolsError,
+    encode_tools_error_info, BatchOptions, BatchReport, CancelToken, PreflightStatus,
+    RunCodeConfig, RunCodeErrorInfo, RunCodeHost, RunCodeRunner, ToolGateway, ToolsError,
 };
 use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
@@ -555,6 +555,39 @@ impl PermissionManager {
         }
     }
 
+    pub fn resolve_cancelled(&self, permission_id: &str) {
+        let session_id = {
+            let mut guard = self.entries.lock().expect("permissions");
+            let Some(entry) = guard.get_mut(permission_id) else {
+                return;
+            };
+            if entry.resolved_decision.is_some() {
+                return;
+            }
+            entry.resolved_decision = Some(PermissionDecisionKind::Reject);
+            entry.waiter.take();
+            entry.session_id.clone()
+        };
+        let now = auth::now_ms();
+        let payload = json!({
+            "permission_id": permission_id,
+            "decision": "reject",
+            "reason": "cancelled",
+        });
+        let result = append_internal_event(
+            &self.dispatcher,
+            &session_id,
+            "permission.resolved",
+            None,
+            payload,
+            None,
+            now,
+        );
+        if let Err(e) = result {
+            record_runtime_error(&self.dispatcher, &session_id, None, "permission.cancelled", &e.to_string());
+        }
+    }
+
     pub fn reply(
         &self,
         device: &Device,
@@ -734,6 +767,19 @@ struct SessionRunCodeHost {
     tracked_op_succeeded: bool,
 }
 
+struct RpcCancelHookGuard {
+    cancel: Option<CancelToken>,
+    hook_id: Option<u64>,
+}
+
+impl Drop for RpcCancelHookGuard {
+    fn drop(&mut self) {
+        if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
+            c.unregister_abort_hook(id);
+        }
+    }
+}
+
 impl RunCodeHost for SessionRunCodeHost {
     fn call_tool(
         &mut self,
@@ -741,6 +787,12 @@ impl RunCodeHost for SessionRunCodeHost {
         args: Value,
         cancel: Option<CancelToken>,
     ) -> std::result::Result<Value, ToolsError> {
+        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(ToolsError::Cancelled(
+                "CANCELLED: run_code call already cancelled or timed out".to_owned(),
+            ));
+        }
+
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(
                 "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"
@@ -774,14 +826,30 @@ impl RunCodeHost for SessionRunCodeHost {
                         )
                     })?;
 
+                let rpc_async_cancel = CancellationToken::new();
+                let hook_id = cancel.as_ref().and_then(|c| {
+                    let ac = rpc_async_cancel.clone();
+                    c.register_abort_hook(move || ac.cancel())
+                });
+                let _hook_guard = RpcCancelHookGuard {
+                    cancel: cancel.clone(),
+                    hook_id,
+                };
+
                 let permissions = Arc::clone(&self.permissions);
                 let async_cancel = self.async_cancel.clone();
                 let decision = self.tokio_handle.block_on(async move {
                     tokio::select! {
                         _ = async_cancel.cancelled() => {
-                            permissions.resolve_timeout(&perm_id);
+                            permissions.resolve_cancelled(&perm_id);
                             Err(ToolsError::Cancelled(
                                 "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
+                            ))
+                        }
+                        _ = rpc_async_cancel.cancelled() => {
+                            permissions.resolve_cancelled(&perm_id);
+                            Err(ToolsError::Cancelled(
+                                "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned(),
                             ))
                         }
                         _ = tokio::time::sleep_until(deadline) => {
@@ -800,12 +868,22 @@ impl RunCodeHost for SessionRunCodeHost {
             }
         }
 
+        if self.async_cancel.is_cancelled() || cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+            return Err(ToolsError::Cancelled(
+                "CANCELLED: run_code call expired or cancelled before gateway execution".to_owned(),
+            ));
+        }
+
         let val = {
             let mut gw = self.gateway.lock().expect("gateway");
             gw.call_tool_with_cancel(tool, args, cancel)?
         };
         if is_mutating_tool(tool) {
-            self.tracked_op_succeeded = true;
+            let bash_aborted = matches!(tool, "bash" | "h.bash")
+                && val.get("cancelled").and_then(Value::as_bool) == Some(true);
+            if !bash_aborted {
+                self.tracked_op_succeeded = true;
+            }
         }
         Ok(val)
     }
@@ -817,6 +895,62 @@ fn map_preflight_status(status: PreflightStatus) -> PreflightCompileStatus {
         PreflightStatus::Failed => PreflightCompileStatus::Failed,
         PreflightStatus::Skipped | PreflightStatus::NotRun => PreflightCompileStatus::Skipped,
     }
+}
+
+fn format_run_code_failure_json(
+    err: &RunCodeErrorInfo,
+    logs: &[String],
+    report: Option<&BatchReport>,
+) -> String {
+    let mut err_obj = serde_json::Map::new();
+    err_obj.insert("code".to_owned(), json!(err.code));
+    err_obj.insert("message".to_owned(), json!(err.message));
+    if let Some(detail) = &err.detail {
+        if !detail.is_null() {
+            err_obj.insert("detail".to_owned(), detail.clone());
+        }
+    }
+    if let Some(stack) = &err.stack {
+        err_obj.insert("stack".to_owned(), json!(stack));
+    }
+
+    let mut out_obj = serde_json::Map::new();
+    out_obj.insert("ok".to_owned(), Value::Bool(false));
+    out_obj.insert("error".to_owned(), Value::Object(err_obj));
+    if !logs.is_empty() {
+        out_obj.insert("logs".to_owned(), json!(logs));
+    }
+    if let Some(report) = report {
+        if !report.changes.is_empty() {
+            out_obj.insert("applied_changes".to_owned(), json!(report.changes));
+            out_obj.insert("applied_writes_retained".to_owned(), Value::Bool(true));
+            out_obj.insert(
+                "note".to_owned(),
+                json!(format!(
+                    "{} file write(s) in this batch remain applied on disk and were not rolled back.",
+                    report.changes.len()
+                )),
+            );
+        }
+        if let Some(pf) = &report.preflight {
+            out_obj.insert("preflight".to_owned(), json!(pf));
+        }
+        if !report.diagnostics.is_empty() {
+            out_obj.insert("diagnostics".to_owned(), json!(report.diagnostics));
+        }
+        if let Some(rej) = report.rejection_code {
+            if rej == harness_types::RejectionCode::PreflightFailedNoSquash {
+                out_obj.insert("rejection_code".to_owned(), json!(rej.code_name()));
+            }
+        }
+    }
+    serde_json::to_string(&Value::Object(out_obj)).unwrap_or_else(|_| {
+        json!({
+            "ok": false,
+            "error": { "code": err.code, "message": err.message }
+        })
+        .to_string()
+    })
 }
 
 impl ToolRunner for SessionToolRunner {
@@ -972,7 +1106,7 @@ impl ToolRunner for SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    exec_res.map(|outcome| (outcome, report, host.tracked_op_succeeded))
+                    Ok((exec_res, report, host.tracked_op_succeeded))
                 });
 
                 let joined = tokio::select! {
@@ -982,12 +1116,12 @@ impl ToolRunner for SessionToolRunner {
                         worker.await
                     }
                 };
-                let exec_res = joined.unwrap_or_else(|e| {
+                let joined_res = joined.unwrap_or_else(|e| {
                     Err(ToolsError::Io(std::io::Error::other(e.to_string())))
                 });
 
-                return match exec_res {
-                    Ok((outcome, report, tracked_op_succeeded)) => {
+                return match joined_res {
+                    Ok((exec_res, report, tracked_op_succeeded)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
                             let t2 = match pf.status {
@@ -1012,89 +1146,128 @@ impl ToolRunner for SessionToolRunner {
                                 auth::now_ms(),
                             );
                         }
-                        if outcome.ok {
-                            let mut out_obj = serde_json::Map::new();
-                            out_obj.insert("ok".to_owned(), Value::Bool(true));
-                            out_obj.insert("value".to_owned(), outcome.value);
-                            if !outcome.logs.is_empty() {
-                                out_obj.insert("logs".to_owned(), json!(outcome.logs));
-                            }
-                            if !report.changes.is_empty() {
-                                out_obj.insert("applied_changes".to_owned(), json!(report.changes));
-                            }
-                            if let Some(pf) = &report.preflight {
-                                out_obj.insert("preflight".to_owned(), json!(pf));
-                            }
-                            if let Some(rej) = report.rejection_code {
-                                if rej == harness_types::RejectionCode::PreflightFailedNoSquash {
-                                    out_obj.insert("rejection_code".to_owned(), json!(rej.code_name()));
+                        match exec_res {
+                            Ok(outcome) if outcome.ok => {
+                                let mut out_obj = serde_json::Map::new();
+                                out_obj.insert("ok".to_owned(), Value::Bool(true));
+                                out_obj.insert("value".to_owned(), outcome.value);
+                                if !outcome.logs.is_empty() {
+                                    out_obj.insert("logs".to_owned(), json!(outcome.logs));
+                                }
+                                if !report.changes.is_empty() {
+                                    out_obj.insert("applied_changes".to_owned(), json!(report.changes));
+                                }
+                                if let Some(pf) = &report.preflight {
+                                    out_obj.insert("preflight".to_owned(), json!(pf));
+                                }
+                                if !report.diagnostics.is_empty() {
+                                    out_obj.insert("diagnostics".to_owned(), json!(report.diagnostics));
+                                }
+                                if let Some(rej) = report.rejection_code {
+                                    if rej == harness_types::RejectionCode::PreflightFailedNoSquash {
+                                        out_obj.insert("rejection_code".to_owned(), json!(rej.code_name()));
+                                    }
+                                }
+                                let out_str = serde_json::to_string(&Value::Object(out_obj))
+                                    .unwrap_or_else(|_| "{}".to_owned());
+                                append_observed_event(
+                                    &dispatcher,
+                                    &session_id,
+                                    "tool.state",
+                                    None,
+                                    json!({
+                                        "call_id": call_id.as_str(),
+                                        "state": "completed",
+                                        "name": name,
+                                        "effect_class": effect_class,
+                                    }),
+                                    None,
+                                    auth::now_ms(),
+                                );
+                                ToolExecResult {
+                                    output: out_str,
+                                    is_error: false,
+                                    applied_file_changes: report.changes.len(),
+                                    squash_requested: squash_transaction && report.squash_allowed,
+                                    tracked_op_succeeded,
+                                    preflight_status: pf_status,
+                                    slump_signal: None,
                                 }
                             }
-                            let out_str = serde_json::to_string(&Value::Object(out_obj))
-                                .unwrap_or_else(|_| "{}".to_owned());
-                            append_observed_event(
-                                &dispatcher,
-                                &session_id,
-                                "tool.state",
-                                None,
-                                json!({
-                                    "call_id": call_id.as_str(),
-                                    "state": "completed",
-                                    "name": name,
-                                    "effect_class": effect_class,
-                                }),
-                                None,
-                                auth::now_ms(),
-                            );
-                            ToolExecResult {
-                                output: out_str,
-                                is_error: false,
-                                applied_file_changes: report.changes.len(),
-                                squash_requested: squash_transaction && report.squash_allowed,
-                                tracked_op_succeeded,
-                                preflight_status: pf_status,
-                                slump_signal: None,
+                            Ok(outcome) => {
+                                let err = outcome.error.unwrap_or(RunCodeErrorInfo {
+                                    code: "EXEC_ERROR".to_owned(),
+                                    message: "run_code execution failed".to_owned(),
+                                    stack: None,
+                                    detail: None,
+                                });
+                                let err_summary = format!("{}: {}", err.code, err.message);
+                                let out_str = format_run_code_failure_json(
+                                    &err,
+                                    &outcome.logs,
+                                    Some(&report),
+                                );
+                                append_observed_event(
+                                    &dispatcher,
+                                    &session_id,
+                                    "tool.state",
+                                    None,
+                                    json!({
+                                        "call_id": call_id.as_str(),
+                                        "state": "failed",
+                                        "name": name,
+                                        "error": err_summary,
+                                        "effect_class": effect_class,
+                                    }),
+                                    None,
+                                    auth::now_ms(),
+                                );
+                                ToolExecResult {
+                                    output: out_str,
+                                    is_error: true,
+                                    applied_file_changes: report.changes.len(),
+                                    squash_requested: false,
+                                    tracked_op_succeeded: false,
+                                    preflight_status: pf_status,
+                                    slump_signal: None,
+                                }
                             }
-                        } else {
-                            let err = outcome.error.unwrap_or(harness_tools::RunCodeErrorInfo {
-                                code: "EXEC_ERROR".to_owned(),
-                                message: "run_code execution failed".to_owned(),
-                                stack: None,
-                                detail: None,
-                            });
-                            let msg = format!("{}: {}", err.code, err.message);
-                            append_observed_event(
-                                &dispatcher,
-                                &session_id,
-                                "tool.state",
-                                None,
-                                json!({
-                                    "call_id": call_id.as_str(),
-                                    "state": "failed",
-                                    "name": name,
-                                    "error": msg,
-                                    "effect_class": effect_class,
-                                }),
-                                None,
-                                auth::now_ms(),
-                            );
-                            ToolExecResult {
-                                output: msg,
-                                is_error: true,
-                                applied_file_changes: report.changes.len(),
-                                squash_requested: false,
-                                tracked_op_succeeded: false,
-                                preflight_status: pf_status,
-                                slump_signal: None,
+                            Err(err) => {
+                                let err_info = encode_tools_error_info(&err);
+                                let err_summary = format!("{}: {}", err_info.code, err_info.message);
+                                let out_str =
+                                    format_run_code_failure_json(&err_info, &[], Some(&report));
+                                append_observed_event(
+                                    &dispatcher,
+                                    &session_id,
+                                    "tool.state",
+                                    None,
+                                    json!({
+                                        "call_id": call_id.as_str(),
+                                        "state": "failed",
+                                        "name": name,
+                                        "error": err_summary,
+                                        "effect_class": effect_class,
+                                    }),
+                                    None,
+                                    auth::now_ms(),
+                                );
+                                ToolExecResult {
+                                    output: out_str,
+                                    is_error: true,
+                                    applied_file_changes: report.changes.len(),
+                                    squash_requested: false,
+                                    tracked_op_succeeded: false,
+                                    preflight_status: pf_status,
+                                    slump_signal: None,
+                                }
                             }
                         }
                     }
                     Err(err) => {
-                        let code_prefix = err
-                            .rejection_code()
-                            .map(|c| format!("{}: ", c.code_name()))
-                            .unwrap_or_default();
-                        let msg = format!("{code_prefix}{err}");
+                        let err_info = encode_tools_error_info(&err);
+                        let err_summary = format!("{}: {}", err_info.code, err_info.message);
+                        let out_str = format_run_code_failure_json(&err_info, &[], None);
                         append_observed_event(
                             &dispatcher,
                             &session_id,
@@ -1104,14 +1277,14 @@ impl ToolRunner for SessionToolRunner {
                                 "call_id": call_id.as_str(),
                                 "state": "failed",
                                 "name": name,
-                                "error": msg,
+                                "error": err_summary,
                                 "effect_class": effect_class,
                             }),
                             None,
                             auth::now_ms(),
                         );
                         ToolExecResult {
-                            output: msg,
+                            output: out_str,
                             is_error: true,
                             applied_file_changes: 0,
                             squash_requested: false,

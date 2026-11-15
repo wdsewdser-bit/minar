@@ -373,3 +373,53 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
     assert_ne!(res.runner_pid, pid1);
     assert_eq!(runner.spawn_count(), 2);
 }
+
+
+#[test]
+fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    let start = std::time::Instant::now();
+    let res = runner.exec(
+        "to-bash-1",
+        r#"
+            return await h.bash(
+                "Start-Sleep -Seconds 3; Set-Content -LiteralPath late.txt -Value late",
+                { shell: "power_shell", timeout_ms: 10000 }
+            );
+        "#,
+        Some(500),
+        None,
+        &mut gw,
+    );
+    let elapsed = start.elapsed();
+    assert!(
+        elapsed < Duration::from_secs(2),
+        "expected overall timeout ~500ms, took {elapsed:?}"
+    );
+    match res {
+        Ok(out) => {
+            assert!(!out.ok);
+            assert_eq!(out.error.as_ref().map(|e| e.code.as_str()), Some("TIMEOUT"));
+        }
+        Err(ToolsError::RunCode { code, .. }) => {
+            assert_eq!(code, "TIMEOUT");
+        }
+        Err(other) => panic!("expected TIMEOUT, got {other:?}"),
+    }
+
+    // Wait past the original 3s sleep to prove JobObject killed powershell and late.txt is never created
+    thread::sleep(Duration::from_millis(3200));
+    assert!(
+        !ws.join("late.txt").exists(),
+        "late.txt must not be created after run_code timeout aborted bash"
+    );
+
+    // Runner stays usable (or respawns cleanly) for subsequent calls
+    let after = runner
+        .exec("to-bash-after", "return 'ok-after-timeout';", Some(2000), None, &mut gw)
+        .unwrap();
+    assert!(after.ok);
+    assert_eq!(after.value, "ok-after-timeout");
+}

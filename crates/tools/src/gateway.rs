@@ -697,6 +697,11 @@ impl ToolGateway {
 
     /// Dispatch with the owning turn's process cancellation token.
     pub fn call_tool_with_cancel(&mut self, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
+        if cancel.as_ref().is_some_and(crate::CancelToken::is_cancelled) {
+            return Err(ToolsError::Cancelled(
+                "CANCELLED: tool call cancelled before execution".to_owned(),
+            ));
+        }
         match name {
             "read" | "h.read" => {
                 #[derive(Deserialize)]

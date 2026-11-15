@@ -7,7 +7,7 @@ use std::io::{BufRead, BufReader, BufWriter, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::{mpsc, Arc, Mutex};
+use std::sync::{mpsc, Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -175,6 +175,25 @@ impl Drop for CancelHookGuard {
     fn drop(&mut self) {
         if let (Some(c), Some(id)) = (self.cancel.as_ref(), self.hook_id.take()) {
             c.unregister_abort_hook(id);
+        }
+    }
+}
+
+struct WatchdogGuard {
+    done: Arc<(Mutex<bool>, Condvar)>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl Drop for WatchdogGuard {
+    fn drop(&mut self) {
+        {
+            let (lock, cvar) = &*self.done;
+            let mut done = lock.lock().unwrap_or_else(|e| e.into_inner());
+            *done = true;
+            cvar.notify_all();
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
         }
     }
 }
@@ -429,9 +448,13 @@ impl RunCodeRunner {
         let proc = self.process.as_mut().expect("runner started");
         let runner_pid = proc.root_pid;
         let kill_handle = Arc::clone(&proc.kill_handle);
+        let exec_cancel = CancelToken::new();
+        let timed_out_by_watchdog = Arc::new(AtomicBool::new(false));
         let hook_id = cancel.as_ref().and_then(|c| {
             let kh = Arc::clone(&kill_handle);
+            let ec = exec_cancel.clone();
             c.register_abort_hook(move || {
+                ec.cancel();
                 kh.kill_tree();
             })
         });
@@ -441,8 +464,58 @@ impl RunCodeRunner {
         };
 
         let call_start = Instant::now();
-        let outer_deadline =
-            call_start + Duration::from_millis(js_timeout_ms) + self.config.extra_grace_timeout;
+        let js_deadline = call_start + Duration::from_millis(js_timeout_ms);
+        let outer_deadline = js_deadline + self.config.extra_grace_timeout;
+
+        let watchdog_done = Arc::new((Mutex::new(false), Condvar::new()));
+        let watchdog_handle = {
+            let done_pair = Arc::clone(&watchdog_done);
+            let ec = exec_cancel.clone();
+            let kh = Arc::clone(&kill_handle);
+            let caller_cancel = cancel.clone();
+            let to_flag = Arc::clone(&timed_out_by_watchdog);
+            std::thread::Builder::new()
+                .name("harness-runcode-watchdog".to_owned())
+                .spawn(move || {
+                    let (lock, cvar) = &*done_pair;
+                    let mut guard = lock.lock().unwrap_or_else(|e| e.into_inner());
+                    while !*guard {
+                        let rem = js_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                    if *guard {
+                        return;
+                    }
+                    if !caller_cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
+                        to_flag.store(true, Ordering::Release);
+                    }
+                    ec.cancel();
+
+                    while !*guard {
+                        let rem = outer_deadline.saturating_duration_since(Instant::now());
+                        if rem.is_zero() {
+                            break;
+                        }
+                        let (g, _) = cvar
+                            .wait_timeout(guard, rem)
+                            .unwrap_or_else(|e| e.into_inner());
+                        guard = g;
+                    }
+                    if !*guard {
+                        kh.kill_tree();
+                    }
+                })?
+        };
+        let _watchdog_guard = WatchdogGuard {
+            done: watchdog_done,
+            handle: Some(watchdog_handle),
+        };
 
         loop {
             if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
@@ -478,13 +551,36 @@ impl RunCodeRunner {
                         let tool = msg["tool"].as_str().unwrap_or("").to_owned();
                         let args = msg.get("args").cloned().unwrap_or_else(|| json!({}));
 
-                        let call_res = host.call_tool(&tool, args, cancel.clone());
+                        if timed_out_by_watchdog.load(Ordering::Acquire) {
+                            if let Some(proc_mut) = self.process.as_mut() {
+                                let _ = proc_mut.write_json_line(&json!({
+                                    "type": "cancel",
+                                    "call_id": call_id,
+                                    "code": "TIMEOUT",
+                                    "reason": format!("run_code exceeded timeout of {js_timeout_ms}ms"),
+                                }));
+                            }
+                            continue;
+                        }
+
+                        let call_res = host.call_tool(&tool, args, Some(exec_cancel.clone()));
                         if cancel.as_ref().is_some_and(CancelToken::is_cancelled) {
                             self.force_kill_process();
                             return Err(ToolsError::Cancelled(
                                 "CANCELLED: run_code cancelled during host tool callback"
                                     .to_owned(),
                             ));
+                        }
+                        if timed_out_by_watchdog.load(Ordering::Acquire) {
+                            if let Some(proc_mut) = self.process.as_mut() {
+                                let _ = proc_mut.write_json_line(&json!({
+                                    "type": "cancel",
+                                    "call_id": call_id,
+                                    "code": "TIMEOUT",
+                                    "reason": format!("run_code exceeded timeout of {js_timeout_ms}ms"),
+                                }));
+                            }
+                            continue;
                         }
 
                         let reply = match call_res {
@@ -575,6 +671,16 @@ impl RunCodeRunner {
                 },
                 Ok(RunnerEvent::Cancelled) => {
                     self.force_kill_process();
+                    if !cancel.as_ref().is_some_and(CancelToken::is_cancelled)
+                        && timed_out_by_watchdog.load(Ordering::Acquire)
+                    {
+                        return Err(ToolsError::RunCode {
+                            code: "TIMEOUT".to_owned(),
+                            message: format!(
+                                "TIMEOUT: run_code exceeded outer deadline ({js_timeout_ms}ms) and runner was terminated"
+                            ),
+                        });
+                    }
                     return Err(ToolsError::Cancelled(
                         "CANCELLED: run_code cancelled; runner process tree terminated".to_owned(),
                     ));
@@ -806,6 +912,17 @@ fn drain_stderr_lines<R: Read>(stderr: R, tail: Arc<Mutex<VecDeque<String>>>) {
             guard.pop_front();
         }
         guard.push_back(line);
+    }
+}
+
+/// Encode ToolsError into structured RunCodeErrorInfo preserving code, message, and detail.
+pub fn encode_tools_error_info(err: &ToolsError) -> RunCodeErrorInfo {
+    let (code, message, detail) = encode_tools_error(err);
+    RunCodeErrorInfo {
+        code,
+        message,
+        stack: None,
+        detail: if detail.is_null() { None } else { Some(detail) },
     }
 }
 
