@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 use std::future::{poll_fn, Future};
 use std::pin::Pin;
 use std::sync::Arc;
+use std::time::Duration;
 
 use futures_core::Stream;
 use harness_types::events::{PreflightCompileStatus, RunStatus};
@@ -29,6 +30,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::cache_guard::{
     CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
+    PersistDowngradeTask,
 };
 use crate::policy::{
     evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
@@ -49,6 +51,8 @@ pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
+/// 关闭时等待已 abort 在飞任务退出的超时上限 / Timeout waiting for aborted in-flight task on shutdown.
+const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -101,6 +105,8 @@ impl ToolExecResult {
 
     /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
     /// Mark that this tool call executed a successful tracked op (`h.edit`/`h.bash`).
+    // TODO(W12): W12 工具层接入 `Compact2` 时在此设置真实内部受追踪操作成功信号。
+    // TODO(W12): W12 tool runner will populate `tracked_op_succeeded` from `run_code` inner ops.
     pub fn with_tracked_op_succeeded(mut self, succeeded: bool) -> Self {
         self.tracked_op_succeeded = succeeded;
         self
@@ -151,6 +157,8 @@ pub enum RuntimeError {
     DowngradeStoreIo(String),
     #[error("pending turn queue full (capacity {capacity})")]
     QueueFull { capacity: usize },
+    #[error("effort override conflict on queued turn '{input_id}': request already specifies an override")]
+    EffortOverrideConflict { input_id: String },
 }
 
 /// 会话 Actor 启动配置 / Configuration used to spawn a `SessionActor`.
@@ -370,13 +378,10 @@ impl SessionActorHandle {
         B: RuntimeBackend,
         T: ToolRunner,
     {
-        let guard = match config.downgrade_store {
-            Some((store, table_version, clock)) => {
-                CacheInvalidationGuard::with_store(table_version, clock, store)
-            }
-            None => CacheInvalidationGuard::new(),
-        };
-        let router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
+        let router = TierRouter::new_with_guard(
+            config.router_config.clone(),
+            CacheInvalidationGuard::new(),
+        )?;
         let (tx, rx) = mpsc::channel(64);
         let actor = SessionActor {
             session_id: config.session_id,
@@ -389,6 +394,7 @@ impl SessionActorHandle {
             max_pending_turns: config.max_pending_turns,
             backend,
             tools,
+            pending_store_init: config.downgrade_store,
             pending_turns: VecDeque::new(),
             active_turn: None,
             hot_cache_preserved: true,
@@ -398,6 +404,7 @@ impl SessionActorHandle {
             next_msg_seq: 1,
             startup_warnings_emitted: false,
             next_step_routing_mode: RoutingMode::InPlace,
+            pending_once_override: None,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self { tx })
@@ -566,9 +573,15 @@ struct CollectedToolCall {
     input: Value,
 }
 
+struct PendingDowngradeTurnState {
+    output: StepModelOutput,
+    event: CacheDowngradeEvent,
+}
+
 enum InFlightPhase {
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
     RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
+    PersistingDowngrade(JoinHandle<(PendingDowngradeTurnState, Result<(), String>)>),
 }
 
 struct ActiveTurn {
@@ -589,7 +602,7 @@ struct ActiveTurn {
     step_routing_mode: RoutingMode,
     reverted_in_turn: bool,
     reverted_tier_name: Option<String>,
-    peak_effective_target: Option<ResolvedModelTarget>,
+    last_executed_target: Option<ResolvedModelTarget>,
     override_outcomes: Vec<OverrideOutcome>,
     slump_escalations: Vec<SlumpEscalation>,
     cache_downgrades: Vec<CacheDowngradeEvent>,
@@ -610,6 +623,7 @@ struct SessionActor<B, T> {
     max_pending_turns: usize,
     backend: Arc<B>,
     tools: Arc<T>,
+    pending_store_init: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
     pending_turns: VecDeque<QueuedTurn>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -619,6 +633,7 @@ struct SessionActor<B, T> {
     next_msg_seq: u64,
     startup_warnings_emitted: bool,
     next_step_routing_mode: RoutingMode,
+    pending_once_override: Option<ModelSelector>,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -627,18 +642,85 @@ where
     T: ToolRunner,
 {
     async fn run_loop(mut self, mut rx: mpsc::Receiver<ActorCommand>) {
+        let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
+        let mut early_cmds: VecDeque<ActorCommand> = VecDeque::new();
+
+        // 启动阶段把跨进程文件锁与磁盘加载移入 spawn_blocking，避免阻塞 Tokio 工作线程。
+        if let Some((store, version, clock)) = self.pending_store_init.take() {
+            let store_clone = Arc::clone(&store);
+            let version_clone = version.clone();
+            let clock_clone = Arc::clone(&clock);
+            let mut load_handle = tokio::task::spawn_blocking(move || {
+                let now_ms = clock_clone.now_ms();
+                store_clone.load(&version_clone, now_ms)
+            });
+            let mut aborted_during_init = false;
+            loop {
+                tokio::select! {
+                    res = &mut load_handle => {
+                        if let Ok(loaded) = res {
+                            self.tier_router.cache_guard_mut().apply_loaded_state(
+                                version,
+                                clock,
+                                store,
+                                loaded,
+                            );
+                        }
+                        break;
+                    }
+                    maybe_cmd = rx.recv() => {
+                        match maybe_cmd {
+                            Some(ActorCommand::Shutdown { reply }) => {
+                                load_handle.abort();
+                                let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut load_handle).await;
+                                shutdown_reply = Some(reply);
+                                aborted_during_init = true;
+                                break;
+                            }
+                            Some(other) => early_cmds.push_back(other),
+                            None => {
+                                load_handle.abort();
+                                let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut load_handle).await;
+                                aborted_during_init = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            if aborted_during_init {
+                while let Some(early) = early_cmds.pop_front() {
+                    reply_closed_to_command(early);
+                }
+                self.shutdown_and_drain(&mut rx).await;
+                if let Some(tx) = shutdown_reply.take() {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+        }
+
+        while let Some(early) = early_cmds.pop_front() {
+            if let Some(sr) = self.handle_command(early).await {
+                shutdown_reply = sr;
+                self.shutdown_and_drain(&mut rx).await;
+                if let Some(tx) = shutdown_reply.take() {
+                    let _ = tx.send(());
+                }
+                return;
+            }
+        }
+
         loop {
             match self.active_turn.take() {
                 None => match rx.recv().await {
                     Some(cmd) => {
-                        if self.handle_command(cmd).await {
+                        if let Some(sr) = self.handle_command(cmd).await {
+                            shutdown_reply = sr;
                             break;
                         }
                     }
-                    None => {
-                        self.shutdown_and_drain();
-                        break;
-                    }
+                    None => break,
                 },
                 Some(mut turn) => {
                     tokio::select! {
@@ -646,14 +728,12 @@ where
                             self.active_turn = Some(turn);
                             match maybe_cmd {
                                 Some(cmd) => {
-                                    if self.handle_command(cmd).await {
+                                    if let Some(sr) = self.handle_command(cmd).await {
+                                        shutdown_reply = sr;
                                         break;
                                     }
                                 }
-                                None => {
-                                    self.shutdown_and_drain();
-                                    break;
-                                }
+                                None => break,
                             }
                         }
                         res = poll_inflight(&mut turn.phase) => {
@@ -663,28 +743,48 @@ where
                 }
             }
         }
-        self.state = SessionActorState::Closed;
+
+        self.shutdown_and_drain(&mut rx).await;
+        if let Some(tx) = shutdown_reply {
+            let _ = tx.send(());
+        }
     }
 
-    fn shutdown_and_drain(&mut self) {
+    async fn shutdown_and_drain(&mut self, rx: &mut mpsc::Receiver<ActorCommand>) {
+        // 立即关闭命令接收队列，停止接收新命令后再中止在飞任务并排空历史命令。
+        rx.close();
         if let Some(mut turn) = self.active_turn.take() {
             turn.cancel.cancel();
-            match &turn.phase {
-                InFlightPhase::RunningStep(h) => h.abort(),
-                InFlightPhase::RunningTools(h) => h.abort(),
+            match turn.phase {
+                InFlightPhase::RunningStep(mut h) => {
+                    h.abort();
+                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
+                }
+                InFlightPhase::RunningTools(mut h) => {
+                    h.abort();
+                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
+                }
+                InFlightPhase::PersistingDowngrade(mut h) => {
+                    h.abort();
+                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
+                }
             }
             let _ = self.tier_router.on_turn_finished();
             if let Some(tx) = turn.reply.take() {
                 let _ = tx.send(Err(RuntimeError::ActorClosed));
             }
         }
+        self.pending_once_override = None;
         while let Some(queued) = self.pending_turns.pop_front() {
             let _ = queued.reply.send(Err(RuntimeError::ActorClosed));
+        }
+        while let Some(rem) = rx.recv().await {
+            reply_closed_to_command(rem);
         }
         self.state = SessionActorState::Closed;
     }
 
-    async fn handle_command(&mut self, cmd: ActorCommand) -> bool {
+    async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
             ActorCommand::SubmitTurn { request, reply } => {
                 let input_id = InputId(format!("input-{}", self.next_input_seq));
@@ -708,25 +808,46 @@ where
                         reply,
                     });
                 }
-                false
+                None
             }
             ActorCommand::SetEffort { selector, reply } => {
                 let caps = self.backend.capabilities();
-                if self.active_turn.is_some()
-                    && !self.pending_turns.is_empty()
-                    && selector.duration == OverrideDuration::Turn
-                {
-                    let res = self
-                        .tier_router
-                        .preview_override(&selector, &caps, self.estimated_window_tokens)
-                        .map_err(RuntimeError::Rejected);
-                    if res.is_ok() {
-                        if let Some(queued) = self.pending_turns.back_mut() {
-                            queued.request.override_selector = Some(selector);
+                if self.active_turn.is_some() {
+                    match selector.duration {
+                        // 排队中有待执行回合时，Turn 绑定到下一回合（队首）而非队尾，已有请求级越级则显式报冲突。
+                        OverrideDuration::Turn if !self.pending_turns.is_empty() => {
+                            if let Some(next_turn) = self.pending_turns.front_mut() {
+                                if next_turn.request.override_selector.is_some() {
+                                    let _ = reply.send(Err(RuntimeError::EffortOverrideConflict {
+                                        input_id: next_turn.input_id.0.clone(),
+                                    }));
+                                    return None;
+                                }
+                                let res = self
+                                    .tier_router
+                                    .preview_override(&selector, &caps, self.estimated_window_tokens)
+                                    .map_err(RuntimeError::Rejected);
+                                if res.is_ok() {
+                                    next_turn.request.override_selector = Some(selector);
+                                }
+                                let _ = reply.send(res);
+                            }
+                            return None;
                         }
+                        // Once 在活跃回合中只暂存至下一次实际发出的模型请求再消费，避免当前步骤直接结束时被未执行即归还或污染当前回合。
+                        OverrideDuration::Once => {
+                            let res = self
+                                .tier_router
+                                .preview_override(&selector, &caps, self.estimated_window_tokens)
+                                .map_err(RuntimeError::Rejected);
+                            if res.is_ok() {
+                                self.pending_once_override = Some(selector);
+                            }
+                            let _ = reply.send(res);
+                            return None;
+                        }
+                        OverrideDuration::Turn | OverrideDuration::Pinned => {}
                     }
-                    let _ = reply.send(res);
-                    return false;
                 }
 
                 let res = self
@@ -736,9 +857,6 @@ where
                 if let Ok(ref outcome) = res {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if let Some(turn) = self.active_turn.as_mut() {
-                        // 在 WaitingGate / Running 期间新收到的借调保留到下一步再消费，
-                        // 不被当前步骤的 on_step_finished 提前吃掉。
-                        turn.step_ran_with_once = false;
                         if outcome.previous != outcome.active {
                             turn.events.push(outcome.event.clone());
                         }
@@ -746,7 +864,7 @@ where
                     }
                 }
                 let _ = reply.send(res);
-                false
+                None
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
                 let res = self
@@ -764,12 +882,12 @@ where
                     }
                 }
                 let _ = reply.send(res);
-                false
+                None
             }
             ActorCommand::NotifyContextCompacted { reply } => {
                 self.tier_router.notify_all_context_compacted();
                 let _ = reply.send(());
-                false
+                None
             }
             ActorCommand::UpdateFeatures { features, reply } => {
                 if !features.enable_anti_slump {
@@ -777,7 +895,7 @@ where
                 }
                 self.features = features;
                 let _ = reply.send(());
-                false
+                None
             }
             ActorCommand::CancelActiveTurn { reply } => {
                 if let Some(turn) = self.active_turn.as_mut() {
@@ -787,27 +905,49 @@ where
                 } else {
                     let _ = reply.send(false);
                 }
-                false
+                None
             }
             ActorCommand::ClearCapabilityDowngrade {
                 provider_id,
                 model_id,
                 reply,
             } => {
-                let res = self
+                if let Some((store, version, now_ms)) = self
                     .tier_router
-                    .clear_capability_downgrade(&provider_id, &model_id)
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(res);
-                false
+                    .clear_capability_downgrade_in_memory(&provider_id, &model_id)
+                {
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || {
+                            store.clear_channel(&provider_id, &model_id, &version, now_ms)
+                        })
+                        .await
+                        .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
+                        .and_then(|r| r.map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())));
+                        let _ = reply.send(res);
+                    });
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
+                None
             }
             ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                let res = self
+                if let Some(store) = self
                     .tier_router
-                    .clear_all_capability_downgrades()
-                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
-                let _ = reply.send(res);
-                false
+                    .clear_all_capability_downgrades_in_memory()
+                {
+                    tokio::spawn(async move {
+                        let res = tokio::task::spawn_blocking(move || store.clear_all())
+                            .await
+                            .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
+                            .and_then(|r| {
+                                r.map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
+                            });
+                        let _ = reply.send(res);
+                    });
+                } else {
+                    let _ = reply.send(Ok(()));
+                }
+                None
             }
             ActorCommand::Snapshot { reply } => {
                 let _ = reply.send(SessionActorSnapshot {
@@ -827,13 +967,9 @@ where
                         .startup_warnings()
                         .to_vec(),
                 });
-                false
+                None
             }
-            ActorCommand::Shutdown { reply } => {
-                self.shutdown_and_drain();
-                let _ = reply.send(());
-                true
-            }
+            ActorCommand::Shutdown { reply } => Some(Some(reply)),
         }
     }
 
@@ -850,7 +986,14 @@ where
         let caps = self.backend.capabilities();
         let mut initial_events = Vec::new();
         let mut initial_overrides = Vec::new();
-        if let Some(selector) = queued.request.override_selector.clone() {
+        let effective_selector = queued.request.override_selector.clone().or_else(|| {
+            if self.tier_router.active_override_duration().is_none() {
+                self.pending_once_override.take()
+            } else {
+                None
+            }
+        });
+        if let Some(selector) = effective_selector {
             match self.tier_router.apply_override(
                 selector,
                 &caps,
@@ -930,7 +1073,7 @@ where
             step_routing_mode: RoutingMode::InPlace,
             reverted_in_turn: false,
             reverted_tier_name: None,
-            peak_effective_target: None,
+            last_executed_target: None,
             override_outcomes: initial_overrides,
             slump_escalations: Vec::new(),
             cache_downgrades: Vec::new(),
@@ -955,11 +1098,33 @@ where
     }
 
     fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
+        if let Some(pending_once) = self.pending_once_override.take() {
+            let caps = self.backend.capabilities();
+            match self.tier_router.apply_override(
+                pending_once,
+                &caps,
+                self.estimated_window_tokens,
+            ) {
+                Ok(outcome) => {
+                    self.next_step_routing_mode = outcome.routing_mode;
+                    if outcome.previous != outcome.active {
+                        turn.events.push(outcome.event.clone());
+                    }
+                    turn.override_outcomes.push(outcome);
+                }
+                Err(rej) => {
+                    turn.rejections.push(rej);
+                }
+            }
+        }
         let active = self.tier_router.active().clone();
+        turn.last_executed_target = Some(active.clone());
         turn.step_provider_id = active.provider_id.clone();
         turn.step_model_id = active.model_id.clone();
         turn.step_ran_with_once =
             self.tier_router.active_override_duration() == Some(OverrideDuration::Once);
+        // TODO(W08): W08 实现 `ShadowConsultAndInject` 旁路会诊隔离（不携带全量主线历史并发注入结果）。
+        // TODO(W08): W08 will isolate shadow-consult requests from full main messages and inject summaries.
         turn.step_routing_mode = self.next_step_routing_mode;
         self.next_step_routing_mode = RoutingMode::InPlace;
         let step_num = turn.steps_executed + 1;
@@ -1004,107 +1169,61 @@ where
                     }
                     Ok(output) => {
                         if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
-                            if let Some(usage) = output.last_usage {
-                                if let Some(alert) = self.tier_router.observe_usage(
-                                    &turn.step_provider_id,
-                                    &turn.step_model_id,
-                                    usage.cache_read_tokens,
-                                ) {
+                            if let Some(ref usage) = output.last_usage {
+                                if let Some((alert, maybe_task)) =
+                                    self.tier_router.observe_usage_deferred(
+                                        &turn.step_provider_id,
+                                        &turn.step_model_id,
+                                        usage.cache_read_tokens,
+                                    )
+                                {
+                                    if let Some(task) = maybe_task {
+                                        let pending_state = PendingDowngradeTurnState {
+                                            output,
+                                            event: alert,
+                                        };
+                                        let handle = tokio::task::spawn_blocking(move || {
+                                            let res = task.execute().map_err(|e| e.to_string());
+                                            (pending_state, res)
+                                        });
+                                        turn.phase = InFlightPhase::PersistingDowngrade(handle);
+                                        self.active_turn = Some(turn);
+                                        return;
+                                    }
                                     turn.events.push(alert.persistent_event.clone());
                                     turn.warnings.push(alert.notification.clone());
-                                    if let Some(pw) = alert.persist_warning.clone() {
-                                        turn.warnings.push(pw);
-                                    }
                                     turn.cache_downgrades.push(alert);
                                 }
                             }
                         }
-
-                        if !output.text.is_empty() {
-                            if !turn.assistant_text.is_empty() {
-                                turn.assistant_text.push('\n');
-                            }
-                            turn.assistant_text.push_str(&output.text);
-                        }
-
-                        if output.tool_calls.is_empty() {
-                            // 单步结束不提前调用 on_step_finished，统一由 finish_turn 处理并记录归还事件。
-                            self.finish_turn(turn, RunStatus::Succeeded, None);
-                            return;
-                        }
-
-                        // 记录助手消息（包含文本与工具调用）/ Record assistant message before executing tools.
-                        let mut blocks = Vec::new();
-                        if !output.text.is_empty() {
-                            blocks.push(Block::Text { text: output.text });
-                        }
-                        for tc in &output.tool_calls {
-                            blocks.push(Block::ToolUse {
-                                call_id: tc.call_id.clone(),
-                                name: tc.name.clone(),
-                                input: tc.input.clone(),
-                                rationale: None,
-                            });
-                        }
-                        let active = self.tier_router.active().clone();
-                        let assistant_msg = self.make_message(
-                            Role::Assistant,
-                            blocks,
-                            Provenance::Model {
-                                provider_id: active.provider_id,
-                                model_id: active.model_id,
-                                tier: active.tier,
-                            },
-                        );
-                        turn.messages.push(assistant_msg);
-
-                        if turn.steps_executed >= self.max_steps_per_turn {
-                            self.finish_turn(
-                                turn,
-                                RunStatus::Failed,
-                                Some(format!(
-                                    "max steps per turn ({}) exceeded",
-                                    self.max_steps_per_turn
-                                )),
-                            );
-                            return;
-                        }
-
-                        // 分离 effort 控制调用与普通工具调用；将整批交给工具执行任务。
-                        self.state = SessionActorState::WaitingGate;
-                        let tools_runner = Arc::clone(&self.tools);
-                        let cancel = turn.cancel.child_token();
-                        let calls = output.tool_calls;
-                        let handle = tokio::spawn(async move {
-                            let mut executed = Vec::with_capacity(calls.len());
-                            for tc in calls {
-                                if cancel.is_cancelled() {
-                                    break;
-                                }
-                                if tc.name == "effort" {
-                                    // effort 由 Actor 主任务直接处理 / Handled directly on actor task.
-                                    executed.push((
-                                        tc,
-                                        ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__"),
-                                    ));
-                                } else {
-                                    let res = tools_runner
-                                        .execute(
-                                            tc.call_id.clone(),
-                                            tc.name.clone(),
-                                            tc.input.clone(),
-                                            cancel.child_token(),
-                                        )
-                                        .await;
-                                    executed.push((tc, res));
-                                }
-                            }
-                            executed
-                        });
-                        turn.phase = InFlightPhase::RunningTools(handle);
-                        self.active_turn = Some(turn);
+                        self.continue_after_step_output(turn, output);
+                        return;
                     }
                 }
+            }
+            InFlightDone::PersistedDowngrade { state, res } => {
+                let Some(mut state) = state else {
+                    let err_msg = res.err().unwrap_or_else(|| "downgrade persist task panicked".into());
+                    self.finish_turn(turn, RunStatus::Failed, Some(err_msg));
+                    return;
+                };
+                if let Err(err_msg) = res {
+                    let pw = PersistDowngradeTask::make_persist_failed_warning(
+                        &state.event.key.provider_id,
+                        &state.event.key.model_id,
+                        &err_msg,
+                    );
+                    state.event.persist_warning = Some(pw.clone());
+                    turn.warnings.push(pw);
+                }
+                turn.events.push(state.event.persistent_event.clone());
+                turn.warnings.push(state.event.notification.clone());
+                turn.cache_downgrades.push(state.event);
+                if turn.cancel.is_cancelled() {
+                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
+                self.continue_after_step_output(turn, state.output);
             }
             InFlightDone::ToolsPanicked(msg) => {
                 self.finish_turn(turn, RunStatus::Failed, Some(msg));
@@ -1123,9 +1242,6 @@ where
                         turn.reverted_in_turn = true;
                         turn.reverted_tier_name =
                             Some(format!("{:?}", step_revert.to.tier).to_lowercase());
-                        if turn.peak_effective_target.is_none() {
-                            turn.peak_effective_target = Some(step_revert.from);
-                        }
                     }
                     if let Some(ev) = step_revert.event {
                         turn.events.push(ev);
@@ -1186,6 +1302,8 @@ where
                             escalation_record = Some(esc);
                         }
                     } else if !res.is_error {
+                        // TODO(W12): W12 工具层接入 `Compact2` 时在此消费内部 `h.edit`/`h.bash` 成功信号。
+                        // TODO(W12): W12 will populate `tracked_op_succeeded` from `Compact2`/`run_code`.
                         if SlumpGuard::is_tracked_tool(&tc.name)
                             || res.tracked_op_succeeded
                             || res.applied_file_changes > 0
@@ -1230,6 +1348,89 @@ where
                 self.active_turn = Some(turn);
             }
         }
+    }
+
+    fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        if !output.text.is_empty() {
+            if !turn.assistant_text.is_empty() {
+                turn.assistant_text.push('\n');
+            }
+            turn.assistant_text.push_str(&output.text);
+        }
+
+        if output.tool_calls.is_empty() {
+            self.finish_turn(turn, RunStatus::Succeeded, None);
+            return;
+        }
+
+        let mut blocks = Vec::new();
+        if !output.text.is_empty() {
+            blocks.push(Block::Text { text: output.text });
+        }
+        for tc in &output.tool_calls {
+            blocks.push(Block::ToolUse {
+                call_id: tc.call_id.clone(),
+                name: tc.name.clone(),
+                input: tc.input.clone(),
+                rationale: None,
+            });
+        }
+        let active = self.tier_router.active().clone();
+        let assistant_msg = self.make_message(
+            Role::Assistant,
+            blocks,
+            Provenance::Model {
+                provider_id: active.provider_id,
+                model_id: active.model_id,
+                tier: active.tier,
+            },
+        );
+        turn.messages.push(assistant_msg);
+
+        if turn.steps_executed >= self.max_steps_per_turn {
+            self.finish_turn(
+                turn,
+                RunStatus::Failed,
+                Some(format!(
+                    "max steps per turn ({}) exceeded",
+                    self.max_steps_per_turn
+                )),
+            );
+            return;
+        }
+
+        // 分离 effort 控制调用与普通工具调用；将整批交给工具执行任务。
+        self.state = SessionActorState::WaitingGate;
+        let tools_runner = Arc::clone(&self.tools);
+        let cancel = turn.cancel.child_token();
+        let calls = output.tool_calls;
+        let handle = tokio::spawn(async move {
+            let mut executed = Vec::with_capacity(calls.len());
+            for tc in calls {
+                if cancel.is_cancelled() {
+                    break;
+                }
+                if tc.name == "effort" {
+                    executed.push((
+                        tc,
+                        ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__"),
+                    ));
+                } else {
+                    let res = tools_runner
+                        .execute(
+                            tc.call_id.clone(),
+                            tc.name.clone(),
+                            tc.input.clone(),
+                            cancel.child_token(),
+                        )
+                        .await;
+                    executed.push((tc, res));
+                }
+            }
+            executed
+        });
+        turn.phase = InFlightPhase::RunningTools(handle);
+        self.active_turn = Some(turn);
     }
 
     fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
@@ -1277,11 +1478,7 @@ where
         let revert = self.tier_router.on_turn_finished();
         self.next_step_routing_mode = RoutingMode::InPlace;
 
-        let effective_target = if !revert.reverted && turn.reverted_in_turn {
-            turn.peak_effective_target.take().unwrap_or(end_active)
-        } else {
-            end_active
-        };
+        let effective_target = turn.last_executed_target.take().unwrap_or(end_active);
         let reverted_to_baseline = revert.reverted || turn.reverted_in_turn;
         let reverted_tier_name = if revert.reverted {
             Some(format!("{:?}", revert.to.tier).to_lowercase())
@@ -1419,6 +1616,10 @@ enum InFlightDone {
     Step(Result<StepModelOutput, ProviderError>),
     Tools(Vec<(CollectedToolCall, ToolExecResult)>),
     ToolsPanicked(String),
+    PersistedDowngrade {
+        state: Option<PendingDowngradeTurnState>,
+        res: Result<(), String>,
+    },
 }
 
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
@@ -1434,6 +1635,44 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
             Ok(items) => InFlightDone::Tools(items),
             Err(join_err) => InFlightDone::ToolsPanicked(format!("tool task panicked: {join_err}")),
         },
+        InFlightPhase::PersistingDowngrade(handle) => match handle.await {
+            Ok((state, res)) => InFlightDone::PersistedDowngrade {
+                state: Some(state),
+                res,
+            },
+            Err(join_err) => InFlightDone::PersistedDowngrade {
+                state: None,
+                res: Err(format!("downgrade persist task panicked: {join_err}")),
+            },
+        },
+    }
+}
+
+fn reply_closed_to_command(cmd: ActorCommand) {
+    match cmd {
+        ActorCommand::SubmitTurn { reply, .. } => {
+            let _ = reply.send(Err(RuntimeError::ActorClosed));
+        }
+        ActorCommand::SetEffort { reply, .. } | ActorCommand::UpdateBaseline { reply, .. } => {
+            let _ = reply.send(Err(RuntimeError::ActorClosed));
+        }
+        ActorCommand::ClearCapabilityDowngrade { reply, .. }
+        | ActorCommand::ClearAllCapabilityDowngrades { reply } => {
+            let _ = reply.send(Err(RuntimeError::ActorClosed));
+        }
+        ActorCommand::NotifyContextCompacted { reply }
+        | ActorCommand::UpdateFeatures { reply, .. } => {
+            drop(reply);
+        }
+        ActorCommand::CancelActiveTurn { reply } => {
+            drop(reply);
+        }
+        ActorCommand::Snapshot { reply } => {
+            drop(reply);
+        }
+        ActorCommand::Shutdown { reply } => {
+            let _ = reply.send(());
+        }
     }
 }
 

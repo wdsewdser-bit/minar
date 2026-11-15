@@ -11,7 +11,11 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use thiserror::Error;
 
-use crate::cache_guard::{CacheDowngradeEvent, CacheInvalidationGuard};
+use std::sync::Arc;
+
+use crate::cache_guard::{
+    CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, PersistDowngradeTask,
+};
 
 /// 大上下文窗口下触发「影子会诊注入」的 Token 阈值（SPEC 0.6）。
 /// Context window token threshold above which cross-model or non-lossless turn overrides
@@ -189,7 +193,19 @@ impl TierRouter {
         )
     }
 
-    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级。
+    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（返回延迟持久化任务供 `spawn_blocking`）。
+    /// Observe `cache_read_tokens` and return optional deferred store task for `spawn_blocking`.
+    pub fn observe_usage_deferred(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        cache_read_tokens: u64,
+    ) -> Option<(CacheDowngradeEvent, Option<PersistDowngradeTask>)> {
+        self.cache_guard
+            .observe_usage_deferred(provider_id, model_id, cache_read_tokens)
+    }
+
+    /// 观测单步 `usage.cache_read_tokens` 并在命中暴跌 >50% 时动态降级（同步写盘版本）。
     /// Observe `cache_read_tokens` for a completed step and trigger downgrade if needed.
     pub fn observe_usage(
         &mut self,
@@ -199,6 +215,23 @@ impl TierRouter {
     ) -> Option<CacheDowngradeEvent> {
         self.cache_guard
             .observe_usage(provider_id, model_id, cache_read_tokens)
+    }
+
+    /// 仅在内存清除指定「模型 + 通道」降级状态并返回持久化清理凭据。
+    pub fn clear_capability_downgrade_in_memory(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+    ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
+        self.cache_guard
+            .clear_channel_in_memory(provider_id, model_id)
+    }
+
+    /// 仅在内存清空全部降级状态并返回持久化存储句柄。
+    pub fn clear_all_capability_downgrades_in_memory(
+        &mut self,
+    ) -> Option<Arc<dyn CapabilityDowngradeStore>> {
+        self.cache_guard.clear_all_in_memory()
     }
 
     /// 手动清除指定「模型 + 通道」的能力降级记录 / Manually clear downgrade for a model+channel.
@@ -249,6 +282,8 @@ impl TierRouter {
             OverrideDuration::Pinned => RoutingMode::InPlace,
             OverrideDuration::Once | OverrideDuration::Turn => {
                 if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
+                    // TODO(W08): W08 执行层接入时在此配合旁路影子会诊与主线注入，真正隔离主线前缀消息。
+                    // TODO(W08): W08 will wire actual sidecar shadow-consult isolation and injection here.
                     RoutingMode::ShadowConsultAndInject
                 } else {
                     RoutingMode::InPlace
@@ -348,6 +383,8 @@ impl TierRouter {
             OverrideDuration::Pinned => RoutingMode::InPlace,
             OverrideDuration::Once | OverrideDuration::Turn => {
                 if invalidates_cache && estimated_window_tokens > SHADOW_CONSULT_WINDOW_THRESHOLD {
+                    // TODO(W08): W08 执行层接入时在此配合旁路影子会诊与主线注入，真正隔离主线前缀消息。
+                    // TODO(W08): W08 will wire actual sidecar shadow-consult isolation and injection here.
                     RoutingMode::ShadowConsultAndInject
                 } else {
                     RoutingMode::InPlace
@@ -541,6 +578,8 @@ impl TierRouter {
         let to = self.baseline.clone();
         self.active = to.clone();
 
+        // TODO(W08): W08 路由执行层接入后，临时同模型切思考弹回时在此补充反向 `arm_in_place_thinking_switch` 核验。
+        // TODO(W08): Arm reverse thinking-switch check on revert back to baseline once W08 executes routing.
         // 若 active 已等于 baseline（例如 baseline=Med、临时降 Low 后熔断回 Med），不发出虚假归还事件。
         if from == to {
             return RevertOutcome {

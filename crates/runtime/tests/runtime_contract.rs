@@ -12,6 +12,7 @@ use harness_runtime::{
     SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
     ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
     CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
+    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE,
     CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, RUN_FINISHED_REASON_EMPTY_RESPONSE,
     RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
 };
@@ -2960,5 +2961,474 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     assert_eq!(
         outcome_shadow.override_outcomes[0].routing_mode,
         RoutingMode::ShadowConsultAndInject
+    );
+}
+
+#[tokio::test(flavor = "current_thread")]
+async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_cancel() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_path = default_capability_downgrades_path(tmp.path());
+    let file_store = Arc::new(
+        FileCapabilityDowngradeStore::new(&store_path).with_lock_timeout(Duration::from_millis(250)),
+    );
+    let lock_path = file_store.lock_path();
+    let clock = Arc::new(ManualClock::new(1_700_000_000_000));
+
+    let mut caps = RequestCapabilities::default();
+    caps.lossless_thinking_switch = true;
+    let backend = Arc::new(FakeBackend::new(caps.clone()));
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("drop1", 2_000),
+    ]);
+
+    let mut cfg = SessionActorConfig::new(
+        SessionId("sess-lock-timeout".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    )
+    .with_downgrade_store(
+        Arc::clone(&file_store) as Arc<dyn CapabilityDowngradeStore>,
+        "v1",
+        Arc::clone(&clock) as Arc<dyn Clock>,
+    );
+    cfg.router_config.baseline_tier = Tier::High;
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
+        .expect("spawn");
+
+    // Turn 1 建立 10_000 基线（未持锁）。
+    assert!(handle
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm ok")
+        .cache_downgrades
+        .is_empty());
+
+    // 长期持有旁路文件锁，模拟另一进程持锁未放。
+    let held_lock = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock");
+    held_lock.lock().expect("hold OS lock");
+
+    let rx2 = handle
+        .submit_turn_channel(TurnRequest::new("drop").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("submit2");
+
+    // 等到进入 PersistingDowngrade（spawn_blocking 正在轮询 250ms 锁超时），验证单线程 Tokio 下 cancel 仍立即响应。
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let t0 = std::time::Instant::now();
+    let cancelled = handle.cancel_active_turn().await.expect("cancel returns");
+    let cancel_elapsed = t0.elapsed();
+    assert!(cancelled, "active turn should accept cancel during PersistingDowngrade");
+    assert!(
+        cancel_elapsed < Duration::from_millis(120),
+        "cancel_active_turn must not be blocked by file lock wait: {:?}",
+        cancel_elapsed
+    );
+
+    let o2 = rx2.await.expect("recv2").expect("outcome2");
+    assert_eq!(o2.status, RunStatus::Cancelled);
+    assert!(o2.warnings.iter().any(|w| matches!(
+        w,
+        EphemeralNotification::ServerWarning { code, .. }
+            if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
+    )), "expected persist timeout warning on cancelled turn: {:?}", o2.warnings);
+
+    drop(held_lock);
+    handle.shutdown().await.expect("shutdown");
+
+    // 同步/非取消场景超时同样返回持久化失败告警且不阻塞回合完成。
+    let backend2 = Arc::new(FakeBackend::new(caps));
+    backend2.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("drop2", 2_000),
+    ]);
+    let mut cfg2 = SessionActorConfig::new(
+        SessionId("sess-lock-timeout-2".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    )
+    .with_downgrade_store(
+        Arc::clone(&file_store) as Arc<dyn CapabilityDowngradeStore>,
+        "v1",
+        clock as Arc<dyn Clock>,
+    );
+    cfg2.router_config.baseline_tier = Tier::High;
+    let handle2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new()))
+        .expect("spawn2");
+    assert!(handle2
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm2")
+        .cache_downgrades
+        .is_empty());
+
+    let held_lock2 = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(&lock_path)
+        .expect("open lock2");
+    held_lock2.lock().expect("hold lock2");
+
+    let o3 = handle2
+        .submit_turn(TurnRequest::new("drop-succeed").with_override(ModelSelector {
+            tier: None,
+            explicit_model: None,
+            thinking: Some(ThinkingLevel::XHigh),
+            duration: OverrideDuration::Turn,
+        }))
+        .await
+        .expect("turn succeeds despite persist timeout");
+    assert_eq!(o3.status, RunStatus::Succeeded);
+    assert!(o3.warnings.iter().any(|w| matches!(
+        w,
+        EphemeralNotification::ServerWarning { code, .. }
+            if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
+    )));
+    assert_eq!(o3.cache_downgrades.len(), 1);
+    drop(held_lock2);
+}
+
+#[tokio::test]
+async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_explicit_error() {
+    // Part 1: T1 运行中，T2（无请求越级）与 T3（自带 claude/opus 越级）均在排队；SetEffort(Turn -> High) 必须落到 T2 而非队尾 T3
+    {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        let s1 = Arc::new(Notify::new());
+        let r1 = Arc::new(Notify::new());
+        backend.push_scripts([
+            FakeStepScript::text("t1").with_barriers(Arc::clone(&s1), Arc::clone(&r1)),
+            FakeStepScript::text("t2"),
+            FakeStepScript::text("t3"),
+        ]);
+        let handle = spawn_actor(
+            Tier::Low,
+            HarnessFeatures::default(),
+            Arc::clone(&backend),
+            Arc::new(FakeToolRunner::new()),
+        );
+
+        let rx1 = handle
+            .submit_turn_channel(TurnRequest::new("t1"))
+            .await
+            .expect("s1");
+        s1.notified().await;
+
+        let rx2 = handle
+            .submit_turn_channel(TurnRequest::new("t2"))
+            .await
+            .expect("s2");
+        let rx3 = handle
+            .submit_turn_channel(TurnRequest::new("t3").with_override(ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/fable".into()),
+                thinking: None,
+                duration: OverrideDuration::Turn,
+            }))
+            .await
+            .expect("s3");
+        while handle.snapshot().await.expect("snap").pending_turns < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let out = handle
+            .set_effort(ModelSelector {
+                tier: Some(Tier::High),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Turn,
+            })
+            .await
+            .expect("binds cleanly to T2");
+        assert_eq!(out.active.tier, Tier::High);
+
+        r1.notify_one();
+        let o1 = rx1.await.expect("r1").expect("o1");
+        let o2 = rx2.await.expect("r2").expect("o2");
+        let o3 = rx3.await.expect("r3").expect("o3");
+
+        assert_eq!(o1.effective_target.tier, Tier::Low);
+        assert_eq!(o2.effective_target.tier, Tier::High);
+        assert_eq!(o3.effective_target.model_id, "fable");
+    }
+
+    // Part 2: 下一回合（T2）已有请求级越级，SetEffort(Turn) 必须显式报冲突错误并保留 T2 与 T3 原配置
+    {
+        let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+        let s1 = Arc::new(Notify::new());
+        let r1 = Arc::new(Notify::new());
+        backend.push_scripts([
+            FakeStepScript::text("t1").with_barriers(Arc::clone(&s1), Arc::clone(&r1)),
+            FakeStepScript::text("t2"),
+            FakeStepScript::text("t3"),
+        ]);
+        let handle = spawn_actor(
+            Tier::Low,
+            HarnessFeatures::default(),
+            Arc::clone(&backend),
+            Arc::new(FakeToolRunner::new()),
+        );
+
+        let rx1 = handle
+            .submit_turn_channel(TurnRequest::new("t1"))
+            .await
+            .expect("s1");
+        s1.notified().await;
+
+        let rx2 = handle
+            .submit_turn_channel(TurnRequest::new("t2").with_override(ModelSelector {
+                tier: None,
+                explicit_model: Some("claude/fable".into()),
+                thinking: None,
+                duration: OverrideDuration::Turn,
+            }))
+            .await
+            .expect("s2");
+        let rx3 = handle
+            .submit_turn_channel(TurnRequest::new("t3"))
+            .await
+            .expect("s3");
+        while handle.snapshot().await.expect("snap").pending_turns < 2 {
+            tokio::task::yield_now().await;
+        }
+
+        let err = handle
+            .set_effort(ModelSelector {
+                tier: Some(Tier::High),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Turn,
+            })
+            .await
+            .expect_err("conflict must be rejected explicitly");
+        assert!(matches!(err, RuntimeError::EffortOverrideConflict { .. }), "got {:?}", err);
+
+        r1.notify_one();
+        let _o1 = rx1.await.expect("r1").expect("o1");
+        let o2 = rx2.await.expect("r2").expect("o2");
+        let o3 = rx3.await.expect("r3").expect("o3");
+        assert_eq!(o2.effective_target.model_id, "fable");
+        assert_eq!(o3.effective_target.tier, Tier::Low);
+    }
+}
+
+#[tokio::test]
+async fn once_step_revert_then_pinned_step_reports_last_executed_target_as_effective_target() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(
+            CallId("e1".into()),
+            "effort".into(),
+            json!({
+                "tier": "med",
+                "duration": "pinned"
+            }),
+        )]),
+        FakeStepScript::text("step 2 executed on pinned med"),
+    ]);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        Arc::new(FakeToolRunner::new()),
+    );
+
+    let outcome = handle
+        .submit_turn(TurnRequest::new("once then pinned").with_override(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        }))
+        .await
+        .expect("turn ok");
+
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+    assert!(outcome.reverted_to_baseline, "step 1 Once revert occurred mid-turn");
+    assert_eq!(
+        outcome.effective_target.tier,
+        Tier::Med,
+        "effective_target must reflect last executed target (Med), not initial Once (High)"
+    );
+    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[0].tier, Tier::High);
+    assert_eq!(reqs[1].tier, Tier::Med);
+}
+
+#[tokio::test]
+async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_applies_next_request() {
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    let s1 = Arc::new(Notify::new());
+    let r1 = Arc::new(Notify::new());
+    backend.push_scripts([
+        FakeStepScript::text("t1 ends directly").with_barriers(Arc::clone(&s1), Arc::clone(&r1)),
+        FakeStepScript::text("t2 uses Once"),
+        FakeStepScript::text("t3 back on low"),
+    ]);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        Arc::new(FakeToolRunner::new()),
+    );
+
+    let rx1 = handle
+        .submit_turn_channel(TurnRequest::new("t1"))
+        .await
+        .expect("s1");
+    s1.notified().await;
+
+    handle
+        .set_effort(ModelSelector {
+            tier: Some(Tier::High),
+            explicit_model: None,
+            thinking: None,
+            duration: OverrideDuration::Once,
+        })
+        .await
+        .expect("stage Once");
+
+    r1.notify_one();
+    let o1 = rx1.await.expect("r1").expect("o1");
+    assert_eq!(o1.effective_target.tier, Tier::Low);
+    assert!(!o1.reverted_to_baseline);
+    assert!(
+        !o1.events
+            .iter()
+            .any(|ev| matches!(ev, PersistentEvent::EffortChanged { .. })),
+        "unexecuted Once must not pollute ending turn: {:?}",
+        o1.events
+    );
+
+    // 下一次实际发出的模型请求（T2）消费该 Once 并正确归还。
+    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    assert_eq!(o2.effective_target.tier, Tier::High);
+    assert!(o2.reverted_to_baseline);
+    assert_eq!(o2.post_turn_target.tier, Tier::Low);
+
+    let o3 = handle.submit_turn(TurnRequest::new("t3")).await.expect("o3");
+    assert_eq!(o3.effective_target.tier, Tier::Low);
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![Tier::Low, Tier::High, Tier::Low]);
+}
+
+#[test]
+fn cache_guard_read_failure_on_upsert_aborts_write_and_preserves_old_file() {
+    let tmp = tempfile::tempdir().expect("tempdir");
+    let store_path = default_capability_downgrades_path(tmp.path());
+    let store = FileCapabilityDowngradeStore::new(&store_path);
+    let claude = ProviderId("claude".into());
+
+    store
+        .upsert(
+            DowngradeRecord {
+                provider_id: claude.clone(),
+                model_id: "opus".into(),
+                capability_table_version: "v1".into(),
+                capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
+                downgraded_at_ms: 1_700_000_000_000,
+                expected_cache_read: 10_000,
+                actual_cache_read: 4_000,
+            },
+            "v1",
+            1_700_000_000_000,
+        )
+        .expect("initial write");
+    let original_bytes = std::fs::read(&store_path).expect("read initial bytes");
+
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // 独占打开（share_mode=0）使后续读取旧文件稳定报 PermissionDenied/共享冲突。
+        let exclusive_guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&store_path)
+            .expect("open exclusive handle");
+
+        let err = store
+            .upsert(
+                DowngradeRecord {
+                    provider_id: claude.clone(),
+                    model_id: "haiku".into(),
+                    capability_table_version: "v1".into(),
+                    capability: CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH.into(),
+                    downgraded_at_ms: 1_700_000_001_000,
+                    expected_cache_read: 8_000,
+                    actual_cache_read: 2_000,
+                },
+                "v1",
+                1_700_000_001_000,
+            )
+            .expect_err("read failure must abort upsert instead of wiping file");
+        assert!(err.raw_os_error() == Some(32) || err.kind() == std::io::ErrorKind::PermissionDenied, "unexpected err: {:?}", err);
+        drop(exclusive_guard);
+    }
+
+    let after_bytes = std::fs::read(&store_path).expect("read after aborted upsert");
+    assert_eq!(after_bytes, original_bytes, "existing file bytes must be preserved intact");
+    let loaded = store.load("v1", 1_700_000_001_500);
+    assert_eq!(loaded.entries.len(), 1);
+    assert_eq!(loaded.entries[0].model_id, "opus");
+}
+
+#[tokio::test]
+async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_commands() {
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let dropped = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let backend = Arc::new(DropProbeBackend {
+        started: Arc::clone(&started),
+        release: Arc::clone(&release),
+        dropped_count: Arc::clone(&dropped),
+    });
+    let cfg = SessionActorConfig::new(
+        SessionId("sess-shutdown-drain".into()),
+        HarnessFeatures::default(),
+        test_router_config(Tier::Low),
+    );
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
+        .expect("spawn");
+
+    let rx1 = handle
+        .submit_turn_channel(TurnRequest::new("active"))
+        .await
+        .expect("s1");
+    started.notified().await;
+
+    let rx2 = handle
+        .submit_turn_channel(TurnRequest::new("queued"))
+        .await
+        .expect("s2");
+    while handle.snapshot().await.expect("snap").pending_turns < 1 {
+        tokio::task::yield_now().await;
+    }
+
+    // 关闭立即返回前必须已完成：abort 并等待在飞任务停止 + 关闭排空接收队列。
+    handle.shutdown().await.expect("shutdown ok");
+    assert_eq!(
+        dropped.load(std::sync::atomic::Ordering::SeqCst),
+        1,
+        "in-flight background task must already be terminated before shutdown returns"
+    );
+    assert_eq!(rx1.await.expect("r1"), Err(RuntimeError::ActorClosed));
+    assert_eq!(rx2.await.expect("r2"), Err(RuntimeError::ActorClosed));
+    assert_eq!(
+        handle.submit_turn(TurnRequest::new("after shutdown")).await,
+        Err(RuntimeError::ActorClosed)
     );
 }

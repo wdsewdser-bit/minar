@@ -8,7 +8,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_types::{EphemeralNotification, PersistentEvent, ProviderId};
 use serde::{Deserialize, Serialize};
@@ -33,6 +33,9 @@ pub const DEFAULT_CAPABILITY_TABLE_VERSION: &str = "v1";
 
 /// 降级记录跨会话保留 TTL：7 天（毫秒）/ Cross-session downgrade retention TTL: 7 days (ms).
 pub const CAPABILITY_DOWNGRADE_TTL_MS: i64 = 7 * 24 * 60 * 60 * 1000;
+
+/// 跨进程文件锁默认等待截止时间，防止无限阻塞工作线程 / Default bounded file-lock wait timeout.
+pub const DEFAULT_CAPABILITY_STORE_LOCK_TIMEOUT: Duration = Duration::from_millis(500);
 
 /// 动态降级触发的最小下跌比例阈值（超过 50%，即 `actual * 2 < expected`）。
 /// Percentage drop threshold (> 50%) that triggers downgrade.
@@ -209,6 +212,7 @@ pub struct FileCapabilityDowngradeStore {
     path: PathBuf,
     io_lock: Mutex<()>,
     before_rename_hook: Option<BeforeRenameHook>,
+    lock_timeout: Duration,
 }
 
 impl FileCapabilityDowngradeStore {
@@ -218,6 +222,7 @@ impl FileCapabilityDowngradeStore {
             path: path.into(),
             io_lock: Mutex::new(()),
             before_rename_hook: None,
+            lock_timeout: DEFAULT_CAPABILITY_STORE_LOCK_TIMEOUT,
         }
     }
 
@@ -227,9 +232,20 @@ impl FileCapabilityDowngradeStore {
         self
     }
 
+    /// 设置跨进程文件锁等待上限 / Configure bounded deadline for acquiring the cross-process lock.
+    pub fn with_lock_timeout(mut self, timeout: Duration) -> Self {
+        self.lock_timeout = timeout;
+        self
+    }
+
     /// 返回绑定的文件路径 / Return the target JSON file path.
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    /// 返回同目录旁路锁文件路径 / Return the sidecar lock file path.
+    pub fn lock_path(&self) -> PathBuf {
+        self.lock_file_path()
     }
 
     /// 直接读取磁盘原始条目（用于测试验证过期/旧版本条目在下次写入时已被物理清除）。
@@ -259,8 +275,8 @@ impl FileCapabilityDowngradeStore {
         parent.join(format!(".{stem}.lock"))
     }
 
-    /// 获取同目录跨进程独占文件锁，配合重读合并 + 临时文件原子 rename 防止跨进程 Lost Update。
-    /// Acquire OS-level cross-process exclusive file lock wrapping read->merge->tmp->rename.
+    /// 以带截止时间的 `try_lock` 轮询获取跨进程独占文件锁，超时返回 `TimedOut` 而非无限阻塞。
+    /// Acquire OS-level cross-process lock via bounded `try_lock` retries, returning `TimedOut` on expiry.
     fn acquire_process_lock(&self) -> std::io::Result<File> {
         let lock_path = self.lock_file_path();
         if let Some(parent) = lock_path.parent() {
@@ -274,8 +290,26 @@ impl FileCapabilityDowngradeStore {
             .create(true)
             .truncate(false)
             .open(&lock_path)?;
-        lock_file.lock()?;
-        Ok(lock_file)
+        let deadline = Instant::now() + self.lock_timeout;
+        loop {
+            match lock_file.try_lock() {
+                Ok(()) => return Ok(lock_file),
+                Err(std::fs::TryLockError::WouldBlock) => {
+                    if Instant::now() >= deadline {
+                        return Err(std::io::Error::new(
+                            std::io::ErrorKind::TimedOut,
+                            format!(
+                                "timed out after {:?} waiting for lock file {}",
+                                self.lock_timeout,
+                                lock_path.display()
+                            ),
+                        ));
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                Err(std::fs::TryLockError::Error(err)) => return Err(err),
+            }
+        }
     }
 
     fn read_to_string_with_retry(&self) -> std::io::Result<String> {
@@ -293,6 +327,27 @@ impl FileCapabilityDowngradeStore {
             }
         }
         Err(last_err.unwrap_or_else(|| std::io::Error::other("read retry exhausted")))
+    }
+
+    /// 写路径严格读取：若文件已存在但最终读取或解析失败，直接返回错误以中止写回，严禁把读失败当空集合覆盖旧文件。
+    /// Strict read used on write paths: returns `Err` on read/parse failure so existing entries are never wiped.
+    fn read_existing_strict_locked(&self) -> std::io::Result<Vec<DowngradeRecord>> {
+        if !self.path.exists() {
+            return Ok(Vec::new());
+        }
+        let raw = self.read_to_string_with_retry()?;
+        let parsed: CapabilityDowngradeFile = serde_json::from_str(&raw)
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+        if parsed.schema_version != 1 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidData,
+                format!(
+                    "unsupported capability downgrade schema_version={}",
+                    parsed.schema_version
+                ),
+            ));
+        }
+        Ok(parsed.entries)
     }
 
     fn read_existing_or_empty_locked(&self) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
@@ -443,7 +498,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
     ) -> std::io::Result<()> {
         let _guard = self.io_lock.lock().expect("store io_lock");
         let _file_lock = self.acquire_process_lock()?;
-        let (existing, _) = self.read_existing_or_empty_locked();
+        let existing = self.read_existing_strict_locked()?;
         let target_key = record.key();
         let mut next_entries: Vec<DowngradeRecord> = existing
             .into_iter()
@@ -469,7 +524,7 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
         if !self.path.exists() {
             return Ok(());
         }
-        let (existing, _) = self.read_existing_or_empty_locked();
+        let existing = self.read_existing_strict_locked()?;
         let next_entries: Vec<DowngradeRecord> = existing
             .into_iter()
             .filter(|rec| {
@@ -515,6 +570,51 @@ pub struct CacheDowngradeEvent {
     pub notification: EphemeralNotification,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub persist_warning: Option<EphemeralNotification>,
+}
+
+/// 可投递至 `spawn_blocking` 的延迟持久化事务 / Deferred persistence transaction for `spawn_blocking`.
+#[derive(Clone)]
+pub struct PersistDowngradeTask {
+    store: Arc<dyn CapabilityDowngradeStore>,
+    record: DowngradeRecord,
+    capability_table_version: String,
+}
+
+impl PersistDowngradeTask {
+    /// 执行写入持久化存储（同步阻塞 I/O，应在 `spawn_blocking` 中调用）。
+    /// Execute persistence I/O (blocking; intended to run inside `spawn_blocking`).
+    pub fn execute(self) -> std::io::Result<()> {
+        self.store.upsert(
+            self.record.clone(),
+            &self.capability_table_version,
+            self.record.downgraded_at_ms,
+        )
+    }
+
+    /// 返回目标 `provider_id` / Return target `provider_id`.
+    pub fn provider_id(&self) -> &ProviderId {
+        &self.record.provider_id
+    }
+
+    /// 返回目标 `model_id` / Return target `model_id`.
+    pub fn model_id(&self) -> &str {
+        &self.record.model_id
+    }
+
+    /// 构造持久化失败时的瞬时告警通知 / Construct warning notification when persistence fails.
+    pub fn make_persist_failed_warning(
+        provider_id: &ProviderId,
+        model_id: &str,
+        err: &dyn std::fmt::Display,
+    ) -> EphemeralNotification {
+        EphemeralNotification::ServerWarning {
+            code: CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE.to_string(),
+            message: format!(
+                "持久化 {}/{} 能力降级记录失败（{}），当前进程内降级仍生效",
+                provider_id.0, model_id, err
+            ),
+        }
+    }
 }
 
 /// 运行时 `CacheInvalidationGuard` 状态机 / Runtime `CacheInvalidationGuard` state machine.
@@ -664,6 +764,49 @@ impl CacheInvalidationGuard {
         self.pending_check = None;
     }
 
+    /// 将在后台阻塞线程加载完成的结果注入守卫（供 `SessionActor` 异步启动使用）。
+    /// Hydrate guard with store and preload result loaded on `spawn_blocking`.
+    pub fn apply_loaded_state(
+        &mut self,
+        capability_table_version: impl Into<String>,
+        clock: Arc<dyn Clock>,
+        store: Arc<dyn CapabilityDowngradeStore>,
+        load_result: CapabilityDowngradeLoadResult,
+    ) {
+        self.capability_table_version = capability_table_version.into();
+        self.clock = clock;
+        self.store = Some(store);
+        self.downgraded = load_result
+            .entries
+            .into_iter()
+            .map(|r| ModelChannelKey::new(r.provider_id, r.model_id))
+            .collect();
+        self.startup_warnings = load_result.warnings;
+    }
+
+    /// 仅更新内存降级集合并返回待在 `spawn_blocking` 中执行的清理凭据。
+    pub fn clear_channel_in_memory(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+    ) -> Option<(Arc<dyn CapabilityDowngradeStore>, String, i64)> {
+        let key = ModelChannelKey::new(provider_id.clone(), model_id);
+        self.downgraded.remove(&key);
+        self.store.as_ref().map(|s| {
+            (
+                Arc::clone(s),
+                self.capability_table_version.clone(),
+                self.clock.now_ms(),
+            )
+        })
+    }
+
+    /// 仅清空内存降级集合并返回持久化句柄以供 `spawn_blocking` 异步清理。
+    pub fn clear_all_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
+        self.downgraded.clear();
+        self.store.as_ref().map(Arc::clone)
+    }
+
     /// 手动清除指定 `(provider_id, model_id)` 的降级标记并同步更新持久化存储。
     /// Manually clear downgrade state for `(provider_id, model_id)` in memory and store.
     pub fn clear_channel(
@@ -671,15 +814,9 @@ impl CacheInvalidationGuard {
         provider_id: &ProviderId,
         model_id: &str,
     ) -> std::io::Result<()> {
-        let key = ModelChannelKey::new(provider_id.clone(), model_id);
-        self.downgraded.remove(&key);
-        if let Some(store) = &self.store {
-            store.clear_channel(
-                provider_id,
-                model_id,
-                &self.capability_table_version,
-                self.clock.now_ms(),
-            )?;
+        if let Some((store, version, now_ms)) = self.clear_channel_in_memory(provider_id, model_id)
+        {
+            store.clear_channel(provider_id, model_id, &version, now_ms)?;
         }
         Ok(())
     }
@@ -687,8 +824,7 @@ impl CacheInvalidationGuard {
     /// 手动清除全部降级标记并同步清空持久化存储。
     /// Manually clear all downgrade entries in memory and store.
     pub fn clear_all(&mut self) -> std::io::Result<()> {
-        self.downgraded.clear();
-        if let Some(store) = &self.store {
+        if let Some(store) = self.clear_all_in_memory() {
             store.clear_all()?;
         }
         Ok(())
@@ -731,13 +867,14 @@ impl CacheInvalidationGuard {
         });
     }
 
-    /// 观测某一步模型返回的 `cache_read_tokens`，更新基线并在命中 >50% 暴跌时降级、写持久化存储并发出双通道事件。
-    pub fn observe_usage(
+    /// 仅执行内存态观测与降级裁决，把持久化存储写入封装成 `PersistDowngradeTask` 交由异步层 `spawn_blocking`。
+    /// Perform in-memory usage observation and return deferred persistence task for `spawn_blocking`.
+    pub fn observe_usage_deferred(
         &mut self,
         provider_id: &ProviderId,
         model_id: &str,
         cache_read_tokens: u64,
-    ) -> Option<CacheDowngradeEvent> {
+    ) -> Option<(CacheDowngradeEvent, Option<PersistDowngradeTask>)> {
         let key = ModelChannelKey::new(provider_id.clone(), model_id);
         self.last_cache_read.insert(key.clone(), cache_read_tokens);
 
@@ -753,8 +890,9 @@ impl CacheInvalidationGuard {
                 (((expected - cache_read_tokens) as u128 * 100) / (expected as u128)) as u64;
             let now_ms = self.clock.now_ms();
 
-            let persist_warning = if let Some(store) = &self.store {
-                let record = DowngradeRecord {
+            let persist_task = self.store.as_ref().map(|store| PersistDowngradeTask {
+                store: Arc::clone(store),
+                record: DowngradeRecord {
                     provider_id: key.provider_id.clone(),
                     model_id: key.model_id.clone(),
                     capability_table_version: self.capability_table_version.clone(),
@@ -762,20 +900,9 @@ impl CacheInvalidationGuard {
                     downgraded_at_ms: now_ms,
                     expected_cache_read: expected,
                     actual_cache_read: cache_read_tokens,
-                };
-                match store.upsert(record, &self.capability_table_version, now_ms) {
-                    Ok(()) => None,
-                    Err(err) => Some(EphemeralNotification::ServerWarning {
-                        code: CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE.to_string(),
-                        message: format!(
-                            "持久化 {}/{} 能力降级记录失败（{}），当前进程内降级仍生效",
-                            key.provider_id.0, key.model_id, err
-                        ),
-                    }),
-                }
-            } else {
-                None
-            };
+                },
+                capability_table_version: self.capability_table_version.clone(),
+            });
 
             let persistent_event = PersistentEvent::BackendCapabilityDowngraded {
                 provider_id: key.provider_id.clone(),
@@ -800,18 +927,41 @@ impl CacheInvalidationGuard {
                 message,
             };
 
-            Some(CacheDowngradeEvent {
-                key,
-                capability_table_version: self.capability_table_version.clone(),
-                expected_cache_read: expected,
-                actual_cache_read: cache_read_tokens,
-                drop_percent,
-                persistent_event,
-                notification,
-                persist_warning,
-            })
+            Some((
+                CacheDowngradeEvent {
+                    key,
+                    capability_table_version: self.capability_table_version.clone(),
+                    expected_cache_read: expected,
+                    actual_cache_read: cache_read_tokens,
+                    drop_percent,
+                    persistent_event,
+                    notification,
+                    persist_warning: None,
+                },
+                persist_task,
+            ))
         } else {
             None
         }
+    }
+
+    /// 观测某一步模型返回的 `cache_read_tokens`，更新基线并在命中 >50% 暴跌时降级、同步写持久化存储并发出双通道事件。
+    pub fn observe_usage(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+        cache_read_tokens: u64,
+    ) -> Option<CacheDowngradeEvent> {
+        let (mut event, persist_task) =
+            self.observe_usage_deferred(provider_id, model_id, cache_read_tokens)?;
+        if let Some(task) = persist_task {
+            let pid = task.record.provider_id.clone();
+            let mid = task.record.model_id.clone();
+            if let Err(err) = task.execute() {
+                event.persist_warning =
+                    Some(PersistDowngradeTask::make_persist_failed_warning(&pid, &mid, &err));
+            }
+        }
+        Some(event)
     }
 }
