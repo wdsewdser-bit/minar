@@ -1,0 +1,618 @@
+//! ToolGateway 统一入口：挂载 h.read/h.grep/h.edit/h.write 与批次双层静默预检门禁（W04）。
+//! ToolGateway unified entrypoint: dispatches h.read/h.grep/h.edit/h.write and batch two-tier preflight gate (W04).
+
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Duration;
+
+use harness_store::Store;
+use harness_types::{HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+use crate::files::{
+    atomic_write_bytes, grep_workspace, prepare_edit, prepare_write, read_file, EditHunk,
+    GrepOptions, GrepResult, ReadOptions, ReadResult, WriteOptions,
+};
+use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
+use crate::preflight::{
+    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
+    PreflightOutcome, PreflightStatus, TouchedFile,
+};
+use crate::ToolsError;
+
+static BATCH_SEQ: AtomicU64 = AtomicU64::new(1);
+
+/// 批次提交与预检配置 / Batch commit and two-tier preflight configuration.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOptions {
+    /// 是否请求 Rewind-Squash 折叠（SPEC 4.4：为 true 时默认触发 Tier 2 检查）。
+    /// Whether Rewind-Squash is requested (SPEC 4.4: triggers Tier 2 check by default).
+    pub squash_transaction: bool,
+    /// 显式覆盖是否执行 Tier 2（None 时跟随 squash_transaction）。
+    /// Explicit override for Tier 2 execution (follows squash_transaction when None).
+    pub run_tier2: Option<bool>,
+    /// Tier 2 编译器/检查器超时预算（SPEC 4.4 默认 15 秒）。
+    /// Tier 2 compiler/checker timeout budget (SPEC 4.4 default: 15s).
+    pub tier2_timeout: Duration,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self {
+            squash_transaction: false,
+            run_tier2: None,
+            tier2_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+impl BatchOptions {
+    /// 构造开启双层（Tier 1 + Tier 2）预检的批次选项 / Construct options enabling both Tier 1 and Tier 2.
+    pub fn with_two_tier() -> Self {
+        Self {
+            squash_transaction: true,
+            run_tier2: Some(true),
+            tier2_timeout: Duration::from_secs(15),
+        }
+    }
+}
+
+/// 单次文件写操作（h.edit / h.write）返回值 / Return payload of h.edit or h.write.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct FileMutationResult {
+    pub change_id: String,
+    pub path: String,
+    pub operation: ChangeOperation,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_rev_short: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub before_blake3: Option<String>,
+    pub after_rev_short: String,
+    pub after_blake3: String,
+    pub unified_diff: String,
+}
+
+/// 批次提交报告（SPEC 1.8 & 4.4：预检失败保留写入落地，仅标明 squash_allowed = false 与报错行）。
+/// Batch commit report (SPEC 1.8 & 4.4: writes stay landed on preflight failure; sets squash_allowed = false + diagnostics).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BatchReport {
+    pub batch_id: u64,
+    pub changes: Vec<FileMutationResult>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preflight: Option<PreflightOutcome>,
+    /// 是否允许后续 Rewind-Squash 折叠（预检失败时为 false；通过、超时 skipped 或未启用时为 true）。
+    /// Whether Rewind-Squash is allowed (false on preflight failure; true on pass, timeout skipped, or disabled).
+    pub squash_allowed: bool,
+    /// 预检真实报错时置为 Some(RejectionCode::PreflightFailedNoSquash)，文件写入保留不回滚。
+    /// Set to Some(PreflightFailedNoSquash) when preflight fails; writes remain on disk.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rejection_code: Option<RejectionCode>,
+    /// 预检报错行列表（供下一轮模型直接阅读修复）/ Preflight error lines attached to the result.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub diagnostics: Vec<PreflightDiagnostic>,
+}
+
+/// 闭包式批次执行结果 / Return wrapper for closure-based batch execution.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BatchOutcome<T> {
+    pub value: T,
+    pub report: BatchReport,
+}
+
+/// 外部可持有的工作区写租约，用于测试或跨组件阻塞同工作区并发写。
+/// Workspace write lease guard; prevents concurrent writes via WORKSPACE_LOCKED.
+pub struct WorkspaceWriteLease<'a> {
+    _guard: MutexGuard<'a, ()>,
+}
+
+#[derive(Debug)]
+struct ActiveBatch {
+    batch_id: u64,
+    options: BatchOptions,
+    entry_indices: Vec<usize>,
+    touched_files: Vec<TouchedFile>,
+    changes: Vec<FileMutationResult>,
+}
+
+/// 宿主工具统一网关（W04）/ Unified host tool gateway (W04).
+pub struct ToolGateway {
+    workspace_root: PathBuf,
+    features: HarnessFeatures,
+    journal: ChangeJournal,
+    checker: Arc<dyn PreflightChecker>,
+    write_lock: Arc<Mutex<()>>,
+    active_batch: Option<ActiveBatch>,
+}
+
+impl ToolGateway {
+    /// 使用默认预检器创建工具网关 / Create a ToolGateway with the default Tier 1 checker.
+    pub fn new(
+        workspace_root: impl Into<PathBuf>,
+        store: Store,
+        features: HarnessFeatures,
+    ) -> Self {
+        Self::with_checker(
+            workspace_root,
+            store,
+            features,
+            Arc::new(DefaultPreflightChecker),
+        )
+    }
+
+    /// 使用可注入的假/自定义预检器创建工具网关 / Create a ToolGateway with an injectable PreflightChecker.
+    pub fn with_checker(
+        workspace_root: impl Into<PathBuf>,
+        store: Store,
+        features: HarnessFeatures,
+        checker: Arc<dyn PreflightChecker>,
+    ) -> Self {
+        Self {
+            workspace_root: workspace_root.into(),
+            features,
+            journal: ChangeJournal::new(store),
+            checker,
+            write_lock: Arc::new(Mutex::new(())),
+            active_batch: None,
+        }
+    }
+
+    /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
+    pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
+        self.journal.attach_session(workspace_id, session_id);
+    }
+
+    /// 在 store 中初始化默认会话并绑定审计上下文 / Bootstrap default session rows in store and attach context.
+    pub fn bootstrap_session(&mut self) -> Result<(WorkspaceId, SessionId), ToolsError> {
+        self.journal.bootstrap_default_session(&self.workspace_root)
+    }
+
+    /// 返回工作区根目录 / Return workspace root path.
+    pub fn workspace_root(&self) -> &Path {
+        &self.workspace_root
+    }
+
+    /// 读取当前特性开关 / Return active HarnessFeatures.
+    pub fn features(&self) -> &HarnessFeatures {
+        &self.features
+    }
+
+    /// 动态更新特性开关（支持 HarnessFeatures 切换测试）/ Update active HarnessFeatures.
+    pub fn set_features(&mut self, features: HarnessFeatures) {
+        self.features = features;
+    }
+
+    /// 访问内部变更日志 / Access the underlying ChangeJournal.
+    pub fn journal(&self) -> &ChangeJournal {
+        &self.journal
+    }
+
+    /// 获取工作区写锁句柄（用于跨组件共享租约测试）/ Clone the workspace write lock handle.
+    pub fn write_lock(&self) -> Arc<Mutex<()>> {
+        Arc::clone(&self.write_lock)
+    }
+
+    /// 尝试立即获取工作区写租约；若已被占用返回 WORKSPACE_LOCKED。
+    /// Try to acquire the workspace write lease immediately; reject with WORKSPACE_LOCKED if held.
+    pub fn try_acquire_write_lease(&self) -> Result<WorkspaceWriteLease<'_>, ToolsError> {
+        match self.write_lock.try_lock() {
+            Ok(guard) => Ok(WorkspaceWriteLease { _guard: guard }),
+            Err(_) => Err(ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is already held by another operation",
+                json!({ "workspace_root": self.workspace_root.display().to_string() }),
+            )),
+        }
+    }
+
+    /// h.read：读取文件行切片或大纲，带 BLAKE3 摘要与 rev_short。
+    /// h.read: read file slice or outline with BLAKE3 digest and rev_short.
+    pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
+        read_file(&self.workspace_root, path, opts)
+    }
+
+    /// h.grep：工作区正则搜索（支持 path、glob、context_lines、max_matches）。
+    /// h.grep: search workspace files with regex, optional path/glob filter, and context lines.
+    pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
+        grep_workspace(&self.workspace_root, pattern, opts)
+    }
+
+    /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> 写盘 -> similar 内存 diff）与乐观并发校验。
+    /// h.edit: two-phase write (pre-write BLAKE3 snapshot to journal -> disk write -> similar diff) + CAS check.
+    pub fn edit(
+        &mut self,
+        path: &str,
+        edits: Vec<EditHunk>,
+        expected_rev: &str,
+    ) -> Result<FileMutationResult, ToolsError> {
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot apply h.edit",
+                json!({ "path": path }),
+            )
+        })?;
+
+        let prepared = prepare_edit(&self.workspace_root, path, edits, expected_rev)?;
+        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
+
+        // 第一阶段：先持久化写前 BLAKE3 快照到 harness-store。
+        // Phase 1: Persist pre-write BLAKE3 snapshot in harness-store before modifying disk.
+        let entry_idx = self.journal.prepare_change(
+            batch_id,
+            &prepared.wp,
+            ChangeOperation::Replace,
+            Some(&prepared.before_bytes),
+        )?;
+        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
+
+        // 第二阶段：原子写入工作区文件并提交写后摘要与内存 Diff。
+        // Phase 2: Atomically write workspace file, then record post-write digest & unified diff.
+        if let Err(err) = atomic_write_bytes(&prepared.wp.abs, &prepared.after_bytes) {
+            self.journal.mark_uncertain(entry_idx);
+            return Err(err);
+        }
+        self.journal.commit_change(
+            entry_idx,
+            Some(&prepared.before_bytes),
+            Some(&prepared.after_bytes),
+            prepared.unified_diff.clone(),
+        )?;
+
+        let result = FileMutationResult {
+            change_id,
+            path: prepared.wp.display.clone(),
+            operation: ChangeOperation::Replace,
+            before_rev_short: Some(prepared.before_rev_short),
+            before_blake3: Some(prepared.before_blake3),
+            after_rev_short: prepared.after_rev_short,
+            after_blake3: prepared.after_blake3,
+            unified_diff: prepared.unified_diff,
+        };
+
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
+            batch.touched_files.push(TouchedFile {
+                path_display: prepared.wp.display,
+                abs_path: prepared.wp.abs,
+                operation: ChangeOperation::Replace,
+            });
+            batch.changes.push(result.clone());
+        }
+
+        Ok(result)
+    }
+
+    /// h.write：两阶段整文件写入/新建，带可选 expected_rev 与防盲覆盖保护。
+    /// h.write: two-phase full-file write/create with optional expected_rev CAS protection.
+    pub fn write(
+        &mut self,
+        path: &str,
+        content: &str,
+        opts: WriteOptions,
+    ) -> Result<FileMutationResult, ToolsError> {
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot apply h.write",
+                json!({ "path": path }),
+            )
+        })?;
+
+        let prepared = prepare_write(&self.workspace_root, path, content, opts)?;
+        let batch_id = self.active_batch.as_ref().map(|b| b.batch_id);
+
+        // 第一阶段：持久化写前快照（新建文件为 None）。
+        // Phase 1: Persist pre-write snapshot (None for newly created files).
+        let entry_idx = self.journal.prepare_change(
+            batch_id,
+            &prepared.wp,
+            prepared.operation,
+            prepared.before_bytes.as_deref(),
+        )?;
+        let change_id = self.journal.entries()[entry_idx].change_id.to_string();
+
+        // 第二阶段：原子写入工作区并记录写后状态与内存 Diff。
+        // Phase 2: Atomically write workspace file and record post-write state + unified diff.
+        if let Err(err) = atomic_write_bytes(&prepared.wp.abs, &prepared.after_bytes) {
+            self.journal.mark_uncertain(entry_idx);
+            return Err(err);
+        }
+        self.journal.commit_change(
+            entry_idx,
+            prepared.before_bytes.as_deref(),
+            Some(&prepared.after_bytes),
+            prepared.unified_diff.clone(),
+        )?;
+
+        let result = FileMutationResult {
+            change_id,
+            path: prepared.wp.display.clone(),
+            operation: prepared.operation,
+            before_rev_short: prepared.before_rev_short,
+            before_blake3: prepared.before_blake3,
+            after_rev_short: prepared.after_rev_short,
+            after_blake3: prepared.after_blake3,
+            unified_diff: prepared.unified_diff,
+        };
+
+        if let Some(batch) = self.active_batch.as_mut() {
+            batch.entry_indices.push(entry_idx);
+            batch.touched_files.push(TouchedFile {
+                path_display: prepared.wp.display,
+                abs_path: prepared.wp.abs,
+                operation: prepared.operation,
+            });
+            batch.changes.push(result.clone());
+        }
+
+        Ok(result)
+    }
+
+    /// 开启文件修改批次（批次内不中途预检，commit_batch 时统一双层预检）。
+    /// Begin a file-mutation batch (preflight is deferred until commit_batch).
+    pub fn begin_batch(&mut self, options: BatchOptions) -> Result<u64, ToolsError> {
+        if self.active_batch.is_some() {
+            return Err(ToolsError::InvalidArgument(
+                "a batch is already active on this ToolGateway".to_owned(),
+            ));
+        }
+        let batch_id = BATCH_SEQ.fetch_add(1, Ordering::Relaxed);
+        self.active_batch = Some(ActiveBatch {
+            batch_id,
+            options,
+            entry_indices: Vec::new(),
+            touched_files: Vec::new(),
+            changes: Vec::new(),
+        });
+        Ok(batch_id)
+    }
+
+    /// 提交当前批次：若 enable_silent_preflight 为 true，则整体运行双层静默预检（SPEC 1.8 & 4.4）：
+    /// - Passed / Skipped（超时）/ NotRun：保留写入，squash_allowed = true（放行 Rewind-Squash 折叠）；
+    /// - Failed（真实语法/编译错误）：**文件写入保留落地、不回滚**，journal 写前快照继续保留供将来显式撤销；
+    ///   返回值标明 rejection_code = PREFLIGHT_FAILED_NO_SQUASH、squash_allowed = false 并附带预检报错行。
+    ///
+    /// Commit active batch (SPEC 1.8 & 4.4):
+    /// - Passed / Skipped (timeout) / NotRun: writes stay landed, squash_allowed = true;
+    /// - Failed (real syntax/compiler error): **writes remain landed on disk (no rollback)** while journal snapshots
+    ///   stay preserved for future explicit Rewind/undo; returns PREFLIGHT_FAILED_NO_SQUASH, squash_allowed = false,
+    ///   and attached diagnostic error lines.
+    pub fn commit_batch(&mut self) -> Result<BatchReport, ToolsError> {
+        let batch = self.active_batch.take().ok_or_else(|| {
+            ToolsError::InvalidArgument("no active batch to commit".to_owned())
+        })?;
+
+        if !self.features.enable_silent_preflight || batch.touched_files.is_empty() {
+            return Ok(BatchReport {
+                batch_id: batch.batch_id,
+                changes: batch.changes,
+                preflight: None,
+                squash_allowed: true,
+                rejection_code: None,
+                diagnostics: Vec::new(),
+            });
+        }
+
+        let run_tier2 = batch
+            .options
+            .run_tier2
+            .unwrap_or(batch.options.squash_transaction);
+        let outcome = run_preflight_gate(
+            self.checker.as_ref(),
+            &self.workspace_root,
+            &batch.touched_files,
+            run_tier2,
+            batch.options.tier2_timeout,
+        );
+        self.journal
+            .set_preflight_status(&batch.entry_indices, outcome.status);
+
+        if outcome.status == PreflightStatus::Failed {
+            let diagnostics = outcome.diagnostics.clone();
+            return Ok(BatchReport {
+                batch_id: batch.batch_id,
+                changes: batch.changes,
+                preflight: Some(outcome),
+                squash_allowed: false,
+                rejection_code: Some(RejectionCode::PreflightFailedNoSquash),
+                diagnostics,
+            });
+        }
+
+        let squash_allowed = outcome.allow_squash;
+        let diagnostics = outcome.diagnostics.clone();
+        Ok(BatchReport {
+            batch_id: batch.batch_id,
+            changes: batch.changes,
+            preflight: Some(outcome),
+            squash_allowed,
+            rejection_code: None,
+            diagnostics,
+        })
+    }
+
+    /// 显式回滚当前活动批次内的全部已写文件（带 RESTORE_EXTERNAL_MODIFIED 防覆盖校验）。
+    /// Explicitly roll back all applied changes in the active batch (with RESTORE_EXTERNAL_MODIFIED guard).
+    pub fn rollback_batch(&mut self) -> Result<RollbackReport, ToolsError> {
+        let batch = self.active_batch.take().ok_or_else(|| {
+            ToolsError::InvalidArgument("no active batch to roll back".to_owned())
+        })?;
+        self.journal.rollback_entries(&batch.entry_indices)
+    }
+
+    /// 显式撤销已提交批次（通过 commit_batch 保留在 journal 中的 BLAKE3 快照精确恢复，带外部修改保护）。
+    /// Explicitly undo/rewind a previously committed batch using preserved BLAKE3 snapshots (with external-edit guard).
+    pub fn rollback_committed_batch(&mut self, batch_id: u64) -> Result<RollbackReport, ToolsError> {
+        self.journal.rollback_batch(batch_id)
+    }
+
+    /// 闭包式执行事务性多文件修改批次：
+    /// 若闭包内报错则先回滚已写步骤（保留外部修改）并返回原错误；
+    /// 若闭包成功则自动触发 commit_batch 执行双层静默预检门禁。
+    ///
+    /// Execute a transactional multi-file batch via closure:
+    /// rolls back partial writes on closure error, or runs commit_batch preflight gate on success.
+    pub fn execute_batch<T, F>(
+        &mut self,
+        options: BatchOptions,
+        f: F,
+    ) -> Result<BatchOutcome<T>, ToolsError>
+    where
+        F: FnOnce(&mut BatchSession<'_>) -> Result<T, ToolsError>,
+    {
+        self.begin_batch(options)?;
+        let res = {
+            let mut session = BatchSession { gateway: self };
+            f(&mut session)
+        };
+        match res {
+            Ok(value) => {
+                let report = self.commit_batch()?;
+                Ok(BatchOutcome { value, report })
+            }
+            Err(err) => {
+                let rb = self.rollback_batch()?;
+                if !rb.all_restored {
+                    return Err(ToolsError::rejected(
+                        RejectionCode::RestoreExternalModified,
+                        format!(
+                            "batch aborted ({err}) and rollback refused to overwrite externally modified file(s)"
+                        ),
+                        json!({
+                            "cause": err.to_string(),
+                            "rollback": rb,
+                        }),
+                    ));
+                }
+                Err(err)
+            }
+        }
+    }
+
+    /// 统一 JSON 工具分发入口（兼容 classic_tools 与 run_code h.* 工具名）。
+    /// Unified JSON tool dispatcher (supports both classic_tools and h.* names).
+    pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, ToolsError> {
+        match name {
+            "read" | "h.read" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    path: String,
+                    #[serde(default)]
+                    start: Option<usize>,
+                    #[serde(default)]
+                    end: Option<usize>,
+                    #[serde(default)]
+                    outline_only: bool,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.read(
+                    &a.path,
+                    ReadOptions {
+                        start: a.start,
+                        end: a.end,
+                        outline_only: a.outline_only,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "grep" | "h.grep" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    pattern: String,
+                    #[serde(default)]
+                    path: Option<String>,
+                    #[serde(default)]
+                    glob: Option<String>,
+                    #[serde(default)]
+                    context_lines: usize,
+                    #[serde(default)]
+                    max_matches: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.grep(
+                    &a.pattern,
+                    GrepOptions {
+                        path: a.path,
+                        glob: a.glob,
+                        context_lines: a.context_lines,
+                        max_matches: a.max_matches,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "edit" | "h.edit" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    path: String,
+                    edits: Vec<EditHunk>,
+                    expected_rev: String,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.edit(&a.path, a.edits, &a.expected_rev)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "write" | "h.write" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    path: String,
+                    content: String,
+                    #[serde(default)]
+                    expected_rev: Option<String>,
+                    #[serde(default)]
+                    force: bool,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.write(
+                    &a.path,
+                    &a.content,
+                    WriteOptions {
+                        expected_rev: a.expected_rev,
+                        force: a.force,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            other => Err(ToolsError::InvalidArgument(format!(
+                "unknown tool name: {other}"
+            ))),
+        }
+    }
+}
+
+/// 活动批次作用域句柄，暴露 h.read / h.grep / h.edit / h.write。
+/// Scoped handle for an active batch exposing h.read / h.grep / h.edit / h.write.
+pub struct BatchSession<'a> {
+    gateway: &'a mut ToolGateway,
+}
+
+impl<'a> BatchSession<'a> {
+    pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
+        self.gateway.read(path, opts)
+    }
+
+    pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
+        self.gateway.grep(pattern, opts)
+    }
+
+    pub fn edit(
+        &mut self,
+        path: &str,
+        edits: Vec<EditHunk>,
+        expected_rev: &str,
+    ) -> Result<FileMutationResult, ToolsError> {
+        self.gateway.edit(path, edits, expected_rev)
+    }
+
+    pub fn write(
+        &mut self,
+        path: &str,
+        content: &str,
+        opts: WriteOptions,
+    ) -> Result<FileMutationResult, ToolsError> {
+        self.gateway.write(path, content, opts)
+    }
+}
