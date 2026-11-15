@@ -403,11 +403,18 @@ struct DaemonRegistryInner {
     slots: HashMap<String, DaemonSlot>,
 }
 
+struct TeardownReport {
+    cleanup_incomplete: bool,
+    deadline_overrun: bool,
+    degraded_toolhelp: bool,
+}
+
 /// 停止或监控触发的锁外有界进程树清理（绝不持全局 map 锁阻塞）。
 /// Lock-free bounded teardown of a daemon's runtime handles; spawns background reaper on overrun.
-fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> bool {
+fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> TeardownReport {
     let deadline = Instant::now() + rt.cleanup_timeout;
-    let mut incomplete = false;
+    let degraded_toolhelp = cfg!(windows) && rt.job.is_none();
+    let mut deadline_overrun = false;
 
     #[cfg(windows)]
     {
@@ -432,10 +439,10 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> boo
     if let Some(job) = rt.job.as_ref() {
         let _ = job.terminate(exit_code_for_job);
         if !job.wait_until_empty_deadline(deadline) {
-            incomplete = true;
+            deadline_overrun = true;
         }
     } else if !terminate_process_tree_toolhelp(rt.root_pid, exit_code_for_job, deadline) {
-        incomplete = true;
+        deadline_overrun = true;
     }
 
     if let Some(mut child) = rt.child.take() {
@@ -443,7 +450,7 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> boo
         #[cfg(windows)]
         {
             if bounded_wait_child(&mut child, deadline).is_none() {
-                incomplete = true;
+                deadline_overrun = true;
                 spawn_reaper_thread(
                     Some(child),
                     rt.job.take(),
@@ -464,7 +471,7 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> boo
         let leftover_out = rt.stdout_task.take().and_then(|t| t.wait_until(deadline).err());
         let leftover_err = rt.stderr_task.take().and_then(|t| t.wait_until(deadline).err());
         if leftover_out.is_some() || leftover_err.is_some() {
-            incomplete = true;
+            deadline_overrun = true;
             if let Some(t) = leftover_out {
                 t.cancel_io();
                 let _ = std::thread::Builder::new()
@@ -502,7 +509,11 @@ fn teardown_daemon_runtime(mut rt: DaemonRuntime, exit_code_for_job: u32) -> boo
     }
 
     drop(rt.job);
-    incomplete
+    TeardownReport {
+        cleanup_incomplete: deadline_overrun || degraded_toolhelp,
+        deadline_overrun,
+        degraded_toolhelp,
+    }
 }
 
 struct StartingReservation<'a> {
@@ -849,16 +860,28 @@ impl DaemonManager {
         #[cfg(windows)]
         let stop_ev = Arc::new(WinEvent::new_manual_reset()?);
         #[cfg(windows)]
-        let (monitor_done_rx, monitor_thread) = {
+        let (ready_tx, monitor_done_rx, monitor_thread) = {
             if let Some(proc_h) = open_process_sync_handle(pid) {
                 let proc_h_addr = proc_h as usize;
                 let shared = Arc::clone(&self.shared);
                 let daemon_id = id.to_owned();
                 let ev = Arc::clone(&stop_ev);
+                let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
                 let (done_tx, done_rx) = mpsc::sync_channel(1);
                 let handle = std::thread::Builder::new()
                     .name(format!("daemon-watch-{id}"))
                     .spawn(move || {
+                        // 等待 Managed 安装与启动事件 emit 完成后再放行退出监控，防止快速退出竞态丢事件。
+                        // Wait until Managed slot installation and startup Running event emission complete.
+                        if ready_rx.recv().is_err() {
+                            unsafe {
+                                windows_sys::Win32::Foundation::CloseHandle(
+                                    proc_h_addr as windows_sys::Win32::Foundation::HANDLE,
+                                );
+                            }
+                            let _ = done_tx.send(());
+                            return;
+                        }
                         let code_opt = wait_process_or_stop_event(
                             proc_h_addr as windows_sys::Win32::Foundation::HANDLE,
                             &ev,
@@ -869,9 +892,18 @@ impl DaemonManager {
                         }
                     })
                     .ok();
-                (handle.as_ref().map(|_| done_rx), handle)
+                if handle.is_some() {
+                    (Some(ready_tx), Some(done_rx), handle)
+                } else {
+                    unsafe {
+                        windows_sys::Win32::Foundation::CloseHandle(
+                            proc_h_addr as windows_sys::Win32::Foundation::HANDLE,
+                        );
+                    }
+                    (None, None, None)
+                }
             } else {
-                (None, None)
+                (None, None, None)
             }
         };
         #[cfg(not(windows))]
@@ -923,6 +955,10 @@ impl DaemonManager {
         }
 
         self.shared.emit_daemon_changed(&status);
+        #[cfg(windows)]
+        if let Some(tx) = ready_tx {
+            let _ = tx.send(());
+        }
         Ok(status)
     }
 
@@ -1009,10 +1045,7 @@ impl DaemonManager {
         }
 
         // 2. 锁外执行有界整树终止与管道收尾。
-        let cleanup_incomplete = match rt_opt {
-            Some(rt) => teardown_daemon_runtime(rt, 1),
-            None => false,
-        };
+        let teardown = rt_opt.map(|rt| teardown_daemon_runtime(rt, 1));
 
         // 3. 重新加锁更新终态（校验 generation 防止覆盖同名重启实例）。
         let final_status = {
@@ -1026,12 +1059,22 @@ impl DaemonManager {
                     entry.status.state = DaemonState::Stopped;
                     entry.status.pid = None;
                     entry.status.stopped_at_ms = Some(now_unix_ms());
-                    if cleanup_incomplete {
-                        entry.status.cleanup_incomplete = true;
-                        entry.status.warnings.push(
-                            "daemon cleanup incomplete before deadline; background reaper continuing"
-                                .to_owned(),
-                        );
+                    if let Some(rep) = teardown {
+                        if rep.cleanup_incomplete {
+                            entry.status.cleanup_incomplete = true;
+                        }
+                        if rep.deadline_overrun {
+                            entry.status.warnings.push(
+                                "daemon cleanup incomplete before deadline; background reaper continuing"
+                                    .to_owned(),
+                            );
+                        }
+                        if rep.degraded_toolhelp {
+                            entry.status.warnings.push(
+                                "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
+                                    .to_owned(),
+                            );
+                        }
                     }
                     entry.status.clone()
                 }
@@ -1100,7 +1143,7 @@ impl DaemonManager {
 
         let mut emitted = Vec::with_capacity(pending.len());
         for (id, gen_tag, rt) in pending {
-            let incomplete = teardown_daemon_runtime(rt, 1);
+            let rep = teardown_daemon_runtime(rt, 1);
             let mut inner = self
                 .shared
                 .registry
@@ -1111,8 +1154,14 @@ impl DaemonManager {
                     entry.status.state = DaemonState::Stopped;
                     entry.status.pid = None;
                     entry.status.stopped_at_ms = Some(now_unix_ms());
-                    if incomplete {
+                    if rep.cleanup_incomplete {
                         entry.status.cleanup_incomplete = true;
+                    }
+                    if rep.degraded_toolhelp {
+                        entry.status.warnings.push(
+                            "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
+                                .to_owned(),
+                        );
                     }
                     emitted.push(entry.status.clone());
                 }
@@ -1153,7 +1202,7 @@ fn on_daemon_process_exited(
         return;
     };
 
-    let cleanup_incomplete = teardown_daemon_runtime(rt, exit_code as u32);
+    let rep = teardown_daemon_runtime(rt, exit_code as u32);
 
     let final_status = {
         let mut inner = shared.registry.lock().unwrap_or_else(|e| e.into_inner());
@@ -1167,10 +1216,18 @@ fn on_daemon_process_exited(
                 entry.status.exit_code = Some(exit_code);
                 entry.status.pid = None;
                 entry.status.stopped_at_ms = Some(now_unix_ms());
-                if cleanup_incomplete {
+                if rep.cleanup_incomplete {
                     entry.status.cleanup_incomplete = true;
+                }
+                if rep.deadline_overrun {
                     entry.status.warnings.push(
                         "daemon residual cleanup incomplete before deadline; background reaper continuing"
+                            .to_owned(),
+                    );
+                }
+                if rep.degraded_toolhelp {
+                    entry.status.warnings.push(
+                        "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
                             .to_owned(),
                     );
                 }

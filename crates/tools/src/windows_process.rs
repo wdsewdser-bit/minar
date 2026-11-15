@@ -938,8 +938,10 @@ mod win_impl {
         }
 
         // 统一有界清理阶段：绝不无限 wait/join。
+        let degraded_toolhelp = job.is_none();
         let cleanup_deadline = Instant::now() + config.cleanup_timeout;
         let mut cleanup_incomplete = false;
+        let mut reaper_needed = false;
         let exit_status;
 
         match outcome_status {
@@ -947,14 +949,17 @@ mod win_impl {
                 exit_status = bounded_wait_child(&mut child, cleanup_deadline);
                 if exit_status.is_none() {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                 }
                 if let Some(j) = job.as_ref() {
                     let _ = j.terminate(0);
                     if !j.wait_until_empty_deadline(cleanup_deadline) {
                         cleanup_incomplete = true;
+                        reaper_needed = true;
                     }
                 } else if !terminate_process_tree_toolhelp(root_pid, 0, cleanup_deadline) {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                 }
             }
             ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => {
@@ -962,13 +967,16 @@ mod win_impl {
                     let _ = j.terminate(1);
                     if !j.wait_until_empty_deadline(cleanup_deadline) {
                         cleanup_incomplete = true;
+                        reaper_needed = true;
                     }
                 } else if !terminate_process_tree_toolhelp(root_pid, 1, cleanup_deadline) {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                 }
                 let _ = child.kill();
                 if bounded_wait_child(&mut child, cleanup_deadline).is_none() {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                 }
                 exit_status = None;
             }
@@ -979,6 +987,7 @@ mod win_impl {
                 Ok((raw, trunc)) => (raw, trunc, None),
                 Err(pending) => {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                     (Vec::new(), false, Some(pending))
                 }
             },
@@ -989,13 +998,14 @@ mod win_impl {
                 Ok((raw, trunc)) => (raw, trunc, None),
                 Err(pending) => {
                     cleanup_incomplete = true;
+                    reaper_needed = true;
                     (Vec::new(), false, Some(pending))
                 }
             },
             None => (Vec::new(), false, None),
         };
 
-        if cleanup_incomplete {
+        if reaper_needed {
             warnings.push(
                 "process-tree cleanup incomplete before deadline; handed off to background reaper"
                     .to_owned(),
@@ -1009,6 +1019,16 @@ mod win_impl {
             );
         } else {
             drop(job);
+        }
+
+        if degraded_toolhelp {
+            // ToolHelp 快照无法追踪已断链的孙进程，降级模式终止后不得报告清理完成。
+            // ToolHelp snapshots cannot track detached grandchildren; never report clean completion in fallback mode.
+            cleanup_incomplete = true;
+            warnings.push(
+                "ToolHelp fallback cannot track detached descendants (降级模式进程树追踪不完整)"
+                    .to_owned(),
+            );
         }
 
         let exit_code = exit_status.and_then(|s| s.code());

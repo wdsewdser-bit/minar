@@ -10,7 +10,7 @@ use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitStatus};
 use std::sync::mpsc;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
@@ -532,6 +532,34 @@ pub trait PreflightChecker: Send + Sync + 'static {
         }
     }
 
+    /// 带外部绝对截止时间与共享诊断收集槽的 Tier 1 预检（用于超时时保留此前已检出的失败诊断）。
+    /// Bounded Tier 1 check with explicit deadline and partial-diagnostics sink so timeouts never discard prior failures.
+    #[doc(hidden)]
+    fn check_tier1_until(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        deadline: Instant,
+        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
+    ) -> TierCheckResult {
+        if touched_files.is_empty() {
+            return TierCheckResult::Passed;
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return TierCheckResult::TimedOut;
+        }
+        let res = self.check_tier1_with_timeout(workspace_root, touched_files, remaining);
+        if let TierCheckResult::Failed { diagnostics } = &res {
+            if let Ok(mut guard) = partial_diagnostics.lock() {
+                if guard.is_empty() {
+                    *guard = diagnostics.clone();
+                }
+            }
+        }
+        res
+    }
+
     /// Tier 2（编译/类型检查，带超时预算）/ Tier 2 compiler/type check with timeout budget.
     fn check_tier2(
         &self,
@@ -594,39 +622,88 @@ impl PreflightChecker for SyntaxPreflightChecker {
             return TierCheckResult::TimedOut;
         }
         let deadline = Instant::now() + budget;
+        let partial_diagnostics = Arc::new(Mutex::new(Vec::new()));
+        self.check_tier1_until(workspace_root, touched_files, deadline, &partial_diagnostics)
+    }
+
+    fn check_tier1_until(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        deadline: Instant,
+        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
+    ) -> TierCheckResult {
+        if touched_files.is_empty() {
+            return TierCheckResult::Passed;
+        }
+        let effective_deadline = deadline.min(Instant::now() + self.total_timeout);
+        let wait_for = effective_deadline.saturating_duration_since(Instant::now());
+        if wait_for.is_zero() {
+            if let Ok(guard) = partial_diagnostics.lock() {
+                if !guard.is_empty() {
+                    return TierCheckResult::Failed {
+                        diagnostics: guard.clone(),
+                    };
+                }
+            }
+            return TierCheckResult::TimedOut;
+        }
         let runner = Arc::clone(&self.tool_runner);
         let owned_root = workspace_root.to_path_buf();
         let owned_files = touched_files.to_vec();
+        let sink = Arc::clone(partial_diagnostics);
 
         let (tx, rx) = mpsc::sync_channel(1);
         if std::thread::Builder::new()
             .name("preflight-tier1".to_owned())
             .spawn(move || {
-                let res =
-                    run_tier1_files_until_deadline(runner.as_ref(), &owned_root, &owned_files, deadline);
+                let res = run_tier1_files_until_deadline(
+                    runner.as_ref(),
+                    &owned_root,
+                    &owned_files,
+                    effective_deadline,
+                    &sink,
+                );
                 let _ = tx.send(res);
             })
             .is_err()
         {
+            if let Ok(guard) = partial_diagnostics.lock() {
+                if !guard.is_empty() {
+                    return TierCheckResult::Failed {
+                        diagnostics: guard.clone(),
+                    };
+                }
+            }
             return TierCheckResult::TimedOut;
         }
 
-        let wait_for = deadline.saturating_duration_since(Instant::now());
+        let wait_for = effective_deadline.saturating_duration_since(Instant::now());
+        let timeout_fallback = || {
+            if let Ok(guard) = partial_diagnostics.lock() {
+                if !guard.is_empty() {
+                    return TierCheckResult::Failed {
+                        diagnostics: guard.clone(),
+                    };
+                }
+            }
+            TierCheckResult::TimedOut
+        };
         if wait_for.is_zero() {
-            return TierCheckResult::TimedOut;
+            return timeout_fallback();
         }
         match rx.recv_timeout(wait_for) {
             Ok(res) => {
-                if Instant::now() >= deadline {
+                if Instant::now() >= effective_deadline {
                     match res {
                         TierCheckResult::Failed { .. } => res,
-                        _ => TierCheckResult::TimedOut,
+                        _ => timeout_fallback(),
                     }
                 } else {
                     res
                 }
             }
-            Err(_) => TierCheckResult::TimedOut,
+            Err(_) => timeout_fallback(),
         }
     }
 
@@ -665,6 +742,21 @@ impl PreflightChecker for DefaultPreflightChecker {
         )
     }
 
+    fn check_tier1_until(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        deadline: Instant,
+        partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
+    ) -> TierCheckResult {
+        SyntaxPreflightChecker::default().check_tier1_until(
+            workspace_root,
+            touched_files,
+            deadline,
+            partial_diagnostics,
+        )
+    }
+
     fn check_tier2(
         &self,
         workspace_root: &Path,
@@ -695,11 +787,23 @@ pub fn run_preflight_gate(
 
 /// 运行带显式 Tier 1 + Tier 2 超时预算的批次级双层静默预检门禁。
 /// Execute the two-tier batch preflight gate with explicit Tier 1 and Tier 2 timeout budgets.
+fn record_tier1_diagnostic(
+    diagnostics: &mut Vec<PreflightDiagnostic>,
+    partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
+    diag: PreflightDiagnostic,
+) {
+    if let Ok(mut guard) = partial_diagnostics.lock() {
+        guard.push(diag.clone());
+    }
+    diagnostics.push(diag);
+}
+
 fn run_tier1_files_until_deadline(
     runner: &dyn SyntaxToolRunner,
     workspace_root: &Path,
     touched_files: &[TouchedFile],
     deadline: Instant,
+    partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
 ) -> TierCheckResult {
     let mut diagnostics = Vec::new();
     let mut any_skipped = false;
@@ -741,12 +845,23 @@ fn run_tier1_files_until_deadline(
                 };
             }
             if let Err(err) = serde_json::from_str::<serde_json::Value>(&text) {
-                diagnostics.push(PreflightDiagnostic {
-                    tier: 1,
-                    path: Some(file.path_display.clone()),
-                    line: Some(err.line()),
-                    message: format!("invalid JSON: {err}"),
-                });
+                record_tier1_diagnostic(
+                    &mut diagnostics,
+                    partial_diagnostics,
+                    PreflightDiagnostic {
+                        tier: 1,
+                        path: Some(file.path_display.clone()),
+                        line: Some(err.line()),
+                        message: format!("invalid JSON: {err}"),
+                    },
+                );
+            }
+            if Instant::now() >= deadline {
+                return if diagnostics.is_empty() {
+                    TierCheckResult::TimedOut
+                } else {
+                    TierCheckResult::Failed { diagnostics }
+                };
             }
             continue;
         }
@@ -769,12 +884,16 @@ fn run_tier1_files_until_deadline(
         match outcome {
             SyntaxToolOutcome::Passed => {}
             SyntaxToolOutcome::Failed { line, message } => {
-                diagnostics.push(PreflightDiagnostic {
-                    tier: 1,
-                    path: Some(file.path_display.clone()),
-                    line,
-                    message,
-                });
+                record_tier1_diagnostic(
+                    &mut diagnostics,
+                    partial_diagnostics,
+                    PreflightDiagnostic {
+                        tier: 1,
+                        path: Some(file.path_display.clone()),
+                        line,
+                        message,
+                    },
+                );
             }
             SyntaxToolOutcome::Skipped => {
                 any_skipped = true;
@@ -798,12 +917,16 @@ fn run_tier1_files_until_deadline(
                             any_skipped = true;
                         }
                         LexicalBalance::Error { line, message } => {
-                            diagnostics.push(PreflightDiagnostic {
-                                tier: 1,
-                                path: Some(file.path_display.clone()),
-                                line: Some(line),
-                                message,
-                            });
+                            record_tier1_diagnostic(
+                                &mut diagnostics,
+                                partial_diagnostics,
+                                PreflightDiagnostic {
+                                    tier: 1,
+                                    path: Some(file.path_display.clone()),
+                                    line: Some(line),
+                                    message,
+                                },
+                            );
                         }
                     }
                 } else {
@@ -965,14 +1088,16 @@ pub fn run_preflight_gate_arc(
         let c1 = Arc::clone(&checker);
         let root1 = workspace_root.to_path_buf();
         let files1 = touched_files.to_vec();
+        let partial_diags = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&partial_diags);
         let res1 = run_with_deadline(tier1_deadline, "preflight-gate-t1", move || {
-            c1.check_tier1_with_timeout(&root1, &files1, tier1_timeout)
+            c1.check_tier1_until(&root1, &files1, tier1_deadline, &sink)
         });
+        let prior_failures = partial_diags
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
         match res1 {
-            Some(TierCheckResult::Passed) => PreflightStatus::Passed,
-            Some(TierCheckResult::Skipped) | Some(TierCheckResult::TimedOut) | None => {
-                PreflightStatus::Skipped
-            }
             Some(TierCheckResult::Failed { diagnostics: diags }) => {
                 diagnostics.extend(diags);
                 return PreflightOutcome {
@@ -983,6 +1108,23 @@ pub fn run_preflight_gate_arc(
                     elapsed_ms: started.elapsed().as_millis() as u64,
                     allow_squash: false,
                 };
+            }
+            _ if !prior_failures.is_empty() => {
+                // 超时或截断发生前若已产生明确失败诊断，必须判 Failed 禁止放行 squash。
+                // Even if Tier 1 timed out on a later file, any already-discovered failure must fail the gate.
+                diagnostics.extend(prior_failures);
+                return PreflightOutcome {
+                    status: PreflightStatus::Failed,
+                    tier1_status: PreflightStatus::Failed,
+                    tier2_status: PreflightStatus::NotRun,
+                    diagnostics,
+                    elapsed_ms: started.elapsed().as_millis() as u64,
+                    allow_squash: false,
+                };
+            }
+            Some(TierCheckResult::Passed) => PreflightStatus::Passed,
+            Some(TierCheckResult::Skipped) | Some(TierCheckResult::TimedOut) | None => {
+                PreflightStatus::Skipped
             }
         }
     };

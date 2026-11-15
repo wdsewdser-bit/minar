@@ -1412,3 +1412,264 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
     );
 }
 
+#[test]
+#[cfg(windows)]
+fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
+    let fx = TestFixture::new();
+    let bad_json = fx.workspace_root.join("bad.json");
+    let slow_rs = fx.workspace_root.join("slow.rs");
+    fs::write(&bad_json, "{ invalid json").expect("write bad json");
+    fs::write(&slow_rs, "pub fn slow() {}\n").expect("write slow rs");
+
+    struct SlowAfterJsonRunner;
+    impl SyntaxToolRunner for SlowAfterJsonRunner {
+        fn check_syntax(
+            &self,
+            _workspace_root: &Path,
+            _ext_lower: &str,
+            _file_path: &Path,
+        ) -> SyntaxToolOutcome {
+            std::thread::sleep(Duration::from_millis(250));
+            SyntaxToolOutcome::Passed
+        }
+    }
+
+    let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(
+        Arc::new(SlowAfterJsonRunner),
+        Duration::from_millis(80),
+    ));
+
+    // 1. Direct Tier 1 check: bad.json fails before slow.rs exhausts budget -> must return Failed, not TimedOut.
+    let touched = vec![
+        TouchedFile {
+            path_display: "bad.json".to_owned(),
+            abs_path: bad_json,
+            operation: harness_tools::ChangeOperation::Create,
+        },
+        TouchedFile {
+            path_display: "slow.rs".to_owned(),
+            abs_path: slow_rs,
+            operation: harness_tools::ChangeOperation::Create,
+        },
+    ];
+    let t0 = Instant::now();
+    let res = checker.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(80));
+    assert!(
+        t0.elapsed() < Duration::from_millis(180),
+        "should still respect 80ms timeout bound, took {:?}",
+        t0.elapsed()
+    );
+    match res {
+        TierCheckResult::Failed { diagnostics } => {
+            assert!(
+                diagnostics.iter().any(|d| d.path.as_deref() == Some("bad.json")),
+                "must preserve bad.json diagnostic, got {diagnostics:?}"
+            );
+        }
+        other => panic!("expected TierCheckResult::Failed with prior JSON diagnostic, got {other:?}"),
+    }
+
+    // 2. End-to-end ToolGateway::commit_batch: bad.json + slow.rs -> Failed + squash disallowed.
+    let mut gw = ToolGateway::with_checker(
+        &fx.workspace_root,
+        fx.open_store(),
+        HarnessFeatures {
+            enable_silent_preflight: true,
+            ..Default::default()
+        },
+        checker,
+    );
+    gw.begin_batch(BatchOptions {
+        tier1_timeout: Duration::from_millis(80),
+        ..BatchOptions::default()
+    })
+    .expect("begin batch");
+    gw.write("bad2.json", "{ \"broken\": ", Default::default())
+        .expect("write bad2.json");
+    gw.write("src/slow.rs", "pub fn s() {}\n", Default::default())
+        .expect("write slow.rs");
+
+    let report = gw.commit_batch().expect("commit batch");
+    assert!(!report.squash_allowed, "prior failure must block squash even on timeout");
+    assert_eq!(
+        report.rejection_code,
+        Some(RejectionCode::PreflightFailedNoSquash)
+    );
+    let pf = report.preflight.expect("preflight outcome present");
+    assert_eq!(pf.status, PreflightStatus::Failed);
+    assert!(
+        pf.diagnostics
+            .iter()
+            .any(|d| d.path.as_deref() == Some("bad2.json")),
+        "gateway preflight diagnostics must retain bad2.json failure: {:?}",
+        pf.diagnostics
+    );
+}
+
+#[test]
+#[cfg(windows)]
+fn r2_b_daemon_fast_exit_never_drops_terminal_state_or_event_order() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let (_, sess_id) = gw.bootstrap_session().expect("bootstrap session");
+    let store = fx.open_store();
+
+    // 重复 10 次立即 exit /b 1 的快速退出竞态校验：绝不丢失终态且事件顺序始终为 running -> failed。
+    for i in 0..10 {
+        let id = format!("fast-exit-{i}");
+        gw.daemon_start(
+            &id,
+            "exit /b 1",
+            DaemonStartOptions {
+                shell: BashShell::Cmd,
+                ..DaemonStartOptions::default()
+            },
+        )
+        .expect("start fast-exit daemon");
+
+        let deadline = Instant::now() + Duration::from_secs(4);
+        let mut matched_events = Vec::new();
+        while Instant::now() < deadline {
+            let events = store
+                .list_events(sess_id.as_str(), 0, 200)
+                .expect("list events");
+            matched_events = events
+                .into_iter()
+                .filter(|e| {
+                    e.event_type == "daemon.changed"
+                        && e.payload_json.get("daemon_id").and_then(|v| v.as_str()) == Some(id.as_str())
+                })
+                .collect();
+            if matched_events.len() >= 2 {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(15));
+        }
+
+        assert_eq!(
+            matched_events.len(),
+            2,
+            "iteration {i}: expected [running, failed] events for {id}, got {:?}",
+            matched_events
+                .iter()
+                .map(|e| (&e.gseq, &e.payload_json))
+                .collect::<Vec<_>>()
+        );
+        assert_eq!(
+            matched_events[0].payload_json.get("state").and_then(|v| v.as_str()),
+            Some("running"),
+            "iteration {i}: startup running event must come first"
+        );
+        assert_eq!(
+            matched_events[1].payload_json.get("state").and_then(|v| v.as_str()),
+            Some("failed"),
+            "iteration {i}: terminal failed event must follow running"
+        );
+        assert!(matched_events[0].gseq < matched_events[1].gseq);
+
+        let st = gw.daemons().status(&id).expect("status present");
+        assert_eq!(st.state, DaemonState::Failed, "iteration {i} final state");
+        assert_eq!(st.exit_code, Some(1));
+        assert_eq!(st.pid, None);
+    }
+
+    // 正常 exit /b 0 立即退出同样稳定进入 Stopped。
+    gw.daemon_start(
+        "fast-exit-ok",
+        "exit /b 0",
+        DaemonStartOptions {
+            shell: BashShell::Cmd,
+            ..DaemonStartOptions::default()
+        },
+    )
+    .expect("start fast-exit-ok");
+    let ok_deadline = Instant::now() + Duration::from_secs(4);
+    loop {
+        if let Ok(st) = gw.daemons().status("fast-exit-ok") {
+            if st.state == DaemonState::Stopped {
+                assert_eq!(st.exit_code, Some(0));
+                break;
+            }
+        }
+        assert!(Instant::now() < ok_deadline, "fast-exit-ok never reached Stopped");
+        std::thread::sleep(Duration::from_millis(15));
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn r2_c_toolhelp_fallback_marks_cleanup_incomplete_and_warns() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let hooks = ProcessControlHooks {
+        job_assigner: Arc::new(FailingJobAssigner),
+        ..ProcessControlHooks::default()
+    };
+
+    // 1. h.bash 在 ToolHelp 降级模式下即使正常退出，也必须标记 cleanup_incomplete=true 并带中文告警。
+    let res = gw
+        .bash(
+            "echo degraded_ok",
+            BashOptions {
+                shell: BashShell::Cmd,
+                hooks: hooks.clone(),
+                ..BashOptions::default()
+            },
+        )
+        .expect("degraded bash succeeds");
+    assert_eq!(res.status, ExecStatus::Succeeded);
+    assert!(
+        res.cleanup_incomplete,
+        "ToolHelp fallback must always set cleanup_incomplete=true"
+    );
+    assert!(
+        res.warnings
+            .iter()
+            .any(|w| w.contains("降级模式进程树追踪不完整")),
+        "missing incomplete tracking warning in {:?}",
+        res.warnings
+    );
+    assert!(
+        res.output.contains("降级模式进程树追踪不完整"),
+        "rendered output must surface incomplete tracking warning: {}",
+        res.output
+    );
+    let meta_ref = res.output_meta_ref.expect("metadata ref recorded");
+    let meta_bytes = fx
+        .open_store()
+        .get_blob(&meta_ref.blake3)
+        .expect("read meta")
+        .expect("meta exists");
+    let meta: serde_json::Value = serde_json::from_slice(&meta_bytes).expect("parse meta");
+    assert_eq!(meta["cleanup_incomplete"], json!(true));
+
+    // 2. daemon 降级模式停止后同样必须设置 cleanup_incomplete=true 并带该告警。
+    gw.daemon_start(
+        "degraded-flag-svc",
+        "ping -n 30 127.0.0.1 >nul",
+        DaemonStartOptions {
+            shell: BashShell::Cmd,
+            hooks,
+            ..DaemonStartOptions::default()
+        },
+    )
+    .expect("start degraded daemon");
+    let stopped = gw
+        .daemon_stop("degraded-flag-svc")
+        .expect("stop degraded daemon");
+    assert_eq!(stopped.state, DaemonState::Stopped);
+    assert!(
+        stopped.cleanup_incomplete,
+        "degraded daemon teardown must mark cleanup_incomplete=true"
+    );
+    assert!(
+        stopped
+            .warnings
+            .iter()
+            .any(|w| w.contains("降级模式进程树追踪不完整")),
+        "missing incomplete tracking warning in daemon status: {:?}",
+        stopped.warnings
+    );
+}
+
+
