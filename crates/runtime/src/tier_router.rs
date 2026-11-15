@@ -256,8 +256,10 @@ impl TierRouter {
         }
     }
 
-    /// 防降智滑坡熔断触发：当前处于 `Low` 档时自动提档至 `Med`，并作为新基准保留。
-    /// Escalate from `Tier::Low` to `Tier::Med` on anti-slump trigger.
+    /// 防降智滑坡熔断触发：当前处于 `Low` 档时仅将 `active_tier` 提档至 `Med`（时长为 `Turn`），
+    /// 绝不改写 `baseline`；回合进入 `Idle` 时与其他临时越级一样归还基准档位。
+    /// Escalate only `active` from `Tier::Low` to `Tier::Med` with `OverrideDuration::Turn`,
+    /// never mutating `baseline`, so turn-end `Idle` reverts back to `baseline`.
     pub fn escalate_from_slump(&mut self) -> Option<OverrideOutcome> {
         if self.active.tier != Tier::Low {
             return None;
@@ -286,10 +288,7 @@ impl TierRouter {
 
         let had_temp = self.active_override_duration.is_some();
         self.active = target.clone();
-        if self.baseline.tier == Tier::Low {
-            self.baseline = target.clone();
-        }
-        self.active_override_duration = None;
+        self.active_override_duration = Some(OverrideDuration::Turn);
 
         let event = PersistentEvent::EffortChanged {
             session_id: self.session_id.clone(),
@@ -300,7 +299,7 @@ impl TierRouter {
                 .clone()
                 .unwrap_or_else(|| target.model_id.clone()),
             active_thinking: target.thinking,
-            duration: OverrideDuration::Pinned,
+            duration: OverrideDuration::Turn,
             reason: "SLUMP_GUARD_ESCALATED".to_string(),
             auto_reverted: false,
         };
@@ -308,7 +307,7 @@ impl TierRouter {
         Some(OverrideOutcome {
             previous,
             active: target,
-            duration: OverrideDuration::Pinned,
+            duration: OverrideDuration::Turn,
             routing_mode: RoutingMode::InPlace,
             requires_skeletal_handoff: false,
             replaced_existing_override: had_temp,

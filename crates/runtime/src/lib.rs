@@ -13,6 +13,8 @@ pub mod tier_router;
 pub use actor::{
     RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot,
     SessionActorState, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest,
+    RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
+    RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED,
 };
 pub use fake::{FakeBackend, FakeStepScript, FakeToolRunner};
 pub use policy::{

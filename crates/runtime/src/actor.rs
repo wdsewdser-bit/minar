@@ -33,6 +33,15 @@ use crate::tier_router::{
     OverrideOutcome, ResolvedModelTarget, TierRouter, TierRouterConfig, TierRouterError,
 };
 
+/// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
+pub const RUN_FINISHED_REASON_SUCCEEDED: &str = "succeeded";
+/// `run.finished.reason` 常量：模型返回空响应（无有效文本且无工具调用）/ `run.finished.reason` for empty model response.
+pub const RUN_FINISHED_REASON_EMPTY_RESPONSE: &str = "empty_model_response";
+/// `run.finished.reason` 常量：回合被取消 / `run.finished.reason` for cancelled turn.
+pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
+/// `run.finished.reason` 常量：回合失败默认原因 / Default `run.finished.reason` for failed turn.
+pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
+
 /// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
 
@@ -835,7 +844,7 @@ where
                             escalation_record = Some(esc);
                         }
                     } else if !res.is_error {
-                        self.slump_guard.record_success();
+                        self.slump_guard.record_tool_success(&tc.name);
                     }
 
                     turn.tool_outputs.push(ToolOutputRecord {
@@ -962,12 +971,26 @@ where
         self.hot_cache_preserved = hot_cache_preserved;
         self.completed_turns += 1;
 
+        let is_empty_response = status == RunStatus::Succeeded
+            && turn.assistant_text.trim().is_empty()
+            && turn.tool_outputs.is_empty();
+        let finish_reason = match status {
+            RunStatus::Succeeded if is_empty_response => {
+                RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
+            }
+            RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
+            RunStatus::Cancelled => error
+                .clone()
+                .unwrap_or_else(|| RUN_FINISHED_REASON_CANCELLED.to_string()),
+            RunStatus::Failed | RunStatus::Uncertain => error
+                .clone()
+                .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
+        };
+
         turn.events.push(PersistentEvent::RunFinished {
             run_id: turn.run_id.clone(),
             status,
-            reason: error
-                .clone()
-                .unwrap_or_else(|| format!("{status:?}").to_lowercase()),
+            reason: finish_reason,
             pending_input_ids: Vec::new(),
             reverted_to_baseline_tier: reverted_tier_name,
         });
@@ -1091,31 +1114,57 @@ async fn execute_backend_step<B: RuntimeBackend>(
 }
 
 fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
-    let tier = match input.get("tier") {
+    let obj = input
+        .as_object()
+        .ok_or_else(|| "INVALID_ARGUMENT: effort input must be a JSON object".to_string())?;
+
+    // 严格按 DESIGN.md 6.3 effort schema 校验键名，拒绝未知字段（含旧别名 explicit_model）。
+    for key in obj.keys() {
+        if !matches!(
+            key.as_str(),
+            "tier" | "model" | "thinking" | "duration" | "reason"
+        ) {
+            return Err(format!(
+                "INVALID_ARGUMENT: unknown field '{key}' in effort tool input"
+            ));
+        }
+    }
+
+    if let Some(reason_val) = obj.get("reason") {
+        if !reason_val.is_null() && !reason_val.is_string() {
+            return Err("INVALID_ARGUMENT: effort field 'reason' must be a string".to_string());
+        }
+    }
+
+    let tier = match obj.get("tier") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<Tier>(v.clone())
+                .map_err(|e| format!("INVALID_ARGUMENT: invalid 'tier': {e}"))?,
+        ),
+        _ => None,
+    };
+
+    let explicit_model = match obj.get("model") {
         Some(v) if !v.is_null() => {
-            Some(serde_json::from_value::<Tier>(v.clone()).map_err(|e| e.to_string())?)
+            let s = v.as_str().ok_or_else(|| {
+                "INVALID_ARGUMENT: effort field 'model' must be a string".to_string()
+            })?;
+            Some(s.to_string())
         }
         _ => None,
     };
 
-    // 兼容 SPEC 3.1 (`explicit_model`) 与 SPEC 5.1 (`model`) 两种键名。
-    let explicit_model = input
-        .get("explicit_model")
-        .or_else(|| input.get("model"))
-        .and_then(|v| if v.is_null() { None } else { v.as_str() })
-        .map(ToString::to_string);
-
-    let thinking = match input.get("thinking") {
-        Some(v) if !v.is_null() => {
-            Some(serde_json::from_value::<ThinkingLevel>(v.clone()).map_err(|e| e.to_string())?)
-        }
+    let thinking = match obj.get("thinking") {
+        Some(v) if !v.is_null() => Some(
+            serde_json::from_value::<ThinkingLevel>(v.clone())
+                .map_err(|e| format!("INVALID_ARGUMENT: invalid 'thinking': {e}"))?,
+        ),
         _ => None,
     };
 
-    let duration = match input.get("duration") {
-        Some(v) if !v.is_null() => {
-            serde_json::from_value::<OverrideDuration>(v.clone()).map_err(|e| e.to_string())?
-        }
+    let duration = match obj.get("duration") {
+        Some(v) if !v.is_null() => serde_json::from_value::<OverrideDuration>(v.clone())
+            .map_err(|e| format!("INVALID_ARGUMENT: invalid 'duration': {e}"))?,
         _ => OverrideDuration::Turn,
     };
 

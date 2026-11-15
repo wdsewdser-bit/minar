@@ -8,9 +8,10 @@ use harness_runtime::{
     evaluate_idle_squash_policy, FakeBackend, FakeStepScript, FakeToolRunner, IdleSquashContext,
     RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState,
     SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
-    ToolExecResult, TurnRequest, SLUMP_HEADER,
+    ToolExecResult, TurnRequest, RUN_FINISHED_REASON_EMPTY_RESPONSE,
+    RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
 };
-use harness_types::events::{PreflightCompileStatus, RunStatus};
+use harness_types::events::{PersistentEvent, PreflightCompileStatus, RunStatus};
 use harness_types::{
     CallId, HarnessFeatures, ModelPoolItem, ModelSelector, OverrideDuration, ProviderError,
     ProviderId, RejectionCode, RequestCapabilities, SessionId, ThinkingLevel, Tier,
@@ -378,7 +379,7 @@ async fn duplicate_turn_overrides_overwrite_and_still_revert_to_original_baselin
             CallId("c2".to_string()),
             "effort".to_string(),
             json!({
-                "explicit_model": "claude/fable",
+                "model": "claude/fable",
                 "thinking": "medium",
                 "duration": "turn",
                 "reason": "second override replaces first"
@@ -615,14 +616,23 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     assert!(!outcome.tool_outputs[0].output.starts_with(SLUMP_HEADER));
     assert!(outcome.tool_outputs[1].output.starts_with(SLUMP_HEADER));
 
-    // 验证第 3 步已自动提档至 Med（agy/4h）发送给模型，且回合结束后维持 Med。
+    // 验证第 3 步已自动提档至 Med（agy/4h）发送给模型，且回合结束后按 turn 归还基准 Low（不改写 baseline_tier）。
     let reqs = backend.recorded_requests();
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].tier, Tier::Low);
     assert_eq!(reqs[1].tier, Tier::Low);
     assert_eq!(reqs[2].tier, Tier::Med);
     assert_eq!(reqs[2].model_id, "4h");
-    assert_eq!(outcome.post_turn_target.tier, Tier::Med);
+    assert!(outcome.reverted_to_baseline);
+    assert_eq!(outcome.baseline_target.tier, Tier::Low);
+    assert_eq!(outcome.post_turn_target.tier, Tier::Low);
+    assert!(outcome.events.iter().any(|ev| matches!(
+        ev,
+        PersistentEvent::RunFinished {
+            reverted_to_baseline_tier: Some(t),
+            ..
+        } if t == "low"
+    )));
 
     actor.shutdown().await.expect("shutdown");
 }
@@ -637,8 +647,8 @@ fn slump_guard_single_failure_and_intermediate_success_do_not_escalate() {
     assert!(first.is_none());
     assert_eq!(guard.consecutive_failures(), 1);
 
-    // 中间成功清零 / Intermediate tool success resets streak to zero.
-    guard.record_success();
+    // 中间被计数操作成功清零 / Tracked tool success resets streak to zero.
+    guard.record_tool_success("h.edit");
     assert_eq!(guard.consecutive_failures(), 0);
 
     // 再来 1 次报错仍不提档 / Another single failure does not escalate.
@@ -846,4 +856,312 @@ fn routing_mode_respects_shadow_consult_and_pinned_handoff_thresholds() {
         .expect("apply pinned override");
     assert_eq!(pinned_ov.routing_mode, RoutingMode::InPlace);
     assert!(pinned_ov.requires_skeletal_handoff);
+}
+
+#[tokio::test]
+async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // Turn 1: Low -> 2 次连续失败 -> 提档 Med 执行第 3 步 -> Idle 归还 Low。
+    // Turn 2: 再次从 Low 起步 -> 2 次连续失败 -> 再次触发提档 Med -> Idle 归还 Low。
+    tools.push_results([
+        ToolExecResult {
+            output: "stale 1".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::StaleRevision),
+        },
+        ToolExecResult {
+            output: "anchor 2".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::AnchorMismatch),
+        },
+        ToolExecResult {
+            output: "bash fail 1".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
+        },
+        ToolExecResult {
+            output: "bash fail 2".to_string(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
+        },
+    ]);
+
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("t1e1".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t1e2".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::text("turn 1 done on med"),
+        FakeStepScript::tool_calls(vec![(CallId("t2b1".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("t2b2".into()), "h.bash".into(), json!({}))]),
+        FakeStepScript::text("turn 2 done on med"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let out1 = actor
+        .submit_turn(TurnRequest::new("turn 1"))
+        .await
+        .expect("turn 1");
+    assert_eq!(out1.slump_escalations.len(), 1);
+    assert_eq!(out1.effective_target.tier, Tier::Med);
+    assert!(out1.reverted_to_baseline);
+    assert_eq!(out1.baseline_target.tier, Tier::Low);
+    assert_eq!(out1.post_turn_target.tier, Tier::Low);
+    assert!(out1.events.iter().any(|ev| matches!(
+        ev,
+        PersistentEvent::RunFinished {
+            reverted_to_baseline_tier: Some(t),
+            ..
+        } if t == "low"
+    )));
+
+    let mid_snap = actor.snapshot().await.expect("snap after turn 1");
+    assert_eq!(mid_snap.baseline.tier, Tier::Low);
+    assert_eq!(mid_snap.active.tier, Tier::Low);
+
+    let out2 = actor
+        .submit_turn(TurnRequest::new("turn 2"))
+        .await
+        .expect("turn 2");
+    assert_eq!(out2.slump_escalations.len(), 1);
+    assert_eq!(out2.effective_target.tier, Tier::Med);
+    assert!(out2.reverted_to_baseline);
+    assert_eq!(out2.baseline_target.tier, Tier::Low);
+    assert_eq!(out2.post_turn_target.tier, Tier::Low);
+
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 6);
+    assert_eq!(reqs[0].tier, Tier::Low);
+    assert_eq!(reqs[2].tier, Tier::Med);
+    assert_eq!(reqs[3].tier, Tier::Low);
+    assert_eq!(reqs[5].tier, Tier::Med);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
+    // 场景 A：失败 edit -> 成功 read -> 失败 edit => 必须触发熔断提档。
+    let backend_a = Arc::new(FakeBackend::default());
+    let tools_a = Arc::new(FakeToolRunner::new());
+    tools_a.push_results([
+        ToolExecResult {
+            output: "stale".into(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::StaleRevision),
+        },
+        ToolExecResult::ok_readonly("file contents"),
+        ToolExecResult {
+            output: "anchor mismatch".into(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::AnchorMismatch),
+        },
+    ]);
+    backend_a.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("a1".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("a2".into()), "h.read".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("a3".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::text("escalated after read"),
+    ]);
+
+    let actor_a = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend_a),
+        tools_a,
+    );
+    let out_a = actor_a
+        .submit_turn(TurnRequest::new("edit read edit"))
+        .await
+        .expect("turn a");
+    assert_eq!(out_a.slump_escalations.len(), 1);
+    assert!(out_a.tool_outputs[2].output.starts_with(SLUMP_HEADER));
+    assert_eq!(backend_a.recorded_requests()[3].tier, Tier::Med);
+    actor_a.shutdown().await.expect("shutdown a");
+
+    // 场景 B：失败 edit -> 成功 edit -> 失败 edit => 不触发熔断提档。
+    let backend_b = Arc::new(FakeBackend::default());
+    let tools_b = Arc::new(FakeToolRunner::new());
+    tools_b.push_results([
+        ToolExecResult {
+            output: "stale".into(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::StaleRevision),
+        },
+        ToolExecResult {
+            output: "edit applied".into(),
+            is_error: false,
+            applied_file_changes: 1,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: None,
+        },
+        ToolExecResult {
+            output: "anchor mismatch".into(),
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            preflight_status: None,
+            slump_signal: Some(SlumpSignal::AnchorMismatch),
+        },
+    ]);
+    backend_b.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId("b1".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("b2".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::tool_calls(vec![(CallId("b3".into()), "h.edit".into(), json!({}))]),
+        FakeStepScript::text("stayed low"),
+    ]);
+
+    let actor_b = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend_b),
+        tools_b,
+    );
+    let out_b = actor_b
+        .submit_turn(TurnRequest::new("edit ok edit"))
+        .await
+        .expect("turn b");
+    assert!(out_b.slump_escalations.is_empty());
+    assert_eq!(backend_b.recorded_requests()[3].tier, Tier::Low);
+    actor_b.shutdown().await.expect("shutdown b");
+}
+
+#[tokio::test]
+async fn effort_tool_rejects_alias_and_unknown_fields_with_invalid_argument() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    // 传入旧别名 explicit_model 以及未知字段 extra_opt，均须按 INVALID_ARGUMENT 拒绝且不切换模型。
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![
+            (
+                CallId("bad1".into()),
+                "effort".into(),
+                json!({
+                    "explicit_model": "claude/fable",
+                    "duration": "turn",
+                    "reason": "alias should be rejected"
+                }),
+            ),
+            (
+                CallId("bad2".into()),
+                "effort".into(),
+                json!({
+                    "model": "claude/fable",
+                    "extra_opt": 123,
+                    "reason": "unknown key should be rejected"
+                }),
+            ),
+        ]),
+        FakeStepScript::text("remained on baseline"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let outcome = actor
+        .submit_turn(TurnRequest::new("test strict schema"))
+        .await
+        .expect("turn");
+
+    assert_eq!(outcome.tool_outputs.len(), 2);
+    assert!(outcome.tool_outputs[0].is_error);
+    assert!(outcome.tool_outputs[0].output.contains("INVALID_ARGUMENT"));
+    assert!(outcome.tool_outputs[1].is_error);
+    assert!(outcome.tool_outputs[1].output.contains("INVALID_ARGUMENT"));
+
+    // 第 2 步仍然使用基准 agy/4h，未发生模型切换。
+    let reqs = backend.recorded_requests();
+    assert_eq!(reqs.len(), 2);
+    assert_eq!(reqs[1].model_id, "4h");
+    assert_eq!(reqs[1].tier, Tier::Med);
+
+    actor.shutdown().await.expect("shutdown");
+}
+
+#[tokio::test]
+async fn empty_model_response_has_distinct_run_finished_reason_from_readonly_turn() {
+    let backend = Arc::new(FakeBackend::default());
+    let tools = Arc::new(FakeToolRunner::new());
+
+    backend.push_scripts([
+        FakeStepScript::empty(),
+        FakeStepScript::tool_calls(vec![(
+            CallId("r1".into()),
+            "h.read".into(),
+            json!({"path": "Cargo.toml"}),
+        )]),
+        FakeStepScript::text("inspected Cargo.toml"),
+    ]);
+
+    let actor = spawn_actor(
+        Tier::Med,
+        HarnessFeatures::ultra_saver(),
+        Arc::clone(&backend),
+        tools,
+    );
+
+    let empty_out = actor
+        .submit_turn(TurnRequest::new("empty response turn"))
+        .await
+        .expect("empty response turn");
+    let readonly_out = actor
+        .submit_turn(TurnRequest::new("normal readonly turn"))
+        .await
+        .expect("normal readonly turn");
+
+    let extract_reason = |events: &[PersistentEvent]| -> String {
+        events
+            .iter()
+            .find_map(|e| match e {
+                PersistentEvent::RunFinished { reason, .. } => Some(reason.clone()),
+                _ => None,
+            })
+            .expect("RunFinished event")
+    };
+
+    let empty_reason = extract_reason(&empty_out.events);
+    let readonly_reason = extract_reason(&readonly_out.events);
+
+    assert_eq!(empty_reason, RUN_FINISHED_REASON_EMPTY_RESPONSE);
+    assert_eq!(readonly_reason, RUN_FINISHED_REASON_SUCCEEDED);
+    assert_ne!(empty_reason, readonly_reason);
+    assert!(!empty_out.squash_triggered);
+    assert!(empty_out.hot_cache_preserved);
+    assert!(!readonly_out.squash_triggered);
+    assert!(readonly_out.hot_cache_preserved);
+
+    actor.shutdown().await.expect("shutdown");
 }

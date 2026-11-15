@@ -4,12 +4,13 @@
 //! 规则：当 `enable_anti_slump == true` 且当前处于 `Tier::Low` 档位时，
 //! 连续 2 次触发 `STALE_REVISION`、`ANCHOR_MISMATCH` 或 `h.bash` 非零退出，
 //! 自动提档至 `Tier::Med`，生成 `SLUMP_GUARD_ESCALATED` 拒绝码与标准注入头。
-//! 规格未规定中间成功时是否清零；本实现选择在工具执行成功时清零连续失败计数。
+//! 连续报错计数仅在被计数的操作（`h.edit`、`h.bash` 及其经典模式别名 `edit`、`bash`）成功时清零；
+//! `h.read`、`h.grep` 等只读调用成功不清零。
 //!
 //! Rule: When `enable_anti_slump == true` and active tier is `Tier::Low`,
 //! 2 consecutive failures of `STALE_REVISION`, `ANCHOR_MISMATCH`, or non-zero `h.bash` exit
 //! escalate the session to `Tier::Med` with `SLUMP_GUARD_ESCALATED` and the injection header.
-//! Intermediate tool success resets the consecutive failure counter to zero.
+//! Only successes on tracked operations (`h.edit`, `h.bash`) reset the streak; read-only calls do not.
 
 use harness_types::{HarnessFeatures, RejectionCode, RejectionError, Tier};
 use serde::{Deserialize, Serialize};
@@ -103,9 +104,19 @@ impl SlumpGuard {
         self.consecutive_failures = 0;
     }
 
-    /// 工具调用成功时调用：清零连续失败计数 / Record an intermediate tool success, resetting the streak.
-    pub fn record_success(&mut self) {
-        self.consecutive_failures = 0;
+    /// 判断工具名是否属于防滑坡计数追踪的写/执行操作（`h.edit` / `h.bash`）。
+    /// Return `true` if `tool_name` is a tracked edit/bash operation whose success resets the streak.
+    pub fn is_tracked_tool(tool_name: &str) -> bool {
+        matches!(tool_name, "h.edit" | "h.bash" | "edit" | "bash")
+    }
+
+    /// 工具调用成功时调用：仅当 `tool_name` 为被计数操作（`h.edit` / `h.bash`）时清零连续失败计数；
+    /// `h.read` / `h.grep` 等只读调用成功不清零。
+    /// Record a tool success: resets streak only for tracked ops (`h.edit`, `h.bash`), not readonly tools.
+    pub fn record_tool_success(&mut self, tool_name: &str) {
+        if Self::is_tracked_tool(tool_name) {
+            self.consecutive_failures = 0;
+        }
     }
 
     /// 观察一次合格的失败信号；仅在 `enable_anti_slump == true` 且当前为 `Tier::Low` 时计数。
