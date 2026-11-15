@@ -1,4 +1,3 @@
-//! 15k 三级抽骨记忆塔（含 Pin 永驻）、图片 TTL 折叠与按比例换窗决策（SPEC 4.1 & DESIGN 5.7）。
 //! 15k 3-tier skeletal memory tower (with permanent Pins), image TTL folding, and ratio-based handoff (SPEC 4.1 & DESIGN 5.7).
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
@@ -1159,4 +1158,101 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
             parts.join("\n")
         ))
     }
+}
+
+/// 将被 Tier 3 逐出的历史消息序列确定性压缩为一张 ~350 Token 章节卡（保留 `user_quotes`）。
+/// Deterministically compress evicted Tier 3 messages into a ~350-token ChapterCard preserving `user_quotes`.
+pub fn compress_messages_to_chapter_card(
+    id: impl Into<String>,
+    messages: &[Message],
+    candidate_seqs: &[u64],
+) -> Option<ChapterCard> {
+    if candidate_seqs.is_empty() {
+        return None;
+    }
+    let mut seqs: Vec<u64> = candidate_seqs.to_vec();
+    seqs.sort_unstable();
+    seqs.dedup();
+
+    let selected: Vec<&Message> = messages
+        .iter()
+        .filter(|m| seqs.binary_search(&m.seq).is_ok() && !m.is_pinned)
+        .collect();
+    if selected.is_empty() {
+        return None;
+    }
+
+    let start_seq = selected.iter().map(|m| m.seq).min().unwrap_or(0);
+    let end_seq = selected.iter().map(|m| m.seq).max().unwrap_or(start_seq);
+
+    let mut user_quotes: Vec<String> = Vec::new();
+    let mut summary_parts: Vec<String> = Vec::new();
+    let mut first_user_title: Option<String> = None;
+
+    for msg in &selected {
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } => {
+                    let norm = normalize_newlines(text).trim().to_string();
+                    if norm.is_empty() {
+                        continue;
+                    }
+                    if msg.role == Role::User {
+                        let quote = truncate_to_token_budget(&norm, 48);
+                        if first_user_title.is_none() {
+                            first_user_title = Some(truncate_to_token_budget(&norm, 16));
+                        }
+                        if user_quotes.len() < 3 && !quote.is_empty() {
+                            user_quotes.push(quote);
+                        }
+                    } else if msg.role == Role::Assistant {
+                        let snippet = truncate_to_token_budget(&dehydrate_long_code_blocks(&norm, msg.seq), 64);
+                        if !snippet.is_empty() && summary_parts.len() < 4 {
+                            summary_parts.push(format!("#{} {}", msg.seq, snippet));
+                        }
+                    }
+                }
+                Block::SystemSquash { summary, .. } => {
+                    let norm = normalize_newlines(summary).trim().to_string();
+                    if !norm.is_empty() && summary_parts.len() < 4 {
+                        summary_parts.push(truncate_to_token_budget(&norm, 64));
+                    }
+                }
+                Block::ToolUse { name, rationale, .. } => {
+                    if summary_parts.len() < 4 {
+                        let rat = rationale.as_deref().map(str::trim).unwrap_or("");
+                        if rat.is_empty() {
+                            summary_parts.push(format!("#{} {}", msg.seq, name));
+                        } else {
+                            summary_parts.push(format!("#{} {}: {}", msg.seq, name, truncate_to_token_budget(&normalize_newlines(rat), 32)));
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let title = first_user_title
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| format!("章节 #{}-#{}", start_seq, end_seq));
+    let raw_summary = if summary_parts.is_empty() {
+        format!("压缩历史轮次 #{}..#{}（{} 条消息）", start_seq, end_seq, selected.len())
+    } else {
+        summary_parts.join("; ")
+    };
+    let outcome_summary = truncate_to_token_budget(&raw_summary, 200);
+    let token_count = estimate_tokens(&title)
+        + estimate_tokens(&outcome_summary)
+        + user_quotes.iter().map(|q| estimate_tokens(q)).sum::<u64>();
+
+    Some(ChapterCard {
+        id: id.into(),
+        start_seq,
+        end_seq,
+        title,
+        user_quotes,
+        outcome_summary,
+        token_count: token_count.min(350),
+    })
 }

@@ -1470,3 +1470,51 @@ fn regression_skeletal_and_rewind_edge_cases_zero_single_all_pinned() {
         other => panic!("unexpected all-pinned rewind outcome: {:?}", other),
     }
 }
+
+#[test]
+fn chapter_card_compression_is_deterministic_capped_and_preserves_quotes() {
+    use harness_context::compress_messages_to_chapter_card;
+
+    let make_msg = |seq: u64, role: Role, text: &str, pinned: bool| Message {
+        id: MessageId(format!("cc-{seq}")),
+        seq,
+        role,
+        blocks: vec![Block::Text {
+            text: text.to_string(),
+        }],
+        extracted_notes: vec![],
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: Provenance::CoreSynthetic,
+        is_pinned: pinned,
+        complete: true,
+        native_items: vec![],
+    };
+
+    let long_body_crlf = format!("确认回退协议设计\r\n{}", "细节描述 ".repeat(260));
+    let long_body_lf = long_body_crlf.replace("\r\n", "\n");
+
+    let msgs_crlf = vec![
+        make_msg(1, Role::User, &long_body_crlf, false),
+        make_msg(2, Role::Assistant, "已分析 Store checkpoint 表约束\r\n下一步补测试", false),
+        make_msg(3, Role::User, "这条是 Pin 核心要求不能进 ChapterCard", true),
+    ];
+    let msgs_lf = vec![
+        make_msg(1, Role::User, &long_body_lf, false),
+        make_msg(2, Role::Assistant, "已分析 Store checkpoint 表约束\n下一步补测试", false),
+        make_msg(3, Role::User, "这条是 Pin 核心要求不能进 ChapterCard", true),
+    ];
+
+    let card_crlf = compress_messages_to_chapter_card("chap-1", &msgs_crlf, &[1, 2, 3])
+        .expect("chapter card should be produced");
+    let card_lf = compress_messages_to_chapter_card("chap-1", &msgs_lf, &[1, 2, 3])
+        .expect("chapter card should be produced");
+
+    assert_eq!(card_crlf, card_lf);
+    assert_eq!((card_crlf.start_seq, card_crlf.end_seq), (1, 2));
+    assert!(!card_crlf.user_quotes.is_empty());
+    assert!(card_crlf.user_quotes[0].contains("确认回退协议设计"));
+    assert!(card_crlf.token_count <= 350);
+    assert!(harness_context::estimate_tokens(&card_crlf.outcome_summary) <= 350);
+    assert!(compress_messages_to_chapter_card("chap-pin-only", &msgs_lf, &[3]).is_none());
+}

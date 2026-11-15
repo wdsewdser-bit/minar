@@ -1,0 +1,602 @@
+//! 15k 3-tier skeletal memory tower coordinator and byte-stable sandwich assembly (W17).
+
+use std::collections::BTreeMap;
+
+use harness_context::{
+    assemble_sandwich, build_skeletal_tower, compress_messages_to_chapter_card,
+    effective_context_limit, evaluate_handoff, normalize_newlines, AssembledContext, ChapterCard,
+    HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PinnedItem, SandwichInput,
+    SkeletalTower, SkeletalTowerInput, TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
+};
+use harness_types::events::{Block, PinTargetKind, PrefetchedSlice};
+use harness_types::{
+    BlobRef, EpochId, HarnessFeatures, Message, RequestCapabilities, Role, Tier,
+};
+use serde::{Deserialize, Serialize};
+
+/// 会话级上下文拼装与抽骨塔静态配置 / Per-session configuration for sandwich & skeletal tower assembly.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextAssemblyConfig {
+    pub model_window: u64,
+    pub max_output_reserve: u64,
+    pub limits: harness_types::features::ContextLimits,
+    pub core_discipline: String,
+    pub project_instructions: String,
+    pub directory_tree: String,
+    #[serde(default)]
+    pub mcp_skills_index: Vec<String>,
+    #[serde(default)]
+    pub available_tier_models: BTreeMap<Tier, Vec<String>>,
+    #[serde(default = "default_image_ttl")]
+    pub image_ttl_turns: u64,
+    #[serde(default = "default_auto_handoff_on_force")]
+    pub auto_handoff_on_force: bool,
+}
+
+fn default_image_ttl() -> u64 {
+    DEFAULT_IMAGE_TTL_TURNS
+}
+
+fn default_auto_handoff_on_force() -> bool {
+    true
+}
+
+impl Default for ContextAssemblyConfig {
+    fn default() -> Self {
+        Self::new("遵守最小改动原则，修改前核对符号与边界。")
+    }
+}
+
+impl ContextAssemblyConfig {
+    pub fn new(core_discipline: impl Into<String>) -> Self {
+        Self {
+            model_window: 200_000,
+            max_output_reserve: 16_384,
+            limits: harness_types::features::ContextLimits::default(),
+            core_discipline: core_discipline.into(),
+            project_instructions: String::new(),
+            directory_tree: String::new(),
+            mcp_skills_index: Vec::new(),
+            available_tier_models: BTreeMap::new(),
+            image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            auto_handoff_on_force: true,
+        }
+    }
+
+    pub fn with_model_window(mut self, model_window: u64) -> Self {
+        self.model_window = model_window;
+        self
+    }
+
+    pub fn with_max_output_reserve(mut self, max_output_reserve: u64) -> Self {
+        self.max_output_reserve = max_output_reserve;
+        self
+    }
+
+    pub fn with_limits(mut self, limits: harness_types::features::ContextLimits) -> Self {
+        self.limits = limits;
+        self
+    }
+
+    pub fn with_project_instructions(mut self, instructions: impl Into<String>) -> Self {
+        self.project_instructions = instructions.into();
+        self
+    }
+
+    pub fn with_directory_tree(mut self, tree: impl Into<String>) -> Self {
+        self.directory_tree = tree.into();
+        self
+    }
+
+    pub fn with_mcp_skills_index(mut self, entries: Vec<String>) -> Self {
+        self.mcp_skills_index = entries;
+        self
+    }
+
+    pub fn with_available_tier_models(mut self, models: BTreeMap<Tier, Vec<String>>) -> Self {
+        self.available_tier_models = models;
+        self
+    }
+
+    pub fn with_image_ttl_turns(mut self, turns: u64) -> Self {
+        self.image_ttl_turns = turns;
+        self
+    }
+
+    pub fn with_auto_handoff_on_force(mut self, enabled: bool) -> Self {
+        self.auto_handoff_on_force = enabled;
+        self
+    }
+}
+
+/// 抽骨记忆塔与纪元运行时快照 / Runtime snapshot of the 15k skeletal tower and active epoch.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TowerStateSnapshot {
+    pub epoch_no: u64,
+    pub epoch_id: EpochId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sealed_layer3_text: Option<String>,
+    #[serde(default)]
+    pub core_ledger_summary: String,
+    #[serde(default)]
+    pub pinned_items: Vec<PinnedItem>,
+    #[serde(default)]
+    pub notes: Vec<LedgerNoteEntry>,
+    #[serde(default)]
+    pub hot_files: Vec<HotFileEntry>,
+    #[serde(default)]
+    pub chapter_cards: Vec<ChapterCard>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_prefix_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canonical_blake3: Option<String>,
+}
+
+impl Default for TowerStateSnapshot {
+    fn default() -> Self {
+        Self {
+            epoch_no: 1,
+            epoch_id: EpochId("epoch-1".to_string()),
+            sealed_layer3_text: None,
+            core_ledger_summary: String::new(),
+            pinned_items: Vec::new(),
+            notes: Vec::new(),
+            hot_files: Vec::new(),
+            chapter_cards: Vec::new(),
+            last_prefix_blake3: None,
+            last_canonical_blake3: None,
+        }
+    }
+}
+
+/// 抽骨换窗执行结果 / Result of executing a 15k skeletal handoff transition.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct SkeletalHandoffResult {
+    pub previous_epoch_no: u64,
+    pub previous_epoch_id: EpochId,
+    pub new_epoch_no: u64,
+    pub new_epoch_id: EpochId,
+    pub reason: HandoffReason,
+    pub tower: SkeletalTower,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_chapter_card: Option<ChapterCard>,
+    pub tokens_freed: u64,
+    pub retained_messages: Vec<Message>,
+}
+
+/// 抽骨记忆塔与确定性三明治请求组装协调器 / Coordinator for 15k skeletal tower & byte-stable context assembly.
+#[derive(Clone, Debug)]
+pub struct TowerEngine {
+    config: ContextAssemblyConfig,
+    state: TowerStateSnapshot,
+}
+
+impl TowerEngine {
+    pub fn new(config: ContextAssemblyConfig) -> Self {
+        Self {
+            config,
+            state: TowerStateSnapshot::default(),
+        }
+    }
+
+    pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
+        Self { config, state }
+    }
+
+    pub fn config(&self) -> &ContextAssemblyConfig {
+        &self.config
+    }
+
+    pub fn state(&self) -> &TowerStateSnapshot {
+        &self.state
+    }
+
+    pub fn state_mut(&mut self) -> &mut TowerStateSnapshot {
+        &mut self.state
+    }
+
+    /// 计算当前模型有效上限与 15k 抽骨预算 / Compute effective context limit and 15k tower budget.
+    pub fn tower_budget(&self) -> TowerBudget {
+        let effective_limit = effective_context_limit(
+            &self.config.limits,
+            self.config.model_window,
+            self.config.max_output_reserve,
+        );
+        TowerBudget::for_effective_limit(effective_limit)
+    }
+
+    /// 在请求组装时按 15k 预算锁定 Layer 3 并生成四层三明治（同 epoch 内前缀字节严格一致）。
+    /// Assemble 4-layer sandwich request with epoch-locked 15k Layer 3 and byte-stable prefix.
+    pub fn assemble_request(
+        &mut self,
+        features: &HarnessFeatures,
+        capabilities: &RequestCapabilities,
+        window_messages: &[Message],
+        prefetched_slices: &[PrefetchedSlice],
+        user_steer_notes: &[String],
+        is_first_turn_in_session: bool,
+    ) -> AssembledContext {
+        let budget = self.tower_budget();
+
+        // 若开启抽骨换窗且当前 epoch 尚未锁定 Layer 3，则在首次组装时按 15k 预算构建并锁定。
+        // Lock Layer 3 on first assembly of the epoch so intra-epoch prefix bytes never drift.
+        if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
+            let tower_input = self.build_tower_input(budget, &[]);
+            let tower = build_skeletal_tower(&tower_input, features);
+            if tower.enabled && !tower.rendered_text.is_empty() {
+                self.state.sealed_layer3_text = Some(tower.rendered_text);
+            }
+        }
+
+        let tower_input = if !features.enable_skeletal_handoff {
+            None
+        } else if self.state.sealed_layer3_text.is_none() {
+            Some(self.build_tower_input(budget, window_messages))
+        } else {
+            None
+        };
+
+        let input = SandwichInput {
+            epoch_no: self.state.epoch_no,
+            features: features.clone(),
+            capabilities: capabilities.clone(),
+            limits: self.config.limits.clone(),
+            model_window: self.config.model_window,
+            max_output_reserve: self.config.max_output_reserve,
+            core_discipline: self.config.core_discipline.clone(),
+            project_instructions: self.config.project_instructions.clone(),
+            directory_tree: self.config.directory_tree.clone(),
+            mcp_skills_index: self.config.mcp_skills_index.clone(),
+            available_tier_models: self.config.available_tier_models.clone(),
+            sealed_layer3_text: if features.enable_skeletal_handoff {
+                self.state.sealed_layer3_text.clone()
+            } else {
+                None
+            },
+            skeletal_tower: tower_input,
+            window_messages: window_messages.to_vec(),
+            prefetched_slices: prefetched_slices.to_vec(),
+            user_steer_notes: user_steer_notes.to_vec(),
+            is_first_turn_in_session,
+            image_ttl_turns: self.config.image_ttl_turns,
+        };
+
+        let assembled = assemble_sandwich(&input);
+        self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
+        self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
+        assembled
+    }
+
+    /// 评估当前用量是否达到 50% / 75% / 90% 或缓存过期换窗条件。
+    /// Evaluate ratio-based skeletal handoff decision against effective limit & cache TTL.
+    pub fn evaluate_handoff(
+        &self,
+        current_usage_tokens: u64,
+        features: &HarnessFeatures,
+        capabilities: &RequestCapabilities,
+        last_cache_write_elapsed_secs: Option<u64>,
+    ) -> HandoffDecision {
+        evaluate_handoff(
+            &self.config.limits,
+            capabilities,
+            features,
+            self.config.model_window,
+            self.config.max_output_reserve,
+            current_usage_tokens,
+            last_cache_write_elapsed_secs.unwrap_or(0),
+        )
+    }
+
+    /// 执行 15k 抽骨换窗：压缩被逐出的历史为章节卡、将 Pin 消息固化进永驻区、推进纪元并锁定新 Layer 3。
+    /// Execute 15k skeletal handoff: compress evicted messages into ChapterCard, promote Pins, advance epoch.
+    pub fn execute_handoff(
+        &mut self,
+        features: &HarnessFeatures,
+        window_messages: &[Message],
+        reason: HandoffReason,
+    ) -> SkeletalHandoffResult {
+        let previous_epoch_no = self.state.epoch_no;
+        let previous_epoch_id = self.state.epoch_id.clone();
+
+        if !features.enable_skeletal_handoff {
+            return SkeletalHandoffResult {
+                previous_epoch_no,
+                previous_epoch_id: previous_epoch_id.clone(),
+                new_epoch_no: previous_epoch_no,
+                new_epoch_id: previous_epoch_id,
+                reason,
+                tower: SkeletalTower::disabled(),
+                new_chapter_card: None,
+                tokens_freed: 0,
+                retained_messages: window_messages.to_vec(),
+            };
+        }
+
+        let before_tokens: u64 = window_messages
+            .iter()
+            .map(|m| {
+                let s = serde_json::to_string(m).unwrap_or_default();
+                (s.len() as u64).div_ceil(4)
+            })
+            .sum();
+
+        // 先将窗口内被用户 Pin 钉住的消息提升至 pinned_items 永驻区，保证跨多次换窗绝不丢失。
+        // Promote pinned window messages into permanent pinned_items so Pins survive repeated handoffs.
+        for msg in window_messages.iter().filter(|m| m.is_pinned) {
+            self.promote_pinned_message(msg);
+        }
+
+        let budget = self.tower_budget();
+        let initial_input = self.build_tower_input(budget, window_messages);
+        let initial_tower = build_skeletal_tower(&initial_input, features);
+
+        let mut new_chapter_card = None;
+        if !initial_tower.chapter_compression_candidate_seqs.is_empty() {
+            let card_id = format!(
+                "chap-ep{}-{}",
+                previous_epoch_no,
+                self.state.chapter_cards.len() + 1
+            );
+            if let Some(card) = compress_messages_to_chapter_card(
+                card_id,
+                window_messages,
+                &initial_tower.chapter_compression_candidate_seqs,
+            ) {
+                let already_exists = self
+                    .state
+                    .chapter_cards
+                    .iter()
+                    .any(|c| c.start_seq == card.start_seq && c.end_seq == card.end_seq);
+                if !already_exists {
+                    self.state.chapter_cards.push(card.clone());
+                    new_chapter_card = Some(card);
+                }
+            }
+        }
+
+        let final_input = self.build_tower_input(budget, window_messages);
+        let final_tower = build_skeletal_tower(&final_input, features);
+
+        let new_epoch_no = previous_epoch_no + 1;
+        let new_epoch_id = EpochId(format!("epoch-{}", new_epoch_no));
+        self.state.epoch_no = new_epoch_no;
+        self.state.epoch_id = new_epoch_id.clone();
+        self.state.sealed_layer3_text = if final_tower.rendered_text.is_empty() {
+            None
+        } else {
+            Some(final_tower.rendered_text.clone())
+        };
+
+        let tokens_freed = before_tokens.saturating_sub(final_tower.total_tokens);
+
+        SkeletalHandoffResult {
+            previous_epoch_no,
+            previous_epoch_id,
+            new_epoch_no,
+            new_epoch_id,
+            reason,
+            tower: final_tower,
+            new_chapter_card,
+            tokens_freed,
+            retained_messages: Vec::new(),
+        }
+    }
+
+    /// 切换 Pin 永驻状态并按最新状态重新锁定 Layer 3（保证 Pin 永驻且后续回合前缀稳定）。
+    /// Toggle permanent Pin status across Layer 3 state and re-seal Layer 3 deterministically.
+    pub fn toggle_pin(
+        &mut self,
+        features: &HarnessFeatures,
+        window_messages: &mut [Message],
+        target_kind: PinTargetKind,
+        target_id: &str,
+        pinned: bool,
+    ) -> bool {
+        let mut changed = false;
+        match target_kind {
+            PinTargetKind::Message => {
+                for msg in window_messages.iter_mut() {
+                    if msg.id.0 == target_id && msg.is_pinned != pinned {
+                        msg.is_pinned = pinned;
+                        msg.canonical_bytes_ref = None;
+                        changed = true;
+                    }
+                }
+                if pinned {
+                    if let Some(msg) = window_messages.iter().find(|m| m.id.0 == target_id) {
+                        self.promote_pinned_message(msg);
+                        changed = true;
+                    }
+                } else {
+                    let before = self.state.pinned_items.len();
+                    self.state
+                        .pinned_items
+                        .retain(|p| !(p.kind == "message" && p.id == target_id));
+                    if self.state.pinned_items.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            PinTargetKind::Note => {
+                for note in &mut self.state.notes {
+                    if note.id == target_id && note.is_pinned != pinned {
+                        note.is_pinned = pinned;
+                        changed = true;
+                    }
+                }
+                if !pinned {
+                    let before = self.state.pinned_items.len();
+                    self.state
+                        .pinned_items
+                        .retain(|p| !(p.kind == "note" && p.id == target_id));
+                    if self.state.pinned_items.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+            PinTargetKind::FileSlice => {
+                for hf in &mut self.state.hot_files {
+                    if hf.path_display == target_id && hf.is_pinned != pinned {
+                        hf.is_pinned = pinned;
+                        changed = true;
+                    }
+                }
+                if pinned {
+                    if !self
+                        .state
+                        .pinned_items
+                        .iter()
+                        .any(|p| p.kind == "file_slice" && p.id == target_id)
+                    {
+                        self.state.pinned_items.push(PinnedItem {
+                            id: target_id.to_string(),
+                            kind: "file_slice".to_string(),
+                            title: target_id.to_string(),
+                            content: target_id.to_string(),
+                            source_seq: None,
+                        });
+                        changed = true;
+                    }
+                } else {
+                    let before = self.state.pinned_items.len();
+                    self.state
+                        .pinned_items
+                        .retain(|p| !(p.kind == "file_slice" && p.id == target_id));
+                    if self.state.pinned_items.len() != before {
+                        changed = true;
+                    }
+                }
+            }
+        }
+
+        // 仅在当前 epoch 尚未锁定 Layer 3 时才构建；窗口期已锁定则保持静态前缀不被中途打破。
+        // Preserve intra-epoch cache prefix stability: only build if Layer 3 is not yet sealed.
+        if features.enable_skeletal_handoff && self.state.sealed_layer3_text.is_none() {
+            self.rebuild_sealed_layer3(features, window_messages);
+        }
+        changed
+    }
+
+    /// 新增或更新账本笔记条目（按 id 幂等更新）。
+    /// Insert or update a ledger note entry by id.
+    pub fn upsert_note(&mut self, note: LedgerNoteEntry) {
+        if let Some(existing) = self.state.notes.iter_mut().find(|n| n.id == note.id) {
+            *existing = note;
+        } else {
+            self.state.notes.push(note);
+        }
+    }
+
+    /// 新增或更新热文件工作集条目（按 path_display 幂等更新，保留已有 is_pinned）。
+    /// Insert or update a hot file workset entry by path_display, preserving existing Pin.
+    pub fn upsert_hot_file(&mut self, mut file: HotFileEntry) {
+        if let Some(existing) = self
+            .state
+            .hot_files
+            .iter_mut()
+            .find(|f| f.path_display == file.path_display)
+        {
+            file.is_pinned = file.is_pinned || existing.is_pinned;
+            *existing = file;
+        } else {
+            self.state.hot_files.push(file);
+        }
+    }
+
+    /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。
+    /// Rebuild and lock Layer 3 skeletal tower text for the current state.
+    pub fn rebuild_sealed_layer3(
+        &mut self,
+        features: &HarnessFeatures,
+        window_messages: &[Message],
+    ) -> SkeletalTower {
+        if !features.enable_skeletal_handoff {
+            self.state.sealed_layer3_text = None;
+            return SkeletalTower::disabled();
+        }
+        let budget = self.tower_budget();
+        let tower_input = self.build_tower_input(budget, window_messages);
+        let tower = build_skeletal_tower(&tower_input, features);
+        self.state.sealed_layer3_text = if tower.rendered_text.is_empty() {
+            None
+        } else {
+            Some(tower.rendered_text.clone())
+        };
+        tower
+    }
+
+    /// 为当前上下文规范拼装结果计算一个独立于具体消息的上下文 Spec BlobRef。
+    /// Compute deterministic BlobRef for serialized tower state snapshot.
+    pub fn snapshot_blob(&self) -> BlobRef {
+        let bytes = serde_json::to_vec(&self.state).unwrap_or_default();
+        BlobRef::from_bytes(&bytes, "application/json")
+    }
+
+    fn build_tower_input(
+        &self,
+        budget: TowerBudget,
+        window_messages: &[Message],
+    ) -> SkeletalTowerInput {
+        SkeletalTowerInput {
+            budget,
+            core_ledger_summary: self.state.core_ledger_summary.clone(),
+            pinned_items: self.state.pinned_items.clone(),
+            notes: self.state.notes.clone(),
+            hot_files: self.state.hot_files.clone(),
+            chapter_cards: self.state.chapter_cards.clone(),
+            messages: window_messages.to_vec(),
+            image_ttl_turns: self.config.image_ttl_turns,
+        }
+    }
+
+    fn promote_pinned_message(&mut self, msg: &Message) {
+        if self
+            .state
+            .pinned_items
+            .iter()
+            .any(|p| p.kind == "message" && p.id == msg.id.0)
+        {
+            return;
+        }
+        let mut text_parts = Vec::new();
+        for b in &msg.blocks {
+            match b {
+                Block::Text { text } => {
+                    let norm = normalize_newlines(text.trim());
+                    if !norm.is_empty() {
+                        text_parts.push(norm);
+                    }
+                }
+                Block::SystemSquash { summary, .. } => {
+                    let norm = normalize_newlines(summary.trim());
+                    if !norm.is_empty() {
+                        text_parts.push(norm);
+                    }
+                }
+                Block::Image { blob, alt_text } => {
+                    let alt = alt_text.as_deref().unwrap_or("已钉住图像");
+                    text_parts.push(format!("[📌 图像 #{}: {}]", blob.rev_short, alt));
+                }
+                _ => {}
+            }
+        }
+        let content = if text_parts.is_empty() {
+            msg.skeletal_summary.clone()
+        } else {
+            text_parts.join(" ")
+        };
+        let role_tag = match msg.role {
+            Role::User => "user",
+            Role::Assistant => "assistant",
+            Role::System => "system",
+            Role::Tool => "tool",
+        };
+        self.state.pinned_items.push(PinnedItem {
+            id: msg.id.0.clone(),
+            kind: "message".to_string(),
+            title: format!("{} #{}", role_tag, msg.seq),
+            content,
+            source_seq: Some(msg.seq),
+        });
+    }
+}

@@ -6,20 +6,32 @@
 //! - 回合结束时（无论成功、失败或取消）100% 调用 `TierRouter::on_turn_finished` 归还临时借调档位，
 //!   并在 `Succeeded` 路径按 `evaluate_idle_squash_policy` 保护只读探查热缓存。
 
-use std::collections::VecDeque;
+use std::collections::{BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
+use std::path::PathBuf;
 use std::pin::Pin;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use futures_core::Stream;
-use harness_types::events::{PreflightCompileStatus, RunStatus};
+use harness_context::{
+    assemble_rewind_squash, estimate_tokens, extract_notes_with_seqs, should_mark_tx_start,
+    AssembledContext, HandoffAction, HandoffDecision, HandoffReason, HotFileEntry,
+    LedgerNoteEntry, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+};
+use harness_store::{Store, StoreError};
+use harness_tools::ToolsError;
+use harness_types::events::{
+    PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus,
+};
 use harness_types::features::tool_surface;
+use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
-    BlobRef, Block, CallId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId,
-    Message, MessageId, ModelEvent, ModelSelector, OverrideDuration, PersistentEvent,
-    PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError,
-    RequestCapabilities, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, TokenUsage,
+    BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId,
+    HarnessFeatures, InputId, Message, MessageId, ModelEvent, ModelSelector, OperationId,
+    OverrideDuration, PersistentEvent, PreparedRequest, Provenance, ProviderError, ProviderId,
+    QuotaBucketId, RejectionError, RequestCapabilities, Role, RunId, SessionId, StepId,
+    ThinkingLevel, Tier, TokenUsage, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -34,10 +46,19 @@ use crate::cache_guard::{
 use crate::policy::{
     evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
 };
+use crate::rewind::{
+    execute_store_pin_toggle, execute_store_revert, execute_store_rewind_squash,
+    execute_store_skeletal_handoff, persist_turn_commit, reconstruct_session_context_from_events,
+    CheckpointEntry, ContextRevertMode, PinToggleOutcome, ReconstructedSessionContext,
+    RevertOutcome, RevertRequest, RevertTarget, StoreRewindSquashRequest, StoreTurnCommitRequest,
+};
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
     OverrideOutcome, ResolvedModelTarget, RoutingMode, TierRouter, TierRouterConfig,
     TierRouterError,
+};
+use crate::tower::{
+    ContextAssemblyConfig, SkeletalHandoffResult, TowerEngine, TowerStateSnapshot,
 };
 
 /// `run.finished.reason` 常量：正常完成 / Standard `run.finished.reason` for normal completion.
@@ -158,6 +179,50 @@ pub enum RuntimeError {
     QueueFull { capacity: usize },
     #[error("effort override conflict on queued turn '{input_id}': request already specifies an override")]
     EffortOverrideConflict { input_id: String },
+    #[error("store error: {0}")]
+    Store(String),
+    #[error("tools error: {0}")]
+    Tools(String),
+    #[error("i/o error: {0}")]
+    Io(String),
+    #[error("session actor is busy executing a turn")]
+    SessionBusy,
+    #[error("not found: {0}")]
+    NotFound(String),
+    #[error("invalid argument: {0}")]
+    InvalidArgument(String),
+    #[error("revision conflict: expected seq {expected_seq}, actual {actual_seq}")]
+    RevisionConflict { expected_seq: u64, actual_seq: u64 },
+}
+
+impl From<StoreError> for RuntimeError {
+    fn from(err: StoreError) -> Self {
+        match err {
+            StoreError::RevisionConflict {
+                expected_seq,
+                actual_seq,
+                ..
+            } => Self::RevisionConflict {
+                expected_seq,
+                actual_seq,
+            },
+            StoreError::NotFound { entity, id } => Self::NotFound(format!("{entity}: {id}")),
+            StoreError::InvalidArgument(msg) => Self::InvalidArgument(msg),
+            other => Self::Store(other.to_string()),
+        }
+    }
+}
+
+impl From<ToolsError> for RuntimeError {
+    fn from(err: ToolsError) -> Self {
+        Self::Tools(err.to_string())
+    }
+}
+
+impl From<std::io::Error> for RuntimeError {
+    fn from(err: std::io::Error) -> Self {
+        Self::Io(err.to_string())
+    }
 }
 
 /// 会话 Actor 启动配置 / Configuration used to spawn a `SessionActor`.
@@ -173,6 +238,11 @@ pub struct SessionActorConfig {
     /// 跨重启单调起始回合序号（默认 1）/ Initial monotonic run sequence across restarts (default: 1).
     pub initial_run_seq: u64,
     pub initial_baseline: Option<ModelSelector>,
+    store: Option<Arc<Store>>,
+    workspace_id: Option<WorkspaceId>,
+    workspace_root: Option<PathBuf>,
+    context_config: Option<ContextAssemblyConfig>,
+    reconstructed_context: Option<ReconstructedSessionContext>,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -206,6 +276,11 @@ impl SessionActorConfig {
             downgrade_store: None,
             initial_run_seq: 1,
             initial_baseline: None,
+            store: None,
+            workspace_id: None,
+            workspace_root: None,
+            context_config: None,
+            reconstructed_context: None,
         }
     }
 
@@ -237,6 +312,38 @@ impl SessionActorConfig {
         self.downgrade_store = Some((store, capability_table_version.into(), clock));
         self
     }
+
+    /// 绑定单一 SQLite/Blob Store，用于单写事务事件落盘、文件回退与重建 / Attach Store.
+    pub fn with_store(mut self, store: Arc<Store>) -> Self {
+        self.store = Some(store);
+        self
+    }
+
+    /// 绑定会话所属工作区 ID 与磁盘根目录（用于文件级回退）/ Attach workspace ID and root path.
+    pub fn with_workspace(
+        mut self,
+        workspace_id: WorkspaceId,
+        workspace_root: PathBuf,
+    ) -> Self {
+        self.workspace_id = Some(workspace_id);
+        self.workspace_root = Some(workspace_root);
+        self
+    }
+
+    /// 启用 15k 抽骨记忆塔与四层三明治请求拼装管道 / Enable 15k skeletal tower & 4-layer sandwich pipeline.
+    pub fn with_context_config(mut self, config: ContextAssemblyConfig) -> Self {
+        self.context_config = Some(config);
+        self
+    }
+
+    /// 注入从事件日志重建的会话上下文状态（用于重启恢复）/ Seed actor with event-reconstructed context.
+    pub fn with_reconstructed_context(
+        mut self,
+        reconstructed: ReconstructedSessionContext,
+    ) -> Self {
+        self.reconstructed_context = Some(reconstructed);
+        self
+    }
 }
 
 /// 提交给会话 Actor 的回合请求 / Turn submission payload.
@@ -249,6 +356,10 @@ pub struct TurnRequest {
     pub has_tx_start_checkpoint: bool,
     pub system_layers: Vec<String>,
     pub max_output_tokens: u64,
+    #[serde(default)]
+    pub prefetched_slices: Vec<PrefetchedSlice>,
+    #[serde(default)]
+    pub user_steer_notes: Vec<String>,
 }
 
 impl TurnRequest {
@@ -261,6 +372,8 @@ impl TurnRequest {
             has_tx_start_checkpoint: true,
             system_layers: Vec::new(),
             max_output_tokens: 4096,
+            prefetched_slices: Vec::new(),
+            user_steer_notes: Vec::new(),
         }
     }
 
@@ -273,6 +386,18 @@ impl TurnRequest {
     /// 显式声明在回合结束时折叠 / Request explicit `squash_transaction: true`.
     pub fn with_explicit_squash(mut self, squash: bool) -> Self {
         self.explicit_squash_requested = squash;
+        self
+    }
+
+    /// 附带本轮预取源码切片 / Attach prefetched source slices for Layer 4.
+    pub fn with_prefetched_slices(mut self, slices: Vec<PrefetchedSlice>) -> Self {
+        self.prefetched_slices = slices;
+        self
+    }
+
+    /// 附带本轮用户实时 Steer 插话 / Attach real-time [USER STEER] notes for Layer 4.
+    pub fn with_user_steer_notes(mut self, notes: Vec<String>) -> Self {
+        self.user_steer_notes = notes;
         self
     }
 }
@@ -312,6 +437,15 @@ pub struct TurnOutcome {
     pub events: Vec<PersistentEvent>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    pub epoch_no: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub canonical_blake3: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash_outcome: Option<SquashOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_decision: Option<HandoffDecision>,
 }
 
 /// 会话 Actor 当前只读快照 / Point-in-time read-only snapshot of actor state.
@@ -329,6 +463,62 @@ pub struct SessionActorSnapshot {
     pub hot_cache_preserved: bool,
     pub completed_turns: u64,
     pub startup_warnings: Vec<EphemeralNotification>,
+    pub epoch_no: u64,
+    pub window_message_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_blake3: Option<String>,
+}
+
+/// 面向实时 Actor 的三向回退请求 / Live actor three-way revert request.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorRevertRequest {
+    pub target: RevertTarget,
+    pub mode: RevertMode,
+    #[serde(default)]
+    pub context_revert_mode: ContextRevertMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expected_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub operation_id: Option<OperationId>,
+}
+
+/// 面向实时 Actor 的显式压缩请求（对应 session.compact）/ Explicit compact request for SessionActor.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ActorCompactRequest {
+    pub mode: CompactMode,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub target_checkpoint_id: Option<CheckpointId>,
+    #[serde(default)]
+    pub explicit_squash_requested: bool,
+}
+
+/// 显式压缩执行结果 / Result of an explicit session.compact operation.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct CompactOutcome {
+    pub mode: CompactMode,
+    pub epoch_no: u64,
+    pub epoch_id: EpochId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub squash_outcome: Option<SquashOutcome>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handoff_result: Option<SkeletalHandoffResult>,
+    pub persisted_events: Vec<(u64, PersistentEvent)>,
+}
+
+/// 会话上下文与记忆塔只读快照 / Read-only snapshot of live context window, tower, and checkpoints.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct ContextStateSnapshot {
+    pub epoch_no: u64,
+    pub epoch_id: EpochId,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub workspace_id: Option<WorkspaceId>,
+    pub tower_state: TowerStateSnapshot,
+    pub window_messages: Vec<Message>,
+    pub checkpoints: Vec<CheckpointEntry>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_checkpoint_id: Option<CheckpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tx_start_checkpoint_id: Option<CheckpointId>,
 }
 
 enum ActorCommand {
@@ -371,6 +561,39 @@ enum ActorCommand {
     ClearAllCapabilityDowngrades {
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
+    Revert {
+        request: ActorRevertRequest,
+        reply: oneshot::Sender<Result<RevertOutcome, RuntimeError>>,
+    },
+    Compact {
+        request: ActorCompactRequest,
+        reply: oneshot::Sender<Result<CompactOutcome, RuntimeError>>,
+    },
+    TogglePin {
+        target_kind: PinTargetKind,
+        target_id: String,
+        pinned: bool,
+        reply: oneshot::Sender<Result<PinToggleOutcome, RuntimeError>>,
+    },
+    RecordNote {
+        note: LedgerNoteEntry,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    UpsertHotFile {
+        file: HotFileEntry,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ContextSnapshot {
+        reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
+    },
+    AssembleCurrentContext {
+        prefetched_slices: Vec<PrefetchedSlice>,
+        user_steer_notes: Vec<String>,
+        reply: oneshot::Sender<Result<AssembledContext, RuntimeError>>,
+    },
+    RestoreFromStoreEvents {
+        reply: oneshot::Sender<Result<ContextStateSnapshot, RuntimeError>>,
+    },
     Snapshot {
         reply: oneshot::Sender<Result<SessionActorSnapshot, RuntimeError>>,
     },
@@ -412,6 +635,71 @@ impl SessionActorHandle {
         }
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_status_tx, shutdown_status) = watch::channel(None);
+        let (
+            tower_engine,
+            window_messages,
+            checkpoints,
+            active_checkpoint,
+            tx_start_checkpoint,
+            next_msg_seq,
+            last_file_change_cut,
+        ) = if let Some(reconstructed) = config.reconstructed_context {
+            let max_msg_seq = reconstructed
+                .window_messages
+                .iter()
+                .map(|m| m.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            let active_cp = reconstructed
+                .active_checkpoint_id
+                .as_ref()
+                .and_then(|id| {
+                    reconstructed
+                        .checkpoints
+                        .iter()
+                        .find(|c| &c.checkpoint_id == id)
+                        .cloned()
+                });
+            let tx_cp = reconstructed
+                .tx_start_checkpoint_id
+                .as_ref()
+                .and_then(|id| {
+                    reconstructed
+                        .checkpoints
+                        .iter()
+                        .find(|c| &c.checkpoint_id == id)
+                        .cloned()
+                });
+            let file_cut = active_cp
+                .as_ref()
+                .map(|c| c.file_change_cut)
+                .or_else(|| reconstructed.checkpoints.last().map(|c| c.file_change_cut))
+                .unwrap_or(0);
+            let engine = config
+                .context_config
+                .map(|cfg| TowerEngine::from_snapshot(cfg, reconstructed.tower_state));
+            (
+                engine,
+                reconstructed.window_messages,
+                reconstructed.checkpoints,
+                active_cp,
+                tx_cp,
+                max_msg_seq,
+                file_cut,
+            )
+        } else {
+            (
+                config.context_config.map(TowerEngine::new),
+                Vec::new(),
+                Vec::new(),
+                None,
+                None,
+                1,
+                0,
+            )
+        };
+
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -423,6 +711,18 @@ impl SessionActorHandle {
             max_pending_turns: config.max_pending_turns,
             backend,
             tools,
+            store: config.store,
+            workspace_id: config.workspace_id,
+            workspace_root: config.workspace_root,
+            tower_engine,
+            window_messages,
+            checkpoints,
+            active_checkpoint,
+            tx_start_checkpoint,
+            cumulative_tx_exploration_tokens: 0,
+            cumulative_tx_thinking_tokens: 0,
+            last_assembled: None,
+            last_file_change_cut,
             shutdown_status: shutdown_status_tx,
             pending_turns: VecDeque::new(),
             active_turn: None,
@@ -430,7 +730,7 @@ impl SessionActorHandle {
             completed_turns: 0,
             next_run_seq: config.initial_run_seq.max(1),
             next_input_seq: 1,
-            next_msg_seq: 1,
+            next_msg_seq,
             startup_warnings_emitted: false,
             next_step_routing_mode: RoutingMode::InPlace,
             pending_once_override: None,
@@ -604,6 +904,119 @@ impl SessionActorHandle {
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
+    /// 执行三向回退（仅对话 / 仅文件 / 同步回退）/ Execute three-way revert (ContextOnly / FilesOnly / Both).
+    pub async fn revert(&self, request: ActorRevertRequest) -> Result<RevertOutcome, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::Revert {
+                request,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 显式执行上下文压缩或抽骨换窗（对应 session.compact）/ Explicitly execute Rewind-Squash or Skeletal Handoff.
+    pub async fn compact(
+        &self,
+        request: ActorCompactRequest,
+    ) -> Result<CompactOutcome, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::Compact {
+                request,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 切换消息 / 文件切片 / 账本记录的永久 Pin 状态（对应 pin.toggle）/ Toggle permanent Pin state.
+    pub async fn toggle_pin(
+        &self,
+        target_kind: PinTargetKind,
+        target_id: impl Into<String>,
+        pinned: bool,
+    ) -> Result<PinToggleOutcome, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::TogglePin {
+                target_kind,
+                target_id: target_id.into(),
+                pinned,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 写入或更新工作记忆账本笔记 / Upsert a ledger note entry into the skeletal tower.
+    pub async fn record_note(&self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::RecordNote {
+                note,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 登记或更新热文件工作集摘要 / Upsert a hot file workset entry into the skeletal tower.
+    pub async fn upsert_hot_file(&self, file: HotFileEntry) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::UpsertHotFile {
+                file,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 读取当前上下文窗口、记忆塔与检查点的只读快照 / Read point-in-time context & tower snapshot.
+    pub async fn context_snapshot(&self) -> Result<ContextStateSnapshot, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::ContextSnapshot { reply: reply_tx })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 按当前会话窗口拼装一次 15k 四层三明治请求（便于校验前缀缓存稳定与预算）/ Assemble current 15k sandwich context.
+    pub async fn assemble_current_context(
+        &self,
+        prefetched_slices: Vec<PrefetchedSlice>,
+        user_steer_notes: Vec<String>,
+    ) -> Result<AssembledContext, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::AssembleCurrentContext {
+                prefetched_slices,
+                user_steer_notes,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 从 Store 事件流重建并覆盖会话内存上下文与记忆塔状态 / Reconstruct live context state from Store events.
+    pub async fn restore_from_store_events(&self) -> Result<ContextStateSnapshot, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::RestoreFromStoreEvents { reply: reply_tx })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
     /// Close admission, cancel the turn, abort step/tool tasks and wait up to the
     /// deadline. Timeout only logs a warning; tools own process-tree termination
     /// via the cancellation token. Persistence is always synchronous.
@@ -632,6 +1045,7 @@ struct QueuedTurn {
 #[derive(Debug)]
 struct StepModelOutput {
     text: String,
+    reasoning_text: String,
     tool_calls: Vec<CollectedToolCall>,
     last_usage: Option<TokenUsage>,
 }
@@ -656,6 +1070,9 @@ struct ActiveTurn {
     phase: InFlightPhase,
     messages: Vec<Message>,
     assistant_text: String,
+    reasoning_text: String,
+    last_usage: Option<TokenUsage>,
+    last_assembled: Option<AssembledContext>,
     steps_executed: usize,
     applied_file_changes: usize,
     explicit_squash_requested: bool,
@@ -687,6 +1104,18 @@ struct SessionActor<B, T> {
     max_pending_turns: usize,
     backend: Arc<B>,
     tools: Arc<T>,
+    store: Option<Arc<Store>>,
+    workspace_id: Option<WorkspaceId>,
+    workspace_root: Option<PathBuf>,
+    tower_engine: Option<TowerEngine>,
+    window_messages: Vec<Message>,
+    checkpoints: Vec<CheckpointEntry>,
+    active_checkpoint: Option<CheckpointEntry>,
+    tx_start_checkpoint: Option<CheckpointEntry>,
+    cumulative_tx_exploration_tokens: u64,
+    cumulative_tx_thinking_tokens: u64,
+    last_assembled: Option<AssembledContext>,
+    last_file_change_cut: u64,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
     pending_turns: VecDeque<QueuedTurn>,
     active_turn: Option<ActiveTurn>,
@@ -966,7 +1395,87 @@ where
                 let _ = reply.send(result);
                 None
             }
+            ActorCommand::Revert { request, reply } => {
+                let res = self.handle_revert_command(request);
+                let _ = reply.send(res);
+                None
+            }
+            ActorCommand::Compact { request, reply } => {
+                let res = self.handle_compact_command(request);
+                let _ = reply.send(res);
+                None
+            }
+            ActorCommand::TogglePin {
+                target_kind,
+                target_id,
+                pinned,
+                reply,
+            } => {
+                let res = self.handle_toggle_pin_command(target_kind, &target_id, pinned);
+                let _ = reply.send(res);
+                None
+            }
+            ActorCommand::RecordNote { note, reply } => {
+                if let Some(engine) = self.tower_engine.as_mut() {
+                    engine.upsert_note(note);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
+                        "context_config is required for record_note".to_string(),
+                    )));
+                }
+                None
+            }
+            ActorCommand::UpsertHotFile { file, reply } => {
+                if let Some(engine) = self.tower_engine.as_mut() {
+                    engine.upsert_hot_file(file);
+                    let _ = reply.send(Ok(()));
+                } else {
+                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
+                        "context_config is required for upsert_hot_file".to_string(),
+                    )));
+                }
+                None
+            }
+            ActorCommand::ContextSnapshot { reply } => {
+                let _ = reply.send(Ok(self.build_context_snapshot()));
+                None
+            }
+            ActorCommand::AssembleCurrentContext {
+                prefetched_slices,
+                user_steer_notes,
+                reply,
+            } => {
+                let caps = self.backend.capabilities();
+                let is_first = self.completed_turns == 0;
+                if let Some(engine) = self.tower_engine.as_mut() {
+                    let assembled = engine.assemble_request(
+                        &self.features,
+                        &caps,
+                        &self.window_messages,
+                        &prefetched_slices,
+                        &user_steer_notes,
+                        is_first,
+                    );
+                    self.last_assembled = Some(assembled.clone());
+                    let _ = reply.send(Ok(assembled));
+                } else {
+                    let _ = reply.send(Err(RuntimeError::InvalidArgument(
+                        "context_config is required for assemble_current_context".to_string(),
+                    )));
+                }
+                None
+            }
+            ActorCommand::RestoreFromStoreEvents { reply } => {
+                let res = self.handle_restore_from_events_command();
+                let _ = reply.send(res);
+                None
+            }
             ActorCommand::Snapshot { reply } => {
+                let prefix_blake3 = self
+                    .last_assembled
+                    .as_ref()
+                    .map(|a| a.prefix_blob.blake3.clone());
                 let _ = reply.send(Ok(SessionActorSnapshot {
                     session_id: self.session_id.clone(),
                     state: self.state,
@@ -979,6 +1488,9 @@ where
                     hot_cache_preserved: self.hot_cache_preserved,
                     completed_turns: self.completed_turns,
                     startup_warnings: self.tier_router.cache_guard().startup_warnings().to_vec(),
+                    epoch_no: self.current_epoch_no(),
+                    window_message_count: self.window_messages.len(),
+                    prefix_blake3,
                 }));
                 None
             }
@@ -1035,7 +1547,7 @@ where
         initial_events.push(PersistentEvent::RunStarted {
             run_id: run_id.clone(),
             input_ids: vec![queued.input_id.clone()],
-            epoch_id: EpochId("epoch-1".to_string()),
+            epoch_id: self.current_epoch_id(),
             tier: active.tier,
             backend: active.provider_id.0.clone(),
             model: active.model_id.clone(),
@@ -1075,6 +1587,9 @@ where
             })),
             messages: vec![user_msg],
             assistant_text: String::new(),
+            reasoning_text: String::new(),
+            last_usage: None,
+            last_assembled: None,
             steps_executed: 0,
             applied_file_changes: 0,
             explicit_squash_requested: explicit_squash,
@@ -1139,6 +1654,36 @@ where
         turn.step_routing_mode = self.next_step_routing_mode;
         self.next_step_routing_mode = RoutingMode::InPlace;
         let step_num = turn.steps_executed + 1;
+        let caps = self.backend.capabilities();
+        let (system_layers, req_messages, tools_schema) =
+            if let Some(engine) = self.tower_engine.as_mut() {
+                let mut combined_window = self.window_messages.clone();
+                combined_window.extend(turn.messages.clone());
+                let assembled = engine.assemble_request(
+                    &self.features,
+                    &caps,
+                    &combined_window,
+                    &turn.request.prefetched_slices,
+                    &turn.request.user_steer_notes,
+                    self.completed_turns == 0,
+                );
+                let mut layers = assembled.system_layers.clone();
+                if !turn.request.system_layers.is_empty() {
+                    layers.extend(turn.request.system_layers.clone());
+                }
+                let msgs = assembled.messages.clone();
+                let schema = assembled.tools_schema.clone();
+                turn.last_assembled = Some(assembled.clone());
+                self.last_assembled = Some(assembled);
+                (layers, msgs, schema)
+            } else {
+                (
+                    turn.request.system_layers.clone(),
+                    turn.messages.clone(),
+                    tool_surface(self.features.tool_surface_mode),
+                )
+            };
+
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
@@ -1148,9 +1693,9 @@ where
             tier: active.tier,
             thinking: active.thinking,
             quota_bucket_id: QuotaBucketId(format!("{}:default", active.provider_id.0)),
-            system_layers: turn.request.system_layers.clone(),
-            messages: turn.messages.clone(),
-            tools_schema: tool_surface(self.features.tool_surface_mode),
+            system_layers,
+            messages: req_messages,
+            tools_schema,
             max_output_tokens: turn.request.max_output_tokens,
         };
 
@@ -1179,6 +1724,7 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
+                        turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
                         if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
                             if let Some(ref usage) = output.last_usage {
                                 if let Some(alert) = self.tier_router.observe_usage(
@@ -1326,6 +1872,12 @@ where
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        if !output.reasoning_text.is_empty() {
+            if !turn.reasoning_text.is_empty() {
+                turn.reasoning_text.push('\n');
+            }
+            turn.reasoning_text.push_str(&output.reasoning_text);
+        }
         if !output.text.is_empty() {
             if !turn.assistant_text.is_empty() {
                 turn.assistant_text.push('\n');
@@ -1334,11 +1886,42 @@ where
         }
 
         if output.tool_calls.is_empty() {
+            if self.tower_engine.is_some()
+                && (!output.text.is_empty() || !output.reasoning_text.is_empty())
+            {
+                let mut blocks = Vec::new();
+                if !output.reasoning_text.is_empty() {
+                    blocks.push(Block::Reasoning {
+                        text: output.reasoning_text,
+                        signature: None,
+                    });
+                }
+                if !output.text.is_empty() {
+                    blocks.push(Block::Text { text: output.text });
+                }
+                let active = self.tier_router.active().clone();
+                let assistant_msg = self.make_message(
+                    Role::Assistant,
+                    blocks,
+                    Provenance::Model {
+                        provider_id: active.provider_id,
+                        model_id: active.model_id,
+                        tier: active.tier,
+                    },
+                );
+                turn.messages.push(assistant_msg);
+            }
             self.finish_turn(turn, RunStatus::Succeeded, None);
             return;
         }
 
         let mut blocks = Vec::new();
+        if !output.reasoning_text.is_empty() {
+            blocks.push(Block::Reasoning {
+                text: output.reasoning_text,
+                signature: None,
+            });
+        }
         if !output.text.is_empty() {
             blocks.push(Block::Text { text: output.text });
         }
@@ -1494,13 +2077,373 @@ where
             turn.rejections.push(rej.clone());
         }
 
-        let hot_cache_preserved = squash_decision.keep_hot_cache();
+        let mut hot_cache_preserved = squash_decision.keep_hot_cache();
         let squash_triggered = squash_decision.should_squash();
         if squash_triggered {
             self.tier_router.notify_all_context_compacted();
         }
-        self.hot_cache_preserved = hot_cache_preserved;
         self.completed_turns += 1;
+
+        let mut squash_outcome: Option<SquashOutcome> = None;
+        let mut handoff_decision: Option<HandoffDecision> = None;
+
+        if status == RunStatus::Succeeded && self.tower_engine.is_some() {
+            let mut turn_messages = std::mem::take(&mut turn.messages);
+            let mut valid_seqs: BTreeSet<u64> =
+                self.window_messages.iter().map(|m| m.seq).collect();
+            for m in &turn_messages {
+                valid_seqs.insert(m.seq);
+            }
+            let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
+            for msg in &mut turn_messages {
+                let mut note_idx = 0usize;
+                for blk in &msg.blocks {
+                    if let Block::Text { text } = blk {
+                        let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
+                        turn.rejections.extend(res.diagnostics);
+                        for tag in res.notes {
+                            note_idx += 1;
+                            msg.extracted_notes.push(tag.clone());
+                            extracted_notes.push(LedgerNoteEntry {
+                                id: format!("note-{}-{note_idx}", msg.id.0),
+                                kind: tag.kind,
+                                task_key: tag.task_key,
+                                status: tag.status,
+                                content: tag.content,
+                                evidence_seq: tag.evidence_seq,
+                                is_pinned: false,
+                            });
+                        }
+                    }
+                }
+            }
+
+            let turn_exploration_tokens: u64 = turn_messages
+                .iter()
+                .map(|m| {
+                    m.blocks
+                        .iter()
+                        .map(|b| match b {
+                            Block::ToolResult { content, .. } => estimate_tokens(content),
+                            Block::ToolUse { input, .. } => estimate_tokens(&input.to_string()),
+                            _ => 0,
+                        })
+                        .sum::<u64>()
+                })
+                .sum();
+            let turn_thinking_tokens = turn
+                .last_usage
+                .as_ref()
+                .and_then(|u| u.reasoning_tokens)
+                .unwrap_or_else(|| estimate_tokens(&turn.reasoning_text));
+            self.cumulative_tx_exploration_tokens = self
+                .cumulative_tx_exploration_tokens
+                .saturating_add(turn_exploration_tokens);
+            self.cumulative_tx_thinking_tokens = self
+                .cumulative_tx_thinking_tokens
+                .saturating_add(turn_thinking_tokens);
+
+            if let Some(ref usage) = turn.last_usage {
+                self.estimated_window_tokens = usage.input_tokens.saturating_add(usage.output_tokens);
+            } else if let Some(ref assembled) = turn.last_assembled {
+                self.estimated_window_tokens = assembled.budget.total_tokens;
+            }
+
+            let cp_id = CheckpointId(format!("ckpt-{}-{}", turn.run_id.0, self.completed_turns));
+            let will_mark_tx_start = should_mark_tx_start(
+                self.cumulative_tx_exploration_tokens,
+                self.cumulative_tx_thinking_tokens,
+                self.tx_start_checkpoint.as_ref().map(|c| &c.checkpoint_id),
+                Some(&cp_id),
+            )
+            .is_some();
+
+            let context_hash = turn
+                .last_assembled
+                .as_ref()
+                .map(|a| a.prefix_blob.blake3.clone())
+                .unwrap_or_else(|| {
+                    self.tower_engine
+                        .as_ref()
+                        .map(|e| e.snapshot_blob().blake3)
+                        .unwrap_or_default()
+                });
+
+            if let Some(store) = self.store.clone() {
+                let tower_snapshot = self
+                    .tower_engine
+                    .as_ref()
+                    .map(|e| e.state().clone())
+                    .expect("tower_engine checked above");
+                let mut commit_req = StoreTurnCommitRequest {
+                    session_id: self.session_id.clone(),
+                    run_id: turn.run_id.clone(),
+                    messages: turn_messages.clone(),
+                    extracted_notes: extracted_notes.clone(),
+                    checkpoint_id: cp_id.clone(),
+                    is_tx_start: will_mark_tx_start,
+                    has_applied_writes: turn.applied_file_changes > 0,
+                    tower_state: tower_snapshot,
+                    context_hash: context_hash.clone(),
+                    at_ms: now_unix_ms_actor(),
+                };
+                match persist_turn_commit(&store, &mut commit_req) {
+                    Ok((final_seq, persisted)) => {
+                        turn_messages = commit_req.messages;
+                        if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
+                            self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);
+                        }
+                        self.next_msg_seq = self.next_msg_seq.max(final_seq + 1);
+
+                        let mut sealed_cut = self.last_file_change_cut;
+                        let mut sealed_hash = context_hash.clone();
+                        for (_, ev) in &persisted {
+                            if let PersistentEvent::CheckpointSealed {
+                                file_change_cut,
+                                context_hash,
+                                ..
+                            } = ev
+                            {
+                                sealed_cut = file_change_cut.parse::<u64>().unwrap_or(sealed_cut);
+                                sealed_hash = context_hash.clone();
+                            }
+                            turn.events.push(ev.clone());
+                        }
+                        self.last_file_change_cut = sealed_cut;
+
+                        let entry = CheckpointEntry {
+                            checkpoint_id: cp_id.clone(),
+                            through_seq: final_seq,
+                            through_gseq: sealed_cut,
+                            epoch_no: self.current_epoch_no(),
+                            file_change_cut: sealed_cut,
+                            is_tx_start: will_mark_tx_start,
+                            context_hash: sealed_hash,
+                            backend_checkpoint_ref: None,
+                        };
+                        self.checkpoints.push(entry.clone());
+                        self.active_checkpoint = Some(entry.clone());
+                        if will_mark_tx_start && self.tx_start_checkpoint.is_none() {
+                            self.tx_start_checkpoint = Some(entry);
+                        }
+                    }
+                    Err(err) => {
+                        turn.warnings.push(EphemeralNotification::ServerWarning {
+                            code: "TURN_PERSIST_SKIPPED".to_string(),
+                            message: format!("store turn commit skipped: {err}"),
+                        });
+                    }
+                }
+            } else {
+                let through_seq = turn_messages
+                    .iter()
+                    .map(|m| m.seq)
+                    .max()
+                    .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
+                let entry = CheckpointEntry {
+                    checkpoint_id: cp_id.clone(),
+                    through_seq,
+                    through_gseq: self.last_file_change_cut,
+                    epoch_no: self.current_epoch_no(),
+                    file_change_cut: self.last_file_change_cut,
+                    is_tx_start: will_mark_tx_start,
+                    context_hash: context_hash.clone(),
+                    backend_checkpoint_ref: None,
+                };
+                self.checkpoints.push(entry.clone());
+                self.active_checkpoint = Some(entry.clone());
+                if will_mark_tx_start && self.tx_start_checkpoint.is_none() {
+                    self.tx_start_checkpoint = Some(entry);
+                }
+            }
+
+            if let Some(engine) = self.tower_engine.as_mut() {
+                for note in extracted_notes {
+                    engine.upsert_note(note);
+                }
+            }
+            self.window_messages.extend(turn_messages);
+
+            if squash_triggered {
+                if let Some(tx_cp) = self.tx_start_checkpoint.clone() {
+                    let through_seq = self
+                        .active_checkpoint
+                        .as_ref()
+                        .map(|c| c.through_seq)
+                        .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
+                    let squash_input = RewindSquashInput {
+                        features: self.features.clone(),
+                        capabilities: self.backend.capabilities(),
+                        tx_start_checkpoint_id: Some(tx_cp.checkpoint_id.clone()),
+                        tx_start_through_seq: tx_cp.through_seq,
+                        tx_start_native_ref: tx_cp.backend_checkpoint_ref.clone(),
+                        from_seq: tx_cp.through_seq.saturating_add(1),
+                        through_seq,
+                        has_applied_file_writes: turn.applied_file_changes > 0,
+                        explicit_squash_requested: turn.explicit_squash_requested,
+                        preflight_status: to_preflight_gate_status(turn.preflight_status),
+                        rationales: if turn.assistant_text.trim().is_empty() {
+                            Vec::new()
+                        } else {
+                            vec![turn.assistant_text.clone()]
+                        },
+                        file_diffs: Vec::new(),
+                        window_messages: self.window_messages.clone(),
+                    };
+
+                    let executed_outcome = if let Some(store) = self.store.clone() {
+                        let tower_snapshot = self
+                            .tower_engine
+                            .as_ref()
+                            .map(|e| e.state().clone())
+                            .expect("tower_engine checked above");
+                        match execute_store_rewind_squash(
+                            &store,
+                            &StoreRewindSquashRequest {
+                                session_id: self.session_id.clone(),
+                                squash_input,
+                                tower_state: tower_snapshot,
+                                file_change_cut: self.last_file_change_cut,
+                            },
+                        ) {
+                            Ok(store_out) => {
+                                for (_, ev) in store_out.persisted_events {
+                                    turn.events.push(ev);
+                                }
+                                if let Some(new_cp_id) = store_out.sealed_checkpoint_id {
+                                    let entry = CheckpointEntry {
+                                        checkpoint_id: new_cp_id,
+                                        through_seq,
+                                        through_gseq: self.last_file_change_cut,
+                                        epoch_no: self.current_epoch_no(),
+                                        file_change_cut: self.last_file_change_cut,
+                                        is_tx_start: false,
+                                        context_hash: String::new(),
+                                        backend_checkpoint_ref: None,
+                                    };
+                                    self.checkpoints.push(entry.clone());
+                                    self.active_checkpoint = Some(entry);
+                                }
+                                store_out.outcome
+                            }
+                            Err(err) => {
+                                turn.warnings.push(EphemeralNotification::ServerWarning {
+                                    code: "SQUASH_PERSIST_ERROR".to_string(),
+                                    message: err.to_string(),
+                                });
+                                SquashOutcome::NoActiveTransaction
+                            }
+                        }
+                    } else {
+                        assemble_rewind_squash(&squash_input)
+                    };
+
+                    match &executed_outcome {
+                        SquashOutcome::Executed {
+                            rewound_messages, ..
+                        } => {
+                            self.window_messages = rewound_messages.clone();
+                            self.tx_start_checkpoint = None;
+                            self.cumulative_tx_exploration_tokens = 0;
+                            self.cumulative_tx_thinking_tokens = 0;
+                        }
+                        SquashOutcome::DegradeToHandoffOnly { warning } => {
+                            turn.warnings.push(EphemeralNotification::ServerWarning {
+                                code: "REWIND_SQUASH_DEGRADED".to_string(),
+                                message: warning.clone(),
+                            });
+                        }
+                        SquashOutcome::Rejected(rej) => {
+                            turn.rejections.push(rej.clone());
+                        }
+                        SquashOutcome::SkippedDisabled | SquashOutcome::NoActiveTransaction => {}
+                    }
+                    squash_outcome = Some(executed_outcome);
+                } else {
+                    squash_outcome = Some(SquashOutcome::NoActiveTransaction);
+                }
+            } else if let SquashDecision::Skip {
+                rejection: Some(ref rej),
+                ..
+            } = squash_decision
+            {
+                squash_outcome = Some(SquashOutcome::Rejected(rej.clone()));
+            }
+
+            if let Some(engine) = self.tower_engine.as_ref() {
+                let usage_tokens = turn
+                    .last_usage
+                    .as_ref()
+                    .map(|u| u.input_tokens.saturating_add(u.output_tokens))
+                    .unwrap_or_else(|| {
+                        turn.last_assembled
+                            .as_ref()
+                            .map(|a| a.budget.total_tokens)
+                            .unwrap_or(self.estimated_window_tokens)
+                    });
+                let decision = engine.evaluate_handoff(
+                    usage_tokens,
+                    &self.features,
+                    &self.backend.capabilities(),
+                    None,
+                );
+                let force_reason = match decision.action {
+                    HandoffAction::ForceHandoff { reason } => Some(reason),
+                    HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
+                    _ => None,
+                };
+                handoff_decision = Some(decision);
+
+                if let Some(reason) = force_reason {
+                    if engine.config().auto_handoff_on_force {
+                        let store_opt = self.store.clone();
+                        let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
+                        let res = if let Some(store) = store_opt {
+                            match execute_store_skeletal_handoff(
+                                &store,
+                                &self.session_id,
+                                engine_mut,
+                                &self.features,
+                                &self.window_messages,
+                                reason,
+                                self.last_file_change_cut,
+                            ) {
+                                Ok(out) => {
+                                    for (_, ev) in out.persisted_events {
+                                        turn.events.push(ev);
+                                    }
+                                    Some(out.handoff)
+                                }
+                                Err(err) => {
+                                    turn.warnings.push(EphemeralNotification::ServerWarning {
+                                        code: "HANDOFF_PERSIST_ERROR".to_string(),
+                                        message: err.to_string(),
+                                    });
+                                    None
+                                }
+                            }
+                        } else {
+                            Some(engine_mut.execute_handoff(
+                                &self.features,
+                                &self.window_messages,
+                                reason,
+                            ))
+                        };
+
+                        if let Some(handoff) = res {
+                            self.window_messages = handoff.retained_messages;
+                            self.tx_start_checkpoint = None;
+                            self.cumulative_tx_exploration_tokens = 0;
+                            self.cumulative_tx_thinking_tokens = 0;
+                            self.tier_router.notify_all_context_compacted();
+                            hot_cache_preserved = false;
+                        }
+                    }
+                }
+            }
+        }
+
+        self.hot_cache_preserved = hot_cache_preserved;
 
         let is_empty_response = status == RunStatus::Succeeded
             && turn.assistant_text.trim().is_empty()
@@ -1534,6 +2477,16 @@ where
 
         self.state = SessionActorState::Idle;
 
+        let epoch_no = self.current_epoch_no();
+        let prefix_blake3 = turn
+            .last_assembled
+            .as_ref()
+            .map(|a| a.prefix_blob.blake3.clone());
+        let canonical_blake3 = turn
+            .last_assembled
+            .as_ref()
+            .map(|a| a.canonical_blob.blake3.clone());
+
         if let Some(reply) = turn.reply.take() {
             let _ = reply.send(Ok(TurnOutcome {
                 run_id: turn.run_id,
@@ -1556,10 +2509,513 @@ where
                 tool_outputs: turn.tool_outputs,
                 events: turn.events,
                 error,
+                epoch_no,
+                prefix_blake3,
+                canonical_blake3,
+                squash_outcome,
+                handoff_decision,
             }));
         }
 
         self.start_next_queued_turn();
+    }
+
+    fn current_epoch_no(&self) -> u64 {
+        self.tower_engine
+            .as_ref()
+            .map(|e| e.state().epoch_no)
+            .unwrap_or(1)
+    }
+
+    fn current_epoch_id(&self) -> EpochId {
+        self.tower_engine
+            .as_ref()
+            .map(|e| e.state().epoch_id.clone())
+            .unwrap_or_else(|| EpochId("epoch-1".to_string()))
+    }
+
+    fn build_context_snapshot(&self) -> ContextStateSnapshot {
+        let tower_state = self
+            .tower_engine
+            .as_ref()
+            .map(|e| e.state().clone())
+            .unwrap_or_else(|| TowerStateSnapshot {
+                epoch_no: 1,
+                epoch_id: EpochId("epoch-1".to_string()),
+                sealed_layer3_text: None,
+                core_ledger_summary: String::new(),
+                pinned_items: Vec::new(),
+                notes: Vec::new(),
+                hot_files: Vec::new(),
+                chapter_cards: Vec::new(),
+                last_prefix_blake3: None,
+                last_canonical_blake3: None,
+            });
+        ContextStateSnapshot {
+            epoch_no: tower_state.epoch_no,
+            epoch_id: tower_state.epoch_id.clone(),
+            workspace_id: self.workspace_id.clone(),
+            tower_state,
+            window_messages: self.window_messages.clone(),
+            checkpoints: self.checkpoints.clone(),
+            active_checkpoint_id: self
+                .active_checkpoint
+                .as_ref()
+                .map(|c| c.checkpoint_id.clone()),
+            tx_start_checkpoint_id: self
+                .tx_start_checkpoint
+                .as_ref()
+                .map(|c| c.checkpoint_id.clone()),
+        }
+    }
+
+    fn handle_revert_command(
+        &mut self,
+        request: ActorRevertRequest,
+    ) -> Result<RevertOutcome, RuntimeError> {
+        if self.active_turn.is_some() {
+            return Err(RuntimeError::SessionBusy);
+        }
+
+        if let Some(store) = self.store.clone() {
+            let ctx_cfg = self
+                .tower_engine
+                .as_ref()
+                .map(|e| e.config().clone())
+                .unwrap_or_else(|| ContextAssemblyConfig::new(""));
+            let outcome = execute_store_revert(
+                &store,
+                &RevertRequest {
+                    session_id: self.session_id.clone(),
+                    target: request.target,
+                    mode: request.mode,
+                    workspace_root: self.workspace_root.clone(),
+                    context_revert_mode: request.context_revert_mode,
+                    expected_seq: request.expected_seq,
+                    operation_id: request.operation_id,
+                },
+                &ctx_cfg,
+                &self.features,
+            )?;
+
+            if !outcome.persisted_events.is_empty() {
+                if outcome.rejection.is_none() {
+                    self.last_file_change_cut = outcome.target_file_change_cut;
+                }
+                if outcome.mode != RevertMode::FilesOnly {
+                    self.window_messages = outcome.active_messages.clone();
+                    self.checkpoints
+                        .retain(|c| c.through_seq <= outcome.target_through_seq);
+                    self.active_checkpoint = outcome
+                        .resolved_checkpoint_id
+                        .as_ref()
+                        .and_then(|id| {
+                            self.checkpoints
+                                .iter()
+                                .find(|c| &c.checkpoint_id == id)
+                                .cloned()
+                        })
+                        .or_else(|| self.checkpoints.last().cloned());
+                    if let Some(ref tx_cp) = self.tx_start_checkpoint {
+                        if tx_cp.through_seq > outcome.target_through_seq {
+                            self.tx_start_checkpoint = None;
+                            self.cumulative_tx_exploration_tokens = 0;
+                            self.cumulative_tx_thinking_tokens = 0;
+                        }
+                    }
+                    if let Some(engine) = self.tower_engine.as_mut() {
+                        engine.state_mut().epoch_no = outcome.epoch_no;
+                        engine.state_mut().epoch_id = outcome.epoch_id.clone();
+                        engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
+                    }
+                    self.last_assembled = None;
+                    self.tier_router.notify_all_context_compacted();
+                    self.hot_cache_preserved = false;
+                }
+            }
+            return Ok(outcome);
+        }
+
+        // In-memory ContextOnly fallback when Store is not attached
+        if request.mode != RevertMode::ContextOnly {
+            return Err(RuntimeError::InvalidArgument(
+                "store and workspace_root are required for FilesOnly/Both revert".to_string(),
+            ));
+        }
+
+        let target_seq = match &request.target {
+            RevertTarget::Seq(seq) => *seq,
+            RevertTarget::Checkpoint(cp_id) => self
+                .checkpoints
+                .iter()
+                .find(|c| &c.checkpoint_id == cp_id)
+                .map(|c| c.through_seq)
+                .ok_or_else(|| {
+                    RuntimeError::NotFound(format!("checkpoint: {}", cp_id.0))
+                })?,
+            RevertTarget::Turn(turn_idx) => {
+                let mut seen_turns = 0u64;
+                let mut resolved = 0u64;
+                for m in &self.window_messages {
+                    if m.role == Role::User {
+                        seen_turns += 1;
+                    }
+                    if seen_turns <= *turn_idx {
+                        resolved = m.seq;
+                    } else {
+                        break;
+                    }
+                }
+                if seen_turns == 0 || *turn_idx > seen_turns {
+                    return Err(RuntimeError::NotFound(format!("turn: {turn_idx}")));
+                }
+                resolved
+            }
+        };
+
+        let mut kept = Vec::new();
+        let mut truncated_ids = Vec::new();
+        for msg in &self.window_messages {
+            if msg.seq <= target_seq || msg.is_pinned {
+                kept.push(msg.clone());
+            } else {
+                truncated_ids.push(msg.id.clone());
+            }
+        }
+        let squash_message = match request.context_revert_mode {
+            ContextRevertMode::Truncate => None,
+            ContextRevertMode::FoldToSquash { summary } => {
+                if truncated_ids.is_empty() {
+                    None
+                } else {
+                    let sum_text = summary.unwrap_or_else(|| {
+                        format!(
+                            "Reverted {} messages after seq {target_seq}",
+                            truncated_ids.len()
+                        )
+                    });
+                    let mut m = self.make_message(
+                        Role::System,
+                        vec![Block::SystemSquash {
+                            summary: sum_text,
+                            squashed_through_seq: target_seq,
+                        }],
+                        Provenance::CoreSynthetic,
+                    );
+                    m.seq = target_seq;
+                    kept.push(m.clone());
+                    Some(m)
+                }
+            }
+        };
+        self.window_messages = kept.clone();
+        self.checkpoints.retain(|c| c.through_seq <= target_seq);
+        self.active_checkpoint = self.checkpoints.last().cloned();
+        if let Some(ref tx_cp) = self.tx_start_checkpoint {
+            if tx_cp.through_seq > target_seq {
+                self.tx_start_checkpoint = None;
+            }
+        }
+        let mut next_epoch_no = 1;
+        let mut next_epoch_id = EpochId("epoch-1".to_string());
+        if let Some(engine) = self.tower_engine.as_mut() {
+            engine.state_mut().epoch_no += 1;
+            next_epoch_no = engine.state().epoch_no;
+            next_epoch_id = EpochId(format!("epoch-{next_epoch_no}"));
+            engine.state_mut().epoch_id = next_epoch_id.clone();
+            engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
+        }
+        self.last_assembled = None;
+        self.tier_router.notify_all_context_compacted();
+        self.hot_cache_preserved = false;
+
+        Ok(RevertOutcome {
+            session_id: self.session_id.clone(),
+            mode: request.mode,
+            resolved_checkpoint_id: self.active_checkpoint.as_ref().map(|c| c.checkpoint_id.clone()),
+            target_through_seq: target_seq,
+            target_file_change_cut: self.last_file_change_cut,
+            epoch_no: next_epoch_no,
+            epoch_id: next_epoch_id,
+            truncated_message_ids: truncated_ids,
+            squash_message,
+            active_messages: kept,
+            file_report: None,
+            rejection: None,
+            persisted_events: Vec::new(),
+            operation_id: request
+                .operation_id
+                .unwrap_or_else(|| OperationId(format!("op-revert-{target_seq}"))),
+        })
+    }
+
+    fn handle_compact_command(
+        &mut self,
+        request: ActorCompactRequest,
+    ) -> Result<CompactOutcome, RuntimeError> {
+        if self.active_turn.is_some() {
+            return Err(RuntimeError::SessionBusy);
+        }
+        if self.tower_engine.is_none() {
+            return Err(RuntimeError::InvalidArgument(
+                "context_config is required for compact".to_string(),
+            ));
+        }
+
+        let mut squash_outcome = None;
+        let mut handoff_result = None;
+        let mut persisted_events = Vec::new();
+
+        match request.mode {
+            CompactMode::RewindSquash => {
+                let basis_cp = match request.target_checkpoint_id {
+                    Some(id) => Some(
+                        self.checkpoints
+                            .iter()
+                            .find(|c| c.checkpoint_id == id)
+                            .cloned()
+                            .ok_or_else(|| {
+                                RuntimeError::NotFound(format!("checkpoint: {}", id.0))
+                            })?,
+                    ),
+                    None => self.tx_start_checkpoint.clone(),
+                };
+                let through_seq = self
+                    .window_messages
+                    .iter()
+                    .map(|m| m.seq)
+                    .max()
+                    .unwrap_or(0);
+                let (cp_id, tx_through, tx_ref, has_writes) = match &basis_cp {
+                    Some(cp) => (
+                        Some(cp.checkpoint_id.clone()),
+                        cp.through_seq,
+                        cp.backend_checkpoint_ref.clone(),
+                        self.last_file_change_cut > cp.file_change_cut,
+                    ),
+                    None => (None, 0, None, false),
+                };
+                let squash_input = RewindSquashInput {
+                    features: self.features.clone(),
+                    capabilities: self.backend.capabilities(),
+                    tx_start_checkpoint_id: cp_id,
+                    tx_start_through_seq: tx_through,
+                    tx_start_native_ref: tx_ref,
+                    from_seq: tx_through.saturating_add(1),
+                    through_seq,
+                    has_applied_file_writes: has_writes,
+                    explicit_squash_requested: request.explicit_squash_requested,
+                    preflight_status: PreflightGateStatus::Passed,
+                    rationales: Vec::new(),
+                    file_diffs: Vec::new(),
+                    window_messages: self.window_messages.clone(),
+                };
+
+                let out = if let Some(store) = self.store.clone() {
+                    let snapshot = self
+                        .tower_engine
+                        .as_ref()
+                        .expect("checked")
+                        .state()
+                        .clone();
+                    let s_out = execute_store_rewind_squash(
+                        &store,
+                        &StoreRewindSquashRequest {
+                            session_id: self.session_id.clone(),
+                            squash_input,
+                            tower_state: snapshot,
+                            file_change_cut: self.last_file_change_cut,
+                        },
+                    )?;
+                    persisted_events.extend(s_out.persisted_events);
+                    if let Some(new_cp_id) = s_out.sealed_checkpoint_id {
+                        let entry = CheckpointEntry {
+                            checkpoint_id: new_cp_id,
+                            through_seq,
+                            through_gseq: self.last_file_change_cut,
+                            epoch_no: self.current_epoch_no(),
+                            file_change_cut: self.last_file_change_cut,
+                            is_tx_start: false,
+                            context_hash: String::new(),
+                            backend_checkpoint_ref: None,
+                        };
+                        self.checkpoints.push(entry.clone());
+                        self.active_checkpoint = Some(entry);
+                    }
+                    s_out.outcome
+                } else {
+                    assemble_rewind_squash(&squash_input)
+                };
+
+                if let SquashOutcome::Executed {
+                    ref rewound_messages,
+                    ..
+                } = out
+                {
+                    self.window_messages = rewound_messages.clone();
+                    self.tx_start_checkpoint = None;
+                    self.cumulative_tx_exploration_tokens = 0;
+                    self.cumulative_tx_thinking_tokens = 0;
+                    if let Some(engine) = self.tower_engine.as_mut() {
+                        engine.rebuild_sealed_layer3(&self.features, &self.window_messages);
+                    }
+                    self.last_assembled = None;
+                    self.tier_router.notify_all_context_compacted();
+                    self.hot_cache_preserved = false;
+                }
+                squash_outcome = Some(out);
+            }
+            CompactMode::SkeletalHandoff => {
+                let handoff = if let Some(store) = self.store.clone() {
+                    let engine = self.tower_engine.as_mut().expect("checked");
+                    let out = execute_store_skeletal_handoff(
+                        &store,
+                        &self.session_id,
+                        engine,
+                        &self.features,
+                        &self.window_messages,
+                        HandoffReason::UrgeThreshold,
+                        self.last_file_change_cut,
+                    )?;
+                    persisted_events.extend(out.persisted_events);
+                    let through_seq = self
+                        .active_checkpoint
+                        .as_ref()
+                        .map(|c| c.through_seq)
+                        .unwrap_or(0);
+                    let entry = CheckpointEntry {
+                        checkpoint_id: out.sealed_checkpoint_id,
+                        through_seq,
+                        through_gseq: self.last_file_change_cut,
+                        epoch_no: out.handoff.new_epoch_no,
+                        file_change_cut: self.last_file_change_cut,
+                        is_tx_start: false,
+                        context_hash: String::new(),
+                        backend_checkpoint_ref: None,
+                    };
+                    self.checkpoints.push(entry.clone());
+                    self.active_checkpoint = Some(entry);
+                    out.handoff
+                } else {
+                    let engine = self.tower_engine.as_mut().expect("checked");
+                    engine.execute_handoff(
+                        &self.features,
+                        &self.window_messages,
+                        HandoffReason::UrgeThreshold,
+                    )
+                };
+                self.window_messages = handoff.retained_messages.clone();
+                self.tx_start_checkpoint = None;
+                self.cumulative_tx_exploration_tokens = 0;
+                self.cumulative_tx_thinking_tokens = 0;
+                self.last_assembled = None;
+                self.tier_router.notify_all_context_compacted();
+                self.hot_cache_preserved = false;
+                handoff_result = Some(handoff);
+            }
+        }
+
+        Ok(CompactOutcome {
+            mode: request.mode,
+            epoch_no: self.current_epoch_no(),
+            epoch_id: self.current_epoch_id(),
+            squash_outcome,
+            handoff_result,
+            persisted_events,
+        })
+    }
+
+    fn handle_toggle_pin_command(
+        &mut self,
+        target_kind: PinTargetKind,
+        target_id: &str,
+        pinned: bool,
+    ) -> Result<PinToggleOutcome, RuntimeError> {
+        let Some(engine) = self.tower_engine.as_mut() else {
+            return Err(RuntimeError::InvalidArgument(
+                "context_config is required for toggle_pin".to_string(),
+            ));
+        };
+        if let Some(store) = self.store.clone() {
+            execute_store_pin_toggle(
+                &store,
+                &self.session_id,
+                engine,
+                &self.features,
+                &mut self.window_messages,
+                target_kind,
+                target_id,
+                pinned,
+            )
+        } else {
+            let changed = engine.toggle_pin(
+                &self.features,
+                &mut self.window_messages,
+                target_kind,
+                target_id,
+                pinned,
+            );
+            Ok(PinToggleOutcome {
+                session_id: self.session_id.clone(),
+                target_kind,
+                target_id: target_id.to_string(),
+                pinned,
+                changed,
+                seq: 0,
+                persisted_events: Vec::new(),
+            })
+        }
+    }
+
+    fn handle_restore_from_events_command(&mut self) -> Result<ContextStateSnapshot, RuntimeError> {
+        if self.active_turn.is_some() {
+            return Err(RuntimeError::SessionBusy);
+        }
+        let Some(store) = self.store.clone() else {
+            return Err(RuntimeError::InvalidArgument(
+                "store is required for restore_from_store_events".to_string(),
+            ));
+        };
+        let reconstructed = reconstruct_session_context_from_events(&store, &self.session_id)?;
+        let max_msg_seq = reconstructed
+            .window_messages
+            .iter()
+            .map(|m| m.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        self.next_msg_seq = self.next_msg_seq.max(max_msg_seq);
+        self.window_messages = reconstructed.window_messages;
+        self.checkpoints = reconstructed.checkpoints;
+        self.active_checkpoint = reconstructed
+            .active_checkpoint_id
+            .as_ref()
+            .and_then(|id| {
+                self.checkpoints
+                    .iter()
+                    .find(|c| &c.checkpoint_id == id)
+                    .cloned()
+            });
+        self.tx_start_checkpoint = reconstructed
+            .tx_start_checkpoint_id
+            .as_ref()
+            .and_then(|id| {
+                self.checkpoints
+                    .iter()
+                    .find(|c| &c.checkpoint_id == id)
+                    .cloned()
+            });
+        self.last_file_change_cut = self
+            .active_checkpoint
+            .as_ref()
+            .map(|c| c.file_change_cut)
+            .or_else(|| self.checkpoints.last().map(|c| c.file_change_cut))
+            .unwrap_or(0);
+        if let Some(engine) = self.tower_engine.as_mut() {
+            *engine.state_mut() = reconstructed.tower_state;
+        }
+        self.last_assembled = None;
+        Ok(self.build_context_snapshot())
     }
 
     fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {
@@ -1627,6 +3083,25 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::RefreshTierBindings { reply, .. } => {
             let _ = reply.send(Err(error));
         }
+        ActorCommand::Revert { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::Compact { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::TogglePin { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::ContextSnapshot { reply }
+        | ActorCommand::RestoreFromStoreEvents { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::AssembleCurrentContext { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
         ActorCommand::Snapshot { reply } => {
             let _ = reply.send(Err(error));
         }
@@ -1652,6 +3127,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     };
 
     let mut text = String::new();
+    let mut reasoning_text = String::new();
     let mut tool_calls = Vec::new();
     let mut last_usage: Option<TokenUsage> = None;
 
@@ -1663,8 +3139,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
-            Some(Ok(ModelEvent::ReasoningDelta { .. }))
-            | Some(Ok(ModelEvent::NativeItemCaptured { .. })) => {}
+            Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
+            Some(Ok(ModelEvent::NativeItemCaptured { .. })) => {}
             Some(Ok(ModelEvent::Usage { usage })) => {
                 last_usage = Some(match last_usage.take() {
                     None => usage,
@@ -1708,6 +3184,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
     Ok(StepModelOutput {
         text,
+        reasoning_text,
         tool_calls,
         last_usage,
     })
@@ -1774,4 +3251,22 @@ fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
         thinking,
         duration,
     })
+}
+
+fn now_unix_ms_actor() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn to_preflight_gate_status(status: Option<PreflightCompileStatus>) -> PreflightGateStatus {
+    match status {
+        None => PreflightGateStatus::NotRun,
+        Some(PreflightCompileStatus::Passed) => PreflightGateStatus::Passed,
+        Some(PreflightCompileStatus::Failed) => PreflightGateStatus::Failed {
+            diagnostics: vec!["preflight compile/typecheck failed".to_string()],
+        },
+        Some(PreflightCompileStatus::Skipped) => PreflightGateStatus::SkippedTimeout,
+    }
 }

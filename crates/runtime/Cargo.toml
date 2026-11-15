@@ -5,7 +5,10 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 futures-core = "0.3"
+harness-context = { path = "../context" }
+harness-store = { path = "../store" }
 harness-types = { path = "../types" }
 harness-tools = { path = "../tools" }
 serde = { version = "1", features = ["derive"] }

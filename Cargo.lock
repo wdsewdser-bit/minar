@@ -492,7 +492,10 @@ dependencies = [
 name = "harness-runtime"
 version = "0.1.0"
 dependencies = [
+ "blake3",
  "futures-core",
+ "harness-context",
+ "harness-store",
  "harness-tools",
  "harness-types",
  "serde",
