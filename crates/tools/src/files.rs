@@ -978,6 +978,12 @@ pub fn prepare_write(
     opts: WriteOptions,
 ) -> Result<PreparedWrite, ToolsError> {
     let wp = resolve_workspace_path(workspace_root, user_path)?;
+    // 模型常把可选的 expected_rev 填成空串：视同未提供。
+    // Models often send the optional expected_rev as "": treat blank as absent.
+    let mut opts = opts;
+    if opts.expected_rev.as_deref().is_some_and(|s| s.trim().is_empty()) {
+        opts.expected_rev = None;
+    }
     let (operation, before_bytes, before_blake3, before_rev_short, before_text) = if wp.abs.exists()
     {
         let raw = fs::read(&wp.abs)?;

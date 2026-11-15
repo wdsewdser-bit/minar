@@ -217,6 +217,24 @@ fn grep_matches_regex_glob_and_skips_ignored_and_binary() {
 }
 
 #[test]
+fn write_new_file_with_blank_expected_rev_creates_and_blank_on_existing_is_rejected() {
+    let fx = TestFixture::new();
+    let store = fx.open_store();
+    let mut gw = ToolGateway::new(&fx.workspace_root, store.clone(), HarnessFeatures::balanced());
+    let _ = gw.bootstrap_session().expect("bootstrap session");
+    let created = gw
+        .write("fresh.txt", "hello\n", WriteOptions { expected_rev: Some(String::new()), force: false })
+        .expect("blank expected_rev creates new file");
+    assert_eq!(created.operation, ChangeOperation::Create);
+    assert_eq!(fx.read_disk("fresh.txt"), b"hello\n");
+    let err = gw
+        .write("fresh.txt", "bye\n", WriteOptions { expected_rev: Some("  ".into()), force: false })
+        .expect_err("blank expected_rev must not blind-overwrite existing file");
+    assert_eq!(err.rejection_code(), Some(RejectionCode::StaleRevision));
+    assert_eq!(fx.read_disk("fresh.txt"), b"hello\n");
+}
+
+#[test]
 fn edit_and_write_persist_two_phase_blake3_snapshot_and_similar_diff() {
     let fx = TestFixture::new();
     let original = "fn value() -> i32 {\n    10\n}\n";
