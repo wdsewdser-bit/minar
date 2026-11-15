@@ -1,6 +1,6 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::{params, Connection, OptionalExtension};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 
 use crate::StoreError;
 
@@ -31,6 +31,25 @@ pub fn apply_migrations_with(
 
     let mut sorted: Vec<Migration> = migrations.to_vec();
     sorted.sort_by_key(|m| m.version);
+
+    let has_table: bool = conn
+        .query_row(
+            "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='schema_migration')",
+            [],
+            |row| row.get::<_, i64>(0),
+        )?
+        != 0;
+
+    if has_table {
+        let mut stmt = conn.prepare("SELECT version FROM schema_migration ORDER BY version ASC")?;
+        let applied_versions = stmt.query_map([], |row| row.get::<_, i64>(0))?;
+        for v_res in applied_versions {
+            let v = v_res?;
+            if !sorted.iter().any(|m| m.version == v) {
+                return Err(StoreError::UnsupportedMigrationVersion { version: v });
+            }
+        }
+    }
 
     for m in sorted {
         let has_table: bool = conn
@@ -63,7 +82,7 @@ pub fn apply_migrations_with(
             }
         }
 
-        let tx = conn.transaction()?;
+        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
         tx.execute_batch(m.sql)?;
         let now_ms = now_unix_ms();
         tx.execute(

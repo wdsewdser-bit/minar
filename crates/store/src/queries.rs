@@ -94,7 +94,8 @@ pub fn query_revert_plan(
     target_checkpoint_id: &CheckpointId,
     mode: RevertMode,
 ) -> Result<RevertPlanQueryResult, StoreError> {
-    let cp: Option<(i64, i64, i64, i64, String)> = conn
+    let tx = conn.unchecked_transaction()?;
+    let cp: Option<(i64, i64, i64, i64, String)> = tx
         .query_row(
             "SELECT c.through_seq, c.through_gseq, c.file_change_cut, c.epoch_no, s.workspace_id
              FROM checkpoint c
@@ -125,7 +126,7 @@ pub fn query_revert_plan(
     let mut file_changes_after = Vec::new();
 
     if matches!(mode, RevertMode::ContextOnly | RevertMode::Both) {
-        let mut msg_stmt = conn.prepare_cached(
+        let mut msg_stmt = tx.prepare_cached(
             "SELECT id, session_id, run_id, role, finalized_seq, body_hash, skeletal_summary,
                     is_pinned, complete, source_event_id
              FROM message
@@ -150,7 +151,7 @@ pub fn query_revert_plan(
             messages_after.push(r?);
         }
 
-        let mut ev_stmt = conn.prepare_cached(
+        let mut ev_stmt = tx.prepare_cached(
             "SELECT gseq, event_id, stream_id, seq, type, event_version, at_ms,
                     operation_id, run_id, payload_json
              FROM event
@@ -201,7 +202,7 @@ pub fn query_revert_plan(
     }
 
     if matches!(mode, RevertMode::FilesOnly | RevertMode::Both) {
-        let mut fc_stmt = conn.prepare_cached(
+        let mut fc_stmt = tx.prepare_cached(
             "SELECT fc.id, fc.workspace_id, fc.call_id, fc.source_checkpoint_id,
                     fc.path_display, fc.path_key, fc.operation,
                     fc.before_exists, fc.before_blob_hash, fc.before_blake3,
@@ -210,7 +211,8 @@ pub fn query_revert_plan(
              FROM file_change fc
              JOIN event e ON e.gseq = fc.prepared_gseq
              WHERE fc.workspace_id = ?1
-               AND fc.prepared_gseq > ?2
+               AND fc.phase != 'restored'
+               AND (fc.prepared_gseq > ?2 OR (fc.completed_gseq IS NOT NULL AND fc.completed_gseq > ?2))
                AND (e.stream_id = ?3 OR e.stream_id = 'global')
              ORDER BY fc.prepared_gseq DESC, fc.id DESC",
         )?;
@@ -244,6 +246,8 @@ pub fn query_revert_plan(
         }
     }
 
+    tx.commit()?;
+
     Ok(RevertPlanQueryResult {
         mode,
         checkpoint_id: target_checkpoint_id.clone(),
@@ -262,7 +266,8 @@ pub fn search_messages(
     conn: &Connection,
     query: &SearchMessagesQuery,
 ) -> Result<Vec<MessageSearchHit>, StoreError> {
-    if query.query.trim().is_empty() {
+    let escaped_query = escape_fts5_query(&query.query);
+    if escaped_query.is_empty() {
         return Ok(Vec::new());
     }
     let limit = if query.limit == 0 {
@@ -289,24 +294,42 @@ pub fn search_messages(
          LIMIT ?5",
     )?;
 
-    let rows = stmt.query_map(
-        params![query.query, session_filter, from_seq, to_seq, limit],
-        |row| {
-            Ok(MessageSearchHit {
-                message_id: MessageId::new(row.get::<_, String>(0)?),
-                session_id: SessionId::new(row.get::<_, String>(1)?),
-                seq: row.get::<_, i64>(2)? as u64,
-                snippet: row.get(3)?,
-                rank: row.get(4)?,
-            })
-        },
-    )?;
+    let rows = stmt
+        .query_map(
+            params![escaped_query, session_filter, from_seq, to_seq, limit],
+            |row| {
+                Ok(MessageSearchHit {
+                    message_id: MessageId::new(row.get::<_, String>(0)?),
+                    session_id: SessionId::new(row.get::<_, String>(1)?),
+                    seq: row.get::<_, i64>(2)? as u64,
+                    snippet: row.get(3)?,
+                    rank: row.get(4)?,
+                })
+            },
+        )
+        .map_err(map_fts_query_err)?;
 
     let mut hits = Vec::new();
     for r in rows {
-        hits.push(r?);
+        hits.push(r.map_err(map_fts_query_err)?);
     }
     Ok(hits)
+}
+
+fn escape_fts5_query(raw: &str) -> String {
+    raw.split_whitespace()
+        .map(|tok| format!("\"{}\"", tok.replace('"', "\"\"")))
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn map_fts_query_err(err: rusqlite::Error) -> StoreError {
+    let msg = err.to_string();
+    if msg.contains("fts5:") {
+        StoreError::InvalidArgument(format!("invalid search query: {msg}"))
+    } else {
+        StoreError::Sqlite(err)
+    }
 }
 
 pub fn get_stream_last_seq(conn: &Connection, stream_id: &str) -> Result<Option<u64>, StoreError> {

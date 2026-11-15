@@ -1,3 +1,4 @@
+use std::collections::HashMap;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{sync_channel, SyncSender};
@@ -9,13 +10,15 @@ use harness_types::{
     BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId,
     MessageId, OperationId, RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
 };
-use rusqlite::{params, Connection, OpenFlags, OptionalExtension, Transaction};
+use rusqlite::{
+    params, Connection, OpenFlags, OptionalExtension, Transaction, TransactionBehavior,
+};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use crate::blobs::{
-    get_blob_meta_with_conn, get_blob_with_conn, put_blob_in_tx, BlobRecord,
-    INLINE_BLOB_THRESHOLD,
+    available_disk_bytes, cleanup_stale_tmp_files, get_blob_meta_with_conn, get_blob_with_conn,
+    put_blob_in_tx_with_budget, BlobRecord, DiskSpaceBudget,
 };
 use crate::migrate::apply_migrations;
 use crate::queries::{
@@ -46,6 +49,13 @@ impl StoreConfig {
             warn_free_bytes: WARN_FREE_BYTES_DEFAULT,
             fail_closed_free_bytes: FAIL_CLOSED_FREE_BYTES_DEFAULT,
             simulated_free_bytes: None,
+        }
+    }
+
+    fn disk_budget(&self) -> DiskSpaceBudget {
+        DiskSpaceBudget {
+            fail_closed_free_bytes: self.fail_closed_free_bytes,
+            simulated_free_bytes: self.simulated_free_bytes,
         }
     }
 }
@@ -184,9 +194,13 @@ pub struct RecordFileChangeRequest {
     pub at_ms: i64,
 }
 
+type WriteTxOp = Box<
+    dyn FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<(), StoreError> + Send,
+>;
+
 enum StoreCommand {
     WriteTx {
-        op: Box<dyn FnOnce(&Transaction<'_>, &Path) -> Result<(), StoreError> + Send>,
+        op: WriteTxOp,
         ack: SyncSender<Result<(), StoreError>>,
     },
     Flush {
@@ -197,9 +211,67 @@ enum StoreCommand {
     },
 }
 
+struct CreatedBlobsGuard(Vec<PathBuf>);
+
+impl CreatedBlobsGuard {
+    fn disarm(&mut self) {
+        self.0.clear();
+    }
+}
+
+impl Drop for CreatedBlobsGuard {
+    fn drop(&mut self) {
+        for path in self.0.drain(..) {
+            let _ = fs::remove_file(path);
+        }
+    }
+}
+
+fn run_write_tx(
+    conn: &mut Connection,
+    config: &StoreConfig,
+    op: WriteTxOp,
+) -> Result<(), StoreError> {
+    let mut guard = CreatedBlobsGuard(Vec::new());
+    let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    op(&tx, config, &mut guard.0)?;
+    tx.commit()?;
+    guard.disarm();
+    Ok(())
+}
+
+fn checkpoint_truncate(conn: &Connection) -> Result<(), StoreError> {
+    let (busy, _, _): (i64, i64, i64) =
+        conn.query_row("PRAGMA wal_checkpoint(TRUNCATE);", [], |r| {
+            Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+        })?;
+    if busy != 0 {
+        return Err(StoreError::Sqlite(rusqlite::Error::SqliteFailure(
+            rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+            Some("wal_checkpoint(TRUNCATE) blocked by active reader".to_owned()),
+        )));
+    }
+    Ok(())
+}
+
 struct ReadPool {
     conns: Mutex<Vec<Connection>>,
     cv: Condvar,
+}
+
+struct PooledConnGuard<'a> {
+    pool: &'a ReadPool,
+    conn: Option<Connection>,
+}
+
+impl Drop for PooledConnGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(conn) = self.conn.take() {
+            let mut guard = self.pool.conns.lock().unwrap_or_else(|e| e.into_inner());
+            guard.push(conn);
+            self.pool.cv.notify_one();
+        }
+    }
 }
 
 impl ReadPool {
@@ -225,19 +297,18 @@ impl ReadPool {
     where
         F: FnOnce(&Connection) -> Result<T, StoreError>,
     {
-        let mut guard = self.conns.lock().expect("read pool mutex poisoned");
+        let mut guard = self.conns.lock().unwrap_or_else(|e| e.into_inner());
         while guard.is_empty() {
-            guard = self.cv.wait(guard).expect("read pool condvar poisoned");
+            guard = self.cv.wait(guard).unwrap_or_else(|e| e.into_inner());
         }
         let conn = guard.pop().expect("non-empty read pool");
         drop(guard);
 
-        let res = f(&conn);
-
-        let mut guard = self.conns.lock().expect("read pool mutex poisoned");
-        guard.push(conn);
-        self.cv.notify_one();
-        res
+        let conn_guard = PooledConnGuard {
+            pool: self,
+            conn: Some(conn),
+        };
+        f(conn_guard.conn.as_ref().expect("guard holds conn"))
     }
 }
 
@@ -245,12 +316,13 @@ struct StoreInner {
     config: StoreConfig,
     tx: Mutex<Option<SyncSender<StoreCommand>>>,
     writer_handle: Mutex<Option<JoinHandle<()>>>,
+    shutdown_lock: Mutex<()>,
     read_pool: ReadPool,
 }
 
 impl Drop for StoreInner {
     fn drop(&mut self) {
-        let sender = self.tx.lock().expect("tx mutex poisoned").take();
+        let sender = self.tx.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(tx) = sender {
             let (ack_tx, ack_rx) = sync_channel(1);
             if tx.send(StoreCommand::Shutdown { ack: ack_tx }).is_ok() {
@@ -260,7 +332,7 @@ impl Drop for StoreInner {
         if let Some(handle) = self
             .writer_handle
             .lock()
-            .expect("writer handle mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
             let _ = handle.join();
@@ -282,8 +354,10 @@ impl Store {
         }
 
         fs::create_dir_all(&config.root_dir)?;
-        fs::create_dir_all(config.root_dir.join("blobs"))?;
+        let blobs_dir = config.root_dir.join("blobs");
+        fs::create_dir_all(&blobs_dir)?;
         fs::create_dir_all(config.root_dir.join("exports"))?;
+        cleanup_stale_tmp_files(&blobs_dir);
 
         let db_path = config.root_dir.join("database.sqlite");
         let mut write_conn = Connection::open_with_flags(
@@ -302,7 +376,7 @@ impl Store {
 
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);
-        let root_for_thread = config.root_dir.clone();
+        let config_for_thread = config.clone();
 
         let handle = thread::Builder::new()
             .name("harness-store-writer".to_owned())
@@ -311,12 +385,7 @@ impl Store {
                 while let Ok(cmd) = rx.recv() {
                     match cmd {
                         StoreCommand::WriteTx { op, ack } => {
-                            let res = (|| -> Result<(), StoreError> {
-                                let tx = conn.transaction()?;
-                                op(&tx, &root_for_thread)?;
-                                tx.commit()?;
-                                Ok(())
-                            })();
+                            let res = run_write_tx(&mut conn, &config_for_thread, op);
                             let _ = ack.send(res);
                         }
                         StoreCommand::Flush { ack } => {
@@ -326,10 +395,29 @@ impl Store {
                             let _ = ack.send(res);
                         }
                         StoreCommand::Shutdown { ack } => {
-                            let res = conn
-                                .execute_batch("PRAGMA wal_checkpoint(TRUNCATE);")
-                                .map_err(StoreError::from);
+                            let mut extra_acks = Vec::new();
+                            while let Ok(pending) = rx.try_recv() {
+                                match pending {
+                                    StoreCommand::WriteTx { op, ack } => {
+                                        let res = run_write_tx(&mut conn, &config_for_thread, op);
+                                        let _ = ack.send(res);
+                                    }
+                                    StoreCommand::Flush { ack } => {
+                                        let res = conn
+                                            .execute_batch("PRAGMA wal_checkpoint(PASSIVE);")
+                                            .map_err(StoreError::from);
+                                        let _ = ack.send(res);
+                                    }
+                                    StoreCommand::Shutdown { ack } => {
+                                        extra_acks.push(ack);
+                                    }
+                                }
+                            }
+                            let res = checkpoint_truncate(&conn);
                             let _ = ack.send(res);
+                            for extra in extra_acks {
+                                let _ = extra.send(Ok(()));
+                            }
                             break;
                         }
                     }
@@ -341,6 +429,7 @@ impl Store {
                 config,
                 tx: Mutex::new(Some(tx)),
                 writer_handle: Mutex::new(Some(handle)),
+                shutdown_lock: Mutex::new(()),
                 read_pool,
             }),
         })
@@ -378,24 +467,34 @@ impl Store {
         F: FnOnce(&Transaction<'_>, &Path) -> Result<T, StoreError> + Send + 'static,
         T: Send + 'static,
     {
-        let sender = {
-            let guard = self.inner.tx.lock().expect("tx mutex poisoned");
-            guard.clone().ok_or(StoreError::ChannelClosed)?
-        };
+        self.write_with_config(move |tx, cfg, _created| f(tx, &cfg.root_dir))
+    }
+
+    fn write_with_config<F, T>(&self, f: F) -> Result<T, StoreError>
+    where
+        F: FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<T, StoreError>
+            + Send
+            + 'static,
+        T: Send + 'static,
+    {
         let slot: Arc<Mutex<Option<T>>> = Arc::new(Mutex::new(None));
         let slot_writer = Arc::clone(&slot);
         let (ack_tx, ack_rx) = sync_channel(1);
 
-        sender
-            .send(StoreCommand::WriteTx {
-                op: Box::new(move |tx, root_dir| {
-                    let val = f(tx, root_dir)?;
-                    *slot_writer.lock().expect("slot mutex poisoned") = Some(val);
-                    Ok(())
-                }),
-                ack: ack_tx,
-            })
-            .map_err(|_| StoreError::ChannelClosed)?;
+        {
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
+            sender
+                .send(StoreCommand::WriteTx {
+                    op: Box::new(move |tx, cfg, created| {
+                        let val = f(tx, cfg, created)?;
+                        *slot_writer.lock().expect("slot mutex poisoned") = Some(val);
+                        Ok(())
+                    }),
+                    ack: ack_tx,
+                })
+                .map_err(|_| StoreError::ChannelClosed)?;
+        }
 
         ack_rx.recv().map_err(|_| StoreError::ChannelClosed)??;
         let out = slot
@@ -407,34 +506,63 @@ impl Store {
     }
 
     pub fn flush(&self) -> Result<(), StoreError> {
-        let sender = {
-            let guard = self.inner.tx.lock().expect("tx mutex poisoned");
-            guard.clone().ok_or(StoreError::ChannelClosed)?
-        };
         let (ack_tx, ack_rx) = sync_channel(1);
-        sender
-            .send(StoreCommand::Flush { ack: ack_tx })
-            .map_err(|_| StoreError::ChannelClosed)?;
+        {
+            let guard = self.inner.tx.lock().unwrap_or_else(|e| e.into_inner());
+            let sender = guard.as_ref().ok_or(StoreError::ChannelClosed)?;
+            sender
+                .send(StoreCommand::Flush { ack: ack_tx })
+                .map_err(|_| StoreError::ChannelClosed)?;
+        }
         ack_rx.recv().map_err(|_| StoreError::ChannelClosed)?
     }
 
     pub fn shutdown(&self) -> Result<(), StoreError> {
-        let sender = self.inner.tx.lock().expect("tx mutex poisoned").take();
-        if let Some(tx) = sender {
+        let _shutdown_guard = self
+            .inner
+            .shutdown_lock
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let sender = self
+            .inner
+            .tx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .take();
+        let checkpoint_res = if let Some(tx) = sender {
             let (ack_tx, ack_rx) = sync_channel(1);
-            let _ = tx.send(StoreCommand::Shutdown { ack: ack_tx });
-            let _ = ack_rx.recv();
-        }
+            if tx.send(StoreCommand::Shutdown { ack: ack_tx }).is_err() {
+                Err(StoreError::ChannelClosed)
+            } else {
+                match ack_rx.recv() {
+                    Ok(res) => res,
+                    Err(_) => Err(StoreError::ChannelClosed),
+                }
+            }
+        } else {
+            Ok(())
+        };
+
         if let Some(handle) = self
             .inner
             .writer_handle
             .lock()
-            .expect("writer handle mutex poisoned")
+            .unwrap_or_else(|e| e.into_inner())
             .take()
         {
-            let _ = handle.join();
+            if let Err(payload) = handle.join() {
+                let msg = if let Some(s) = payload.downcast_ref::<&str>() {
+                    (*s).to_owned()
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    s.clone()
+                } else {
+                    "unknown panic payload".to_owned()
+                };
+                return Err(StoreError::WriterPanicked(msg));
+            }
         }
-        Ok(())
+
+        checkpoint_res
     }
 
     pub fn register_device(
@@ -449,14 +577,26 @@ impl Store {
         let label = label.into();
         let client_kind = client_kind.into();
         let token_hash = token_hash.into();
+        if device_id.as_str().trim().is_empty()
+            || label.trim().is_empty()
+            || client_kind.trim().is_empty()
+            || token_hash.trim().is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "device_id, label, client_kind, and token_hash must not be empty".to_owned(),
+            ));
+        }
         let scopes_json = serde_json::to_string(scopes)?;
-        self.write_with(move |tx, _| {
+        self.write_with_config(move |tx, _, _| {
             tx.execute(
                 "INSERT INTO device (id, label, client_kind, token_hash, scopes_json, created_at_ms)
                  VALUES (?1, ?2, ?3, ?4, ?5, ?6)
                  ON CONFLICT(id) DO UPDATE SET
                    label = excluded.label,
-                   scopes_json = excluded.scopes_json",
+                   client_kind = excluded.client_kind,
+                   token_hash = excluded.token_hash,
+                   scopes_json = excluded.scopes_json,
+                   auth_revision = device.auth_revision + 1",
                 params![
                     device_id.as_str(),
                     label,
@@ -478,13 +618,54 @@ impl Store {
         created_at_ms: i64,
     ) -> Result<(), StoreError> {
         let path_display = path_display.into();
-        let path_key = path_key.into();
-        self.write_with(move |tx, _| {
+        let path_key_raw = path_key.into();
+        if workspace_id.as_str().trim().is_empty() || path_display.trim().is_empty() {
+            return Err(StoreError::InvalidArgument(
+                "workspace_id and path_display must not be empty".to_owned(),
+            ));
+        }
+        let normalized_key = normalize_workspace_path_key(&path_key_raw)?;
+        self.write_with_config(move |tx, _, _| {
+            let existing_by_id: Option<String> = tx
+                .query_row(
+                    "SELECT path_key FROM workspace WHERE id = ?1",
+                    params![workspace_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing_key) = existing_by_id {
+                if existing_key == normalized_key {
+                    return Ok(());
+                }
+                return Err(StoreError::InvalidArgument(format!(
+                    "workspace {} already exists with path_key {}, cannot rebind to {}",
+                    workspace_id, existing_key, normalized_key
+                )));
+            }
+
+            let existing_by_key: Option<String> = tx
+                .query_row(
+                    "SELECT id FROM workspace WHERE path_key = ?1",
+                    params![normalized_key],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(existing_id) = existing_by_key {
+                return Err(StoreError::InvalidArgument(format!(
+                    "workspace path_key {} already bound to workspace {}",
+                    normalized_key, existing_id
+                )));
+            }
+
             tx.execute(
                 "INSERT INTO workspace (id, path_display, path_key, created_at_ms)
-                 VALUES (?1, ?2, ?3, ?4)
-                 ON CONFLICT(id) DO NOTHING",
-                params![workspace_id.as_str(), path_display, path_key, created_at_ms],
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    workspace_id.as_str(),
+                    path_display,
+                    normalized_key,
+                    created_at_ms
+                ],
             )?;
             Ok(())
         })
@@ -494,17 +675,40 @@ impl Store {
         &self,
         req: CreateSessionRequest,
     ) -> Result<CommandOutcome<CreateSessionResult>, StoreError> {
+        if req.session_id.as_str().trim().is_empty()
+            || req.workspace_id.as_str().trim().is_empty()
+            || req.event_id.as_str().trim().is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "session_id, workspace_id, and event_id must not be empty".to_owned(),
+            ));
+        }
         let features_str = serde_json::to_string(&req.features_json)?;
         let policy_str = serde_json::to_string(&req.policy_json)?;
         let settings_str = serde_json::to_string(&req.settings_json)?;
         let tier_str = tier_to_str(req.baseline_tier);
 
-        self.write_with(move |tx, _| {
+        self.write_with_config(move |tx, _, _| {
             if let Some(cmd) = &req.command {
-                if let Some(replayed) =
-                    check_command_dedupe::<CreateSessionResult>(tx, cmd)?
-                {
+                if let Some(replayed) = check_command_dedupe::<CreateSessionResult>(tx, cmd)? {
                     return Ok(replayed);
+                }
+                if let Some(expected) = cmd.expected_seq {
+                    let actual: u64 = tx
+                        .query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            params![req.session_id.as_str()],
+                            |row| row.get::<_, i64>(0),
+                        )
+                        .optional()?
+                        .unwrap_or(0) as u64;
+                    if expected != 0 || actual != 0 {
+                        return Err(StoreError::RevisionConflict {
+                            stream_id: req.session_id.to_string(),
+                            expected_seq: expected,
+                            actual_seq: actual,
+                        });
+                    }
                 }
             }
 
@@ -567,10 +771,8 @@ impl Store {
         req: AppendEventRequest,
     ) -> Result<CommandOutcome<AppendEventResult>, StoreError> {
         let payload_str = serde_json::to_string(&req.payload_json)?;
-        self.write_with(move |tx, _| {
-            if let Some(replayed) =
-                check_command_dedupe::<AppendEventResult>(tx, &cmd)?
-            {
+        self.write_with_config(move |tx, _, _| {
+            if let Some(replayed) = check_command_dedupe::<AppendEventResult>(tx, &cmd)? {
                 return Ok(replayed);
             }
 
@@ -645,18 +847,19 @@ impl Store {
         bytes: &[u8],
         media_type: impl Into<String>,
     ) -> Result<BlobRef, StoreError> {
-        let status = self.disk_space_status()?;
-        if bytes.len() > INLINE_BLOB_THRESHOLD && status.fail_closed {
-            return Err(StoreError::StorageFull {
-                available_bytes: status.available_bytes,
-                required_bytes: bytes.len() as u64,
-            });
-        }
         let owned = bytes.to_vec();
         let media_type = media_type.into();
         let now_ms = now_unix_ms();
-        self.write_with(move |tx, root_dir| {
-            put_blob_in_tx(tx, root_dir, &owned, &media_type, now_ms)
+        self.write_with_config(move |tx, cfg, created| {
+            put_blob_in_tx_with_budget(
+                tx,
+                &cfg.root_dir,
+                &owned,
+                &media_type,
+                now_ms,
+                cfg.disk_budget(),
+                created,
+            )
         })
     }
 
@@ -670,15 +873,25 @@ impl Store {
     }
 
     pub fn record_message(&self, req: RecordMessageRequest) -> Result<RecordMessageResult, StoreError> {
-        self.write_with(move |tx, root_dir| {
-            let body_ref = put_blob_in_tx(
-                tx,
-                root_dir,
-                &req.body_bytes,
-                &req.media_type,
-                req.at_ms,
-            )?;
+        if req.message_id.as_str().trim().is_empty()
+            || req.session_id.as_str().trim().is_empty()
+            || req.event_id.as_str().trim().is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "message_id, session_id, and event_id must not be empty".to_owned(),
+            ));
+        }
+        if !matches!(
+            req.role.as_str(),
+            "user" | "assistant" | "tool" | "system_squash"
+        ) {
+            return Err(StoreError::InvalidArgument(format!(
+                "invalid message role: {}",
+                req.role
+            )));
+        }
 
+        self.write_with_config(move |tx, cfg, created| {
             let current_seq: i64 = tx
                 .query_row(
                     "SELECT last_seq FROM stream WHERE id = ?1",
@@ -690,6 +903,17 @@ impl Store {
                     entity: "stream",
                     id: req.session_id.to_string(),
                 })?;
+
+            let body_ref = put_blob_in_tx_with_budget(
+                tx,
+                &cfg.root_dir,
+                &req.body_bytes,
+                &req.media_type,
+                req.at_ms,
+                cfg.disk_budget(),
+                created,
+            )?;
+
             let next_seq = current_seq + 1;
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
@@ -730,17 +954,12 @@ impl Store {
                 ],
             )?;
 
-            tx.execute(
-                "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
-                 VALUES (?1, ?2, ?3, ?4, ?5)",
-                params![
-                    req.message_id.as_str(),
-                    req.session_id.as_str(),
-                    next_seq,
-                    req.skeletal_summary,
-                    req.rationale_text,
-                ],
-            )?;
+            if !req.rationale_text.is_empty() {
+                tx.execute(
+                    "UPDATE message_search SET rationale_text = ?2 WHERE message_id = ?1",
+                    params![req.message_id.as_str(), req.rationale_text],
+                )?;
+            }
 
             Ok(RecordMessageResult {
                 message_id: req.message_id,
@@ -755,33 +974,104 @@ impl Store {
         &self,
         entries: Vec<MessageSearchEntry>,
     ) -> Result<usize, StoreError> {
-        self.write_with(move |tx, _| {
-            let mut stmt = tx.prepare_cached(
+        for entry in &entries {
+            if entry.message_id.as_str().trim().is_empty()
+                || entry.session_id.as_str().trim().is_empty()
+            {
+                return Err(StoreError::InvalidArgument(
+                    "message_search entry message_id and session_id must not be empty".to_owned(),
+                ));
+            }
+        }
+        self.write_with_config(move |tx, _, _| {
+            let mut existing_rows: HashMap<String, i64> = HashMap::new();
+            {
+                let mut q = tx.prepare("SELECT message_id, rowid FROM message_search")?;
+                let rows = q.query_map([], |row| {
+                    Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?))
+                })?;
+                for r in rows {
+                    let (mid, rid) = r?;
+                    existing_rows.insert(mid, rid);
+                }
+            }
+
+            let mut del_stmt =
+                tx.prepare_cached("DELETE FROM message_search WHERE rowid = ?1")?;
+            let mut ins_stmt = tx.prepare_cached(
                 "INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
+
             for entry in &entries {
-                stmt.execute(params![
+                if let Some(old_rowid) = existing_rows.get(entry.message_id.as_str()) {
+                    del_stmt.execute(params![*old_rowid])?;
+                }
+                ins_stmt.execute(params![
                     entry.message_id.as_str(),
                     entry.session_id.as_str(),
                     entry.seq as i64,
                     entry.skeletal_text,
                     entry.rationale_text,
                 ])?;
+                existing_rows.insert(entry.message_id.as_str().to_owned(), tx.last_insert_rowid());
             }
             Ok(entries.len())
         })
     }
 
     pub fn create_checkpoint(&self, req: CreateCheckpointRequest) -> Result<CheckpointId, StoreError> {
+        if req.checkpoint_id.as_str().trim().is_empty()
+            || req.session_id.as_str().trim().is_empty()
+        {
+            return Err(StoreError::InvalidArgument(
+                "checkpoint_id and session_id must not be empty".to_owned(),
+            ));
+        }
         let context_spec_bytes = serde_json::to_vec(&req.context_spec_json)?;
-        self.write_with(move |tx, root_dir| {
-            let spec_ref = put_blob_in_tx(
+        self.write_with_config(move |tx, cfg, created| {
+            let session_exists: bool = tx
+                .query_row(
+                    "SELECT EXISTS(SELECT 1 FROM session WHERE id = ?1)",
+                    params![req.session_id.as_str()],
+                    |row| row.get::<_, i64>(0),
+                )?
+                != 0;
+            if !session_exists {
+                return Err(StoreError::NotFound {
+                    entity: "session",
+                    id: req.session_id.to_string(),
+                });
+            }
+
+            let actual_gseq: Option<i64> = tx
+                .query_row(
+                    "SELECT gseq FROM event WHERE stream_id = ?1 AND seq = ?2",
+                    params![req.session_id.as_str(), req.through_seq as i64],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(actual_gseq) = actual_gseq else {
+                return Err(StoreError::NotFound {
+                    entity: "event",
+                    id: format!("{}:{}", req.session_id, req.through_seq),
+                });
+            };
+            if actual_gseq as u64 != req.through_gseq {
+                return Err(StoreError::InvalidArgument(format!(
+                    "checkpoint through_gseq {} does not match event ({}, {}) gseq {}",
+                    req.through_gseq, req.session_id, req.through_seq, actual_gseq
+                )));
+            }
+
+            let spec_ref = put_blob_in_tx_with_budget(
                 tx,
-                root_dir,
+                &cfg.root_dir,
                 &context_spec_bytes,
                 "application/json",
                 req.created_at_ms,
+                cfg.disk_budget(),
+                created,
             )?;
 
             tx.execute(
@@ -806,48 +1096,54 @@ impl Store {
                 ],
             )?;
 
-            tx.execute(
-                "UPDATE session SET active_checkpoint_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
-                params![
-                    req.checkpoint_id.as_str(),
-                    req.created_at_ms,
-                    req.session_id.as_str()
-                ],
-            )?;
+            if req.is_tx_start {
+                tx.execute(
+                    "UPDATE session
+                     SET active_checkpoint_id = ?1, tx_start_checkpoint_id = ?1, updated_at_ms = ?2
+                     WHERE id = ?3",
+                    params![
+                        req.checkpoint_id.as_str(),
+                        req.created_at_ms,
+                        req.session_id.as_str()
+                    ],
+                )?;
+            } else {
+                tx.execute(
+                    "UPDATE session SET active_checkpoint_id = ?1, updated_at_ms = ?2 WHERE id = ?3",
+                    params![
+                        req.checkpoint_id.as_str(),
+                        req.created_at_ms,
+                        req.session_id.as_str()
+                    ],
+                )?;
+            }
 
             Ok(req.checkpoint_id)
         })
     }
 
     pub fn record_file_change(&self, req: RecordFileChangeRequest) -> Result<u64, StoreError> {
-        self.write_with(move |tx, root_dir| {
-            let (before_exists, before_blob_hash, before_blake3) = match &req.before_bytes {
-                Some(bytes) => {
-                    let blob = put_blob_in_tx(
-                        tx,
-                        root_dir,
-                        bytes,
-                        "application/octet-stream",
-                        req.at_ms,
-                    )?;
-                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
-                }
-                None => (0i64, None, None),
+        validate_file_change_params(&req)?;
+        self.write_with_config(move |tx, cfg, created| {
+            let session_ws: Option<String> = tx
+                .query_row(
+                    "SELECT workspace_id FROM session WHERE id = ?1",
+                    params![req.session_id.as_str()],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            let Some(session_ws) = session_ws else {
+                return Err(StoreError::NotFound {
+                    entity: "session",
+                    id: req.session_id.to_string(),
+                });
             };
-
-            let (after_exists, after_blob_hash, after_blake3) = match &req.after_bytes {
-                Some(bytes) => {
-                    let blob = put_blob_in_tx(
-                        tx,
-                        root_dir,
-                        bytes,
-                        "application/octet-stream",
-                        req.at_ms,
-                    )?;
-                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
-                }
-                None => (0i64, None, None),
-            };
+            if session_ws != req.workspace_id.as_str() {
+                return Err(StoreError::InvalidArgument(format!(
+                    "session {} belongs to workspace {}, not {}",
+                    req.session_id, session_ws, req.workspace_id
+                )));
+            }
 
             let current_seq: i64 = tx
                 .query_row(
@@ -860,6 +1156,46 @@ impl Store {
                     entity: "stream",
                     id: req.session_id.to_string(),
                 })?;
+
+            let mut budget = cfg.disk_budget();
+            let created_before = created.len();
+            let (before_exists, before_blob_hash, before_blake3) = match &req.before_bytes {
+                Some(bytes) => {
+                    let blob = put_blob_in_tx_with_budget(
+                        tx,
+                        &cfg.root_dir,
+                        bytes,
+                        "application/octet-stream",
+                        req.at_ms,
+                        budget,
+                        created,
+                    )?;
+                    if created.len() > created_before {
+                        if let Some(sim) = budget.simulated_free_bytes.as_mut() {
+                            *sim = sim.saturating_sub(bytes.len() as u64);
+                        }
+                    }
+                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
+                }
+                None => (0i64, None, None),
+            };
+
+            let (after_exists, after_blob_hash, after_blake3) = match &req.after_bytes {
+                Some(bytes) => {
+                    let blob = put_blob_in_tx_with_budget(
+                        tx,
+                        &cfg.root_dir,
+                        bytes,
+                        "application/octet-stream",
+                        req.at_ms,
+                        budget,
+                        created,
+                    )?;
+                    (1i64, Some(blob.blake3.clone()), Some(blob.blake3))
+                }
+                None => (0i64, None, None),
+            };
+
             let next_seq = current_seq + 1;
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
@@ -879,6 +1215,10 @@ impl Store {
                 ],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
+            let completed_gseq: Option<i64> = match req.phase.as_str() {
+                "applied" | "restored" => Some(gseq as i64),
+                _ => None,
+            };
 
             tx.execute(
                 "INSERT INTO file_change (
@@ -886,7 +1226,7 @@ impl Store {
                     operation, before_exists, before_blob_hash, before_blake3,
                     after_exists, after_blob_hash, after_blake3,
                     unified_diff, metadata_json, phase, prepared_gseq, completed_gseq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?16)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17)",
                 params![
                     req.change_id.as_str(),
                     req.workspace_id.as_str(),
@@ -904,6 +1244,7 @@ impl Store {
                     req.unified_diff,
                     req.phase,
                     gseq as i64,
+                    completed_gseq,
                 ],
             )?;
 
@@ -939,6 +1280,66 @@ impl Store {
     ) -> Result<Vec<EventRecord>, StoreError> {
         self.read_with(|conn| list_events(conn, stream_id, after_seq, limit))
     }
+}
+
+fn validate_file_change_params(req: &RecordFileChangeRequest) -> Result<(), StoreError> {
+    if req.change_id.as_str().trim().is_empty()
+        || req.workspace_id.as_str().trim().is_empty()
+        || req.session_id.as_str().trim().is_empty()
+        || req.path_display.trim().is_empty()
+        || req.path_key.trim().is_empty()
+        || req.event_id.as_str().trim().is_empty()
+    {
+        return Err(StoreError::InvalidArgument(
+            "file_change identifiers and paths must not be empty".to_owned(),
+        ));
+    }
+    let before_exists = req.before_bytes.is_some();
+    let after_exists = req.after_bytes.is_some();
+    match (req.phase.as_str(), req.operation.as_str()) {
+        ("prepared" | "uncertain", "create") if !before_exists && !after_exists => Ok(()),
+        ("prepared" | "uncertain", "replace" | "delete") if before_exists && !after_exists => {
+            Ok(())
+        }
+        ("applied", "create") if !before_exists && after_exists => Ok(()),
+        ("applied", "replace") if before_exists && after_exists => Ok(()),
+        ("applied", "delete") if before_exists && !after_exists => Ok(()),
+        ("restored", "create") if !before_exists && after_exists => Ok(()),
+        ("restored", "replace") if after_exists => Ok(()),
+        ("restored", "delete") if before_exists && !after_exists => Ok(()),
+        ("prepared" | "uncertain" | "applied" | "restored", "create" | "replace" | "delete") => {
+            Err(StoreError::InvalidArgument(format!(
+                "invalid file_change before/after combination for phase={} operation={}: before_exists={}, after_exists={}",
+                req.phase, req.operation, before_exists, after_exists
+            )))
+        }
+        ("prepared" | "uncertain" | "applied" | "restored", other) => Err(
+            StoreError::InvalidArgument(format!("invalid file_change operation: {other}")),
+        ),
+        (other, _) => Err(StoreError::InvalidArgument(format!(
+            "invalid file_change phase: {other}"
+        ))),
+    }
+}
+
+fn normalize_workspace_path_key(raw: &str) -> Result<String, StoreError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "workspace path_key must not be empty".to_owned(),
+        ));
+    }
+    let mut s = trimmed.replace('\\', "/");
+    while s.len() > 1 && s.ends_with('/') {
+        if s.len() == 3 && s.as_bytes()[1] == b':' {
+            break;
+        }
+        s.pop();
+    }
+    if cfg!(windows) {
+        s = s.to_ascii_lowercase();
+    }
+    Ok(s)
 }
 
 fn check_command_dedupe<T: for<'de> Deserialize<'de>>(
@@ -1012,46 +1413,4 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
-}
-
-#[cfg(windows)]
-fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
-    use std::os::windows::ffi::OsStrExt;
-
-    #[link(name = "kernel32")]
-    extern "system" {
-        fn GetDiskFreeSpaceExW(
-            lpDirectoryName: *const u16,
-            lpFreeBytesAvailableToCaller: *mut u64,
-            lpTotalNumberOfBytes: *mut u64,
-            lpTotalNumberOfFreeBytes: *mut u64,
-        ) -> i32;
-    }
-
-    let wide: Vec<u16> = path
-        .as_os_str()
-        .encode_wide()
-        .chain(std::iter::once(0))
-        .collect();
-    let mut free_available: u64 = 0;
-    let mut total_bytes: u64 = 0;
-    let mut total_free: u64 = 0;
-    // SAFETY: wide is null-terminated UTF-16 and output pointers are valid stack locals.
-    let ok = unsafe {
-        GetDiskFreeSpaceExW(
-            wide.as_ptr(),
-            &mut free_available,
-            &mut total_bytes,
-            &mut total_free,
-        )
-    };
-    if ok == 0 {
-        return Err(StoreError::Io(std::io::Error::last_os_error()));
-    }
-    Ok(free_available)
-}
-
-#[cfg(not(windows))]
-fn available_disk_bytes(_path: &Path) -> Result<u64, StoreError> {
-    Ok(u64::MAX)
 }

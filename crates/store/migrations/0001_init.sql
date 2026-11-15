@@ -344,7 +344,21 @@ CREATE TABLE file_change (
   completed_gseq INTEGER REFERENCES event(gseq),
   CHECK((before_exists=0 AND before_blob_hash IS NULL AND before_blake3 IS NULL)
      OR (before_exists=1 AND before_blob_hash IS NOT NULL AND before_blake3 IS NOT NULL)),
-  CHECK((after_exists=0 AND after_blake3 IS NULL) OR (after_exists=1 AND after_blake3 IS NOT NULL))
+  CHECK((after_exists=0 AND after_blob_hash IS NULL AND after_blake3 IS NULL)
+     OR (after_exists=1 AND after_blob_hash IS NOT NULL AND after_blake3 IS NOT NULL)),
+  CHECK((phase IN ('prepared','uncertain') AND completed_gseq IS NULL)
+     OR (phase IN ('applied','restored') AND completed_gseq IS NOT NULL)),
+  CHECK((phase IN ('prepared','uncertain') AND after_exists=0
+         AND ((operation='create' AND before_exists=0)
+           OR (operation IN ('replace','delete') AND before_exists=1)))
+     OR (phase='applied'
+         AND ((operation='create' AND before_exists=0 AND after_exists=1)
+           OR (operation='replace' AND before_exists=1 AND after_exists=1)
+           OR (operation='delete' AND before_exists=1 AND after_exists=0)))
+     OR (phase='restored'
+         AND ((operation='create' AND before_exists=0 AND after_exists=1)
+           OR (operation='replace' AND after_exists=1)
+           OR (operation='delete' AND before_exists=1 AND after_exists=0))))
 );
 CREATE INDEX file_change_workspace_path ON file_change(workspace_id,path_key,prepared_gseq);
 
@@ -425,3 +439,20 @@ CREATE VIRTUAL TABLE message_search USING fts5(
   rationale_text,
   tokenize='unicode61'
 );
+
+CREATE TRIGGER message_search_ai AFTER INSERT ON message BEGIN
+  DELETE FROM message_search WHERE message_id = NEW.id;
+  INSERT INTO message_search (message_id, session_id, seq, skeletal_text, rationale_text)
+  VALUES (NEW.id, NEW.session_id, NEW.finalized_seq, NEW.skeletal_summary, '');
+END;
+
+CREATE TRIGGER message_search_au AFTER UPDATE OF skeletal_summary, is_thinking_pruned, is_squashed ON message BEGIN
+  UPDATE message_search
+  SET skeletal_text = NEW.skeletal_summary,
+      rationale_text = CASE WHEN NEW.is_thinking_pruned = 1 THEN '' ELSE rationale_text END
+  WHERE message_id = NEW.id;
+END;
+
+CREATE TRIGGER message_search_ad AFTER DELETE ON message BEGIN
+  DELETE FROM message_search WHERE message_id = OLD.id;
+END;

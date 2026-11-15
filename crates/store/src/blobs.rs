@@ -9,8 +9,24 @@ use rusqlite::{params, Connection, OptionalExtension, Transaction};
 use crate::StoreError;
 
 pub const INLINE_BLOB_THRESHOLD: usize = 32 * 1024;
+pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DiskSpaceBudget {
+    pub fail_closed_free_bytes: u64,
+    pub simulated_free_bytes: Option<u64>,
+}
+
+impl Default for DiskSpaceBudget {
+    fn default() -> Self {
+        Self {
+            fail_closed_free_bytes: DEFAULT_FAIL_CLOSED_FREE_BYTES,
+            simulated_free_bytes: None,
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlobStorageKind {
@@ -47,6 +63,44 @@ pub fn put_blob_in_tx(
     media_type: &str,
     now_ms: i64,
 ) -> Result<BlobRef, StoreError> {
+    let mut created = Vec::new();
+    put_blob_in_tx_with_budget(
+        tx,
+        root_dir,
+        bytes,
+        media_type,
+        now_ms,
+        DiskSpaceBudget::default(),
+        &mut created,
+    )
+}
+
+pub(crate) fn put_blob_in_tx_with_budget(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    bytes: &[u8],
+    media_type: &str,
+    now_ms: i64,
+    budget: DiskSpaceBudget,
+    created_files: &mut Vec<PathBuf>,
+) -> Result<BlobRef, StoreError> {
+    if bytes.len() > INLINE_BLOB_THRESHOLD {
+        let available = match budget.simulated_free_bytes {
+            Some(v) => v,
+            None => available_disk_bytes(root_dir)?,
+        };
+        let required = bytes.len() as u64;
+        if available < budget.fail_closed_free_bytes
+            || required > available
+            || available - required < budget.fail_closed_free_bytes
+        {
+            return Err(StoreError::StorageFull {
+                available_bytes: available,
+                required_bytes: required,
+            });
+        }
+    }
+
     let blob_ref = BlobRef::from_bytes(bytes, media_type);
 
     let existing: Option<(String, Option<String>)> = tx
@@ -59,10 +113,14 @@ pub fn put_blob_in_tx(
 
     if let Some((storage, relpath)) = existing {
         match storage.as_str() {
-            "inline" => return Ok(blob_ref),
+            "inline" if bytes.len() <= INLINE_BLOB_THRESHOLD => return Ok(blob_ref),
             "file" => {
                 if let Some(rel) = relpath {
-                    if root_dir.join(&rel).exists() {
+                    let path = root_dir.join(&rel);
+                    if fs::metadata(&path)
+                        .map(|m| m.is_file() && m.len() == bytes.len() as u64)
+                        .unwrap_or(false)
+                    {
                         return Ok(blob_ref);
                     }
                 }
@@ -95,8 +153,28 @@ pub fn put_blob_in_tx(
         fs::create_dir_all(&blobs_dir)?;
         let final_path = root_dir.join(&relpath);
 
-        if !final_path.exists() {
+        let existed_before = final_path.exists();
+        let valid_existing = if existed_before {
+            match fs::metadata(&final_path) {
+                Ok(meta) if meta.is_file() && meta.len() == bytes.len() as u64 => {
+                    match fs::read(&final_path) {
+                        Ok(disk_bytes) => {
+                            blake3::hash(&disk_bytes).to_hex().as_str() == blob_ref.blake3
+                        }
+                        Err(_) => false,
+                    }
+                }
+                _ => false,
+            }
+        } else {
+            false
+        };
+
+        if !valid_existing {
             write_atomic_blob_file(&blobs_dir, &final_path, &blob_ref.blake3, bytes)?;
+            if !existed_before {
+                created_files.push(final_path);
+            }
         }
 
         tx.execute(
@@ -118,6 +196,20 @@ pub fn put_blob_in_tx(
     }
 
     Ok(blob_ref)
+}
+
+pub(crate) fn cleanup_stale_tmp_files(blobs_dir: &Path) {
+    let Ok(entries) = fs::read_dir(blobs_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+            if name.starts_with(".tmp-") && path.is_file() {
+                let _ = fs::remove_file(path);
+            }
+        }
+    }
 }
 
 fn write_atomic_blob_file(
@@ -244,4 +336,64 @@ pub fn get_blob_meta_with_conn(
         },
     )
     .transpose()
+}
+
+#[cfg(windows)]
+pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
+    use std::os::windows::ffi::OsStrExt;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpDirectoryName: *const u16,
+            lpFreeBytesAvailableToCaller: *mut u64,
+            lpTotalNumberOfBytes: *mut u64,
+            lpTotalNumberOfFreeBytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = path
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_available: u64 = 0;
+    let mut total_bytes: u64 = 0;
+    let mut total_free: u64 = 0;
+    // SAFETY: wide is null-terminated UTF-16 and output pointers are valid stack locals.
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free_available,
+            &mut total_bytes,
+            &mut total_free,
+        )
+    };
+    if ok == 0 {
+        return Err(StoreError::Io(std::io::Error::last_os_error()));
+    }
+    Ok(free_available)
+}
+
+#[cfg(unix)]
+pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
+        StoreError::InvalidArgument("path contains interior NUL byte".to_owned())
+    })?;
+    let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
+    // SAFETY: c_path is NUL-terminated and stat is valid stack memory.
+    let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
+    if rc != 0 {
+        return Err(StoreError::Io(std::io::Error::last_os_error()));
+    }
+    let avail = (stat.f_bavail as u128).saturating_mul(stat.f_frsize as u128);
+    Ok(avail.min(u64::MAX as u128) as u64)
+}
+
+#[cfg(not(any(windows, unix)))]
+pub(crate) fn available_disk_bytes(_path: &Path) -> Result<u64, StoreError> {
+    Ok(u64::MAX)
 }

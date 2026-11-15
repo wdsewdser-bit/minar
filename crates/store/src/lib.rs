@@ -45,6 +45,8 @@ pub enum StoreError {
         expected: String,
         actual: String,
     },
+    #[error("unsupported migration version {version} present in database")]
+    UnsupportedMigrationVersion { version: i64 },
     #[error("insufficient disk space: available {available_bytes} bytes, required {required_bytes} bytes")]
     StorageFull {
         available_bytes: u64,
@@ -54,6 +56,8 @@ pub enum StoreError {
     InvalidArgument(String),
     #[error("store writer thread closed")]
     ChannelClosed,
+    #[error("store writer thread panicked: {0}")]
+    WriterPanicked(String),
     #[error("sqlite error: {0}")]
     Sqlite(#[from] rusqlite::Error),
     #[error("io error: {0}")]
@@ -71,7 +75,9 @@ impl StoreError {
             Self::StorageFull { .. } => RpcErrorCode::StorageFull,
             Self::InvalidArgument(_) => RpcErrorCode::InvalidParams,
             Self::MigrationChecksumMismatch { .. }
+            | Self::UnsupportedMigrationVersion { .. }
             | Self::ChannelClosed
+            | Self::WriterPanicked(_)
             | Self::Sqlite(_)
             | Self::Io(_)
             | Self::Json(_) => RpcErrorCode::InternalError,
