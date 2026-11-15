@@ -560,6 +560,62 @@ pub struct GrepResult {
     pub truncated: bool,
 }
 
+/// h.glob 选项 / Options for h.glob.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobOptions {
+    pub path: Option<String>,
+    pub max_files: Option<usize>,
+}
+
+/// h.glob 返回结果 / Output of h.glob.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct GlobResult {
+    pub files: Vec<String>,
+    pub total_files: usize,
+    pub truncated: bool,
+}
+
+/// 在工作区内按 glob 模式列举文件 / List workspace files matching a glob pattern.
+pub fn glob_workspace(
+    workspace_root: &Path,
+    pattern: &str,
+    opts: GlobOptions,
+) -> Result<GlobResult, ToolsError> {
+    let glob_pat = parse_glob_pattern(pattern)?;
+    let max_files = opts.max_files.unwrap_or(500).max(1);
+    let search_base = match &opts.path {
+        Some(p) => resolve_workspace_path(workspace_root, p)?,
+        None => resolve_workspace_path(workspace_root, ".")?,
+    };
+    if !search_base.abs.exists() {
+        return Err(ToolsError::NotFound {
+            path: search_base.display,
+        });
+    }
+    let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
+    let mut files = Vec::new();
+    collect_files(&root_canon, &search_base.abs, &mut files)?;
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut matched = Vec::new();
+    let mut truncated = false;
+    for (rel_display, _) in files {
+        if glob_matches(&glob_pat, &rel_display) {
+            if matched.len() >= max_files {
+                truncated = true;
+                break;
+            }
+            matched.push(rel_display);
+        }
+    }
+    let total_files = matched.len();
+    Ok(GlobResult {
+        files: matched,
+        total_files,
+        truncated,
+    })
+}
+
 /// 在工作区内按正则与 glob 过滤搜索文本行 / Search workspace files with regex and optional glob.
 pub fn grep_workspace(
     workspace_root: &Path,

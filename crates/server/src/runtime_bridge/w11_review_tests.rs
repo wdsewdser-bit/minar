@@ -638,3 +638,146 @@ async fn turn_cancel_kills_bash_process_tree_and_prevents_later_write() {
     tokio::time::sleep(Duration::from_millis(4200)).await;
     assert!(!root.join("late.txt").exists());
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("note.txt"), "SPEC_W12_CONTENT\n").unwrap();
+
+    // 1. Missing rationale under ultra_saver -> MISSING_RATIONALE
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ToolCall {
+        call_id: CallId::new("rc-bad-rat"),
+        name: "run_code".into(),
+        input: json!({
+            "code": "return (await h.read('note.txt')).content;"
+        }),
+    }]);
+    // 2. Valid rationale -> reads real file via h.read
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ToolCall {
+        call_id: CallId::new("rc-good"),
+        name: "run_code".into(),
+        input: json!({
+            "code": "return (await h.read('note.txt')).content;",
+            "rationale": "Read note.txt via run_code h.read to verify real content"
+        }),
+    }]);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
+        text: "done-us".into(),
+    }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "w12-us-1",
+                json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    let finalized = f.finalized(&sid).await;
+    assert_eq!(finalized["text"], "done-us");
+
+    let reqs = f.model.requests.lock().unwrap().clone();
+    assert!(!reqs.is_empty());
+    for req in &reqs {
+        assert_eq!(req.tools_schema["mode"], "compact_2");
+        let tools = req.tools_schema["tools"].as_array().unwrap();
+        assert_eq!(tools.len(), 2);
+        assert_eq!(tools[0]["name"], "run_code");
+        assert_eq!(tools[1]["name"], "effort");
+    }
+    let req_str = serde_json::to_string(&reqs).unwrap();
+    assert!(req_str.contains("MISSING_RATIONALE"));
+    assert!(req_str.contains("SPEC_W12_CONTENT"));
+
+    // 3. Disable enable_rationale -> run_code without rationale succeeds
+    let runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root,
+        f.service.store.clone(),
+        Arc::new(Mutex::new({
+            let mut feat = HarnessFeatures::ultra_saver();
+            feat.enable_rationale = false;
+            feat
+        })),
+        Arc::new(Mutex::new("default".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    let res = runner
+        .execute(
+            CallId::new("rc-norat"),
+            "run_code".into(),
+            json!({"code": "return 7 * 6;"}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error, "expected ok without rationale, got: {}", res.output);
+    let parsed: Value = serde_json::from_str(&res.output).unwrap();
+    assert_eq!(parsed["value"], 42);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w12_run_code_permission_denied_and_cancel() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let runner = SessionToolRunner::new(
+        sid,
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+        Arc::new(Mutex::new("deny_unapproved".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let res_denied = runner
+        .execute(
+            CallId::new("rc-deny"),
+            "run_code".into(),
+            json!({
+                "code": "await h.write('blocked.txt', 'no'); return 'ok';",
+                "rationale": "Attempt unapproved write inside run_code under deny_unapproved policy"
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(res_denied.is_error);
+    assert!(
+        res_denied.output.contains("PERMISSION_DENIED"),
+        "expected PERMISSION_DENIED, got: {}",
+        res_denied.output
+    );
+    assert!(!root.join("blocked.txt").exists());
+
+    // Cancellation during active run_code terminates cleanly
+    let cancel = CancellationToken::new();
+    let cancel_trigger = cancel.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(80)).await;
+        cancel_trigger.cancel();
+    });
+    let res_cancel = runner
+        .execute(
+            CallId::new("rc-cancel"),
+            "run_code".into(),
+            json!({
+                "code": "await new Promise(() => {});",
+                "rationale": "Verify cancellation aborts active run_code and kills node runner"
+            }),
+            cancel,
+        )
+        .await;
+    assert!(res_cancel.is_error);
+    assert!(
+        res_cancel.output.contains("CANCELLED"),
+        "expected CANCELLED, got: {}",
+        res_cancel.output
+    );
+}

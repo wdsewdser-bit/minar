@@ -1065,16 +1065,16 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     std::fs::write(&sample_file, "line1-alpha\nline2-beta\n").unwrap();
     let ws_str = ws_dir.path().to_string_lossy().to_string();
 
-    // 1. ultra_saver：rationale 正反 + 真实 read + permission + write + preflight + run_code 拒绝 + 活块退役
+    // 1. ultra_saver：rationale 正反 + 真实 run_code(h.read) + permission + run_code(h.write) + preflight + 活块退役
     let (mut ws, sid) = init_and_sub(&harness, &token, "inst-tools-us", &ws_str, "ultra_saver").await;
 
-    // Step 1a: read without rationale -> MISSING_RATIONALE
+    // Step 1a: run_code without rationale -> MISSING_RATIONALE
     harness.provider.push_events_script(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_bad_rat"),
-                name: "read".to_owned(),
-                input: json!({"path": "hello.txt"}),
+                name: "run_code".to_owned(),
+                input: json!({"code": "return (await h.read('hello.txt')).content;"}),
             },
             ModelEvent::Finished {
                 finish_reason: "tool_calls".to_owned(),
@@ -1083,7 +1083,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    // Step 1b: read with valid rationale (>=15 non-ws chars) -> real file read
+    // Step 1b: run_code with valid rationale (>=15 non-ws chars) -> real file read via h.read
     harness.provider.push_events_script(
         vec![
             ModelEvent::TextDelta {
@@ -1091,10 +1091,10 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
             },
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_good_read"),
-                name: "read".to_owned(),
+                name: "run_code".to_owned(),
                 input: json!({
-                    "path": "hello.txt",
-                    "rationale": "Read workspace hello.txt to verify its contents directly"
+                    "code": "const r = await h.read('hello.txt'); return r.content;",
+                    "rationale": "Read workspace hello.txt via run_code h.read to verify contents"
                 }),
             },
             ModelEvent::Finished {
@@ -1104,16 +1104,15 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    // Step 1c: write with valid rationale -> triggers permission + preflight
+    // Step 1c: run_code calling h.write with valid rationale -> triggers permission + preflight
     harness.provider.push_events_script(
         vec![
             ModelEvent::ToolCall {
                 call_id: CallId::new("c_write"),
-                name: "write".to_owned(),
+                name: "run_code".to_owned(),
                 input: json!({
-                    "path": "created.txt",
-                    "content": "written-by-gateway\n",
-                    "rationale": "Create created.txt inside workspace via ToolGateway"
+                    "code": "return await h.write('created.txt', 'written-by-gateway\\n');",
+                    "rationale": "Create created.txt inside workspace via run_code h.write"
                 }),
             },
             ModelEvent::Finished {
@@ -1181,9 +1180,9 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     assert!(tool_req_str.contains("line1-alpha"), "expected real file content");
     for request in reqs.iter().filter(|r| r.run_id.as_str() != "prefetch") {
         let tools = request.tools_schema["tools"].as_array().unwrap();
-        assert!(tools.iter().any(|t| t["name"] == "read"));
-        assert!(tools.iter().any(|t| t["name"] == "write"));
-        assert!(!tools.iter().any(|t| t["name"] == "run_code"));
+        assert!(tools.iter().any(|t| t["name"] == "run_code"));
+        assert!(tools.iter().any(|t| t["name"] == "effort"));
+        assert!(!tools.iter().any(|t| t["name"] == "read"));
     }
 
     // Item 8: post-turn resume after finalized gseq must NOT replay stale live blocks

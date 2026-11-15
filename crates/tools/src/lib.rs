@@ -8,6 +8,7 @@ pub mod gateway;
 pub mod jobs;
 pub mod journal;
 pub mod preflight;
+pub mod run_code;
 pub mod windows_process;
 
 use harness_store::StoreError;
@@ -16,9 +17,14 @@ use serde_json::Value;
 use thiserror::Error;
 
 pub use files::{
-    atomic_remove_file, atomic_write_bytes, compute_blake3, grep_workspace, read_file,
-    resolve_workspace_path, EditHunk, GrepContextLine, GrepMatch, GrepOptions, GrepResult,
-    OutlineEntry, ReadOptions, ReadResult, WorkspacePath, WriteOptions,
+    atomic_remove_file, atomic_write_bytes, compute_blake3, glob_workspace, grep_workspace,
+    read_file, resolve_workspace_path, EditHunk, GlobOptions, GlobResult, GrepContextLine,
+    GrepMatch, GrepOptions, GrepResult, OutlineEntry, ReadOptions, ReadResult, WorkspacePath,
+    WriteOptions,
+};
+pub use run_code::{
+    NoopRunCodeHost, RunCodeConfig, RunCodeErrorInfo, RunCodeExecOutcome, RunCodeHost,
+    RunCodeRunner,
 };
 pub use gateway::{
     BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway,
@@ -84,6 +90,18 @@ pub enum ToolsError {
     /// 同名守护进程已在运行 / Managed daemon with same id is already running.
     #[error("daemon already running: {id}")]
     DaemonAlreadyRunning { id: String },
+    /// 权限门禁拒绝 / Permission gate denied the operation.
+    #[error("permission denied: {0}")]
+    PermissionDenied(String),
+    /// 操作被取消 / Operation cancelled by caller.
+    #[error("cancelled: {0}")]
+    Cancelled(String),
+    /// 能力未就绪或不支持 / Requested capability is unsupported.
+    #[error("capability unsupported: {0}")]
+    CapabilityUnsupported(String),
+    /// run_code 执行器错误 / run_code runner error.
+    #[error("{code}: {message}")]
+    RunCode { code: String, message: String },
 }
 
 impl ToolsError {

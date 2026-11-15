@@ -31,7 +31,10 @@ use harness_runtime::{
     TierRouter, TierRouterConfig,
 };
 use harness_store::{IdempotentCommand, Store};
-use harness_tools::{BatchOptions, PreflightStatus, ToolGateway};
+use harness_tools::{
+    BatchOptions, CancelToken, PreflightStatus, RunCodeConfig, RunCodeHost, RunCodeRunner,
+    ToolGateway, ToolsError,
+};
 use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
     features::FeaturePreset,
@@ -297,15 +300,20 @@ impl RuntimeBackend for ProviderRegistry {
                     auth::now_ms(),
                 );
             }
-            // W12 JS executor is unavailable. Publish only the W11 executable surface.
-            request.tools_schema = harness_types::features::tool_surface(
-                harness_types::features::ToolSurfaceMode::ClassicTools);
-            if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
-                tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "effort" || is_supported_gateway_tool(n)));
-                // effort 用自身的 reason 字段，执行端拒绝未知键，不注入 rationale。
-                // effort carries its own `reason`; its parser rejects unknown keys, so skip rationale.
-                for tool in tools.iter_mut().filter(|t| t["name"].as_str() != Some("effort")) {
-                    tool["parameters"]["properties"]["rationale"] = json!({"type": "string", "description": "Explain the judgment and next step (at least 15 non-whitespace characters when rationale is enabled)."});
+            // W12: compact_2 (ultra_saver) exposes run_code + effort per SPEC 5.1;
+            // classic_tools filters out unwired classic tools (subagent/history) and injects rationale.
+            if request.tools_schema["mode"].as_str() == Some("classic_tools") {
+                if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+                    tools.retain(|t| {
+                        t["name"]
+                            .as_str()
+                            .is_some_and(|n| n == "effort" || is_supported_gateway_tool(n))
+                    });
+                    // effort 用自身的 reason 字段，执行端拒绝未知键，不注入 rationale。
+                    // effort carries its own `reason`; its parser rejects unknown keys, so skip rationale.
+                    for tool in tools.iter_mut().filter(|t| t["name"].as_str() != Some("effort")) {
+                        tool["parameters"]["properties"]["rationale"] = json!({"type": "string", "description": "Explain the judgment and next step (at least 15 non-whitespace characters when rationale is enabled)."});
+                    }
                 }
             }
             let wire = provider.prepare(request)?;
@@ -625,6 +633,7 @@ pub struct SessionToolRunner {
     dispatcher: Dispatcher,
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
+    run_code_runner: Arc<Mutex<RunCodeRunner>>,
 }
 
 impl SessionToolRunner {
@@ -652,6 +661,7 @@ impl SessionToolRunner {
             dispatcher,
             permissions,
             gateway: Arc::new(Mutex::new(gateway)),
+            run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
         }
     }
 }
@@ -663,6 +673,8 @@ fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.read"
             | "grep"
             | "h.grep"
+            | "glob"
+            | "h.glob"
             | "edit"
             | "h.edit"
             | "write"
@@ -700,9 +712,102 @@ fn is_file_write_tool(name: &str) -> bool {
 
 fn tool_effect_class(name: &str) -> &'static str {
     match name {
-        "read" | "h.read" | "grep" | "h.grep" | "daemon_logs" | "h.daemon_logs" => "read",
+        "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
+        | "h.daemon_logs" => "read",
         "edit" | "h.edit" | "write" | "h.write" => "mutate",
         _ => "exec",
+    }
+}
+
+fn canonical_permission_action(name: &str) -> &str {
+    name.strip_prefix("h.").unwrap_or(name)
+}
+
+struct SessionRunCodeHost {
+    session_id: String,
+    call_id: String,
+    policy: String,
+    permissions: Arc<PermissionManager>,
+    gateway: Arc<Mutex<ToolGateway>>,
+    tokio_handle: tokio::runtime::Handle,
+    async_cancel: CancellationToken,
+    tracked_op_succeeded: bool,
+}
+
+impl RunCodeHost for SessionRunCodeHost {
+    fn call_tool(
+        &mut self,
+        tool: &str,
+        args: Value,
+        cancel: Option<CancelToken>,
+    ) -> std::result::Result<Value, ToolsError> {
+        if !is_supported_gateway_tool(tool) {
+            return Err(ToolsError::CapabilityUnsupported(format!(
+                "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"
+            )));
+        }
+
+        if is_mutating_tool(tool) {
+            let action = canonical_permission_action(tool);
+            let always = self.permissions.has_always_rule(&self.session_id, tool)
+                || self.permissions.has_always_rule(&self.session_id, action);
+            if self.policy != "auto_approve" && !always {
+                if self.policy == "deny_unapproved" {
+                    return Err(ToolsError::PermissionDenied(format!(
+                        "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
+                        self.policy
+                    )));
+                }
+
+                let resources = args
+                    .get("path")
+                    .or_else(|| args.get("cmd"))
+                    .cloned()
+                    .map(|v| json!([v]))
+                    .unwrap_or_else(|| json!([]));
+                let (perm_id, rx, deadline) = self
+                    .permissions
+                    .request_permission(&self.session_id, &self.call_id, tool, resources)
+                    .map_err(|_| {
+                        ToolsError::PermissionDenied(
+                            "PERMISSION_DENIED: failed to open permission request".to_owned(),
+                        )
+                    })?;
+
+                let permissions = Arc::clone(&self.permissions);
+                let async_cancel = self.async_cancel.clone();
+                let decision = self.tokio_handle.block_on(async move {
+                    tokio::select! {
+                        _ = async_cancel.cancelled() => {
+                            permissions.resolve_timeout(&perm_id);
+                            Err(ToolsError::Cancelled(
+                                "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
+                            ))
+                        }
+                        _ = tokio::time::sleep_until(deadline) => {
+                            permissions.resolve_timeout(&perm_id);
+                            Ok(PermissionDecisionKind::Reject)
+                        }
+                        res = rx => Ok(res.unwrap_or(PermissionDecisionKind::Reject)),
+                    }
+                })?;
+
+                if decision == PermissionDecisionKind::Reject {
+                    return Err(ToolsError::PermissionDenied(format!(
+                        "PERMISSION_DENIED: '{tool}' was not approved"
+                    )));
+                }
+            }
+        }
+
+        let val = {
+            let mut gw = self.gateway.lock().expect("gateway");
+            gw.call_tool_with_cancel(tool, args, cancel)?
+        };
+        if is_mutating_tool(tool) {
+            self.tracked_op_succeeded = true;
+        }
+        Ok(val)
     }
 }
 
@@ -729,6 +834,7 @@ impl ToolRunner for SessionToolRunner {
         let dispatcher = self.dispatcher.clone();
         let permissions = Arc::clone(&self.permissions);
         let gateway = Arc::clone(&self.gateway);
+        let run_code_runner = Arc::clone(&self.run_code_runner);
 
         Box::pin(async move {
             let features = features_lock.lock().expect("features").clone();
@@ -785,8 +891,240 @@ impl ToolRunner for SessionToolRunner {
                 };
             }
 
-            // 2. 未装配的工具（如 W12 run_code 或未知工具）必须明确拒绝，绝不伪造成功
-            // 2. Unwired tools (e.g. W12 run_code or unknown tools) must fail explicitly.
+            // 2. W12 常驻 Node run_code 执行器（独立 vm.createContext + h.* 回调网关与权限门禁）
+            if name == "run_code" {
+                let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned) else {
+                    let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
+                    append_observed_event(
+                        &dispatcher,
+                        &session_id,
+                        "tool.state",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "state": "failed",
+                            "name": name,
+                            "error": msg,
+                            "effect_class": effect_class,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                    return ToolExecResult {
+                        output: msg,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                    };
+                };
+                let squash_transaction = input
+                    .get("squash_transaction")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+                let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
+
+                let tool_cancel = CancelToken::new();
+                if cancel.is_cancelled() {
+                    tool_cancel.cancel();
+                }
+                let worker_cancel = tool_cancel.clone();
+                let tokio_handle = tokio::runtime::Handle::current();
+                let async_cancel = cancel.clone();
+                let call_id_str = call_id.as_str().to_owned();
+                let session_id_clone = session_id.clone();
+                let gateway_clone = Arc::clone(&gateway);
+                let permissions_clone = Arc::clone(&permissions);
+
+                let mut worker = tokio::task::spawn_blocking(move || {
+                    {
+                        let mut gw = gateway_clone.lock().expect("gateway");
+                        gw.set_features(features);
+                        let mut b_opts = BatchOptions::with_two_tier();
+                        b_opts.squash_transaction = squash_transaction;
+                        gw.begin_batch(b_opts)?;
+                    }
+                    let mut host = SessionRunCodeHost {
+                        session_id: session_id_clone,
+                        call_id: call_id_str.clone(),
+                        policy,
+                        permissions: permissions_clone,
+                        gateway: Arc::clone(&gateway_clone),
+                        tokio_handle,
+                        async_cancel,
+                        tracked_op_succeeded: false,
+                    };
+                    let exec_res = {
+                        let mut runner = run_code_runner.lock().expect("run_code_runner");
+                        runner.exec(&call_id_str, &code, timeout_ms, Some(worker_cancel), &mut host)
+                    };
+                    let batch_res = {
+                        let mut gw = gateway_clone.lock().expect("gateway");
+                        gw.commit_batch()
+                    };
+                    let report = match batch_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            let mut gw = gateway_clone.lock().expect("gateway");
+                            let _ = gw.rollback_batch();
+                            return Err(e);
+                        }
+                    };
+                    exec_res.map(|outcome| (outcome, report, host.tracked_op_succeeded))
+                });
+
+                let joined = tokio::select! {
+                    res = &mut worker => res,
+                    _ = cancel.cancelled() => {
+                        tool_cancel.cancel();
+                        worker.await
+                    }
+                };
+                let exec_res = joined.unwrap_or_else(|e| {
+                    Err(ToolsError::Io(std::io::Error::other(e.to_string())))
+                });
+
+                return match exec_res {
+                    Ok((outcome, report, tracked_op_succeeded)) => {
+                        let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
+                        if let Some(pf) = &report.preflight {
+                            let t2 = match pf.status {
+                                PreflightStatus::Passed => "passed",
+                                PreflightStatus::Failed => "failed",
+                                PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
+                            };
+                            append_observed_event(
+                                &dispatcher,
+                                &session_id,
+                                "preflight.checked",
+                                None,
+                                json!({
+                                    "call_id": call_id.as_str(),
+                                    "workspace_id": workspace_id,
+                                    "tier1_syntax_passed": pf.status == PreflightStatus::Passed,
+                                    "tier2_compile_status": t2,
+                                    "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
+                                    "duration_ms": pf.elapsed_ms,
+                                }),
+                                None,
+                                auth::now_ms(),
+                            );
+                        }
+                        if outcome.ok {
+                            let mut out_obj = serde_json::Map::new();
+                            out_obj.insert("ok".to_owned(), Value::Bool(true));
+                            out_obj.insert("value".to_owned(), outcome.value);
+                            if !outcome.logs.is_empty() {
+                                out_obj.insert("logs".to_owned(), json!(outcome.logs));
+                            }
+                            if !report.changes.is_empty() {
+                                out_obj.insert("applied_changes".to_owned(), json!(report.changes));
+                            }
+                            if let Some(pf) = &report.preflight {
+                                out_obj.insert("preflight".to_owned(), json!(pf));
+                            }
+                            if let Some(rej) = report.rejection_code {
+                                if rej == harness_types::RejectionCode::PreflightFailedNoSquash {
+                                    out_obj.insert("rejection_code".to_owned(), json!(rej.code_name()));
+                                }
+                            }
+                            let out_str = serde_json::to_string(&Value::Object(out_obj))
+                                .unwrap_or_else(|_| "{}".to_owned());
+                            append_observed_event(
+                                &dispatcher,
+                                &session_id,
+                                "tool.state",
+                                None,
+                                json!({
+                                    "call_id": call_id.as_str(),
+                                    "state": "completed",
+                                    "name": name,
+                                    "effect_class": effect_class,
+                                }),
+                                None,
+                                auth::now_ms(),
+                            );
+                            ToolExecResult {
+                                output: out_str,
+                                is_error: false,
+                                applied_file_changes: report.changes.len(),
+                                squash_requested: squash_transaction && report.squash_allowed,
+                                tracked_op_succeeded,
+                                preflight_status: pf_status,
+                                slump_signal: None,
+                            }
+                        } else {
+                            let err = outcome.error.unwrap_or(harness_tools::RunCodeErrorInfo {
+                                code: "EXEC_ERROR".to_owned(),
+                                message: "run_code execution failed".to_owned(),
+                                stack: None,
+                                detail: None,
+                            });
+                            let msg = format!("{}: {}", err.code, err.message);
+                            append_observed_event(
+                                &dispatcher,
+                                &session_id,
+                                "tool.state",
+                                None,
+                                json!({
+                                    "call_id": call_id.as_str(),
+                                    "state": "failed",
+                                    "name": name,
+                                    "error": msg,
+                                    "effect_class": effect_class,
+                                }),
+                                None,
+                                auth::now_ms(),
+                            );
+                            ToolExecResult {
+                                output: msg,
+                                is_error: true,
+                                applied_file_changes: report.changes.len(),
+                                squash_requested: false,
+                                tracked_op_succeeded: false,
+                                preflight_status: pf_status,
+                                slump_signal: None,
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        let code_prefix = err
+                            .rejection_code()
+                            .map(|c| format!("{}: ", c.code_name()))
+                            .unwrap_or_default();
+                        let msg = format!("{code_prefix}{err}");
+                        append_observed_event(
+                            &dispatcher,
+                            &session_id,
+                            "tool.state",
+                            None,
+                            json!({
+                                "call_id": call_id.as_str(),
+                                "state": "failed",
+                                "name": name,
+                                "error": msg,
+                                "effect_class": effect_class,
+                            }),
+                            None,
+                            auth::now_ms(),
+                        );
+                        ToolExecResult {
+                            output: msg,
+                            is_error: true,
+                            applied_file_changes: 0,
+                            squash_requested: false,
+                            tracked_op_succeeded: false,
+                            preflight_status: None,
+                            slump_signal: None,
+                        }
+                    }
+                };
+            }
+
+            // 3. 未装配的未知工具必须明确拒绝，绝不伪造成功
+            // 3. Unwired or unknown tools must fail explicitly.
             if !is_supported_gateway_tool(&name) {
                 let msg = format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not wired in W11");
                 append_observed_event(

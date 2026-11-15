@@ -16,8 +16,9 @@ use crate::daemon::{
 };
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
-    atomic_write_bytes_cas, grep_workspace, prepare_edit, prepare_write, read_file, EditHunk,
-    GrepOptions, GrepResult, ReadOptions, ReadResult, WriteOptions,
+    atomic_write_bytes_cas, glob_workspace, grep_workspace, prepare_edit, prepare_write,
+    read_file, EditHunk, GlobOptions, GlobResult, GrepOptions, GrepResult, ReadOptions, ReadResult,
+    WriteOptions,
 };
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
@@ -304,6 +305,11 @@ impl ToolGateway {
     /// h.grep: search workspace files with regex, optional path/glob filter, and context lines.
     pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
         grep_workspace(&self.workspace_root, pattern, opts)
+    }
+
+    /// h.glob：工作区文件 glob 搜索 / h.glob: list workspace files matching a glob pattern.
+    pub fn glob(&self, pattern: &str, opts: GlobOptions) -> Result<GlobResult, ToolsError> {
+        glob_workspace(&self.workspace_root, pattern, opts)
     }
 
     /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> CAS 写盘 -> 标内存 Applied -> 持久化）与乐观并发校验。
@@ -735,6 +741,25 @@ impl ToolGateway {
                         glob: a.glob,
                         context_lines: a.context_lines,
                         max_matches: a.max_matches,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "glob" | "h.glob" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    pattern: String,
+                    #[serde(default)]
+                    path: Option<String>,
+                    #[serde(default)]
+                    max_files: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.glob(
+                    &a.pattern,
+                    GlobOptions {
+                        path: a.path,
+                        max_files: a.max_files,
                     },
                 )?;
                 Ok(serde_json::to_value(res)?)
