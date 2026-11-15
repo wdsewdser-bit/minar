@@ -1,4 +1,4 @@
-//! 同步切点与数据库尾读：不会因广播滞后丢事件 / Barrier snapshots and durable tailing avoid broadcast loss.
+//! 固定切点、按订阅分页及有界补发 / Fixed cuts, subscription-filtered pages and bounded replay.
 use crate::{
     auth::{random_secret, Device},
     Error, Result,
@@ -8,10 +8,15 @@ use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::{
-    collections::{BTreeMap, BTreeSet},
+    collections::{BTreeMap, BTreeSet, VecDeque},
     sync::{Arc, Mutex},
 };
 
+pub const PAGE_ROWS: usize = 32;
+pub const PAGE_BYTES: usize = 256 * 1024;
+pub const BATCH_BYTES: usize = 512 * 1024;
+const ROW_BYTES: usize = 192 * 1024;
+const LIVE_HANDLES: usize = 4096;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cursor {
     pub subscription_key: String,
@@ -33,24 +38,37 @@ pub struct LiveBlock {
     pub rev: String,
     pub text: String,
 }
-#[derive(Clone)]
-struct Event {
-    gseq: u64,
-    stream: String,
-    kind: String,
-    data: Value,
-    wire: Value,
-}
 struct State {
-    live: BTreeMap<String, LiveBlock>,
-    finalized: BTreeSet<String>,
-    observed: u64,
+    live: BTreeMap<String, Arc<LiveBlock>>,
 }
 #[derive(Clone)]
 pub struct Dispatcher {
     store: Store,
     state: Arc<Mutex<State>>,
     pub log_epoch: String,
+}
+/// 实际解码/读取计数与峰值预算，用于有界性回归 / Actual decode/read counts and peak budgets for boundedness regression.
+#[derive(Default, Debug)]
+pub struct ReplayMetrics {
+    pub rows_read: u64,
+    pub decoded_bytes: u64,
+    pub peak_page_bytes: usize,
+    pub peak_batch_bytes: usize,
+}
+#[derive(Clone, Copy, PartialEq)]
+enum Mode {
+    Baseline,
+    Resume,
+    Tail,
+}
+struct Pending {
+    cut: u64,
+    after: u64,
+    mode: Mode,
+    events_done: bool,
+    live: VecDeque<Arc<LiveBlock>>,
+    part: u64,
+    empty_baseline: bool,
 }
 pub struct Subscription {
     sessions: BTreeSet<String>,
@@ -59,6 +77,8 @@ pub struct Subscription {
     pub key: String,
     pub through: u64,
     revs: BTreeMap<String, String>,
+    pending: Option<Pending>,
+    pub metrics: ReplayMetrics,
 }
 pub struct Replay {
     pub acceptance: Value,
@@ -68,6 +88,9 @@ pub struct Replay {
 fn notify(method: &str, params: Value) -> Value {
     json!({"jsonrpc":"2.0","method":method,"params":params})
 }
+fn budget() -> Error {
+    Error::rpc(-32008, "BUDGET_EXHAUSTED")
+}
 pub fn decimal(s: &str) -> Result<u64> {
     if s.is_empty() || !s.bytes().all(|b| b.is_ascii_digit()) || (s.len() > 1 && s.starts_with('0'))
     {
@@ -76,15 +99,11 @@ pub fn decimal(s: &str) -> Result<u64> {
     s.parse().map_err(|_| Error::invalid())
 }
 impl Subscription {
-    fn sees(&self, event: &Event) -> bool {
-        (if event.stream == "global" {
-            self.global
-        } else {
-            self.sessions.contains(&event.stream)
-        }) && (event.kind != "device.changed" || self.manage)
-    }
     fn sees_live(&self, b: &LiveBlock) -> bool {
         self.sessions.contains(&b.session_id)
+    }
+    pub fn replay_pending(&self) -> bool {
+        self.pending.is_some()
     }
 }
 impl Dispatcher {
@@ -106,19 +125,20 @@ impl Dispatcher {
             store,
             state: Arc::new(Mutex::new(State {
                 live: BTreeMap::new(),
-                finalized: BTreeSet::new(),
-                observed: 0,
             })),
             log_epoch,
         })
     }
-    /// 活块和持久完成提交必须走同一闸门 / Live changes and durable finalization share this gate.
+    /// 活块和持久完成提交使用同一闸门 / Live updates and durable finalization use the same gate.
     pub fn set_live(&self, block: LiveBlock) -> Result<()> {
         if block.message_id.is_empty()
             || block.session_id.is_empty()
             || block.session_id == "global"
         {
             return Err(Error::invalid());
+        }
+        if serde_json::to_vec(&block)?.len() > ROW_BYTES {
+            return Err(budget());
         }
         let rev = decimal(&block.rev)?;
         let mut state = self.state.lock().expect("dispatcher");
@@ -127,46 +147,58 @@ impl Dispatcher {
                 return Err(Error::invalid());
             }
         }
-        // 已完成块不可复活 / A durably finalized block cannot be resurrected.
-        let (h, _, events) = self.capture(state.observed)?;
-        Self::retire(&mut state, h, &events);
-        if state.finalized.contains(&block.message_id) {
+        // 只查询完成存在性，不物化历史载荷或永久积累完成 ID / Query only finalization existence, without payload history or a permanent ID cache.
+        let id = block.message_id.clone();
+        let stream = block.session_id.clone();
+        let finalized:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2)",(stream,id),|r|r.get(0))?))?;
+        if finalized {
             return Err(Error::invalid());
         }
-        state.live.insert(block.message_id.clone(), block);
+        state.live.insert(block.message_id.clone(), Arc::new(block));
         Ok(())
     }
     pub fn commit<T>(&self, operation: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let mut state = self.state.lock().expect("dispatcher");
         let result = operation(&self.store)?;
-        let (h, _, events) = self.capture(state.observed)?;
-        Self::retire(&mut state, h, &events);
+        self.cut(&mut state)?;
         Ok(result)
     }
-    fn retire(state: &mut State, h: u64, events: &[Event]) {
-        for e in events {
-            if e.kind == "message.finalized" {
-                if let Some(id) = e.data.get("message_id").and_then(Value::as_str) {
-                    state.live.remove(id);
-                    state.finalized.insert(id.to_owned());
-                }
-            }
-        }
-        state.observed = h;
-    }
-    fn capture(&self, after: u64) -> Result<(u64, u64, Vec<Event>)> {
-        // 单写线程上的读事务是切点 H；外部 Store 写入也被排序 / Store-writer transaction orders even external commits at H.
-        Ok(self.store.write_with(move |tx,_| {
+    fn cut(&self, state: &mut State) -> Result<(u64, u64)> {
+        let active: Vec<_> = state
+            .live
+            .values()
+            .map(|b| (b.session_id.clone(), b.message_id.clone()))
+            .collect();
+        // H 与退役存在性判断在同一单写事务；只返回 bool/ID，无历史 JSON / H and retirement share a writer transaction; return only bool/IDs, never history JSON.
+        let (h,floor,retired)=self.store.write_with(move |tx,_| {
             let h:u64=tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",[],|r|r.get(0))?;
             let floor:u64=tx.query_row("SELECT COALESCE(MIN(gseq),?1) FROM event",[h+1],|r|r.get(0))?;
-            let mut q=tx.prepare("SELECT gseq,event_id,stream_id,seq,type,event_version,at_ms,operation_id,run_id,payload_json FROM event WHERE gseq>?1 ORDER BY gseq")?;
-            let mut rows=q.query([after])?;let mut out=Vec::new();
-            while let Some(r)=rows.next()? {
-                let gseq:u64=r.get(0)?;let stream:String=r.get(2)?;let seq:u64=r.get(3)?;let kind:String=r.get(4)?;let data:Value=serde_json::from_str(&r.get::<_,String>(9)?)?;
-                let wire=json!({"event_id":r.get::<_,String>(1)?,"stream_id":stream,"seq":seq.to_string(),"gseq":gseq.to_string(),"type":kind,"event_version":r.get::<_,u32>(5)?,"at_ms":r.get::<_,i64>(6)?,"operation_id":r.get::<_,Option<String>>(7)?,"run_id":r.get::<_,Option<String>>(8)?,"data":data});
-                out.push(Event{gseq,stream,kind,data,wire});
-            }Ok((h,floor,out))
-        })?)
+            let mut retired=Vec::new();
+            let mut q=tx.prepare("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
+            for (stream,id) in active {if q.query_row((&stream,h,&id),|r|r.get::<_,bool>(0))? {retired.push(id);}}
+            Ok((h,floor,retired))
+        })?;
+        for id in retired {
+            state.live.remove(&id);
+        }
+        Ok((h, floor))
+    }
+    fn freeze_live(
+        state: &State,
+        subscription: &Subscription,
+        changed: bool,
+    ) -> Result<VecDeque<Arc<LiveBlock>>> {
+        let mut out = VecDeque::new();
+        for b in state.live.values().filter(|b| subscription.sees_live(b)) {
+            if changed && subscription.revs.get(&b.message_id) == Some(&b.rev) {
+                continue;
+            }
+            if out.len() == LIVE_HANDLES {
+                return Err(budget());
+            }
+            out.push_back(Arc::clone(b));
+        }
+        Ok(out)
     }
     pub fn begin(&self, device: &Device, request: Subscribe) -> Result<Replay> {
         device.require(DeviceScope::Read)?;
@@ -198,16 +230,18 @@ impl Dispatcher {
             key: key.clone(),
             through: 0,
             revs: BTreeMap::new(),
+            pending: None,
+            metrics: ReplayMetrics::default(),
         };
         let mut state = self.state.lock().expect("dispatcher");
-        let (h, floor, events) = self.capture(0)?;
-        Self::retire(&mut state, h, &events);
-        let start = match request.mode.as_str() {
+        let (h, floor) = self.cut(&mut state)?;
+        // 先验证切点/游标，验证通过前不读取任何事件正文 / Validate cut/cursor before reading any event bodies.
+        let (mode, after) = match request.mode.as_str() {
             "baseline" => {
                 if request.cursor.is_some() {
                     return Err(Error::invalid());
                 }
-                None
+                (Mode::Baseline, 0)
             }
             "resume" => {
                 let c = request.cursor.ok_or_else(Error::invalid)?;
@@ -221,85 +255,175 @@ impl Dispatcher {
                 if n < floor.saturating_sub(1) {
                     return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
                 }
-                Some(n)
+                (Mode::Resume, n)
             }
             _ => return Err(Error::invalid()),
         };
-        let mut notifications = Vec::new();
-        if let Some(n) = start {
-            for e in &events {
-                if e.gseq > n && subscription.sees(e) {
-                    notifications.push(notify("event", e.wire.clone()));
-                }
-            }
-        } else {
-            // 基线包含已提交时间线投影，客户端整体替换而非逐事件重放 / Baseline replaces committed timeline projection, not incremental application.
-            let timeline: Vec<_> = events
-                .iter()
-                .filter(|e| subscription.sees(e))
-                .map(|e| e.wire.clone())
-                .collect();
-            let live: Vec<_> = state
-                .live
-                .values()
-                .filter(|b| subscription.sees_live(b))
-                .cloned()
-                .collect();
-            notifications.push(notify("subscription.snapshot",json!({"subscription_key":key,"cut_gseq":h.to_string(),"timeline":timeline,"live_blocks":live})));
-        }
-        for b in state.live.values() {
-            if !subscription.sees_live(b) {
-                continue;
-            }
-            subscription
-                .revs
-                .insert(b.message_id.clone(), b.rev.clone());
-            if start.is_some() {
-                notifications.push(notify("stream.snapshot", serde_json::to_value(b)?));
-            }
-        }
-        notifications.push(notify(
-            "subscription.synced",
-            json!({"subscription_key":key,"gseq":h.to_string(),"log_epoch":self.log_epoch}),
-        ));
-        subscription.through = h;
+        subscription.through = after;
+        let live = Self::freeze_live(&state, &subscription, false)?;
+        subscription.pending = Some(Pending {
+            cut: h,
+            after,
+            mode,
+            events_done: after == h,
+            live,
+            part: 0,
+            empty_baseline: mode == Mode::Baseline,
+        });
+        drop(state);
+        let notifications = self.advance(&mut subscription)?;
         Ok(Replay {
             acceptance: json!({"subscription_key":key,"mode":request.mode,"cut_gseq":h.to_string()}),
             notifications,
             subscription,
         })
     }
-    pub fn poll(&self, subscription: &mut Subscription) -> Result<Vec<Value>> {
-        let mut state = self.state.lock().expect("dispatcher");
-        let (h, floor, events) = self.capture(subscription.through.min(state.observed))?;
-        Self::retire(&mut state, h, &events);
-        if subscription.through < floor.saturating_sub(1) {
+    fn page(&self, sub: &mut Subscription, pending: &mut Pending) -> Result<Vec<Value>> {
+        if pending.events_done {
+            return Ok(Vec::new());
+        }
+        let mut streams: Vec<_> = sub.sessions.iter().cloned().collect();
+        if sub.global {
+            streams.push("global".into());
+        }
+        if streams.is_empty() {
+            pending.events_done = true;
+            pending.after = pending.cut;
+            return Ok(Vec::new());
+        }
+        let streams = serde_json::to_string(&streams)?;
+        let after = pending.after;
+        let h = pending.cut;
+        let manage = sub.manage;
+        let (events,last,done,read,decoded,floor)=self.store.read_with(move |c| {
+            let floor:u64=c.query_row("SELECT COALESCE(MIN(gseq),?1) FROM event",[h+1],|r|r.get(0))?;
+            // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
+            let mut q=c.prepare("WITH selected AS MATERIALIZED (
+                SELECT gseq FROM event INDEXED BY event_stream_gseq
+                WHERE stream_id IN (SELECT value FROM json_each(?1)) AND gseq>?2 AND gseq<=?3 AND (?4 OR type<>'device.changed')
+                ORDER BY gseq LIMIT ?5)
+                SELECT e.gseq,CASE WHEN length(CAST(e.payload_json AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
+                THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.payload_json)) END
+                FROM selected JOIN event e ON e.gseq=selected.gseq ORDER BY e.gseq")?;
+            let mut rows=q.query((streams,after,h,manage,PAGE_ROWS as u64,ROW_BYTES as u64))?;
+            let mut out=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;
+            while let Some(r)=rows.next()? {
+                read+=1;let gseq:u64=r.get(0)?;let raw:Option<String>=r.get(1)?;
+                let Some(raw)=raw else {return Ok((None,last,false,read,decoded,floor));};
+                if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read,decoded,floor));}
+                if bytes+raw.len()>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read,decoded,floor));}
+                bytes+=raw.len();decoded+=raw.len() as u64;out.push(serde_json::from_str::<Value>(&raw)?);last=gseq;
+            }
+            Ok((Some(out),last,read<(PAGE_ROWS as u64)||last==h,read,decoded,floor))
+        })?;
+        if pending.mode != Mode::Baseline && after < floor.saturating_sub(1) {
             return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
         }
-        if h < subscription.through {
-            return Err(Error::rpc(-32011, "RESET_REQUIRED"));
+        sub.metrics.rows_read += read;
+        sub.metrics.decoded_bytes += decoded;
+        sub.metrics.peak_page_bytes = sub.metrics.peak_page_bytes.max(decoded as usize);
+        let events = events.ok_or_else(budget)?;
+        pending.after = last;
+        pending.events_done = done;
+        if done {
+            pending.after = h;
         }
+        Ok(events)
+    }
+    fn advance(&self, sub: &mut Subscription) -> Result<Vec<Value>> {
+        let Some(mut pending) = sub.pending.take() else {
+            return Ok(Vec::new());
+        };
+        let events = self.page(sub, &mut pending)?;
         let mut out = Vec::new();
-        for e in &events {
-            if e.gseq > subscription.through && subscription.sees(e) {
-                out.push(notify("event", e.wire.clone()));
+        let mut bytes = 0;
+        if pending.mode == Mode::Baseline {
+            let mut live = Vec::new();
+            let mut size = serde_json::to_vec(&events)?.len() + 1024;
+            if pending.events_done {
+                while let Some(block) = pending.live.front() {
+                    let value = serde_json::to_value(block.as_ref())?;
+                    let n = serde_json::to_vec(&value)?.len();
+                    if size + n > PAGE_BYTES {
+                        break;
+                    }
+                    size += n;
+                    live.push(value);
+                    let block = pending.live.pop_front().expect("live front");
+                    sub.revs.insert(block.message_id.clone(), block.rev.clone());
+                }
+            }
+            if !events.is_empty()
+                || !live.is_empty()
+                || pending.empty_baseline
+                || (pending.events_done && pending.live.is_empty())
+            {
+                out.push(notify("subscription.snapshot",json!({"subscription_key":sub.key,"cut_gseq":pending.cut.to_string(),"chunk_index":pending.part.to_string(),"complete":pending.events_done&&pending.live.is_empty(),"timeline":events,"live_blocks":live})));
+                pending.part += 1;
+                pending.empty_baseline = false;
+            }
+        } else {
+            for e in events {
+                let message = notify("event", e);
+                bytes += message.to_string().len();
+                out.push(message);
+            }
+            if pending.events_done {
+                while let Some(block) = pending.live.front() {
+                    let message = notify("stream.snapshot", serde_json::to_value(block.as_ref())?);
+                    let n = message.to_string().len();
+                    if bytes + n > BATCH_BYTES - 1024 {
+                        break;
+                    }
+                    bytes += n;
+                    out.push(message);
+                    let block = pending.live.pop_front().expect("live front");
+                    sub.revs.insert(block.message_id.clone(), block.rev.clone());
+                }
             }
         }
-        for b in state.live.values().filter(|b| subscription.sees_live(b)) {
-            if subscription.revs.get(&b.message_id) != Some(&b.rev) {
-                out.push(notify("stream.snapshot", serde_json::to_value(b)?));
+        if pending.events_done && pending.live.is_empty() {
+            {
+                let state = self.state.lock().expect("dispatcher");
+                sub.revs.retain(|id, _| state.live.contains_key(id));
             }
+            if pending.mode != Mode::Tail {
+                out.push(notify("subscription.synced",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));
+            } else if pending.cut != sub.through {
+                out.push(notify("subscription.watermark",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));
+            }
+            sub.through = pending.cut;
+        } else {
+            sub.pending = Some(pending);
         }
-        subscription.revs = state
-            .live
-            .values()
-            .filter(|b| subscription.sees_live(b))
-            .map(|b| (b.message_id.clone(), b.rev.clone()))
-            .collect();
-        if h != subscription.through {
-            out.push(notify("subscription.watermark",json!({"subscription_key":subscription.key,"gseq":h.to_string(),"log_epoch":self.log_epoch})));
+        let batch_bytes: usize = out.iter().map(|v| v.to_string().len()).sum();
+        if batch_bytes > BATCH_BYTES {
+            return Err(budget());
         }
-        subscription.through = h;
+        sub.metrics.peak_batch_bytes = sub.metrics.peak_batch_bytes.max(batch_bytes);
         Ok(out)
+    }
+    pub fn poll(&self, sub: &mut Subscription) -> Result<Vec<Value>> {
+        if sub.pending.is_none() {
+            let mut state = self.state.lock().expect("dispatcher");
+            let (h, floor) = self.cut(&mut state)?;
+            if sub.through < floor.saturating_sub(1) {
+                return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
+            }
+            if h < sub.through {
+                return Err(Error::rpc(-32011, "RESET_REQUIRED"));
+            }
+            let live = Self::freeze_live(&state, sub, true)?;
+            sub.pending = Some(Pending {
+                cut: h,
+                after: sub.through,
+                mode: Mode::Tail,
+                events_done: h == sub.through,
+                live,
+                part: 0,
+                empty_baseline: false,
+            });
+        }
+        self.advance(sub)
     }
 }

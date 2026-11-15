@@ -186,11 +186,31 @@ async fn send(
     revoked: &mut tokio::sync::watch::Receiver<bool>,
     expires: Option<i64>,
 ) -> bool {
-    if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
-        return false;
-    }
     let text = value.to_string();
     if text.len() > MAX_WS_FRAME_BYTES {
+        return false;
+    }
+    send_frame(socket, Message::Text(text.into()), Some(revoked), expires).await
+}
+// 所有发送共用超时；普通帧与吊销竞争，终止 Close 最多等待一秒 / All sends share deadlines; ordinary frames race revocation, terminal Close gets at most one second.
+async fn send_frame(
+    socket: &mut WebSocket,
+    message: Message,
+    revoked: Option<&mut tokio::sync::watch::Receiver<bool>>,
+    expires: Option<i64>,
+) -> bool {
+    let timeout = if matches!(message, Message::Close(_)) {
+        Duration::from_secs(1)
+    } else {
+        Duration::from_secs(2)
+    };
+    let Some(revoked) = revoked else {
+        return matches!(
+            tokio::time::timeout(timeout, socket.send(message)).await,
+            Ok(Ok(()))
+        );
+    };
+    if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
         return false;
     }
     let delay = expires
@@ -199,7 +219,7 @@ async fn send(
     tokio::select! {biased;
         _=revoked.changed()=>false,
         _=tokio::time::sleep(delay),if expires.is_some()=>false,
-        result=tokio::time::timeout(Duration::from_secs(2),socket.send(Message::Text(text.into())))=>matches!(result,Ok(Ok(())))
+        result=tokio::time::timeout(timeout,socket.send(message))=>matches!(result,Ok(Ok(())))
     }
 }
 async fn close_failure(
@@ -215,12 +235,14 @@ async fn close_failure(
     close(socket, code).await;
 }
 async fn close(socket: &mut WebSocket, code: u16) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(1),
-        socket.send(Message::Close(Some(CloseFrame {
+    let _ = send_frame(
+        socket,
+        Message::Close(Some(CloseFrame {
             code,
             reason: "connection closed".into(),
-        }))),
+        })),
+        None,
+        None,
     )
     .await;
 }
@@ -266,7 +288,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                 }
             },
             message=socket.recv()=>{
-                let text=match message {Some(Ok(Message::Text(t)))=>t,Some(Ok(Message::Ping(t)))=>{if socket.send(Message::Pong(t)).await.is_err(){break;}continue;},Some(Ok(Message::Pong(_)))=>continue,Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>{close(&mut socket,CLOSE_PROTOCOL).await;break;}};
+                let text=match message {Some(Ok(Message::Text(t)))=>t,Some(Ok(Message::Ping(t)))=>{if !send_frame(&mut socket,Message::Pong(t),Some(&mut revoked),device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}continue;},Some(Ok(Message::Pong(_)))=>continue,Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>{close(&mut socket,CLOSE_PROTOCOL).await;break;}};
                 let (id,method,params)=match parse(&text) {Ok(r)=>r,Err(e)=>{if !send(&mut socket,response(Value::Null,Err(e)),&mut revoked,device.expires_at_ms).await{close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}continue;}};
                 if server.auth.current(&device,auth::now_ms()).is_err(){close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;}
                 let result=if !initialized {
@@ -283,7 +305,13 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                     match replay {Ok(replay)=>{
                         if !send(&mut socket,response(json!(id),Ok(replay.acceptance)),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
                         for message in replay.notifications {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}
-                        subscription=Some(replay.subscription);continue;
+                        let mut sub=replay.subscription;
+                        while sub.replay_pending() {
+                            // 每批发完才读下一页，内存不随历史增长 / Fetch the next page only after sending this bounded batch.
+                            let messages=match server.dispatcher.poll(&mut sub) {Ok(m)=>m,Err(_)=>{close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}};
+                            for message in messages {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}
+                        }
+                        subscription=Some(sub);continue;
                     },Err(e)=>Err(e)}
                 }else{dispatch(&server,&device,&method,params)};
                 if !send(&mut socket,response(json!(id),result),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}

@@ -122,6 +122,8 @@ impl Fixture {
             .header("content-type", "application/json");
         if let Some(o) = origin {
             req = req.header("origin", o);
+        } else if method == "GET" && path == "/auth/session" {
+            req = req.header("sec-fetch-site", "same-origin");
         }
         if let Some(c) = cookie {
             req = req.header("cookie", c);
@@ -621,7 +623,7 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
         .http(
             "GET",
             "/auth/session",
-            Some(origin),
+            None,
             Some(cookie),
             None,
             Value::Null,
@@ -968,13 +970,19 @@ fn concurrent_commit_around_replay_barrier_never_loses_or_duplicates() {
         .unwrap();
     worker.join().unwrap();
     let mut sub = replay.subscription;
-    let tail = f.server.dispatcher.poll(&mut sub).unwrap();
-    let mut seen = event_gseq(&replay.notifications);
+    let mut replay_messages = replay.notifications;
+    while sub.replay_pending() {
+        replay_messages.extend(f.server.dispatcher.poll(&mut sub).unwrap());
+    }
+    let mut tail = f.server.dispatcher.poll(&mut sub).unwrap();
+    while sub.replay_pending() {
+        tail.extend(f.server.dispatcher.poll(&mut sub).unwrap());
+    }
+    let mut seen = event_gseq(&replay_messages);
     seen.extend(event_gseq(&tail));
     assert_eq!(seen, (2..=82).collect::<Vec<_>>());
     assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
-    let snapshots: Vec<_> = replay
-        .notifications
+    let snapshots: Vec<_> = replay_messages
         .iter()
         .filter(|m| m["method"] == "stream.snapshot")
         .collect();
@@ -1729,4 +1737,499 @@ async fn websocket_frame_limits_secret_handshake_and_send_not_exec() {
         .unwrap();
     drop(ws);
     running.stop().await;
+}
+
+// 大夹具只占一次写事务，避免测试被 fsync 主导 / Bulk fixtures use one writer transaction rather than fsync per event.
+fn history(f: &Fixture, stream: &str, count: usize, bytes: usize) {
+    let stream = stream.to_owned();
+    let text = "x".repeat(bytes);
+    let prefix = auth::random_secret().unwrap();
+    f.server.auth.store.write_with(move |tx,_| {
+        tx.execute("INSERT OR IGNORE INTO stream(id,kind) VALUES (?1,'session')",[&stream])?;
+        let start:i64=tx.query_row("SELECT last_seq FROM stream WHERE id=?1",[&stream],|r|r.get(0))?;
+        let mut q=tx.prepare("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,?2,?3,'message.checkpoint',1,1000,?4)")?;
+        for i in 0..count {q.execute((format!("{prefix}-{i}"),&stream,start+i as i64+1,json!({"text":text,"index":i}).to_string()))?;}
+        tx.execute("UPDATE stream SET last_seq=?2 WHERE id=?1",(&stream,start+count as i64))?;Ok(())
+    }).unwrap();
+}
+fn bounded_batch(sub: &harness_server::replay::Subscription, messages: &[Value]) {
+    use harness_server::replay::{BATCH_BYTES, PAGE_BYTES};
+    let bytes: usize = messages.iter().map(|m| m.to_string().len()).sum();
+    assert!(bytes <= BATCH_BYTES);
+    assert!(sub.metrics.peak_page_bytes <= PAGE_BYTES);
+    assert!(sub.metrics.peak_batch_bytes <= BATCH_BYTES);
+}
+#[test]
+fn unrelated_history_empty_and_latest_subscriptions_do_not_read_event_bodies() {
+    let f = Fixture::new();
+    history(&f, "unrelated", 2048, 8 * 1024);
+    history(&f, "s-a", 80, 16 * 1024);
+    let empty = Subscribe {
+        session_ids: vec![],
+        include_global: false,
+        mode: "baseline".into(),
+        cursor: None,
+    };
+    let b = f.server.dispatcher.begin(&f.admin, empty).unwrap();
+    assert_eq!(b.subscription.metrics.rows_read, 0);
+    assert_eq!(b.subscription.metrics.decoded_bytes, 0);
+    assert!(!b.subscription.replay_pending());
+    bounded_batch(&b.subscription, &b.notifications);
+    let mut latest = f.request(
+        "resume",
+        Some(
+            f.cursor(
+                &f.server
+                    .dispatcher
+                    .begin(&f.admin, f.request("baseline", None))
+                    .unwrap()
+                    .subscription
+                    .key,
+                2128,
+            ),
+        ),
+    );
+    let r = f.server.dispatcher.begin(&f.admin, latest.clone()).unwrap();
+    assert_eq!(r.subscription.metrics.rows_read, 0);
+    assert_eq!(r.subscription.metrics.decoded_bytes, 0);
+    assert_eq!(r.notifications.len(), 1);
+    bounded_batch(&r.subscription, &r.notifications);
+    // 校验游标失败必须早于正文预算判断 / Cursor validation must fail before any body budget check.
+    history(&f, "s-a", 1, 1024 * 1024);
+    latest.cursor.as_mut().unwrap().gseq = "2130".into();
+    assert_eq!(
+        err_code(f.server.dispatcher.begin(&f.admin, latest)),
+        -32013
+    );
+}
+#[test]
+fn filtered_pages_and_pending_messages_have_fixed_budgets() {
+    use harness_server::replay::PAGE_ROWS;
+    let f = Fixture::new();
+    history(&f, "other", 256, 16 * 1024);
+    history(&f, "s-a", 80, 16 * 1024);
+    history(&f, "another", 256, 16 * 1024);
+    let b = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("baseline", None))
+        .unwrap();
+    let h = b.acceptance["cut_gseq"].clone();
+    let mut sub = b.subscription;
+    bounded_batch(&sub, &b.notifications);
+    assert!(sub.metrics.rows_read <= PAGE_ROWS as u64);
+    assert!(sub.replay_pending());
+    let mut all = b.notifications;
+    let mut pages = 1;
+    while sub.replay_pending() {
+        let messages = f.server.dispatcher.poll(&mut sub).unwrap();
+        bounded_batch(&sub, &messages);
+        all.extend(messages);
+        pages += 1;
+        assert!(pages < 20);
+    }
+    let seqs: Vec<_> = all
+        .iter()
+        .filter(|v| v["method"] == "subscription.snapshot")
+        .flat_map(|v| v["params"]["timeline"].as_array().unwrap())
+        .map(|e| e["seq"].as_str().unwrap().parse::<u64>().unwrap())
+        .collect();
+    assert_eq!(seqs, (1..=80).collect::<Vec<_>>());
+    assert_eq!(all.last().unwrap()["params"]["gseq"], h);
+    assert!(sub.metrics.rows_read <= 80 + pages);
+    assert!(sub.metrics.decoded_bytes < 2 * 1024 * 1024);
+    let r = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("resume", Some(f.cursor(&sub.key, 256))))
+        .unwrap();
+    let mut resumed = r.subscription;
+    let mut seen = event_gseq(&r.notifications);
+    while resumed.replay_pending() {
+        let m = f.server.dispatcher.poll(&mut resumed).unwrap();
+        bounded_batch(&resumed, &m);
+        seen.extend(event_gseq(&m));
+    }
+    assert_eq!(seen, (257..=336).collect::<Vec<_>>());
+    assert!(resumed.metrics.rows_read < 100);
+}
+#[tokio::test]
+async fn websocket_large_baseline_chunks_sync_at_fixed_cut_then_deliver_concurrent_finalize() {
+    let f = Fixture::new();
+    history(&f, "s-a", 80, 16 * 1024);
+    live(&f, "1", "at cut");
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let acceptance = call(
+        &mut ws,
+        "baseline",
+        "event.subscribe",
+        json!({"session_ids":["s-a"],"include_global":true,"mode":"baseline"}),
+    )
+    .await;
+    assert_eq!(acceptance["result"]["cut_gseq"], "80");
+    // 切点后立即提交；不能污染正在发送的快照 / Commit after the cut without contaminating the snapshot in flight.
+    live(&f, "2", "completed later");
+    let finalized = f
+        .server
+        .dispatcher
+        .commit(|s| {
+            Ok(append(
+                s,
+                "s-a",
+                "message.finalized",
+                json!({"message_id":"m-a"}),
+            ))
+        })
+        .unwrap();
+    let mut seqs = Vec::new();
+    let mut chunks = 0;
+    let mut total_bytes = 0;
+    let mut live_revs = Vec::new();
+    loop {
+        let m = recv(&mut ws).await;
+        let len = m.to_string().len();
+        assert!(len <= harness_server::replay::BATCH_BYTES);
+        total_bytes += len;
+        if m["method"] == "subscription.synced" {
+            assert_eq!(m["params"]["gseq"], "80");
+            break;
+        }
+        assert_eq!(m["method"], "subscription.snapshot");
+        assert_eq!(m["params"]["cut_gseq"], "80");
+        assert_eq!(m["params"]["chunk_index"], chunks.to_string());
+        chunks += 1;
+        seqs.extend(
+            m["params"]["timeline"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|e| e["seq"].as_str().unwrap().parse::<u64>().unwrap()),
+        );
+        for b in m["params"]["live_blocks"].as_array().unwrap() {
+            live_revs.push(b["rev"].clone());
+        }
+    }
+    assert!(chunks > 1);
+    assert!(total_bytes > 1024 * 1024);
+    assert_eq!(seqs, (1..=80).collect::<Vec<_>>());
+    assert_eq!(live_revs, vec![json!("1")]);
+    let next = recv(&mut ws).await;
+    assert_eq!(next["method"], "event");
+    assert_eq!(next["params"]["gseq"], finalized.to_string());
+    assert_eq!(next["params"]["type"], "message.finalized");
+    assert_eq!(recv(&mut ws).await["method"], "subscription.watermark");
+    let response = call(&mut ws, "alive", "device.list", json!({})).await;
+    assert_eq!(response["id"], "alive");
+    assert!(response["result"].is_object());
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
+}
+#[test]
+fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
+    let f = Fixture::new();
+    for i in 0..6 {
+        f.server
+            .dispatcher
+            .set_live(LiveBlock {
+                session_id: "s-a".into(),
+                message_id: format!("m-{i}"),
+                rev: "1".into(),
+                text: "l".repeat(100 * 1024),
+            })
+            .unwrap();
+    }
+    let b = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("baseline", None))
+        .unwrap();
+    let mut sub = b.subscription;
+    assert!(sub.replay_pending());
+    let mut messages = b.notifications;
+    f.server
+        .dispatcher
+        .set_live(LiveBlock {
+            session_id: "s-a".into(),
+            message_id: "m-0".into(),
+            rev: "2".into(),
+            text: "changed".into(),
+        })
+        .unwrap();
+    while sub.replay_pending() {
+        let batch = f.server.dispatcher.poll(&mut sub).unwrap();
+        bounded_batch(&sub, &batch);
+        messages.extend(batch);
+    }
+    let blocks: Vec<_> = messages
+        .iter()
+        .filter(|v| v["method"] == "subscription.snapshot")
+        .flat_map(|v| v["params"]["live_blocks"].as_array().unwrap())
+        .collect();
+    assert_eq!(blocks.len(), 6);
+    assert!(blocks.iter().all(|b| b["rev"] == "1"));
+    let changes = f.server.dispatcher.poll(&mut sub).unwrap();
+    assert_eq!(changes.len(), 1);
+    assert_eq!(changes[0]["params"]["rev"], "2");
+    assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
+}
+#[tokio::test]
+async fn ping_flood_without_reading_cannot_prevent_revocation_shutdown() {
+    let f = Fixture::new();
+    let (child, token) = f.child(vec![DeviceScope::Read]);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    assert_eq!(f.server.auth.connection_count(&child), 1);
+    let (mut sink, reader) = ws.split();
+    let (ready, ready_rx) = tokio::sync::oneshot::channel();
+    let (stop, mut stopped) = tokio::sync::oneshot::channel();
+    // 保留 reader 但绝不读取；控制帧输出最终受客户端接收窗口背压 / Keep reader alive but never read: control output eventually hits receive-window backpressure.
+    let writer = tokio::spawn(async move {
+        let mut ready = Some(ready);
+        for i in 0..100_000 {
+            let sent = tokio::select! {_=&mut stopped=>break,result=sink.send(Message::Ping(vec![7;125].into()))=>result};
+            if sent.is_err() {
+                break;
+            }
+            if i == 256 {
+                if let Some(ready) = ready.take() {
+                    let _ = ready.send(());
+                }
+            }
+        }
+    });
+    tokio::time::timeout(Duration::from_secs(5), ready_rx)
+        .await
+        .unwrap()
+        .unwrap();
+    tokio::time::sleep(Duration::from_millis(200)).await;
+    assert_eq!(f.server.auth.connection_count(&child), 1);
+    f.server
+        .auth
+        .revoke(&f.admin, &child.id, auth::now_ms())
+        .unwrap();
+    let shutdown = tokio::time::timeout(Duration::from_secs(4), async {
+        let mut timer = tokio::time::interval(Duration::from_millis(20));
+        while f.server.auth.connection_count(&child) != 0 {
+            timer.tick().await;
+        }
+    })
+    .await;
+    let _ = stop.send(());
+    tokio::time::timeout(Duration::from_secs(2), writer)
+        .await
+        .unwrap()
+        .unwrap();
+    drop(reader);
+    assert!(
+        shutdown.is_ok(),
+        "server kept a revoked no-read Ping connection alive"
+    );
+    assert!(running.connect(Some(&token), None, true).await.is_err());
+    running.stop().await;
+}
+#[tokio::test]
+async fn originless_session_get_requires_browser_same_origin_evidence_and_cookie_only() {
+    let f = Fixture::new();
+    let cookie = format!("{COOKIE_NAME}={}", f.token);
+    let cases = [
+        (Some("same-origin"), None, None, StatusCode::OK),
+        (
+            None,
+            Some("http://127.0.0.1:8787/panel?x=1"),
+            None,
+            StatusCode::OK,
+        ),
+        (
+            None,
+            Some("https://tunnel.example:443/panel"),
+            None,
+            StatusCode::OK,
+        ),
+        (None, None, None, StatusCode::FORBIDDEN),
+        (Some("cross-site"), None, None, StatusCode::FORBIDDEN),
+        (Some("same-site"), None, None, StatusCode::FORBIDDEN),
+        (Some("none"), None, None, StatusCode::FORBIDDEN),
+        (
+            Some("cross-site"),
+            Some("http://127.0.0.1:8787/panel"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            None,
+            Some("http://127.0.0.1:8788/panel"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            None,
+            Some("https://127.0.0.1:8787/panel"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (
+            None,
+            Some("http://127.0.0.1.evil:8787/panel"),
+            None,
+            StatusCode::FORBIDDEN,
+        ),
+        (None, Some("/panel"), None, StatusCode::FORBIDDEN),
+        (
+            Some("same-origin"),
+            None,
+            Some("null"),
+            StatusCode::FORBIDDEN,
+        ),
+    ];
+    for (site, referer, origin, status) in cases {
+        let mut req = Request::builder()
+            .uri("/auth/session")
+            .header("host", "127.0.0.1:8787")
+            .header("cookie", &cookie);
+        if let Some(site) = site {
+            req = req.header("sec-fetch-site", site);
+        }
+        if let Some(r) = referer {
+            req = req.header("referer", r);
+        }
+        if let Some(o) = origin {
+            req = req.header("origin", o);
+        }
+        let res = f
+            .server
+            .clone()
+            .router()
+            .oneshot(req.body(Body::empty()).unwrap())
+            .await
+            .unwrap();
+        assert_eq!(
+            res.status(),
+            status,
+            "site={site:?}, referer={referer:?}, origin={origin:?}"
+        );
+        if status == StatusCode::OK {
+            let b = res.into_body().collect().await.unwrap().to_bytes();
+            let v: Value = serde_json::from_slice(&b).unwrap();
+            assert!(v["csrf_token"].is_string());
+            assert!(v.get("token").is_none());
+        }
+    }
+    for (host, cookie, bearer, expected) in [
+        (
+            "bad.example",
+            Some(cookie.as_str()),
+            false,
+            StatusCode::FORBIDDEN,
+        ),
+        ("127.0.0.1:8787", None, false, StatusCode::UNAUTHORIZED),
+        (
+            "127.0.0.1:8787",
+            Some(cookie.as_str()),
+            true,
+            StatusCode::FORBIDDEN,
+        ),
+    ] {
+        let mut req = Request::builder()
+            .uri("/auth/session")
+            .header("host", host)
+            .header("sec-fetch-site", "same-origin");
+        if let Some(c) = cookie {
+            req = req.header("cookie", c);
+        }
+        if bearer {
+            req = req.header("authorization", format!("Bearer {}", f.token));
+        }
+        assert_eq!(
+            f.server
+                .clone()
+                .router()
+                .oneshot(req.body(Body::empty()).unwrap())
+                .await
+                .unwrap()
+                .status(),
+            expected
+        );
+    }
+    let mut headers = f.headers(None, false);
+    headers.insert("cookie", cookie.parse().unwrap());
+    headers.insert("sec-fetch-site", "same-origin".parse().unwrap());
+    assert_eq!(
+        err_code(f.server.auth.authenticate(&headers, None, auth::now_ms())),
+        -32001
+    );
+    let req = Request::builder()
+        .uri("/auth/session")
+        .header("host", "127.0.0.1:8787")
+        .header("cookie", cookie)
+        .header("sec-fetch-site", "same-origin")
+        .header("sec-fetch-site", "cross-site")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        f.server
+            .clone()
+            .router()
+            .oneshot(req)
+            .await
+            .unwrap()
+            .status(),
+        StatusCode::FORBIDDEN
+    );
+}
+
+#[test]
+fn tail_pages_hold_watermark_until_all_events_and_fail_closed_for_single_oversized_row() {
+    let f = Fixture::new();
+    let b = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("baseline", None))
+        .unwrap();
+    let mut sub = b.subscription;
+    history(&f, "s-a", 80, 16 * 1024);
+    let mut all = Vec::new();
+    let first = f.server.dispatcher.poll(&mut sub).unwrap();
+    assert!(!first
+        .iter()
+        .any(|v| v["method"] == "subscription.watermark"));
+    assert_eq!(sub.through, 0);
+    bounded_batch(&sub, &first);
+    all.extend(first);
+    while sub.replay_pending() {
+        let batch = f.server.dispatcher.poll(&mut sub).unwrap();
+        bounded_batch(&sub, &batch);
+        all.extend(batch);
+    }
+    assert_eq!(event_gseq(&all), (1..=80).collect::<Vec<_>>());
+    assert_eq!(all.last().unwrap()["method"], "subscription.watermark");
+    assert_eq!(sub.through, 80);
+    assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
+    history(&f, "s-a", 1, 300 * 1024);
+    assert_eq!(err_code(f.server.dispatcher.poll(&mut sub)), -32008);
+}
+#[test]
+fn exact_row_limit_with_later_unrelated_event_still_marks_final_baseline_chunk_complete() {
+    let f = Fixture::new();
+    history(&f, "s-a", harness_server::replay::PAGE_ROWS, 0);
+    history(&f, "other", 1, 0);
+    let b = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("baseline", None))
+        .unwrap();
+    assert_eq!(b.notifications[0]["params"]["complete"], false);
+    assert!(b.subscription.replay_pending());
+    let mut sub = b.subscription;
+    let terminal = f.server.dispatcher.poll(&mut sub).unwrap();
+    assert!(!sub.replay_pending());
+    assert_eq!(terminal[0]["method"], "subscription.snapshot");
+    assert_eq!(terminal[0]["params"]["complete"], true);
+    assert_eq!(terminal[0]["params"]["chunk_index"], "1");
+    assert_eq!(terminal[0]["params"]["timeline"], json!([]));
+    assert_eq!(terminal[1]["method"], "subscription.synced");
+    assert_eq!(terminal[1]["params"]["gseq"], "33");
 }

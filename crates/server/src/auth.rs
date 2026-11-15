@@ -75,6 +75,28 @@ impl Allowlist {
         }
         Ok(Self { hosts, origins })
     }
+    /// 只读会话 GET 的浏览器同源证明 / Browser same-origin evidence only for the read-only session GET.
+    pub(crate) fn check_session_get(&self, h: &HeaderMap) -> Result<()> {
+        if self.check(h)?.is_some() {
+            return Ok(());
+        }
+        if let Some(site) = single(h, "sec-fetch-site")? {
+            if site == "same-origin" {
+                return Ok(());
+            }
+            return Err(Error::forbidden());
+        }
+        let raw = single(h, "referer")?.ok_or_else(Error::forbidden)?;
+        let uri: Uri = raw.parse().map_err(|_| Error::forbidden())?;
+        let scheme = uri.scheme_str().ok_or_else(Error::forbidden)?;
+        let authority = uri.authority().ok_or_else(Error::forbidden)?;
+        let origin = format!("{scheme}://{authority}");
+        if self.origins.iter().any(|o| o == &origin) {
+            Ok(())
+        } else {
+            Err(Error::forbidden())
+        }
+    }
     pub fn check(&self, h: &HeaderMap) -> Result<Option<String>> {
         let host = single(h, "host")?.ok_or_else(Error::forbidden)?;
         if !self.hosts.iter().any(|v| v == host) {
@@ -212,6 +234,13 @@ impl Auth {
         };
         self.by_token(&token, at)
     }
+    /// 仅给经过同源检查的只读 GET 使用，不给无 Origin 的 RPC 使用 / Only for same-origin-validated read-only GET, never Origin-less RPC.
+    pub(crate) fn cookie_session(&self, headers: &HeaderMap, at: i64) -> Result<Device> {
+        if single(headers, "authorization")?.is_some() {
+            return Err(Error::forbidden());
+        }
+        self.by_token(&cookie(headers)?.ok_or_else(Error::unauthenticated)?, at)
+    }
     pub fn by_token(&self, token: &str, at: i64) -> Result<Device> {
         if !valid_secret(token) {
             return Err(Error::unauthenticated());
@@ -234,6 +263,14 @@ impl Auth {
         } else {
             Err(Error::unauthenticated())
         }
+    }
+    /// 活跃吊销监听数，用于诊断及不读取客户端的关闭回归 / Active revocation listeners for diagnostics and no-read client shutdown regression.
+    pub fn connection_count(&self, device: &Device) -> usize {
+        self.connections
+            .lock()
+            .expect("connection registry")
+            .get(&device.id)
+            .map_or(0, watch::Sender::receiver_count)
     }
     pub fn watch(&self, device: &Device) -> watch::Receiver<bool> {
         self.connections

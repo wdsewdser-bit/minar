@@ -197,13 +197,8 @@ async fn consume(
     Ok(response)
 }
 async fn session(State(server): State<Server>, headers: HeaderMap) -> Result<Json<Value>> {
-    let origin = server.allowlist.check(&headers)?;
-    if origin.is_none() {
-        return Err(Error::forbidden());
-    }
-    let device = server
-        .auth
-        .authenticate(&headers, origin.as_deref(), auth::now_ms())?;
+    server.allowlist.check_session_get(&headers)?;
+    let device = server.auth.cookie_session(&headers, auth::now_ms())?;
     Ok(Json(
         json!({"device_id":device.id,"scopes":device.scopes,"csrf_token":server.auth.csrf(&device)}),
     ))
