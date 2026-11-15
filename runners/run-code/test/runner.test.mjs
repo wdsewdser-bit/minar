@@ -694,3 +694,285 @@ test("unawaited in-flight RPCs are drained before exec_result and errors propaga
   assert.equal(rTimeout.ok, false);
   assert.equal(rTimeout.error.code, "TIMEOUT");
 });
+
+test("Buffer.write avoids partial UTF-8 and UTF-16LE writes and Buffer.from(typedArray) truncates elements", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // Compute native Node expectations
+  const natB1 = Buffer.alloc(2);
+  const natW1 = natB1.write("中");
+  const natB2 = Buffer.alloc(3);
+  const natW2 = natB2.write("中a", 0, "utf16le");
+  const natB3 = Buffer.alloc(3);
+  const natW3 = natB3.write("a中", "utf16le");
+  const natB4 = Buffer.alloc(5);
+  const natW4 = natB4.write("a中b", "utf8");
+  const natU16 = Buffer.from(new Uint16Array([0x1234, 0x5678]));
+  const natU16Buf = Buffer.from(new Uint16Array([0x1234, 0x5678]).buffer);
+  const natI32 = Buffer.from(new Int32Array([-1, 0x102]));
+  const natF32 = Buffer.from(new Float32Array([1.5, 2.5]));
+
+  const res = await runner.exec(
+    "buf-semantics",
+    `
+      const b1 = Buffer.alloc(2);
+      const w1 = b1.write("中");
+
+      const b2 = Buffer.alloc(3);
+      const w2 = b2.write("中a", 0, "utf16le");
+
+      const b3 = Buffer.alloc(3);
+      const w3 = b3.write("a中", "utf16le");
+
+      const b4 = Buffer.alloc(5);
+      const w4 = b4.write("a中b", "utf8");
+
+      const u16 = Buffer.from(new Uint16Array([0x1234, 0x5678]));
+      const u16Buf = Buffer.from(new Uint16Array([0x1234, 0x5678]).buffer);
+      const i32 = Buffer.from(new Int32Array([-1, 0x102]));
+      const f32 = Buffer.from(new Float32Array([1.5, 2.5]));
+
+      return {
+        w1, b1Hex: b1.toString("hex"),
+        w2, b2Hex: b2.toString("hex"),
+        w3, b3Hex: b3.toString("hex"),
+        w4, b4Hex: b4.toString("hex"),
+        u16Hex: u16.toString("hex"),
+        u16BufHex: u16Buf.toString("hex"),
+        i32Hex: i32.toString("hex"),
+        f32Hex: f32.toString("hex"),
+      };
+    `,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.deepEqual(res.value, {
+    w1: natW1,
+    b1Hex: natB1.toString("hex"),
+    w2: natW2,
+    b2Hex: natB2.toString("hex"),
+    w3: natW3,
+    b3Hex: natB3.toString("hex"),
+    w4: natW4,
+    b4Hex: natB4.toString("hex"),
+    u16Hex: natU16.toString("hex"),
+    u16BufHex: natU16Buf.toString("hex"),
+    i32Hex: natI32.toString("hex"),
+    f32Hex: natF32.toString("hex"),
+  });
+  assert.equal(res.value.w1, 0);
+  assert.equal(res.value.b1Hex, "0000");
+  assert.equal(res.value.u16Hex, "3478");
+});
+
+test("structuredClone preserves shared ArrayBuffer views, clones class instances, and supports transfer", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // Native Node check for class instance + shared views + transfer
+  class NativeFoo {
+    constructor() {
+      this.a = 1;
+      this.b = "x";
+    }
+    method() { return 42; }
+  }
+  const natFoo = structuredClone(new NativeFoo());
+
+  const res = await runner.exec(
+    "sc-semantics",
+    `
+      // 1. Shared ArrayBuffer across multiple views
+      const ab = new ArrayBuffer(8);
+      const v1 = new Uint8Array(ab, 0, 4);
+      const v2 = new Uint16Array(ab, 4, 2);
+      const bufView = Buffer.from(ab, 2, 4);
+      v1[0] = 7;
+      v2[0] = 0x1234;
+      const clonedViews = structuredClone({ v1, v2, bufView });
+      clonedViews.v1[2] = 0xab;
+      const viewsShared =
+        clonedViews.v1.buffer === clonedViews.v2.buffer &&
+        clonedViews.v1.buffer === clonedViews.bufView.buffer &&
+        clonedViews.v1.buffer !== ab &&
+        clonedViews.v2.byteOffset === 4 &&
+        clonedViews.v2[0] === 0x1234 &&
+        clonedViews.bufView[0] === 0xab &&
+        Buffer.isBuffer(clonedViews.bufView);
+
+      // 2. Class instance clones to plain Object with own enumerable properties
+      class Foo {
+        constructor() {
+          this.a = 1;
+          this.b = "x";
+        }
+        method() { return 42; }
+      }
+      const inst = new Foo();
+      Object.defineProperty(inst, "hidden", { value: 99, enumerable: false });
+      const fooClone = structuredClone(inst);
+
+      // 3. options.transfer detaches source ArrayBuffer and keeps guest realm isolation
+      const abT = new ArrayBuffer(4);
+      new Uint8Array(abT).set([10, 20, 30, 40]);
+      const viewT = new Uint8Array(abT, 1, 2);
+      const clonedT = structuredClone({ abT, viewT }, { transfer: [abT] });
+      let escapeBlocked = false;
+      try {
+        clonedT.abT.constructor.constructor("return process")();
+      } catch {
+        escapeBlocked = true;
+      }
+
+      // 4. Invalid transfer list (non-ArrayBuffer / duplicate) throws DataCloneError
+      let nonAbErr = null;
+      try {
+        const u = new Uint8Array(4);
+        structuredClone(u, { transfer: [u] });
+      } catch (e) {
+        nonAbErr = e.name;
+      }
+      let dupErr = null;
+      try {
+        const abDup = new ArrayBuffer(4);
+        structuredClone(abDup, { transfer: [abDup, abDup] });
+      } catch (e) {
+        dupErr = e.name;
+      }
+
+      return {
+        viewsShared,
+        fooCloneKeys: Object.keys(fooClone),
+        fooCloneVals: { a: fooClone.a, b: fooClone.b },
+        fooCloneIsPlain: Object.getPrototypeOf(fooClone) === Object.prototype,
+        abTDetached: abT.detached,
+        abTByteLen: abT.byteLength,
+        clonedTIsGuestAB: clonedT.abT instanceof ArrayBuffer,
+        clonedTBytes: [...new Uint8Array(clonedT.abT)],
+        clonedViewTBytes: [...clonedT.viewT],
+        clonedViewSharesBuf: clonedT.viewT.buffer === clonedT.abT,
+        escapeBlocked,
+        nonAbErr,
+        dupErr,
+      };
+    `,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.value.viewsShared, true);
+  assert.deepEqual(res.value.fooCloneKeys, Object.keys(natFoo));
+  assert.deepEqual(res.value.fooCloneVals, { a: natFoo.a, b: natFoo.b });
+  assert.equal(res.value.fooCloneIsPlain, Object.getPrototypeOf(natFoo) === Object.prototype);
+  assert.equal(res.value.abTDetached, true);
+  assert.equal(res.value.abTByteLen, 0);
+  assert.equal(res.value.clonedTIsGuestAB, true);
+  assert.deepEqual(res.value.clonedTBytes, [10, 20, 30, 40]);
+  assert.deepEqual(res.value.clonedViewTBytes, [20, 30]);
+  assert.equal(res.value.clonedViewSharesBuf, true);
+  assert.equal(res.value.escapeBlocked, true);
+  assert.equal(res.value.nonAbErr, "DataCloneError");
+  assert.equal(res.value.dupErr, "DataCloneError");
+});
+
+test("crypto.getRandomValues and crypto.subtle.digest match native Node semantics", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  // Compute native Node subtle.digest expectations
+  const input = new TextEncoder().encode("hello");
+  const natSha1 = Buffer.from(await globalThis.crypto.subtle.digest("SHA-1", input)).toString("hex");
+  const natSha256 = Buffer.from(await globalThis.crypto.subtle.digest("SHA-256", input)).toString("hex");
+  const natSha384 = Buffer.from(await globalThis.crypto.subtle.digest("SHA-384", input)).toString("hex");
+  const natSha512 = Buffer.from(await globalThis.crypto.subtle.digest("SHA-512", input)).toString("hex");
+
+  const res = await runner.exec(
+    "crypto-web",
+    `
+      // 1. getRandomValues fills integer TypedArray in-place and returns same reference
+      const u16 = new Uint16Array(16);
+      const retU16 = crypto.getRandomValues(u16);
+      const i32 = new Int32Array(8);
+      const retI32 = crypto.getRandomValues(i32);
+
+      // 2. > 65536 bytes throws QuotaExceededError
+      let quotaErr = null;
+      try {
+        crypto.getRandomValues(new Uint8Array(65537));
+      } catch (e) {
+        quotaErr = { name: e.name, code: e.code };
+      }
+
+      // 3. Float32Array throws TypeMismatchError
+      let floatErr = null;
+      try {
+        crypto.getRandomValues(new Float32Array(4));
+      } catch (e) {
+        floatErr = e.name;
+      }
+
+      // 4. crypto.subtle.digest supports SHA-1, SHA-256, SHA-384, SHA-512 and returns guest ArrayBuffer
+      const data = new TextEncoder().encode("hello");
+      const d1 = await crypto.subtle.digest("SHA-1", data);
+      const d256 = await crypto.subtle.digest({ name: "sha-256" }, data);
+      const d384 = await crypto.subtle.digest("SHA-384", data);
+      const d512 = await crypto.subtle.digest("SHA-512", data);
+
+      let digestEscapeBlocked = false;
+      try {
+        d256.constructor.constructor("return process")();
+      } catch {
+        digestEscapeBlocked = true;
+      }
+
+      // 5. Unsupported algorithm and unsupported subtle methods fail clearly
+      let badAlgErr = null;
+      try {
+        await crypto.subtle.digest("MD5", data);
+      } catch (e) {
+        badAlgErr = { name: e.name, message: e.message };
+      }
+
+      let unsupportedMethodErr = null;
+      try {
+        await crypto.subtle.encrypt({}, {}, data);
+      } catch (e) {
+        unsupportedMethodErr = { name: e.name, code: e.code, message: e.message };
+      }
+
+      return {
+        sameU16: retU16 === u16,
+        sameI32: retI32 === i32,
+        u16NonZero: u16.some((x) => x !== 0),
+        quotaErr,
+        floatErr,
+        d1IsAB: d1 instanceof ArrayBuffer,
+        d256IsAB: d256 instanceof ArrayBuffer,
+        sha1Hex: Buffer.from(d1).toString("hex"),
+        sha256Hex: Buffer.from(d256).toString("hex"),
+        sha384Hex: Buffer.from(d384).toString("hex"),
+        sha512Hex: Buffer.from(d512).toString("hex"),
+        digestEscapeBlocked,
+        badAlgErr,
+        unsupportedMethodErr,
+      };
+    `,
+  );
+  assert.equal(res.ok, true, JSON.stringify(res));
+  assert.equal(res.value.sameU16, true);
+  assert.equal(res.value.sameI32, true);
+  assert.equal(res.value.u16NonZero, true);
+  assert.deepEqual(res.value.quotaErr, { name: "QuotaExceededError", code: 22 });
+  assert.equal(res.value.floatErr, "TypeMismatchError");
+  assert.equal(res.value.d1IsAB, true);
+  assert.equal(res.value.d256IsAB, true);
+  assert.equal(res.value.sha1Hex, natSha1);
+  assert.equal(res.value.sha256Hex, natSha256);
+  assert.equal(res.value.sha384Hex, natSha384);
+  assert.equal(res.value.sha512Hex, natSha512);
+  assert.equal(res.value.digestEscapeBlocked, true);
+  assert.equal(res.value.badAlgErr.name, "NotSupportedError");
+  assert.equal(res.value.unsupportedMethodErr.code, "CAPABILITY_UNSUPPORTED");
+  assert.match(res.value.unsupportedMethodErr.message, /not supported/i);
+});

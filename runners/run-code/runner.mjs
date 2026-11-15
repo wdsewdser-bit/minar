@@ -98,6 +98,10 @@ const SANDBOX_BOOTSTRAP = `"use strict";
   const _Promise = Promise;
   const _Set = Set;
   const _Map = Map;
+  const _WeakMap = WeakMap;
+  const _WeakSet = WeakSet;
+  const _WeakRef = typeof WeakRef !== "undefined" ? WeakRef : undefined;
+  const _FinalizationRegistry = typeof FinalizationRegistry !== "undefined" ? FinalizationRegistry : undefined;
   const _Date = Date;
   const _RegExp = RegExp;
   const _Symbol = Symbol;
@@ -644,10 +648,16 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         }
         return new GuestBuffer(value);
       }
+      if (value instanceof _Uint8Array) {
+        const copy = new _Uint8Array(value.length);
+        copy.set(value);
+        return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
+      }
       if (_ArrayBuffer.isView(value)) {
-        const src = new _Uint8Array(value.buffer, value.byteOffset, value.byteLength);
-        const copy = new _Uint8Array(src.length);
-        copy.set(src);
+        if (value instanceof _DataView) {
+          return new GuestBuffer(0);
+        }
+        const copy = new _Uint8Array(value);
         return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
       }
       if (value && typeof value === "object" && value.type === "Buffer" && _Array_isArray(value.data)) {
@@ -761,11 +771,12 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       const avail = _Math_max(0, _Math_min(maxLen, this.length - off));
       if (avail === 0) return 0;
-      const res = unwrapBridgeJson(bridge("bufFromString", str, enc));
-      const src = base64ToBytes(res.b64);
-      const n = _Math_min(avail, src.length);
-      this.set(n < src.length ? src.subarray(0, n) : src, off);
-      return n;
+      const res = unwrapBridgeJson(bridge("bufWrite", str, avail, enc));
+      if (res.written > 0) {
+        const src = base64ToBytes(res.b64);
+        this.set(src, off);
+      }
+      return res.written;
     }
 
     toJSON() {
@@ -1180,7 +1191,40 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     return unwrapBridgeJson(bridge("btoa", _String(data))).value;
   }
 
-  function guestStructuredClone(value) {
+  function makeDataCloneError(message) {
+    const err = new _Error(message || "Value could not be cloned");
+    err.name = "DataCloneError";
+    err.code = 25;
+    return err;
+  }
+
+  function guestStructuredClone(value, options) {
+    if (options !== undefined && options !== null && typeof options !== "object") {
+      throw new _TypeError('The "options" argument must be of type object');
+    }
+    const transferSet = new _Set();
+    if (options && options.transfer !== undefined) {
+      const tr = options.transfer;
+      if (!tr || typeof tr[_Symbol.iterator] !== "function") {
+        throw new _TypeError("transfer option must be iterable");
+      }
+      for (const item of tr) {
+        if (!(item instanceof _ArrayBuffer)) {
+          throw makeDataCloneError("Found invalid value in transferList.");
+        }
+        if (item.detached) {
+          throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+        }
+        if (transferSet.has(item)) {
+          throw makeDataCloneError("Transfer list contains duplicate ArrayBuffer");
+        }
+        if (typeof item.transfer !== "function") {
+          throw makeDataCloneError("ArrayBuffer transfer is not supported");
+        }
+        transferSet.add(item);
+      }
+    }
+
     const seen = new _Map();
     function clone(val) {
       if (val === null || val === undefined) return val;
@@ -1189,11 +1233,26 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         return val;
       }
       if (t === "function" || t === "symbol") {
-        const err = new _Error("Value could not be cloned");
-        err.name = "DataCloneError";
-        throw err;
+        throw makeDataCloneError("Value could not be cloned");
       }
       if (seen.has(val)) return seen.get(val);
+      if (
+        val instanceof _Promise ||
+        val instanceof _WeakMap ||
+        val instanceof _WeakSet ||
+        (_WeakRef && val instanceof _WeakRef) ||
+        (_FinalizationRegistry && val instanceof _FinalizationRegistry) ||
+        val instanceof GuestURL ||
+        val instanceof GuestURLSearchParams ||
+        val instanceof GuestHash ||
+        val instanceof GuestHmac ||
+        val instanceof GuestTextEncoder ||
+        val instanceof GuestTextDecoder ||
+        val instanceof GuestAbortController ||
+        val instanceof GuestAbortSignal
+      ) {
+        throw makeDataCloneError("Value could not be cloned");
+      }
       if (val instanceof _Date) {
         const d = new _Date(val.getTime());
         seen.set(val, d);
@@ -1218,31 +1277,52 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         return e;
       }
       if (val instanceof _ArrayBuffer) {
+        if (val.detached) {
+          throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+        }
         const ab = val.slice(0);
         seen.set(val, ab);
         return ab;
       }
-      if (val instanceof GuestBuffer) {
-        const copy = GuestBuffer.from(val);
-        seen.set(val, copy);
-        return copy;
+      if (_SharedArrayBuffer && val instanceof _SharedArrayBuffer) {
+        seen.set(val, val);
+        return val;
       }
       if (_ArrayBuffer.isView(val)) {
-        const ab = val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength);
+        if (val.buffer && val.buffer.detached) {
+          throw makeDataCloneError("An ArrayBuffer is detached and could not be cloned.");
+        }
+        const clonedBuf = clone(val.buffer);
         let view;
-        if (val instanceof _DataView) view = new _DataView(ab);
-        else if (val instanceof _Uint8Array) view = new _Uint8Array(ab);
-        else if (val instanceof _Int8Array) view = new _Int8Array(ab);
-        else if (val instanceof _Uint8ClampedArray) view = new _Uint8ClampedArray(ab);
-        else if (val instanceof _Int16Array) view = new _Int16Array(ab);
-        else if (val instanceof _Uint16Array) view = new _Uint16Array(ab);
-        else if (val instanceof _Int32Array) view = new _Int32Array(ab);
-        else if (val instanceof _Uint32Array) view = new _Uint32Array(ab);
-        else if (val instanceof _Float32Array) view = new _Float32Array(ab);
-        else if (val instanceof _Float64Array) view = new _Float64Array(ab);
-        else if (_BigInt64Array && val instanceof _BigInt64Array) view = new _BigInt64Array(ab);
-        else if (_BigUint64Array && val instanceof _BigUint64Array) view = new _BigUint64Array(ab);
-        else view = new _Uint8Array(ab);
+        if (val instanceof GuestBuffer) {
+          view = new GuestBuffer(clonedBuf, val.byteOffset, val.byteLength);
+        } else if (val instanceof _DataView) {
+          view = new _DataView(clonedBuf, val.byteOffset, val.byteLength);
+        } else if (val instanceof _Uint8Array) {
+          view = new _Uint8Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Int8Array) {
+          view = new _Int8Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Uint8ClampedArray) {
+          view = new _Uint8ClampedArray(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Int16Array) {
+          view = new _Int16Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Uint16Array) {
+          view = new _Uint16Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Int32Array) {
+          view = new _Int32Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Uint32Array) {
+          view = new _Uint32Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Float32Array) {
+          view = new _Float32Array(clonedBuf, val.byteOffset, val.length);
+        } else if (val instanceof _Float64Array) {
+          view = new _Float64Array(clonedBuf, val.byteOffset, val.length);
+        } else if (_BigInt64Array && val instanceof _BigInt64Array) {
+          view = new _BigInt64Array(clonedBuf, val.byteOffset, val.length);
+        } else if (_BigUint64Array && val instanceof _BigUint64Array) {
+          view = new _BigUint64Array(clonedBuf, val.byteOffset, val.length);
+        } else {
+          view = new _Uint8Array(clonedBuf, val.byteOffset, val.byteLength);
+        }
         seen.set(val, view);
         return view;
       }
@@ -1267,11 +1347,6 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         return arr;
       }
       const proto = _Object_getPrototypeOf(val);
-      if (proto !== _Object.prototype && proto !== null) {
-        const err = new _Error("Value could not be cloned");
-        err.name = "DataCloneError";
-        throw err;
-      }
       const out = proto === null ? _Object.create(null) : {};
       seen.set(val, out);
       const keys = _Object_keys(val);
@@ -1280,7 +1355,14 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return out;
     }
-    return clone(value);
+
+    const result = clone(value);
+    for (const ab of transferSet) {
+      if (!ab.detached) {
+        ab.transfer();
+      }
+    }
+    return result;
   }
 
   class GuestHash {
@@ -1382,6 +1464,93 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     getHashes: function getHashes() {
       return unwrapBridgeJson(bridge("cryptoOp", "getHashes")).value;
     },
+    getRandomValues: function getRandomValues(typedArray) {
+      const isIntTypedArray =
+        typedArray instanceof _Int8Array ||
+        typedArray instanceof _Uint8Array ||
+        typedArray instanceof _Uint8ClampedArray ||
+        typedArray instanceof _Int16Array ||
+        typedArray instanceof _Uint16Array ||
+        typedArray instanceof _Int32Array ||
+        typedArray instanceof _Uint32Array ||
+        (_BigInt64Array && typedArray instanceof _BigInt64Array) ||
+        (_BigUint64Array && typedArray instanceof _BigUint64Array);
+      if (!isIntTypedArray) {
+        const err = new _Error("The data argument must be an integer-type TypedArray");
+        err.name = "TypeMismatchError";
+        throw err;
+      }
+      if (typedArray.byteLength > 65536) {
+        const err = new _Error("The requested length exceeds 65,536 bytes");
+        err.name = "QuotaExceededError";
+        err.code = 22;
+        throw err;
+      }
+      if (typedArray.byteLength > 0) {
+        const res = unwrapBridgeJson(bridge("cryptoOp", "randomBytes", typedArray.byteLength));
+        const bytes = base64ToBytes(res.b64);
+        new _Uint8Array(typedArray.buffer, typedArray.byteOffset, typedArray.byteLength).set(bytes);
+      }
+      return typedArray;
+    },
+    subtle: (function () {
+      const SUBTLE_ALGS = {
+        "SHA-1": "sha1",
+        "SHA-256": "sha256",
+        "SHA-384": "sha384",
+        "SHA-512": "sha512",
+      };
+      function subtleUnsupported(method) {
+        const err = makeCodedError(
+          "CAPABILITY_UNSUPPORTED",
+          "CAPABILITY_UNSUPPORTED: crypto.subtle." + method + " is not supported in run_code sandbox",
+          _JSON_stringify({ method: "crypto.subtle." + method })
+        );
+        err.name = "NotSupportedError";
+        return _Promise.reject(err);
+      }
+      return {
+        digest: function digest(algorithm, data) {
+          return new _Promise((resolve, reject) => {
+            try {
+              const rawAlg =
+                typeof algorithm === "string"
+                  ? algorithm
+                  : algorithm && typeof algorithm === "object" && typeof algorithm.name === "string"
+                    ? algorithm.name
+                    : null;
+              if (!rawAlg) {
+                throw new _TypeError("Invalid algorithm argument");
+              }
+              const nodeAlg = SUBTLE_ALGS[rawAlg.toUpperCase()];
+              if (!nodeAlg) {
+                const err = new _Error("Unrecognized or unsupported digest algorithm: " + rawAlg);
+                err.name = "NotSupportedError";
+                throw err;
+              }
+              const bytes = viewToBytes(data);
+              const b64 = bytesToBase64(bytes);
+              const res = unwrapBridgeJson(bridge("cryptoOp", "subtleDigest", nodeAlg, b64));
+              const out = base64ToBytes(res.b64);
+              resolve(out.buffer.slice(out.byteOffset, out.byteOffset + out.byteLength));
+            } catch (err) {
+              reject(err);
+            }
+          });
+        },
+        encrypt: function encrypt() { return subtleUnsupported("encrypt"); },
+        decrypt: function decrypt() { return subtleUnsupported("decrypt"); },
+        sign: function sign() { return subtleUnsupported("sign"); },
+        verify: function verify() { return subtleUnsupported("verify"); },
+        generateKey: function generateKey() { return subtleUnsupported("generateKey"); },
+        deriveKey: function deriveKey() { return subtleUnsupported("deriveKey"); },
+        deriveBits: function deriveBits() { return subtleUnsupported("deriveBits"); },
+        importKey: function importKey() { return subtleUnsupported("importKey"); },
+        exportKey: function exportKey() { return subtleUnsupported("exportKey"); },
+        wrapKey: function wrapKey() { return subtleUnsupported("wrapKey"); },
+        unwrapKey: function unwrapKey() { return subtleUnsupported("unwrapKey"); },
+      };
+    })(),
   };
 
   globalThis.AbortSignal = GuestAbortSignal;
@@ -1648,6 +1817,21 @@ function buildSandbox(state) {
         }
       }
 
+      case "bufWrite": {
+        try {
+          const len = Math.max(0, Number(b) || 0);
+          const tmp = Buffer.alloc(len);
+          const written = tmp.write(a, 0, len, c);
+          return JSON.stringify({
+            ok: true,
+            written,
+            b64: tmp.subarray(0, written).toString("base64"),
+          });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
       case "bufIsEncoding":
         return Buffer.isEncoding(a);
 
@@ -1839,6 +2023,10 @@ function buildSandbox(state) {
           }
           if (a === "getHashes") {
             return JSON.stringify({ ok: true, value: crypto.getHashes() });
+          }
+          if (a === "subtleDigest") {
+            const digest = crypto.createHash(b).update(Buffer.from(c || "", "base64")).digest();
+            return JSON.stringify({ ok: true, b64: digest.toString("base64") });
           }
           throw new TypeError("Unknown crypto operation: " + String(a));
         } catch (err) {
