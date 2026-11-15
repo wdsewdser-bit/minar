@@ -178,6 +178,13 @@ pub struct CapabilityDowngradeLoadResult {
 
 /// 能力降级跨会话存储抽象 / Cross-session persistence trait for capability downgrades.
 pub trait CapabilityDowngradeStore: Send + Sync + 'static {
+    /// Stable identity for Actor persistence ownership. File-backed wrappers must
+    /// forward this identity so successors wait for an older unjoined worker.
+    /// Without an identity, only Actors sharing the same Arc are serialized.
+    fn persistence_identity(&self) -> Option<String> {
+        None
+    }
+
     /// 加载当前能力表版本下未过期（<= 7 天）的降级记录；文件损坏时返回空列表并附带告警，绝不崩溃。
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult;
 
@@ -317,9 +324,7 @@ impl FileCapabilityDowngradeStore {
         for attempt in 0..5 {
             match fs::read_to_string(&self.path) {
                 Ok(content) => return Ok(content),
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 =>
-                {
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
                     last_err = Some(err);
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -350,7 +355,9 @@ impl FileCapabilityDowngradeStore {
         Ok(parsed.entries)
     }
 
-    fn read_existing_or_empty_locked(&self) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
+    fn read_existing_or_empty_locked(
+        &self,
+    ) -> (Vec<DowngradeRecord>, Option<EphemeralNotification>) {
         if !self.path.exists() {
             return (Vec::new(), None);
         }
@@ -443,9 +450,7 @@ impl FileCapabilityDowngradeStore {
                     rename_err = None;
                     break;
                 }
-                Err(err)
-                    if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 =>
-                {
+                Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied && attempt < 4 => {
                     rename_err = Some(err);
                     std::thread::sleep(Duration::from_millis(5));
                 }
@@ -465,6 +470,31 @@ impl FileCapabilityDowngradeStore {
 }
 
 impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
+    fn persistence_identity(&self) -> Option<String> {
+        // Resolve existing ancestors too, including symlinked parents of a not-yet
+        // created state file. Lexical normalization handles relative path aliases.
+        let absolute = std::path::absolute(&self.path).ok()?;
+        let mut base = absolute.as_path();
+        let mut suffix = Vec::new();
+        let canonical = loop {
+            if let Ok(path) = base.canonicalize() {
+                break path;
+            }
+            suffix.push(base.file_name()?.to_owned());
+            base = base.parent()?;
+        };
+        let mut path = canonical;
+        for component in suffix.into_iter().rev() {
+            path.push(component);
+        }
+        let key = path.to_string_lossy().into_owned();
+        Some(if cfg!(windows) {
+            key.to_lowercase()
+        } else {
+            key
+        })
+    }
+
     fn load(&self, current_table_version: &str, now_ms: i64) -> CapabilityDowngradeLoadResult {
         let _guard = self.io_lock.lock().expect("store io_lock");
         let _file_lock = match self.acquire_process_lock() {
@@ -502,7 +532,9 @@ impl CapabilityDowngradeStore for FileCapabilityDowngradeStore {
         let target_key = record.key();
         let mut next_entries: Vec<DowngradeRecord> = existing
             .into_iter()
-            .filter(|rec| rec.is_valid_for(current_table_version, now_ms) && rec.key() != target_key)
+            .filter(|rec| {
+                rec.is_valid_for(current_table_version, now_ms) && rec.key() != target_key
+            })
             .collect();
         next_entries.push(record);
 
@@ -572,7 +604,7 @@ pub struct CacheDowngradeEvent {
     pub persist_warning: Option<EphemeralNotification>,
 }
 
-/// 可投递至 `spawn_blocking` 的延迟持久化事务 / Deferred persistence transaction for `spawn_blocking`.
+/// 可投递至阻塞持久化执行器的事务 / Deferred transaction for a blocking persistence executor.
 #[derive(Clone)]
 pub struct PersistDowngradeTask {
     store: Arc<dyn CapabilityDowngradeStore>,
@@ -581,8 +613,8 @@ pub struct PersistDowngradeTask {
 }
 
 impl PersistDowngradeTask {
-    /// 执行写入持久化存储（同步阻塞 I/O，应在 `spawn_blocking` 中调用）。
-    /// Execute persistence I/O (blocking; intended to run inside `spawn_blocking`).
+    /// 执行写入持久化存储（同步阻塞 I/O；Actor 仅在专用持久化线程中调用）。
+    /// Execute blocking I/O; the Actor calls this only on its dedicated persistence thread.
     pub fn execute(self) -> std::io::Result<()> {
         self.store.upsert(
             self.record.clone(),
@@ -738,11 +770,7 @@ impl CacheInvalidationGuard {
     /// 仅清除由临时越级（`Once`/`Turn`）挂起的核验，保留 `Pinned` 跨回合切思考核验。
     /// Clear only temporary (`Once`/`Turn`) pending checks, preserving `Pinned` cross-turn checks.
     pub fn clear_temporary_pending(&mut self) {
-        if self
-            .pending_check
-            .as_ref()
-            .is_some_and(|p| p.is_temporary)
-        {
+        if self.pending_check.as_ref().is_some_and(|p| p.is_temporary) {
             self.pending_check = None;
         }
     }
@@ -765,7 +793,7 @@ impl CacheInvalidationGuard {
     }
 
     /// 将在后台阻塞线程加载完成的结果注入守卫（供 `SessionActor` 异步启动使用）。
-    /// Hydrate guard with store and preload result loaded on `spawn_blocking`.
+    /// Hydrate guard with store and preload result from the dedicated persistence worker.
     pub fn apply_loaded_state(
         &mut self,
         capability_table_version: impl Into<String>,
@@ -784,7 +812,7 @@ impl CacheInvalidationGuard {
         self.startup_warnings = load_result.warnings;
     }
 
-    /// 仅更新内存降级集合并返回待在 `spawn_blocking` 中执行的清理凭据。
+    /// 仅更新内存降级集合并返回待在有序持久化执行器中执行的清理凭据。
     pub fn clear_channel_in_memory(
         &mut self,
         provider_id: &ProviderId,
@@ -801,7 +829,7 @@ impl CacheInvalidationGuard {
         })
     }
 
-    /// 仅清空内存降级集合并返回持久化句柄以供 `spawn_blocking` 异步清理。
+    /// 仅清空内存降级集合并返回持久化句柄以供有序执行器清理。
     pub fn clear_all_in_memory(&mut self) -> Option<Arc<dyn CapabilityDowngradeStore>> {
         self.downgraded.clear();
         self.store.as_ref().map(Arc::clone)
@@ -958,8 +986,9 @@ impl CacheInvalidationGuard {
             let pid = task.record.provider_id.clone();
             let mid = task.record.model_id.clone();
             if let Err(err) = task.execute() {
-                event.persist_warning =
-                    Some(PersistDowngradeTask::make_persist_failed_warning(&pid, &mid, &err));
+                event.persist_warning = Some(PersistDowngradeTask::make_persist_failed_warning(
+                    &pid, &mid, &err,
+                ));
             }
         }
         Some(event)

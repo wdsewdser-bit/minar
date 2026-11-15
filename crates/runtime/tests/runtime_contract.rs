@@ -6,15 +6,13 @@ use std::time::Duration;
 
 use harness_runtime::{
     default_capability_downgrades_path, evaluate_idle_squash_policy, CacheInvalidationGuard,
-    CapabilityDowngradeStore, Clock, DowngradeRecord, FakeBackend, FakeStepScript,
-    FakeToolRunner, FileCapabilityDowngradeStore, IdleSquashContext, ManualClock, ModelChannelKey,
-    RoutingMode, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState,
-    SlumpGuard, SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig,
-    ToolExecResult, TurnRequest, CACHE_INVALIDATION_WARNING_CODE,
-    CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
-    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE,
-    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, RUN_FINISHED_REASON_EMPTY_RESPONSE,
-    RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
+    CapabilityDowngradeStore, Clock, DowngradeRecord, FakeBackend, FakeStepScript, FakeToolRunner,
+    FileCapabilityDowngradeStore, IdleSquashContext, ManualClock, ModelChannelKey, RoutingMode,
+    RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorState, SlumpGuard,
+    SlumpSignal, SquashDecision, SquashSkipReason, TierRouter, TierRouterConfig, ToolExecResult,
+    TurnRequest, CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
+    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH,
+    RUN_FINISHED_REASON_EMPTY_RESPONSE, RUN_FINISHED_REASON_SUCCEEDED, SLUMP_HEADER,
 };
 use harness_types::events::{
     EphemeralNotification, PersistentEvent, PreflightCompileStatus, RunStatus,
@@ -426,12 +424,7 @@ async fn duplicate_turn_overrides_overwrite_and_still_revert_to_original_baselin
 async fn unavailable_model_override_returns_deterministic_rejection() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
-    let actor = spawn_actor(
-        Tier::Med,
-        HarnessFeatures::ultra_saver(),
-        backend,
-        tools,
-    );
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::ultra_saver(), backend, tools);
 
     let bad_sel = ModelSelector {
         tier: None,
@@ -718,8 +711,10 @@ async fn empty_model_turn_and_empty_user_input_behave_cleanly() {
 
     // 空输入边界拒绝，不影响状态机继续服务 / Empty user input rejected cleanly.
     let err = actor
-        .submit_turn(TurnRequest::new("   
-	 "))
+        .submit_turn(TurnRequest::new(
+            "   
+	 ",
+        ))
         .await
         .expect_err("empty input rejected");
     assert_eq!(err, RuntimeError::EmptyTurnInput);
@@ -1616,7 +1611,10 @@ async fn cache_guard_persists_across_sessions_and_routes_new_session_to_path_b()
     ]);
     let actor1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(FakeToolRunner::new()))
         .expect("spawn 1");
-    let _ = actor1.submit_turn(TurnRequest::new("t1")).await.expect("t1");
+    let _ = actor1
+        .submit_turn(TurnRequest::new("t1"))
+        .await
+        .expect("t1");
     let t2 = actor1
         .submit_turn(TurnRequest::new("t2").with_override(ModelSelector {
             tier: None,
@@ -1641,12 +1639,14 @@ async fn cache_guard_persists_across_sessions_and_routes_new_session_to_path_b()
     let actor2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new()))
         .expect("spawn 2");
     let s2_turn = actor2
-        .submit_turn(TurnRequest::new("new session").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
+        .submit_turn(
+            TurnRequest::new("new session").with_override(ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            }),
+        )
         .await
         .expect("s2 turn");
     assert_eq!(
@@ -1786,8 +1786,8 @@ async fn cache_guard_manual_clear_channel_and_clear_all_restore_path_a() {
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     backend.push_script(FakeStepScript::text_with_cache_read("after clear", 10_000));
-    let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
-        .expect("spawn");
+    let actor =
+        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
 
     // 仅清除 claude/opus：opus 恢复路径 A，haiku 仍保持降级。
     actor
@@ -1796,12 +1796,14 @@ async fn cache_guard_manual_clear_channel_and_clear_all_restore_path_a() {
         .expect("clear opus");
 
     let t = actor
-        .submit_turn(TurnRequest::new("opus restored").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
+        .submit_turn(
+            TurnRequest::new("opus restored").with_override(ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            }),
+        )
         .await
         .expect("turn");
     assert_eq!(t.override_outcomes[0].routing_mode, RoutingMode::InPlace);
@@ -1935,7 +1937,9 @@ fn cache_guard_atomic_write_failure_preserves_previous_file() {
         .map(|e| e.expect("entry").file_name().to_string_lossy().into_owned())
         .collect();
     assert!(
-        entries_in_dir.iter().any(|f| f == "capability_downgrades.json"),
+        entries_in_dir
+            .iter()
+            .any(|f| f == "capability_downgrades.json"),
         "expected target file in {:?}",
         entries_in_dir
     );
@@ -2077,12 +2081,14 @@ async fn once_single_step_turn_emits_effort_changed_and_sets_run_finished_revert
     let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), backend, tools);
 
     let outcome = handle
-        .submit_turn(TurnRequest::new("once single step").with_override(ModelSelector {
-            tier: Some(Tier::High),
-            explicit_model: None,
-            thinking: None,
-            duration: OverrideDuration::Once,
-        }))
+        .submit_turn(
+            TurnRequest::new("once single step").with_override(ModelSelector {
+                tier: Some(Tier::High),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Once,
+            }),
+        )
         .await
         .expect("turn ok");
 
@@ -2132,7 +2138,12 @@ async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_panic("simulated host tool panic");
 
-    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        tools,
+    );
 
     let panicked = handle
         .submit_turn(TurnRequest::new("panic turn").with_override(ModelSelector {
@@ -2145,11 +2156,7 @@ async fn tool_panic_fails_turn_reverts_tier_and_returns_actor_to_idle() {
         .expect("actor stays alive after tool panic");
 
     assert_eq!(panicked.status, RunStatus::Failed);
-    assert!(panicked
-        .error
-        .as_deref()
-        .unwrap_or("")
-        .contains("panicked"));
+    assert!(panicked.error.as_deref().unwrap_or("").contains("panicked"));
     assert!(panicked.reverted_to_baseline);
     assert_eq!(panicked.post_turn_target.tier, Tier::Low);
 
@@ -2185,7 +2192,12 @@ async fn set_effort_once_during_waiting_gate_applies_to_next_step_and_is_not_eat
         ToolExecResult::ok_readonly("read ok"),
     ));
 
-    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        tools,
+    );
     let h2 = handle.clone();
     let turn_fut = tokio::spawn(async move { h2.submit_turn(TurnRequest::new("gate test")).await });
 
@@ -2225,7 +2237,12 @@ async fn set_effort_turn_while_queued_applies_to_queued_turn_without_early_rever
         FakeStepScript::text("turn2"),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
-    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        tools,
+    );
 
     let h1 = handle.clone();
     let t1 = tokio::spawn(async move { h1.submit_turn(TurnRequest::new("t1")).await });
@@ -2292,7 +2309,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 _name: String,
                 _input: serde_json::Value,
                 _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>>
+            {
                 let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let started = Arc::clone(&self.started);
                 let release = Arc::clone(&self.release);
@@ -2377,7 +2395,8 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 _name: String,
                 _input: serde_json::Value,
                 _cancel: tokio_util::sync::CancellationToken,
-            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>> {
+            ) -> std::pin::Pin<Box<dyn std::future::Future<Output = ToolExecResult> + Send + 'static>>
+            {
                 let idx = self.step.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                 let started = Arc::clone(&self.started);
                 let release = Arc::clone(&self.release);
@@ -2458,6 +2477,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     cache_read_tokens: 10_000,
                     cache_write_tokens: 0,
                     reasoning_tokens: None,
+                    ..Default::default()
                 },
             }),
             Ok(harness_types::ModelEvent::Usage {
@@ -2467,6 +2487,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     reasoning_tokens: None,
+                    ..Default::default()
                 },
             }),
             Ok(harness_types::ModelEvent::TextDelta {
@@ -2485,6 +2506,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     cache_read_tokens: 9_000,
                     cache_write_tokens: 0,
                     reasoning_tokens: None,
+                    ..Default::default()
                 },
             }),
             Ok(harness_types::ModelEvent::Usage {
@@ -2494,6 +2516,7 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
                     cache_read_tokens: 0,
                     cache_write_tokens: 0,
                     reasoning_tokens: None,
+                    ..Default::default()
                 },
             }),
             Ok(harness_types::ModelEvent::TextDelta {
@@ -2507,7 +2530,12 @@ async fn cache_guard_multi_frame_usage_pinned_cross_turn_and_shadow_compaction_p
         FakeStepScript::text_with_cache_read("pinned dropped", 2_000),
     ]);
     let tools = Arc::new(FakeToolRunner::new());
-    let handle = spawn_actor(Tier::Low, HarnessFeatures::default(), Arc::clone(&backend), tools);
+    let handle = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        Arc::clone(&backend),
+        tools,
+    );
 
     let o1 = handle
         .submit_turn(TurnRequest::new("t1"))
@@ -2688,11 +2716,17 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
     };
     let handle = spawn_actor(Tier::Low, features, backend, tools);
 
-    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
+    let o1 = handle
+        .submit_turn(TurnRequest::new("t1"))
+        .await
+        .expect("o1");
     assert_eq!(o1.slump_escalations.len(), 1);
     assert_eq!(o1.post_turn_target.tier, Tier::Low);
 
-    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    let o2 = handle
+        .submit_turn(TurnRequest::new("t2"))
+        .await
+        .expect("o2");
     assert!(
         o2.slump_escalations.is_empty(),
         "tracked run_code success should reset slump counter"
@@ -2864,14 +2898,20 @@ async fn corrupted_store_startup_warning_surfaces_on_first_turn_only() {
     .with_downgrade_store(store, "v1", clock);
     let handle = SessionActorHandle::spawn(cfg, backend, tools).expect("spawn");
 
-    let o1 = handle.submit_turn(TurnRequest::new("t1")).await.expect("o1");
+    let o1 = handle
+        .submit_turn(TurnRequest::new("t1"))
+        .await
+        .expect("o1");
     assert!(o1.warnings.iter().any(|w| matches!(
         w,
         EphemeralNotification::ServerWarning { code, .. }
             if code == CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE
     )));
 
-    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    let o2 = handle
+        .submit_turn(TurnRequest::new("t2"))
+        .await
+        .expect("o2");
     assert!(!o2.warnings.iter().any(|w| matches!(
         w,
         EphemeralNotification::ServerWarning { code, .. }
@@ -2904,7 +2944,12 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         retryable: true,
     }));
     let tools_fail = Arc::new(FakeToolRunner::new());
-    let handle_fail = spawn_actor(Tier::Low, HarnessFeatures::default(), backend_fail, tools_fail);
+    let handle_fail = spawn_actor(
+        Tier::Low,
+        HarnessFeatures::default(),
+        backend_fail,
+        tools_fail,
+    );
     let failed_outcome = handle_fail
         .submit_turn(TurnRequest::new("err"))
         .await
@@ -2969,7 +3014,8 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
     let tmp = tempfile::tempdir().expect("tempdir");
     let store_path = default_capability_downgrades_path(tmp.path());
     let file_store = Arc::new(
-        FileCapabilityDowngradeStore::new(&store_path).with_lock_timeout(Duration::from_millis(250)),
+        FileCapabilityDowngradeStore::new(&store_path)
+            .with_lock_timeout(Duration::from_millis(250)),
     );
     let lock_path = file_store.lock_path();
     let clock = Arc::new(ManualClock::new(1_700_000_000_000));
@@ -2993,8 +3039,8 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
         Arc::clone(&clock) as Arc<dyn Clock>,
     );
     cfg.router_config.baseline_tier = Tier::High;
-    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
-        .expect("spawn");
+    let handle =
+        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
 
     // Turn 1 建立 10_000 基线（未持锁）。
     assert!(handle
@@ -3029,7 +3075,10 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
     let t0 = std::time::Instant::now();
     let cancelled = handle.cancel_active_turn().await.expect("cancel returns");
     let cancel_elapsed = t0.elapsed();
-    assert!(cancelled, "active turn should accept cancel during PersistingDowngrade");
+    assert!(
+        cancelled,
+        "active turn should accept cancel during PersistingDowngrade"
+    );
     assert!(
         cancel_elapsed < Duration::from_millis(120),
         "cancel_active_turn must not be blocked by file lock wait: {:?}",
@@ -3038,11 +3087,15 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
 
     let o2 = rx2.await.expect("recv2").expect("outcome2");
     assert_eq!(o2.status, RunStatus::Cancelled);
-    assert!(o2.warnings.iter().any(|w| matches!(
-        w,
-        EphemeralNotification::ServerWarning { code, .. }
-            if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
-    )), "expected persist timeout warning on cancelled turn: {:?}", o2.warnings);
+    assert!(
+        o2.warnings.iter().any(|w| matches!(
+            w,
+            EphemeralNotification::ServerWarning { code, .. }
+                if code == CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE
+        )),
+        "expected persist timeout warning on cancelled turn: {:?}",
+        o2.warnings
+    );
 
     drop(held_lock);
     handle.shutdown().await.expect("shutdown");
@@ -3064,8 +3117,8 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
         clock as Arc<dyn Clock>,
     );
     cfg2.router_config.baseline_tier = Tier::High;
-    let handle2 = SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new()))
-        .expect("spawn2");
+    let handle2 =
+        SessionActorHandle::spawn(cfg2, backend2, Arc::new(FakeToolRunner::new())).expect("spawn2");
     assert!(handle2
         .submit_turn(TurnRequest::new("warm"))
         .await
@@ -3083,12 +3136,14 @@ async fn cache_guard_held_lock_times_out_with_persist_warning_and_actor_handles_
     held_lock2.lock().expect("hold lock2");
 
     let o3 = handle2
-        .submit_turn(TurnRequest::new("drop-succeed").with_override(ModelSelector {
-            tier: None,
-            explicit_model: None,
-            thinking: Some(ThinkingLevel::XHigh),
-            duration: OverrideDuration::Turn,
-        }))
+        .submit_turn(
+            TurnRequest::new("drop-succeed").with_override(ModelSelector {
+                tier: None,
+                explicit_model: None,
+                thinking: Some(ThinkingLevel::XHigh),
+                duration: OverrideDuration::Turn,
+            }),
+        )
         .await
         .expect("turn succeeds despite persist timeout");
     assert_eq!(o3.status, RunStatus::Succeeded);
@@ -3213,7 +3268,11 @@ async fn set_effort_turn_binds_to_next_queued_turn_and_rejects_conflict_with_exp
             })
             .await
             .expect_err("conflict must be rejected explicitly");
-        assert!(matches!(err, RuntimeError::EffortOverrideConflict { .. }), "got {:?}", err);
+        assert!(
+            matches!(err, RuntimeError::EffortOverrideConflict { .. }),
+            "got {:?}",
+            err
+        );
 
         r1.notify_one();
         let _o1 = rx1.await.expect("r1").expect("o1");
@@ -3246,17 +3305,22 @@ async fn once_step_revert_then_pinned_step_reports_last_executed_target_as_effec
     );
 
     let outcome = handle
-        .submit_turn(TurnRequest::new("once then pinned").with_override(ModelSelector {
-            tier: Some(Tier::High),
-            explicit_model: None,
-            thinking: None,
-            duration: OverrideDuration::Once,
-        }))
+        .submit_turn(
+            TurnRequest::new("once then pinned").with_override(ModelSelector {
+                tier: Some(Tier::High),
+                explicit_model: None,
+                thinking: None,
+                duration: OverrideDuration::Once,
+            }),
+        )
         .await
         .expect("turn ok");
 
     assert_eq!(outcome.status, RunStatus::Succeeded);
-    assert!(outcome.reverted_to_baseline, "step 1 Once revert occurred mid-turn");
+    assert!(
+        outcome.reverted_to_baseline,
+        "step 1 Once revert occurred mid-turn"
+    );
     assert_eq!(
         outcome.effective_target.tier,
         Tier::Med,
@@ -3270,7 +3334,8 @@ async fn once_step_revert_then_pinned_step_reports_last_executed_target_as_effec
 }
 
 #[tokio::test]
-async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_applies_next_request() {
+async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_applies_next_request()
+{
     let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
     let s1 = Arc::new(Notify::new());
     let r1 = Arc::new(Notify::new());
@@ -3315,15 +3380,24 @@ async fn set_effort_once_during_ending_step_does_not_pollute_current_turn_and_ap
     );
 
     // 下一次实际发出的模型请求（T2）消费该 Once 并正确归还。
-    let o2 = handle.submit_turn(TurnRequest::new("t2")).await.expect("o2");
+    let o2 = handle
+        .submit_turn(TurnRequest::new("t2"))
+        .await
+        .expect("o2");
     assert_eq!(o2.effective_target.tier, Tier::High);
     assert!(o2.reverted_to_baseline);
     assert_eq!(o2.post_turn_target.tier, Tier::Low);
 
-    let o3 = handle.submit_turn(TurnRequest::new("t3")).await.expect("o3");
+    let o3 = handle
+        .submit_turn(TurnRequest::new("t3"))
+        .await
+        .expect("o3");
     assert_eq!(o3.effective_target.tier, Tier::Low);
     let reqs = backend.recorded_requests();
-    assert_eq!(reqs.iter().map(|r| r.tier).collect::<Vec<_>>(), vec![Tier::Low, Tier::High, Tier::Low]);
+    assert_eq!(
+        reqs.iter().map(|r| r.tier).collect::<Vec<_>>(),
+        vec![Tier::Low, Tier::High, Tier::Low]
+    );
 }
 
 #[test]
@@ -3375,12 +3449,19 @@ fn cache_guard_read_failure_on_upsert_aborts_write_and_preserves_old_file() {
                 1_700_000_001_000,
             )
             .expect_err("read failure must abort upsert instead of wiping file");
-        assert!(err.raw_os_error() == Some(32) || err.kind() == std::io::ErrorKind::PermissionDenied, "unexpected err: {:?}", err);
+        assert!(
+            err.raw_os_error() == Some(32) || err.kind() == std::io::ErrorKind::PermissionDenied,
+            "unexpected err: {:?}",
+            err
+        );
         drop(exclusive_guard);
     }
 
     let after_bytes = std::fs::read(&store_path).expect("read after aborted upsert");
-    assert_eq!(after_bytes, original_bytes, "existing file bytes must be preserved intact");
+    assert_eq!(
+        after_bytes, original_bytes,
+        "existing file bytes must be preserved intact"
+    );
     let loaded = store.load("v1", 1_700_000_001_500);
     assert_eq!(loaded.entries.len(), 1);
     assert_eq!(loaded.entries[0].model_id, "opus");
@@ -3401,8 +3482,8 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
         HarnessFeatures::default(),
         test_router_config(Tier::Low),
     );
-    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
-        .expect("spawn");
+    let handle =
+        SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new())).expect("spawn");
 
     let rx1 = handle
         .submit_turn_channel(TurnRequest::new("active"))
@@ -3431,4 +3512,451 @@ async fn shutdown_awaits_aborted_tasks_closes_queue_and_rejects_remaining_comman
         handle.submit_turn(TurnRequest::new("after shutdown")).await,
         Err(RuntimeError::ActorClosed)
     );
+}
+
+// A deterministic slow disk: gates are outside the file lock, so independent
+// spawn_blocking operations would overtake one another in the old implementation.
+#[derive(Default)]
+struct DiskGate {
+    entered: Notify,
+    released: Mutex<bool>,
+    wake: std::sync::Condvar,
+}
+impl DiskGate {
+    fn block(&self) {
+        self.entered.notify_one();
+        let guard = self.released.lock().expect("gate");
+        let (guard, _) = self
+            .wake
+            .wait_timeout_while(guard, Duration::from_secs(20), |v| !*v)
+            .expect("gate wait");
+        assert!(*guard, "test did not release slow storage");
+    }
+    async fn entered(&self) {
+        tokio::time::timeout(Duration::from_secs(5), self.entered.notified())
+            .await
+            .expect("storage entered");
+    }
+    fn release(&self) {
+        *self.released.lock().expect("gate") = true;
+        self.wake.notify_all();
+    }
+}
+struct SlowDisk {
+    file: FileCapabilityDowngradeStore,
+    load: Option<Arc<DiskGate>>,
+    write: Option<Arc<DiskGate>>,
+    clear: Option<Arc<DiskGate>>,
+    operations: Mutex<Vec<&'static str>>,
+}
+impl SlowDisk {
+    fn new(path: &std::path::Path) -> Self {
+        Self {
+            file: FileCapabilityDowngradeStore::new(path),
+            load: None,
+            write: None,
+            clear: None,
+            operations: Mutex::new(Vec::new()),
+        }
+    }
+}
+impl CapabilityDowngradeStore for SlowDisk {
+    fn persistence_identity(&self) -> Option<String> {
+        self.file.persistence_identity()
+    }
+    fn load(&self, version: &str, now: i64) -> harness_runtime::CapabilityDowngradeLoadResult {
+        if let Some(gate) = &self.load {
+            gate.block();
+        }
+        self.operations.lock().expect("operations").push("load");
+        self.file.load(version, now)
+    }
+    fn upsert(&self, record: DowngradeRecord, version: &str, now: i64) -> std::io::Result<()> {
+        if let Some(gate) = &self.write {
+            gate.block();
+        }
+        self.operations.lock().expect("operations").push("write");
+        self.file.upsert(record, version, now)
+    }
+    fn clear_channel(
+        &self,
+        provider: &ProviderId,
+        model: &str,
+        version: &str,
+        now: i64,
+    ) -> std::io::Result<()> {
+        if let Some(gate) = &self.clear {
+            gate.block();
+        }
+        self.operations
+            .lock()
+            .expect("operations")
+            .push("clear_channel");
+        self.file.clear_channel(provider, model, version, now)
+    }
+    fn clear_all(&self) -> std::io::Result<()> {
+        if let Some(gate) = &self.clear {
+            gate.block();
+        }
+        self.operations
+            .lock()
+            .expect("operations")
+            .push("clear_all");
+        self.file.clear_all()
+    }
+}
+fn disk_actor(store: Arc<dyn CapabilityDowngradeStore>) -> SessionActorHandle {
+    let (backend, cfg) = lossless_backend_with_opus_baseline();
+    backend.push_scripts([
+        FakeStepScript::text_with_cache_read("warm", 10_000),
+        FakeStepScript::text_with_cache_read("drop", 4_000),
+    ]);
+    SessionActorHandle::spawn(
+        cfg.with_downgrade_store(store, "v1", Arc::new(ManualClock::new(1_700_000_000_000))),
+        backend,
+        Arc::new(FakeToolRunner::new()),
+    )
+    .expect("spawn disk actor")
+}
+fn disk_switch() -> TurnRequest {
+    TurnRequest::new("switch").with_override(ModelSelector {
+        tier: None,
+        explicit_model: None,
+        thinking: Some(ThinkingLevel::XHigh),
+        duration: OverrideDuration::Turn,
+    })
+}
+async fn assert_restart_routing(path: &std::path::Path, expected: RoutingMode) {
+    let actor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(path)));
+    let result = actor
+        .submit_turn(disk_switch())
+        .await
+        .expect("restart turn");
+    assert_eq!(result.override_outcomes[0].routing_mode, expected);
+    actor.shutdown().await.expect("restart shutdown");
+}
+
+#[tokio::test]
+async fn slow_write_then_channel_or_global_clear_stays_cleared_after_restart() {
+    for all in [false, true] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let path = temp.path().join("state.json");
+        let gate = Arc::new(DiskGate::default());
+        let mut disk = SlowDisk::new(&path);
+        disk.write = Some(Arc::clone(&gate));
+        let disk = Arc::new(disk);
+        let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
+        actor
+            .submit_turn(TurnRequest::new("warm"))
+            .await
+            .expect("warm");
+        let turn = actor
+            .submit_turn_channel(disk_switch())
+            .await
+            .expect("switch");
+        gate.entered().await;
+        let clear_actor = actor.clone();
+        let clear = tokio::spawn(async move {
+            if all {
+                clear_actor.clear_all_capability_downgrades().await
+            } else {
+                clear_actor
+                    .clear_capability_downgrade(ProviderId("claude".into()), "opus")
+                    .await
+            }
+        });
+        // Barrier: clear was processed while the old write was in-flight.
+        tokio::task::yield_now().await;
+        actor.snapshot().await.expect("barrier");
+        assert!(!clear.is_finished(), "clear must not overtake a slow write");
+        gate.release();
+        clear.await.expect("clear task").expect("clear");
+        turn.await.expect("turn reply").expect("turn");
+        actor.shutdown().await.expect("shutdown");
+        assert!(disk.file.read_raw_entries().expect("read").is_empty());
+        assert_restart_routing(&path, RoutingMode::InPlace).await;
+    }
+}
+
+#[tokio::test]
+async fn slow_clear_then_new_downgrade_survives_restart() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("state.json");
+    let gate = Arc::new(DiskGate::default());
+    let mut disk = SlowDisk::new(&path);
+    disk.clear = Some(Arc::clone(&gate));
+    let disk = Arc::new(disk);
+    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
+    actor
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm");
+    let h = actor.clone();
+    let clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
+    gate.entered().await;
+    let turn = actor
+        .submit_turn_channel(disk_switch())
+        .await
+        .expect("switch");
+    // Waiting for a storage reply must not block control commands.
+    actor.snapshot().await.expect("responsive during clear");
+    gate.release();
+    clear.await.expect("clear task").expect("clear");
+    assert_eq!(
+        turn.await
+            .expect("turn reply")
+            .expect("turn")
+            .cache_downgrades
+            .len(),
+        1
+    );
+    actor.shutdown().await.expect("shutdown");
+    assert_eq!(disk.file.read_raw_entries().expect("read").len(), 1);
+    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
+}
+
+#[tokio::test]
+async fn successful_shutdown_joins_slow_clear_before_new_actor_writes() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("state.json");
+    let gate = Arc::new(DiskGate::default());
+    let mut disk = SlowDisk::new(&path);
+    disk.clear = Some(Arc::clone(&gate));
+    let disk = Arc::new(disk);
+    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
+    actor
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm");
+    actor.submit_turn(disk_switch()).await.expect("downgrade");
+    let h = actor.clone();
+    let clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
+    gate.entered().await;
+    let h = actor.clone();
+    let mut shutdown = tokio::spawn(async move { h.shutdown().await });
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut shutdown)
+            .await
+            .is_err()
+    );
+    assert_eq!(actor.snapshot().await, Err(RuntimeError::ActorClosed));
+    gate.release();
+    clear
+        .await
+        .expect("clear task")
+        .expect("in-flight clear completed");
+    shutdown
+        .await
+        .expect("shutdown task")
+        .expect("joined successfully");
+    actor.shutdown().await.expect("idempotent success");
+    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+    successor
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("new warm");
+    successor
+        .submit_turn(disk_switch())
+        .await
+        .expect("new write");
+    successor.shutdown().await.expect("new shutdown");
+    assert_eq!(
+        *disk.operations.lock().expect("operations"),
+        vec!["load", "write", "clear_all"]
+    );
+    assert_eq!(
+        disk.file
+            .read_raw_entries()
+            .expect("new record survives old clear")
+            .len(),
+        1
+    );
+    assert_restart_routing(&path, RoutingMode::ShadowConsultAndInject).await;
+}
+
+#[tokio::test]
+async fn shutdown_timeout_discards_queued_storage_and_same_path_successor_waits() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let path = temp.path().join("state.json");
+    let gate = Arc::new(DiskGate::default());
+    let mut disk = SlowDisk::new(&path);
+    disk.write = Some(Arc::clone(&gate));
+    let disk = Arc::new(disk);
+    let actor = disk_actor(Arc::clone(&disk) as Arc<dyn CapabilityDowngradeStore>);
+    actor
+        .submit_turn(TurnRequest::new("warm"))
+        .await
+        .expect("warm");
+    let turn = actor
+        .submit_turn_channel(disk_switch())
+        .await
+        .expect("switch");
+    gate.entered().await;
+    let h = actor.clone();
+    let queued_clear = tokio::spawn(async move { h.clear_all_capability_downgrades().await });
+    tokio::task::yield_now().await;
+    actor.snapshot().await.expect("clear admitted");
+    assert_eq!(
+        actor.shutdown().await,
+        Err(RuntimeError::ShutdownNotConverged)
+    );
+    assert_eq!(
+        actor.shutdown().await,
+        Err(RuntimeError::ShutdownNotConverged)
+    );
+    assert_eq!(
+        actor.submit_turn(TurnRequest::new("closed")).await,
+        Err(RuntimeError::ActorClosed)
+    );
+    assert_eq!(
+        turn.await.expect("turn reply"),
+        Err(RuntimeError::ActorClosed)
+    );
+    assert!(!path.exists(), "in-flight write is still gated");
+
+    // Different File store instance, same path. New initialization cannot race
+    // the predecessor's late write even though the predecessor reported timeout.
+    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+    let mut snapshot = Box::pin(successor.snapshot());
+    assert!(
+        tokio::time::timeout(Duration::from_millis(40), &mut snapshot)
+            .await
+            .is_err()
+    );
+    gate.release();
+    tokio::time::timeout(Duration::from_secs(5), snapshot)
+        .await
+        .expect("successor started")
+        .expect("snapshot");
+    assert_eq!(
+        queued_clear.await.expect("clear task"),
+        Err(RuntimeError::ActorClosed)
+    );
+    assert_eq!(
+        *disk.operations.lock().expect("operations"),
+        vec!["load", "write"]
+    );
+    assert_eq!(disk.file.read_raw_entries().expect("late write").len(), 1);
+    // Successor clears AFTER old I/O has ended. No late old write can resurrect it.
+    successor
+        .clear_all_capability_downgrades()
+        .await
+        .expect("new clear");
+    successor.shutdown().await.expect("successful shutdown");
+    assert!(disk
+        .file
+        .read_raw_entries()
+        .expect("read after success")
+        .is_empty());
+    assert_restart_routing(&path, RoutingMode::InPlace).await;
+}
+
+#[tokio::test]
+async fn initializing_shutdown_closes_admission_before_waiting_for_slow_load() {
+    let temp = tempfile::tempdir().expect("tempdir");
+    let gate = Arc::new(DiskGate::default());
+    let path = temp.path().join("state.json");
+    let mut disk = SlowDisk::new(&path);
+    disk.load = Some(Arc::clone(&gate));
+    let actor = disk_actor(Arc::new(disk));
+    gate.entered().await;
+    let pending = actor
+        .submit_turn_channel(TurnRequest::new("buffered"))
+        .await
+        .expect("submit");
+    let h = actor.clone();
+    let shutdown = tokio::spawn(async move { h.shutdown().await });
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), pending)
+            .await
+            .expect("early rejection")
+            .expect("reply"),
+        Err(RuntimeError::ActorClosed)
+    );
+    assert_eq!(actor.snapshot().await, Err(RuntimeError::ActorClosed));
+    assert_eq!(
+        shutdown.await.expect("shutdown task"),
+        Err(RuntimeError::ShutdownNotConverged)
+    );
+    gate.release();
+    // A successor's initialization is also a deterministic join barrier: do not
+    // tear down this test runtime while the slow loader is still touching files.
+    let successor = disk_actor(Arc::new(FileCapabilityDowngradeStore::new(&path)));
+    successor.snapshot().await.expect("old loader fully exited");
+    successor.shutdown().await.expect("successor shutdown");
+}
+
+#[tokio::test]
+async fn initialization_flood_obeys_count_byte_and_zero_capacity_limits() {
+    for (limit, budget, accepted) in [(2, 4096, 2), (64, 1024, 1), (0, 4096, 0), (64, 0, 0)] {
+        let temp = tempfile::tempdir().expect("tempdir");
+        let gate = Arc::new(DiskGate::default());
+        let mut disk = SlowDisk::new(&temp.path().join("state.json"));
+        disk.load = Some(Arc::clone(&gate));
+        let (backend, cfg) = lossless_backend_with_opus_baseline();
+        backend.push_scripts((0..accepted).map(|_| FakeStepScript::text("ok")));
+        let cfg = cfg
+            .with_max_pending_turns(limit)
+            .with_initialization_byte_budget(budget)
+            .with_downgrade_store(
+                Arc::new(disk),
+                "v1",
+                Arc::new(ManualClock::new(1_700_000_000_000)),
+            );
+        let actor = SessionActorHandle::spawn(cfg, backend, Arc::new(FakeToolRunner::new()))
+            .expect("spawn");
+        gate.entered().await;
+        let mut pending = Vec::new();
+        for _ in 0..accepted {
+            pending.push(
+                actor
+                    .submit_turn_channel(TurnRequest::new("small"))
+                    .await
+                    .expect("small"),
+            );
+        }
+        for _ in 0..100 {
+            let result = actor.submit_turn(TurnRequest::new("x".repeat(8192))).await;
+            assert_eq!(result, Err(RuntimeError::QueueFull { capacity: limit }));
+        }
+        if budget == 1024 {
+            let mut spare = String::with_capacity(8192);
+            spare.push('x');
+            assert_eq!(
+                actor.submit_turn(TurnRequest::new(spare)).await,
+                Err(RuntimeError::QueueFull { capacity: limit })
+            );
+            let mut request = TurnRequest::new("small but owns a large empty vector");
+            request.system_layers = Vec::with_capacity(8192);
+            assert_eq!(
+                actor.submit_turn(request).await,
+                Err(RuntimeError::QueueFull { capacity: limit })
+            );
+            let selector = ModelSelector {
+                tier: None,
+                explicit_model: Some("x".repeat(8192)),
+                thinking: None,
+                duration: OverrideDuration::Turn,
+            };
+            assert_eq!(
+                actor.set_effort(selector).await,
+                Err(RuntimeError::QueueFull { capacity: limit })
+            );
+        }
+        if limit == 2 {
+            assert_eq!(
+                actor.submit_turn(TurnRequest::new("small overflow")).await,
+                Err(RuntimeError::QueueFull { capacity: limit })
+            );
+            assert_eq!(
+                actor.snapshot().await,
+                Err(RuntimeError::QueueFull { capacity: limit })
+            );
+        }
+        gate.release();
+        for reply in pending {
+            reply.await.expect("reply").expect("accepted turn");
+        }
+        actor.shutdown().await.expect("shutdown");
+    }
 }

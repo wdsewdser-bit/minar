@@ -16,15 +16,15 @@ use futures_core::Stream;
 use harness_types::events::{PreflightCompileStatus, RunStatus};
 use harness_types::features::tool_surface;
 use harness_types::{
-    BlobRef, Block, CallId, DeviceId, EpochId, EphemeralNotification, HarnessFeatures, InputId,
+    BlobRef, Block, CallId, DeviceId, EphemeralNotification, EpochId, HarnessFeatures, InputId,
     Message, MessageId, ModelEvent, ModelSelector, OverrideDuration, PersistentEvent,
-    PreparedRequest, Provenance, ProviderId, ProviderError, QuotaBucketId, RejectionError,
+    PreparedRequest, Provenance, ProviderError, ProviderId, QuotaBucketId, RejectionError,
     RequestCapabilities, Role, RunId, SessionId, StepId, ThinkingLevel, Tier, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot};
+use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +32,7 @@ use crate::cache_guard::{
     CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
     PersistDowngradeTask,
 };
+use crate::persistence::{Dispatch, Operation, PersistenceWorker};
 use crate::policy::{
     evaluate_idle_squash_policy, IdleSquashContext, SquashDecision, SquashSkipReason,
 };
@@ -51,8 +52,9 @@ pub const RUN_FINISHED_REASON_CANCELLED: &str = "cancelled";
 pub const RUN_FINISHED_REASON_FAILED: &str = "failed";
 /// 默认排队回合上限（防止无界队列内存增长）/ Default bounded queue capacity for pending turns.
 pub const DEFAULT_MAX_PENDING_TURNS: usize = 64;
-/// 关闭时等待已 abort 在飞任务退出的超时上限 / Timeout waiting for aborted in-flight task on shutdown.
+/// 关闭收敛截止时间（超时报告未收敛并继续监管）/ Shutdown deadline, not an I/O cancellation guarantee.
 const SHUTDOWN_ABORT_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_INITIALIZATION_BYTE_BUDGET: usize = 1024 * 1024;
 
 /// 零生命周期异步 Future 别名（SPEC 3.2）/ Lifetime-free boxed future alias (SPEC 3.2).
 pub type BoxFuture<T> = Pin<Box<dyn Future<Output = T> + Send + 'static>>;
@@ -149,6 +151,12 @@ pub enum RuntimeError {
     EmptyTurnInput,
     #[error("session actor is closed")]
     ActorClosed,
+    /// Only successful shutdown guarantees zero subsequent persistence effects.
+    /// Timeout retains supervision; already dispatched synchronous I/O may finish.
+    #[error(
+        "session shutdown has not converged; in-flight persistence may still have side effects"
+    )]
+    ShutdownNotConverged,
     #[error("rejected: {0}")]
     Rejected(#[from] RejectionError),
     #[error("max steps per turn ({0}) exceeded")]
@@ -170,6 +178,7 @@ pub struct SessionActorConfig {
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
     pub max_pending_turns: usize,
+    initialization_byte_budget: usize,
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
 }
 
@@ -201,6 +210,7 @@ impl SessionActorConfig {
             estimated_window_tokens: 0,
             max_steps_per_turn: 32,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
+            initialization_byte_budget: DEFAULT_INITIALIZATION_BYTE_BUDGET,
             downgrade_store: None,
         }
     }
@@ -208,6 +218,12 @@ impl SessionActorConfig {
     /// 设置排队回合上限（反压保护）/ Set max queued pending turns capacity.
     pub fn with_max_pending_turns(mut self, max_pending_turns: usize) -> Self {
         self.max_pending_turns = max_pending_turns;
+        self
+    }
+
+    /// Bound retained initialization commands by owned allocation bytes (default 1 MiB).
+    pub fn with_initialization_byte_budget(mut self, bytes: usize) -> Self {
+        self.initialization_byte_budget = bytes;
         self
     }
 
@@ -335,14 +351,14 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<OverrideOutcome, RuntimeError>>,
     },
     NotifyContextCompacted {
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     UpdateFeatures {
         features: HarnessFeatures,
-        reply: oneshot::Sender<()>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     CancelActiveTurn {
-        reply: oneshot::Sender<bool>,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
     },
     ClearCapabilityDowngrade {
         provider_id: ProviderId,
@@ -353,7 +369,7 @@ enum ActorCommand {
         reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Snapshot {
-        reply: oneshot::Sender<SessionActorSnapshot>,
+        reply: oneshot::Sender<Result<SessionActorSnapshot, RuntimeError>>,
     },
     Shutdown {
         reply: oneshot::Sender<()>,
@@ -365,6 +381,7 @@ enum ActorCommand {
 #[derive(Clone)]
 pub struct SessionActorHandle {
     tx: mpsc::Sender<ActorCommand>,
+    shutdown_status: watch::Receiver<Option<Result<(), RuntimeError>>>,
 }
 
 impl SessionActorHandle {
@@ -383,6 +400,12 @@ impl SessionActorHandle {
             CacheInvalidationGuard::new(),
         )?;
         let (tx, rx) = mpsc::channel(64);
+        let (shutdown_status_tx, shutdown_status) = watch::channel(None);
+        let persistence = config
+            .downgrade_store
+            .as_ref()
+            .map(|(store, _, _)| PersistenceWorker::start(store))
+            .transpose()?;
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -395,6 +418,9 @@ impl SessionActorHandle {
             backend,
             tools,
             pending_store_init: config.downgrade_store,
+            persistence,
+            shutdown_status: shutdown_status_tx,
+            initialization_byte_budget: config.initialization_byte_budget,
             pending_turns: VecDeque::new(),
             active_turn: None,
             hot_cache_preserved: true,
@@ -407,7 +433,10 @@ impl SessionActorHandle {
             pending_once_override: None,
         };
         tokio::spawn(actor.run_loop(rx));
-        Ok(Self { tx })
+        Ok(Self {
+            tx,
+            shutdown_status,
+        })
     }
 
     /// 提交回合请求并返回结果接收端（不借用 `&self` 跨越等待，便于在释放全部句柄后等待收敛）。
@@ -459,11 +488,14 @@ impl SessionActorHandle {
             .send(ActorCommand::NotifyContextCompacted { reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 显式设置模型/思考越级（`Once` / `Turn` / `Pinned`）/ Apply an explicit effort override.
-    pub async fn set_effort(&self, selector: ModelSelector) -> Result<OverrideOutcome, RuntimeError> {
+    pub async fn set_effort(
+        &self,
+        selector: ModelSelector,
+    ) -> Result<OverrideOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorCommand::SetEffort {
@@ -485,7 +517,7 @@ impl SessionActorHandle {
             })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 立即取消当前正在运行的回合（不会阻塞在流/工具等待上）；返回是否有运行中回合被取消。
@@ -496,7 +528,7 @@ impl SessionActorHandle {
             .send(ActorCommand::CancelActiveTurn { reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 手动清除指定「模型 + 通道」的跨会话降级记录 / Clear downgrade for a specific model+channel.
@@ -534,22 +566,26 @@ impl SessionActorHandle {
             .send(ActorCommand::Snapshot { reply: reply_tx })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
-        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
-    /// 优雅关闭 Actor（先取消活跃回合、归还档位后退出消息循环）/ Shut down the actor cleanly.
+    /// Stop admission immediately and supervise all tasks to completion. Only Ok
+    /// guarantees no subsequent persistence effects. ShutdownNotConverged means
+    /// already dispatched synchronous I/O may finish later; repeated shutdown
+    /// observes the shared status, never mistakes a closed mailbox for success.
     pub async fn shutdown(&self) -> Result<(), RuntimeError> {
-        let (reply_tx, reply_rx) = oneshot::channel();
-        if self
-            .tx
-            .send(ActorCommand::Shutdown { reply: reply_tx })
-            .await
-            .is_err()
-        {
-            return Ok(());
+        let (reply, _ignored) = oneshot::channel();
+        let mut status = self.shutdown_status.clone();
+        let _ = self.tx.send(ActorCommand::Shutdown { reply }).await;
+        loop {
+            if let Some(result) = status.borrow().clone() {
+                return result;
+            }
+            status
+                .changed()
+                .await
+                .map_err(|_| RuntimeError::ActorClosed)?;
         }
-        let _ = reply_rx.await;
-        Ok(())
     }
 }
 
@@ -624,6 +660,9 @@ struct SessionActor<B, T> {
     backend: Arc<B>,
     tools: Arc<T>,
     pending_store_init: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
+    persistence: Option<PersistenceWorker>,
+    shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
+    initialization_byte_budget: usize,
     pending_turns: VecDeque<QueuedTurn>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
@@ -645,42 +684,61 @@ where
         let mut shutdown_reply: Option<oneshot::Sender<()>> = None;
         let mut early_cmds: VecDeque<ActorCommand> = VecDeque::new();
 
-        // 启动阶段把跨进程文件锁与磁盘加载移入 spawn_blocking，避免阻塞 Tokio 工作线程。
+        // The same dedicated worker owns load/write/clear and its path reservation.
         if let Some((store, version, clock)) = self.pending_store_init.take() {
-            let store_clone = Arc::clone(&store);
-            let version_clone = version.clone();
-            let clock_clone = Arc::clone(&clock);
-            let mut load_handle = tokio::task::spawn_blocking(move || {
-                let now_ms = clock_clone.now_ms();
-                store_clone.load(&version_clone, now_ms)
-            });
+            let (loaded_tx, mut loaded_rx) = oneshot::channel();
+            let load_store = Arc::clone(&store);
+            let load_version = version.clone();
+            let load_clock = Arc::clone(&clock);
+            self.persistence
+                .as_ref()
+                .expect("persistence worker")
+                .enqueue(Operation::Load, move |dispatch| {
+                    if matches!(dispatch, Dispatch::Run) {
+                        let _ = loaded_tx.send(load_store.load(&load_version, load_clock.now_ms()));
+                    }
+                });
+            let mut early_bytes = 0usize;
+            let mut early_turns = 0usize;
             let mut aborted_during_init = false;
             loop {
                 tokio::select! {
-                    res = &mut load_handle => {
-                        if let Ok(loaded) = res {
-                            self.tier_router.cache_guard_mut().apply_loaded_state(
-                                version,
-                                clock,
-                                store,
-                                loaded,
-                            );
+                    res = &mut loaded_rx => {
+                        match res {
+                            Ok(loaded) => self.tier_router.cache_guard_mut().apply_loaded_state(
+                                version, clock, store, loaded,
+                            ),
+                            Err(_) => aborted_during_init = true,
                         }
                         break;
                     }
                     maybe_cmd = rx.recv() => {
                         match maybe_cmd {
                             Some(ActorCommand::Shutdown { reply }) => {
-                                load_handle.abort();
-                                let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut load_handle).await;
+                                // Close before any await, including a slow initialization load.
+                                rx.close();
                                 shutdown_reply = Some(reply);
                                 aborted_during_init = true;
                                 break;
                             }
-                            Some(other) => early_cmds.push_back(other),
+                            Some(other) => {
+                                let bytes = initialization_command_bytes(&other);
+                                let is_turn = matches!(other, ActorCommand::SubmitTurn { .. });
+                                if early_cmds.len() >= self.max_pending_turns.max(1)
+                                    || (is_turn && early_turns >= self.max_pending_turns)
+                                    || bytes > self.initialization_byte_budget.saturating_sub(early_bytes)
+                                {
+                                    reply_error_to_command(other, RuntimeError::QueueFull {
+                                        capacity: self.max_pending_turns,
+                                    });
+                                } else {
+                                    early_bytes += bytes;
+                                    early_turns += usize::from(is_turn);
+                                    early_cmds.push_back(other);
+                                }
+                            }
                             None => {
-                                load_handle.abort();
-                                let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut load_handle).await;
+                                rx.close();
                                 aborted_during_init = true;
                                 break;
                             }
@@ -751,29 +809,20 @@ where
     }
 
     async fn shutdown_and_drain(&mut self, rx: &mut mpsc::Receiver<ActorCommand>) {
-        // 立即关闭命令接收队列，停止接收新命令后再中止在飞任务并排空历史命令。
         rx.close();
-        if let Some(mut turn) = self.active_turn.take() {
-            turn.cancel.cancel();
-            match turn.phase {
-                InFlightPhase::RunningStep(mut h) => {
-                    h.abort();
-                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
-                }
-                InFlightPhase::RunningTools(mut h) => {
-                    h.abort();
-                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
-                }
-                InFlightPhase::PersistingDowngrade(mut h) => {
-                    h.abort();
-                    let _ = tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut h).await;
-                }
-            }
-            let _ = self.tier_router.on_turn_finished();
-            if let Some(tx) = turn.reply.take() {
-                let _ = tx.send(Err(RuntimeError::ActorClosed));
-            }
+        // Stop dispatch before waiting for anything. Queued jobs are rejected,
+        // never flushed on shutdown. An already admitted synchronous job may finish.
+        if let Some(worker) = self.persistence.as_mut() {
+            worker.stop();
         }
+        let mut phase = self.active_turn.take().map(|mut turn| {
+            turn.cancel.cancel();
+            let _ = self.tier_router.on_turn_finished();
+            if let Some(reply) = turn.reply.take() {
+                let _ = reply.send(Err(RuntimeError::ActorClosed));
+            }
+            turn.phase
+        });
         self.pending_once_override = None;
         while let Some(queued) = self.pending_turns.pop_front() {
             let _ = queued.reply.send(Err(RuntimeError::ActorClosed));
@@ -782,6 +831,40 @@ where
             reply_closed_to_command(rem);
         }
         self.state = SessionActorState::Closed;
+        let persistence = &mut self.persistence;
+        let converge = async {
+            if let Some(phase) = phase.as_mut() {
+                match phase {
+                    InFlightPhase::RunningStep(h) => {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                    InFlightPhase::RunningTools(h) => {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                    InFlightPhase::PersistingDowngrade(h) => {
+                        h.abort();
+                        let _ = h.await;
+                    }
+                }
+            }
+            if let Some(worker) = persistence.as_mut() {
+                worker.join().await;
+            }
+        };
+        tokio::pin!(converge);
+        if tokio::time::timeout(SHUTDOWN_ABORT_TIMEOUT, &mut converge)
+            .await
+            .is_err()
+        {
+            self.shutdown_status
+                .send_replace(Some(Err(RuntimeError::ShutdownNotConverged)));
+            // Keep the future and every handle, rather than detach/forget them.
+            // Only successful shutdown guarantees zero later persistence effects.
+            converge.await;
+        }
+        self.shutdown_status.send_replace(Some(Ok(())));
     }
 
     async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {
@@ -825,7 +908,11 @@ where
                                 }
                                 let res = self
                                     .tier_router
-                                    .preview_override(&selector, &caps, self.estimated_window_tokens)
+                                    .preview_override(
+                                        &selector,
+                                        &caps,
+                                        self.estimated_window_tokens,
+                                    )
                                     .map_err(RuntimeError::Rejected);
                                 if res.is_ok() {
                                     next_turn.request.override_selector = Some(selector);
@@ -886,7 +973,7 @@ where
             }
             ActorCommand::NotifyContextCompacted { reply } => {
                 self.tier_router.notify_all_context_compacted();
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
                 None
             }
             ActorCommand::UpdateFeatures { features, reply } => {
@@ -894,16 +981,16 @@ where
                     self.slump_guard.reset();
                 }
                 self.features = features;
-                let _ = reply.send(());
+                let _ = reply.send(Ok(()));
                 None
             }
             ActorCommand::CancelActiveTurn { reply } => {
                 if let Some(turn) = self.active_turn.as_mut() {
                     self.state = SessionActorState::Cancelling;
                     turn.cancel.cancel();
-                    let _ = reply.send(true);
+                    let _ = reply.send(Ok(true));
                 } else {
-                    let _ = reply.send(false);
+                    let _ = reply.send(Ok(false));
                 }
                 None
             }
@@ -912,45 +999,70 @@ where
                 model_id,
                 reply,
             } => {
-                if let Some((store, version, now_ms)) = self
+                if self
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|worker| !worker.available())
+                {
+                    let _ = reply.send(Err(RuntimeError::QueueFull {
+                        capacity: crate::persistence::CAPACITY,
+                    }));
+                } else if let Some((store, version, now_ms)) = self
                     .tier_router
                     .clear_capability_downgrade_in_memory(&provider_id, &model_id)
                 {
-                    tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(move || {
-                            store.clear_channel(&provider_id, &model_id, &version, now_ms)
-                        })
-                        .await
-                        .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
-                        .and_then(|r| r.map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())));
-                        let _ = reply.send(res);
-                    });
+                    let key =
+                        crate::cache_guard::ModelChannelKey::new(provider_id.clone(), &model_id);
+                    self.persistence
+                        .as_ref()
+                        .expect("persistence worker")
+                        .enqueue(Operation::Clear(key), move |dispatch| {
+                            let result = match dispatch {
+                                Dispatch::Run => store
+                                    .clear_channel(&provider_id, &model_id, &version, now_ms)
+                                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())),
+                                Dispatch::Rejected(error) => Err(error),
+                                Dispatch::Obsolete => unreachable!("clear cannot be obsolete"),
+                            };
+                            let _ = reply.send(result);
+                        });
                 } else {
                     let _ = reply.send(Ok(()));
                 }
                 None
             }
             ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-                if let Some(store) = self
-                    .tier_router
-                    .clear_all_capability_downgrades_in_memory()
+                if self
+                    .persistence
+                    .as_ref()
+                    .is_some_and(|worker| !worker.available())
                 {
-                    tokio::spawn(async move {
-                        let res = tokio::task::spawn_blocking(move || store.clear_all())
-                            .await
-                            .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
-                            .and_then(|r| {
-                                r.map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()))
-                            });
-                        let _ = reply.send(res);
-                    });
+                    let _ = reply.send(Err(RuntimeError::QueueFull {
+                        capacity: crate::persistence::CAPACITY,
+                    }));
+                } else if let Some(store) =
+                    self.tier_router.clear_all_capability_downgrades_in_memory()
+                {
+                    self.persistence
+                        .as_ref()
+                        .expect("persistence worker")
+                        .enqueue(Operation::ClearAll, move |dispatch| {
+                            let result = match dispatch {
+                                Dispatch::Run => store
+                                    .clear_all()
+                                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string())),
+                                Dispatch::Rejected(error) => Err(error),
+                                Dispatch::Obsolete => unreachable!("clear cannot be obsolete"),
+                            };
+                            let _ = reply.send(result);
+                        });
                 } else {
                     let _ = reply.send(Ok(()));
                 }
                 None
             }
             ActorCommand::Snapshot { reply } => {
-                let _ = reply.send(SessionActorSnapshot {
+                let _ = reply.send(Ok(SessionActorSnapshot {
                     session_id: self.session_id.clone(),
                     state: self.state,
                     baseline: self.tier_router.baseline().clone(),
@@ -961,12 +1073,8 @@ where
                     pending_turns: self.pending_turns.len(),
                     hot_cache_preserved: self.hot_cache_preserved,
                     completed_turns: self.completed_turns,
-                    startup_warnings: self
-                        .tier_router
-                        .cache_guard()
-                        .startup_warnings()
-                        .to_vec(),
-                });
+                    startup_warnings: self.tier_router.cache_guard().startup_warnings().to_vec(),
+                }));
                 None
             }
             ActorCommand::Shutdown { reply } => Some(Some(reply)),
@@ -994,11 +1102,10 @@ where
             }
         });
         if let Some(selector) = effective_selector {
-            match self.tier_router.apply_override(
-                selector,
-                &caps,
-                self.estimated_window_tokens,
-            ) {
+            match self
+                .tier_router
+                .apply_override(selector, &caps, self.estimated_window_tokens)
+            {
                 Ok(outcome) => {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if outcome.previous != outcome.active {
@@ -1100,11 +1207,10 @@ where
     fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
         if let Some(pending_once) = self.pending_once_override.take() {
             let caps = self.backend.capabilities();
-            match self.tier_router.apply_override(
-                pending_once,
-                &caps,
-                self.estimated_window_tokens,
-            ) {
+            match self
+                .tier_router
+                .apply_override(pending_once, &caps, self.estimated_window_tokens)
+            {
                 Ok(outcome) => {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if outcome.previous != outcome.active {
@@ -1182,8 +1288,32 @@ where
                                             output,
                                             event: alert,
                                         };
-                                        let handle = tokio::task::spawn_blocking(move || {
-                                            let res = task.execute().map_err(|e| e.to_string());
+                                        let key = crate::cache_guard::ModelChannelKey::new(
+                                            task.provider_id().clone(),
+                                            task.model_id(),
+                                        );
+                                        let (reply, result) = oneshot::channel();
+                                        self.persistence
+                                            .as_ref()
+                                            .expect("persistence worker")
+                                            .enqueue(Operation::Write(key), move |dispatch| {
+                                                let res = match dispatch {
+                                                    Dispatch::Run => {
+                                                        task.execute().map_err(|e| e.to_string())
+                                                    }
+                                                    Dispatch::Obsolete => Ok(()),
+                                                    Dispatch::Rejected(error) => {
+                                                        Err(error.to_string())
+                                                    }
+                                                };
+                                                let _ = reply.send(res);
+                                            });
+                                        // This task only waits for a reply; aborting it cannot
+                                        // detach disk I/O, which is owned by the worker above.
+                                        let handle = tokio::spawn(async move {
+                                            let res = result.await.unwrap_or_else(|_| {
+                                                Err("persistence worker failed".into())
+                                            });
                                             (pending_state, res)
                                         });
                                         turn.phase = InFlightPhase::PersistingDowngrade(handle);
@@ -1203,7 +1333,9 @@ where
             }
             InFlightDone::PersistedDowngrade { state, res } => {
                 let Some(mut state) = state else {
-                    let err_msg = res.err().unwrap_or_else(|| "downgrade persist task panicked".into());
+                    let err_msg = res
+                        .err()
+                        .unwrap_or_else(|| "downgrade persist task panicked".into());
                     self.finish_turn(turn, RunStatus::Failed, Some(err_msg));
                     return;
                 };
@@ -1411,10 +1543,7 @@ where
                     break;
                 }
                 if tc.name == "effort" {
-                    executed.push((
-                        tc,
-                        ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__"),
-                    ));
+                    executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
                     let res = tools_runner
                         .execute(
@@ -1437,11 +1566,10 @@ where
         match parse_effort_selector(input) {
             Ok(selector) => {
                 let caps = self.backend.capabilities();
-                match self.tier_router.apply_override(
-                    selector,
-                    &caps,
-                    self.estimated_window_tokens,
-                ) {
+                match self
+                    .tier_router
+                    .apply_override(selector, &caps, self.estimated_window_tokens)
+                {
                     Ok(outcome) => {
                         self.next_step_routing_mode = outcome.routing_mode;
                         if outcome.previous != outcome.active {
@@ -1461,7 +1589,10 @@ where
                     }
                     Err(rej) => {
                         turn.rejections.push(rej.clone());
-                        (serde_json::to_string(&rej).unwrap_or_else(|_| rej.to_string()), true)
+                        (
+                            serde_json::to_string(&rej).unwrap_or_else(|_| rej.to_string()),
+                            true,
+                        )
                     }
                 }
             }
@@ -1588,12 +1719,7 @@ where
         self.start_next_queued_turn();
     }
 
-    fn make_message(
-        &mut self,
-        role: Role,
-        blocks: Vec<Block>,
-        source: Provenance,
-    ) -> Message {
+    fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {
         let seq = self.next_msg_seq;
         self.next_msg_seq += 1;
         Message {
@@ -1649,31 +1775,70 @@ async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
 }
 
 fn reply_closed_to_command(cmd: ActorCommand) {
+    reply_error_to_command(cmd, RuntimeError::ActorClosed);
+}
+
+fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
     match cmd {
         ActorCommand::SubmitTurn { reply, .. } => {
-            let _ = reply.send(Err(RuntimeError::ActorClosed));
+            let _ = reply.send(Err(error));
         }
         ActorCommand::SetEffort { reply, .. } | ActorCommand::UpdateBaseline { reply, .. } => {
-            let _ = reply.send(Err(RuntimeError::ActorClosed));
+            let _ = reply.send(Err(error));
         }
         ActorCommand::ClearCapabilityDowngrade { reply, .. }
-        | ActorCommand::ClearAllCapabilityDowngrades { reply } => {
-            let _ = reply.send(Err(RuntimeError::ActorClosed));
-        }
-        ActorCommand::NotifyContextCompacted { reply }
+        | ActorCommand::ClearAllCapabilityDowngrades { reply }
+        | ActorCommand::NotifyContextCompacted { reply }
         | ActorCommand::UpdateFeatures { reply, .. } => {
-            drop(reply);
+            let _ = reply.send(Err(error));
         }
         ActorCommand::CancelActiveTurn { reply } => {
-            drop(reply);
+            let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {
+            let _ = reply.send(Err(error));
+        }
+        // Shutdown observes the shared convergence status, not this acknowledgement.
+        ActorCommand::Shutdown { reply } => {
             drop(reply);
         }
-        ActorCommand::Shutdown { reply } => {
-            let _ = reply.send(());
-        }
     }
+}
+
+fn initialization_command_bytes(cmd: &ActorCommand) -> usize {
+    // Charge retained allocation CAPACITY, not just serialized length: an empty
+    // String/Vec can own megabytes. Counting is allocation-free and never scans
+    // input text, so rejection itself does not monopolize the Actor.
+    fn selector_bytes(selector: &ModelSelector) -> usize {
+        selector.explicit_model.as_ref().map_or(0, String::capacity)
+    }
+    let payload = match cmd {
+        ActorCommand::SubmitTurn { request, .. } => {
+            let mut bytes = request
+                .user_input
+                .capacity()
+                .saturating_add(
+                    request
+                        .system_layers
+                        .capacity()
+                        .saturating_mul(std::mem::size_of::<String>()),
+                )
+                .saturating_add(request.override_selector.as_ref().map_or(0, selector_bytes));
+            for layer in &request.system_layers {
+                bytes = bytes.saturating_add(layer.capacity());
+            }
+            bytes
+        }
+        ActorCommand::SetEffort { selector, .. }
+        | ActorCommand::UpdateBaseline { selector, .. } => selector_bytes(selector),
+        ActorCommand::ClearCapabilityDowngrade {
+            provider_id,
+            model_id,
+            ..
+        } => provider_id.0.capacity().saturating_add(model_id.capacity()),
+        _ => 0,
+    };
+    std::mem::size_of::<ActorCommand>().saturating_add(payload)
 }
 
 async fn execute_backend_step<B: RuntimeBackend>(
@@ -1702,7 +1867,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
-            Some(Ok(ModelEvent::ReasoningDelta { .. })) => {}
+            Some(Ok(ModelEvent::ReasoningDelta { .. }))
+            | Some(Ok(ModelEvent::NativeItemCaptured { .. })) => {}
             Some(Ok(ModelEvent::Usage { usage })) => {
                 last_usage = Some(match last_usage.take() {
                     None => usage,
@@ -1717,6 +1883,14 @@ async fn execute_backend_step<B: RuntimeBackend>(
                             (None, Some(b)) => Some(b),
                             (None, None) => None,
                         },
+                        cache_write_known: prev.cache_write_known || usage.cache_write_known,
+                        cache_write_5m_tokens: usage
+                            .cache_write_5m_tokens
+                            .or(prev.cache_write_5m_tokens),
+                        cache_write_1h_tokens: usage
+                            .cache_write_1h_tokens
+                            .or(prev.cache_write_1h_tokens),
+                        quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
             }
@@ -1804,4 +1978,24 @@ fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
         thinking,
         duration,
     })
+}
+
+#[cfg(test)]
+mod initialization_tests {
+    use super::*;
+
+    #[test]
+    fn initialization_byte_accounting_includes_spare_allocations_and_command_overhead() {
+        let (reply, _) = oneshot::channel();
+        let mut request = TurnRequest::new(String::with_capacity(8192));
+        request.system_layers = Vec::with_capacity(128);
+        request.system_layers.push(String::with_capacity(4096));
+        let dynamic = request.user_input.capacity()
+            + request.system_layers.capacity() * std::mem::size_of::<String>()
+            + request.system_layers[0].capacity();
+        let command = ActorCommand::SubmitTurn { request, reply };
+        let bytes = initialization_command_bytes(&command);
+        assert_eq!(bytes, std::mem::size_of::<ActorCommand>() + dynamic);
+        assert!(bytes > 8192 + 4096);
+    }
 }

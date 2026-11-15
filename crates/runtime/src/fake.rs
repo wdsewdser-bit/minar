@@ -62,6 +62,7 @@ impl FakeStepScript {
                         cache_read_tokens,
                         cache_write_tokens: 0,
                         reasoning_tokens: None,
+                        ..TokenUsage::default()
                     },
                 }),
                 Ok(ModelEvent::Finished {
