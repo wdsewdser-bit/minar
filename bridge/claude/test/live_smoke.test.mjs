@@ -12,8 +12,16 @@ import { createSmokeCleanup, withDefaultClaudeLogin } from './live_smoke_helpers
 
 const RUN_LIVE = process.env.HARNESS_LIVE_SMOKE === '1';
 
+// Haiku 有最小可缓存长度（~4k token）：基底过短时缓存读恒为 0，补到约 9k 才能验证缓存命中。
+// Haiku has a minimum cacheable prefix (~4k tokens); pad the base so cache hits are actually exercised.
+const CACHE_PAD = Array.from({ length: 500 }, (_, i) => `Rule ${i}: key K${i} maps to value V${(i * 7919) % 10007}.`).join(' ');
+
+function usageOf(summary) {
+  return summary?.usage?.lastRequest || summary?.usage?.resultUsage || {};
+}
+
 function logUsage(label, summary) {
-  const u = summary?.usage?.lastRequest || summary?.usage?.resultUsage || {};
+  const u = usageOf(summary);
   console.log(
     `[live-smoke] ${label} input=${u.input ?? 0} cache_read=${u.cache_read ?? 0} cache_write=${u.cache_write ?? 0} output=${u.output ?? 0}`
   );
@@ -31,7 +39,7 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
         emitEvent: artifacts.recordOutput,
         cwd: tempCwd,
         model: 'haiku',
-        systemPrompt: 'You are a terse test assistant. Answer in one short line.',
+        systemPrompt: 'You are a terse test assistant. Answer in one short line. ' + CACHE_PAD,
         enableThinkingTailStrip: true,
         transcriptResolver: (sid) => {
           const p = path.join(targetProjDir, `${sid}.jsonl`);
@@ -70,6 +78,7 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
       });
       const s2 = await t2.completion;
       logUsage('turn2-noise', s2);
+      assert.ok((usageOf(s2).cache_read ?? 0) > 0, 'turn2 must read prompt cache');
 
       const t3 = await session.sendTurn({
         prompt: 'What is the codeword? Reply with one word.',
@@ -80,6 +89,8 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
       const s3 = await t3.completion;
       logUsage('turn3-rewind', s3);
       assert.equal(s3.is_error, false);
+      assert.ok((usageOf(s3).cache_read ?? 0) > 0, 'turn3 (rewind) must read prompt cache');
+      assert.match(String(s3.result_text ?? ''), /ORANGE/i, 'rewind must drop the NOISE turn');
       assert.equal(session.state, SessionState.IDLE);
 
     } finally {
