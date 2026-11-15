@@ -28,7 +28,7 @@ use harness_server::{
 };
 use harness_store::{Store, StoreConfig};
 use harness_types::{
-    ids::ProviderId,
+    ids::{CallId, ProviderId},
     tiers::{ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
     ModelEvent, PreparedRequest, ProviderError, RequestCapabilities, TokenUsage, WireRequest,
 };
@@ -81,6 +81,7 @@ impl Stream for RecordedModelStream {
 struct FakeRecordedProvider {
     recorded_requests: Arc<Mutex<Vec<PreparedRequest>>>,
     scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
+    prefetch_scripts: Arc<Mutex<VecDeque<RecordedScript>>>,
 }
 
 impl FakeRecordedProvider {
@@ -88,17 +89,12 @@ impl FakeRecordedProvider {
         Self {
             recorded_requests: Arc::new(Mutex::new(Vec::new())),
             scripts: Arc::new(Mutex::new(VecDeque::new())),
+            prefetch_scripts: Arc::new(Mutex::new(VecDeque::new())),
         }
     }
 
-    fn push_text_script(&self, chunks: &[&str]) {
-        let mut events: Vec<ModelEvent> = chunks
-            .iter()
-            .map(|c| ModelEvent::TextDelta {
-                text: (*c).to_owned(),
-            })
-            .collect();
-        events.push(ModelEvent::Usage {
+    fn usage_event() -> ModelEvent {
+        ModelEvent::Usage {
             usage: TokenUsage {
                 input_tokens: 12,
                 output_tokens: 6,
@@ -110,7 +106,17 @@ impl FakeRecordedProvider {
                 cache_write_1h_tokens: None,
                 quota_bucket_id: None,
             },
-        });
+        }
+    }
+
+    fn push_text_script(&self, chunks: &[&str]) {
+        let mut events: Vec<ModelEvent> = chunks
+            .iter()
+            .map(|c| ModelEvent::TextDelta {
+                text: (*c).to_owned(),
+            })
+            .collect();
+        events.push(Self::usage_event());
         events.push(ModelEvent::Finished {
             finish_reason: "stop".to_owned(),
             native_finish_reason: Some("end_turn".to_owned()),
@@ -119,6 +125,31 @@ impl FakeRecordedProvider {
             chunks: events,
             delay_per_chunk: Duration::from_millis(45),
         });
+    }
+
+    fn push_events_script(&self, events: Vec<ModelEvent>, delay_per_chunk: Duration) {
+        self.scripts.lock().expect("scripts").push_back(RecordedScript {
+            chunks: events,
+            delay_per_chunk,
+        });
+    }
+
+    fn push_prefetch_script(&self, json_reply: &str) {
+        self.prefetch_scripts
+            .lock()
+            .expect("prefetch_scripts")
+            .push_back(RecordedScript {
+                chunks: vec![
+                    ModelEvent::TextDelta {
+                        text: json_reply.to_owned(),
+                    },
+                    ModelEvent::Finished {
+                        finish_reason: "stop".to_owned(),
+                        native_finish_reason: None,
+                    },
+                ],
+                delay_per_chunk: Duration::from_millis(5),
+            });
     }
 
     fn take_requests(&self) -> Vec<PreparedRequest> {
@@ -150,10 +181,32 @@ impl RequestProvider for FakeRecordedProvider {
 
     fn start(
         &self,
-        _request: WireRequest,
+        request: WireRequest,
         _cancel: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let script = self.scripts.lock().expect("scripts").pop_front();
+        let is_prefetch = request.request_key.starts_with("prefetch:");
+        let script = if is_prefetch {
+            Some(
+                self.prefetch_scripts
+                    .lock()
+                    .expect("prefetch_scripts")
+                    .pop_front()
+                    .unwrap_or(RecordedScript {
+                        chunks: vec![
+                            ModelEvent::TextDelta {
+                                text: r#"{"action":"pass"}"#.to_owned(),
+                            },
+                            ModelEvent::Finished {
+                                finish_reason: "stop".to_owned(),
+                                native_finish_reason: None,
+                            },
+                        ],
+                        delay_per_chunk: Duration::from_millis(5),
+                    }),
+            )
+        } else {
+            self.scripts.lock().expect("scripts").pop_front()
+        };
         Box::pin(async move {
             let s = script.unwrap_or(RecordedScript {
                 chunks: vec![
@@ -185,7 +238,7 @@ struct TestHarness {
     master_token: String,
     provider: Arc<FakeRecordedProvider>,
     shutdown: Option<oneshot::Sender<()>>,
-    _dir: tempfile::TempDir,
+    _dir: Option<tempfile::TempDir>,
 }
 
 impl Drop for TestHarness {
@@ -199,8 +252,14 @@ impl Drop for TestHarness {
 impl TestHarness {
     async fn start(web_dist: Option<std::path::PathBuf>) -> Self {
         let dir = tempfile::tempdir().unwrap();
-        let auth_dir = dir.path().join("auth");
-        let data_dir = dir.path().join("data");
+        let mut h = Self::start_at(dir.path(), web_dist).await;
+        h._dir = Some(dir);
+        h
+    }
+
+    async fn start_at(root: &std::path::Path, web_dist: Option<std::path::PathBuf>) -> Self {
+        let auth_dir = root.join("auth");
+        let data_dir = root.join("data");
         let port = TcpListener::bind("127.0.0.1:0")
             .unwrap()
             .local_addr()
@@ -218,7 +277,12 @@ impl TestHarness {
             id: "fake".to_owned(),
             kind: "anthropic".to_owned(),
             base_url: "http://127.0.0.1:0".to_owned(),
-            models: vec!["model-a".to_owned(), "model-b".to_owned()],
+            models: vec![
+                "model-low".to_owned(),
+                "model-a".to_owned(),
+                "model-b".to_owned(),
+                "model-xhigh".to_owned(),
+            ],
             has_key: true,
             provider: Some(Arc::clone(&provider) as Arc<dyn RequestProvider>),
         });
@@ -228,7 +292,7 @@ impl TestHarness {
                 tier: Tier::Low,
                 primary: TierBindingTarget {
                     provider_id: ProviderId::new("fake"),
-                    model_id: "model-a".to_owned(),
+                    model_id: "model-low".to_owned(),
                     default_thinking: ThinkingLevel::Off,
                 },
                 fallback: None,
@@ -255,7 +319,7 @@ impl TestHarness {
                 tier: Tier::XHigh,
                 primary: TierBindingTarget {
                     provider_id: ProviderId::new("fake"),
-                    model_id: "model-b".to_owned(),
+                    model_id: "model-xhigh".to_owned(),
                     default_thinking: ThinkingLevel::XHigh,
                 },
                 fallback: None,
@@ -295,7 +359,7 @@ impl TestHarness {
             master_token,
             provider,
             shutdown: Some(tx),
-            _dir: dir,
+            _dir: None,
         }
     }
 
@@ -868,4 +932,990 @@ async fn static_web_dist_serves_index_and_assets_when_present() {
     let asset = harness.http_raw("GET", "/assets/app.js", None, None);
     assert!(asset.starts_with("HTTP/1.1 200"));
     assert!(asset.contains("console.log('ok')"));
+}
+async fn init_and_sub(
+    harness: &TestHarness,
+    token: &str,
+    inst: &str,
+    workspace: &str,
+    preset: &str,
+) -> (WsConn, String) {
+    let mut ws = harness.connect_ws(token).await;
+    let (init_resp, _) = rpc_call(
+        &mut ws,
+        "init",
+        "initialize",
+        json!({
+            "client": {"name": inst, "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": inst,
+        }),
+    )
+    .await;
+    assert!(init_resp["error"].is_null(), "init failed: {init_resp}");
+
+    let (fset, _) = rpc_call(
+        &mut ws,
+        "fset",
+        "features.set",
+        json!({
+            "scope": "machine",
+            "preset": preset,
+            "command": cmd_envelope(&format!("cmd-fset-{inst}-{preset}")),
+        }),
+    )
+    .await;
+    assert!(fset["error"].is_null(), "features.set failed: {fset}");
+
+    let (sc, _) = rpc_call(
+        &mut ws,
+        "sc",
+        "session.create",
+        json!({
+            "workspace_id": workspace,
+            "title": format!("Session {inst}"),
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope(&format!("cmd-sc-{inst}")),
+        }),
+    )
+    .await;
+    assert!(sc["error"].is_null(), "session.create failed: {sc}");
+    let sid = sc["result"]["session_id"].as_str().unwrap().to_owned();
+
+    let (sub, _) = rpc_call(
+        &mut ws,
+        "sub",
+        "event.subscribe",
+        json!({"session_ids": [sid], "include_global": false, "mode": "baseline"}),
+    )
+    .await;
+    assert!(sub["error"].is_null(), "subscribe failed: {sub}");
+    (ws, sid)
+}
+
+async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
+    let mut events = Vec::new();
+    let mut live = Vec::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let mut perm_idx = 0usize;
+    loop {
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "timeout waiting for message.finalized; collected {} events",
+            events.len()
+        );
+        let msg = tokio::time::timeout(Duration::from_secs(4), ws.next())
+            .await
+            .expect("ws event timeout")
+            .expect("ws closed")
+            .expect("ws error");
+        let Message::Text(t) = msg else { continue };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        match v["method"].as_str() {
+            Some("stream.snapshot") => live.push(v),
+            Some("event") => {
+                let ev_type = v["params"]["type"].as_str().unwrap_or("");
+                if auto_reply_once && ev_type == "permission.requested" {
+                    let pid = v["params"]["data"]["permission_id"]
+                        .as_str()
+                        .unwrap()
+                        .to_owned();
+                    perm_idx += 1;
+                    let req = json!({
+                        "jsonrpc": "2.0",
+                        "id": format!("perm-auto-{perm_idx}"),
+                        "method": "permission.reply",
+                        "params": {
+                            "permission_id": pid,
+                            "decision": "once",
+                            "command": cmd_envelope(&format!("cmd-perm-{pid}-{perm_idx}")),
+                        }
+                    });
+                    ws.send(Message::Text(req.to_string().into())).await.unwrap();
+                }
+                let done = ev_type == "message.finalized";
+                events.push(v);
+                if done {
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    (events, live)
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
+    let harness = TestHarness::start(None).await;
+    let token = harness.pair_web("tool-device");
+    let ws_dir = tempfile::tempdir().unwrap();
+    let sample_file = ws_dir.path().join("hello.txt");
+    std::fs::write(&sample_file, "line1-alpha\nline2-beta\n").unwrap();
+    let ws_str = ws_dir.path().to_string_lossy().to_string();
+
+    // 1. ultra_saver：rationale 正反 + 真实 read + permission + write + preflight + run_code 拒绝 + 活块退役
+    let (mut ws, sid) = init_and_sub(&harness, &token, "inst-tools-us", &ws_str, "ultra_saver").await;
+
+    // Step 1a: read without rationale -> MISSING_RATIONALE
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_bad_rat"),
+                name: "read".to_owned(),
+                input: json!({"path": "hello.txt"}),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    // Step 1b: read with valid rationale (>=15 non-ws chars) -> real file read
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::TextDelta {
+                text: "checking file... ".to_owned(),
+            },
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_good_read"),
+                name: "read".to_owned(),
+                input: json!({
+                    "path": "hello.txt",
+                    "rationale": "Read workspace hello.txt to verify its contents directly"
+                }),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    // Step 1c: write with valid rationale -> triggers permission + preflight
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_write"),
+                name: "write".to_owned(),
+                input: json!({
+                    "path": "created.txt",
+                    "content": "written-by-gateway\n",
+                    "rationale": "Create created.txt inside workspace via ToolGateway"
+                }),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    // Step 1d: unwired tool run_code -> deterministic rejection, never fake success
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_unwired"),
+                name: "run_code".to_owned(),
+                input: json!({
+                    "code": "console.log(1)",
+                    "rationale": "Verify unwired run_code rejects instead of faking success"
+                }),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    // Step 1e: final response
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::TextDelta {
+                text: "all-tools-verified".to_owned(),
+            },
+            FakeRecordedProvider::usage_event(),
+            ModelEvent::Finished {
+                finish_reason: "stop".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+
+    let _ = harness.provider.take_requests();
+    let (tsend, _) = rpc_call(
+        &mut ws,
+        "ts-us",
+        "turn.send",
+        json!({
+            "session_id": sid,
+            "content": [{"type": "text", "text": "Run tools"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-ts-tools-us"),
+        }),
+    )
+    .await;
+    assert!(tsend["error"].is_null());
+
+    let (events, live) = collect_until_finalized(&mut ws, true).await;
+    assert_eq!(
+        std::fs::read_to_string(ws_dir.path().join("created.txt")).unwrap(),
+        "written-by-gateway\n",
+        "write tool should have written real file"
+    );
+    assert!(
+        events.iter().any(|e| e["params"]["type"] == "preflight.checked"),
+        "expected preflight.checked on ultra_saver write"
+    );
+    assert!(!live.is_empty(), "expected live blocks in multi-step turn");
+    let fin_ev = events.last().unwrap();
+    let fin_msg_id = fin_ev["params"]["data"]["message_id"].as_str().unwrap();
+    let mut prev_rev = 0u64;
+    for lb in &live {
+        assert_eq!(lb["params"]["message_id"].as_str(), Some(fin_msg_id));
+        let rev = lb["params"]["rev"].as_str().unwrap().parse::<u64>().unwrap();
+        assert!(rev > prev_rev, "expected monotonic rev in multi-step turn");
+        prev_rev = rev;
+    }
+    let fin_gseq = fin_ev["params"]["gseq"].as_str().unwrap().to_owned();
+
+    let reqs = harness.provider.take_requests();
+    let tool_req_str = serde_json::to_string(&reqs).unwrap();
+    assert!(tool_req_str.contains("MISSING_RATIONALE"), "expected MISSING_RATIONALE error");
+    assert!(tool_req_str.contains("line1-alpha"), "expected real file content");
+    assert!(tool_req_str.contains("CAPABILITY_UNSUPPORTED"), "expected explicit rejection for run_code");
+
+    // Item 8: post-turn resume after finalized gseq must NOT replay stale live blocks
+    drop(ws);
+    let mut ws_res = harness.connect_ws(&token).await;
+    let (init_res, _) = rpc_call(
+        &mut ws_res,
+        "init-res",
+        "initialize",
+        json!({
+            "client": {"name": "res", "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": "inst-res"
+        }),
+    )
+    .await;
+    let log_epoch = init_res["result"]["log_epoch"].as_str().unwrap().to_owned();
+    let (base_sub, _) = rpc_call(
+        &mut ws_res,
+        "sub-res-base",
+        "event.subscribe",
+        json!({"session_ids": [sid], "include_global": false, "mode": "baseline"}),
+    )
+    .await;
+    let sub_key = base_sub["result"]["subscription_key"].as_str().unwrap().to_owned();
+    let mut ws_res2 = harness.connect_ws(&token).await;
+    let _ = rpc_call(
+        &mut ws_res2,
+        "init-res-2",
+        "initialize",
+        json!({
+            "client": {"name": "res2", "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": "inst-res"
+        }),
+    )
+    .await;
+    let (res_acc, mut res_notifs) = rpc_call(
+        &mut ws_res2,
+        "sub-res",
+        "event.subscribe",
+        json!({
+            "session_ids": [sid],
+            "include_global": false,
+            "mode": "resume",
+            "cursor": {
+                "subscription_key": sub_key,
+                "log_epoch": log_epoch,
+                "gseq": fin_gseq,
+            }
+        }),
+    )
+    .await;
+    assert!(res_acc["error"].is_null(), "resume failed: {res_acc}");
+    drop(ws_res);
+    let mut ws_res = ws_res2;
+    while let Ok(Some(Ok(Message::Text(t)))) =
+        tokio::time::timeout(Duration::from_millis(120), ws_res.next()).await
+    {
+        res_notifs.push(serde_json::from_str(&t).unwrap());
+    }
+    assert!(
+        !res_notifs.iter().any(|n| n["method"] == "stream.snapshot"),
+        "retired live blocks must not replay on post-turn resume: {res_notifs:?}"
+    );
+    drop(ws_res);
+
+    // 2. vanilla_classic：不强制 rationale，真实 write + permission reject 不写盘
+    let (mut ws_vc, sid_vc) =
+        init_and_sub(&harness, &token, "inst-tools-vc", &ws_str, "vanilla_classic").await;
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_vc_read"),
+                name: "read".to_owned(),
+                input: json!({"path": "hello.txt"}),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    harness.provider.push_events_script(
+        vec![
+            ModelEvent::ToolCall {
+                call_id: CallId::new("c_vc_write_rej"),
+                name: "write".to_owned(),
+                input: json!({"path": "should_not_exist.txt", "content": "nope"}),
+            },
+            ModelEvent::Finished {
+                finish_reason: "tool_calls".to_owned(),
+                native_finish_reason: None,
+            },
+        ],
+        Duration::from_millis(10),
+    );
+    harness.provider.push_text_script(&["vc-done"]);
+
+    let _ = harness.provider.take_requests();
+    let _ = rpc_call(
+        &mut ws_vc,
+        "ts-vc",
+        "turn.send",
+        json!({
+            "session_id": sid_vc,
+            "content": [{"type": "text", "text": "vanilla tools"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-ts-vc"),
+        }),
+    )
+    .await;
+
+    loop {
+        let msg = tokio::time::timeout(Duration::from_secs(6), ws_vc.next())
+            .await
+            .unwrap()
+            .unwrap()
+            .unwrap();
+        let Message::Text(t) = msg else { continue };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["method"] == "event" && v["params"]["type"] == "permission.requested" {
+            let pid = v["params"]["data"]["permission_id"].as_str().unwrap();
+            let req = json!({
+                "jsonrpc": "2.0",
+                "id": "perm-rej",
+                "method": "permission.reply",
+                "params": {
+                    "permission_id": pid,
+                    "decision": "reject",
+                    "command": cmd_envelope("cmd-perm-rej"),
+                }
+            });
+            ws_vc.send(Message::Text(req.to_string().into())).await.unwrap();
+        } else if v["method"] == "event" && v["params"]["type"] == "message.finalized" {
+            break;
+        }
+    }
+    assert!(
+        !ws_dir.path().join("should_not_exist.txt").exists(),
+        "rejected write must not create file"
+    );
+    let reqs_vc = serde_json::to_string(&harness.provider.take_requests()).unwrap();
+    assert!(reqs_vc.contains("line2-beta"), "vanilla read without rationale should succeed");
+    assert!(reqs_vc.contains("PERMISSION_DENIED"), "rejected write should return PERMISSION_DENIED");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w11_interrupt_stale_run_and_command_idempotency() {
+    let harness = TestHarness::start(None).await;
+    let token = harness.pair_web("int-device");
+    let (mut ws, sid) = init_and_sub(&harness, &token, "inst-int", "ws-int", "vanilla_classic").await;
+
+    let (sc1, _) = rpc_call(
+        &mut ws,
+        "sc-i1",
+        "session.create",
+        json!({
+            "workspace_id": "ws-idem",
+            "title": "Idem",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope("cmd-idem-sc"),
+        }),
+    )
+    .await;
+    let (sc2, _) = rpc_call(
+        &mut ws,
+        "sc-i2",
+        "session.create",
+        json!({
+            "workspace_id": "ws-idem",
+            "title": "Idem",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope("cmd-idem-sc"),
+        }),
+    )
+    .await;
+    assert_eq!(sc1["result"], sc2["result"], "session.create retry must replay acceptance");
+
+    let slow_chunks: Vec<ModelEvent> = (0..40)
+        .map(|i| ModelEvent::TextDelta {
+            text: format!("part-{i} "),
+        })
+        .collect();
+    harness.provider.push_events_script(slow_chunks, Duration::from_millis(60));
+    let (ts1, n1) = rpc_call(
+        &mut ws,
+        "ts-a1",
+        "turn.send",
+        json!({
+            "session_id": sid,
+            "content": [{"type": "text", "text": "Slow turn"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-turn-slow"),
+        }),
+    )
+    .await;
+    let (ts2, n2) = rpc_call(
+        &mut ws,
+        "ts-a2",
+        "turn.send",
+        json!({
+            "session_id": sid,
+            "content": [{"type": "text", "text": "Slow turn"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-turn-slow"),
+        }),
+    )
+    .await;
+    assert_eq!(ts1["result"], ts2["result"], "turn.send retry must replay acceptance");
+
+    let mut pre_buf: Vec<Value> = n1.into_iter().chain(n2).collect();
+    let mut run_a = String::new();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    while tokio::time::Instant::now() < deadline {
+        let v = if !pre_buf.is_empty() {
+            pre_buf.remove(0)
+        } else {
+            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+                .await
+                .unwrap()
+                .unwrap()
+                .unwrap();
+            let Message::Text(t) = msg else { continue };
+            serde_json::from_str(&t).unwrap()
+        };
+        if v["method"] == "event" && v["params"]["type"] == "run.started" {
+            run_a = v["params"]["run_id"].as_str().unwrap().to_owned();
+            break;
+        }
+    }
+    assert!(!run_a.is_empty(), "expected run.started for run_a");
+
+    let (int1, _) = rpc_call(
+        &mut ws,
+        "int-1",
+        "turn.interrupt",
+        json!({
+            "session_id": sid,
+            "run_id": run_a,
+            "command": cmd_envelope("cmd-int-a"),
+        }),
+    )
+    .await;
+    assert_eq!(int1["result"]["status"], json!("requested"));
+    let (int2, _) = rpc_call(
+        &mut ws,
+        "int-2",
+        "turn.interrupt",
+        json!({
+            "session_id": sid,
+            "run_id": run_a,
+            "command": cmd_envelope("cmd-int-a"),
+        }),
+    )
+    .await;
+    assert_eq!(int1["result"], int2["result"], "turn.interrupt retry must replay acceptance");
+    let _ = collect_until_finalized(&mut ws, false).await;
+
+    let slow_b: Vec<ModelEvent> = vec![
+        ModelEvent::TextDelta { text: "runB-".to_owned() },
+        ModelEvent::TextDelta { text: "ok".to_owned() },
+        ModelEvent::Finished {
+            finish_reason: "stop".to_owned(),
+            native_finish_reason: None,
+        },
+    ];
+    harness.provider.push_events_script(slow_b, Duration::from_millis(80));
+    let _ = rpc_call(
+        &mut ws,
+        "ts-b",
+        "turn.send",
+        json!({
+            "session_id": sid,
+            "content": [{"type": "text", "text": "Second turn"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-turn-b"),
+        }),
+    )
+    .await;
+    let (stale_int, _) = rpc_call(
+        &mut ws,
+        "int-stale",
+        "turn.interrupt",
+        json!({
+            "session_id": sid,
+            "run_id": run_a,
+            "command": cmd_envelope("cmd-int-stale"),
+        }),
+    )
+    .await;
+    assert_eq!(stale_int["result"]["status"], json!("already_terminal"));
+    let (ev_b, _) = collect_until_finalized(&mut ws, false).await;
+    let fin_b = ev_b.last().unwrap();
+    assert_eq!(fin_b["params"]["data"]["finish"], json!("stop"));
+    assert_eq!(fin_b["params"]["data"]["text"], json!("runB-ok"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
+    let harness = TestHarness::start(None).await;
+    let token = harness.pair_web("cfg-device");
+    let (mut ws, sid_a) =
+        init_and_sub(&harness, &token, "inst-cfg", "ws-proj-a", "vanilla_classic").await;
+
+    let (bad_ws, _) = rpc_call(
+        &mut ws,
+        "sc-bad1",
+        "session.create",
+        json!({
+            "workspace_id": "../escape-outside",
+            "title": "Bad",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope("cmd-sc-bad1"),
+        }),
+    )
+    .await;
+    assert!(!bad_ws["error"].is_null(), "traversal workspace_id must fail");
+
+    let regular_file = tempfile::NamedTempFile::new().unwrap();
+    let (bad_ws2, _) = rpc_call(
+        &mut ws,
+        "sc-bad2",
+        "session.create",
+        json!({
+            "workspace_id": regular_file.path().to_string_lossy(),
+            "title": "FileNotDir",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope("cmd-sc-bad2"),
+        }),
+    )
+    .await;
+    assert!(!bad_ws2["error"].is_null(), "non-directory explicit workspace path must fail");
+
+    let (sc_b, _) = rpc_call(
+        &mut ws,
+        "sc-b",
+        "session.create",
+        json!({
+            "workspace_id": "ws-proj-b",
+            "title": "Project B",
+            "baseline_tier": "med",
+            "policy_id": "default",
+            "command": cmd_envelope("cmd-sc-projb"),
+        }),
+    )
+    .await;
+    let sid_b = sc_b["result"]["session_id"].as_str().unwrap().to_owned();
+
+    for (idx, (tier, exp_model)) in [
+        ("low", "model-low"),
+        ("med", "model-a"),
+        ("high", "model-b"),
+        ("xhigh", "model-xhigh"),
+    ]
+    .iter()
+    .enumerate()
+    {
+        let _ = harness.provider.take_requests();
+        harness.provider.push_text_script(&[tier]);
+        let _ = rpc_call(
+            &mut ws,
+            &format!("t-tier-{idx}"),
+            "turn.send",
+            json!({
+                "session_id": sid_a,
+                "content": [{"type": "text", "text": format!("msg-{tier}")}],
+                "delivery": "queue",
+                "tier_override": tier,
+                "command": cmd_envelope(&format!("cmd-t-tier-{idx}")),
+            }),
+        )
+        .await;
+        let _ = collect_until_finalized(&mut ws, false).await;
+        let reqs = harness.provider.take_requests();
+        assert_eq!(
+            reqs.last().unwrap().model_id,
+            *exp_model,
+            "tier {tier} routed to wrong model"
+        );
+    }
+
+    let (tset_p, _) = rpc_call(
+        &mut ws,
+        "ts-pa",
+        "tier.set",
+        json!({
+            "scope": "project",
+            "owner_id": "ws-proj-a",
+            "tier": "high",
+            "primary": {
+                "provider_id": "fake",
+                "model_id": "model-xhigh",
+                "default_thinking": "xhigh"
+            },
+            "command": cmd_envelope("cmd-tier-proja"),
+        }),
+    )
+    .await;
+    assert!(tset_p["error"].is_null());
+
+    let _ = harness.provider.take_requests();
+    harness.provider.push_text_script(&["rebound-high"]);
+    let _ = rpc_call(
+        &mut ws,
+        "t-rebound",
+        "turn.send",
+        json!({
+            "session_id": sid_a,
+            "content": [{"type": "text", "text": "after project high rebind"}],
+            "delivery": "queue",
+            "tier_override": "high",
+            "command": cmd_envelope("cmd-t-rebound"),
+        }),
+    )
+    .await;
+    let _ = collect_until_finalized(&mut ws, false).await;
+    assert_eq!(harness.provider.take_requests().last().unwrap().model_id, "model-xhigh");
+
+    let mut ws_b = harness.connect_ws(&token).await;
+    let _ = rpc_call(
+        &mut ws_b,
+        "init-b",
+        "initialize",
+        json!({
+            "client": {"name": "b", "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": "inst-b"
+        }),
+    )
+    .await;
+    let (sub_b, _) = rpc_call(
+        &mut ws_b,
+        "sub-b",
+        "event.subscribe",
+        json!({"session_ids": [sid_b], "include_global": false, "mode": "baseline"}),
+    )
+    .await;
+    assert!(sub_b["error"].is_null(), "sub-b failed: {sub_b}");
+    let _ = harness.provider.take_requests();
+    harness.provider.push_text_script(&["projb-high"]);
+    let _ = rpc_call(
+        &mut ws_b,
+        "t-projb",
+        "turn.send",
+        json!({
+            "session_id": sid_b,
+            "content": [{"type": "text", "text": "projb high"}],
+            "delivery": "queue",
+            "tier_override": "high",
+            "command": cmd_envelope("cmd-t-projb"),
+        }),
+    )
+    .await;
+    let _ = collect_until_finalized(&mut ws_b, false).await;
+    assert_eq!(harness.provider.take_requests().last().unwrap().model_id, "model-b");
+
+    let (get_sum, _) = rpc_call(
+        &mut ws,
+        "sg-sum",
+        "session.get",
+        json!({"session_id": sid_a, "include": "summary"}),
+    )
+    .await;
+    let cur_seq = get_sum["result"]["view_revision"].as_str().unwrap().to_owned();
+
+    let (get_tl, _) = rpc_call(
+        &mut ws,
+        "sg-tl",
+        "session.get",
+        json!({"session_id": sid_a, "include": "timeline", "limit": 50}),
+    )
+    .await;
+    assert!(get_tl["result"]["messages"].as_array().unwrap().len() >= 4);
+
+    let (get_tower, _) = rpc_call(
+        &mut ws,
+        "sg-tw",
+        "session.get",
+        json!({"session_id": sid_a, "include": "tower"}),
+    )
+    .await;
+    assert_eq!(get_tower["error"]["code"], json!(-32007));
+
+    let (upd_stale, _) = rpc_call(
+        &mut ws,
+        "su-stale",
+        "session.update",
+        json!({
+            "session_id": sid_a,
+            "expected_seq": "1",
+            "patch": {"title": "Stale"},
+            "command": cmd_envelope("cmd-su-stale"),
+        }),
+    )
+    .await;
+    assert_eq!(upd_stale["error"]["code"], json!(-32005));
+
+    let (upd_unsup, _) = rpc_call(
+        &mut ws,
+        "su-unsup",
+        "session.update",
+        json!({
+            "session_id": sid_a,
+            "expected_seq": cur_seq,
+            "patch": {"unsupported_knob": 42},
+            "command": cmd_envelope("cmd-su-unsup"),
+        }),
+    )
+    .await;
+    assert_eq!(upd_unsup["error"]["code"], json!(-32007));
+
+    let (upd_ok, _) = rpc_call(
+        &mut ws,
+        "su-ok",
+        "session.update",
+        json!({
+            "session_id": sid_a,
+            "expected_seq": cur_seq,
+            "patch": {"title": "Renamed A"},
+            "command": cmd_envelope("cmd-su-ok"),
+        }),
+    )
+    .await;
+    assert!(upd_ok["error"].is_null());
+    let (upd_retry, _) = rpc_call(
+        &mut ws,
+        "su-ok-2",
+        "session.update",
+        json!({
+            "session_id": sid_a,
+            "expected_seq": cur_seq,
+            "patch": {"title": "Renamed A"},
+            "command": cmd_envelope("cmd-su-ok"),
+        }),
+    )
+    .await;
+    assert_eq!(upd_ok["result"], upd_retry["result"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
+    let persistent_dir = tempfile::tempdir().unwrap();
+    let ws_dir = persistent_dir.path().join("workspace");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+    std::fs::write(ws_dir.join("notes.txt"), "line1-ctx\nline2-ctx\nline3-ctx\n").unwrap();
+    let ws_str = ws_dir.to_string_lossy().to_string();
+
+    let (sid, run1_id) = {
+        let h1 = TestHarness::start_at(persistent_dir.path(), None).await;
+        let token = h1.pair_web("persist-dev");
+        let (mut ws, sid) = init_and_sub(&h1, &token, "inst-p1", &ws_str, "ultra_saver").await;
+
+        h1.provider.push_prefetch_script(
+            r#"{"action":"prefetch","slices":[{"path":"notes.txt","start_line":1,"end_line":2,"reason":"read header"}]}"#,
+        );
+        h1.provider.push_text_script(&[
+            "Final answer ",
+            "<note kind=\"decision\" task_key=\"k1\" status=\"active\" evidence_seq=\"1\">Use real notes</note>",
+            "<note kind=\"decision\" task_key=\"bad\" status=\"active\" evidence_seq=\"99999\">Invalid seq</note>",
+        ]);
+
+        let _ = h1.provider.take_requests();
+        let _ = rpc_call(
+            &mut ws,
+            "t-p1",
+            "turn.send",
+            json!({
+                "session_id": sid,
+                "content": [{"type": "text", "text": "Inspect notes"}],
+                "delivery": "queue",
+                "command": cmd_envelope("cmd-p1"),
+            }),
+        )
+        .await;
+
+        let (evs, _) = collect_until_finalized(&mut ws, false).await;
+        let pf_ev = evs
+            .iter()
+            .find(|e| e["params"]["type"] == "prefetch.completed")
+            .expect("prefetch.completed");
+        assert_eq!(pf_ev["params"]["data"]["action"], json!("prefetch"));
+        let note_evs: Vec<&Value> = evs
+            .iter()
+            .filter(|e| e["params"]["type"] == "note.recorded")
+            .collect();
+        assert_eq!(note_evs.len(), 2, "expected both note records with verified vs unverified status");
+        let verified = note_evs
+            .iter()
+            .find(|n| n["params"]["data"]["content"] == json!("Use real notes"))
+            .unwrap();
+        assert_eq!(verified["params"]["data"]["evidence_seq"], json!(1));
+        assert_eq!(verified["params"]["data"]["status"], json!("active"));
+        let unverified = note_evs
+            .iter()
+            .find(|n| n["params"]["data"]["content"] == json!("Invalid seq"))
+            .unwrap();
+        assert!(unverified["params"]["data"]["evidence_seq"].is_null());
+        assert_eq!(unverified["params"]["data"]["status"], json!("unverified_evidence"));
+
+        let fin = evs.last().unwrap();
+        assert_eq!(
+            fin["params"]["data"]["note_diagnostics"].as_array().unwrap().len(),
+            1
+        );
+        assert_eq!(fin["params"]["data"]["text"], json!("Final answer"));
+        let run1 = fin["params"]["run_id"].as_str().unwrap().to_owned();
+
+        let main_req = h1
+            .provider
+            .take_requests()
+            .into_iter()
+            .find(|r| r.run_id.as_str() != "prefetch")
+            .unwrap();
+        assert!(
+            main_req.system_layers.join("\n").contains("line1-ctx"),
+            "prefetched slice content should be injected into system_layers"
+        );
+        (sid, run1)
+    };
+
+    let h2 = TestHarness::start_at(persistent_dir.path(), None).await;
+    let token2 = h2.pair_web("persist-dev-2");
+    let mut ws2 = h2.connect_ws(&token2).await;
+    let _ = rpc_call(
+        &mut ws2,
+        "init-p2",
+        "initialize",
+        json!({
+            "client": {"name": "p2", "version": "1.0"},
+            "protocol": {"major": 1, "min_minor": 0, "max_minor": 0},
+            "client_instance_id": "inst-p2"
+        }),
+    )
+    .await;
+    let (sub_p2, _) = rpc_call(
+        &mut ws2,
+        "sub-p2",
+        "event.subscribe",
+        json!({"session_ids": [sid], "include_global": false, "mode": "baseline"}),
+    )
+    .await;
+    assert!(sub_p2["error"].is_null(), "sub-p2 failed: {sub_p2}");
+
+    h2.provider.push_text_script(&["after-restart"]);
+    let _ = rpc_call(
+        &mut ws2,
+        "t-p2",
+        "turn.send",
+        json!({
+            "session_id": sid,
+            "content": [{"type": "text", "text": "Turn after restart"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-p2"),
+        }),
+    )
+    .await;
+    let (evs2, _) = collect_until_finalized(&mut ws2, false).await;
+    let fin2 = evs2.last().unwrap();
+    let run2_id = fin2["params"]["run_id"].as_str().unwrap().to_owned();
+    assert_ne!(run1_id, run2_id, "run_id must not be reused after restart");
+    assert!(
+        run2_id.ends_with("-run-2"),
+        "expected monotonic run seq after restart, got {run2_id}"
+    );
+    assert_eq!(fin2["params"]["data"]["text"], json!("after-restart"));
+
+    // Item 10: QueueFull terminal state (block turn 0, flood >64 queued turns -> input.cancelled)
+    let (mut ws_qf, sid_qf) =
+        init_and_sub(&h2, &token2, "inst-qf", "ws-qf", "vanilla_classic").await;
+    let blocker: Vec<ModelEvent> = (0..50)
+        .map(|_| ModelEvent::TextDelta { text: "x".to_owned() })
+        .collect();
+    h2.provider.push_events_script(blocker, Duration::from_millis(50));
+    let _ = rpc_call(
+        &mut ws_qf,
+        "qf-head",
+        "turn.send",
+        json!({
+            "session_id": sid_qf,
+            "content": [{"type": "text", "text": "blocker"}],
+            "delivery": "queue",
+            "command": cmd_envelope("cmd-qf-head"),
+        }),
+    )
+    .await;
+    // Wait for turn 0 run.started so blocker is actively held by SessionActor
+    let wait_start = tokio::time::Instant::now() + Duration::from_secs(4);
+    while tokio::time::Instant::now() < wait_start {
+        let msg = tokio::time::timeout(Duration::from_secs(2), ws_qf.next()).await.unwrap().unwrap().unwrap();
+        let Message::Text(t) = msg else { continue };
+        let v: Value = serde_json::from_str(&t).unwrap();
+        if v["method"] == "event" && v["params"]["type"] == "run.started" {
+            break;
+        }
+    }
+    for i in 0..68 {
+        let req = json!({
+            "jsonrpc": "2.0",
+            "id": format!("qf-{i}"),
+            "method": "turn.send",
+            "params": {
+                "session_id": sid_qf,
+                "content": [{"type": "text", "text": format!("flood-{i}")}],
+                "delivery": "queue",
+                "command": cmd_envelope(&format!("cmd-qf-{i}")),
+            }
+        });
+        ws_qf.send(Message::Text(req.to_string().into())).await.unwrap();
+    }
+    let mut saw_cancelled = false;
+    let qf_deadline = tokio::time::Instant::now() + Duration::from_secs(6);
+    while tokio::time::Instant::now() < qf_deadline {
+        if let Ok(Some(Ok(Message::Text(t)))) =
+            tokio::time::timeout(Duration::from_millis(800), ws_qf.next()).await
+        {
+            let v: Value = serde_json::from_str(&t).unwrap();
+            if v["method"] == "event" && v["params"]["type"] == "input.cancelled" {
+                saw_cancelled = true;
+                break;
+            }
+        } else {
+            break;
+        }
+    }
+    assert!(saw_cancelled, "overflowed QueueFull turn must emit terminal input.cancelled");
 }

@@ -9,9 +9,11 @@ axum = { version = "0.8", default-features = false, features = ["http1", "json",
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 getrandom = "0.2"
 futures-util = { version = "0.3" }
+harness-context = { path = "../context" }
 harness-providers = { path = "../providers" }
 harness-runtime = { path = "../runtime" }
 harness-store = { path = "../store" }
+harness-tools = { path = "../tools" }
 harness-types = { path = "../types" }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

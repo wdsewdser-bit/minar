@@ -1,18 +1,23 @@
 //! 运行时与供应商桥接层（W11）/ Runtime & provider bridge for harness-server (W11).
 //!
-//! 负责将 P1a 业务 RPC 连接到 `SessionActorHandle`、`TierRouter`、`SmartSlicePrefetcher` 与 `RequestProvider`，
-//! 并将流式活块与持久事件写入 `harness-store` 并经 `Dispatcher` 下发。
-//! Bridges P1a business RPCs to `SessionActorHandle`, `TierRouter`, `SmartSlicePrefetcher`, and `RequestProvider`,
-//! persisting events to `harness-store` and delivering live/finalized updates via `Dispatcher`.
+//! 负责将 P1a 业务 RPC 连接到 SessionActorHandle、TierRouter、SmartSlicePrefetcher、
+//! ToolGateway、crates/context 笔记/rationale 校验与 RequestProvider，
+//! 并将流式活块与持久事件写入 harness-store 并经 Dispatcher 下发。
+//! Bridges P1a business RPCs to SessionActorHandle, TierRouter, SmartSlicePrefetcher,
+//! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
+//! streaming live/finalized updates via Dispatcher.
 
 use std::{
-    collections::{BTreeMap, HashMap},
+    collections::{BTreeMap, BTreeSet, HashMap},
+    path::{Component, Path, PathBuf},
     pin::Pin,
     sync::{Arc, Mutex},
     task::{Context, Poll},
+    time::Duration,
 };
 
-use futures_util::Stream;
+use futures_util::{Stream, StreamExt};
+use harness_context::{extract_notes_with_seqs, validate_rationale};
 use harness_providers::RequestProvider;
 use harness_runtime::{
     actor::{
@@ -20,24 +25,23 @@ use harness_runtime::{
         ToolExecResult, ToolRunner, TurnRequest,
     },
     prefetch::{
-        PrefetchDecision, PrefetchEvents, PrefetchInput, PrefetchModel, PrefetchPrompt,
-        SmartSlicePrefetcher,
+        HotFile, PrefetchDecision, PrefetchEvents, PrefetchInput, PrefetchModel, PrefetchPrompt,
+        SliceCoordinate, SmartSlicePrefetcher,
     },
     TierRouter, TierRouterConfig,
 };
-use harness_store::{
-    AppendEventRequest, CreateSessionRequest, IdempotentCommand, Store,
-};
+use harness_store::{IdempotentCommand, Store};
+use harness_tools::{BatchOptions, PreflightStatus, ToolGateway};
 use harness_types::{
-    events::{Block, RunStatus},
+    events::{Block, PreflightCompileStatus, RunStatus},
     features::FeaturePreset,
     ids::{
-        CallId, CommandId, DeviceId, EventId, InputId, ProviderId, SessionId, StreamId,
-        WorkspaceId,
+        CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId,
+        StepId, WorkspaceId,
     },
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
-    HarnessFeatures, HarnessFeaturesPatch, ModelEvent, PersistentEvent, PreparedRequest,
-    ProviderError, RequestCapabilities,
+    HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent, PreparedRequest,
+    Provenance, ProviderError, RequestCapabilities, Role,
 };
 use serde_json::{json, Value};
 use tokio::sync::oneshot;
@@ -45,9 +49,52 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     auth::{self, Device},
-    replay::{Dispatcher, LiveBlock},
+    replay::{decimal, Dispatcher, LiveBlock},
     Error, Result,
 };
+
+macro_rules! query_dedupe_in_tx {
+    ($tx:expr, $cmd:expr) => {{
+        let cmd: &IdempotentCommand = $cmd;
+        let mut q = $tx.prepare(
+            "SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
+        )?;
+        let mut rows = q.query((cmd.device_id.as_str(), cmd.command_id.as_str()))?;
+        let out: std::result::Result<Option<Value>, harness_store::StoreError> =
+            if let Some(r) = rows.next()? {
+                let s: String = r.get(0)?;
+                let val: Value = serde_json::from_str(&s)?;
+                Ok(Some(val))
+            } else {
+                Ok(None)
+            };
+        out
+    }};
+}
+
+macro_rules! insert_dedupe_in_tx {
+    ($tx:expr, $cmd:expr, $gseq:expr, $accepted_result_json:expr) => {{
+        let cmd: &IdempotentCommand = $cmd;
+        let gseq_u64: u64 = $gseq;
+        let acc_str: &str = $accepted_result_json;
+        $tx.execute(
+            "INSERT OR IGNORE INTO command_dedupe (
+                device_id, command_id, method, params_hash, accepted_result_json, accepted_gseq, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            (
+                cmd.device_id.as_str(),
+                cmd.command_id.as_str(),
+                &cmd.method,
+                &cmd.params_hash,
+                acc_str,
+                gseq_u64 as i64,
+                cmd.created_at_ms,
+            ),
+        )
+    }};
+}
+
+const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
 #[derive(Clone)]
@@ -60,14 +107,23 @@ pub struct ProviderEntry {
     pub provider: Option<Arc<dyn RequestProvider>>,
 }
 
-/// 包装 `ModelStream`，在 `TextDelta` 到达时同步推送 `LiveBlock` / Wraps `ModelStream` to push `LiveBlock` updates on `TextDelta`.
+struct TurnLiveState {
+    message_id: String,
+    last_step_id: String,
+    step_has_emitted: bool,
+    run_started_emitted: bool,
+    rev: u64,
+    text: String,
+}
+
+/// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
+/// Wraps ModelStream using one message_id and monotonic rev per turn so turn finalization retires all live state.
 struct LiveBridgeStream {
     inner: ModelStream,
     dispatcher: Dispatcher,
     session_id: String,
-    message_id: String,
-    rev: u64,
-    accumulated: String,
+    step_id: String,
+    live_state: Arc<Mutex<TurnLiveState>>,
 }
 
 impl Stream for LiveBridgeStream {
@@ -76,26 +132,38 @@ impl Stream for LiveBridgeStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
         if let Poll::Ready(Some(Ok(ModelEvent::TextDelta { ref text }))) = poll {
-            self.accumulated.push_str(text);
-            self.rev += 1;
-            let _ = self.dispatcher.set_live(LiveBlock {
-                session_id: self.session_id.clone(),
-                message_id: self.message_id.clone(),
-                rev: self.rev.to_string(),
-                text: self.accumulated.clone(),
-            });
+            let snapshot = {
+                let mut st = self.live_state.lock().expect("live_state");
+                if st.last_step_id != self.step_id {
+                    st.last_step_id = self.step_id.clone();
+                    st.step_has_emitted = false;
+                }
+                if !st.step_has_emitted {
+                    st.step_has_emitted = true;
+                    if !st.text.is_empty() {
+                        st.text.push('\n');
+                    }
+                }
+                st.text.push_str(text);
+                st.rev += 1;
+                LiveBlock {
+                    session_id: self.session_id.clone(),
+                    message_id: st.message_id.clone(),
+                    rev: st.rev.to_string(),
+                    text: st.text.clone(),
+                }
+            };
+            let _ = self.dispatcher.set_live(snapshot);
         }
         poll
     }
 }
 
-/// 多供应商运行时后端 / Multi-provider `RuntimeBackend` backed by `RequestProvider`s.
+/// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
 pub struct ProviderRegistry {
     providers: Mutex<BTreeMap<String, ProviderEntry>>,
     dispatcher: Dispatcher,
-    /// 记录 `run_id -> 最后一步生成的 message_id`，用于回合结束时精确提交 `message.finalized`。
-    /// Tracks `run_id -> last step message_id` so turn completion commits matching `message.finalized`.
-    run_message_ids: Arc<Mutex<HashMap<String, String>>>,
+    run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
 }
 
 impl ProviderRegistry {
@@ -103,13 +171,17 @@ impl ProviderRegistry {
         Self {
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,
-            run_message_ids: Arc::new(Mutex::new(HashMap::new())),
+            run_live_states: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 
     pub fn register(&self, entry: ProviderEntry) {
         let mut map = self.providers.lock().expect("providers");
         map.insert(entry.id.clone(), entry);
+    }
+
+    pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
+        self.providers.lock().expect("providers").get(id).cloned()
     }
 
     pub fn list_entries(&self) -> Vec<ProviderEntry> {
@@ -145,8 +217,15 @@ impl ProviderRegistry {
         items
     }
 
-    pub fn take_message_id(&self, run_id: &str) -> Option<String> {
-        self.run_message_ids.lock().expect("run_msgs").remove(run_id)
+    pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool)> {
+        self.run_live_states
+            .lock()
+            .expect("run_live")
+            .remove(run_id)
+            .map(|st| {
+                let g = st.lock().expect("live_state");
+                (g.message_id.clone(), g.run_started_emitted)
+            })
     }
 }
 
@@ -163,12 +242,9 @@ impl RuntimeBackend for ProviderRegistry {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        let provider = {
-            let map = self.providers.lock().expect("providers");
-            map.get(request.provider_id.as_str()).cloned()
-        };
+        let provider = self.get_provider(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
-        let run_message_ids = Arc::clone(&self.run_message_ids);
+        let run_live_states = Arc::clone(&self.run_live_states);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -178,10 +254,48 @@ impl RuntimeBackend for ProviderRegistry {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
             let session_id = request.session_id.as_str().to_owned();
-            let message_id = format!("msg_{}_{}", request.run_id.as_str(), request.step_id.as_str());
-            {
-                let mut map = run_message_ids.lock().expect("run_msgs");
-                map.insert(request.run_id.as_str().to_owned(), message_id.clone());
+            let run_id = request.run_id.as_str().to_owned();
+            let step_id = request.step_id.as_str().to_owned();
+            let message_id = format!("msg_{run_id}");
+            let run_id_ev = run_id.clone();
+            let live_state = {
+                let mut map = run_live_states.lock().expect("run_live");
+                Arc::clone(map.entry(run_id).or_insert_with(|| {
+                    Arc::new(Mutex::new(TurnLiveState {
+                        message_id,
+                        last_step_id: String::new(),
+                        step_has_emitted: false,
+                        run_started_emitted: false,
+                        rev: 0,
+                        text: String::new(),
+                    }))
+                }))
+            };
+            let emit_started = {
+                let mut st = live_state.lock().expect("live_state");
+                if st.run_started_emitted {
+                    false
+                } else {
+                    st.run_started_emitted = true;
+                    true
+                }
+            };
+            if emit_started {
+                let _ = append_internal_event(
+                    &dispatcher,
+                    &session_id,
+                    "run.started",
+                    Some(&run_id_ev),
+                    json!({
+                        "run_id": run_id_ev,
+                        "tier": request.tier,
+                        "backend": request.provider_id.as_str(),
+                        "model": request.model_id,
+                        "thinking": request.thinking,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
             }
             let wire = provider.prepare(request)?;
             let inner = provider.start(wire, cancel).await?;
@@ -189,24 +303,102 @@ impl RuntimeBackend for ProviderRegistry {
                 inner,
                 dispatcher,
                 session_id,
-                message_id,
-                rev: 0,
-                accumulated: String::new(),
+                step_id,
+                live_state,
             });
             Ok(wrapped)
         })
     }
 }
 
-/// 轻量级预取模型适配器 / Lightweight prefetch model adapter for `SmartSlicePrefetcher`.
-struct PassThroughPrefetchModel;
+/// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。
+/// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
+struct ProviderPrefetchModel {
+    registry: Arc<ProviderRegistry>,
+    session_id: String,
+}
 
-impl PrefetchModel for PassThroughPrefetchModel {
+impl PrefetchModel for ProviderPrefetchModel {
     fn decide(
         &self,
-        _prompt: PrefetchPrompt,
-    ) -> BoxFuture<std::result::Result<PrefetchDecision, String>> {
-        Box::pin(async { Ok(PrefetchDecision::Pass) })
+        prompt: PrefetchPrompt,
+    ) -> harness_runtime::prefetch::PrefetchFuture<std::result::Result<PrefetchDecision, String>> {
+        let registry = Arc::clone(&self.registry);
+        let session_id = self.session_id.clone();
+        Box::pin(async move {
+            if prompt.hot_files.is_empty() && prompt.ledger_and_notes.trim().is_empty() {
+                return Ok(PrefetchDecision::Pass);
+            }
+            let Some(entry) = registry.get_provider(prompt.target.provider_id.as_str()) else {
+                return Ok(PrefetchDecision::Pass);
+            };
+            let Some(provider) = entry.provider else {
+                return Ok(PrefetchDecision::Pass);
+            };
+            let files_desc = prompt
+                .hot_files
+                .iter()
+                .map(|f| format!("- {} (sha/b3={})", f.path, &f.current_blob_hash[..8.min(f.current_blob_hash.len())]))
+                .collect::<Vec<_>>()
+                .join("\n");
+            let user_msg = format!(
+                "Hot files:\n{files_desc}\nLedger:\n{}\nUser query: {}\nReply JSON {{\"action\":\"pass\"}} or {{\"action\":\"prefetch\",\"slices\":[{{\"path\":\"...\",\"start_line\":1,\"end_line\":20,\"reason\":\"...\"}}]}}",
+                prompt.ledger_and_notes, prompt.user_text
+            );
+            let req = PreparedRequest {
+                session_id: SessionId::new(&session_id),
+                run_id: RunId::new("prefetch"),
+                step_id: StepId::new("prefetch"),
+                provider_id: prompt.target.provider_id,
+                model_id: prompt.target.model_id,
+                tier: Tier::Low,
+                thinking: ThinkingLevel::Off,
+                quota_bucket_id: QuotaBucketId::new("prefetch"),
+                system_layers: vec!["prefetch-classifier".to_owned()],
+                messages: vec![Message {
+                    id: harness_types::ids::MessageId::new("prefetch-u1"),
+                    seq: 0,
+                    role: Role::User,
+                    blocks: vec![Block::Text { text: user_msg }],
+                    extracted_notes: Vec::new(),
+                    skeletal_summary: String::new(),
+                    canonical_bytes_ref: None,
+                    source: Provenance::User {
+                        device_id: DeviceId::new("prefetch"),
+                    },
+                    is_pinned: false,
+                    complete: true,
+                    native_items: Vec::new(),
+                }],
+                tools_schema: json!([]),
+                max_output_tokens: 256,
+            };
+            let wire = provider.prepare(req).map_err(|e| e.to_string())?;
+            let mut stream = provider
+                .start(wire, CancellationToken::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            let mut acc = String::new();
+            while let Some(ev) = stream.next().await {
+                if let Ok(ModelEvent::TextDelta { text }) = ev {
+                    acc.push_str(&text);
+                }
+            }
+            if let Ok(v) = serde_json::from_str::<Value>(acc.trim()) {
+                if v.get("action").and_then(Value::as_str) == Some("prefetch") {
+                    if let Some(arr) = v.get("slices").and_then(Value::as_array) {
+                        let slices: Vec<SliceCoordinate> = arr
+                            .iter()
+                            .filter_map(|s| serde_json::from_value::<SliceCoordinate>(s.clone()).ok())
+                            .collect();
+                        if !slices.is_empty() {
+                            return Ok(PrefetchDecision::Prefetch { slices });
+                        }
+                    }
+                }
+            }
+            Ok(PrefetchDecision::Pass)
+        })
     }
 }
 
@@ -236,15 +428,17 @@ impl PermissionDecisionKind {
 
 struct PendingPermission {
     session_id: String,
+    action: String,
     waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
     resolved_decision: Option<PermissionDecisionKind>,
     seq: u64,
 }
 
-/// 权限门禁管理器 / In-flight permission request manager backed by `Dispatcher`.
+/// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
 pub struct PermissionManager {
     dispatcher: Dispatcher,
     entries: Mutex<HashMap<String, PendingPermission>>,
+    always_rules: Mutex<BTreeSet<(String, String)>>,
 }
 
 impl PermissionManager {
@@ -252,29 +446,39 @@ impl PermissionManager {
         Self {
             dispatcher,
             entries: Mutex::new(HashMap::new()),
+            always_rules: Mutex::new(BTreeSet::new()),
         }
     }
 
-    pub fn register_for_test(
+    pub fn has_always_rule(&self, session_id: &str, action: &str) -> bool {
+        self.always_rules
+            .lock()
+            .expect("always_rules")
+            .contains(&(session_id.to_owned(), action.to_owned()))
+    }
+
+    pub fn request_permission(
         &self,
-        permission_id: String,
-        session_id: String,
-        call_id: String,
-    ) -> Result<oneshot::Receiver<PermissionDecisionKind>> {
+        session_id: &str,
+        call_id: &str,
+        action: &str,
+        resources: Value,
+    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>)> {
+        let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = auth::now_ms();
         let event_id = format!("evt_{}", auth::random_secret()?);
         let payload = json!({
             "permission_id": permission_id,
             "call_id": call_id,
-            "action": "tool.execute",
-            "resources": [],
+            "action": action,
+            "resources": resources,
             "rule_matches": [],
             "expires_at_ms": now + 300_000,
         });
         let seq = append_internal_event(
             &self.dispatcher,
-            &session_id,
+            session_id,
             "permission.requested",
             None,
             payload,
@@ -283,15 +487,46 @@ impl PermissionManager {
         )?;
         let mut guard = self.entries.lock().expect("permissions");
         guard.insert(
-            permission_id,
+            permission_id.clone(),
             PendingPermission {
-                session_id,
+                session_id: session_id.to_owned(),
+                action: action.to_owned(),
                 waiter: Some(tx),
                 resolved_decision: None,
                 seq,
             },
         );
-        Ok(rx)
+        Ok((permission_id, rx))
+    }
+
+    pub fn resolve_timeout(&self, permission_id: &str) {
+        let session_id = {
+            let mut guard = self.entries.lock().expect("permissions");
+            let Some(entry) = guard.get_mut(permission_id) else {
+                return;
+            };
+            if entry.resolved_decision.is_some() {
+                return;
+            }
+            entry.resolved_decision = Some(PermissionDecisionKind::Reject);
+            entry.waiter.take();
+            entry.session_id.clone()
+        };
+        let now = auth::now_ms();
+        let payload = json!({
+            "permission_id": permission_id,
+            "decision": "reject",
+            "reason": "timeout",
+        });
+        let _ = append_internal_event(
+            &self.dispatcher,
+            &session_id,
+            "permission.resolved",
+            None,
+            payload,
+            None,
+            now,
+        );
     }
 
     pub fn reply(
@@ -300,7 +535,7 @@ impl PermissionManager {
         permission_id: &str,
         decision: PermissionDecisionKind,
     ) -> Result<Value> {
-        let (session_id, waiter) = {
+        let (session_id, action, waiter) = {
             let mut guard = self.entries.lock().expect("permissions");
             let entry = guard.get_mut(permission_id).ok_or_else(Error::not_found)?;
             if let Some(prev) = &entry.resolved_decision {
@@ -311,8 +546,18 @@ impl PermissionManager {
                 }));
             }
             entry.resolved_decision = Some(decision.clone());
-            (entry.session_id.clone(), entry.waiter.take())
+            (
+                entry.session_id.clone(),
+                entry.action.clone(),
+                entry.waiter.take(),
+            )
         };
+        if decision == PermissionDecisionKind::Always {
+            self.always_rules
+                .lock()
+                .expect("always_rules")
+                .insert((session_id.clone(), action));
+        }
         if let Some(tx) = waiter {
             let _ = tx.send(decision.clone());
         }
@@ -347,30 +592,438 @@ impl PermissionManager {
     }
 }
 
-/// 基础工具执行器（W11 装配用）/ Basic tool runner for W11 P1a assembly.
-pub struct BasicToolRunner;
+/// 真实会话工具执行器：接入 ToolGateway、rationale 校验、权限门禁与静默预检。
+/// Real per-session ToolRunner backed by ToolGateway, rationale check, permission gate, and preflight.
+pub struct SessionToolRunner {
+    session_id: String,
+    workspace_id: String,
+    features: Arc<Mutex<HarnessFeatures>>,
+    policy_id: Arc<Mutex<String>>,
+    dispatcher: Dispatcher,
+    permissions: Arc<PermissionManager>,
+    gateway: Arc<Mutex<ToolGateway>>,
+}
 
-impl ToolRunner for BasicToolRunner {
-    fn execute(
-        &self,
-        _call_id: CallId,
-        name: String,
-        _input: Value,
-        _cancel: CancellationToken,
-    ) -> BoxFuture<ToolExecResult> {
-        Box::pin(async move { ToolExecResult::ok_readonly(format!("tool {name} executed")) })
+impl SessionToolRunner {
+    pub fn new(
+        session_id: String,
+        workspace_id: String,
+        workspace_root: PathBuf,
+        store: Store,
+        features: Arc<Mutex<HarnessFeatures>>,
+        policy_id: Arc<Mutex<String>>,
+        dispatcher: Dispatcher,
+        permissions: Arc<PermissionManager>,
+    ) -> Self {
+        let initial_features = features.lock().expect("features").clone();
+        let mut gateway = ToolGateway::new(workspace_root, store, initial_features);
+        gateway.attach_session(
+            WorkspaceId::new(&workspace_id),
+            SessionId::new(&session_id),
+        );
+        Self {
+            session_id,
+            workspace_id,
+            features,
+            policy_id,
+            dispatcher,
+            permissions,
+            gateway: Arc::new(Mutex::new(gateway)),
+        }
     }
 }
 
-/// 已装配的运行时服务（挂载于 `Server`）/ Wired runtime service attached to `Server`.
+fn is_supported_gateway_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "read"
+            | "h.read"
+            | "grep"
+            | "h.grep"
+            | "edit"
+            | "h.edit"
+            | "write"
+            | "h.write"
+            | "bash"
+            | "h.bash"
+            | "daemon_start"
+            | "h.daemon_start"
+            | "daemon_logs"
+            | "h.daemon_logs"
+            | "daemon_stop"
+            | "h.daemon_stop"
+    )
+}
+
+fn is_mutating_tool(name: &str) -> bool {
+    matches!(
+        name,
+        "edit"
+            | "h.edit"
+            | "write"
+            | "h.write"
+            | "bash"
+            | "h.bash"
+            | "daemon_start"
+            | "h.daemon_start"
+            | "daemon_stop"
+            | "h.daemon_stop"
+    )
+}
+
+fn is_file_write_tool(name: &str) -> bool {
+    matches!(name, "edit" | "h.edit" | "write" | "h.write")
+}
+
+fn tool_effect_class(name: &str) -> &'static str {
+    match name {
+        "read" | "h.read" | "grep" | "h.grep" | "daemon_logs" | "h.daemon_logs" => "read",
+        "edit" | "h.edit" | "write" | "h.write" => "mutate",
+        _ => "exec",
+    }
+}
+
+fn map_preflight_status(status: PreflightStatus) -> PreflightCompileStatus {
+    match status {
+        PreflightStatus::Passed => PreflightCompileStatus::Passed,
+        PreflightStatus::Failed => PreflightCompileStatus::Failed,
+        PreflightStatus::Skipped | PreflightStatus::NotRun => PreflightCompileStatus::Skipped,
+    }
+}
+
+impl ToolRunner for SessionToolRunner {
+    fn execute(
+        &self,
+        call_id: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        let session_id = self.session_id.clone();
+        let workspace_id = self.workspace_id.clone();
+        let features_lock = Arc::clone(&self.features);
+        let policy_lock = Arc::clone(&self.policy_id);
+        let dispatcher = self.dispatcher.clone();
+        let permissions = Arc::clone(&self.permissions);
+        let gateway = Arc::clone(&self.gateway);
+
+        Box::pin(async move {
+            let features = features_lock.lock().expect("features").clone();
+            let policy = policy_lock.lock().expect("policy").clone();
+            let effect_class = tool_effect_class(&name);
+            let rationale_opt = input
+                .get("rationale")
+                .and_then(Value::as_str)
+                .map(str::to_owned);
+
+            let _ = append_internal_event(
+                &dispatcher,
+                &session_id,
+                "tool.state",
+                None,
+                json!({
+                    "call_id": call_id.as_str(),
+                    "state": "running",
+                    "name": name,
+                    "rationale": rationale_opt,
+                    "effect_class": effect_class,
+                }),
+                None,
+                auth::now_ms(),
+            );
+
+            // 1. 校验 rationale（SPEC 1.8 MISSING_RATIONALE）
+            // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
+            if let Err(rej) = validate_rationale(rationale_opt.as_deref(), &features) {
+                let msg = format!("{}: {}", rej.code.code_name(), rej.message);
+                let _ = append_internal_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": msg,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                return ToolExecResult {
+                    output: msg,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                };
+            }
+
+            // 2. 未装配的工具（如 W12 run_code 或未知工具）必须明确拒绝，绝不伪造成功
+            // 2. Unwired tools (e.g. W12 run_code or unknown tools) must fail explicitly.
+            if !is_supported_gateway_tool(&name) {
+                let msg = format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not wired in W11");
+                let _ = append_internal_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": msg,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                return ToolExecResult {
+                    output: msg,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                };
+            }
+
+            // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
+            // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
+            if is_mutating_tool(&name)
+                && policy != "auto_approve"
+                && !permissions.has_always_rule(&session_id, &name)
+            {
+                if policy == "deny_unapproved" {
+                    let msg = format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
+                    let _ = append_internal_event(
+                        &dispatcher,
+                        &session_id,
+                        "tool.state",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "state": "failed",
+                            "name": name,
+                            "error": msg,
+                            "effect_class": effect_class,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                    return ToolExecResult {
+                        output: msg,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                    };
+                }
+
+                let resources = input
+                    .get("path")
+                    .or_else(|| input.get("cmd"))
+                    .cloned()
+                    .map(|v| json!([v]))
+                    .unwrap_or_else(|| json!([]));
+                let Ok((perm_id, rx)) =
+                    permissions.request_permission(&session_id, call_id.as_str(), &name, resources)
+                else {
+                    return ToolExecResult {
+                        output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                    };
+                };
+
+                let decision = tokio::select! {
+                    _ = cancel.cancelled() => {
+                        permissions.resolve_timeout(&perm_id);
+                        return ToolExecResult {
+                            output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
+                            is_error: true,
+                            applied_file_changes: 0,
+                            squash_requested: false,
+                            tracked_op_succeeded: false,
+                            preflight_status: None,
+                            slump_signal: None,
+                        };
+                    }
+                    _ = tokio::time::sleep(DEFAULT_PERMISSION_TIMEOUT) => {
+                        permissions.resolve_timeout(&perm_id);
+                        PermissionDecisionKind::Reject
+                    }
+                    res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
+                };
+
+                if decision == PermissionDecisionKind::Reject {
+                    let msg = format!("PERMISSION_DENIED: '{name}' was not approved");
+                    let _ = append_internal_event(
+                        &dispatcher,
+                        &session_id,
+                        "tool.state",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "state": "failed",
+                            "name": name,
+                            "error": msg,
+                            "effect_class": effect_class,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                    return ToolExecResult {
+                        output: msg,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                    };
+                }
+            }
+
+            // 4. 调用真实 ToolGateway（含沙箱边界校验与批次双层静默预检）
+            // 4. Execute through real ToolGateway (workspace sandbox + two-tier silent preflight).
+            let exec_name = name.clone();
+            let exec_input = input.clone();
+            let exec_res = tokio::task::block_in_place(move || {
+                let mut gw = gateway.lock().expect("gateway");
+                gw.set_features(features);
+                if is_file_write_tool(&exec_name) {
+                    gw.begin_batch(BatchOptions::with_two_tier())?;
+                    match gw.call_tool(&exec_name, exec_input) {
+                        Ok(val) => {
+                            let report = gw.commit_batch()?;
+                            Ok((val, report.changes.len(), report.preflight))
+                        }
+                        Err(e) => {
+                            let _ = gw.rollback_batch();
+                            Err(e)
+                        }
+                    }
+                } else {
+                    let val = gw.call_tool(&exec_name, exec_input)?;
+                    Ok((val, 0usize, None))
+                }
+            });
+
+            match exec_res {
+                Ok((val, applied_changes, preflight)) => {
+                    let pf_status = preflight.as_ref().map(|pf| map_preflight_status(pf.status));
+                    if let Some(pf) = &preflight {
+                        let t2 = match pf.status {
+                            PreflightStatus::Passed => "passed",
+                            PreflightStatus::Failed => "failed",
+                            PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
+                        };
+                        let _ = append_internal_event(
+                            &dispatcher,
+                            &session_id,
+                            "preflight.checked",
+                            None,
+                            json!({
+                                "call_id": call_id.as_str(),
+                                "workspace_id": workspace_id,
+                                "tier1_syntax_passed": pf.status == PreflightStatus::Passed,
+                                "tier2_compile_status": t2,
+                                "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
+                                "duration_ms": pf.elapsed_ms,
+                            }),
+                            None,
+                            auth::now_ms(),
+                        );
+                    }
+                    let out_str = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                    let _ = append_internal_event(
+                        &dispatcher,
+                        &session_id,
+                        "tool.state",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "state": "completed",
+                            "name": name,
+                            "effect_class": effect_class,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                    ToolExecResult {
+                        output: out_str,
+                        is_error: false,
+                        applied_file_changes: applied_changes,
+                        squash_requested: false,
+                        tracked_op_succeeded: is_mutating_tool(&name),
+                        preflight_status: pf_status,
+                        slump_signal: None,
+                    }
+                }
+                Err(err) => {
+                    let code_prefix = err
+                        .rejection_code()
+                        .map(|c| format!("{}: ", c.code_name()))
+                        .unwrap_or_default();
+                    let msg = format!("{code_prefix}{err}");
+                    let _ = append_internal_event(
+                        &dispatcher,
+                        &session_id,
+                        "tool.state",
+                        None,
+                        json!({
+                            "call_id": call_id.as_str(),
+                            "state": "failed",
+                            "name": name,
+                            "error": msg,
+                            "effect_class": effect_class,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                    ToolExecResult {
+                        output: msg,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                    }
+                }
+            }
+        })
+    }
+}
+
+struct ActiveSessionState {
+    handle: SessionActorHandle,
+    workspace_id: String,
+    workspace_root: PathBuf,
+    features: Arc<Mutex<HarnessFeatures>>,
+    policy_id: Arc<Mutex<String>>,
+}
+
+/// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
 pub struct RuntimeService {
     pub store: Store,
     pub dispatcher: Dispatcher,
     pub registry: Arc<ProviderRegistry>,
-    pub tools: Arc<BasicToolRunner>,
     pub permissions: Arc<PermissionManager>,
     pub default_bindings: Mutex<Vec<TierBindingInfo>>,
-    actors: Mutex<HashMap<String, SessionActorHandle>>,
+    sessions: Mutex<HashMap<String, ActiveSessionState>>,
+    workspaces_base_dir: PathBuf,
 }
 
 impl RuntimeService {
@@ -380,15 +1033,17 @@ impl RuntimeService {
         registry: Arc<ProviderRegistry>,
         default_bindings: Vec<TierBindingInfo>,
     ) -> Result<Self> {
+        let workspaces_base_dir = store.root_dir().join("workspaces");
+        let _ = std::fs::create_dir_all(&workspaces_base_dir);
         let permissions = Arc::new(PermissionManager::new(dispatcher.clone()));
         let svc = Self {
             store,
             dispatcher,
             registry,
-            tools: Arc::new(BasicToolRunner),
             permissions,
             default_bindings: Mutex::new(default_bindings),
-            actors: Mutex::new(HashMap::new()),
+            sessions: Mutex::new(HashMap::new()),
+            workspaces_base_dir,
         };
         svc.seed_tiers_if_empty()?;
         Ok(svc)
@@ -492,10 +1147,8 @@ impl RuntimeService {
             Ok(out)
         })?;
 
-        let mut map: BTreeMap<Tier, TierBindingInfo> = base_bindings
-            .into_iter()
-            .map(|b| (b.tier, b))
-            .collect();
+        let mut map: BTreeMap<Tier, TierBindingInfo> =
+            base_bindings.into_iter().map(|b| (b.tier, b)).collect();
         for (tier_s, p_prov, p_mod, p_th, f_prov, f_mod, f_th) in rows {
             let primary = TierBindingTarget {
                 provider_id: ProviderId::new(p_prov),
@@ -559,46 +1212,168 @@ impl RuntimeService {
         }
     }
 
-    fn ensure_actor(&self, session_id: &str) -> Result<SessionActorHandle> {
-        if let Some(h) = self.actors.lock().expect("actors").get(session_id).cloned() {
-            return Ok(h);
+    /// 校验并解析工作区路径，确保沙箱根目录合法（拒绝越界、非法或不存在的显式路径）。
+    /// Validate and canonicalize workspace path so tool sandbox boundaries are strictly enforced.
+    fn resolve_workspace_path(&self, workspace_id: &str) -> Result<PathBuf> {
+        if workspace_id.trim().is_empty() || workspace_id.contains('\0') {
+            return Err(Error::invalid());
         }
-        let row: Option<(String, String, String)> = self.store.read_with(|c| {
+        let sid_owned = workspace_id.to_owned();
+        if let Some(existing_path) = self.store.read_with(move |c| {
+            let mut q = c.prepare("SELECT path_display FROM workspace WHERE id=?1")?;
+            let mut r = q.query([&sid_owned])?;
+            Ok(if let Some(row) = r.next()? {
+                Some(row.get::<_, String>(0)?)
+            } else {
+                None
+            })
+        })? {
+            let p = PathBuf::from(&existing_path);
+            let canonical = std::fs::canonicalize(&p).map_err(|_| Error::invalid())?;
+            if !canonical.is_dir() {
+                return Err(Error::invalid());
+            }
+            return Ok(canonical);
+        }
+
+        let raw_path = Path::new(workspace_id);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(Error::invalid());
+        }
+
+        let looks_like_fs_path = workspace_id.contains('/')
+            || workspace_id.contains('\\')
+            || workspace_id.contains(':')
+            || workspace_id.starts_with('.');
+
+        if looks_like_fs_path {
+            let canonical = std::fs::canonicalize(raw_path).map_err(|_| Error::invalid())?;
+            if !canonical.is_dir() {
+                return Err(Error::invalid());
+            }
+            Ok(canonical)
+        } else {
+            // 符号工作区 ID 映射到数据目录下的独立隔离目录，防止暴露进程 cwd
+            // Map symbolic workspace slug to an isolated directory under data_dir/workspaces.
+            let isolated = self.workspaces_base_dir.join(workspace_id);
+            std::fs::create_dir_all(&isolated).map_err(|_| Error::internal())?;
+            let canonical = std::fs::canonicalize(&isolated).map_err(|_| Error::internal())?;
+            Ok(canonical)
+        }
+    }
+
+    fn next_run_seq_for_session(&self, session_id: &str) -> Result<u64> {
+        let sid = session_id.to_owned();
+        let prefix = format!("{sid}-run-");
+        let prefix_len = prefix.len() as i64;
+        let max_seq: u64 = self.store.read_with(move |c| {
             let mut q = c.prepare(
-                "SELECT workspace_id, baseline_tier, features_json FROM session WHERE id=?1 AND state<>'deleted'",
+                "SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL",
+            )?;
+            let mut rows = q.query([&sid])?;
+            let mut max_n: u64 = 0;
+            while let Some(r) = rows.next()? {
+                let rid: String = r.get(0)?;
+                if let Some(rest) = rid.strip_prefix(&prefix) {
+                    if let Ok(n) = rest.parse::<u64>() {
+                        max_n = max_n.max(n);
+                    }
+                } else {
+                    let _ = prefix_len;
+                    max_n = max_n.max(1);
+                }
+            }
+            Ok(max_n)
+        })?;
+        Ok(max_seq + 1)
+    }
+
+    fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
+        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
+            return Ok(s.handle.clone());
+        }
+        let row: Option<(String, String, String, String, String)> = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json
+                 FROM session s JOIN workspace w ON w.id = s.workspace_id
+                 WHERE s.id=?1 AND s.state<>'deleted'",
             )?;
             let mut r = q.query([session_id])?;
             Ok(if let Some(row) = r.next()? {
-                Some((row.get(0)?, row.get(1)?, row.get(2)?))
+                Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
             } else {
                 None
             })
         })?;
-        let (workspace_id, tier_s, features_s) = row.ok_or_else(Error::not_found)?;
+        let (workspace_id, ws_path, tier_s, features_s, policy_s) =
+            row.ok_or_else(Error::not_found)?;
         let baseline_tier = parse_tier(&tier_s)?;
         let features: HarnessFeatures = serde_json::from_str(&features_s)?;
-        let router_config = self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
-        let cfg = SessionActorConfig::new(SessionId::new(session_id), features, router_config);
-        let handle = SessionActorHandle::spawn(
-            cfg,
-            Arc::clone(&self.registry),
-            Arc::clone(&self.tools),
+        let policy_val: Value = serde_json::from_str(&policy_s)?;
+        let policy_id = policy_val
+            .get("policy_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let workspace_root = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
+
+        let router_config =
+            self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
+        let initial_run_seq = self.next_run_seq_for_session(session_id)?;
+        let cfg = SessionActorConfig::new(
+            SessionId::new(session_id),
+            features.clone(),
+            router_config,
         )
-        .map_err(|_| Error::internal())?;
-        self.actors
-            .lock()
-            .expect("actors")
-            .insert(session_id.to_owned(), handle.clone());
+        .with_initial_run_seq(initial_run_seq);
+
+        let features_arc = Arc::new(Mutex::new(features));
+        let policy_arc = Arc::new(Mutex::new(policy_id));
+        let tool_runner = Arc::new(SessionToolRunner::new(
+            session_id.to_owned(),
+            workspace_id.clone(),
+            workspace_root.clone(),
+            self.store.clone(),
+            Arc::clone(&features_arc),
+            Arc::clone(&policy_arc),
+            self.dispatcher.clone(),
+            Arc::clone(&self.permissions),
+        ));
+
+        let handle = SessionActorHandle::spawn(cfg, Arc::clone(&self.registry), tool_runner)
+            .map_err(|_| Error::internal())?;
+        self.sessions.lock().expect("sessions").insert(
+            session_id.to_owned(),
+            ActiveSessionState {
+                handle: handle.clone(),
+                workspace_id,
+                workspace_root,
+                features: features_arc,
+                policy_id: policy_arc,
+            },
+        );
         Ok(handle)
     }
 
     pub fn session_create(&self, device: &Device, params: Value) -> Result<Value> {
+        let cmd = parse_idempotent_command(device, "session.create", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let workspace_id = params
             .get("workspace_id")
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
             .ok_or_else(Error::invalid)?
             .to_owned();
+        let workspace_root = self.resolve_workspace_path(&workspace_id)?;
+        let ws_display = workspace_root.to_string_lossy().into_owned();
+        let ws_key = ws_display.to_lowercase();
+
         let title = params
             .get("title")
             .and_then(Value::as_str)
@@ -607,8 +1382,9 @@ impl RuntimeService {
         let baseline_tier_str = params
             .get("baseline_tier")
             .and_then(Value::as_str)
-            .unwrap_or("med");
-        let baseline_tier = parse_tier(baseline_tier_str)?;
+            .unwrap_or("med")
+            .to_owned();
+        let baseline_tier = parse_tier(&baseline_tier_str)?;
         let policy_id = params
             .get("policy_id")
             .and_then(Value::as_str)
@@ -621,55 +1397,93 @@ impl RuntimeService {
             features.apply_patch(&patch);
         }
 
-        let cmd = parse_idempotent_command(device, "session.create", &params)?;
         let session_id = format!("ses_{}", auth::random_secret()?);
         let event_id = format!("evt_{}", auth::random_secret()?);
         let operation_id = format!("op_{}", auth::random_secret()?);
         let now = auth::now_ms();
 
-        let router_config = self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
+        let router_config =
+            self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
         let router = TierRouter::new(router_config).map_err(|_| Error::invalid())?;
         let resolved = router.baseline().clone();
-
-        // 确保 workspace 行存在（SPEC 1.3 无 workspace.create RPC）
-        // Ensure workspace row exists (SPEC 1.3 defines no workspace.create RPC).
-        let ws_clone = workspace_id.clone();
-        self.store.write_with(move |tx, _| {
-            tx.execute(
-                "INSERT OR IGNORE INTO workspace (id, path_display, path_key, created_at_ms)
-                 VALUES (?1, ?1, ?1, ?2)",
-                (&ws_clone, now),
-            )?;
-            Ok(())
-        })?;
-
         let features_json = serde_json::to_value(&features)?;
-        let outcome = self.dispatcher.commit(|store| {
+
+        // 原子写入 workspace + stream + session + session.created + command_dedupe
+        // Atomically commit workspace + stream + session + session.created + command_dedupe.
+        let features_str = serde_json::to_string(&features_json)?;
+        let policy_str = serde_json::to_string(&json!({"policy_id": policy_id}))?;
+        let created_payload = serde_json::to_string(&json!({
+            "session_id": session_id,
+            "workspace_id": workspace_id,
+            "title": title,
+            "baseline_tier": baseline_tier_str,
+            "active_tier": baseline_tier_str,
+            "backend": resolved.provider_id.as_str(),
+            "model": resolved.model_id,
+            "thinking": thinking_to_str(resolved.thinking),
+            "features": features_json,
+            "policy_id": policy_id,
+        }))?;
+        let acceptance = json!({
+            "session_id": session_id,
+            "seq": "1",
+            "operation_id": operation_id,
+        });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+        let ws_id = workspace_id.clone();
+        let sid = session_id.clone();
+
+        let out = self.dispatcher.commit(move |store| {
             store
-                .create_session(CreateSessionRequest {
-                    session_id: SessionId::new(&session_id),
-                    workspace_id: WorkspaceId::new(&workspace_id),
-                    title: title.clone(),
-                    baseline_tier,
-                    backend_id: resolved.provider_id.as_str().to_owned(),
-                    model_id: resolved.model_id.clone(),
-                    features_json,
-                    policy_json: json!({"policy_id": policy_id}),
-                    settings_json: json!({}),
-                    created_at_ms: now,
-                    event_id: EventId::new(event_id),
-                    command: Some(cmd),
+                .write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok(prev);
+                    }
+                    tx.execute(
+                        "INSERT OR IGNORE INTO workspace (id, path_display, path_key, created_at_ms)
+                         VALUES (?1, ?2, ?3, ?4)",
+                        (&ws_id, &ws_display, &ws_key, now),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO stream (id, kind, last_seq) VALUES (?1, 'session', 1)",
+                        [&sid],
+                    )?;
+                    tx.execute(
+                        "INSERT INTO session (
+                            id, workspace_id, title, baseline_tier, active_tier,
+                            backend_id, model_id, features_json, policy_json, settings_json,
+                            state, created_at_ms, updated_at_ms
+                         ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, '{}', 'idle', ?9, ?9)",
+                        (
+                            &sid,
+                            &ws_id,
+                            &title,
+                            baseline_tier_str,
+                            resolved.provider_id.as_str(),
+                            &resolved.model_id,
+                            &features_str,
+                            &policy_str,
+                            now,
+                        ),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event (
+                            event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                         ) VALUES (?1, ?2, 1, 'session.created', 1, ?3, ?4)",
+                        (&event_id, &sid, now, &created_payload),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    Ok(acceptance)
                 })
                 .map_err(Error::from)
         })?;
 
-        let actual_sid = outcome.result.session_id.as_str().to_owned();
-        let _ = self.ensure_actor(&actual_sid)?;
-        Ok(json!({
-            "session_id": actual_sid,
-            "seq": outcome.result.seq.to_string(),
-            "operation_id": operation_id,
-        }))
+        if let Some(sid_str) = out.get("session_id").and_then(Value::as_str) {
+            let _ = self.ensure_session(sid_str)?;
+        }
+        Ok(out)
     }
 
     pub fn session_list(&self, params: Value) -> Result<Value> {
@@ -722,39 +1536,101 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let row: Option<Value> = self.store.read_with(move |c| {
-            let mut q = c.prepare(
-                "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
-                        s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq
-                 FROM session s JOIN stream st ON st.id = s.id
-                 WHERE s.id = ?1 AND s.state <> 'deleted'",
-            )?;
-            let mut r = q.query([session_id])?;
-            Ok(if let Some(row) = r.next()? {
-                let features: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
-                let last_seq: i64 = row.get(12)?;
-                Some(json!({
-                    "summary": {
-                        "session_id": row.get::<_, String>(0)?,
-                        "workspace_id": row.get::<_, String>(1)?,
-                        "title": row.get::<_, String>(2)?,
-                        "baseline_tier": row.get::<_, String>(3)?,
-                        "active_tier": row.get::<_, String>(4)?,
-                        "backend": row.get::<_, String>(5)?,
-                        "model": row.get::<_, String>(6)?,
-                        "thinking": row.get::<_, String>(7)?,
-                        "features": features,
-                        "state": row.get::<_, String>(9)?,
-                        "created_at_ms": row.get::<_, i64>(10)?,
-                        "updated_at_ms": row.get::<_, i64>(11)?,
-                    },
-                    "view_revision": last_seq.to_string(),
-                }))
-            } else {
-                None
-            })
-        })?;
-        row.ok_or_else(Error::not_found)
+        let include = params
+            .get("include")
+            .and_then(Value::as_str)
+            .unwrap_or("summary");
+        if include != "summary" && include != "timeline" {
+            return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
+        }
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .min(500);
+
+        let sid_q = session_id.clone();
+        let mut resp: Value = self
+            .store
+            .read_with(move |c| {
+                let mut q = c.prepare(
+                    "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
+                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq
+                     FROM session s JOIN stream st ON st.id = s.id
+                     WHERE s.id = ?1 AND s.state <> 'deleted'",
+                )?;
+                let mut r = q.query([&sid_q])?;
+                Ok(if let Some(row) = r.next()? {
+                    let features: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
+                    let last_seq: i64 = row.get(12)?;
+                    Some(json!({
+                        "summary": {
+                            "session_id": row.get::<_, String>(0)?,
+                            "workspace_id": row.get::<_, String>(1)?,
+                            "title": row.get::<_, String>(2)?,
+                            "baseline_tier": row.get::<_, String>(3)?,
+                            "active_tier": row.get::<_, String>(4)?,
+                            "backend": row.get::<_, String>(5)?,
+                            "model": row.get::<_, String>(6)?,
+                            "thinking": row.get::<_, String>(7)?,
+                            "features": features,
+                            "state": row.get::<_, String>(9)?,
+                            "created_at_ms": row.get::<_, i64>(10)?,
+                            "updated_at_ms": row.get::<_, i64>(11)?,
+                        },
+                        "view_revision": last_seq.to_string(),
+                    }))
+                } else {
+                    None
+                })
+            })?
+            .ok_or_else(Error::not_found)?;
+
+        if include == "timeline" {
+            let sid_m = session_id.clone();
+            let rows: Vec<(String, String, u64, String, String, bool)> = self.store.read_with(move |c| {
+                let mut q = c.prepare(
+                    "SELECT id, role, finalized_seq, body_hash, skeletal_summary, complete
+                     FROM message WHERE session_id = ?1
+                     ORDER BY finalized_seq ASC, id ASC
+                     LIMIT ?2",
+                )?;
+                let mut r = q.query((&sid_m, limit as i64))?;
+                let mut out = Vec::new();
+                while let Some(row) = r.next()? {
+                    out.push((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get::<_, i64>(2)? as u64,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get::<_, i64>(5)? != 0,
+                    ));
+                }
+                Ok(out)
+            })?;
+
+            let mut messages = Vec::with_capacity(rows.len());
+            for (msg_id, role, seq, body_hash, summary, complete) in rows {
+                let text = self
+                    .store
+                    .get_blob(&body_hash)?
+                    .and_then(|b| String::from_utf8(b).ok())
+                    .unwrap_or(summary);
+                messages.push(json!({
+                    "message_id": msg_id,
+                    "role": role,
+                    "seq": seq.to_string(),
+                    "text": text,
+                    "complete": complete,
+                }));
+            }
+            if let Some(obj) = resp.as_object_mut() {
+                obj.insert("messages".to_owned(), Value::Array(messages));
+            }
+        }
+
+        Ok(resp)
     }
 
     pub fn tier_list(&self) -> Result<Value> {
@@ -766,7 +1642,11 @@ impl RuntimeService {
     }
 
     pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {
-        let _cmd = parse_idempotent_command(device, "tier.set", &params)?;
+        let cmd = parse_idempotent_command(device, "tier.set", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let scope = params
             .get("scope")
             .and_then(Value::as_str)
@@ -778,6 +1658,7 @@ impl RuntimeService {
         } else {
             params
                 .get("id")
+                .or_else(|| params.get("owner_id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(Error::invalid)?
@@ -788,7 +1669,7 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let tier = parse_tier(&tier_s)?;
+        let _tier = parse_tier(&tier_s)?;
         let primary: TierBindingTarget = serde_json::from_value(
             params.get("primary").cloned().ok_or_else(Error::invalid)?,
         )?;
@@ -808,9 +1689,18 @@ impl RuntimeService {
         let f_th = fallback
             .as_ref()
             .map(|f| thinking_to_str(f.default_thinking).to_owned());
+
+        let acceptance = json!({ "revision": now.to_string() });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+        let sc = scope.clone();
+        let oid = owner_id.clone();
         let tier_col = tier_s.clone();
 
-        self.store.write_with(move |tx, _| {
+        let out = self.store.write_with(move |tx, _| {
+            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                return Ok(prev);
+            }
             tx.execute(
                 "INSERT INTO tier_binding (
                     scope, owner_id, tier, primary_provider_id, primary_model_id,
@@ -826,8 +1716,8 @@ impl RuntimeService {
                     fallback_thinking = excluded.fallback_thinking,
                     updated_at_ms = excluded.updated_at_ms",
                 (
-                    &scope,
-                    &owner_id,
+                    &sc,
+                    &oid,
                     &tier_col,
                     &p_prov,
                     &p_mod,
@@ -838,32 +1728,35 @@ impl RuntimeService {
                     now,
                 ),
             )?;
-            Ok(())
+            let gseq: u64 = tx.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            Ok(acceptance)
         })?;
 
-        // 同步更新内存中活跃且基准档位匹配的 SessionActor
-        // Update active SessionActors whose baseline tier matches the rebound tier.
-        let handles: Vec<SessionActorHandle> =
-            self.actors.lock().expect("actors").values().cloned().collect();
-        for h in handles {
-            if let Ok(snap) = h.snapshot().await {
-                if snap.baseline.tier == tier {
-                    let sel = harness_types::ModelSelector {
-                        tier: Some(tier),
-                        explicit_model: Some(format!(
-                            "{}/{}",
-                            primary.provider_id.as_str(),
-                            primary.model_id
-                        )),
-                        thinking: Some(primary.default_thinking),
-                        duration: harness_types::OverrideDuration::Pinned,
-                    };
-                    let _ = h.update_baseline(sel).await;
+        // 按作用域与继承关系刷新受影响存活 Actor 的完整四档绑定表
+        // Refresh full 4-tier bindings for affected active SessionActors respecting scope inheritance.
+        let targets: Vec<(String, String, SessionActorHandle)> = {
+            let map = self.sessions.lock().expect("sessions");
+            map.iter()
+                .filter(|(_, st)| scope == "machine" || st.workspace_id == owner_id)
+                .map(|(sid, st)| (sid.clone(), st.workspace_id.clone(), st.handle.clone()))
+                .collect()
+        };
+        for (sid, ws_id, handle) in targets {
+            if let Ok(snap) = handle.snapshot().await {
+                if let Ok(cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
+                    let _ = handle
+                        .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
+                        .await;
                 }
             }
         }
 
-        Ok(json!({ "revision": now.to_string() }))
+        Ok(out)
     }
 
     pub fn features_get(&self, params: Value) -> Result<Value> {
@@ -900,12 +1793,17 @@ impl RuntimeService {
         } else {
             device.require(harness_types::DeviceScope::Manage)?;
         }
-        let _cmd = parse_idempotent_command(device, "features.set", &params)?;
+        let cmd = parse_idempotent_command(device, "features.set", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let owner_id = if scope == "machine" {
             "default".to_owned()
         } else {
             params
                 .get("id")
+                .or_else(|| params.get("owner_id"))
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .ok_or_else(Error::invalid)?
@@ -923,42 +1821,63 @@ impl RuntimeService {
         }
 
         let now = auth::now_ms();
-        let features_str = serde_json::to_string(&features)?;
-        if scope == "session" {
+        let acceptance = json!({
+            "revision": now.to_string(),
+            "next_epoch_required": false,
+        });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+
+        let out = if scope == "session" {
             let sid = owner_id.clone();
-            let f_str = features_str.clone();
-            self.store.write_with(move |tx, _| {
-                tx.execute(
-                    "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
-                    (&f_str, now, &sid),
-                )?;
-                Ok(())
-            })?;
-            let evt_id = format!("evt_{}", auth::random_secret()?);
+            let f_str = serde_json::to_string(&features)?;
             let f_val = serde_json::to_value(&features)?;
-            let payload = json!({
-                "session_id": owner_id,
+            let evt_id = format!("evt_{}", auth::random_secret()?);
+            let payload_str = serde_json::to_string(&json!({
+                "session_id": sid,
                 "patch": { "features": f_val },
                 "revision_reason": "features.set",
-            });
-            let _ = append_internal_event(
-                &self.dispatcher,
-                &owner_id,
-                "session.changed",
-                None,
-                payload,
-                Some(evt_id),
-                now,
-            )?;
-            let actor = { self.actors.lock().expect("actors").get(&owner_id).cloned() };
-            if let Some(h) = actor {
-                let _ = h.update_features(features).await;
-            }
+            }))?;
+            self.dispatcher.commit(move |store| {
+                store
+                    .write_with(move |tx, _| {
+                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                            return Ok(prev);
+                        }
+                        let current_seq: i64 = tx.query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )?;
+                        let next_seq = current_seq + 1;
+                        tx.execute(
+                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                            (next_seq, &sid),
+                        )?;
+                        tx.execute(
+                            "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (&f_str, now, &sid),
+                        )?;
+                        tx.execute(
+                            "INSERT INTO event (
+                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                             ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                            (&evt_id, &sid, next_seq, now, &payload_str),
+                        )?;
+                        let gseq = tx.last_insert_rowid() as u64;
+                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                        Ok(acceptance)
+                    })
+                    .map_err(Error::from)
+            })?
         } else {
             let sc = scope.clone();
             let oid = owner_id.clone();
             let f_val = serde_json::to_value(&features)?;
             self.store.write_with(move |tx, _| {
+                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    return Ok(prev);
+                }
                 let existing: Option<String> = tx
                     .query_row(
                         "SELECT body_json FROM config_entry WHERE scope=?1 AND owner_id=?2",
@@ -981,102 +1900,234 @@ impl RuntimeService {
                         body_json = excluded.body_json",
                     (&sc, &oid, &body_str),
                 )?;
-                Ok(())
-            })?;
+                let gseq: u64 = tx.query_row(
+                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                Ok(acceptance)
+            })?
+        };
+
+        if scope == "session" {
+            let actor_opt = {
+                let map = self.sessions.lock().expect("sessions");
+                map.get(&owner_id).map(|st| {
+                    *st.features.lock().expect("features") = features.clone();
+                    st.handle.clone()
+                })
+            };
+            if let Some(h) = actor_opt {
+                let _ = h.update_features(features).await;
+            }
         }
-        Ok(json!({
-            "revision": now.to_string(),
-            "next_epoch_required": false,
-        }))
+
+        Ok(out)
     }
 
     pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
-        let _cmd = parse_idempotent_command(device, "session.update", &params)?;
+        let cmd = parse_idempotent_command(device, "session.update", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
             .ok_or_else(Error::invalid)?
             .to_owned();
+        let expected_seq = params
+            .get("expected_seq")
+            .and_then(Value::as_str)
+            .map(decimal)
+            .transpose()?
+            .ok_or_else(Error::invalid)?;
         let patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
-        let handle = self.ensure_actor(&session_id)?;
+        let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
+
+        // 检查未装配字段：凡不支持的字段直接返回 -32007，不伪造 session.changed
+        // Reject unimplemented patch keys with -32007 instead of emitting a fake session.changed event.
+        for key in patch_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "title" | "baseline_tier" | "explicit_model" | "thinking" | "features_patch" | "policy_id" | "archived"
+            ) {
+                return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
+            }
+        }
+
+        let handle = self.ensure_session(&session_id)?;
         let now = auth::now_ms();
 
-        if let Some(bt) = patch.get("baseline_tier").and_then(Value::as_str) {
-            let tier = parse_tier(bt)?;
-            let sel = harness_types::ModelSelector {
-                tier: Some(tier),
-                explicit_model: patch
-                    .get("explicit_model")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                thinking: patch
-                    .get("thinking")
-                    .and_then(Value::as_str)
-                    .map(parse_thinking)
-                    .transpose()?,
-                duration: harness_types::OverrideDuration::Pinned,
-            };
-            let _ = handle.update_baseline(sel).await.map_err(|_| Error::internal())?;
-            let sid = session_id.clone();
-            let bt_owned = bt.to_owned();
-            self.store.write_with(move |tx, _| {
-                tx.execute(
-                    "UPDATE session SET baseline_tier=?1, updated_at_ms=?2 WHERE id=?3",
-                    (&bt_owned, now, &sid),
-                )?;
-                Ok(())
-            })?;
-        }
-        if let Some(fp) = patch.get("features_patch") {
-            let mut features = self.load_features("session", &session_id)?;
+        let title_upd = patch_obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let tier_upd = patch_obj
+            .get("baseline_tier")
+            .and_then(Value::as_str)
+            .map(|s| parse_tier(s).map(|t| (s.to_owned(), t)))
+            .transpose()?;
+        let explicit_model = patch_obj
+            .get("explicit_model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let thinking_upd = patch_obj
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(parse_thinking)
+            .transpose()?;
+        let features_upd = if let Some(fp) = patch_obj.get("features_patch") {
+            let mut f = self.load_features("session", &session_id)?;
             let parsed: HarnessFeaturesPatch = serde_json::from_value(fp.clone())?;
-            features.apply_patch(&parsed);
-            let _ = handle.update_features(features.clone()).await;
-            let f_str = serde_json::to_string(&features)?;
-            let sid = session_id.clone();
-            self.store.write_with(move |tx, _| {
-                tx.execute(
-                    "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
-                    (&f_str, now, &sid),
-                )?;
-                Ok(())
-            })?;
-        }
-        if let Some(title) = patch.get("title").and_then(Value::as_str) {
-            let t = title.to_owned();
-            let sid = session_id.clone();
-            self.store.write_with(move |tx, _| {
-                tx.execute(
-                    "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
-                    (&t, now, &sid),
-                )?;
-                Ok(())
-            })?;
-        }
+            f.apply_patch(&parsed);
+            Some(f)
+        } else {
+            None
+        };
+        let policy_upd = patch_obj
+            .get("policy_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
+
+        // 先在单写事务内做 expected_seq CAS 校验 + 落盘更新 + session.changed + command_dedupe
+        // Check expected_seq CAS, apply DB updates, insert session.changed, and record dedupe atomically.
+        let sid = session_id.clone();
         let evt_id = format!("evt_{}", auth::random_secret()?);
-        let payload = json!({
-            "session_id": session_id,
+        let payload_str = serde_json::to_string(&json!({
+            "session_id": sid,
             "patch": patch,
             "revision_reason": "session.update",
-        });
-        let seq = append_internal_event(
-            &self.dispatcher,
-            &session_id,
-            "session.changed",
-            None,
-            payload,
-            Some(evt_id),
-            now,
-        )?;
-        Ok(json!({
-            "seq": seq.to_string(),
-            "effective_at": "next_turn",
-            "next_epoch_required": false,
-        }))
+        }))?;
+        let f_str_opt = features_upd
+            .as_ref()
+            .map(|f| serde_json::to_string(f))
+            .transpose()?;
+        let t_upd_str = tier_upd.as_ref().map(|(s, _)| s.clone());
+        let title_clone = title_upd.clone();
+        let policy_clone = policy_upd.clone();
+        let cmd_clone = cmd.clone();
+
+        let out = self.dispatcher.commit(move |store| {
+            store
+                .write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok(prev);
+                    }
+                    let actual_seq: Option<i64> = tx
+                        .query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    let Some(actual_seq_i64) = actual_seq else {
+                        return Err(harness_store::StoreError::NotFound {
+                            entity: "session",
+                            id: sid,
+                        });
+                    };
+                    let actual_seq = actual_seq_i64 as u64;
+                    if actual_seq != expected_seq {
+                        return Err(harness_store::StoreError::RevisionConflict {
+                            stream_id: sid,
+                            expected_seq,
+                            actual_seq,
+                        });
+                    }
+                    if let Some(t) = &title_clone {
+                        tx.execute(
+                            "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
+                            (t, now, &sid),
+                        )?;
+                    }
+                    if let Some(bt) = &t_upd_str {
+                        tx.execute(
+                            "UPDATE session SET baseline_tier=?1, updated_at_ms=?2 WHERE id=?3",
+                            (bt, now, &sid),
+                        )?;
+                    }
+                    if let Some(fs) = &f_str_opt {
+                        tx.execute(
+                            "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (fs, now, &sid),
+                        )?;
+                    }
+                    if let Some(pid) = &policy_clone {
+                        let pjson = serde_json::to_string(&json!({"policy_id": pid}))?;
+                        tx.execute(
+                            "UPDATE session SET policy_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (&pjson, now, &sid),
+                        )?;
+                    }
+                    if let Some(arch) = archived_upd {
+                        let st = if arch { "archived" } else { "idle" };
+                        tx.execute(
+                            "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
+                            (st, now, &sid),
+                        )?;
+                    }
+                    let next_seq = actual_seq + 1;
+                    tx.execute(
+                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                        (next_seq as i64, &sid),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event (
+                            event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                         ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                        (&evt_id, &sid, next_seq as i64, now, &payload_str),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    let acceptance = json!({
+                        "seq": next_seq.to_string(),
+                        "effective_at": "next_turn",
+                        "next_epoch_required": false,
+                    });
+                    let acceptance_str = serde_json::to_string(&acceptance)?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    Ok(acceptance)
+                })
+                .map_err(Error::from)
+        })?;
+
+        // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
+        if tier_upd.is_some() || explicit_model.is_some() || thinking_upd.is_some() {
+            let sel = harness_types::ModelSelector {
+                tier: tier_upd.map(|(_, t)| t),
+                explicit_model,
+                thinking: thinking_upd,
+                duration: harness_types::OverrideDuration::Pinned,
+            };
+            let _ = handle.update_baseline(sel).await;
+        }
+        if let Some(f) = features_upd {
+            {
+                let map = self.sessions.lock().expect("sessions");
+                if let Some(st) = map.get(&session_id) {
+                    *st.features.lock().expect("features") = f.clone();
+                }
+            }
+            let _ = handle.update_features(f).await;
+        }
+        if let Some(pid) = policy_upd {
+            let map = self.sessions.lock().expect("sessions");
+            if let Some(st) = map.get(&session_id) {
+                *st.policy_id.lock().expect("policy") = pid;
+            }
+        }
+
+        Ok(out)
     }
 
     pub async fn turn_send(&self, device: &Device, params: Value) -> Result<Value> {
         let cmd = parse_idempotent_command(device, "turn.send", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
@@ -1098,75 +2149,125 @@ impl RuntimeService {
             .and_then(Value::as_bool)
             .unwrap_or(false);
 
-        let handle = self.ensure_actor(&session_id)?;
+        let tier_ov = params
+            .get("tier_override")
+            .and_then(Value::as_str)
+            .map(parse_tier)
+            .transpose()?;
+        let model_ov = params
+            .get("model_override")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let thinking_ov = params
+            .get("thinking_override")
+            .and_then(Value::as_str)
+            .map(parse_thinking)
+            .transpose()?;
+
+        let handle = self.ensure_session(&session_id)?;
+        let (workspace_id, workspace_root) = {
+            let map = self.sessions.lock().expect("sessions");
+            let st = map.get(&session_id).ok_or_else(Error::not_found)?;
+            (st.workspace_id.clone(), st.workspace_root.clone())
+        };
+
         let input_id = format!("inp_{}", auth::random_secret()?);
         let now = auth::now_ms();
         let content_ref = self.store.put_blob(user_text.as_bytes(), "text/plain")?;
         let evt_id = format!("evt_{}", auth::random_secret()?);
+        let user_msg_id = format!("umsg_{}", auth::random_secret()?);
 
-        let enq_res = self.dispatcher.commit(|store| {
+        // 在单写事务中写入 input.enqueued、user message 与 command_dedupe（含完整 acceptance）
+        // Commit input.enqueued, user message row, and full acceptance in command_dedupe atomically.
+        let sid_tx = session_id.clone();
+        let inp_tx = input_id.clone();
+        let dev_tx = device.id.clone();
+        let payload_str = serde_json::to_string(&json!({
+            "input_id": inp_tx,
+            "content_ref": content_ref,
+            "requested_delivery": "queue",
+            "device_id": dev_tx,
+        }))?;
+        let body_hash = content_ref.blake3.clone();
+        let u_summary: String = user_text.chars().take(160).collect();
+        let cmd_clone = cmd.clone();
+
+        let (acceptance, was_replayed) = self.dispatcher.commit(move |store| {
             store
-                .append_event_idempotent(
-                    cmd,
-                    AppendEventRequest {
-                        event_id: EventId::new(evt_id),
-                        stream_id: StreamId::new(&session_id),
-                        event_type: "input.enqueued".to_owned(),
-                        event_version: 1,
-                        at_ms: now,
-                        operation_id: None,
-                        run_id: None,
-                        payload_json: json!({
-                            "input_id": input_id,
-                            "content_ref": content_ref,
-                            "requested_delivery": "queue",
-                            "device_id": device.id,
-                        }),
-                    },
-                )
+                .write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok((prev, true));
+                    }
+                    let current_seq: i64 = tx.query_row(
+                        "SELECT last_seq FROM stream WHERE id = ?1",
+                        [&sid_tx],
+                        |r| r.get(0),
+                    )?;
+                    let next_seq = current_seq + 1;
+                    tx.execute(
+                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                        (next_seq, &sid_tx),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event (
+                            event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                         ) VALUES (?1, ?2, ?3, 'input.enqueued', 1, ?4, ?5)",
+                        (&evt_id, &sid_tx, next_seq, now, &payload_str),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    tx.execute(
+                        "INSERT INTO message (
+                            id, session_id, run_id, role, finalized_seq, body_hash,
+                            skeletal_summary, is_pinned, complete, source_event_id
+                         ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
+                        (&user_msg_id, &sid_tx, next_seq, &body_hash, &u_summary, &evt_id),
+                    )?;
+                    let acc = json!({
+                        "input_id": inp_tx,
+                        "seq": next_seq.to_string(),
+                        "status": "queued",
+                        "effective_at": "next_turn",
+                    });
+                    let acc_str = serde_json::to_string(&acc)?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
+                    Ok((acc, false))
+                })
                 .map_err(Error::from)
         })?;
 
-        if !enq_res.replayed {
-            let mut req = TurnRequest::new(user_text.clone());
-            let tier_ov = params
-                .get("tier_override")
-                .and_then(Value::as_str)
-                .map(parse_tier)
-                .transpose()?;
-            let model_ov = params
-                .get("model_override")
-                .and_then(Value::as_str)
-                .map(str::to_owned);
-            let thinking_ov = params
-                .get("thinking_override")
-                .and_then(Value::as_str)
-                .map(parse_thinking)
-                .transpose()?;
-            if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
-                req = req.with_override(harness_types::ModelSelector {
+        if !was_replayed {
+            let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
+                Some(harness_types::ModelSelector {
                     tier: tier_ov,
                     explicit_model: model_ov,
                     thinking: thinking_ov,
                     duration: harness_types::OverrideDuration::Turn,
-                });
-            }
+                })
+            } else {
+                None
+            };
 
             let dispatcher = self.dispatcher.clone();
             let store = self.store.clone();
             let registry = Arc::clone(&self.registry);
-            let tier_cfg = self.load_tier_config(&session_id, Tier::Med, None)?;
+            let tier_cfg = self.load_tier_config(&session_id, Tier::Med, Some(&workspace_id))?;
             let sid = session_id.clone();
             let inp_id = input_id.clone();
             let features = self.load_features("session", &session_id)?;
 
-            // 在后台执行预取与回合，确保 turn.send 立即返回 accepted 回执，流式活块与事件经 Replay 下发。
-            // Run prefetch + turn in background so turn.send returns immediately while live/persisted events stream.
             tokio::spawn(async move {
+                // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
+                // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
                 let prefetcher = SmartSlicePrefetcher::new(
-                    Arc::new(PassThroughPrefetchModel),
+                    Arc::new(ProviderPrefetchModel {
+                        registry: Arc::clone(&registry),
+                        session_id: sid.clone(),
+                    }),
                     Arc::new(NoopPrefetchEvents),
                 );
+                let (hot_files, ledger_text, recent_turns) =
+                    collect_prefetch_context(&store, &sid, &workspace_root);
+                let mut prefetched_layers = Vec::new();
                 if let Ok(router) = TierRouter::new(tier_cfg) {
                     let pre_out = prefetcher
                         .run(
@@ -1175,36 +2276,95 @@ impl RuntimeService {
                             PrefetchInput {
                                 input_id: InputId::new(&inp_id),
                                 skip_prefetch,
-                                workspace_root: std::path::PathBuf::from("."),
-                                ledger_and_notes: String::new(),
-                                hot_files: vec![],
-                                recent_text_turns: vec![],
-                                user_text,
+                                workspace_root,
+                                ledger_and_notes: ledger_text,
+                                hot_files,
+                                recent_text_turns: recent_turns,
+                                user_text: user_text.clone(),
                                 screenshots: vec![],
                                 main_supports_vision: false,
                             },
                         )
                         .await;
                     let _ = commit_persistent_event(&dispatcher, &sid, None, &pre_out.event);
+                    for slice in &pre_out.slices {
+                        prefetched_layers.push(format!(
+                            "<prefetched_slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\">\n{}\n</prefetched_slice>",
+                            slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines
+                        ));
+                    }
                 }
+                let mut req = TurnRequest::new(user_text);
+                if let Some(sel) = override_sel {
+                    req = req.with_override(sel);
+                }
+                req.system_layers.extend(prefetched_layers);
 
-                let Ok(reply_rx) = handle.submit_turn_channel(req).await else {
-                    return;
+                // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
+                // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
+                let reply_rx = match handle.submit_turn_channel(req).await {
+                    Ok(rx) => rx,
+                    Err(err) => {
+                        let _ = append_internal_event(
+                            &dispatcher,
+                            &sid,
+                            "input.cancelled",
+                            None,
+                            json!({"input_id": inp_id, "reason": err.to_string()}),
+                            None,
+                            auth::now_ms(),
+                        );
+                        return;
+                    }
                 };
-                let Ok(Ok(outcome)) = reply_rx.await else {
-                    return;
+                let outcome = match reply_rx.await {
+                    Ok(Ok(o)) => o,
+                    Ok(Err(err)) => {
+                        let _ = append_internal_event(
+                            &dispatcher,
+                            &sid,
+                            "input.cancelled",
+                            None,
+                            json!({"input_id": inp_id, "reason": err.to_string()}),
+                            None,
+                            auth::now_ms(),
+                        );
+                        return;
+                    }
+                    Err(_) => {
+                        let _ = append_internal_event(
+                            &dispatcher,
+                            &sid,
+                            "input.cancelled",
+                            None,
+                            json!({"input_id": inp_id, "reason": "actor_closed"}),
+                            None,
+                            auth::now_ms(),
+                        );
+                        return;
+                    }
                 };
+
                 let run_id_str = outcome.run_id.as_str().to_owned();
-                let msg_id = registry
+                let (msg_id, already_started) = registry
                     .take_message_id(&run_id_str)
-                    .unwrap_or_else(|| format!("msg_{run_id_str}"));
+                    .unwrap_or_else(|| (format!("msg_{run_id_str}"), false));
 
                 for ev in &outcome.events {
+                    if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
+                        continue;
+                    }
                     let _ = commit_persistent_event(&dispatcher, &sid, Some(&run_id_str), ev);
                 }
 
+                // 3. 正文 <note> 提取、evidence_seq 校验、ledger_note 持久化与消息定稿
+                // 3. Extract inline <note>, validate evidence_seq, persist ledger_note, and finalize message.
+                let valid_seqs = load_session_seqs(&store, &sid);
+                let note_res =
+                    extract_notes_with_seqs(&outcome.assistant_text, &features, &valid_seqs);
+                let finalized_text = note_res.cleaned_text.clone();
                 let body_ref = store
-                    .put_blob(outcome.assistant_text.as_bytes(), "text/plain")
+                    .put_blob(finalized_text.as_bytes(), "text/plain")
                     .ok();
                 let fin_evt_id = format!(
                     "evt_{}",
@@ -1212,52 +2372,178 @@ impl RuntimeService {
                 );
                 let now_fin = auth::now_ms();
                 let complete = outcome.status == RunStatus::Succeeded;
+
+                let mut note_ids = Vec::new();
+                let mut note_records = Vec::new();
+                for n in &note_res.notes {
+                    let nid = format!(
+                        "note_{}",
+                        auth::random_secret().unwrap_or_else(|_| format!("{now_fin}"))
+                    );
+                    note_ids.push(nid.clone());
+                    note_records.push((nid, n.clone()));
+                }
+
                 let payload = json!({
                     "message_id": msg_id,
                     "role": "assistant",
                     "content_ref": body_ref,
-                    "text": outcome.assistant_text,
-                    "extracted_notes": [],
+                    "text": finalized_text,
+                    "extracted_notes": note_ids,
+                    "note_diagnostics": note_res.diagnostics,
                     "finish": if complete { "stop" } else { "cancelled" },
                     "complete": complete,
                 });
-                let _ = append_internal_event(
-                    &dispatcher,
-                    &sid,
-                    "message.finalized",
-                    Some(&run_id_str),
-                    payload,
-                    Some(fin_evt_id),
-                    now_fin,
-                );
+                let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+                let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
+                let summary: String = finalized_text.chars().take(160).collect();
+
+                let _ = dispatcher.commit(move |s| {
+                    s.write_with(move |tx, _| {
+                        let cur: i64 = tx.query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )?;
+                        let mut next_seq = cur;
+                        for (nid, note) in &note_records {
+                            next_seq += 1;
+                            let n_evt_id = format!(
+                                "evt_{}",
+                                auth::random_secret().unwrap_or_else(|_| nid.clone())
+                            );
+                            let n_payload = serde_json::to_string(&json!({
+                                "note_id": nid,
+                                "session_id": sid,
+                                "kind": note.kind,
+                                "task_key": note.task_key,
+                                "status": note.status,
+                                "content": note.content,
+                                "evidence_seq": note.evidence_seq,
+                                "is_pinned": false,
+                                "source": "inline_note",
+                            }))?;
+                            tx.execute(
+                                "INSERT INTO event (
+                                    event_id, stream_id, seq, type, event_version, at_ms,
+                                    operation_id, run_id, payload_json
+                                 ) VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, NULL, ?5, ?6)",
+                                (&n_evt_id, &sid, next_seq, now_fin, &run_id_str, &n_payload),
+                            )?;
+                            tx.execute(
+                                "INSERT INTO ledger_note (
+                                    id, session_id, kind, task_key, status, content,
+                                    evidence_seq, is_pinned, source_event_id, created_at_ms, updated_at_ms
+                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9)",
+                                (
+                                    nid,
+                                    &sid,
+                                    &note.kind,
+                                    &note.task_key,
+                                    &note.status,
+                                    &note.content,
+                                    note.evidence_seq.map(|v| v as i64),
+                                    &n_evt_id,
+                                    now_fin,
+                                ),
+                            )?;
+                        }
+                        next_seq += 1;
+                        tx.execute(
+                            "INSERT INTO event (
+                                event_id, stream_id, seq, type, event_version, at_ms,
+                                operation_id, run_id, payload_json
+                             ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, NULL, ?5, ?6)",
+                            (&fin_evt_id, &sid, next_seq, now_fin, &run_id_str, &payload_str),
+                        )?;
+                        if let Some(bh) = &body_hash {
+                            tx.execute(
+                                "INSERT INTO message (
+                                    id, session_id, run_id, role, finalized_seq, body_hash,
+                                    skeletal_summary, is_pinned, complete, source_event_id
+                                 ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, 0, ?7, ?8)",
+                                (
+                                    &msg_id,
+                                    &sid,
+                                    &run_id_str,
+                                    next_seq,
+                                    bh,
+                                    &summary,
+                                    if complete { 1i64 } else { 0i64 },
+                                    &fin_evt_id,
+                                ),
+                            )?;
+                        }
+                        tx.execute(
+                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                            (next_seq, &sid),
+                        )?;
+                        Ok(())
+                    })
+                    .map_err(Error::from)
+                });
             });
         }
 
-        Ok(json!({
-            "input_id": input_id,
-            "seq": enq_res.result.seq.to_string(),
-            "status": "queued",
-            "effective_at": "next_turn",
-        }))
+        Ok(acceptance)
     }
 
     pub async fn turn_interrupt(&self, device: &Device, params: Value) -> Result<Value> {
-        let _cmd = parse_idempotent_command(device, "turn.interrupt", &params)?;
+        let cmd = parse_idempotent_command(device, "turn.interrupt", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let session_id = params
             .get("session_id")
             .and_then(Value::as_str)
-            .ok_or_else(Error::invalid)?;
-        let handle = self.ensure_actor(session_id)?;
-        let _ = handle.cancel_active_turn().await.map_err(|_| Error::internal())?;
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let run_id = params
+            .get("run_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+
+        let handle = self.ensure_session(&session_id)?;
+        let cancelled = handle
+            .cancel_run(RunId::new(&run_id))
+            .await
+            .map_err(|_| Error::internal())?;
         let op_id = format!("op_{}", auth::random_secret()?);
-        Ok(json!({
+        let status = if cancelled {
+            "requested"
+        } else {
+            "already_terminal"
+        };
+        let acceptance = json!({
             "operation_id": op_id,
-            "status": "requested",
-        }))
+            "status": status,
+        });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+        let out = self.store.write_with(move |tx, _| {
+            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                return Ok(prev);
+            }
+            let gseq: u64 = tx.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            Ok(acceptance)
+        })?;
+        Ok(out)
     }
 
     pub fn permission_reply(&self, device: &Device, params: Value) -> Result<Value> {
-        let _cmd = parse_idempotent_command(device, "permission.reply", &params)?;
+        let cmd = parse_idempotent_command(device, "permission.reply", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
         let permission_id = params
             .get("permission_id")
             .and_then(Value::as_str)
@@ -1275,7 +2561,22 @@ impl RuntimeService {
             "reject" => PermissionDecisionKind::Reject,
             _ => return Err(Error::invalid()),
         };
-        self.permissions.reply(device, permission_id, decision)
+        let acceptance = self.permissions.reply(device, permission_id, decision)?;
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+        let out = self.store.write_with(move |tx, _| {
+            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                return Ok(prev);
+            }
+            let gseq: u64 = tx.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            Ok(acceptance)
+        })?;
+        Ok(out)
     }
 
     pub fn provider_list(&self) -> Value {
@@ -1312,6 +2613,94 @@ impl RuntimeService {
         })
     }
 }
+
+fn collect_prefetch_context(
+    store: &Store,
+    session_id: &str,
+    workspace_root: &Path,
+) -> (Vec<HotFile>, String, Vec<String>) {
+    let mut hot_files = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(workspace_root) {
+        for entry in entries.flatten().take(16) {
+            let p = entry.path();
+            if p.is_file() {
+                if let Ok(bytes) = std::fs::read(&p) {
+                    if bytes.len() <= 64 * 1024 {
+                        let hash = blake3::hash(&bytes).to_hex().to_string();
+                        if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
+                            hot_files.push(HotFile {
+                                path: name.to_owned(),
+                                current_blob_hash: hash,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+    let sid = session_id.to_owned();
+    let (ledger_text, hashes): (String, Vec<String>) = store
+        .read_with(move |c| {
+            let mut lq = c.prepare(
+                "SELECT kind, content FROM ledger_note WHERE session_id=?1 ORDER BY updated_at_ms DESC LIMIT 8",
+            )?;
+            let mut lr = lq.query([&sid])?;
+            let mut notes = Vec::new();
+            while let Some(r) = lr.next()? {
+                notes.push(format!("[{}] {}", r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            }
+            let mut mq = c.prepare(
+                "SELECT body_hash FROM message WHERE session_id=?1 ORDER BY finalized_seq DESC LIMIT 4",
+            )?;
+            let mut mr = mq.query([&sid])?;
+            let mut body_hashes = Vec::new();
+            while let Some(r) = mr.next()? {
+                body_hashes.push(r.get::<_, String>(0)?);
+            }
+            Ok((notes.join("\n"), body_hashes))
+        })
+        .unwrap_or_default();
+    let recent_turns: Vec<String> = hashes
+        .into_iter()
+        .filter_map(|h| store.get_blob(&h).ok().flatten())
+        .filter_map(|b| String::from_utf8(b).ok())
+        .collect();
+    (hot_files, ledger_text, recent_turns)
+}
+
+fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
+    let sid = session_id.to_owned();
+    store
+        .read_with(move |c| {
+            let mut q = c.prepare("SELECT seq FROM event WHERE stream_id = ?1")?;
+            let mut rows = q.query([&sid])?;
+            let mut set = BTreeSet::new();
+            while let Some(r) = rows.next()? {
+                set.insert(r.get::<_, i64>(0)? as u64);
+            }
+            Ok(set)
+        })
+        .unwrap_or_default()
+}
+
+fn lookup_dedupe(store: &Store, cmd: &IdempotentCommand) -> Result<Option<Value>> {
+    let dev = cmd.device_id.as_str().to_owned();
+    let cid = cmd.command_id.as_str().to_owned();
+    let found: Option<String> = store.read_with(move |c| {
+        let mut q = c.prepare(
+            "SELECT accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2",
+        )?;
+        let mut rows = q.query((&dev, &cid))?;
+        Ok(if let Some(r) = rows.next()? {
+            Some(r.get(0)?)
+        } else {
+            None
+        })
+    })?;
+    found.map(|s| serde_json::from_str(&s).map_err(Error::from)).transpose()
+}
+
+
 
 fn append_internal_event(
     dispatcher: &Dispatcher,
@@ -1381,7 +2770,11 @@ fn commit_persistent_event(
     Ok(())
 }
 
-fn parse_idempotent_command(device: &Device, method: &str, params: &Value) -> Result<IdempotentCommand> {
+fn parse_idempotent_command(
+    device: &Device,
+    method: &str,
+    params: &Value,
+) -> Result<IdempotentCommand> {
     let command = params.get("command").ok_or_else(Error::invalid)?;
     let id = command
         .get("id")
@@ -1399,7 +2792,7 @@ fn parse_idempotent_command(device: &Device, method: &str, params: &Value) -> Re
     let expected_seq = params
         .get("expected_seq")
         .and_then(Value::as_str)
-        .map(crate::replay::decimal)
+        .map(decimal)
         .transpose()?;
     let hash = blake3::hash(serde_json::to_string(params)?.as_bytes())
         .to_hex()

@@ -320,6 +320,44 @@ impl TierRouter {
     /// 对应 `session.update` 修改基准档位：仅更新 `baseline`；
     /// 若当前无临时越级/熔断提档，则同步更新 `active`；若正处于 `Turn`/`Once` 越级或熔断提档中，
     /// 则保持 `active` 不被打断，待回合结束时归还至新 `baseline`。
+    /// 刷新完整四档位绑定与模型池（对应 tier.set，保留活跃临时越级并在回合结束后归还新基准）。
+    /// Refresh all four tier bindings and enabled pool (for tier.set; preserves active temporary override).
+    pub fn refresh_bindings(
+        &mut self,
+        tier_bindings: Vec<TierBindingInfo>,
+        enabled_pool: Vec<ModelPoolItem>,
+    ) -> Result<(), TierRouterError> {
+        let mut new_map = BTreeMap::new();
+        for info in tier_bindings {
+            new_map.insert(info.tier, info);
+        }
+        let baseline_binding = new_map
+            .get(&self.baseline.tier)
+            .ok_or(TierRouterError::MissingBaselineBinding(self.baseline.tier))?;
+        let alias = enabled_pool
+            .iter()
+            .find(|item| {
+                item.provider_id == baseline_binding.primary.provider_id
+                    && item.model_id == baseline_binding.primary.model_id
+            })
+            .map(|item| item.alias.clone());
+        let new_baseline = ResolvedModelTarget {
+            tier: self.baseline.tier,
+            provider_id: baseline_binding.primary.provider_id.clone(),
+            model_id: baseline_binding.primary.model_id.clone(),
+            alias,
+            thinking: baseline_binding.primary.default_thinking,
+        };
+        self.tier_bindings = new_map;
+        self.enabled_pool = enabled_pool;
+        self.baseline = new_baseline.clone();
+        if self.active_override_duration.is_none() {
+            self.active = new_baseline;
+            self.cache_guard.clear_pending();
+        }
+        Ok(())
+    }
+
     pub fn update_baseline(
         &mut self,
         selector: ModelSelector,

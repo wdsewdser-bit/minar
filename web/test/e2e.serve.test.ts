@@ -43,20 +43,117 @@ function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+interface MockToolCallSpec {
+  id: string;
+  name: string;
+  arguments: string;
+}
+
+interface MockSseResponse {
+  chunks?: string[];
+  toolCalls?: MockToolCallSpec[];
+  delayMs?: number;
+}
+
 interface MockProviderController {
   url: string;
   setChunks: (chunks: string[], delayMs?: number) => void;
+  setHandler: (fn: ((body: Record<string, unknown>) => MockSseResponse) | null) => void;
   close: () => Promise<void>;
 }
 
 function startMockProvider(): Promise<MockProviderController> {
   let nextChunks = ["Hello ", "from ", "mock ", "provider!"];
   let chunkDelayMs = 25;
+  let customHandler: ((body: Record<string, unknown>) => MockSseResponse) | null = null;
 
   const server = http.createServer((req, res) => {
     if (req.method === "POST" && req.url === "/v1/chat/completions") {
-      req.resume();
+      const bodyChunks: Buffer[] = [];
+      req.on("data", (c) => bodyChunks.push(Buffer.isBuffer(c) ? c : Buffer.from(c)));
       req.on("end", () => {
+        let parsedBody: Record<string, unknown> = {};
+        try {
+          const raw = Buffer.concat(bodyChunks).toString("utf8");
+          if (raw.trim()) parsedBody = JSON.parse(raw) as Record<string, unknown>;
+        } catch {
+          parsedBody = {};
+        }
+
+        if (customHandler) {
+          const spec = customHandler(parsedBody);
+          res.writeHead(200, {
+            "Content-Type": "text/event-stream; charset=utf-8",
+            "Cache-Control": "no-cache",
+            Connection: "keep-alive",
+          });
+          if (spec.toolCalls && spec.toolCalls.length > 0) {
+            for (let idx = 0; idx < spec.toolCalls.length; idx += 1) {
+              const tc = spec.toolCalls[idx];
+              const deltaPayload = {
+                id: "chatcmpl_e2e",
+                choices: [
+                  {
+                    index: 0,
+                    delta: {
+                      tool_calls: [
+                        {
+                          index: idx,
+                          id: tc.id,
+                          type: "function",
+                          function: { name: tc.name, arguments: tc.arguments },
+                        },
+                      ],
+                    },
+                    finish_reason: null,
+                  },
+                ],
+              };
+              res.write("data: " + JSON.stringify(deltaPayload) + "\n\n");
+            }
+            res.write(
+              "data: " +
+                JSON.stringify({
+                  id: "chatcmpl_e2e",
+                  choices: [{ index: 0, delta: {}, finish_reason: "tool_calls" }],
+                }) +
+                "\n\n",
+            );
+          } else {
+            const chunks = spec.chunks ?? ["ok"];
+            for (const ch of chunks) {
+              res.write(
+                "data: " +
+                  JSON.stringify({
+                    id: "chatcmpl_e2e",
+                    choices: [{ index: 0, delta: { content: ch }, finish_reason: null }],
+                  }) +
+                  "\n\n",
+              );
+            }
+            res.write(
+              "data: " +
+                JSON.stringify({
+                  id: "chatcmpl_e2e",
+                  choices: [{ index: 0, delta: {}, finish_reason: "stop" }],
+                }) +
+                "\n\n",
+            );
+          }
+          res.write(
+            "data: " +
+              JSON.stringify({
+                id: "chatcmpl_e2e",
+                choices: [],
+                usage: { prompt_tokens: 10, completion_tokens: 5 },
+              }) +
+              "\n\n",
+          );
+          res.write("data: [DONE]\n\n");
+          res.end();
+          return;
+        }
+
         const chunksToSend = [...nextChunks];
         const delay = chunkDelayMs;
         res.writeHead(200, {
@@ -122,6 +219,9 @@ function startMockProvider(): Promise<MockProviderController> {
         setChunks(chunks: string[], delayMs = 25) {
           nextChunks = chunks;
           chunkDelayMs = delayMs;
+        },
+        setHandler(fn) {
+          customHandler = fn;
         },
         close() {
           return new Promise<void>((resClose) => {
@@ -508,4 +608,236 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   const finalized2 = sessionEvents.filter((e) => e.type === "message.finalized");
   assert.equal(finalized2.length, 2, "expected turn 2 finalized exactly once");
   assert.equal(finalized2[1].data.text, expectedTurn2);
+});
+test("W11 e2e: real tool execution and permission/sandbox gate via harness serve", async (t) => {
+  assert.ok(fs.existsSync(HARNESS_BIN), "expected compiled binary at " + HARNESS_BIN);
+
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), "harness-e2e-tools-"));
+  const dataDir = path.join(tmpRoot, "data");
+  const authDir = path.join(tmpRoot, "auth");
+  const wsDir = path.join(tmpRoot, "workspace");
+  fs.mkdirSync(wsDir, { recursive: true });
+  const sampleFile = path.join(wsDir, "sample.txt");
+  const outsideFile = path.join(tmpRoot, "outside-secret.txt");
+  fs.writeFileSync(sampleFile, "E2E_REAL_FILE_CONTENT_7391\n", "utf8");
+  fs.writeFileSync(outsideFile, "FORBIDDEN_OUTSIDE_888\n", "utf8");
+  const configPath = path.join(tmpRoot, "config.json");
+
+  const provider = await startMockProvider();
+  const port = await getFreePort();
+  const origin = `http://127.0.0.1:${port}`;
+
+  const capturedToolMessages: Array<{ tool_call_id?: string; content?: string }> = [];
+  let turn1Step = 0;
+  let turn2Step = 0;
+
+  provider.setHandler((body) => {
+    const bodyStr = JSON.stringify(body);
+    if (bodyStr.includes("prefetch-classifier")) {
+      return { chunks: [JSON.stringify({ action: "pass" })] };
+    }
+    const msgs = Array.isArray(body.messages)
+      ? (body.messages as Array<{ role?: string; tool_call_id?: string; content?: string }>)
+      : [];
+    for (const m of msgs) {
+      if (m.role === "tool" && m.tool_call_id) {
+        const exists = capturedToolMessages.some((x) => x.tool_call_id === m.tool_call_id);
+        if (!exists) {
+          capturedToolMessages.push({ tool_call_id: m.tool_call_id, content: m.content });
+        }
+      }
+    }
+    const hasTurn2Prompt = msgs.some((m) => m.role === "user" && String(m.content).includes("Attempt forbidden calls"));
+    if (!hasTurn2Prompt) {
+      turn1Step += 1;
+      if (turn1Step === 1) {
+        return {
+          toolCalls: [
+            {
+              id: "call_e2e_read_ok",
+              name: "read",
+              arguments: JSON.stringify({
+                path: "sample.txt",
+                rationale: "Read workspace sample.txt for real tool execution E2E check",
+              }),
+            },
+          ],
+        };
+      }
+      return { chunks: ["Verified sample.txt content"] };
+    }
+    turn2Step += 1;
+    if (turn2Step === 1) {
+      return {
+        toolCalls: [
+          {
+            id: "call_e2e_read_outside",
+            name: "read",
+            arguments: JSON.stringify({
+              path: "../outside-secret.txt",
+              rationale: "Attempt outside workspace path read to verify sandbox boundary",
+            }),
+          },
+        ],
+      };
+    }
+    if (turn2Step === 2) {
+      return {
+        toolCalls: [
+          {
+            id: "call_e2e_write_unapproved",
+            name: "write",
+            arguments: JSON.stringify({
+              path: "blocked_write.txt",
+              content: "should-not-exist",
+              rationale: "Attempt unapproved write under default policy to verify permission gate",
+            }),
+          },
+        ],
+      };
+    }
+    return { chunks: ["All forbidden tool calls rejected"] };
+  });
+
+  const configJson = {
+    providers: [
+      {
+        id: "mock-openai",
+        kind: "chat_completions",
+        base_url: provider.url,
+        api_key_env: "HARNESS_E2E_MOCK_KEY",
+        models: ["mock-model"],
+      },
+    ],
+    tiers: {
+      low: { primary: { provider_id: "mock-openai", model_id: "mock-model", default_thinking: "off" } },
+      med: { primary: { provider_id: "mock-openai", model_id: "mock-model", default_thinking: "medium" } },
+      high: { primary: { provider_id: "mock-openai", model_id: "mock-model", default_thinking: "high" } },
+      xhigh: { primary: { provider_id: "mock-openai", model_id: "mock-model", default_thinking: "xhigh" } },
+    },
+  };
+  fs.writeFileSync(configPath, JSON.stringify(configJson, null, 2), "utf8");
+
+  const stderrBuf: string[] = [];
+  const child = spawn(
+    HARNESS_BIN,
+    ["serve", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
+    {
+      cwd: path.resolve(__dirname, "../.."),
+      env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
+      stdio: ["ignore", "pipe", "pipe"],
+    },
+  );
+  child.stderr?.on("data", (chunk) => stderrBuf.push(String(chunk)));
+
+  let client: HarnessRpcClient | null = null;
+  t.after(async () => {
+    client?.disconnect();
+    await stopChild(child);
+    await provider.close();
+    await removeDirWithRetry(tmpRoot);
+  });
+
+  await waitForServerReady(child, port, stderrBuf);
+  const masterToken = fs.readFileSync(path.join(authDir, "auth.key"), "utf8").trim();
+  const pairRes = await fetch(`${origin}/auth/pair/consume`, {
+    method: "POST",
+    headers: { Origin: origin, "Content-Type": "application/json" },
+    body: JSON.stringify({ code_or_token: masterToken, label: "e2e-tools", client_kind: "web" }),
+  });
+  assert.equal(pairRes.status, 200);
+  const cookie = pairRes.headers.get("set-cookie")!.split(";")[0].trim();
+
+  const sessionEvents: DurableEvent[] = [];
+  let targetSessionId = "";
+  let wake: (() => void) | null = null;
+  const waitUntil = async (pred: () => boolean, timeoutMs = 15_000, label = "cond") => {
+    const deadline = Date.now() + timeoutMs;
+    while (!pred()) {
+      const rem = deadline - Date.now();
+      if (rem <= 0) throw new Error(`Timed out waiting for ${label}`);
+      await Promise.race([new Promise<void>((r) => { wake = r; }), sleep(Math.min(rem, 100))]);
+    }
+  };
+
+  client = new HarnessRpcClient({
+    url: `ws://127.0.0.1:${port}/rpc`,
+    WebSocketImpl: createAuthWebSocketImpl(origin, cookie, () => {}),
+    onNotification: (note) => {
+      if (note.type === "baseline.commit") {
+        for (const evt of note.baseline.timeline) {
+          if (evt.stream_id === targetSessionId) sessionEvents.push(evt);
+        }
+      } else if (note.type === "event" && note.event.stream_id === targetSessionId) {
+        sessionEvents.push(note.event);
+      }
+      if (wake) {
+        const r = wake;
+        wake = null;
+        r();
+      }
+    },
+  });
+  await client.connect();
+
+  const created = await client.mutate<{ session_id: string }>("session.create", {
+    workspace_id: wsDir,
+    title: "W11 Tools E2E",
+    baseline_tier: "med",
+    policy_id: "default",
+  });
+  targetSessionId = created.session_id;
+  await client.subscribe([targetSessionId], false);
+
+  await client.mutate("turn.send", {
+    session_id: targetSessionId,
+    content: [{ type: "text", text: "Read sample.txt" }],
+    delivery: "queue",
+  });
+  await waitUntil(
+    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 1,
+    15_000,
+    "turn 1 message.finalized",
+  );
+
+  const readResult = capturedToolMessages.find((m) => m.tool_call_id === "call_e2e_read_ok");
+  assert.ok(readResult, "expected tool result for call_e2e_read_ok");
+  assert.ok(
+    String(readResult.content).includes("E2E_REAL_FILE_CONTENT_7391"),
+    "expected real file content in tool result, got: " + String(readResult.content),
+  );
+
+  await client.mutate("turn.send", {
+    session_id: targetSessionId,
+    content: [{ type: "text", text: "Attempt forbidden calls" }],
+    delivery: "queue",
+  });
+  await waitUntil(
+    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 2,
+    15_000,
+    "turn 2 message.finalized",
+  );
+
+  const outsideRes = capturedToolMessages.find((m) => m.tool_call_id === "call_e2e_read_outside");
+  assert.ok(outsideRes, "expected tool result for call_e2e_read_outside");
+  assert.ok(
+    !String(outsideRes.content).includes("FORBIDDEN_OUTSIDE_888"),
+    "outside file must NOT be read",
+  );
+
+  const writeRes = capturedToolMessages.find((m) => m.tool_call_id === "call_e2e_write_unapproved");
+  assert.ok(writeRes, "expected tool result for call_e2e_write_unapproved");
+  assert.ok(
+    String(writeRes.content).includes("PERMISSION_DENIED"),
+    "unapproved write should fail with PERMISSION_DENIED, got: " + String(writeRes.content),
+  );
+  assert.ok(
+    sessionEvents.some((e) => e.type === "permission.requested"),
+    "expected permission.requested event for unapproved write",
+  );
+  assert.equal(
+    fs.existsSync(path.join(wsDir, "blocked_write.txt")),
+    false,
+    "unapproved write must NOT create file on disk",
+  );
 });

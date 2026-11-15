@@ -170,6 +170,8 @@ pub struct SessionActorConfig {
     pub max_steps_per_turn: usize,
     pub max_pending_turns: usize,
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
+    /// 跨重启单调起始回合序号（默认 1）/ Initial monotonic run sequence across restarts (default: 1).
+    pub initial_run_seq: u64,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -201,7 +203,14 @@ impl SessionActorConfig {
             max_steps_per_turn: 32,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             downgrade_store: None,
+            initial_run_seq: 1,
         }
+    }
+
+    /// 设置起始回合序号（用于服务重启后恢复单调递增）/ Set initial run sequence for restart recovery.
+    pub fn with_initial_run_seq(mut self, seq: u64) -> Self {
+        self.initial_run_seq = seq.max(1);
+        self
     }
 
     /// 设置排队回合上限（反压保护）/ Set max queued pending turns capacity.
@@ -343,6 +352,15 @@ enum ActorCommand {
     CancelActiveTurn {
         reply: oneshot::Sender<Result<bool, RuntimeError>>,
     },
+    CancelRun {
+        expected_run_id: RunId,
+        reply: oneshot::Sender<Result<bool, RuntimeError>>,
+    },
+    RefreshTierBindings {
+        tier_bindings: Vec<harness_types::TierBindingInfo>,
+        enabled_pool: Vec<harness_types::ModelPoolItem>,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
     ClearCapabilityDowngrade {
         provider_id: ProviderId,
         model_id: String,
@@ -405,7 +423,7 @@ impl SessionActorHandle {
             active_turn: None,
             hot_cache_preserved: true,
             completed_turns: 0,
-            next_run_seq: 1,
+            next_run_seq: config.initial_run_seq.max(1),
             next_input_seq: 1,
             next_msg_seq: 1,
             startup_warnings_emitted: false,
@@ -506,6 +524,38 @@ impl SessionActorHandle {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorCommand::CancelActiveTurn { reply: reply_tx })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 仅当当前活动回合 ID 匹配 expected_run_id 时才取消，防止旧中断取消新回合。
+    /// Cancel only if the active turn matches expected_run_id, preventing stale interrupts from cancelling newer turns.
+    pub async fn cancel_run(&self, expected_run_id: RunId) -> Result<bool, RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::CancelRun {
+                expected_run_id,
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 刷新 Actor 内部四档位绑定与模型池 / Refresh all four tier bindings and enabled pool inside the actor.
+    pub async fn refresh_tier_bindings(
+        &self,
+        tier_bindings: Vec<harness_types::TierBindingInfo>,
+        enabled_pool: Vec<harness_types::ModelPoolItem>,
+    ) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::RefreshTierBindings {
+                tier_bindings,
+                enabled_pool,
+                reply: reply_tx,
+            })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
@@ -860,6 +910,35 @@ where
                 } else {
                     let _ = reply.send(Ok(false));
                 }
+                None
+            }
+            ActorCommand::CancelRun {
+                expected_run_id,
+                reply,
+            } => {
+                if let Some(turn) = self.active_turn.as_mut() {
+                    if turn.run_id == expected_run_id {
+                        self.state = SessionActorState::Cancelling;
+                        turn.cancel.cancel();
+                        let _ = reply.send(Ok(true));
+                    } else {
+                        let _ = reply.send(Ok(false));
+                    }
+                } else {
+                    let _ = reply.send(Ok(false));
+                }
+                None
+            }
+            ActorCommand::RefreshTierBindings {
+                tier_bindings,
+                enabled_pool,
+                reply,
+            } => {
+                let res = self
+                    .tier_router
+                    .refresh_bindings(tier_bindings, enabled_pool)
+                    .map_err(RuntimeError::RouterInit);
+                let _ = reply.send(res);
                 None
             }
             ActorCommand::ClearCapabilityDowngrade {
@@ -1537,7 +1616,10 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         | ActorCommand::UpdateFeatures { reply, .. } => {
             let _ = reply.send(Err(error));
         }
-        ActorCommand::CancelActiveTurn { reply } => {
+        ActorCommand::CancelActiveTurn { reply } | ActorCommand::CancelRun { reply, .. } => {
+            let _ = reply.send(Err(error));
+        }
+        ActorCommand::RefreshTierBindings { reply, .. } => {
             let _ = reply.send(Err(error));
         }
         ActorCommand::Snapshot { reply } => {
