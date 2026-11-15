@@ -302,7 +302,9 @@ impl RuntimeBackend for ProviderRegistry {
                 harness_types::features::ToolSurfaceMode::ClassicTools);
             if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
                 tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "effort" || is_supported_gateway_tool(n)));
-                for tool in tools {
+                // effort 用自身的 reason 字段，执行端拒绝未知键，不注入 rationale。
+                // effort carries its own `reason`; its parser rejects unknown keys, so skip rationale.
+                for tool in tools.iter_mut().filter(|t| t["name"].as_str() != Some("effort")) {
                     tool["parameters"]["properties"]["rationale"] = json!({"type": "string", "description": "Explain the judgment and next step (at least 15 non-whitespace characters when rationale is enabled)."});
                 }
             }
@@ -1806,9 +1808,23 @@ impl RuntimeService {
         for (sid, ws_id, handle) in targets {
             if let Ok(snap) = handle.snapshot().await {
                 if let Ok(cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
-                    let _ = handle
+                    // 刷新绑定后按会话持久选择（explicit_model/thinking）重新解析，避免被档位默认值覆盖。
+                    // Re-apply the session's persisted selector after refreshing bindings so explicit
+                    // model/thinking survive an unrelated tier rebinding.
+                    let applied = match handle
                         .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
-                        .await;
+                        .await
+                    {
+                        Ok(()) => match self.session_selector(&sid, snap.baseline.tier, None) {
+                            Ok(selector) => handle.update_baseline(selector).await.map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Err(e) => Err(e.to_string()),
+                    };
+                    if let Err(e) = applied {
+                        record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &e);
+                        self.sessions.lock().expect("sessions").remove(&sid);
+                    }
                 }
             }
         }

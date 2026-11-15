@@ -265,6 +265,47 @@ async fn model_and_thinking_persist_validate_and_restore() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tier_set_on_other_tier_keeps_session_explicit_selection() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let seq = f.seq(&sid);
+    f.service
+        .session_update(
+            &f.admin,
+            command(
+                "sel",
+                json!({"session_id":sid, "expected_seq":seq,
+                    "patch":{"explicit_model":"test/two", "thinking":"high"}}),
+            ),
+        )
+        .await
+        .unwrap();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    // 改绑无关的 low 档 / rebind the unrelated low tier
+    f.service
+        .tier_set(
+            &f.admin,
+            command(
+                "rebind-low",
+                json!({"scope":"machine", "tier":"low",
+                    "primary":{"provider_id":"test","model_id":"one","default_thinking":"low"}}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.service
+        .ensure_session(&sid)
+        .unwrap()
+        .submit_turn(TurnRequest::new("after rebind"))
+        .await
+        .unwrap();
+    drop(handle);
+    let requests = f.model.requests.lock().unwrap();
+    assert_eq!(requests.last().unwrap().model_id, "two");
+    assert_eq!(requests.last().unwrap().thinking, ThinkingLevel::High);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
     let f = Fixture::new();
     let sid = f.create();
