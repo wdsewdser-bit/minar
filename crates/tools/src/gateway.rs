@@ -16,9 +16,9 @@ use crate::daemon::{
 };
 use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
-    atomic_write_bytes_cas, glob_workspace, grep_workspace, prepare_edit, prepare_write,
-    read_file, EditHunk, GlobOptions, GlobResult, GrepOptions, GrepResult, ReadOptions, ReadResult,
-    WriteOptions,
+    atomic_write_bytes_cas, glob_workspace_with_cancel, grep_workspace_with_cancel, prepare_edit,
+    prepare_write, read_file_with_cancel, EditHunk, GlobOptions, GlobResult, GrepOptions,
+    GrepResult, ReadOptions, ReadResult, WriteOptions,
 };
 use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
@@ -298,18 +298,48 @@ impl ToolGateway {
     /// h.read：读取文件行切片或大纲，带 BLAKE3 摘要与 rev_short。
     /// h.read: read file slice or outline with BLAKE3 digest and rev_short.
     pub fn read(&self, path: &str, opts: ReadOptions) -> Result<ReadResult, ToolsError> {
-        read_file(&self.workspace_root, path, opts)
+        self.read_with_cancel(path, opts, None)
+    }
+
+    /// 可取消的 h.read / Cancellable variant of read.
+    pub fn read_with_cancel(
+        &self,
+        path: &str,
+        opts: ReadOptions,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<ReadResult, ToolsError> {
+        read_file_with_cancel(&self.workspace_root, path, opts, cancel)
     }
 
     /// h.grep：工作区正则搜索（支持 path、glob、context_lines、max_matches）。
     /// h.grep: search workspace files with regex, optional path/glob filter, and context lines.
     pub fn grep(&self, pattern: &str, opts: GrepOptions) -> Result<GrepResult, ToolsError> {
-        grep_workspace(&self.workspace_root, pattern, opts)
+        self.grep_with_cancel(pattern, opts, None)
+    }
+
+    /// 可取消的 h.grep / Cancellable variant of grep.
+    pub fn grep_with_cancel(
+        &self,
+        pattern: &str,
+        opts: GrepOptions,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<GrepResult, ToolsError> {
+        grep_workspace_with_cancel(&self.workspace_root, pattern, opts, cancel)
     }
 
     /// h.glob：工作区文件 glob 搜索 / h.glob: list workspace files matching a glob pattern.
     pub fn glob(&self, pattern: &str, opts: GlobOptions) -> Result<GlobResult, ToolsError> {
-        glob_workspace(&self.workspace_root, pattern, opts)
+        self.glob_with_cancel(pattern, opts, None)
+    }
+
+    /// 可取消的 h.glob / Cancellable variant of glob.
+    pub fn glob_with_cancel(
+        &self,
+        pattern: &str,
+        opts: GlobOptions,
+        cancel: Option<&crate::CancelToken>,
+    ) -> Result<GlobResult, ToolsError> {
+        glob_workspace_with_cancel(&self.workspace_root, pattern, opts, cancel)
     }
 
     /// h.edit：两阶段写入（写前 BLAKE3 快照进 journal -> CAS 写盘 -> 标内存 Applied -> 持久化）与乐观并发校验。
@@ -715,13 +745,14 @@ impl ToolGateway {
                     outline_only: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = self.read(
+                let res = self.read_with_cancel(
                     &a.path,
                     ReadOptions {
                         start: a.start,
                         end: a.end,
                         outline_only: a.outline_only,
                     },
+                    cancel.as_ref(),
                 )?;
                 Ok(serde_json::to_value(res)?)
             }
@@ -739,7 +770,7 @@ impl ToolGateway {
                     max_matches: Option<usize>,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = self.grep(
+                let res = self.grep_with_cancel(
                     &a.pattern,
                     GrepOptions {
                         path: a.path,
@@ -747,6 +778,7 @@ impl ToolGateway {
                         context_lines: a.context_lines,
                         max_matches: a.max_matches,
                     },
+                    cancel.as_ref(),
                 )?;
                 Ok(serde_json::to_value(res)?)
             }
@@ -760,12 +792,13 @@ impl ToolGateway {
                     max_files: Option<usize>,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = self.glob(
+                let res = self.glob_with_cancel(
                     &a.pattern,
                     GlobOptions {
                         path: a.path,
                         max_files: a.max_files,
                     },
+                    cancel.as_ref(),
                 )?;
                 Ok(serde_json::to_value(res)?)
             }

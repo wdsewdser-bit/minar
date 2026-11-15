@@ -428,17 +428,53 @@ test("host realm isolation: no host constructors, no prototype leakage, and cons
         };
       }
 
+      const parsedPath = path.parse("src/main.rs");
+      const urlObj = new URL("http://a/b?x=1");
+      const buf = Buffer.from("aGVsbG8=", "base64");
+      const sha256Hello = crypto.createHash("sha256").update("hello").digest("hex");
+      const te = new TextEncoder();
+      const td = new TextDecoder();
+      const encoded = te.encode("hi");
+      const cloned = structuredClone({ arr: [1, 2], buf: Buffer.from("ab") });
+
       return {
         hasBridge: "__harnessBridge" in globalThis,
         hasBuffer: typeof Buffer !== "undefined",
         hasURL: typeof URL !== "undefined",
+        hasURLSearchParams: typeof URLSearchParams !== "undefined",
+        hasPath: typeof path !== "undefined",
+        hasCrypto: typeof crypto !== "undefined",
+        hasTextEncoder: typeof TextEncoder !== "undefined",
+        hasTextDecoder: typeof TextDecoder !== "undefined",
+        hasStructuredClone: typeof structuredClone !== "undefined",
+        hasAtob: typeof atob === "function",
+        hasBtoa: typeof btoa === "function",
         hasProcess: typeof process !== "undefined",
+        pathJoin: path.join("src", "main.rs"),
+        pathPosixJoin: path.posix.join("src", "main.rs"),
+        parsedPathIsGuestObj: parsedPath instanceof Object,
+        bufRoundtrip: buf.toString("utf8"),
+        bufIsBuffer: Buffer.isBuffer(buf) && buf instanceof Uint8Array,
+        urlParamX: urlObj.searchParams.get("x"),
+        sha256Hello,
+        teRoundtrip: td.decode(encoded),
+        b64Roundtrip: atob(btoa("hello")),
+        clonedOk: cloned instanceof Object && Buffer.isBuffer(cloned.buf) && cloned.buf.toString("utf8") === "ab",
         hReadEscape: tryCall(() => h.read.constructor("return process")()),
         hWriteEscape: tryCall(() => h.write.constructor("return process")()),
         consoleEscape: tryCall(() => console.log.constructor("return process")()),
         timerEscape: tryCall(() => setTimeout.constructor("return process")()),
         signalEscape: tryCall(() => h.signal.constructor.constructor("return process")()),
         signalMethodEscape: tryCall(() => h.signal.addEventListener.constructor("return process")()),
+        bufferEscape: tryCall(() => Buffer.from.constructor("return process")()),
+        bufferProtoEscape: tryCall(() => buf.constructor.constructor("return process")()),
+        pathEscape: tryCall(() => path.join.constructor("return process")()),
+        cryptoEscape: tryCall(() => crypto.createHash.constructor("return process")()),
+        urlEscape: tryCall(() => URL.constructor("return process")()),
+        uspEscape: tryCall(() => urlObj.searchParams.get.constructor("return process")()),
+        teEscape: tryCall(() => te.encode.constructor("return process")()),
+        cloneEscape: tryCall(() => structuredClone.constructor("return process")()),
+        atobEscape: tryCall(() => atob.constructor("return process")()),
         readResIsGuestObj: readRes instanceof Object,
         timerHandleType: typeof setTimeout(() => {}, 1000),
         writeErr,
@@ -447,9 +483,36 @@ test("host realm isolation: no host constructors, no prototype leakage, and cons
   );
   assert.equal(r1.ok, true, JSON.stringify(r1));
   assert.equal(r1.value.hasBridge, false);
-  assert.equal(r1.value.hasBuffer, false);
-  assert.equal(r1.value.hasURL, false);
+  assert.equal(r1.value.hasBuffer, true);
+  assert.equal(r1.value.hasURL, true);
+  assert.equal(r1.value.hasURLSearchParams, true);
+  assert.equal(r1.value.hasPath, true);
+  assert.equal(r1.value.hasCrypto, true);
+  assert.equal(r1.value.hasTextEncoder, true);
+  assert.equal(r1.value.hasTextDecoder, true);
+  assert.equal(r1.value.hasStructuredClone, true);
+  assert.equal(r1.value.hasAtob, true);
+  assert.equal(r1.value.hasBtoa, true);
   assert.equal(r1.value.hasProcess, false);
+  assert.equal(r1.value.pathJoin, path.join("src", "main.rs"));
+  assert.equal(r1.value.pathPosixJoin, "src/main.rs");
+  assert.equal(r1.value.parsedPathIsGuestObj, true);
+  assert.equal(r1.value.bufRoundtrip, "hello");
+  assert.equal(r1.value.bufIsBuffer, true);
+  assert.equal(r1.value.urlParamX, "1");
+  assert.equal(r1.value.sha256Hello, "2cf24dba5fb0a30e26e83b2ac5b9e29e1b161e5c1fa7425e73043362938b9824");
+  assert.equal(r1.value.teRoundtrip, "hi");
+  assert.equal(r1.value.b64Roundtrip, "hello");
+  assert.equal(r1.value.clonedOk, true);
+  assert.equal(r1.value.bufferEscape.ok, false);
+  assert.equal(r1.value.bufferProtoEscape.ok, false);
+  assert.equal(r1.value.pathEscape.ok, false);
+  assert.equal(r1.value.cryptoEscape.ok, false);
+  assert.equal(r1.value.urlEscape.ok, false);
+  assert.equal(r1.value.uspEscape.ok, false);
+  assert.equal(r1.value.teEscape.ok, false);
+  assert.equal(r1.value.cloneEscape.ok, false);
+  assert.equal(r1.value.atobEscape.ok, false);
   assert.equal(r1.value.hReadEscape.ok, false);
   assert.equal(r1.value.hWriteEscape.ok, false);
   assert.equal(r1.value.consoleEscape.ok, false);
@@ -477,6 +540,110 @@ test("host realm isolation: no host constructors, no prototype leakage, and cons
   );
   assert.equal(r2.ok, true);
   assert.deepEqual(r2.value, { arr: true, u8: true, err: true, sig: true });
+});
+
+test("stdlib capabilities work and mutations to Buffer/path/URL/crypto do not leak across calls", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+
+  const c1 = await runner.exec(
+    "stdlib-1",
+    `
+      Buffer.prototype.foo = 1;
+      Buffer.customStatic = "leak";
+      URL.prototype.foo = 2;
+      URLSearchParams.prototype.foo = 3;
+      TextEncoder.prototype.foo = 4;
+      TextDecoder.prototype.foo = 5;
+      path.foo = 6;
+      path.posix.foo = 7;
+      crypto.foo = 8;
+
+      const u = new URL("https://example.com/a?k=1");
+      u.searchParams.set("k", "2");
+      u.searchParams.append("m", "3");
+      const hmac = crypto.createHmac("sha256", "secret").update("msg").digest("hex");
+      const randBytes = crypto.randomBytes(16);
+      const uuid = crypto.randomUUID();
+
+      const te = new TextEncoder();
+      const dest = new Uint8Array(4);
+      const into = te.encodeInto("abc", dest);
+      const tdStream = new TextDecoder();
+      const part1 = tdStream.decode(new Uint8Array([0xe4, 0xb8]), { stream: true });
+      const part2 = tdStream.decode(new Uint8Array([0xad]));
+
+      const cyclic = { a: 1, m: new Map([["x", new Set([1, 2])]]), d: new Date(1000) };
+      cyclic.self = cyclic;
+      const cloned = structuredClone(cyclic);
+
+      const b = Buffer.concat([Buffer.from("hel"), Buffer.from("lo")]);
+
+      return {
+        bStr: b.toString("utf8"),
+        bProtoFoo: b.foo,
+        urlHref: u.href,
+        urlFoo: u.foo,
+        uspEntries: [...u.searchParams.entries()],
+        hmacLen: hmac.length,
+        randLen: randBytes.length,
+        randIsBuf: Buffer.isBuffer(randBytes),
+        uuidOk: /^[0-9a-f-]{36}$/.test(uuid),
+        into,
+        streamDecoded: part1 + part2,
+        clonedOk: cloned.self === cloned && cloned.m.get("x").has(2) && cloned.d.getTime() === 1000,
+        pathFoo: path.foo,
+        cryptoFoo: crypto.foo,
+      };
+    `,
+  );
+  assert.equal(c1.ok, true, JSON.stringify(c1));
+  assert.equal(c1.value.bStr, "hello");
+  assert.equal(c1.value.bProtoFoo, 1);
+  assert.equal(c1.value.urlHref, "https://example.com/a?k=2&m=3");
+  assert.equal(c1.value.urlFoo, 2);
+  assert.deepEqual(c1.value.uspEntries, [["k", "2"], ["m", "3"]]);
+  assert.equal(c1.value.hmacLen, 64);
+  assert.equal(c1.value.randLen, 16);
+  assert.equal(c1.value.randIsBuf, true);
+  assert.equal(c1.value.uuidOk, true);
+  assert.deepEqual(c1.value.into, { read: 3, written: 3 });
+  assert.equal(c1.value.streamDecoded, "中");
+  assert.equal(c1.value.clonedOk, true);
+  assert.equal(c1.value.pathFoo, 6);
+  assert.equal(c1.value.cryptoFoo, 8);
+
+  const c2 = await runner.exec(
+    "stdlib-2",
+    `
+      return {
+        bufProtoFoo: Buffer.prototype.foo === undefined,
+        bufCustomStatic: Buffer.customStatic === undefined,
+        bufInstanceFoo: Buffer.from("hi").foo === undefined,
+        urlProtoFoo: URL.prototype.foo === undefined,
+        uspProtoFoo: URLSearchParams.prototype.foo === undefined,
+        teProtoFoo: TextEncoder.prototype.foo === undefined,
+        tdProtoFoo: TextDecoder.prototype.foo === undefined,
+        pathFoo: path.foo === undefined,
+        pathPosixFoo: path.posix.foo === undefined,
+        cryptoFoo: crypto.foo === undefined,
+      };
+    `,
+  );
+  assert.equal(c2.ok, true, JSON.stringify(c2));
+  assert.deepEqual(c2.value, {
+    bufProtoFoo: true,
+    bufCustomStatic: true,
+    bufInstanceFoo: true,
+    urlProtoFoo: true,
+    uspProtoFoo: true,
+    teProtoFoo: true,
+    tdProtoFoo: true,
+    pathFoo: true,
+    pathPosixFoo: true,
+    cryptoFoo: true,
+  });
 });
 
 test("unawaited in-flight RPCs are drained before exec_result and errors propagate", async (t) => {

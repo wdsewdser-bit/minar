@@ -14,11 +14,12 @@ use harness_tools::files::atomic_write_bytes_cas;
 use harness_tools::{
     classify_node_output, classify_rustfmt_output, compute_blake3, detect_rust_edition,
     resolve_workspace_path, run_command_with_timeout, run_preflight_gate, safe_cli_path_arg,
-    BatchOptions, ChangeJournal, ChangeOperation, ChangePhase, CommandExecOutcome,
-    DefaultPreflightChecker, EditHunk, GrepOptions, PreflightChecker, PreflightDiagnostic,
-    PreflightStatus, ReadOptions, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
-    SystemSyntaxToolRunner, TierCheckResult, ToolGateway, ToolsError, TouchedFile,
-    UnavailableSyntaxToolRunner, WriteOptions,
+    glob_workspace_with_cancel, grep_workspace_with_cancel, read_file_with_cancel, BatchOptions,
+    CancelToken, ChangeJournal, ChangeOperation, ChangePhase, CommandExecOutcome,
+    DefaultPreflightChecker, EditHunk, GlobOptions, GrepOptions, PreflightChecker,
+    PreflightDiagnostic, PreflightStatus, ReadOptions, SyntaxPreflightChecker, SyntaxToolOutcome,
+    SyntaxToolRunner, SystemSyntaxToolRunner, TierCheckResult, ToolGateway, ToolsError,
+    TouchedFile, UnavailableSyntaxToolRunner, WriteOptions,
 };
 use harness_types::{HarnessFeatures, RejectionCode, RevertMode};
 use serde_json::json;
@@ -2354,6 +2355,57 @@ fn round4_stale_abort_emits_paired_abort_event_preserving_seq_continuity() {
             (idx_ev as u64) + 1,
             "event stream seq after followup write must stay contiguous"
         );
+    }
+}
+
+#[test]
+fn sync_file_tools_return_cancelled_early_when_token_already_cancelled() {
+    let fx = TestFixture::new();
+    fx.seed_file("src/a.rs", b"pub fn alpha() {}
+");
+    fx.seed_file("src/b.rs", b"pub fn beta() {}
+");
+
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
+    let token = CancelToken::new();
+    token.cancel();
+
+    let grep_err = grep_workspace_with_cancel(
+        &fx.workspace_root,
+        "alpha",
+        GrepOptions::default(),
+        Some(&token),
+    )
+    .expect_err("pre-cancelled grep must fail with Cancelled");
+    assert!(matches!(grep_err, ToolsError::Cancelled(_)), "{grep_err:?}");
+
+    let glob_err = glob_workspace_with_cancel(
+        &fx.workspace_root,
+        "**/*.rs",
+        GlobOptions::default(),
+        Some(&token),
+    )
+    .expect_err("pre-cancelled glob must fail with Cancelled");
+    assert!(matches!(glob_err, ToolsError::Cancelled(_)), "{glob_err:?}");
+
+    let read_err = read_file_with_cancel(
+        &fx.workspace_root,
+        "src/a.rs",
+        ReadOptions::default(),
+        Some(&token),
+    )
+    .expect_err("pre-cancelled read must fail with Cancelled");
+    assert!(matches!(read_err, ToolsError::Cancelled(_)), "{read_err:?}");
+
+    for (tool, args) in [
+        ("h.grep", json!({ "pattern": "alpha" })),
+        ("h.glob", json!({ "pattern": "**/*.rs" })),
+        ("h.read", json!({ "path": "src/a.rs" })),
+    ] {
+        let err = gw
+            .call_tool_with_cancel(tool, args, Some(token.clone()))
+            .expect_err("gateway call with cancelled token must fail");
+        assert!(matches!(err, ToolsError::Cancelled(_)), "{tool}: {err:?}");
     }
 }
 

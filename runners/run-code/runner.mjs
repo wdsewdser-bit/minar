@@ -1,6 +1,10 @@
 #!/usr/bin/env node
+import crypto from "node:crypto";
+import path from "node:path";
 import readline from "node:readline";
 import vm from "node:vm";
+
+const hostTextEncoder = new TextEncoder();
 
 const MAX_LOG_LINES = 500;
 const MAX_LOG_CHARS = 256 * 1024;
@@ -42,6 +46,10 @@ function deactivateCall(state, reasonCode, reasonMessage) {
   state.revoked = true;
 
   clearTimers(state);
+  if (state.cryptoObjs) state.cryptoObjs.clear();
+  if (state.urls) state.urls.clear();
+  if (state.urlSearchParams) state.urlSearchParams.clear();
+  if (state.textDecoders) state.textDecoders.clear();
 
   if (state.guestAbortCb) {
     const cb = state.guestAbortCb;
@@ -74,16 +82,45 @@ const SANDBOX_BOOTSTRAP = `"use strict";
 
   const _Error = Error;
   const _TypeError = TypeError;
+  const _RangeError = RangeError;
+  const _SyntaxError = SyntaxError;
+  const _ReferenceError = ReferenceError;
+  const _URIError = URIError;
+  const _EvalError = EvalError;
   const _Object = Object;
   const _Object_freeze = Object.freeze;
+  const _Object_keys = Object.keys;
+  const _Object_getPrototypeOf = Object.getPrototypeOf;
   const _Array = Array;
   const _Array_isArray = Array.isArray;
   const _JSON_parse = JSON.parse;
   const _JSON_stringify = JSON.stringify;
   const _Promise = Promise;
   const _Set = Set;
-  const _String = String;
+  const _Map = Map;
+  const _Date = Date;
+  const _RegExp = RegExp;
+  const _Symbol = Symbol;
+  const _ArrayBuffer = ArrayBuffer;
+  const _SharedArrayBuffer = typeof SharedArrayBuffer !== "undefined" ? SharedArrayBuffer : undefined;
+  const _DataView = DataView;
+  const _Uint8Array = Uint8Array;
+  const _Int8Array = Int8Array;
+  const _Uint8ClampedArray = Uint8ClampedArray;
+  const _Int16Array = Int16Array;
+  const _Uint16Array = Uint16Array;
+  const _Int32Array = Int32Array;
+  const _Uint32Array = Uint32Array;
+  const _Float32Array = Float32Array;
+  const _Float64Array = Float64Array;
+  const _BigInt64Array = typeof BigInt64Array !== "undefined" ? BigInt64Array : undefined;
+  const _BigUint64Array = typeof BigUint64Array !== "undefined" ? BigUint64Array : undefined;
+  const _Math_min = Math.min;
+  const _Math_max = Math.max;
+  const _Math_trunc = Math.trunc;
   const _Number = Number;
+  const _Number_isFinite = Number.isFinite;
+  const _String = String;
   const _Boolean = Boolean;
 
   const callId = bridge("callId");
@@ -455,8 +492,910 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     bridge("queueMicrotask", () => fn());
   }
 
+
+  function throwHostMappedError(info) {
+    const msg = info && info.message ? info.message : "host operation failed";
+    const name = info && info.name ? info.name : "Error";
+    let err;
+    if (name === "TypeError") err = new _TypeError(msg);
+    else if (name === "RangeError") err = new _RangeError(msg);
+    else if (name === "SyntaxError") err = new _SyntaxError(msg);
+    else if (name === "ReferenceError") err = new _ReferenceError(msg);
+    else if (name === "URIError") err = new _URIError(msg);
+    else {
+      err = new _Error(msg);
+      err.name = name;
+    }
+    if (info && info.code !== undefined) {
+      err.code = info.code;
+    }
+    throw err;
+  }
+
+  function unwrapBridgeJson(rawJson) {
+    const parsed = _JSON_parse(rawJson);
+    if (!parsed || !parsed.ok) {
+      throwHostMappedError(parsed);
+    }
+    return parsed;
+  }
+
+  const B64_CHARS = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  const B64_LOOKUP = new _Uint8Array(256);
+  B64_LOOKUP.fill(255);
+  for (let i = 0; i < B64_CHARS.length; i++) {
+    B64_LOOKUP[B64_CHARS.charCodeAt(i)] = i;
+  }
+
+  function bytesToBase64(u8) {
+    const len = u8.length;
+    if (len === 0) return "";
+    let out = "";
+    let i = 0;
+    for (; i + 2 < len; i += 3) {
+      const n = (u8[i] << 16) | (u8[i + 1] << 8) | u8[i + 2];
+      out +=
+        B64_CHARS[(n >>> 18) & 63] +
+        B64_CHARS[(n >>> 12) & 63] +
+        B64_CHARS[(n >>> 6) & 63] +
+        B64_CHARS[n & 63];
+    }
+    if (i < len) {
+      const rem = len - i;
+      if (rem === 1) {
+        const n = u8[i];
+        out += B64_CHARS[(n >>> 2) & 63] + B64_CHARS[(n << 4) & 63] + "==";
+      } else {
+        const n = (u8[i] << 8) | u8[i + 1];
+        out +=
+          B64_CHARS[(n >>> 10) & 63] +
+          B64_CHARS[(n >>> 4) & 63] +
+          B64_CHARS[(n << 2) & 63] +
+          "=";
+      }
+    }
+    return out;
+  }
+
+  function base64ToBytes(b64) {
+    const len = b64.length;
+    if (len === 0) return new _Uint8Array(0);
+    let pad = 0;
+    if (b64[len - 1] === "=") pad++;
+    if (len > 1 && b64[len - 2] === "=") pad++;
+    const outLen = ((len * 3) >> 2) - pad;
+    const out = new _Uint8Array(outLen);
+    let j = 0;
+    for (let i = 0; i < len; i += 4) {
+      const c0 = B64_LOOKUP[b64.charCodeAt(i)];
+      const c1 = B64_LOOKUP[b64.charCodeAt(i + 1)];
+      const c2 = B64_LOOKUP[b64.charCodeAt(i + 2)];
+      const c3 = B64_LOOKUP[b64.charCodeAt(i + 3)];
+      const n = (c0 << 18) | (c1 << 12) | ((c2 === 255 ? 0 : c2) << 6) | (c3 === 255 ? 0 : c3);
+      out[j++] = (n >>> 16) & 0xff;
+      if (j < outLen) out[j++] = (n >>> 8) & 0xff;
+      if (j < outLen) out[j++] = n & 0xff;
+    }
+    return out;
+  }
+
+  function viewToBytes(viewOrBuf) {
+    if (viewOrBuf instanceof _Uint8Array) {
+      return viewOrBuf;
+    }
+    if (_ArrayBuffer.isView(viewOrBuf)) {
+      return new _Uint8Array(viewOrBuf.buffer, viewOrBuf.byteOffset, viewOrBuf.byteLength);
+    }
+    if (viewOrBuf instanceof _ArrayBuffer || (_SharedArrayBuffer && viewOrBuf instanceof _SharedArrayBuffer)) {
+      return new _Uint8Array(viewOrBuf);
+    }
+    throw new _TypeError("Expected ArrayBuffer or ArrayBufferView");
+  }
+
+  class GuestBuffer extends _Uint8Array {
+    constructor(arg1, arg2, arg3) {
+      if (typeof arg1 === "string") {
+        const res = unwrapBridgeJson(bridge("bufFromString", arg1, arg2 === undefined ? "utf8" : _String(arg2)));
+        const u8 = base64ToBytes(res.b64);
+        super(u8.buffer, u8.byteOffset, u8.byteLength);
+      } else if (arguments.length === 0) {
+        super(0);
+      } else if (arguments.length === 1) {
+        super(arg1);
+      } else if (arguments.length === 2) {
+        super(arg1, arg2);
+      } else {
+        super(arg1, arg2, arg3);
+      }
+    }
+
+    static isBuffer(obj) {
+      return obj instanceof GuestBuffer;
+    }
+
+    static isEncoding(encoding) {
+      return typeof encoding === "string" && _Boolean(bridge("bufIsEncoding", encoding));
+    }
+
+    static byteLength(value, encoding) {
+      if (typeof value === "string") {
+        const res = unwrapBridgeJson(bridge("bufByteLength", value, encoding === undefined ? "utf8" : _String(encoding)));
+        return res.value;
+      }
+      if (_ArrayBuffer.isView(value) || value instanceof _ArrayBuffer || (_SharedArrayBuffer && value instanceof _SharedArrayBuffer)) {
+        return value.byteLength;
+      }
+      throw new _TypeError('The "string" argument must be of type string or an instance of Buffer or ArrayBuffer');
+    }
+
+    static from(value, encodingOrOffset, length) {
+      if (typeof value === "string") {
+        const enc = encodingOrOffset === undefined ? "utf8" : _String(encodingOrOffset);
+        const res = unwrapBridgeJson(bridge("bufFromString", value, enc));
+        const u8 = base64ToBytes(res.b64);
+        return new GuestBuffer(u8.buffer, u8.byteOffset, u8.byteLength);
+      }
+      if (value instanceof _ArrayBuffer || (_SharedArrayBuffer && value instanceof _SharedArrayBuffer)) {
+        if (length !== undefined) {
+          return new GuestBuffer(value, encodingOrOffset, length);
+        }
+        if (encodingOrOffset !== undefined) {
+          return new GuestBuffer(value, encodingOrOffset);
+        }
+        return new GuestBuffer(value);
+      }
+      if (_ArrayBuffer.isView(value)) {
+        const src = new _Uint8Array(value.buffer, value.byteOffset, value.byteLength);
+        const copy = new _Uint8Array(src.length);
+        copy.set(src);
+        return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
+      }
+      if (value && typeof value === "object" && value.type === "Buffer" && _Array_isArray(value.data)) {
+        const copy = new _Uint8Array(value.data);
+        return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
+      }
+      if (value !== null && typeof value === "object" && (typeof value.length === "number" || typeof value[_Symbol.iterator] === "function")) {
+        const copy = _Uint8Array.from(value);
+        return new GuestBuffer(copy.buffer, copy.byteOffset, copy.byteLength);
+      }
+      throw new _TypeError("The first argument must be of type string or an instance of Buffer, ArrayBuffer, or Array");
+    }
+
+    static alloc(size, fill, encoding) {
+      const n = _Number(size);
+      if (!_Number_isFinite(n) || n < 0) {
+        throw new _RangeError('The value of "size" is out of range');
+      }
+      const buf = new GuestBuffer(_Math_trunc(n));
+      if (fill !== undefined && buf.length > 0) {
+        buf.fill(fill, 0, buf.length, encoding);
+      }
+      return buf;
+    }
+
+    static allocUnsafe(size) {
+      return GuestBuffer.alloc(size);
+    }
+
+    static allocUnsafeSlow(size) {
+      return GuestBuffer.alloc(size);
+    }
+
+    static concat(list, totalLength) {
+      if (!_Array_isArray(list)) {
+        throw new _TypeError('The "list" argument must be an instance of Array');
+      }
+      if (list.length === 0) return GuestBuffer.alloc(0);
+      let len = 0;
+      const views = [];
+      for (let i = 0; i < list.length; i++) {
+        const item = list[i];
+        if (!(item instanceof _Uint8Array)) {
+          throw new _TypeError('The "list[' + i + ']" argument must be an instance of Buffer or Uint8Array');
+        }
+        views.push(item);
+        len += item.length;
+      }
+      if (totalLength !== undefined) {
+        len = _Math_max(0, _Math_trunc(_Number(totalLength)));
+      }
+      const out = GuestBuffer.alloc(len);
+      let offset = 0;
+      for (let i = 0; i < views.length && offset < len; i++) {
+        const item = views[i];
+        const copyLen = _Math_min(item.length, len - offset);
+        out.set(copyLen < item.length ? item.subarray(0, copyLen) : item, offset);
+        offset += copyLen;
+      }
+      return out;
+    }
+
+    static compare(buf1, buf2) {
+      if (!(buf1 instanceof _Uint8Array) || !(buf2 instanceof _Uint8Array)) {
+        throw new _TypeError('The "buf1", "buf2" arguments must be an instance of Buffer or Uint8Array');
+      }
+      const minLen = _Math_min(buf1.length, buf2.length);
+      for (let i = 0; i < minLen; i++) {
+        if (buf1[i] !== buf2[i]) return buf1[i] < buf2[i] ? -1 : 1;
+      }
+      return buf1.length === buf2.length ? 0 : buf1.length < buf2.length ? -1 : 1;
+    }
+
+    toString(encoding = "utf8", start = 0, end = this.length) {
+      const len = this.length;
+      let s = start === undefined ? 0 : _Math_trunc(_Number(start));
+      let e = end === undefined ? len : _Math_trunc(_Number(end));
+      if (s < 0) s = _Math_max(0, len + s);
+      if (e < 0) e = _Math_max(0, len + e);
+      s = _Math_min(s, len);
+      e = _Math_min(e, len);
+      if (s >= e) return "";
+      const b64 = bytesToBase64(this.subarray(s, e));
+      const res = unwrapBridgeJson(bridge("bufToString", b64, encoding === undefined ? "utf8" : _String(encoding)));
+      return res.value;
+    }
+
+    write(str, offset, length, encoding) {
+      if (typeof str !== "string") {
+        throw new _TypeError("Argument must be a string");
+      }
+      let off = 0;
+      let maxLen = this.length;
+      let enc = "utf8";
+      if (typeof offset === "string") {
+        enc = offset;
+      } else if (offset !== undefined) {
+        off = _Math_trunc(_Number(offset));
+        if (typeof length === "string") {
+          enc = length;
+          maxLen = this.length - off;
+        } else if (length !== undefined) {
+          maxLen = _Math_trunc(_Number(length));
+          if (encoding !== undefined) enc = _String(encoding);
+        } else {
+          maxLen = this.length - off;
+        }
+      }
+      if (off < 0 || off > this.length) {
+        throw new _RangeError("Attempt to write outside buffer bounds");
+      }
+      const avail = _Math_max(0, _Math_min(maxLen, this.length - off));
+      if (avail === 0) return 0;
+      const res = unwrapBridgeJson(bridge("bufFromString", str, enc));
+      const src = base64ToBytes(res.b64);
+      const n = _Math_min(avail, src.length);
+      this.set(n < src.length ? src.subarray(0, n) : src, off);
+      return n;
+    }
+
+    toJSON() {
+      return { type: "Buffer", data: _Array.from(this) };
+    }
+
+    slice(start, end) {
+      return this.subarray(start, end);
+    }
+
+    equals(other) {
+      if (!(other instanceof _Uint8Array)) {
+        throw new _TypeError('The "otherBuffer" argument must be an instance of Buffer or Uint8Array');
+      }
+      if (this.length !== other.length) return false;
+      for (let i = 0; i < this.length; i++) {
+        if (this[i] !== other[i]) return false;
+      }
+      return true;
+    }
+
+    compare(target, targetStart = 0, targetEnd = target?.length, sourceStart = 0, sourceEnd = this.length) {
+      if (!(target instanceof _Uint8Array)) {
+        throw new _TypeError('The "target" argument must be an instance of Buffer or Uint8Array');
+      }
+      const a = this.subarray(sourceStart, sourceEnd);
+      const b = target.subarray(targetStart, targetEnd);
+      return GuestBuffer.compare(a, b);
+    }
+
+    copy(target, targetStart = 0, sourceStart = 0, sourceEnd = this.length) {
+      if (!(target instanceof _Uint8Array)) {
+        throw new _TypeError('The "target" argument must be an instance of Buffer or Uint8Array');
+      }
+      const sStart = _Math_max(0, _Math_trunc(_Number(sourceStart)));
+      const sEnd = _Math_min(this.length, _Math_trunc(_Number(sourceEnd)));
+      const tStart = _Math_max(0, _Math_trunc(_Number(targetStart)));
+      if (sStart >= sEnd || tStart >= target.length) return 0;
+      const n = _Math_min(sEnd - sStart, target.length - tStart);
+      target.set(this.subarray(sStart, sStart + n), tStart);
+      return n;
+    }
+
+    fill(value, offset = 0, end = this.length, encoding = "utf8") {
+      if (typeof offset === "string") {
+        encoding = offset;
+        offset = 0;
+        end = this.length;
+      } else if (typeof end === "string") {
+        encoding = end;
+        end = this.length;
+      }
+      const start = _Math_max(0, _Math_trunc(_Number(offset)));
+      const stop = _Math_min(this.length, _Math_trunc(_Number(end)));
+      if (start >= stop) return this;
+      if (typeof value === "number") {
+        super.fill(value & 0xff, start, stop);
+        return this;
+      }
+      let pattern;
+      if (typeof value === "string") {
+        pattern = GuestBuffer.from(value, encoding);
+      } else if (value instanceof _Uint8Array) {
+        pattern = value;
+      } else {
+        super.fill(_Number(value) & 0xff, start, stop);
+        return this;
+      }
+      if (pattern.length === 0) {
+        super.fill(0, start, stop);
+        return this;
+      }
+      if (pattern.length === 1) {
+        super.fill(pattern[0], start, stop);
+        return this;
+      }
+      for (let i = start; i < stop; i++) {
+        this[i] = pattern[(i - start) % pattern.length];
+      }
+      return this;
+    }
+
+    indexOf(value, byteOffset = 0, encoding = "utf8") {
+      if (typeof byteOffset === "string") {
+        encoding = byteOffset;
+        byteOffset = 0;
+      }
+      let start = _Math_trunc(_Number(byteOffset));
+      if (start < 0) start = _Math_max(0, this.length + start);
+      if (typeof value === "number") {
+        return super.indexOf(value & 0xff, start);
+      }
+      const needle = typeof value === "string" ? GuestBuffer.from(value, encoding) : viewToBytes(value);
+      if (needle.length === 0) return start <= this.length ? start : this.length;
+      outer: for (let i = start; i <= this.length - needle.length; i++) {
+        for (let j = 0; j < needle.length; j++) {
+          if (this[i + j] !== needle[j]) continue outer;
+        }
+        return i;
+      }
+      return -1;
+    }
+
+    includes(value, byteOffset = 0, encoding = "utf8") {
+      return this.indexOf(value, byteOffset, encoding) !== -1;
+    }
+
+    _dv() {
+      return new _DataView(this.buffer, this.byteOffset, this.byteLength);
+    }
+    readUInt8(offset = 0) { return this._dv().getUint8(offset); }
+    readUint8(offset = 0) { return this._dv().getUint8(offset); }
+    readInt8(offset = 0) { return this._dv().getInt8(offset); }
+    readUInt16BE(offset = 0) { return this._dv().getUint16(offset, false); }
+    readUint16BE(offset = 0) { return this._dv().getUint16(offset, false); }
+    readUInt16LE(offset = 0) { return this._dv().getUint16(offset, true); }
+    readUint16LE(offset = 0) { return this._dv().getUint16(offset, true); }
+    readInt16BE(offset = 0) { return this._dv().getInt16(offset, false); }
+    readInt16LE(offset = 0) { return this._dv().getInt16(offset, true); }
+    readUInt32BE(offset = 0) { return this._dv().getUint32(offset, false); }
+    readUint32BE(offset = 0) { return this._dv().getUint32(offset, false); }
+    readUInt32LE(offset = 0) { return this._dv().getUint32(offset, true); }
+    readUint32LE(offset = 0) { return this._dv().getUint32(offset, true); }
+    readInt32BE(offset = 0) { return this._dv().getInt32(offset, false); }
+    readInt32LE(offset = 0) { return this._dv().getInt32(offset, true); }
+    readFloatBE(offset = 0) { return this._dv().getFloat32(offset, false); }
+    readFloatLE(offset = 0) { return this._dv().getFloat32(offset, true); }
+    readDoubleBE(offset = 0) { return this._dv().getFloat64(offset, false); }
+    readDoubleLE(offset = 0) { return this._dv().getFloat64(offset, true); }
+    readBigUInt64BE(offset = 0) { return this._dv().getBigUint64(offset, false); }
+    readBigUint64BE(offset = 0) { return this._dv().getBigUint64(offset, false); }
+    readBigUInt64LE(offset = 0) { return this._dv().getBigUint64(offset, true); }
+    readBigUint64LE(offset = 0) { return this._dv().getBigUint64(offset, true); }
+    readBigInt64BE(offset = 0) { return this._dv().getBigInt64(offset, false); }
+    readBigInt64LE(offset = 0) { return this._dv().getBigInt64(offset, true); }
+    writeUInt8(value, offset = 0) { this._dv().setUint8(offset, value); return offset + 1; }
+    writeUint8(value, offset = 0) { this._dv().setUint8(offset, value); return offset + 1; }
+    writeInt8(value, offset = 0) { this._dv().setInt8(offset, value); return offset + 1; }
+    writeUInt16BE(value, offset = 0) { this._dv().setUint16(offset, value, false); return offset + 2; }
+    writeUint16BE(value, offset = 0) { this._dv().setUint16(offset, value, false); return offset + 2; }
+    writeUInt16LE(value, offset = 0) { this._dv().setUint16(offset, value, true); return offset + 2; }
+    writeUint16LE(value, offset = 0) { this._dv().setUint16(offset, value, true); return offset + 2; }
+    writeInt16BE(value, offset = 0) { this._dv().setInt16(offset, value, false); return offset + 2; }
+    writeInt16LE(value, offset = 0) { this._dv().setInt16(offset, value, true); return offset + 2; }
+    writeUInt32BE(value, offset = 0) { this._dv().setUint32(offset, value, false); return offset + 4; }
+    writeUint32BE(value, offset = 0) { this._dv().setUint32(offset, value, false); return offset + 4; }
+    writeUInt32LE(value, offset = 0) { this._dv().setUint32(offset, value, true); return offset + 4; }
+    writeUint32LE(value, offset = 0) { this._dv().setUint32(offset, value, true); return offset + 4; }
+    writeInt32BE(value, offset = 0) { this._dv().setInt32(offset, value, false); return offset + 4; }
+    writeInt32LE(value, offset = 0) { this._dv().setInt32(offset, value, true); return offset + 4; }
+    writeFloatBE(value, offset = 0) { this._dv().setFloat32(offset, value, false); return offset + 4; }
+    writeFloatLE(value, offset = 0) { this._dv().setFloat32(offset, value, true); return offset + 4; }
+    writeDoubleBE(value, offset = 0) { this._dv().setFloat64(offset, value, false); return offset + 8; }
+    writeDoubleLE(value, offset = 0) { this._dv().setFloat64(offset, value, true); return offset + 8; }
+    writeBigUInt64BE(value, offset = 0) { this._dv().setBigUint64(offset, value, false); return offset + 8; }
+    writeBigUint64BE(value, offset = 0) { this._dv().setBigUint64(offset, value, false); return offset + 8; }
+    writeBigUInt64LE(value, offset = 0) { this._dv().setBigUint64(offset, value, true); return offset + 8; }
+    writeBigUint64LE(value, offset = 0) { this._dv().setBigUint64(offset, value, true); return offset + 8; }
+    writeBigInt64BE(value, offset = 0) { this._dv().setBigInt64(offset, value, false); return offset + 8; }
+    writeBigInt64LE(value, offset = 0) { this._dv().setBigInt64(offset, value, true); return offset + 8; }
+  }
+
+  function makePathNamespace(ns, info) {
+    function call(method, args) {
+      const res = unwrapBridgeJson(bridge("pathCall", ns, method, _JSON_stringify(args)));
+      return res.value;
+    }
+    const obj = {
+      sep: info.sep,
+      delimiter: info.delimiter,
+      basename: function basename(p, suffix) { return call("basename", suffix === undefined ? [p] : [p, suffix]); },
+      dirname: function dirname(p) { return call("dirname", [p]); },
+      extname: function extname(p) { return call("extname", [p]); },
+      format: function format(pathObj) { return call("format", [pathObj]); },
+      isAbsolute: function isAbsolute(p) { return call("isAbsolute", [p]); },
+      join: function join(...paths) { return call("join", paths); },
+      normalize: function normalize(p) { return call("normalize", [p]); },
+      parse: function parse(p) { return call("parse", [p]); },
+      relative: function relative(from, to) { return call("relative", [from, to]); },
+      resolve: function resolve(...paths) { return call("resolve", paths); },
+      toNamespacedPath: function toNamespacedPath(p) { return call("toNamespacedPath", [p]); },
+    };
+    if (info.hasMatchesGlob) {
+      obj.matchesGlob = function matchesGlob(p, pattern) { return call("matchesGlob", [p, pattern]); };
+    }
+    return obj;
+  }
+
+  const pathMeta = _JSON_parse(bridge("pathInfo"));
+  const guestPathPosix = makePathNamespace("posix", pathMeta.posix);
+  const guestPathWin32 = makePathNamespace("win32", pathMeta.win32);
+  guestPathPosix.posix = guestPathPosix;
+  guestPathPosix.win32 = guestPathWin32;
+  guestPathWin32.posix = guestPathPosix;
+  guestPathWin32.win32 = guestPathWin32;
+  const guestPath = makePathNamespace("default", pathMeta);
+  guestPath.posix = guestPathPosix;
+  guestPath.win32 = guestPathWin32;
+
+  const USP_INTERNAL = _Symbol("uspInternal");
+  class GuestURLSearchParams {
+    constructor(init, internalToken) {
+      if (init === USP_INTERNAL) {
+        this._id = internalToken;
+        return;
+      }
+      let kind = "empty";
+      let payload = null;
+      if (init !== undefined) {
+        if (init instanceof GuestURLSearchParams) {
+          kind = "string";
+          payload = init.toString();
+        } else if (typeof init === "string") {
+          kind = "string";
+          payload = init;
+        } else if (_Array_isArray(init) || (init && typeof init === "object" && typeof init[_Symbol.iterator] === "function")) {
+          kind = "entries";
+          payload = _Array.from(init, (pair) => {
+            if (!_Array_isArray(pair) && (!pair || typeof pair[_Symbol.iterator] !== "function")) {
+              throw new _TypeError("Failed to construct 'URLSearchParams': Each pair must be iterable");
+            }
+            const arr = _Array.from(pair);
+            if (arr.length !== 2) {
+              throw new _TypeError("Failed to construct 'URLSearchParams': Each pair must have 2 elements");
+            }
+            return [_String(arr[0]), _String(arr[1])];
+          });
+        } else if (init && typeof init === "object") {
+          kind = "record";
+          const rec = {};
+          const keys = _Object_keys(init);
+          for (let i = 0; i < keys.length; i++) {
+            rec[keys[i]] = _String(init[keys[i]]);
+          }
+          payload = rec;
+        } else {
+          kind = "string";
+          payload = _String(init);
+        }
+      }
+      const res = unwrapBridgeJson(bridge("uspNew", kind, payload === null ? "" : _JSON_stringify(payload)));
+      this._id = res.id;
+    }
+
+    get size() {
+      return unwrapBridgeJson(bridge("uspOp", this._id, "__size__", "[]")).value;
+    }
+    append(name, value) {
+      unwrapBridgeJson(bridge("uspOp", this._id, "append", _JSON_stringify([_String(name), _String(value)])));
+    }
+    delete(name, value) {
+      const args = value === undefined ? [_String(name)] : [_String(name), _String(value)];
+      unwrapBridgeJson(bridge("uspOp", this._id, "delete", _JSON_stringify(args)));
+    }
+    get(name) {
+      return unwrapBridgeJson(bridge("uspOp", this._id, "get", _JSON_stringify([_String(name)]))).value;
+    }
+    getAll(name) {
+      return unwrapBridgeJson(bridge("uspOp", this._id, "getAll", _JSON_stringify([_String(name)]))).value;
+    }
+    has(name, value) {
+      const args = value === undefined ? [_String(name)] : [_String(name), _String(value)];
+      return unwrapBridgeJson(bridge("uspOp", this._id, "has", _JSON_stringify(args))).value;
+    }
+    set(name, value) {
+      unwrapBridgeJson(bridge("uspOp", this._id, "set", _JSON_stringify([_String(name), _String(value)])));
+    }
+    sort() {
+      unwrapBridgeJson(bridge("uspOp", this._id, "sort", "[]"));
+    }
+    toString() {
+      return unwrapBridgeJson(bridge("uspOp", this._id, "toString", "[]")).value;
+    }
+    *entries() {
+      const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
+      for (let i = 0; i < list.length; i++) {
+        yield [list[i][0], list[i][1]];
+      }
+    }
+    *keys() {
+      const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
+      for (let i = 0; i < list.length; i++) {
+        yield list[i][0];
+      }
+    }
+    *values() {
+      const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
+      for (let i = 0; i < list.length; i++) {
+        yield list[i][1];
+      }
+    }
+    forEach(callback, thisArg) {
+      if (typeof callback !== "function") {
+        throw new _TypeError("callback must be a function");
+      }
+      const list = unwrapBridgeJson(bridge("uspOp", this._id, "__entries__", "[]")).value;
+      for (let i = 0; i < list.length; i++) {
+        callback.call(thisArg, list[i][1], list[i][0], this);
+      }
+    }
+    [_Symbol.iterator]() {
+      return this.entries();
+    }
+  }
+
+  class GuestURL {
+    constructor(input, base) {
+      if (input === USP_INTERNAL) {
+        this._id = base.urlId;
+        this._searchParams = new GuestURLSearchParams(USP_INTERNAL, base.uspId);
+        return;
+      }
+      const hasBase = base !== undefined;
+      const res = unwrapBridgeJson(bridge("urlNew", _String(input), hasBase, hasBase ? _String(base) : ""));
+      this._id = res.urlId;
+      this._searchParams = new GuestURLSearchParams(USP_INTERNAL, res.uspId);
+    }
+
+    static canParse(input, base) {
+      const hasBase = base !== undefined;
+      return _Boolean(bridge("urlCanParse", _String(input), hasBase, hasBase ? _String(base) : ""));
+    }
+
+    static parse(input, base) {
+      const hasBase = base !== undefined;
+      const res = unwrapBridgeJson(bridge("urlParse", _String(input), hasBase, hasBase ? _String(base) : ""));
+      if (!res.found) return null;
+      return new GuestURL(USP_INTERNAL, res);
+    }
+
+    get href() { return unwrapBridgeJson(bridge("urlProp", this._id, "href", false, "")).value; }
+    set href(v) { unwrapBridgeJson(bridge("urlProp", this._id, "href", true, _String(v))); }
+    get origin() { return unwrapBridgeJson(bridge("urlProp", this._id, "origin", false, "")).value; }
+    get protocol() { return unwrapBridgeJson(bridge("urlProp", this._id, "protocol", false, "")).value; }
+    set protocol(v) { unwrapBridgeJson(bridge("urlProp", this._id, "protocol", true, _String(v))); }
+    get username() { return unwrapBridgeJson(bridge("urlProp", this._id, "username", false, "")).value; }
+    set username(v) { unwrapBridgeJson(bridge("urlProp", this._id, "username", true, _String(v))); }
+    get password() { return unwrapBridgeJson(bridge("urlProp", this._id, "password", false, "")).value; }
+    set password(v) { unwrapBridgeJson(bridge("urlProp", this._id, "password", true, _String(v))); }
+    get host() { return unwrapBridgeJson(bridge("urlProp", this._id, "host", false, "")).value; }
+    set host(v) { unwrapBridgeJson(bridge("urlProp", this._id, "host", true, _String(v))); }
+    get hostname() { return unwrapBridgeJson(bridge("urlProp", this._id, "hostname", false, "")).value; }
+    set hostname(v) { unwrapBridgeJson(bridge("urlProp", this._id, "hostname", true, _String(v))); }
+    get port() { return unwrapBridgeJson(bridge("urlProp", this._id, "port", false, "")).value; }
+    set port(v) { unwrapBridgeJson(bridge("urlProp", this._id, "port", true, _String(v))); }
+    get pathname() { return unwrapBridgeJson(bridge("urlProp", this._id, "pathname", false, "")).value; }
+    set pathname(v) { unwrapBridgeJson(bridge("urlProp", this._id, "pathname", true, _String(v))); }
+    get search() { return unwrapBridgeJson(bridge("urlProp", this._id, "search", false, "")).value; }
+    set search(v) { unwrapBridgeJson(bridge("urlProp", this._id, "search", true, _String(v))); }
+    get hash() { return unwrapBridgeJson(bridge("urlProp", this._id, "hash", false, "")).value; }
+    set hash(v) { unwrapBridgeJson(bridge("urlProp", this._id, "hash", true, _String(v))); }
+    get searchParams() { return this._searchParams; }
+    toString() { return this.href; }
+    toJSON() { return this.href; }
+  }
+
+  class GuestTextEncoder {
+    get encoding() {
+      return "utf-8";
+    }
+    encode(input = "") {
+      const b64 = bridge("textEncode", _String(input));
+      return base64ToBytes(b64);
+    }
+    encodeInto(source, destination) {
+      if (!(destination instanceof _Uint8Array)) {
+        throw new _TypeError('The "destination" argument must be an instance of Uint8Array');
+      }
+      const res = _JSON_parse(bridge("textEncodeInto", _String(source), destination.length));
+      const bytes = base64ToBytes(res.b64);
+      destination.set(bytes, 0);
+      return { read: res.read, written: res.written };
+    }
+  }
+
+  class GuestTextDecoder {
+    constructor(label = "utf-8", options = {}) {
+      const opts = options && typeof options === "object"
+        ? { fatal: _Boolean(options.fatal), ignoreBOM: _Boolean(options.ignoreBOM) }
+        : {};
+      const res = unwrapBridgeJson(bridge("textDecoderNew", _String(label), _JSON_stringify(opts)));
+      this._id = res.id;
+      this._encoding = res.encoding;
+      this._fatal = res.fatal;
+      this._ignoreBOM = res.ignoreBOM;
+    }
+    get encoding() { return this._encoding; }
+    get fatal() { return this._fatal; }
+    get ignoreBOM() { return this._ignoreBOM; }
+    decode(input, options) {
+      let b64 = "";
+      if (input !== undefined) {
+        b64 = bytesToBase64(viewToBytes(input));
+      }
+      const stream = _Boolean(options && typeof options === "object" && options.stream);
+      const res = unwrapBridgeJson(bridge("textDecoderDecode", this._id, b64, stream));
+      return res.value;
+    }
+  }
+
+  function guestAtob(data) {
+    if (arguments.length === 0) {
+      throw new _TypeError("Failed to execute 'atob': 1 argument required, but only 0 present.");
+    }
+    return unwrapBridgeJson(bridge("atob", _String(data))).value;
+  }
+
+  function guestBtoa(data) {
+    if (arguments.length === 0) {
+      throw new _TypeError("Failed to execute 'btoa': 1 argument required, but only 0 present.");
+    }
+    return unwrapBridgeJson(bridge("btoa", _String(data))).value;
+  }
+
+  function guestStructuredClone(value) {
+    const seen = new _Map();
+    function clone(val) {
+      if (val === null || val === undefined) return val;
+      const t = typeof val;
+      if (t === "boolean" || t === "number" || t === "string" || t === "bigint") {
+        return val;
+      }
+      if (t === "function" || t === "symbol") {
+        const err = new _Error("Value could not be cloned");
+        err.name = "DataCloneError";
+        throw err;
+      }
+      if (seen.has(val)) return seen.get(val);
+      if (val instanceof _Date) {
+        const d = new _Date(val.getTime());
+        seen.set(val, d);
+        return d;
+      }
+      if (val instanceof _RegExp) {
+        const r = new _RegExp(val.source, val.flags);
+        seen.set(val, r);
+        return r;
+      }
+      if (val instanceof _Error) {
+        let e;
+        if (val instanceof _TypeError) e = new _TypeError(val.message);
+        else if (val instanceof _RangeError) e = new _RangeError(val.message);
+        else if (val instanceof _SyntaxError) e = new _SyntaxError(val.message);
+        else if (val instanceof _ReferenceError) e = new _ReferenceError(val.message);
+        else if (val instanceof _URIError) e = new _URIError(val.message);
+        else if (val instanceof _EvalError) e = new _EvalError(val.message);
+        else e = new _Error(val.message);
+        e.name = val.name;
+        seen.set(val, e);
+        return e;
+      }
+      if (val instanceof _ArrayBuffer) {
+        const ab = val.slice(0);
+        seen.set(val, ab);
+        return ab;
+      }
+      if (val instanceof GuestBuffer) {
+        const copy = GuestBuffer.from(val);
+        seen.set(val, copy);
+        return copy;
+      }
+      if (_ArrayBuffer.isView(val)) {
+        const ab = val.buffer.slice(val.byteOffset, val.byteOffset + val.byteLength);
+        let view;
+        if (val instanceof _DataView) view = new _DataView(ab);
+        else if (val instanceof _Uint8Array) view = new _Uint8Array(ab);
+        else if (val instanceof _Int8Array) view = new _Int8Array(ab);
+        else if (val instanceof _Uint8ClampedArray) view = new _Uint8ClampedArray(ab);
+        else if (val instanceof _Int16Array) view = new _Int16Array(ab);
+        else if (val instanceof _Uint16Array) view = new _Uint16Array(ab);
+        else if (val instanceof _Int32Array) view = new _Int32Array(ab);
+        else if (val instanceof _Uint32Array) view = new _Uint32Array(ab);
+        else if (val instanceof _Float32Array) view = new _Float32Array(ab);
+        else if (val instanceof _Float64Array) view = new _Float64Array(ab);
+        else if (_BigInt64Array && val instanceof _BigInt64Array) view = new _BigInt64Array(ab);
+        else if (_BigUint64Array && val instanceof _BigUint64Array) view = new _BigUint64Array(ab);
+        else view = new _Uint8Array(ab);
+        seen.set(val, view);
+        return view;
+      }
+      if (val instanceof _Map) {
+        const m = new _Map();
+        seen.set(val, m);
+        val.forEach((v, k) => m.set(clone(k), clone(v)));
+        return m;
+      }
+      if (val instanceof _Set) {
+        const s = new _Set();
+        seen.set(val, s);
+        val.forEach((v) => s.add(clone(v)));
+        return s;
+      }
+      if (_Array_isArray(val)) {
+        const arr = new _Array(val.length);
+        seen.set(val, arr);
+        for (let i = 0; i < val.length; i++) {
+          if (i in val) arr[i] = clone(val[i]);
+        }
+        return arr;
+      }
+      const proto = _Object_getPrototypeOf(val);
+      if (proto !== _Object.prototype && proto !== null) {
+        const err = new _Error("Value could not be cloned");
+        err.name = "DataCloneError";
+        throw err;
+      }
+      const out = proto === null ? _Object.create(null) : {};
+      seen.set(val, out);
+      const keys = _Object_keys(val);
+      for (let i = 0; i < keys.length; i++) {
+        out[keys[i]] = clone(val[keys[i]]);
+      }
+      return out;
+    }
+    return clone(value);
+  }
+
+  class GuestHash {
+    constructor(id) {
+      this._id = id;
+    }
+    update(data, inputEncoding) {
+      let isB64 = false;
+      let payload;
+      if (typeof data === "string") {
+        payload = data;
+      } else if (_ArrayBuffer.isView(data) || data instanceof _ArrayBuffer || (_SharedArrayBuffer && data instanceof _SharedArrayBuffer)) {
+        isB64 = true;
+        payload = bytesToBase64(viewToBytes(data));
+      } else {
+        throw new _TypeError('The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView');
+      }
+      unwrapBridgeJson(bridge("cryptoOp", "update", this._id, payload, _JSON_stringify({ isB64, enc: inputEncoding })));
+      return this;
+    }
+    digest(encoding) {
+      const res = unwrapBridgeJson(bridge("cryptoOp", "digest", this._id, encoding === undefined ? undefined : _String(encoding)));
+      if (res.isB64) {
+        const u8 = base64ToBytes(res.value);
+        return new GuestBuffer(u8.buffer, u8.byteOffset, u8.byteLength);
+      }
+      return res.value;
+    }
+    copy() {
+      const res = unwrapBridgeJson(bridge("cryptoOp", "copy", this._id));
+      return new GuestHash(res.id);
+    }
+  }
+
+  class GuestHmac {
+    constructor(id) {
+      this._id = id;
+    }
+    update(data, inputEncoding) {
+      let isB64 = false;
+      let payload;
+      if (typeof data === "string") {
+        payload = data;
+      } else if (_ArrayBuffer.isView(data) || data instanceof _ArrayBuffer || (_SharedArrayBuffer && data instanceof _SharedArrayBuffer)) {
+        isB64 = true;
+        payload = bytesToBase64(viewToBytes(data));
+      } else {
+        throw new _TypeError('The "data" argument must be of type string or an instance of Buffer, TypedArray, or DataView');
+      }
+      unwrapBridgeJson(bridge("cryptoOp", "update", this._id, payload, _JSON_stringify({ isB64, enc: inputEncoding })));
+      return this;
+    }
+    digest(encoding) {
+      const res = unwrapBridgeJson(bridge("cryptoOp", "digest", this._id, encoding === undefined ? undefined : _String(encoding)));
+      if (res.isB64) {
+        const u8 = base64ToBytes(res.value);
+        return new GuestBuffer(u8.buffer, u8.byteOffset, u8.byteLength);
+      }
+      return res.value;
+    }
+  }
+
+  const guestCrypto = {
+    createHash: function createHash(algorithm) {
+      const res = unwrapBridgeJson(bridge("cryptoOp", "createHash", _String(algorithm)));
+      return new GuestHash(res.id);
+    },
+    createHmac: function createHmac(algorithm, key) {
+      let isB64 = false;
+      let keyVal;
+      if (typeof key === "string") {
+        keyVal = key;
+      } else if (_ArrayBuffer.isView(key) || key instanceof _ArrayBuffer || (_SharedArrayBuffer && key instanceof _SharedArrayBuffer)) {
+        isB64 = true;
+        keyVal = bytesToBase64(viewToBytes(key));
+      } else {
+        throw new _TypeError('The "key" argument must be of type string or an instance of Buffer, TypedArray, or DataView');
+      }
+      const res = unwrapBridgeJson(bridge("cryptoOp", "createHmac", _String(algorithm), keyVal, isB64));
+      return new GuestHmac(res.id);
+    },
+    randomUUID: function randomUUID() {
+      return unwrapBridgeJson(bridge("cryptoOp", "randomUUID")).value;
+    },
+    randomBytes: function randomBytes(size) {
+      const res = unwrapBridgeJson(bridge("cryptoOp", "randomBytes", _Number(size)));
+      const u8 = base64ToBytes(res.b64);
+      return new GuestBuffer(u8.buffer, u8.byteOffset, u8.byteLength);
+    },
+    randomInt: function randomInt(min, max) {
+      const hasMax = max !== undefined;
+      return unwrapBridgeJson(bridge("cryptoOp", "randomInt", _Number(min), hasMax, hasMax ? _Number(max) : 0)).value;
+    },
+    timingSafeEqual: function timingSafeEqual(a, b) {
+      const b64A = bytesToBase64(viewToBytes(a));
+      const b64B = bytesToBase64(viewToBytes(b));
+      return unwrapBridgeJson(bridge("cryptoOp", "timingSafeEqual", b64A, b64B)).value;
+    },
+    getHashes: function getHashes() {
+      return unwrapBridgeJson(bridge("cryptoOp", "getHashes")).value;
+    },
+  };
+
   globalThis.AbortSignal = GuestAbortSignal;
   globalThis.AbortController = GuestAbortController;
+  globalThis.Buffer = GuestBuffer;
+  globalThis.path = guestPath;
+  globalThis.crypto = guestCrypto;
+  globalThis.URL = GuestURL;
+  globalThis.URLSearchParams = GuestURLSearchParams;
+  globalThis.TextEncoder = GuestTextEncoder;
+  globalThis.TextDecoder = GuestTextDecoder;
+  globalThis.structuredClone = guestStructuredClone;
+  globalThis.atob = guestAtob;
+  globalThis.btoa = guestBtoa;
   globalThis.console = capturedConsole;
   globalThis.h = h;
   globalThis.setTimeout = wrappedSetTimeout;
@@ -469,8 +1408,21 @@ const SANDBOX_BOOTSTRAP = `"use strict";
 })();
 `;
 
+const SANDBOX_BOOTSTRAP_SCRIPT = new vm.Script(SANDBOX_BOOTSTRAP, {
+  filename: "run_code_bootstrap.mjs",
+});
+
+function serializeHostError(err) {
+  return JSON.stringify({
+    ok: false,
+    name: err?.name || "Error",
+    code: err?.code,
+    message: err?.message || String(err),
+  });
+}
+
 function buildSandbox(state) {
-  function hostBridge(op, a, b, c) {
+  function hostBridge(op, a, b, c, d) {
     switch (op) {
       case "callId":
         return state.callId;
@@ -641,6 +1593,259 @@ function buildSandbox(state) {
         return true;
       }
 
+      case "pathInfo":
+        return JSON.stringify({
+          sep: path.sep,
+          delimiter: path.delimiter,
+          hasMatchesGlob: typeof path.matchesGlob === "function",
+          posix: {
+            sep: path.posix.sep,
+            delimiter: path.posix.delimiter,
+            hasMatchesGlob: typeof path.posix.matchesGlob === "function",
+          },
+          win32: {
+            sep: path.win32.sep,
+            delimiter: path.win32.delimiter,
+            hasMatchesGlob: typeof path.win32.matchesGlob === "function",
+          },
+        });
+
+      case "pathCall": {
+        try {
+          const target = a === "posix" ? path.posix : a === "win32" ? path.win32 : path;
+          const args = JSON.parse(c || "[]");
+          const value = target[b](...args);
+          return JSON.stringify({ ok: true, value });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "bufFromString": {
+        try {
+          const b64 = Buffer.from(a, b).toString("base64");
+          return JSON.stringify({ ok: true, b64 });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "bufToString": {
+        try {
+          const value = Buffer.from(a, "base64").toString(b);
+          return JSON.stringify({ ok: true, value });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "bufByteLength": {
+        try {
+          const value = Buffer.byteLength(a, b);
+          return JSON.stringify({ ok: true, value });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "bufIsEncoding":
+        return Buffer.isEncoding(a);
+
+      case "atob": {
+        try {
+          return JSON.stringify({ ok: true, value: atob(a) });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "btoa": {
+        try {
+          return JSON.stringify({ ok: true, value: btoa(a) });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "textEncode":
+        return Buffer.from(String(a), "utf8").toString("base64");
+
+      case "textEncodeInto": {
+        const buf = new Uint8Array(Math.max(0, Number(b) || 0));
+        const res = hostTextEncoder.encodeInto(String(a), buf);
+        return JSON.stringify({
+          read: res.read,
+          written: res.written,
+          b64: Buffer.from(buf.subarray(0, res.written)).toString("base64"),
+        });
+      }
+
+      case "textDecoderNew": {
+        try {
+          const dec = new TextDecoder(a, JSON.parse(b || "{}"));
+          const id = ++state.handleSeq;
+          state.textDecoders.set(id, dec);
+          return JSON.stringify({
+            ok: true,
+            id,
+            encoding: dec.encoding,
+            fatal: dec.fatal,
+            ignoreBOM: dec.ignoreBOM,
+          });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "textDecoderDecode": {
+        try {
+          const dec = state.textDecoders.get(a);
+          if (!dec) throw new TypeError("Invalid TextDecoder handle");
+          const bytes = b ? Buffer.from(b, "base64") : new Uint8Array(0);
+          const value = dec.decode(bytes, c ? { stream: true } : undefined);
+          return JSON.stringify({ ok: true, value });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "urlNew": {
+        try {
+          const u = b ? new URL(a, c) : new URL(a);
+          const urlId = ++state.handleSeq;
+          const uspId = ++state.handleSeq;
+          state.urls.set(urlId, u);
+          state.urlSearchParams.set(uspId, u.searchParams);
+          return JSON.stringify({ ok: true, urlId, uspId });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "urlCanParse":
+        return b ? URL.canParse(a, c) : URL.canParse(a);
+
+      case "urlParse": {
+        try {
+          const u = b ? URL.parse(a, c) : URL.parse(a);
+          if (!u) return JSON.stringify({ ok: true, found: false });
+          const urlId = ++state.handleSeq;
+          const uspId = ++state.handleSeq;
+          state.urls.set(urlId, u);
+          state.urlSearchParams.set(uspId, u.searchParams);
+          return JSON.stringify({ ok: true, found: true, urlId, uspId });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "urlProp": {
+        try {
+          const u = state.urls.get(a);
+          if (!u) throw new TypeError("Invalid URL handle");
+          if (c) {
+            u[b] = d;
+            return JSON.stringify({ ok: true });
+          }
+          return JSON.stringify({ ok: true, value: u[b] });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "uspNew": {
+        try {
+          let usp;
+          if (a === "empty") usp = new URLSearchParams();
+          else if (a === "string") usp = new URLSearchParams(JSON.parse(b));
+          else if (a === "entries") usp = new URLSearchParams(JSON.parse(b));
+          else if (a === "record") usp = new URLSearchParams(JSON.parse(b));
+          else usp = new URLSearchParams();
+          const id = ++state.handleSeq;
+          state.urlSearchParams.set(id, usp);
+          return JSON.stringify({ ok: true, id });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "uspOp": {
+        try {
+          const usp = state.urlSearchParams.get(a);
+          if (!usp) throw new TypeError("Invalid URLSearchParams handle");
+          if (b === "__size__") return JSON.stringify({ ok: true, value: usp.size });
+          if (b === "__entries__") return JSON.stringify({ ok: true, value: Array.from(usp.entries()) });
+          const args = JSON.parse(c || "[]");
+          const value = usp[b](...args);
+          return JSON.stringify({ ok: true, value });
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
+      case "cryptoOp": {
+        try {
+          if (a === "createHash") {
+            const hObj = crypto.createHash(b);
+            const id = ++state.handleSeq;
+            state.cryptoObjs.set(id, hObj);
+            return JSON.stringify({ ok: true, id });
+          }
+          if (a === "createHmac") {
+            const key = d ? Buffer.from(c, "base64") : c;
+            const hObj = crypto.createHmac(b, key);
+            const id = ++state.handleSeq;
+            state.cryptoObjs.set(id, hObj);
+            return JSON.stringify({ ok: true, id });
+          }
+          if (a === "update") {
+            const hObj = state.cryptoObjs.get(b);
+            if (!hObj) throw new TypeError("Invalid crypto Hash/Hmac handle");
+            const opts = JSON.parse(d || "{}");
+            const data = opts.isB64 ? Buffer.from(c, "base64") : c;
+            if (opts.enc !== undefined) hObj.update(data, opts.enc);
+            else hObj.update(data);
+            return JSON.stringify({ ok: true });
+          }
+          if (a === "digest") {
+            const hObj = state.cryptoObjs.get(b);
+            if (!hObj) throw new TypeError("Invalid crypto Hash/Hmac handle");
+            if (c !== undefined) {
+              return JSON.stringify({ ok: true, isB64: false, value: hObj.digest(c) });
+            }
+            return JSON.stringify({ ok: true, isB64: true, value: hObj.digest().toString("base64") });
+          }
+          if (a === "copy") {
+            const hObj = state.cryptoObjs.get(b);
+            if (!hObj) throw new TypeError("Invalid crypto Hash handle");
+            const copied = hObj.copy();
+            const id = ++state.handleSeq;
+            state.cryptoObjs.set(id, copied);
+            return JSON.stringify({ ok: true, id });
+          }
+          if (a === "randomUUID") {
+            return JSON.stringify({ ok: true, value: crypto.randomUUID() });
+          }
+          if (a === "randomBytes") {
+            return JSON.stringify({ ok: true, b64: crypto.randomBytes(b).toString("base64") });
+          }
+          if (a === "randomInt") {
+            const value = c ? crypto.randomInt(b, d) : crypto.randomInt(b);
+            return JSON.stringify({ ok: true, value });
+          }
+          if (a === "timingSafeEqual") {
+            const value = crypto.timingSafeEqual(Buffer.from(b, "base64"), Buffer.from(c, "base64"));
+            return JSON.stringify({ ok: true, value });
+          }
+          if (a === "getHashes") {
+            return JSON.stringify({ ok: true, value: crypto.getHashes() });
+          }
+          throw new TypeError("Unknown crypto operation: " + String(a));
+        } catch (err) {
+          return serializeHostError(err);
+        }
+      }
+
       default:
         return undefined;
     }
@@ -659,7 +1864,7 @@ function buildSandbox(state) {
     enumerable: false,
     writable: true,
   });
-  vm.runInContext(SANDBOX_BOOTSTRAP, context);
+  SANDBOX_BOOTSTRAP_SCRIPT.runInContext(context);
   return context;
 }
 
@@ -749,6 +1954,11 @@ function handleExec(msg) {
     logs: [],
     logChars: 0,
     timerSeq: 0,
+    handleSeq: 0,
+    cryptoObjs: new Map(),
+    urls: new Map(),
+    urlSearchParams: new Map(),
+    textDecoders: new Map(),
     timers: new Map(),
     pendingRpc: new Map(),
     guestAbortCb: null,

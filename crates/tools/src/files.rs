@@ -14,7 +14,33 @@ use serde_json::json;
 use similar::TextDiff;
 
 use crate::journal::ChangeOperation;
-use crate::ToolsError;
+use crate::{CancelToken, ToolsError};
+
+fn check_cancelled(cancel: Option<&CancelToken>, context: &str) -> Result<(), ToolsError> {
+    if cancel.is_some_and(CancelToken::is_cancelled) {
+        return Err(ToolsError::Cancelled(format!("CANCELLED: {context}")));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+thread_local! {
+    static TEST_CANCEL_HOOK: std::cell::RefCell<Option<Box<dyn FnMut(&str)>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+#[cfg(test)]
+fn fire_test_cancel_hook(stage: &str) {
+    TEST_CANCEL_HOOK.with(|slot| {
+        if let Some(cb) = slot.borrow_mut().as_mut() {
+            cb(stage);
+        }
+    });
+}
+
+#[cfg(not(test))]
+#[inline]
+fn fire_test_cancel_hook(_stage: &str) {}
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -394,11 +420,23 @@ pub fn read_file(
     user_path: &str,
     opts: ReadOptions,
 ) -> Result<ReadResult, ToolsError> {
+    read_file_with_cancel(workspace_root, user_path, opts, None)
+}
+
+/// 可取消的文件读取版本 / Cancellable variant of read_file.
+pub fn read_file_with_cancel(
+    workspace_root: &Path,
+    user_path: &str,
+    opts: ReadOptions,
+    cancel: Option<&CancelToken>,
+) -> Result<ReadResult, ToolsError> {
+    check_cancelled(cancel, "read cancelled before execution")?;
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     if !wp.abs.exists() {
         return Err(ToolsError::NotFound { path: wp.display });
     }
     let raw = fs::read(&wp.abs)?;
+    check_cancelled(cancel, "read cancelled after reading file")?;
     let (blake3, rev_short) = compute_blake3(&raw);
     let text = String::from_utf8(raw.clone()).map_err(|_| {
         ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display))
@@ -425,6 +463,9 @@ pub fn read_file(
     if opts.outline_only {
         let mut outline = Vec::new();
         for (idx, line) in lines.iter().enumerate() {
+            if idx & 0xff == 0 {
+                check_cancelled(cancel, "read outline cancelled")?;
+            }
             let trimmed = line.trim();
             if is_outline_symbol(trimmed) {
                 outline.push(OutlineEntry {
@@ -469,9 +510,10 @@ pub fn read_file(
 
     let start_line = opts.start.unwrap_or(1).min(total_lines);
     let end_line = opts.end.unwrap_or(total_lines).min(total_lines).max(start_line);
+    check_cancelled(cancel, "read cancelled before slicing lines")?;
     let slice = &lines[(start_line - 1)..end_line];
     let content = slice.concat();
-    let numbered_content = format_numbered_slice(&lines, start_line, end_line);
+    let numbered_content = format_numbered_slice_with_cancel(&lines, start_line, end_line, cancel)?;
 
     Ok(ReadResult {
         path: wp.display,
@@ -581,6 +623,17 @@ pub fn glob_workspace(
     pattern: &str,
     opts: GlobOptions,
 ) -> Result<GlobResult, ToolsError> {
+    glob_workspace_with_cancel(workspace_root, pattern, opts, None)
+}
+
+/// 可取消的工作区 glob 搜索 / Cancellable variant of glob_workspace.
+pub fn glob_workspace_with_cancel(
+    workspace_root: &Path,
+    pattern: &str,
+    opts: GlobOptions,
+    cancel: Option<&CancelToken>,
+) -> Result<GlobResult, ToolsError> {
+    check_cancelled(cancel, "glob cancelled before execution")?;
     let glob_pat = parse_glob_pattern(pattern)?;
     let max_files = opts.max_files.unwrap_or(500).max(1);
     let search_base = match &opts.path {
@@ -594,12 +647,16 @@ pub fn glob_workspace(
     }
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
-    collect_files(&root_canon, &search_base.abs, &mut files)?;
+    collect_files_with_cancel(&root_canon, &search_base.abs, &mut files, cancel)?;
+    check_cancelled(cancel, "glob cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut matched = Vec::new();
     let mut truncated = false;
-    for (rel_display, _) in files {
+    for (idx, (rel_display, _)) in files.into_iter().enumerate() {
+        if idx & 0x3f == 0 {
+            check_cancelled(cancel, "glob cancelled during pattern match")?;
+        }
         if glob_matches(&glob_pat, &rel_display) {
             if matched.len() >= max_files {
                 truncated = true;
@@ -622,6 +679,17 @@ pub fn grep_workspace(
     pattern: &str,
     opts: GrepOptions,
 ) -> Result<GrepResult, ToolsError> {
+    grep_workspace_with_cancel(workspace_root, pattern, opts, None)
+}
+
+/// 可取消的工作区正则搜索 / Cancellable variant of grep_workspace.
+pub fn grep_workspace_with_cancel(
+    workspace_root: &Path,
+    pattern: &str,
+    opts: GrepOptions,
+    cancel: Option<&CancelToken>,
+) -> Result<GrepResult, ToolsError> {
+    check_cancelled(cancel, "grep cancelled before execution")?;
     if pattern.is_empty() {
         return Err(ToolsError::InvalidArgument(
             "grep pattern must be non-empty".to_owned(),
@@ -645,13 +713,16 @@ pub fn grep_workspace(
 
     let root_canon = strip_verbatim_prefix(&fs::canonicalize(workspace_root)?);
     let mut files = Vec::new();
-    collect_files(&root_canon, &search_base.abs, &mut files)?;
+    collect_files_with_cancel(&root_canon, &search_base.abs, &mut files, cancel)?;
+    check_cancelled(cancel, "grep cancelled after directory walk")?;
     files.sort_by(|a, b| a.0.cmp(&b.0));
 
     let mut matches = Vec::new();
     let mut truncated = false;
 
     for (rel_display, abs_path) in files {
+        fire_test_cancel_hook("grep_file");
+        check_cancelled(cancel, "grep cancelled during file scan")?;
         if let Some(ref g) = glob_pat {
             if !glob_matches(g, &rel_display) {
                 continue;
@@ -679,6 +750,9 @@ pub fn grep_workspace(
             .collect();
 
         for (idx, line_text) in lines.iter().enumerate() {
+            if idx & 0x3f == 0 {
+                check_cancelled(cancel, "grep cancelled during line scan")?;
+            }
             if regex.is_match(line_text) {
                 if matches.len() >= max_matches {
                     truncated = true;
@@ -725,11 +799,13 @@ pub fn grep_workspace(
     })
 }
 
-fn collect_files(
+fn collect_files_with_cancel(
     root_canon: &Path,
     dir_or_file: &Path,
     out: &mut Vec<(String, PathBuf)>,
+    cancel: Option<&CancelToken>,
 ) -> Result<(), ToolsError> {
+    check_cancelled(cancel, "workspace walk cancelled")?;
     let Ok(meta) = fs::symlink_metadata(dir_or_file) else {
         return Ok(());
     };
@@ -755,6 +831,7 @@ fn collect_files(
 
     // 使用 ignore crate 遍历目录与 .gitignore 过滤，绝不跟随软链/Windows reparse point，并做 canonicalize 域校验。
     // Walk directories via ignore crate (.gitignore honored, follow_links=false + reparse check + canonicalize check).
+    let cancel_filter = cancel.cloned();
     let mut builder = WalkBuilder::new(&clean_canon);
     builder
         .follow_links(false)
@@ -765,7 +842,10 @@ fn collect_files(
         .git_exclude(true)
         .ignore(true)
         .parents(true)
-        .filter_entry(|entry| {
+        .filter_entry(move |entry| {
+            if cancel_filter.as_ref().is_some_and(CancelToken::is_cancelled) {
+                return false;
+            }
             if entry.depth() == 0 {
                 return true;
             }
@@ -789,6 +869,8 @@ fn collect_files(
         });
 
     for entry_res in builder.build() {
+        fire_test_cancel_hook("walk_entry");
+        check_cancelled(cancel, "workspace walk cancelled")?;
         let Ok(entry) = entry_res else {
             continue;
         };
@@ -1301,16 +1383,30 @@ fn strip_line_ending(line: &str) -> &str {
     line.strip_suffix('\r').unwrap_or(line)
 }
 
-fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String {
+fn format_numbered_slice_with_cancel(
+    lines: &[&str],
+    start_1: usize,
+    end_1: usize,
+    cancel: Option<&CancelToken>,
+) -> Result<String, ToolsError> {
     if lines.is_empty() || start_1 > end_1 || start_1 > lines.len() {
-        return String::new();
+        return Ok(String::new());
     }
     let s = start_1.max(1);
     let e = end_1.min(lines.len());
-    (s..=e)
-        .map(|ln| format!("{}: {}", ln, strip_line_ending(lines[ln - 1])))
-        .collect::<Vec<_>>()
-        .join("\n")
+    let mut out = Vec::with_capacity(e - s + 1);
+    for ln in s..=e {
+        if (ln - s) & 0xff == 0 {
+            check_cancelled(cancel, "read slice formatting cancelled")?;
+        }
+        out.push(format!("{}: {}", ln, strip_line_ending(lines[ln - 1])));
+    }
+    Ok(out.join("\n"))
+}
+
+fn format_numbered_slice(lines: &[&str], start_1: usize, end_1: usize) -> String {
+    format_numbered_slice_with_cancel(lines, start_1, end_1, None)
+        .expect("uncancellable slice formatting cannot be cancelled")
 }
 
 // --- 精确 Glob 路径过滤（正则已交由线性时间 regex crate 执行）---
@@ -1458,4 +1554,120 @@ fn wildcard_match(pat: &[u8], text: &[u8]) -> bool {
     }
 
     dp[0][0]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicUsize, Ordering as AtomicOrdering};
+    use std::sync::Arc;
+    use tempfile::TempDir;
+
+    struct HookReset;
+    impl Drop for HookReset {
+        fn drop(&mut self) {
+            TEST_CANCEL_HOOK.with(|slot| {
+                *slot.borrow_mut() = None;
+            });
+        }
+    }
+
+    #[test]
+    fn glob_aborts_early_when_cancelled_mid_walk() {
+        let tmp = TempDir::new().expect("tempdir");
+        for i in 0..30 {
+            let p = tmp.path().join(format!("dir_{i:02}/f_{i:02}.rs"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"fn sample() {}\n").unwrap();
+        }
+
+        let token = CancelToken::new();
+        let tok_clone = token.clone();
+        let visited = Arc::new(AtomicUsize::new(0));
+        let visited_clone = Arc::clone(&visited);
+        TEST_CANCEL_HOOK.with(|slot| {
+            *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "walk_entry" && visited_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
+                    tok_clone.cancel();
+                }
+            }));
+        });
+        let _reset = HookReset;
+
+        let err = glob_workspace_with_cancel(
+            tmp.path(),
+            "**/*.rs",
+            GlobOptions::default(),
+            Some(&token),
+        )
+        .expect_err("mid-walk cancellation must abort glob");
+        assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
+        assert!(
+            visited.load(AtomicOrdering::SeqCst) < 15,
+            "walk should stop early after cancellation, visited={}",
+            visited.load(AtomicOrdering::SeqCst)
+        );
+    }
+
+    #[test]
+    fn grep_aborts_early_when_cancelled_mid_walk_and_mid_scan() {
+        let tmp = TempDir::new().expect("tempdir");
+        for i in 0..30 {
+            let p = tmp.path().join(format!("pkg/f_{i:02}.rs"));
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(p, b"needle line\n").unwrap();
+        }
+
+        // Case A: cancelled mid-directory-walk
+        {
+            let token = CancelToken::new();
+            let tok_clone = token.clone();
+            let walk_hits = Arc::new(AtomicUsize::new(0));
+            let walk_clone = Arc::clone(&walk_hits);
+            TEST_CANCEL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |stage| {
+                    if stage == "walk_entry" && walk_clone.fetch_add(1, AtomicOrdering::SeqCst) == 3 {
+                        tok_clone.cancel();
+                    }
+                }));
+            });
+            let _reset = HookReset;
+
+            let err = grep_workspace_with_cancel(
+                tmp.path(),
+                "needle",
+                GrepOptions::default(),
+                Some(&token),
+            )
+            .expect_err("mid-walk cancellation must abort grep");
+            assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
+            assert!(walk_hits.load(AtomicOrdering::SeqCst) < 15);
+        }
+
+        // Case B: walk finishes, then cancelled mid-file-scan
+        {
+            let token = CancelToken::new();
+            let tok_clone = token.clone();
+            let scanned = Arc::new(AtomicUsize::new(0));
+            let scanned_clone = Arc::clone(&scanned);
+            TEST_CANCEL_HOOK.with(|slot| {
+                *slot.borrow_mut() = Some(Box::new(move |stage| {
+                    if stage == "grep_file" && scanned_clone.fetch_add(1, AtomicOrdering::SeqCst) == 2 {
+                        tok_clone.cancel();
+                    }
+                }));
+            });
+            let _reset = HookReset;
+
+            let err = grep_workspace_with_cancel(
+                tmp.path(),
+                "needle",
+                GrepOptions::default(),
+                Some(&token),
+            )
+            .expect_err("mid-scan cancellation must abort grep");
+            assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
+            assert_eq!(scanned.load(AtomicOrdering::SeqCst), 3);
+        }
+    }
 }
