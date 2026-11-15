@@ -1,38 +1,45 @@
-//! Anthropic Messages API Adapter（W07）。
-//! Anthropic Messages API adapter (W07).
+//! Anthropic Messages API native adapter (SPEC 3.2, W07).
 //!
-//! 功能 / Features:
-//! - 最多 4 个 `cache_control` 断点注入与超限截断（tools / system / messages）；
-//! - `clear_thinking_20251015` 与历史 `Block::Reasoning` 按开关剥离或保留；
-//! - SSE 流解码为规范 `ModelEvent`（TextDelta / ReasoningDelta / ToolCall / Usage / Finished）；
-//! - Usage 规范化（in / cache_read / cache_write / out）并填充 `quota_bucket_id`。
+//! 支持特性 / Supported features:
+//! - 官方 Adaptive Thinking（`thinking: {type: adaptive}` + `output_config.effort`）与 Budgeted 兼容，拒绝不支持档位（A1）
+//! - 回合与工具循环思维保留，优先使用服务端 `clear_thinking_20251015` 保持缓存前缀（A2）
+//! - 完整捕获 `signature_delta` 与 `redacted_thinking`，通过 `NativeItemCaptured` 原样重放，严禁伪造无签名 thinking（A3）
+//! - 存在 `context_management` 时自动注入并去重 `context-management-2025-06-27` Beta 头（A4）
+//! - `cache_control` 断点绝不落在 `thinking`/`redacted_thinking` 上（A5），且仅落在稳定层与倒数第二条用户消息后（A6），总数 <= 4
+//! - 流式提前 EOF 检测、`quota_bucket_id` 与 5m/1h 缓存写分项保留、真实 Base64 图像解析（S2/U1/U3/O1/SEC1/SEC2）
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
+use std::fmt;
 use std::sync::Arc;
 
 use harness_types::{
-    Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId,
-    RequestCapabilities, Role, ThinkingLevel, TokenUsage, WireRequest,
+    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError,
+    QuotaBucketId, RequestCapabilities, Role, ThinkingLevel, TokenUsage, WireRequest,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capabilities::DEFAULT_NATIVE_CACHE_TTL_SECS;
+use crate::capabilities::{
+    AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig, ProviderThinkingMode,
+    DEFAULT_NATIVE_CACHE_TTL_SECS,
+};
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream, HttpRequestSpec, HttpTransport,
-    ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
+    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket,
-    BoxFuture, ModelStream, NormalizedUsage, RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
+    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
+    PreparedBucketStore, RequestProvider,
 };
 
-/// Anthropic Messages 单次请求硬性允许的最大 `cache_control` 断点数 / Max `cache_control` breakpoints allowed by Anthropic.
+/// Anthropic 允许的最大 `cache_control` 断点数 / Maximum Anthropic `cache_control` breakpoints.
 pub const MAX_ANTHROPIC_CACHE_BREAKPOINTS: usize = 4;
+/// `context_management` 所需 Beta 请求头值 / Required `anthropic-beta` header for `context_management`.
+pub const ANTHROPIC_CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27";
 
-/// 默认思考预算配置 / Default thinking token budgets per `ThinkingLevel`.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+/// 传统显式预算模式下各思考档位映射 / Legacy token budgets per thinking level.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ThinkingBudgetConfig {
     pub low: u64,
     pub medium: u64,
@@ -52,7 +59,7 @@ impl Default for ThinkingBudgetConfig {
 }
 
 impl ThinkingBudgetConfig {
-    fn budget_for(&self, level: ThinkingLevel) -> Option<u64> {
+    pub fn for_level(&self, level: ThinkingLevel) -> Option<u64> {
         match level {
             ThinkingLevel::Off => None,
             ThinkingLevel::Low => Some(self.low),
@@ -63,28 +70,42 @@ impl ThinkingBudgetConfig {
     }
 }
 
-/// Anthropic Messages Adapter 配置 / Configuration for `AnthropicProvider`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Anthropic 原生 Messages 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration for `AnthropicProvider` (custom `Debug` redacts `api_key`, SEC1).
+#[derive(Clone)]
 pub struct AnthropicConfig {
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub anthropic_version: String,
-    #[serde(default)]
     pub beta_headers: Vec<String>,
-    /// 每通道缓存有效期（秒，默认 300，可配置）/ Per-channel cache TTL in seconds (default 300, configurable).
     pub cache_ttl_secs: u64,
-    /// 是否剥离历史已封口消息中的 `Block::Reasoning`（对应 `enable_rationale` 开关）。
-    /// Whether to strip historical `Block::Reasoning` from completed messages.
     pub strip_historical_thinking: bool,
-    /// 在剥离历史思考时是否同时注入 Anthropic `clear_thinking_20251015` 服务端编辑策略。
-    /// Whether to emit `context_management.edits` (`clear_thinking_20251015`) when stripping thinking.
     pub emit_clear_thinking_edit: bool,
-    /// 注入的 `cache_control` 断点上限（固定夹紧到 <= 4）/ Max breakpoints to inject (clamped to <= 4).
     pub max_cache_breakpoints: usize,
     pub default_quota_bucket_id: QuotaBucketId,
     pub thinking_budgets: ThinkingBudgetConfig,
     pub retry_policy: RetryPolicy,
+    pub http_timeouts: HttpTimeoutConfig,
+}
+
+impl fmt::Debug for AnthropicConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self.api_key.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("AnthropicConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_key)
+            .field("anthropic_version", &self.anthropic_version)
+            .field("beta_headers", &self.beta_headers)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("strip_historical_thinking", &self.strip_historical_thinking)
+            .field("emit_clear_thinking_edit", &self.emit_clear_thinking_edit)
+            .field("max_cache_breakpoints", &self.max_cache_breakpoints)
+            .field("default_quota_bucket_id", &self.default_quota_bucket_id)
+            .field("thinking_budgets", &self.thinking_budgets)
+            .field("retry_policy", &self.retry_policy)
+            .field("http_timeouts", &self.http_timeouts)
+            .finish()
+    }
 }
 
 impl Default for AnthropicConfig {
@@ -101,55 +122,125 @@ impl Default for AnthropicConfig {
             default_quota_bucket_id: QuotaBucketId::new("anthropic:api"),
             thinking_budgets: ThinkingBudgetConfig::default(),
             retry_policy: RetryPolicy::default(),
+            http_timeouts: HttpTimeoutConfig::default(),
         }
     }
 }
 
-/// Anthropic Messages 原生 API Adapter / Anthropic Messages native API adapter.
-#[derive(Clone)]
+/// Anthropic 原生 Messages API 适配器 / Anthropic native Messages API provider.
 pub struct AnthropicProvider {
     config: AnthropicConfig,
     transport: Arc<dyn HttpTransport>,
+    image_resolver: Option<Arc<dyn ImageResolver>>,
+    capabilities_table: CapabilityTable,
+    buckets: PreparedBucketStore,
 }
 
 impl AnthropicProvider {
-    /// 使用默认 `ReqwestTransport`（rustls）构建 / Construct with default `ReqwestTransport` (rustls).
     pub fn new(config: AnthropicConfig) -> Self {
+        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
+        Self::with_transport(config, transport)
+    }
+
+    pub fn with_transport(config: AnthropicConfig, transport: Arc<dyn HttpTransport>) -> Self {
+        let mut ttl = ChannelTtlConfig::default();
+        ttl.anthropic_cache_ttl_secs = config.cache_ttl_secs;
         Self {
             config,
-            transport: Arc::new(ReqwestTransport::new()),
+            transport,
+            image_resolver: None,
+            capabilities_table: CapabilityTable::new(ttl),
+            buckets: PreparedBucketStore::default(),
         }
     }
 
-    /// 使用自定义 `HttpTransport` 构建（便于测试注入 Mock）/ Construct with custom `HttpTransport`.
-    pub fn with_transport(config: AnthropicConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        Self { config, transport }
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
     }
 
-    /// 返回当前配置只读引用 / Borrow provider configuration.
+    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
+        self.capabilities_table = table;
+        self
+    }
+
     pub fn config(&self) -> &AnthropicConfig {
         &self.config
     }
 
-    /// 构造带自定义选项的线格式载荷（纯函数，便于测试直接校验断点与 thinking 开关）。
-    /// Build wire payload with explicit config (pure helper for deterministic testing).
     pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_anthropic_payload(req, &self.config)
+        build_anthropic_payload_with_options(
+            req,
+            &self.config,
+            &self.capabilities_table,
+            self.image_resolver.as_deref(),
+        )
+    }
+
+    /// 生成含自动去重 `anthropic-beta` 头的请求头列表（A4）/ Build HTTP headers with auto-injected beta (A4).
+    pub fn build_headers(&self, payload: &Value) -> Result<Vec<(String, String)>, ProviderError> {
+        let api_key = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .ok_or_else(|| ProviderError::AuthRequired {
+                message: "Anthropic api_key is not configured".to_owned(),
+            })?;
+
+        let mut headers = vec![
+            ("content-type".to_owned(), "application/json".to_owned()),
+            ("x-api-key".to_owned(), api_key.to_owned()),
+            (
+                "anthropic-version".to_owned(),
+                self.config.anthropic_version.clone(),
+            ),
+        ];
+
+        let mut betas = Vec::new();
+        let mut seen = HashSet::new();
+        for raw in &self.config.beta_headers {
+            for part in raw.split(',') {
+                let trimmed = part.trim();
+                if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                    betas.push(trimmed.to_owned());
+                }
+            }
+        }
+        if payload.get("context_management").is_some()
+            && seen.insert(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned())
+        {
+            betas.push(ANTHROPIC_CONTEXT_MANAGEMENT_BETA.to_owned());
+        }
+        if !betas.is_empty() {
+            headers.push(("anthropic-beta".to_owned(), betas.join(",")));
+        }
+
+        Ok(headers)
     }
 }
 
 impl RequestProvider for AnthropicProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        // Opus / Fable 切思考能力未验证，按 false 处理；cache_ttl_secs 取每通道配置。
-        // Opus/Fable thinking switch is unverified -> false; cache_ttl_secs is per-channel configurable.
-        RequestCapabilities::native_api(self.config.cache_ttl_secs)
+        let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
+        caps.lossless_thinking_switch = false;
+        caps
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = build_anthropic_payload(&request, &self.config)?;
+        let payload = self.build_payload(&request)?;
+        let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
+        let bucket = resolve_quota_bucket(
+            &request.provider_id,
+            &request.model_id,
+            Some(&request.quota_bucket_id),
+            Some(&self.config.default_quota_bucket_id),
+        );
+        self.buckets.insert(&request_key, &wire_hash, bucket);
         Ok(WireRequest {
-            request_key: build_request_key(&request),
+            request_key,
             provider_id: request.provider_id,
             model_id: request.model_id,
             wire_hash,
@@ -162,546 +253,523 @@ impl RequestProvider for AnthropicProvider {
         request: WireRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let config = self.config.clone();
         let transport = Arc::clone(&self.transport);
-        let quota_bucket_id = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            None,
-            Some(&config.default_quota_bucket_id),
-        );
+        let retry_policy = self.config.retry_policy.clone();
+        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let url = format!("{}/v1/messages", self.config.base_url.trim_end_matches('/'));
+        let headers_res = self.build_headers(&request.payload);
+        let bucket = self
+            .buckets
+            .lookup(&request.request_key, &request.wire_hash)
+            .unwrap_or_else(|| {
+                resolve_quota_bucket(
+                    &request.provider_id,
+                    &request.model_id,
+                    None,
+                    Some(&self.config.default_quota_bucket_id),
+                )
+            });
+        let body = request.payload;
+
         Box::pin(async move {
-            let url = format!("{}/v1/messages", config.base_url.trim_end_matches('/'));
-            let mut headers = vec![
-                ("anthropic-version".to_owned(), config.anthropic_version.clone()),
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("accept".to_owned(), "text/event-stream".to_owned()),
-            ];
-            if let Some(ref key) = config.api_key {
-                if !key.trim().is_empty() {
-                    headers.push(("x-api-key".to_owned(), key.clone()));
-                }
-            }
-            if !config.beta_headers.is_empty() {
-                headers.push(("anthropic-beta".to_owned(), config.beta_headers.join(",")));
-            }
+            let headers = headers_res?;
             let spec = HttpRequestSpec {
                 url,
                 headers,
-                body: request.payload,
+                body,
             };
-            let resp = post_sse_with_retry(&transport, spec, &config.retry_policy, cancel.clone()).await?;
-            let decoder = AnthropicStreamDecoder::new(quota_bucket_id);
-            Ok(sse_bytes_to_model_stream(resp.stream, decoder, cancel))
+            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
+            let decoder = AnthropicStreamDecoder::new(bucket);
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(
+                resp.stream,
+                decoder,
+                cancel,
+                idle_timeout,
+            ))
         })
     }
 }
 
-/// 按配置构造 Anthropic Messages 请求体：含 4 断点注入/截断与 `clear_thinking`/历史 thinking 处理。
-/// Build Anthropic Messages wire JSON: 4-breakpoint injection/truncation + clear_thinking/history toggle.
+/// 无图像解析器时的便捷构建函数（主要供无图像单元测试调用）。
+/// Convenience payload builder without image resolver.
 pub fn build_anthropic_payload(
     req: &PreparedRequest,
     config: &AnthropicConfig,
 ) -> Result<Value, ProviderError> {
+    let mut ttl = ChannelTtlConfig::default();
+    ttl.anthropic_cache_ttl_secs = config.cache_ttl_secs;
+    let table = CapabilityTable::new(ttl);
+    build_anthropic_payload_with_options(req, config, &table, None)
+}
+
+pub fn build_anthropic_payload_with_options(
+    req: &PreparedRequest,
+    config: &AnthropicConfig,
+    table: &CapabilityTable,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Value, ProviderError> {
+    let mut payload = Map::new();
+    payload.insert("model".to_owned(), json!(req.model_id));
+    payload.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
+    payload.insert("stream".to_owned(), json!(true));
+
+    // A1: 按模型能力映射 thinking / output_config，拒绝不支持档位。
+    apply_anthropic_thinking_config(&mut payload, req, config, table)?;
+
+    // A2: 优先使用服务端 clear_thinking_20251015（不破坏客户端缓存前缀）；仅在关闭该 Edit 时才做历史回合客户端剥离。
+    let use_server_clear_thinking =
+        config.strip_historical_thinking && config.emit_clear_thinking_edit && req.thinking != ThinkingLevel::Off;
+    if use_server_clear_thinking {
+        payload.insert(
+            "context_management".to_owned(),
+            json!({
+                "edits": [{
+                    "type": "clear_thinking_20251015",
+                    "keep": {
+                        "type": "thinking_turns",
+                        "value": 1
+                    }
+                }]
+            }),
+        );
+    }
+    let strip_client_before_active =
+        config.strip_historical_thinking && !use_server_clear_thinking;
+
+    // 系统提示 / 交接底座层 / System & handoff layers.
     let mut system_blocks: Vec<Value> = req
         .system_layers
         .iter()
-        .filter(|s| !s.trim().is_empty())
-        .map(|layer| {
-            json!({
-                "type": "text",
-                "text": layer,
-            })
-        })
+        .filter(|s| !s.is_empty())
+        .map(|s| json!({ "type": "text", "text": s }))
         .collect();
 
-    let tools: Vec<Value> = extract_tool_definitions(&req.tools_schema)
+    // 工具定义 / Tool definitions.
+    let mut tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
-                "name": t.name,
-                "description": t.description,
-                "input_schema": t.parameters,
+                "name": tool.name,
+                "description": tool.description,
+                "input_schema": tool.parameters,
             })
         })
         .collect();
 
-    // 转换并合并连续同角色消息（Role::Tool 归入 user 的 tool_result），同时按开关剥离或保留历史 thinking。
-    // Convert messages, merge consecutive same-role turns (Role::Tool -> user), and apply thinking toggle.
-    let mut wire_messages: Vec<WireAnthropicMessage> = Vec::new();
-    for msg in &req.messages {
-        if msg.role == Role::System {
-            for b in &msg.blocks {
-                if let Block::Text { text } = b {
-                    if !text.trim().is_empty() {
-                        system_blocks.push(json!({ "type": "text", "text": text }));
+    // 消息转换：追踪真实用户消息对应的 wire 消息下标，以便 A6 将最后断点落在倒数第二条用户消息之后。
+    let active_turn_start = active_turn_start_index(&req.messages);
+    let (mut wire_messages, real_user_wire_indices) =
+        convert_anthropic_messages(&req.messages, active_turn_start, strip_client_before_active, image_resolver)?;
+
+    // A5 + A6: 在稳定层边界注入 cache_control（<= 4 个断点，绝不落在 thinking 块，最后一个断点在倒数第二条用户消息之后）。
+    inject_anthropic_cache_breakpoints(
+        &mut tools_arr,
+        &mut system_blocks,
+        &mut wire_messages,
+        &real_user_wire_indices,
+        config.max_cache_breakpoints,
+    );
+
+    if !system_blocks.is_empty() {
+        payload.insert("system".to_owned(), Value::Array(system_blocks));
+    }
+    if !tools_arr.is_empty() {
+        payload.insert("tools".to_owned(), Value::Array(tools_arr));
+    }
+    payload.insert("messages".to_owned(), Value::Array(wire_messages));
+
+    Ok(Value::Object(payload))
+}
+
+fn apply_anthropic_thinking_config(
+    payload: &mut Map<String, Value>,
+    req: &PreparedRequest,
+    config: &AnthropicConfig,
+    table: &CapabilityTable,
+) -> Result<(), ProviderError> {
+    let mode = match table
+        .get(req.provider_id.as_str(), &req.model_id)
+        .or_else(|| table.get("anthropic", &req.model_id))
+        .or_else(|| table.get_by_model_id(&req.model_id))
+    {
+        Some(entry) => match entry.thinking_mode {
+            ProviderThinkingMode::Anthropic(m) => m,
+            _ => {
+                return Err(ProviderError::CapabilityUnsupported {
+                    capability: format!("non-Anthropic model {} on Anthropic adapter", req.model_id),
+                });
+            }
+        },
+        None => AnthropicThinkingMode::Adaptive {
+            allow_disabled: true,
+            supports_max_effort: true,
+        },
+    };
+
+    match mode {
+        AnthropicThinkingMode::Adaptive {
+            allow_disabled,
+            supports_max_effort,
+        } => match req.thinking {
+            ThinkingLevel::Off => {
+                if allow_disabled {
+                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                } else {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!("thinking=off is not supported by model {}", req.model_id),
+                    });
+                }
+            }
+            ThinkingLevel::Low => {
+                payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+                payload.insert("output_config".to_owned(), json!({ "effort": "low" }));
+            }
+            ThinkingLevel::Medium => {
+                payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+                payload.insert("output_config".to_owned(), json!({ "effort": "medium" }));
+            }
+            ThinkingLevel::High => {
+                payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+                payload.insert("output_config".to_owned(), json!({ "effort": "high" }));
+            }
+            ThinkingLevel::XHigh => {
+                if supports_max_effort {
+                    payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
+                    payload.insert("output_config".to_owned(), json!({ "effort": "max" }));
+                } else {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!(
+                            "thinking=xhigh (effort=max) is not supported by model {}",
+                            req.model_id
+                        ),
+                    });
+                }
+            }
+        },
+        AnthropicThinkingMode::Budgeted { allow_disabled } => match req.thinking {
+            ThinkingLevel::Off => {
+                if allow_disabled {
+                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                } else {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!("thinking=off is not supported by model {}", req.model_id),
+                    });
+                }
+            }
+            level => {
+                if let Some(budget) = config.thinking_budgets.for_level(level) {
+                    payload.insert(
+                        "thinking".to_owned(),
+                        json!({ "type": "enabled", "budget_tokens": budget }),
+                    );
+                }
+            }
+        },
+        AnthropicThinkingMode::None => {
+            if req.thinking != ThinkingLevel::Off {
+                return Err(ProviderError::CapabilityUnsupported {
+                    capability: format!("thinking={:?} is not supported by model {}", req.thinking, req.model_id),
+                });
+            }
+        }
+    }
+    Ok(())
+}
+
+fn is_real_user_message(msg: &Message) -> bool {
+    msg.role == Role::User
+        && msg
+            .blocks
+            .iter()
+            .any(|b| !matches!(b, Block::ToolResult { .. }))
+}
+
+fn convert_anthropic_messages(
+    messages: &[Message],
+    active_turn_start: usize,
+    strip_client_before_active: bool,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<(Vec<Value>, Vec<usize>), ProviderError> {
+    let mut wire: Vec<Value> = Vec::new();
+    let mut real_user_wire_indices: Vec<usize> = Vec::new();
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        let wire_role = match msg.role {
+            Role::System => continue,
+            Role::User | Role::Tool => "user",
+            Role::Assistant => "assistant",
+        };
+        let is_real_user = is_real_user_message(msg);
+
+        // A2: 活跃回合及工具循环（msg_idx >= active_turn_start）绝不按 msg.complete 提前剥离思考块。
+        let strip_this_msg = strip_client_before_active && msg_idx < active_turn_start && msg.complete;
+
+        let mut blocks_out = Vec::new();
+
+        if wire_role == "assistant" && !strip_this_msg {
+            // A3: 优先原样重放已捕获的 native_items（thinking 必须带非空 signature；redacted_thinking 原样保留）。
+            let mut replayed_native_thinking = false;
+            for item in &msg.native_items {
+                if item.backend != "anthropic" {
+                    continue;
+                }
+                match item.kind.as_str() {
+                    "thinking" => {
+                        let has_sig = item
+                            .payload
+                            .get("signature")
+                            .and_then(Value::as_str)
+                            .is_some_and(|s| !s.is_empty());
+                        if has_sig {
+                            let mut obj = item.payload.clone();
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert("type".to_owned(), json!("thinking"));
+                            }
+                            blocks_out.push(obj);
+                            replayed_native_thinking = true;
+                        }
+                    }
+                    "redacted_thinking" => {
+                        if item.payload.get("data").and_then(Value::as_str).is_some() {
+                            let mut obj = item.payload.clone();
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert("type".to_owned(), json!("redacted_thinking"));
+                            }
+                            blocks_out.push(obj);
+                            replayed_native_thinking = true;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // 若没有 native_items 思考条目，仅当 Block::Reasoning 带真实非空 signature 时才重放；绝不伪造无签名 thinking。
+            if !replayed_native_thinking {
+                for block in &msg.blocks {
+                    if let Block::Reasoning { text, signature } = block {
+                        if let Some(sig) = signature.as_deref().filter(|s| !s.is_empty()) {
+                            blocks_out.push(json!({
+                                "type": "thinking",
+                                "thinking": text,
+                                "signature": sig,
+                            }));
+                        }
                     }
                 }
             }
+        }
+
+        for block in &msg.blocks {
+            match block {
+                Block::Text { text } => {
+                    blocks_out.push(json!({ "type": "text", "text": text }));
+                }
+                Block::Reasoning { .. } => {}
+                Block::ToolUse { call_id, name, input, .. } => {
+                    blocks_out.push(json!({
+                        "type": "tool_use",
+                        "id": call_id.as_str(),
+                        "name": name,
+                        "input": input,
+                    }));
+                }
+                Block::ToolResult { call_id, content, is_error, .. } => {
+                    blocks_out.push(json!({
+                        "type": "tool_result",
+                        "tool_use_id": call_id.as_str(),
+                        "content": content,
+                        "is_error": is_error,
+                    }));
+                }
+                Block::Image { blob, .. } => {
+                    let b64 = resolve_image_base64(image_resolver, blob)?;
+                    blocks_out.push(json!({
+                        "type": "image",
+                        "source": {
+                            "type": "base64",
+                            "media_type": blob.media_type,
+                            "data": b64,
+                        }
+                    }));
+                }
+                Block::PrefetchedContext { slices } => {
+                    for slice in slices {
+                        blocks_out.push(json!({
+                            "type": "text",
+                            "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
+                        }));
+                    }
+                }
+                Block::SystemSquash { summary, .. } => {
+                    blocks_out.push(json!({ "type": "text", "text": summary }));
+                }
+            }
+        }
+
+        if blocks_out.is_empty() {
             continue;
         }
 
-        let role = match msg.role {
-            Role::User | Role::Tool => "user",
-            Role::Assistant => "assistant",
-            Role::System => unreachable!(),
-        };
-        let blocks = convert_message_blocks(msg, config.strip_historical_thinking);
-        if blocks.is_empty() {
-            continue;
-        }
-
-        if let Some(last) = wire_messages.last_mut() {
-            if last.role == role {
-                last.content.extend(blocks);
-                last.is_pinned = last.is_pinned || msg.is_pinned;
+        // 合并连续同角色消息（如相邻 ToolResult），但真实用户消息各自独立以便稳定锚定 A6 断点。
+        let can_merge = wire
+            .last()
+            .and_then(|prev| prev.get("role").and_then(Value::as_str))
+            == Some(wire_role)
+            && !is_real_user;
+        if can_merge {
+            if let Some(prev_content) = wire
+                .last_mut()
+                .and_then(|prev| prev.get_mut("content"))
+                .and_then(Value::as_array_mut)
+            {
+                prev_content.extend(blocks_out);
                 continue;
             }
         }
-        wire_messages.push(WireAnthropicMessage {
-            role,
-            content: blocks,
-            is_pinned: msg.is_pinned,
-        });
-    }
 
-    let messages_json: Vec<Value> = wire_messages
-        .iter()
-        .map(|m| {
-            json!({
-                "role": m.role,
-                "content": m.content,
-            })
-        })
-        .collect();
-
-    let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(req.model_id.clone()));
-    body.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
-    body.insert("stream".to_owned(), Value::Bool(true));
-
-    if !system_blocks.is_empty() {
-        body.insert("system".to_owned(), Value::Array(system_blocks));
-    }
-    if !tools.is_empty() {
-        body.insert("tools".to_owned(), Value::Array(tools));
-    }
-    body.insert("messages".to_owned(), Value::Array(messages_json));
-
-    if let Some(budget) = config.thinking_budgets.budget_for(req.thinking) {
-        let effective_budget = if req.max_output_tokens > 1024 && budget >= req.max_output_tokens {
-            req.max_output_tokens - 1
-        } else {
-            budget
-        };
-        body.insert(
-            "thinking".to_owned(),
-            json!({
-                "type": "enabled",
-                "budget_tokens": effective_budget,
-            }),
-        );
-        if config.strip_historical_thinking && config.emit_clear_thinking_edit {
-            body.insert(
-                "context_management".to_owned(),
-                json!({
-                    "edits": [
-                        {
-                            "type": "clear_thinking_20251015",
-                            "keep": {
-                                "type": "thinking_turns",
-                                "value": 1
-                            }
-                        }
-                    ]
-                }),
-            );
+        let idx = wire.len();
+        wire.push(json!({
+            "role": wire_role,
+            "content": blocks_out,
+        }));
+        if is_real_user {
+            real_user_wire_indices.push(idx);
         }
     }
 
-    let mut payload = Value::Object(body);
-    let pinned_indices: Vec<usize> = wire_messages
-        .iter()
-        .enumerate()
-        .filter_map(|(idx, m)| if m.is_pinned { Some(idx) } else { None })
-        .collect();
-    let max_bp = config.max_cache_breakpoints.min(MAX_ANTHROPIC_CACHE_BREAKPOINTS);
-    inject_cache_breakpoints(&mut payload, config.cache_ttl_secs, &pinned_indices, max_bp);
-    Ok(payload)
+    Ok((wire, real_user_wire_indices))
 }
 
-struct WireAnthropicMessage {
-    role: &'static str,
-    content: Vec<Value>,
-    is_pinned: bool,
+fn is_cacheable_anthropic_block(block: &Value) -> bool {
+    !matches!(
+        block.get("type").and_then(Value::as_str),
+        Some("thinking") | Some("redacted_thinking")
+    )
 }
 
-fn convert_message_blocks(msg: &Message, strip_historical_thinking: bool) -> Vec<Value> {
-    let mut out = Vec::new();
-    for block in &msg.blocks {
-        match block {
-            Block::Text { text } => {
-                out.push(json!({ "type": "text", "text": text }));
-            }
-            Block::Reasoning { text, signature } => {
-                // 当剥离开关开启且消息已封口时剥离历史思考；关闭开关（或未封口当前步）时保留。
-                // Strip historical thinking on completed messages when enabled; keep when disabled or incomplete.
-                if strip_historical_thinking && msg.complete {
-                    continue;
-                }
-                let mut obj = Map::new();
-                obj.insert("type".to_owned(), Value::String("thinking".to_owned()));
-                obj.insert("thinking".to_owned(), Value::String(text.clone()));
-                if let Some(sig) = signature {
-                    obj.insert("signature".to_owned(), Value::String(sig.clone()));
-                }
-                out.push(Value::Object(obj));
-            }
-            Block::ToolUse { call_id, name, input, .. } => {
-                out.push(json!({
-                    "type": "tool_use",
-                    "id": call_id.as_str(),
-                    "name": name,
-                    "input": input,
-                }));
-            }
-            Block::ToolResult { call_id, content, is_error, .. } => {
-                out.push(json!({
-                    "type": "tool_result",
-                    "tool_use_id": call_id.as_str(),
-                    "content": content,
-                    "is_error": is_error,
-                }));
-            }
-            Block::Image { blob, alt_text } => {
-                let desc = match alt_text {
-                    Some(alt) if !alt.is_empty() => format!("[image:{} rev:{} alt:{}]", blob.media_type, blob.rev_short, alt),
-                    _ => format!("[image:{} rev:{} blake3:{}]", blob.media_type, blob.rev_short, blob.blake3),
-                };
-                out.push(json!({ "type": "text", "text": desc }));
-            }
-            Block::PrefetchedContext { slices } => {
-                let rendered: Vec<String> = slices
-                    .iter()
-                    .map(|s| format!("<slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\" reason=\"{}\">\n{}\n</slice>", s.path, s.start_line, s.end_line, s.rev_short, s.reason, s.verbatim_lines))
-                    .collect();
-                out.push(json!({
-                    "type": "text",
-                    "text": format!("<prefetched_context>\n{}\n</prefetched_context>", rendered.join("\n")),
-                }));
-            }
-            Block::SystemSquash { summary, squashed_through_seq } => {
-                out.push(json!({
-                    "type": "text",
-                    "text": format!("<system_squash through_seq=\"{squashed_through_seq}\">{summary}</system_squash>"),
-                }));
-            }
-        }
-    }
-    out
+fn attach_ephemeral_cache(obj: &mut Map<String, Value>) {
+    obj.insert("cache_control".to_owned(), json!({ "type": "ephemeral" }));
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-enum BreakpointTarget {
-    ToolsLast(usize),
-    SystemBlock(usize),
-    MessageLastBlock(usize, usize),
-}
-
-/// 构造符合通道 `cache_ttl_secs` 的 `cache_control` 对象。
-/// Build `cache_control` marker reflecting per-channel `cache_ttl_secs`.
-pub fn cache_control_marker(cache_ttl_secs: u64) -> Value {
-    if cache_ttl_secs >= 3600 {
-        json!({ "type": "ephemeral", "ttl": "1h" })
-    } else {
-        json!({ "type": "ephemeral" })
-    }
-}
-
-/// 按优先级注入最多 `max_breakpoints`（<= 4）个 `cache_control` 断点，超额自动截断。
-/// Inject up to `max_breakpoints` (<= 4) prioritized `cache_control` breakpoints and truncate excess.
-pub fn inject_cache_breakpoints(
-    payload: &mut Value,
-    cache_ttl_secs: u64,
-    pinned_message_indices: &[usize],
-    max_breakpoints: usize,
-) {
-    let cap = max_breakpoints.min(MAX_ANTHROPIC_CACHE_BREAKPOINTS);
-    if cap == 0 {
-        let _ = truncate_cache_breakpoints(payload, 0);
-        return;
-    }
-
-    let marker = cache_control_marker(cache_ttl_secs);
-    let mut candidates: Vec<BreakpointTarget> = Vec::new();
-
-    let tools_len = payload.get("tools").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-    let sys_len = payload.get("system").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-    let msgs_len = payload.get("messages").and_then(Value::as_array).map(|a| a.len()).unwrap_or(0);
-
-    // 高优先级核心 4 断点：tools 末尾、system 末尾、messages 倒数第 2 条、messages 末条。
-    // Core 4 prioritized breakpoints: last tool, last system block, penultimate message, last message.
-    if tools_len > 0 {
-        candidates.push(BreakpointTarget::ToolsLast(tools_len - 1));
-    }
-    if sys_len > 0 {
-        candidates.push(BreakpointTarget::SystemBlock(sys_len - 1));
-    }
-    if msgs_len >= 1 {
-        if let Some(last_block) = last_content_block_idx(payload, msgs_len - 1) {
-            candidates.push(BreakpointTarget::MessageLastBlock(msgs_len - 1, last_block));
-        }
-    }
-    if msgs_len >= 2 {
-        if let Some(prev_block) = last_content_block_idx(payload, msgs_len - 2) {
-            candidates.push(BreakpointTarget::MessageLastBlock(msgs_len - 2, prev_block));
-        }
-    }
-
-    // 额外候选断点（Pin 消息与多段 system 前缀）：按上限截断，确保总断点数永不超 4。
-    // Additional candidates (pinned messages & earlier system layers): truncated so total never exceeds 4.
-    for &pin_idx in pinned_message_indices {
-        if pin_idx < msgs_len {
-            if let Some(block_idx) = last_content_block_idx(payload, pin_idx) {
-                let target = BreakpointTarget::MessageLastBlock(pin_idx, block_idx);
-                if !candidates.contains(&target) {
-                    candidates.push(target);
-                }
-            }
-        }
-    }
-    if sys_len > 1 {
-        for idx in (0..(sys_len - 1)).rev() {
-            let target = BreakpointTarget::SystemBlock(idx);
-            if !candidates.contains(&target) {
-                candidates.push(target);
-            }
-        }
-    }
-
-    // 截断至 <= cap（最多 4 个）/ Truncate candidates to <= cap (max 4).
-    candidates.truncate(cap);
-
-    for target in candidates {
-        match target {
-            BreakpointTarget::ToolsLast(idx) => {
-                if let Some(obj) = payload
-                    .get_mut("tools")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|arr| arr.get_mut(idx))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.insert("cache_control".to_owned(), marker.clone());
-                }
-            }
-            BreakpointTarget::SystemBlock(idx) => {
-                if let Some(obj) = payload
-                    .get_mut("system")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|arr| arr.get_mut(idx))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.insert("cache_control".to_owned(), marker.clone());
-                }
-            }
-            BreakpointTarget::MessageLastBlock(msg_idx, block_idx) => {
-                if let Some(obj) = payload
-                    .get_mut("messages")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|msgs| msgs.get_mut(msg_idx))
-                    .and_then(|m| m.get_mut("content"))
-                    .and_then(Value::as_array_mut)
-                    .and_then(|blocks| blocks.get_mut(block_idx))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.insert("cache_control".to_owned(), marker.clone());
-                }
-            }
-        }
-    }
-
-    let _ = truncate_cache_breakpoints(payload, cap);
-}
-
-fn last_content_block_idx(payload: &Value, msg_idx: usize) -> Option<usize> {
-    let len = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .and_then(|msgs| msgs.get(msg_idx))
-        .and_then(|m| m.get("content"))
-        .and_then(Value::as_array)
-        .map(|blocks| blocks.len())
-        .unwrap_or(0);
-    len.checked_sub(1)
-}
-
-/// 统计载荷中 `cache_control` 断点总数 / Count total `cache_control` markers in an Anthropic payload.
+/// 统计 Anthropic 请求体中 `cache_control` 断点的总数 / Count `cache_control` breakpoints in payload.
 pub fn count_cache_breakpoints(payload: &Value) -> usize {
     let mut count = 0usize;
-    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
-        for t in tools {
-            if t.get("cache_control").is_some() {
-                count += 1;
-            }
-        }
-    }
-    if let Some(sys) = payload.get("system").and_then(Value::as_array) {
-        for s in sys {
-            if s.get("cache_control").is_some() {
-                count += 1;
-            }
+    for key in ["tools", "system"] {
+        if let Some(arr) = payload.get(key).and_then(Value::as_array) {
+            count += arr.iter().filter(|v| v.get("cache_control").is_some()).count();
         }
     }
     if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
-        for m in msgs {
-            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
-                for b in blocks {
-                    if b.get("cache_control").is_some() {
-                        count += 1;
-                    }
-                }
+        for msg in msgs {
+            if let Some(blocks) = msg.get("content").and_then(Value::as_array) {
+                count += blocks
+                    .iter()
+                    .filter(|b| b.get("cache_control").is_some())
+                    .count();
             }
         }
     }
     count
 }
 
-/// 若载荷中已有 `cache_control` 断点数超过 `max_breakpoints`，按保留尾部与静态前缀原则截断超额断点。
-/// Truncate excess `cache_control` markers in-place if total exceeds `max_breakpoints`, returning final count.
-pub fn truncate_cache_breakpoints(payload: &mut Value, max_breakpoints: usize) -> usize {
-    let cap = max_breakpoints.min(MAX_ANTHROPIC_CACHE_BREAKPOINTS);
-    let total = count_cache_breakpoints(payload);
-    if total <= cap {
-        return total;
-    }
-
-    // 收集全部带 cache_control 的位置，按保留优先级：tools 末 -> system 末 -> messages 末 2 条 -> 其余。
-    // Collect all marker coordinates; keep tools_last, system_last, last 2 message markers, then drop excess.
-    let mut positions: Vec<(u8, usize, usize)> = Vec::new();
-    if let Some(tools) = payload.get("tools").and_then(Value::as_array) {
-        for (i, t) in tools.iter().enumerate() {
-            if t.get("cache_control").is_some() {
-                positions.push((0, i, 0));
-            }
-        }
-    }
-    if let Some(sys) = payload.get("system").and_then(Value::as_array) {
-        for (i, s) in sys.iter().enumerate() {
-            if s.get("cache_control").is_some() {
-                positions.push((1, i, 0));
-            }
-        }
-    }
-    if let Some(msgs) = payload.get("messages").and_then(Value::as_array) {
-        for (mi, m) in msgs.iter().enumerate() {
-            if let Some(blocks) = m.get("content").and_then(Value::as_array) {
-                for (bi, b) in blocks.iter().enumerate() {
-                    if b.get("cache_control").is_some() {
-                        positions.push((2, mi, bi));
+/// A5 + A6 断点注入：
+/// - 仅落在稳定层边界：工具定义、系统提示（及交接底座层）、倒数第二条真实用户消息（不跟随最新尾部）；
+/// - 绝不打在 `thinking` / `redacted_thinking` 块上（A5）；总断点数严格 <= 4。
+fn inject_anthropic_cache_breakpoints(
+    tools: &mut [Value],
+    system: &mut [Value],
+    messages: &mut [Value],
+    real_user_wire_indices: &[usize],
+    max_breakpoints: usize,
+) {
+    // 先清理可能存在的非法 thinking cache_control。
+    for msg in messages.iter_mut() {
+        if let Some(arr) = msg.get_mut("content").and_then(Value::as_array_mut) {
+            for block in arr {
+                if !is_cacheable_anthropic_block(block) {
+                    if let Some(obj) = block.as_object_mut() {
+                        obj.remove("cache_control");
                     }
                 }
             }
         }
     }
 
-    let tools_last_pos = positions.iter().filter(|p| p.0 == 0).last().copied();
-    let sys_last_pos = positions.iter().filter(|p| p.0 == 1).last().copied();
-    let msg_tail_two: Vec<(u8, usize, usize)> = positions
-        .iter()
-        .filter(|p| p.0 == 2)
-        .rev()
-        .take(2)
-        .copied()
-        .collect();
+    let budget = max_breakpoints.min(MAX_ANTHROPIC_CACHE_BREAKPOINTS);
+    let mut used = 0usize;
 
-    let mut keep: Vec<(u8, usize, usize)> = Vec::new();
-    if let Some(p) = tools_last_pos {
-        if keep.len() < cap {
-            keep.push(p);
-        }
-    }
-    if let Some(p) = sys_last_pos {
-        if keep.len() < cap && !keep.contains(&p) {
-            keep.push(p);
-        }
-    }
-    for p in msg_tail_two.into_iter().rev() {
-        if keep.len() < cap && !keep.contains(&p) {
-            keep.push(p);
-        }
-    }
-    for p in &positions {
-        if keep.len() < cap && !keep.contains(p) {
-            keep.push(*p);
+    // 1. 工具定义尾块 / Tools definition boundary.
+    if used < budget {
+        if let Some(last_tool) = tools.last_mut().and_then(Value::as_object_mut) {
+            attach_ephemeral_cache(last_tool);
+            used += 1;
         }
     }
 
-    for pos in positions {
-        if keep.contains(&pos) {
-            continue;
+    // 2 & 3. 系统提示层边界（若有多层，例如系统提示 + 交接底座，可分别锚定第一层与最后一层；若只有 1 层则锚定该层）。
+    if used < budget && system.len() > 1 {
+        if let Some(first_sys) = system.first_mut().and_then(Value::as_object_mut) {
+            attach_ephemeral_cache(first_sys);
+            used += 1;
         }
-        match pos {
-            (0, i, _) => {
-                if let Some(obj) = payload
-                    .get_mut("tools")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(i))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.remove("cache_control");
-                }
-            }
-            (1, i, _) => {
-                if let Some(obj) = payload
-                    .get_mut("system")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(i))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.remove("cache_control");
-                }
-            }
-            (2, mi, bi) => {
-                if let Some(obj) = payload
-                    .get_mut("messages")
-                    .and_then(Value::as_array_mut)
-                    .and_then(|a| a.get_mut(mi))
-                    .and_then(|m| m.get_mut("content"))
-                    .and_then(Value::as_array_mut)
-                    .and_then(|b| b.get_mut(bi))
-                    .and_then(Value::as_object_mut)
-                {
-                    obj.remove("cache_control");
-                }
-            }
-            _ => {}
+    }
+    if used < budget {
+        if let Some(last_sys) = system.last_mut().and_then(Value::as_object_mut) {
+            attach_ephemeral_cache(last_sys);
+            used += 1;
         }
     }
 
-    count_cache_breakpoints(payload)
+    // 4. 倒数第二条真实用户消息的最后一个可缓存块（绝不跟随最新尾部）。
+    if used < budget && real_user_wire_indices.len() >= 2 {
+        let penultimate_idx = real_user_wire_indices[real_user_wire_indices.len() - 2];
+        // 若该消息没有任何可缓存块（例如仅含 thinking 块），向更早消息回退。
+        for candidate_idx in (0..=penultimate_idx).rev() {
+            if let Some(arr) = messages
+                .get_mut(candidate_idx)
+                .and_then(|m| m.get_mut("content"))
+                .and_then(Value::as_array_mut)
+            {
+                if let Some(target_block) = arr
+                    .iter_mut()
+                    .rev()
+                    .find(|b| is_cacheable_anthropic_block(b))
+                    .and_then(Value::as_object_mut)
+                {
+                    attach_ephemeral_cache(target_block);
+                    break;
+                }
+            }
+        }
+    }
 }
 
-#[derive(Debug)]
-enum ActiveBlock {
+#[derive(Clone, Debug)]
+enum ActiveAnthropicBlock {
     Text,
-    Thinking,
-    Other,
+    Thinking { text: String, signature: Option<String> },
+    RedactedThinking { data: String },
     ToolUse {
-        call_id: String,
+        call_id: CallId,
         name: String,
         partial_json: String,
     },
 }
 
-/// Anthropic Messages SSE 流解码器 / Stateful SSE event decoder for Anthropic Messages API.
+/// Anthropic SSE 流解码器 / Stateful decoder for Anthropic `/v1/messages` SSE streams.
 pub struct AnthropicStreamDecoder {
     quota_bucket_id: QuotaBucketId,
-    blocks: BTreeMap<usize, ActiveBlock>,
-    usage: TokenUsage,
+    blocks: BTreeMap<usize, ActiveAnthropicBlock>,
+    input_tokens: u64,
+    output_tokens: u64,
+    cache_read_tokens: u64,
+    cache_write_tokens: u64,
+    cache_write_5m_tokens: Option<u64>,
+    cache_write_1h_tokens: Option<u64>,
     saw_usage: bool,
-    finish_reason: Option<String>,
-    native_finish_reason: Option<String>,
-    finished_emitted: bool,
+    saw_any_event: bool,
+    saw_message_stop: bool,
+    emitted_finished: bool,
+    stop_reason: Option<String>,
 }
 
 impl AnthropicStreamDecoder {
@@ -709,55 +777,73 @@ impl AnthropicStreamDecoder {
         Self {
             quota_bucket_id,
             blocks: BTreeMap::new(),
-            usage: TokenUsage::default(),
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_tokens: 0,
+            cache_write_tokens: 0,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
             saw_usage: false,
-            finish_reason: None,
-            native_finish_reason: None,
-            finished_emitted: false,
+            saw_any_event: false,
+            saw_message_stop: false,
+            emitted_finished: false,
+            stop_reason: None,
         }
     }
 
-    /// 返回带 `quota_bucket_id` 的规范化用量 / Return normalized usage tagged with `quota_bucket_id`.
-    pub fn normalized_usage(&self) -> Option<NormalizedUsage> {
-        if self.saw_usage {
-            Some(NormalizedUsage::from_token_usage(
-                self.quota_bucket_id.clone(),
-                self.usage.clone(),
-            ))
-        } else {
-            None
-        }
-    }
-
-    fn merge_usage(&mut self, usage_val: &Value) {
-        let Some(obj) = usage_val.as_object() else {
-            return;
-        };
+    fn update_usage(&mut self, usage: &Value) {
         self.saw_usage = true;
-        if let Some(v) = obj.get("input_tokens").and_then(Value::as_u64) {
-            self.usage.input_tokens = v;
+        if let Some(v) = usage.get("input_tokens").and_then(Value::as_u64) {
+            self.input_tokens = v;
         }
-        if let Some(v) = obj.get("cache_read_input_tokens").and_then(Value::as_u64) {
-            self.usage.cache_read_tokens = v;
+        if let Some(v) = usage.get("output_tokens").and_then(Value::as_u64) {
+            self.output_tokens = v;
         }
-        if let Some(v) = obj.get("cache_creation_input_tokens").and_then(Value::as_u64) {
-            self.usage.cache_write_tokens = v;
-        } else if let Some(cc) = obj.get("cache_creation").and_then(Value::as_object) {
-            let w5 = cc
-                .get("ephemeral_5m_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            let w1h = cc
-                .get("ephemeral_1h_input_tokens")
-                .and_then(Value::as_u64)
-                .unwrap_or(0);
-            if w5 + w1h > 0 {
-                self.usage.cache_write_tokens = w5 + w1h;
+        if let Some(v) = usage.get("cache_read_input_tokens").and_then(Value::as_u64) {
+            self.cache_read_tokens = v;
+        }
+        if let Some(v) = usage.get("cache_creation_input_tokens").and_then(Value::as_u64) {
+            self.cache_write_tokens = v;
+        }
+        if let Some(cc) = usage.get("cache_creation").and_then(Value::as_object) {
+            if let Some(v5) = cc.get("ephemeral_5m_input_tokens").and_then(Value::as_u64) {
+                self.cache_write_5m_tokens = Some(v5);
+            }
+            if let Some(v1) = cc.get("ephemeral_1h_input_tokens").and_then(Value::as_u64) {
+                self.cache_write_1h_tokens = Some(v1);
+            }
+            if usage.get("cache_creation_input_tokens").is_none() {
+                let sum = self.cache_write_5m_tokens.unwrap_or(0)
+                    + self.cache_write_1h_tokens.unwrap_or(0);
+                if sum > 0 {
+                    self.cache_write_tokens = sum;
+                }
             }
         }
-        if let Some(v) = obj.get("output_tokens").and_then(Value::as_u64) {
-            self.usage.output_tokens = v;
+    }
+
+    fn build_token_usage(&self) -> TokenUsage {
+        TokenUsage {
+            input_tokens: self.input_tokens,
+            output_tokens: self.output_tokens,
+            cache_read_tokens: self.cache_read_tokens,
+            cache_write_tokens: self.cache_write_tokens,
+            reasoning_tokens: None,
+            cache_write_known: true,
+            cache_write_5m_tokens: self.cache_write_5m_tokens,
+            cache_write_1h_tokens: self.cache_write_1h_tokens,
+            quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
+    }
+}
+
+fn map_anthropic_stop_reason(native: Option<&str>) -> String {
+    match native {
+        Some("tool_use") => "tool_calls".to_owned(),
+        Some("max_tokens") => "length".to_owned(),
+        Some("end_turn") | Some("stop_sequence") => "stop".to_owned(),
+        Some(other) if !other.is_empty() => other.to_owned(),
+        _ => "stop".to_owned(),
     }
 }
 
@@ -767,195 +853,221 @@ impl SseEventDecoder for AnthropicStreamDecoder {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid JSON in Anthropic SSE frame: {err}"),
-        })?;
 
-        let ev_type = val
+        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
+            message: format!("invalid Anthropic SSE JSON: {err}"),
+        })?;
+        self.saw_any_event = true;
+
+        let event_type = val
             .get("type")
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
 
         let mut out = Vec::new();
-        match ev_type {
-            "ping" => {}
+
+        match event_type {
             "message_start" => {
-                if let Some(u) = val.get("message").and_then(|m| m.get("usage")) {
-                    self.merge_usage(u);
+                if let Some(usage) = val.pointer("/message/usage") {
+                    self.update_usage(usage);
                 }
             }
             "content_block_start" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(cb) = val.get("content_block") {
-                    let cb_type = cb.get("type").and_then(Value::as_str).unwrap_or("");
-                    let active = match cb_type {
-                        "text" => ActiveBlock::Text,
-                        "thinking" => ActiveBlock::Thinking,
-                        "tool_use" => ActiveBlock::ToolUse {
-                            call_id: cb
-                                .get("id")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            name: cb
-                                .get("name")
-                                .and_then(Value::as_str)
-                                .unwrap_or("")
-                                .to_owned(),
-                            partial_json: String::new(),
-                        },
-                        _ => ActiveBlock::Other,
-                    };
-                    self.blocks.insert(index, active);
+                    match cb.get("type").and_then(Value::as_str) {
+                        Some("text") => {
+                            self.blocks.insert(index, ActiveAnthropicBlock::Text);
+                            if let Some(t) = cb.get("text").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                                out.push(ModelEvent::TextDelta { text: t.to_owned() });
+                            }
+                        }
+                        Some("thinking") => {
+                            let init_text = cb.get("thinking").and_then(Value::as_str).unwrap_or("").to_owned();
+                            let init_sig = cb.get("signature").and_then(Value::as_str).map(str::to_owned);
+                            if !init_text.is_empty() {
+                                out.push(ModelEvent::ReasoningDelta { text: init_text.clone() });
+                            }
+                            self.blocks.insert(
+                                index,
+                                ActiveAnthropicBlock::Thinking {
+                                    text: init_text,
+                                    signature: init_sig,
+                                },
+                            );
+                        }
+                        Some("redacted_thinking") => {
+                            let data = cb.get("data").and_then(Value::as_str).unwrap_or("").to_owned();
+                            self.blocks.insert(
+                                index,
+                                ActiveAnthropicBlock::RedactedThinking { data },
+                            );
+                        }
+                        Some("tool_use") => {
+                            let id = cb.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
+                            let name = cb.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
+                            let init_input = match cb.get("input") {
+                                Some(Value::Object(m)) if !m.is_empty() => {
+                                    serde_json::to_string(m).unwrap_or_default()
+                                }
+                                _ => String::new(),
+                            };
+                            self.blocks.insert(
+                                index,
+                                ActiveAnthropicBlock::ToolUse {
+                                    call_id: CallId::new(id),
+                                    name,
+                                    partial_json: init_input,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
                 }
             }
             "content_block_delta" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
                 if let Some(delta) = val.get("delta") {
-                    let delta_type = delta.get("type").and_then(Value::as_str).unwrap_or("");
-                    match delta_type {
-                        "text_delta" => {
+                    match delta.get("type").and_then(Value::as_str) {
+                        Some("text_delta") => {
                             if let Some(text) = delta.get("text").and_then(Value::as_str) {
                                 if !text.is_empty() {
-                                    out.push(ModelEvent::TextDelta {
-                                        text: text.to_owned(),
-                                    });
+                                    out.push(ModelEvent::TextDelta { text: text.to_owned() });
                                 }
                             }
                         }
-                        "thinking_delta" => {
-                            if let Some(text) = delta.get("thinking").and_then(Value::as_str) {
-                                if !text.is_empty() {
+                        Some("thinking_delta") => {
+                            if let Some(thinking) = delta.get("thinking").and_then(Value::as_str) {
+                                if let Some(ActiveAnthropicBlock::Thinking { text, .. }) = self.blocks.get_mut(&index) {
+                                    text.push_str(thinking);
+                                }
+                                if !thinking.is_empty() {
                                     out.push(ModelEvent::ReasoningDelta {
-                                        text: text.to_owned(),
+                                        text: thinking.to_owned(),
                                     });
                                 }
                             }
                         }
-                        "input_json_delta" => {
-                            if let Some(partial) = delta.get("partial_json").and_then(Value::as_str) {
-                                if let Some(ActiveBlock::ToolUse { partial_json, .. }) =
-                                    self.blocks.get_mut(&index)
-                                {
-                                    partial_json.push_str(partial);
+                        Some("signature_delta") => {
+                            if let Some(sig) = delta.get("signature").and_then(Value::as_str) {
+                                if let Some(ActiveAnthropicBlock::Thinking { signature, .. }) = self.blocks.get_mut(&index) {
+                                    let buf = signature.get_or_insert_with(String::new);
+                                    buf.push_str(sig);
                                 }
                             }
                         }
-                        "signature_delta" | _ => {
-                            // 签名增量或未知 delta 类型忽略不崩溃 / Ignore signature_delta and unknown delta types.
+                        Some("input_json_delta") => {
+                            if let Some(part) = delta.get("partial_json").and_then(Value::as_str) {
+                                if let Some(ActiveAnthropicBlock::ToolUse { partial_json, .. }) = self.blocks.get_mut(&index) {
+                                    partial_json.push_str(part);
+                                }
+                            }
                         }
+                        _ => {}
                     }
                 }
             }
             "content_block_stop" => {
                 let index = val.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                if let Some(ActiveBlock::ToolUse {
-                    call_id,
-                    name,
-                    partial_json,
-                }) = self.blocks.remove(&index)
-                {
-                    let input: Value = if partial_json.trim().is_empty() {
-                        json!({})
-                    } else {
-                        serde_json::from_str(&partial_json).map_err(|err| {
-                            ProviderError::Protocol {
-                                message: format!("invalid Anthropic tool_use JSON arguments: {err}"),
+                if let Some(block) = self.blocks.remove(&index) {
+                    match block {
+                        ActiveAnthropicBlock::Text => {}
+                        ActiveAnthropicBlock::Thinking { text, signature } => {
+                            if let Some(sig) = signature.filter(|s| !s.is_empty()) {
+                                out.push(ModelEvent::NativeItemCaptured {
+                                    item: NativeItem {
+                                        backend: "anthropic".to_owned(),
+                                        kind: "thinking".to_owned(),
+                                        payload: json!({
+                                            "type": "thinking",
+                                            "thinking": text,
+                                            "signature": sig,
+                                        }),
+                                    },
+                                });
                             }
-                        })?
-                    };
-                    out.push(ModelEvent::ToolCall {
-                        call_id: CallId::new(call_id),
-                        name,
-                        input,
-                    });
+                        }
+                        ActiveAnthropicBlock::RedactedThinking { data } => {
+                            out.push(ModelEvent::NativeItemCaptured {
+                                item: NativeItem {
+                                    backend: "anthropic".to_owned(),
+                                    kind: "redacted_thinking".to_owned(),
+                                    payload: json!({
+                                        "type": "redacted_thinking",
+                                        "data": data,
+                                    }),
+                                },
+                            });
+                        }
+                        ActiveAnthropicBlock::ToolUse { call_id, name, partial_json } => {
+                            let input: Value = if partial_json.trim().is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str(&partial_json).map_err(|err| {
+                                    ProviderError::Protocol {
+                                        message: format!("invalid Anthropic tool_use input JSON: {err}"),
+                                    }
+                                })?
+                            };
+                            out.push(ModelEvent::ToolCall {
+                                call_id,
+                                name,
+                                input,
+                            });
+                        }
+                    }
                 }
             }
             "message_delta" => {
-                if let Some(u) = val.get("usage") {
-                    self.merge_usage(u);
+                if let Some(reason) = val.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                    self.stop_reason = Some(reason.to_owned());
                 }
-                if let Some(sr) = val
-                    .get("delta")
-                    .and_then(|d| d.get("stop_reason"))
-                    .and_then(Value::as_str)
-                {
-                    self.native_finish_reason = Some(sr.to_owned());
-                    self.finish_reason = Some(normalize_anthropic_stop_reason(sr).to_owned());
+                if let Some(usage) = val.get("usage") {
+                    self.update_usage(usage);
                 }
             }
             "message_stop" => {
+                self.saw_message_stop = true;
                 if self.saw_usage {
                     out.push(ModelEvent::Usage {
-                        usage: self.usage.clone(),
+                        usage: self.build_token_usage(),
                     });
                 }
-                self.finished_emitted = true;
-                out.push(ModelEvent::Finished {
-                    finish_reason: self
-                        .finish_reason
-                        .clone()
-                        .unwrap_or_else(|| "stop".to_owned()),
-                    native_finish_reason: self.native_finish_reason.clone(),
-                });
+                if !self.emitted_finished {
+                    self.emitted_finished = true;
+                    out.push(ModelEvent::Finished {
+                        finish_reason: map_anthropic_stop_reason(self.stop_reason.as_deref()),
+                        native_finish_reason: self.stop_reason.clone(),
+                    });
+                }
             }
             "error" => {
-                let err_obj = val.get("error").unwrap_or(&val);
-                let err_type = err_obj.get("type").and_then(Value::as_str).unwrap_or("");
-                let message = err_obj
-                    .get("message")
+                let msg = val
+                    .pointer("/error/message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Anthropic SSE error")
-                    .to_owned();
-                return Err(match err_type {
-                    "authentication_error" | "permission_error" => {
-                        ProviderError::AuthRequired { message }
-                    }
-                    "rate_limit_error" => ProviderError::RateLimited {
-                        message,
-                        retry_after_ms: None,
-                    },
-                    "overloaded_error" => ProviderError::Transport {
-                        message,
-                        retryable: true,
-                    },
-                    _ => ProviderError::Protocol { message },
+                    .unwrap_or("Anthropic stream error");
+                return Err(ProviderError::Protocol {
+                    message: msg.to_owned(),
                 });
             }
-            _ => {
-                // 未知 SSE 事件类型静默忽略，确保向前兼容不崩溃 / Ignore unknown event types safely.
-            }
+            _ => {}
         }
+
         Ok(out)
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        // 若流正常结束且已收到 message_delta 但缺少 message_stop，仍补充发出 Usage（不重复发 Finished）。
-        // If stream terminates after message_delta without message_stop, flush remaining usage safely.
-        let mut out = Vec::new();
-        if !self.finished_emitted && self.saw_usage && self.finish_reason.is_some() {
-            out.push(ModelEvent::Usage {
-                usage: self.usage.clone(),
-            });
-            self.finished_emitted = true;
-            out.push(ModelEvent::Finished {
-                finish_reason: self
-                    .finish_reason
-                    .clone()
-                    .unwrap_or_else(|| "stop".to_owned()),
-                native_finish_reason: self.native_finish_reason.clone(),
+        if !self.saw_any_event {
+            return Ok(Vec::new());
+        }
+        if !self.saw_message_stop {
+            // S2: 提前 EOF 不得刷新未闭合的 ToolUse，必须显式报协议错误。
+            self.blocks.clear();
+            return Err(ProviderError::Protocol {
+                message: "Anthropic SSE stream ended prematurely before message_stop".to_owned(),
             });
         }
-        Ok(out)
-    }
-}
-
-fn normalize_anthropic_stop_reason(reason: &str) -> &str {
-    match reason {
-        "end_turn" | "stop_sequence" => "stop",
-        "tool_use" => "tool_calls",
-        "max_tokens" => "length",
-        other => other,
+        Ok(Vec::new())
     }
 }

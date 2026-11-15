@@ -1,42 +1,64 @@
-//! OpenAI Responses API Adapter（W07）。
-//! OpenAI Responses API adapter (W07).
+//! OpenAI Responses API native adapter (SPEC 3.2, W07).
 //!
-//! 支持 / Supports:
-//! - `instructions` / `input` items（message / function_call / function_call_output / reasoning）；
-//! - `reasoning.effort` 档位映射；
-//! - 流式文本、推理摘要、跨 chunk 函数调用参数拼接、Usage 规范化（含 `cached_tokens` 拆分）与 `quota_bucket_id`。
+//! 支持特性 / Supported features:
+//! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
+//! - 请求 `reasoning.summary` 与 `include: ["reasoning.encrypted_content"]`，捕获并原样重放原生 `reasoning` item（B2）
+//! - 端到端保留 `quota_bucket_id`（U1），区分 OpenAI 未知缓存写 `cache_write_known = false`（U3）
+//! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use harness_types::{
-    Block, CallId, Message, ModelEvent, PreparedRequest, ProviderError, QuotaBucketId,
-    RequestCapabilities, Role, ThinkingLevel, TokenUsage, WireRequest,
+    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError,
+    QuotaBucketId, RequestCapabilities, Role, TokenUsage, WireRequest,
 };
-use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capabilities::DEFAULT_NATIVE_CACHE_TTL_SECS;
+use crate::capabilities::{
+    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, OpenAiReasoningMode,
+    ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+};
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream, HttpRequestSpec, HttpTransport,
-    ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
+    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket,
-    BoxFuture, ModelStream, NormalizedUsage, RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
+    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
+    PreparedBucketStore, RequestProvider,
 };
 
-/// OpenAI Responses Adapter 配置 / Configuration for `ResponsesProvider`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// OpenAI Responses API 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration for `ResponsesProvider` (custom `Debug` redacts `api_key`, SEC1).
+#[derive(Clone)]
 pub struct ResponsesConfig {
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub cache_ttl_secs: u64,
     pub strip_historical_thinking: bool,
+    pub reasoning_summary: Option<String>,
     pub default_quota_bucket_id: QuotaBucketId,
     pub retry_policy: RetryPolicy,
+    pub http_timeouts: HttpTimeoutConfig,
+}
+
+impl fmt::Debug for ResponsesConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self.api_key.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("ResponsesConfig")
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_key)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("strip_historical_thinking", &self.strip_historical_thinking)
+            .field("reasoning_summary", &self.reasoning_summary)
+            .field("default_quota_bucket_id", &self.default_quota_bucket_id)
+            .field("retry_policy", &self.retry_policy)
+            .field("http_timeouts", &self.http_timeouts)
+            .finish()
+    }
 }
 
 impl Default for ResponsesConfig {
@@ -46,29 +68,49 @@ impl Default for ResponsesConfig {
             api_key: None,
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
             strip_historical_thinking: true,
+            reasoning_summary: Some("auto".to_owned()),
             default_quota_bucket_id: QuotaBucketId::new("openai:api"),
             retry_policy: RetryPolicy::default(),
+            http_timeouts: HttpTimeoutConfig::default(),
         }
     }
 }
 
-/// OpenAI Responses API Adapter / OpenAI Responses API adapter.
-#[derive(Clone)]
+/// OpenAI Responses API 适配器 / OpenAI Responses API provider.
 pub struct ResponsesProvider {
     config: ResponsesConfig,
     transport: Arc<dyn HttpTransport>,
+    image_resolver: Option<Arc<dyn ImageResolver>>,
+    capabilities_table: CapabilityTable,
+    buckets: PreparedBucketStore,
 }
 
 impl ResponsesProvider {
     pub fn new(config: ResponsesConfig) -> Self {
-        Self {
-            config,
-            transport: Arc::new(ReqwestTransport::new()),
-        }
+        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
+        Self::with_transport(config, transport)
     }
 
     pub fn with_transport(config: ResponsesConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        Self { config, transport }
+        let mut ttl = ChannelTtlConfig::default();
+        ttl.openai_cache_ttl_secs = config.cache_ttl_secs;
+        Self {
+            config,
+            transport,
+            image_resolver: None,
+            capabilities_table: CapabilityTable::new(ttl),
+            buckets: PreparedBucketStore::default(),
+        }
+    }
+
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
+        self.capabilities_table = table;
+        self
     }
 
     pub fn config(&self) -> &ResponsesConfig {
@@ -76,7 +118,12 @@ impl ResponsesProvider {
     }
 
     pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_responses_payload(req, &self.config)
+        build_responses_payload_with_options(
+            req,
+            &self.config,
+            &self.capabilities_table,
+            self.image_resolver.as_deref(),
+        )
     }
 }
 
@@ -90,10 +137,18 @@ impl RequestProvider for ResponsesProvider {
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = build_responses_payload(&request, &self.config)?;
+        let payload = self.build_payload(&request)?;
+        let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
+        let bucket = resolve_quota_bucket(
+            &request.provider_id,
+            &request.model_id,
+            Some(&request.quota_bucket_id),
+            Some(&self.config.default_quota_bucket_id),
+        );
+        self.buckets.insert(&request_key, &wire_hash, bucket);
         Ok(WireRequest {
-            request_key: build_request_key(&request),
+            request_key,
             provider_id: request.provider_id,
             model_id: request.model_id,
             wire_hash,
@@ -106,301 +161,382 @@ impl RequestProvider for ResponsesProvider {
         request: WireRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let config = self.config.clone();
         let transport = Arc::clone(&self.transport);
-        let quota_bucket_id = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            None,
-            Some(&config.default_quota_bucket_id),
-        );
+        let retry_policy = self.config.retry_policy.clone();
+        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let url = format!("{}/v1/responses", self.config.base_url.trim_end_matches('/'));
+        let api_key = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let bucket = self
+            .buckets
+            .lookup(&request.request_key, &request.wire_hash)
+            .unwrap_or_else(|| {
+                resolve_quota_bucket(
+                    &request.provider_id,
+                    &request.model_id,
+                    None,
+                    Some(&self.config.default_quota_bucket_id),
+                )
+            });
+        let body = request.payload;
+
         Box::pin(async move {
-            let url = format!("{}/v1/responses", config.base_url.trim_end_matches('/'));
-            let mut headers = vec![
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("accept".to_owned(), "text/event-stream".to_owned()),
-            ];
-            if let Some(ref key) = config.api_key {
-                if !key.trim().is_empty() {
-                    headers.push(("authorization".to_owned(), format!("Bearer {key}")));
-                }
-            }
+            let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
+                message: "OpenAI Responses api_key is not configured".to_owned(),
+            })?;
             let spec = HttpRequestSpec {
                 url,
-                headers,
-                body: request.payload,
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("authorization".to_owned(), format!("Bearer {key}")),
+                ],
+                body,
             };
-            let resp = post_sse_with_retry(&transport, spec, &config.retry_policy, cancel.clone()).await?;
-            let decoder = ResponsesStreamDecoder::new(quota_bucket_id);
-            Ok(sse_bytes_to_model_stream(resp.stream, decoder, cancel))
+            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
+            let decoder = ResponsesStreamDecoder::new(bucket);
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(
+                resp.stream,
+                decoder,
+                cancel,
+                idle_timeout,
+            ))
         })
     }
 }
 
-/// 构造 OpenAI Responses API 请求载荷 / Build OpenAI Responses API wire payload.
 pub fn build_responses_payload(
     req: &PreparedRequest,
     config: &ResponsesConfig,
 ) -> Result<Value, ProviderError> {
-    let mut system_parts: Vec<String> = req
+    let mut ttl = ChannelTtlConfig::default();
+    ttl.openai_cache_ttl_secs = config.cache_ttl_secs;
+    let table = CapabilityTable::new(ttl);
+    build_responses_payload_with_options(req, config, &table, None)
+}
+
+pub fn build_responses_payload_with_options(
+    req: &PreparedRequest,
+    config: &ResponsesConfig,
+    table: &CapabilityTable,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Value, ProviderError> {
+    let mut payload = Map::new();
+    payload.insert("model".to_owned(), json!(req.model_id));
+    payload.insert("max_output_tokens".to_owned(), json!(req.max_output_tokens));
+    payload.insert("stream".to_owned(), json!(true));
+
+    let instructions: Vec<&str> = req
         .system_layers
         .iter()
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
         .collect();
-
-    let mut input_items: Vec<Value> = Vec::new();
-    for msg in &req.messages {
-        if msg.role == Role::System {
-            for b in &msg.blocks {
-                if let Block::Text { text } = b {
-                    if !text.trim().is_empty() {
-                        system_parts.push(text.clone());
-                    }
-                }
-            }
-            continue;
-        }
-        append_responses_items(&mut input_items, msg, config.strip_historical_thinking);
+    if !instructions.is_empty() {
+        payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
     }
 
-    let tools: Vec<Value> = extract_tool_definitions(&req.tools_schema)
+    // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
+    let reasoning_mode = match table
+        .get(req.provider_id.as_str(), &req.model_id)
+        .or_else(|| table.get("openai", &req.model_id))
+        .or_else(|| table.get_by_model_id(&req.model_id))
+    {
+        Some(entry) => match entry.thinking_mode {
+            ProviderThinkingMode::OpenAi(m) => m,
+            _ => {
+                return Err(ProviderError::CapabilityUnsupported {
+                    capability: format!("non-OpenAI model {} on Responses adapter", req.model_id),
+                });
+            }
+        },
+        None => OpenAiReasoningMode::Efforts {
+            allow_none: true,
+            allow_xhigh: true,
+        },
+    };
+
+    if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, req.thinking)? {
+        let mut reasoning_obj = Map::new();
+        reasoning_obj.insert("effort".to_owned(), json!(effort));
+        if effort != "none" {
+            if let Some(summary) = config
+                .reasoning_summary
+                .as_deref()
+                .filter(|s| !s.is_empty())
+            {
+                reasoning_obj.insert("summary".to_owned(), json!(summary));
+            }
+            payload.insert(
+                "include".to_owned(),
+                json!(["reasoning.encrypted_content"]),
+            );
+        }
+        payload.insert("reasoning".to_owned(), Value::Object(reasoning_obj));
+    }
+
+    let tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
                 "type": "function",
-                "name": t.name,
-                "description": t.description,
-                "parameters": t.parameters,
+                "name": tool.name,
+                "description": tool.description,
+                "parameters": tool.parameters,
             })
         })
         .collect();
-
-    let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(req.model_id.clone()));
-    body.insert("input".to_owned(), Value::Array(input_items));
-    body.insert("max_output_tokens".to_owned(), json!(req.max_output_tokens));
-    body.insert("stream".to_owned(), Value::Bool(true));
-
-    if !system_parts.is_empty() {
-        body.insert("instructions".to_owned(), Value::String(system_parts.join("\n\n")));
-    }
-    if !tools.is_empty() {
-        body.insert("tools".to_owned(), Value::Array(tools));
-    }
-    if let Some(effort) = map_reasoning_effort(req.thinking) {
-        body.insert("reasoning".to_owned(), json!({ "effort": effort }));
+    if !tools_arr.is_empty() {
+        payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    Ok(Value::Object(body))
+    let active_turn_start = active_turn_start_index(&req.messages);
+    let input = convert_responses_messages(
+        &req.messages,
+        active_turn_start,
+        config.strip_historical_thinking,
+        image_resolver,
+    )?;
+    payload.insert("input".to_owned(), Value::Array(input));
+
+    Ok(Value::Object(payload))
 }
 
-fn map_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High => Some("high"),
-        ThinkingLevel::XHigh => Some("xhigh"),
-    }
-}
-
-fn append_responses_items(
-    out: &mut Vec<Value>,
-    msg: &Message,
+fn convert_responses_messages(
+    messages: &[Message],
+    active_turn_start: usize,
     strip_historical_thinking: bool,
-) {
-    let mut text_parts: Vec<Value> = Vec::new();
-    let mut trailing_calls: Vec<Value> = Vec::new();
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Vec<Value>, ProviderError> {
+    let mut items = Vec::new();
 
-    for block in &msg.blocks {
-        match block {
-            Block::Text { text } => {
-                let part_type = if msg.role == Role::Assistant {
-                    "output_text"
-                } else {
-                    "input_text"
-                };
-                text_parts.push(json!({ "type": part_type, "text": text }));
-            }
-            Block::Reasoning { text, .. } => {
-                if strip_historical_thinking && msg.complete {
-                    continue;
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        let keep_reasoning =
+            !strip_historical_thinking || msg_idx >= active_turn_start || !msg.complete;
+
+        match msg.role {
+            Role::System => continue,
+            Role::User => {
+                let mut content = Vec::new();
+                for block in &msg.blocks {
+                    match block {
+                        Block::Text { text } => {
+                            content.push(json!({ "type": "input_text", "text": text }));
+                        }
+                        Block::Image { blob, .. } => {
+                            let b64 = resolve_image_base64(image_resolver, blob)?;
+                            let data_uri = format!("data:{};base64,{b64}", blob.media_type);
+                            content.push(json!({
+                                "type": "input_image",
+                                "image_url": data_uri,
+                            }));
+                        }
+                        Block::PrefetchedContext { slices } => {
+                            for slice in slices {
+                                content.push(json!({
+                                    "type": "input_text",
+                                    "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
+                                }));
+                            }
+                        }
+                        Block::SystemSquash { summary, .. } => {
+                            content.push(json!({ "type": "input_text", "text": summary }));
+                        }
+                        Block::ToolResult { call_id, content: out, .. } => {
+                            if !content.is_empty() {
+                                items.push(json!({
+                                    "type": "message",
+                                    "role": "user",
+                                    "content": std::mem::take(&mut content),
+                                }));
+                            }
+                            items.push(json!({
+                                "type": "function_call_output",
+                                "call_id": call_id.as_str(),
+                                "output": out,
+                            }));
+                        }
+                        Block::Reasoning { .. } | Block::ToolUse { .. } => {}
+                    }
                 }
-                out.push(json!({
-                    "type": "reasoning",
-                    "summary": [{ "type": "summary_text", "text": text }],
-                }));
+                if !content.is_empty() {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "user",
+                        "content": content,
+                    }));
+                }
             }
-            Block::ToolUse { call_id, name, input, .. } => {
-                let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
-                trailing_calls.push(json!({
-                    "type": "function_call",
-                    "call_id": call_id.as_str(),
-                    "name": name,
-                    "arguments": args,
-                }));
+            Role::Tool => {
+                for block in &msg.blocks {
+                    if let Block::ToolResult { call_id, content, .. } = block {
+                        items.push(json!({
+                            "type": "function_call_output",
+                            "call_id": call_id.as_str(),
+                            "output": content,
+                        }));
+                    }
+                }
             }
-            Block::ToolResult { call_id, content, .. } => {
-                trailing_calls.push(json!({
-                    "type": "function_call_output",
-                    "call_id": call_id.as_str(),
-                    "output": content,
-                }));
-            }
-            Block::Image { blob, alt_text } => {
-                let desc = match alt_text {
-                    Some(alt) if !alt.is_empty() => format!("[image:{} rev:{} alt:{}]", blob.media_type, blob.rev_short, alt),
-                    _ => format!("[image:{} rev:{} blake3:{}]", blob.media_type, blob.rev_short, blob.blake3),
-                };
-                text_parts.push(json!({ "type": "input_text", "text": desc }));
-            }
-            Block::PrefetchedContext { slices } => {
-                let rendered: Vec<String> = slices
-                    .iter()
-                    .map(|s| format!("<slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\" reason=\"{}\">\n{}\n</slice>", s.path, s.start_line, s.end_line, s.rev_short, s.reason, s.verbatim_lines))
-                    .collect();
-                text_parts.push(json!({
-                    "type": "input_text",
-                    "text": format!("<prefetched_context>\n{}\n</prefetched_context>", rendered.join("\n")),
-                }));
-            }
-            Block::SystemSquash { summary, squashed_through_seq } => {
-                text_parts.push(json!({
-                    "type": "input_text",
-                    "text": format!("<system_squash through_seq=\"{squashed_through_seq}\">{summary}</system_squash>"),
-                }));
+            Role::Assistant => {
+                // B2: 仅原样重放已捕获的原生 reasoning item（绝不从纯 summary 文本伪造 reasoning item）。
+                if keep_reasoning {
+                    for item in &msg.native_items {
+                        if (item.backend == "responses" || item.backend == "openai_responses")
+                            && item.kind == "reasoning"
+                        {
+                            let mut obj = item.payload.clone();
+                            if let Some(m) = obj.as_object_mut() {
+                                m.insert("type".to_owned(), json!("reasoning"));
+                            }
+                            items.push(obj);
+                        }
+                    }
+                }
+
+                let mut assistant_content = Vec::new();
+                for block in &msg.blocks {
+                    match block {
+                        Block::Text { text } => {
+                            assistant_content.push(json!({
+                                "type": "output_text",
+                                "text": text,
+                            }));
+                        }
+                        Block::ToolUse { call_id, name, input, .. } => {
+                            if !assistant_content.is_empty() {
+                                items.push(json!({
+                                    "type": "message",
+                                    "role": "assistant",
+                                    "content": std::mem::take(&mut assistant_content),
+                                }));
+                            }
+                            let arguments = serde_json::to_string(input).map_err(|err| {
+                                ProviderError::Protocol {
+                                    message: format!("failed to serialize tool arguments: {err}"),
+                                }
+                            })?;
+                            items.push(json!({
+                                "type": "function_call",
+                                "call_id": call_id.as_str(),
+                                "name": name,
+                                "arguments": arguments,
+                            }));
+                        }
+                        Block::Reasoning { .. }
+                        | Block::ToolResult { .. }
+                        | Block::Image { .. }
+                        | Block::PrefetchedContext { .. }
+                        | Block::SystemSquash { .. } => {}
+                    }
+                }
+                if !assistant_content.is_empty() {
+                    items.push(json!({
+                        "type": "message",
+                        "role": "assistant",
+                        "content": assistant_content,
+                    }));
+                }
             }
         }
     }
 
-    if !text_parts.is_empty() {
-        let role_str = match msg.role {
-            Role::User | Role::Tool => "user",
-            Role::Assistant => "assistant",
-            Role::System => "developer",
-        };
-        out.push(json!({
-            "type": "message",
-            "role": role_str,
-            "content": text_parts,
-        }));
-    }
-    out.extend(trailing_calls);
+    Ok(items)
 }
 
-#[derive(Debug)]
-struct PendingFunctionCall {
-    call_id: String,
+#[derive(Clone, Debug)]
+struct ActiveFunctionCall {
+    call_id: CallId,
     name: String,
     arguments: String,
-    emitted: bool,
 }
 
-/// OpenAI Responses SSE 流解码器 / Stateful SSE event decoder for OpenAI Responses API.
+/// OpenAI Responses SSE 流解码器 / Stateful decoder for OpenAI `/v1/responses` SSE streams.
 pub struct ResponsesStreamDecoder {
     quota_bucket_id: QuotaBucketId,
-    calls_by_item: BTreeMap<String, PendingFunctionCall>,
-    item_id_by_output_index: BTreeMap<usize, String>,
-    usage: Option<TokenUsage>,
-    emitted_tool_calls: bool,
-    finished_emitted: bool,
+    active_calls: BTreeMap<String, ActiveFunctionCall>,
+    saw_any_event: bool,
+    saw_terminal_event: bool,
 }
 
 impl ResponsesStreamDecoder {
     pub fn new(quota_bucket_id: QuotaBucketId) -> Self {
         Self {
             quota_bucket_id,
-            calls_by_item: BTreeMap::new(),
-            item_id_by_output_index: BTreeMap::new(),
-            usage: None,
-            emitted_tool_calls: false,
-            finished_emitted: false,
+            active_calls: BTreeMap::new(),
+            saw_any_event: false,
+            saw_terminal_event: false,
         }
     }
 
-    pub fn normalized_usage(&self) -> Option<NormalizedUsage> {
-        self.usage
-            .as_ref()
-            .map(|u| NormalizedUsage::from_token_usage(self.quota_bucket_id.clone(), u.clone()))
-    }
-
-    fn resolve_item_key(&self, val: &Value) -> Option<String> {
-        if let Some(id) = val.get("item_id").and_then(Value::as_str) {
-            return Some(id.to_owned());
+    fn parse_usage(&self, usage: &Value) -> TokenUsage {
+        let total_input = usage.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output_tokens = usage.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let cache_read_tokens = usage
+            .pointer("/input_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let uncached_input = total_input.saturating_sub(cache_read_tokens);
+        let reasoning_tokens = usage
+            .pointer("/output_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64);
+        TokenUsage {
+            input_tokens: uncached_input,
+            output_tokens,
+            cache_read_tokens,
+            // U3: OpenAI Responses 不单独报告 cache_write，标记为 unknown (false)。
+            cache_write_tokens: 0,
+            reasoning_tokens,
+            cache_write_known: false,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
+            quota_bucket_id: Some(self.quota_bucket_id.clone()),
         }
-        if let Some(idx) = val.get("output_index").and_then(Value::as_u64) {
-            if let Some(id) = self.item_id_by_output_index.get(&(idx as usize)) {
-                return Some(id.clone());
-            }
-            return Some(format!("output_{idx}"));
-        }
-        None
-    }
-
-    fn emit_call(&mut self, item_key: &str, final_args: Option<&str>) -> Result<Option<ModelEvent>, ProviderError> {
-        let Some(call) = self.calls_by_item.get_mut(item_key) else {
-            return Ok(None);
-        };
-        if call.emitted {
-            return Ok(None);
-        }
-        if let Some(args) = final_args {
-            if !args.is_empty() {
-                call.arguments = args.to_owned();
-            }
-        }
-        let input: Value = if call.arguments.trim().is_empty() {
-            json!({})
-        } else {
-            serde_json::from_str(&call.arguments).map_err(|err| ProviderError::Protocol {
-                message: format!("invalid Responses function_call arguments JSON: {err}"),
-            })?
-        };
-        call.emitted = true;
-        self.emitted_tool_calls = true;
-        Ok(Some(ModelEvent::ToolCall {
-            call_id: CallId::new(call.call_id.clone()),
-            name: call.name.clone(),
-            input,
-        }))
     }
 }
 
 impl SseEventDecoder for ResponsesStreamDecoder {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError> {
         let trimmed = event.data.trim();
-        if trimmed.is_empty() || trimmed == "[DONE]" {
+        if trimmed.is_empty() {
             return Ok(Vec::new());
         }
-        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid JSON in Responses SSE frame: {err}"),
-        })?;
+        if trimmed == "[DONE]" {
+            return Ok(Vec::new());
+        }
 
-        let ev_type = val
+        let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
+            message: format!("invalid OpenAI Responses SSE JSON: {err}"),
+        })?;
+        self.saw_any_event = true;
+
+        let event_type = val
             .get("type")
             .and_then(Value::as_str)
             .or(event.event.as_deref())
             .unwrap_or("");
 
         let mut out = Vec::new();
-        match ev_type {
+
+        match event_type {
             "response.output_text.delta" => {
-                if let Some(text) = val.get("delta").and_then(Value::as_str) {
-                    if !text.is_empty() {
+                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
                         out.push(ModelEvent::TextDelta {
-                            text: text.to_owned(),
+                            text: delta.to_owned(),
                         });
                     }
                 }
             }
-            "response.reasoning_summary_text.delta"
-            | "response.reasoning_text.delta"
-            | "response.reasoning.delta" => {
-                if let Some(text) = val.get("delta").and_then(Value::as_str) {
-                    if !text.is_empty() {
+            "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+                if let Some(delta) = val.get("delta").and_then(Value::as_str) {
+                    if !delta.is_empty() {
                         out.push(ModelEvent::ReasoningDelta {
-                            text: text.to_owned(),
+                            text: delta.to_owned(),
                         });
                     }
                 }
@@ -408,164 +544,189 @@ impl SseEventDecoder for ResponsesStreamDecoder {
             "response.output_item.added" => {
                 if let Some(item) = val.get("item") {
                     if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let out_idx = val.get("output_index").and_then(Value::as_u64).map(|n| n as usize);
-                        let item_id = item
+                        let item_key = item
                             .get("id")
                             .and_then(Value::as_str)
                             .map(str::to_owned)
-                            .unwrap_or_else(|| format!("output_{}", out_idx.unwrap_or(0)));
+                            .unwrap_or_else(|| {
+                                val.get("output_index")
+                                    .and_then(Value::as_u64)
+                                    .unwrap_or(0)
+                                    .to_string()
+                            });
                         let call_id = item
                             .get("call_id")
                             .and_then(Value::as_str)
-                            .unwrap_or(item_id.as_str())
+                            .or_else(|| item.get("id").and_then(Value::as_str))
+                            .unwrap_or("")
                             .to_owned();
                         let name = item
                             .get("name")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        let initial_args = item
+                        let args = item
                             .get("arguments")
                             .and_then(Value::as_str)
                             .unwrap_or("")
                             .to_owned();
-                        if let Some(idx) = out_idx {
-                            self.item_id_by_output_index.insert(idx, item_id.clone());
-                        }
-                        self.calls_by_item.insert(
-                            item_id,
-                            PendingFunctionCall {
-                                call_id,
+                        self.active_calls.insert(
+                            item_key,
+                            ActiveFunctionCall {
+                                call_id: CallId::new(call_id),
                                 name,
-                                arguments: initial_args,
-                                emitted: false,
+                                arguments: args,
                             },
                         );
                     }
                 }
             }
             "response.function_call_arguments.delta" => {
+                let item_key = val
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        val.get("output_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .to_string()
+                    });
                 if let Some(delta) = val.get("delta").and_then(Value::as_str) {
-                    if let Some(key) = self.resolve_item_key(&val) {
-                        if let Some(call) = self.calls_by_item.get_mut(&key) {
-                            call.arguments.push_str(delta);
-                        }
+                    if let Some(call) = self.active_calls.get_mut(&item_key) {
+                        call.arguments.push_str(delta);
                     }
                 }
             }
             "response.function_call_arguments.done" => {
-                let final_args = val.get("arguments").and_then(Value::as_str);
-                if let Some(key) = self.resolve_item_key(&val) {
-                    if let Some(ev) = self.emit_call(&key, final_args)? {
-                        out.push(ev);
+                let item_key = val
+                    .get("item_id")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| {
+                        val.get("output_index")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0)
+                            .to_string()
+                    });
+                if let Some(full) = val.get("arguments").and_then(Value::as_str) {
+                    if let Some(call) = self.active_calls.get_mut(&item_key) {
+                        call.arguments = full.to_owned();
                     }
                 }
             }
             "response.output_item.done" => {
                 if let Some(item) = val.get("item") {
-                    if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                        let item_id = item
-                            .get("id")
-                            .and_then(Value::as_str)
-                            .map(str::to_owned)
-                            .or_else(|| self.resolve_item_key(&val));
-                        if let Some(key) = item_id {
-                            if !self.calls_by_item.contains_key(&key) {
-                                let call_id = item
-                                    .get("call_id")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or(key.as_str())
-                                    .to_owned();
-                                let name = item
-                                    .get("name")
-                                    .and_then(Value::as_str)
-                                    .unwrap_or("")
-                                    .to_owned();
-                                self.calls_by_item.insert(
-                                    key.clone(),
-                                    PendingFunctionCall {
-                                        call_id,
-                                        name,
-                                        arguments: String::new(),
-                                        emitted: false,
-                                    },
-                                );
-                            }
-                            let final_args = item.get("arguments").and_then(Value::as_str);
-                            if let Some(ev) = self.emit_call(&key, final_args)? {
-                                out.push(ev);
-                            }
+                    match item.get("type").and_then(Value::as_str) {
+                        Some("function_call") => {
+                            let item_key = item
+                                .get("id")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    val.get("output_index")
+                                        .and_then(Value::as_u64)
+                                        .unwrap_or(0)
+                                        .to_string()
+                                });
+                            let tracked = self.active_calls.remove(&item_key);
+                            let call_id = item
+                                .get("call_id")
+                                .and_then(Value::as_str)
+                                .or_else(|| tracked.as_ref().map(|t| t.call_id.as_str()))
+                                .unwrap_or("")
+                                .to_owned();
+                            let name = item
+                                .get("name")
+                                .and_then(Value::as_str)
+                                .or_else(|| tracked.as_ref().map(|t| t.name.as_str()))
+                                .unwrap_or("")
+                                .to_owned();
+                            let raw_args = item
+                                .get("arguments")
+                                .and_then(Value::as_str)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_owned)
+                                .or_else(|| tracked.map(|t| t.arguments))
+                                .unwrap_or_default();
+                            let input: Value = if raw_args.trim().is_empty() {
+                                json!({})
+                            } else {
+                                serde_json::from_str(&raw_args).map_err(|err| {
+                                    ProviderError::Protocol {
+                                        message: format!("invalid Responses function_call arguments: {err}"),
+                                    }
+                                })?
+                            };
+                            out.push(ModelEvent::ToolCall {
+                                call_id: CallId::new(call_id),
+                                name,
+                                input,
+                            });
                         }
+                        Some("reasoning") => {
+                            // B2: 完整捕获原生 reasoning item（含 id / summary / encrypted_content）。
+                            out.push(ModelEvent::NativeItemCaptured {
+                                item: NativeItem {
+                                    backend: "responses".to_owned(),
+                                    kind: "reasoning".to_owned(),
+                                    payload: item.clone(),
+                                },
+                            });
+                        }
+                        _ => {}
                     }
                 }
             }
             "response.completed" | "response.incomplete" => {
-                let resp = val.get("response").unwrap_or(&val);
-                if let Some(u) = resp.get("usage") {
-                    let usage = normalize_responses_usage(u);
-                    self.usage = Some(usage.clone());
-                    out.push(ModelEvent::Usage { usage });
+                self.saw_terminal_event = true;
+                if let Some(usage) = val.pointer("/response/usage") {
+                    out.push(ModelEvent::Usage {
+                        usage: self.parse_usage(usage),
+                    });
                 }
-                let native_reason = if ev_type == "response.incomplete" {
-                    resp.get("incomplete_details")
-                        .and_then(|d| d.get("reason"))
-                        .and_then(Value::as_str)
-                        .unwrap_or("incomplete")
-                        .to_owned()
-                } else {
-                    "completed".to_owned()
+                let native_status = val
+                    .pointer("/response/status")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                let finish_reason = match (event_type, val.pointer("/response/incomplete_details/reason").and_then(Value::as_str)) {
+                    ("response.incomplete", Some("max_output_tokens")) => "length".to_owned(),
+                    ("response.incomplete", Some(r)) => r.to_owned(),
+                    ("response.incomplete", None) => "incomplete".to_owned(),
+                    _ => "stop".to_owned(),
                 };
-                let finish_reason = if ev_type == "response.incomplete" {
-                    "length".to_owned()
-                } else if self.emitted_tool_calls {
-                    "tool_calls".to_owned()
-                } else {
-                    "stop".to_owned()
-                };
-                self.finished_emitted = true;
                 out.push(ModelEvent::Finished {
                     finish_reason,
-                    native_finish_reason: Some(native_reason),
+                    native_finish_reason: native_status,
                 });
             }
             "response.failed" | "error" => {
                 let msg = val
-                    .get("response")
-                    .and_then(|r| r.get("error"))
-                    .or_else(|| val.get("error"))
-                    .and_then(|e| e.get("message"))
+                    .pointer("/response/error/message")
+                    .or_else(|| val.pointer("/error/message"))
                     .and_then(Value::as_str)
-                    .unwrap_or("OpenAI Responses SSE error")
-                    .to_owned();
-                return Err(ProviderError::Protocol { message: msg });
+                    .unwrap_or("Responses stream error");
+                return Err(ProviderError::Protocol {
+                    message: msg.to_owned(),
+                });
             }
-            _ => {
-                // 忽略未知事件类型（如 response.created / response.in_progress 等）/ Ignore unknown events.
-            }
+            _ => {}
         }
+
         Ok(out)
     }
-}
 
-/// 将 OpenAI Responses API usage 规范化为 `in(未命中缓存) / cache_read / cache_write / out`。
-/// Normalize OpenAI Responses API usage into uncached input, cache_read, cache_write (=0), and output.
-pub fn normalize_responses_usage(u: &Value) -> TokenUsage {
-    let total_in = u.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let cache_read = u
-        .get("input_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let output = u.get("output_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let reasoning = u
-        .get("output_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64);
-    TokenUsage {
-        input_tokens: total_in.saturating_sub(cache_read),
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: 0,
-        reasoning_tokens: reasoning,
+    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
+        if !self.saw_any_event {
+            return Ok(Vec::new());
+        }
+        if !self.saw_terminal_event {
+            // S2: 提前 EOF 不得刷新未闭合的 function_call，必须显式报协议错误。
+            self.active_calls.clear();
+            return Err(ProviderError::Protocol {
+                message: "OpenAI Responses SSE stream ended prematurely before response.completed".to_owned(),
+            });
+        }
+        Ok(Vec::new())
     }
 }

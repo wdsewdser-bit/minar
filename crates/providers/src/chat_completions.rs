@@ -1,12 +1,13 @@
-//! OpenAI Chat Completions 与 DeepSeek 兼容 API Adapter（W07）。
-//! OpenAI Chat Completions and DeepSeek-compatible API adapter (W07).
+//! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
 //!
-//! 支持 / Supports:
-//! - `OpenAi`（`reasoning_effort`、`max_completion_tokens`、`prompt_tokens_details.cached_tokens`）；
-//! - `DeepSeek`（`thinking: {type: enabled|disabled}`、`reasoning_content` 流与历史开关、`prompt_cache_hit_tokens` / `prompt_cache_miss_tokens`、`deepseek:free_daily` 配额桶）；
-//! - 跨 chunk 分片工具调用参数（`choices[0].delta.tool_calls`）与 `[DONE]`/`EOF` 统一收尾。
+//! 支持特性 / Supported features:
+//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek 工具模式活跃循环保留 `reasoning_content`，OpenAI 绝不误发（B1）
+//! - 按模型能力校验 `ThinkingLevel`：OpenAI `Off` 发 `"none"`（拒绝 `o3` `Off`/`gpt-5` `XHigh`），DeepSeek `deepseek-reasoner` 拒绝 `Off`（B3）
+//! - DeepSeek 默认通道桶 `deepseek:api`，免费池显式白名单匹配（U2）；端到端 `quota_bucket_id` 与未知缓存写语义（U1/U3）
+//! - `[DONE]` + `finish_reason` 完整性校验与提前 EOF 丢弃未确认工具调用（S2）、O1 图像解析与 SEC1/SEC2
 
 use std::collections::BTreeMap;
+use std::fmt;
 use std::sync::Arc;
 
 use harness_types::{
@@ -17,17 +18,21 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::capabilities::DEFAULT_NATIVE_CACHE_TTL_SECS;
+use crate::capabilities::{
+    resolve_openai_reasoning_effort, CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode,
+    OpenAiReasoningMode, ProviderThinkingMode, DEFAULT_NATIVE_CACHE_TTL_SECS,
+};
 use crate::stream::{
-    post_sse_with_retry, sse_bytes_to_model_stream, HttpRequestSpec, HttpTransport,
-    ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
+    post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, HttpRequestSpec,
+    HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    build_request_key, compute_wire_hash, extract_tool_definitions, resolve_quota_bucket,
-    BoxFuture, ModelStream, NormalizedUsage, RequestProvider,
+    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
+    resolve_image_base64, resolve_quota_bucket, BoxFuture, ImageResolver, ModelStream,
+    PreparedBucketStore, RequestProvider,
 };
 
-/// Chat Completions 协议方言 / Wire dialect for Chat Completions compatible providers.
+/// Chat Completions 适配器方言 / Dialect for OpenAI-compatible Chat Completions adapters.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ChatCompletionsDialect {
@@ -35,37 +40,53 @@ pub enum ChatCompletionsDialect {
     DeepSeek,
 }
 
-/// Chat Completions Adapter 配置 / Configuration for `ChatCompletionsProvider`.
-#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+/// Chat Completions 适配器配置（自定义 `Debug` 脱敏 `api_key`，SEC1）。
+/// Configuration for `ChatCompletionsProvider` (custom `Debug` redacts `api_key`, SEC1).
+#[derive(Clone)]
 pub struct ChatCompletionsConfig {
     pub dialect: ChatCompletionsDialect,
     pub base_url: String,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub api_key: Option<String>,
     pub cache_ttl_secs: u64,
     pub strip_historical_thinking: bool,
     pub stream_include_usage: bool,
     pub default_quota_bucket_id: QuotaBucketId,
     pub retry_policy: RetryPolicy,
+    pub http_timeouts: HttpTimeoutConfig,
+}
+
+impl fmt::Debug for ChatCompletionsConfig {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_key = self.api_key.as_ref().map(|_| "[REDACTED]");
+        f.debug_struct("ChatCompletionsConfig")
+            .field("dialect", &self.dialect)
+            .field("base_url", &self.base_url)
+            .field("api_key", &redacted_key)
+            .field("cache_ttl_secs", &self.cache_ttl_secs)
+            .field("strip_historical_thinking", &self.strip_historical_thinking)
+            .field("stream_include_usage", &self.stream_include_usage)
+            .field("default_quota_bucket_id", &self.default_quota_bucket_id)
+            .field("retry_policy", &self.retry_policy)
+            .field("http_timeouts", &self.http_timeouts)
+            .finish()
+    }
 }
 
 impl ChatCompletionsConfig {
-    /// OpenAI Chat Completions 默认配置 / Default OpenAI Chat Completions config.
     pub fn openai() -> Self {
         Self {
             dialect: ChatCompletionsDialect::OpenAi,
-            base_url: "https://api.openai.com/v1".to_owned(),
+            base_url: "https://api.openai.com".to_owned(),
             api_key: None,
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
             strip_historical_thinking: true,
             stream_include_usage: true,
             default_quota_bucket_id: QuotaBucketId::new("openai:api"),
             retry_policy: RetryPolicy::default(),
+            http_timeouts: HttpTimeoutConfig::default(),
         }
     }
 
-    /// DeepSeek Chat Completions 兼容配置（默认接入 `deepseek:free_daily` 免费池）。
-    /// Default DeepSeek-compatible config (defaults to `deepseek:free_daily` quota bucket).
     pub fn deepseek() -> Self {
         Self {
             dialect: ChatCompletionsDialect::DeepSeek,
@@ -74,8 +95,10 @@ impl ChatCompletionsConfig {
             cache_ttl_secs: DEFAULT_NATIVE_CACHE_TTL_SECS,
             strip_historical_thinking: true,
             stream_include_usage: true,
-            default_quota_bucket_id: QuotaBucketId::new("deepseek:free_daily"),
+            // U2: DeepSeek 通道默认桶必须为 deepseek:api（免费池仅走显式模型白名单）。
+            default_quota_bucket_id: QuotaBucketId::new("deepseek:api"),
             retry_policy: RetryPolicy::default(),
+            http_timeouts: HttpTimeoutConfig::default(),
         }
     }
 }
@@ -86,23 +109,44 @@ impl Default for ChatCompletionsConfig {
     }
 }
 
-/// OpenAI Chat Completions / DeepSeek 兼容 Adapter / Chat Completions & DeepSeek adapter.
-#[derive(Clone)]
+/// OpenAI Chat Completions & DeepSeek 适配器 / Chat Completions provider adapter.
 pub struct ChatCompletionsProvider {
     config: ChatCompletionsConfig,
     transport: Arc<dyn HttpTransport>,
+    image_resolver: Option<Arc<dyn ImageResolver>>,
+    capabilities_table: CapabilityTable,
+    buckets: PreparedBucketStore,
 }
 
 impl ChatCompletionsProvider {
     pub fn new(config: ChatCompletionsConfig) -> Self {
-        Self {
-            config,
-            transport: Arc::new(ReqwestTransport::new()),
-        }
+        let transport = Arc::new(ReqwestTransport::with_timeouts(config.http_timeouts));
+        Self::with_transport(config, transport)
     }
 
     pub fn with_transport(config: ChatCompletionsConfig, transport: Arc<dyn HttpTransport>) -> Self {
-        Self { config, transport }
+        let mut ttl = ChannelTtlConfig::default();
+        match config.dialect {
+            ChatCompletionsDialect::OpenAi => ttl.openai_cache_ttl_secs = config.cache_ttl_secs,
+            ChatCompletionsDialect::DeepSeek => ttl.deepseek_cache_ttl_secs = config.cache_ttl_secs,
+        }
+        Self {
+            config,
+            transport,
+            image_resolver: None,
+            capabilities_table: CapabilityTable::new(ttl),
+            buckets: PreparedBucketStore::default(),
+        }
+    }
+
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn ImageResolver>) -> Self {
+        self.image_resolver = Some(resolver);
+        self
+    }
+
+    pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
+        self.capabilities_table = table;
+        self
     }
 
     pub fn config(&self) -> &ChatCompletionsConfig {
@@ -110,7 +154,12 @@ impl ChatCompletionsProvider {
     }
 
     pub fn build_payload(&self, req: &PreparedRequest) -> Result<Value, ProviderError> {
-        build_chat_completions_payload(req, &self.config)
+        build_chat_completions_payload_with_options(
+            req,
+            &self.config,
+            &self.capabilities_table,
+            self.image_resolver.as_deref(),
+        )
     }
 }
 
@@ -120,18 +169,26 @@ impl RequestProvider for ChatCompletionsProvider {
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
-        caps.thinking_text_available = ThinkingTextAvailability::Always;
         if self.config.dialect == ChatCompletionsDialect::DeepSeek {
             caps.supports_vision = false;
+            caps.thinking_text_available = ThinkingTextAvailability::Always;
         }
         caps
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = build_chat_completions_payload(&request, &self.config)?;
+        let payload = self.build_payload(&request)?;
+        let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
+        let bucket = resolve_quota_bucket(
+            &request.provider_id,
+            &request.model_id,
+            Some(&request.quota_bucket_id),
+            Some(&self.config.default_quota_bucket_id),
+        );
+        self.buckets.insert(&request_key, &wire_hash, bucket);
         Ok(WireRequest {
-            request_key: build_request_key(&request),
+            request_key,
             provider_id: request.provider_id,
             model_id: request.model_id,
             wire_hash,
@@ -144,247 +201,386 @@ impl RequestProvider for ChatCompletionsProvider {
         request: WireRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<ModelStream, ProviderError>> {
-        let config = self.config.clone();
         let transport = Arc::clone(&self.transport);
-        let quota_bucket_id = resolve_quota_bucket(
-            &request.provider_id,
-            &request.model_id,
-            None,
-            Some(&config.default_quota_bucket_id),
+        let retry_policy = self.config.retry_policy.clone();
+        let idle_timeout = self.config.http_timeouts.stream_idle_timeout;
+        let url = format!(
+            "{}/v1/chat/completions",
+            self.config.base_url.trim_end_matches('/')
         );
+        let api_key = self
+            .config
+            .api_key
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let dialect_label = match self.config.dialect {
+            ChatCompletionsDialect::OpenAi => "OpenAI",
+            ChatCompletionsDialect::DeepSeek => "DeepSeek",
+        };
+        let bucket = self
+            .buckets
+            .lookup(&request.request_key, &request.wire_hash)
+            .unwrap_or_else(|| {
+                resolve_quota_bucket(
+                    &request.provider_id,
+                    &request.model_id,
+                    None,
+                    Some(&self.config.default_quota_bucket_id),
+                )
+            });
+        let body = request.payload;
+
         Box::pin(async move {
-            let base = config.base_url.trim_end_matches('/');
-            let url = if base.ends_with("/chat/completions") {
-                base.to_owned()
-            } else {
-                format!("{base}/chat/completions")
-            };
-            let mut headers = vec![
-                ("content-type".to_owned(), "application/json".to_owned()),
-                ("accept".to_owned(), "text/event-stream".to_owned()),
-            ];
-            if let Some(ref key) = config.api_key {
-                if !key.trim().is_empty() {
-                    headers.push(("authorization".to_owned(), format!("Bearer {key}")));
-                }
-            }
+            let key = api_key.ok_or_else(|| ProviderError::AuthRequired {
+                message: format!("{dialect_label} Chat Completions api_key is not configured"),
+            })?;
             let spec = HttpRequestSpec {
                 url,
-                headers,
-                body: request.payload,
+                headers: vec![
+                    ("content-type".to_owned(), "application/json".to_owned()),
+                    ("authorization".to_owned(), format!("Bearer {key}")),
+                ],
+                body,
             };
-            let resp = post_sse_with_retry(&transport, spec, &config.retry_policy, cancel.clone()).await?;
-            let decoder = ChatCompletionsStreamDecoder::new(quota_bucket_id);
-            Ok(sse_bytes_to_model_stream(resp.stream, decoder, cancel))
+            let resp = post_sse_with_retry(&transport, spec, &retry_policy, cancel.clone()).await?;
+            let decoder = ChatCompletionsStreamDecoder::new(bucket);
+            Ok(sse_bytes_to_model_stream_with_idle_timeout(
+                resp.stream,
+                decoder,
+                cancel,
+                idle_timeout,
+            ))
         })
     }
 }
 
-/// 构造 OpenAI Chat Completions / DeepSeek 兼容请求载荷。
-/// Build wire payload for OpenAI Chat Completions or DeepSeek-compatible API.
 pub fn build_chat_completions_payload(
     req: &PreparedRequest,
     config: &ChatCompletionsConfig,
 ) -> Result<Value, ProviderError> {
-    let mut wire_messages: Vec<Value> = Vec::new();
+    let mut ttl = ChannelTtlConfig::default();
+    match config.dialect {
+        ChatCompletionsDialect::OpenAi => ttl.openai_cache_ttl_secs = config.cache_ttl_secs,
+        ChatCompletionsDialect::DeepSeek => ttl.deepseek_cache_ttl_secs = config.cache_ttl_secs,
+    }
+    let table = CapabilityTable::new(ttl);
+    build_chat_completions_payload_with_options(req, config, &table, None)
+}
 
-    let sys_joined: String = req
-        .system_layers
-        .iter()
-        .filter(|s| !s.trim().is_empty())
-        .cloned()
-        .collect::<Vec<_>>()
-        .join("\n\n");
-    if !sys_joined.is_empty() {
-        wire_messages.push(json!({
-            "role": "system",
-            "content": sys_joined,
-        }));
+pub fn build_chat_completions_payload_with_options(
+    req: &PreparedRequest,
+    config: &ChatCompletionsConfig,
+    table: &CapabilityTable,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Value, ProviderError> {
+    let mut payload = Map::new();
+    payload.insert("model".to_owned(), json!(req.model_id));
+    payload.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
+    payload.insert("stream".to_owned(), json!(true));
+    if config.stream_include_usage {
+        payload.insert("stream_options".to_owned(), json!({ "include_usage": true }));
     }
 
-    for msg in &req.messages {
-        append_chat_messages(&mut wire_messages, msg, config.strip_historical_thinking);
-    }
+    // B3: 按 Dialect 与模型能力校验并设置思考参数。
+    apply_chat_thinking_config(&mut payload, req, config, table)?;
 
-    let tools: Vec<Value> = extract_tool_definitions(&req.tools_schema)
+    let tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()
-        .map(|t| {
+        .map(|tool| {
             json!({
                 "type": "function",
                 "function": {
-                    "name": t.name,
-                    "description": t.description,
-                    "parameters": t.parameters,
+                    "name": tool.name,
+                    "description": tool.description,
+                    "parameters": tool.parameters,
                 }
             })
         })
         .collect();
-
-    let mut body = Map::new();
-    body.insert("model".to_owned(), Value::String(req.model_id.clone()));
-    body.insert("messages".to_owned(), Value::Array(wire_messages));
-    body.insert("stream".to_owned(), Value::Bool(true));
-    if config.stream_include_usage {
-        body.insert("stream_options".to_owned(), json!({ "include_usage": true }));
+    let has_tools = !tools_arr.is_empty();
+    if has_tools {
+        payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
+    let active_turn_start = active_turn_start_index(&req.messages);
+    let messages = convert_chat_messages(
+        &req.system_layers,
+        &req.messages,
+        config.dialect,
+        has_tools,
+        active_turn_start,
+        config.strip_historical_thinking,
+        image_resolver,
+    )?;
+    payload.insert("messages".to_owned(), Value::Array(messages));
+
+    Ok(Value::Object(payload))
+}
+
+fn apply_chat_thinking_config(
+    payload: &mut Map<String, Value>,
+    req: &PreparedRequest,
+    config: &ChatCompletionsConfig,
+    table: &CapabilityTable,
+) -> Result<(), ProviderError> {
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
-            body.insert("max_completion_tokens".to_owned(), json!(req.max_output_tokens));
-            if let Some(effort) = map_openai_reasoning_effort(req.thinking) {
-                body.insert("reasoning_effort".to_owned(), Value::String(effort.to_owned()));
+            let mode = match table
+                .get(req.provider_id.as_str(), &req.model_id)
+                .or_else(|| table.get("openai", &req.model_id))
+                .or_else(|| table.get_by_model_id(&req.model_id))
+            {
+                Some(entry) => match entry.thinking_mode {
+                    ProviderThinkingMode::OpenAi(m) => m,
+                    _ => {
+                        return Err(ProviderError::CapabilityUnsupported {
+                            capability: format!("non-OpenAI model {} on OpenAI Chat adapter", req.model_id),
+                        });
+                    }
+                },
+                None => OpenAiReasoningMode::Efforts {
+                    allow_none: true,
+                    allow_xhigh: true,
+                },
+            };
+            if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, mode, req.thinking)? {
+                payload.insert("reasoning_effort".to_owned(), json!(effort));
             }
         }
         ChatCompletionsDialect::DeepSeek => {
-            body.insert("max_tokens".to_owned(), json!(req.max_output_tokens));
-            let thinking_type = match req.thinking {
-                ThinkingLevel::Off => "disabled",
-                ThinkingLevel::Low
-                | ThinkingLevel::Medium
-                | ThinkingLevel::High
-                | ThinkingLevel::XHigh => "enabled",
-            };
-            body.insert("thinking".to_owned(), json!({ "type": thinking_type }));
-        }
-    }
-
-    if !tools.is_empty() {
-        body.insert("tools".to_owned(), Value::Array(tools));
-    }
-
-    Ok(Value::Object(body))
-}
-
-fn map_openai_reasoning_effort(level: ThinkingLevel) -> Option<&'static str> {
-    match level {
-        ThinkingLevel::Off => None,
-        ThinkingLevel::Low => Some("low"),
-        ThinkingLevel::Medium => Some("medium"),
-        ThinkingLevel::High => Some("high"),
-        ThinkingLevel::XHigh => Some("xhigh"),
-    }
-}
-
-fn append_chat_messages(
-    out: &mut Vec<Value>,
-    msg: &Message,
-    strip_historical_thinking: bool,
-) {
-    if msg.role == Role::Tool {
-        for block in &msg.blocks {
-            match block {
-                Block::ToolResult { call_id, content, .. } => {
-                    out.push(json!({
-                        "role": "tool",
-                        "tool_call_id": call_id.as_str(),
-                        "content": content,
-                    }));
-                }
-                Block::Text { text } => {
-                    out.push(json!({
-                        "role": "user",
-                        "content": text,
-                    }));
-                }
-                _ => {}
-            }
-        }
-        return;
-    }
-
-    let role_str = match msg.role {
-        Role::System => "system",
-        Role::User => "user",
-        Role::Assistant => "assistant",
-        Role::Tool => unreachable!(),
-    };
-
-    let mut text_parts: Vec<String> = Vec::new();
-    let mut reasoning_parts: Vec<String> = Vec::new();
-    let mut tool_calls: Vec<Value> = Vec::new();
-    let mut trailing_tool_results: Vec<Value> = Vec::new();
-
-    for block in &msg.blocks {
-        match block {
-            Block::Text { text } => text_parts.push(text.clone()),
-            Block::Reasoning { text, .. } => {
-                if !(strip_historical_thinking && msg.complete) {
-                    reasoning_parts.push(text.clone());
-                }
-            }
-            Block::ToolUse { call_id, name, input, .. } => {
-                let args = serde_json::to_string(input).unwrap_or_else(|_| "{}".to_owned());
-                tool_calls.push(json!({
-                    "id": call_id.as_str(),
-                    "type": "function",
-                    "function": {
-                        "name": name,
-                        "arguments": args,
+            let ds_mode = match table
+                .get(req.provider_id.as_str(), &req.model_id)
+                .or_else(|| table.get("deepseek", &req.model_id))
+                .or_else(|| table.get_by_model_id(&req.model_id))
+            {
+                Some(entry) => match entry.thinking_mode {
+                    ProviderThinkingMode::DeepSeek(m) => m,
+                    _ => {
+                        return Err(ProviderError::CapabilityUnsupported {
+                            capability: format!("non-DeepSeek model {} on DeepSeek Chat adapter", req.model_id),
+                        });
                     }
-                }));
-            }
-            Block::ToolResult { call_id, content, .. } => {
-                trailing_tool_results.push(json!({
-                    "role": "tool",
-                    "tool_call_id": call_id.as_str(),
-                    "content": content,
-                }));
-            }
-            Block::Image { blob, alt_text } => {
-                let desc = match alt_text {
-                    Some(alt) if !alt.is_empty() => format!("[image:{} rev:{} alt:{}]", blob.media_type, blob.rev_short, alt),
-                    _ => format!("[image:{} rev:{} blake3:{}]", blob.media_type, blob.rev_short, blob.blake3),
-                };
-                text_parts.push(desc);
-            }
-            Block::PrefetchedContext { slices } => {
-                let rendered: Vec<String> = slices
-                    .iter()
-                    .map(|s| format!("<slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\" reason=\"{}\">\n{}\n</slice>", s.path, s.start_line, s.end_line, s.rev_short, s.reason, s.verbatim_lines))
-                    .collect();
-                text_parts.push(format!("<prefetched_context>\n{}\n</prefetched_context>", rendered.join("\n")));
-            }
-            Block::SystemSquash { summary, squashed_through_seq } => {
-                text_parts.push(format!("<system_squash through_seq=\"{squashed_through_seq}\">{summary}</system_squash>"));
+                },
+                None => DeepSeekThinkingMode::Toggleable,
+            };
+            match (ds_mode, req.thinking) {
+                (DeepSeekThinkingMode::AlwaysOn, ThinkingLevel::Off) => {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!(
+                            "thinking=off is not supported by always-on DeepSeek model {}",
+                            req.model_id
+                        ),
+                    });
+                }
+                (_, ThinkingLevel::Off) => {
+                    payload.insert("thinking".to_owned(), json!({ "type": "disabled" }));
+                }
+                (_, _) => {
+                    payload.insert("thinking".to_owned(), json!({ "type": "enabled" }));
+                }
             }
         }
     }
-
-    if !text_parts.is_empty() || !tool_calls.is_empty() || !reasoning_parts.is_empty() {
-        let mut obj = Map::new();
-        obj.insert("role".to_owned(), Value::String(role_str.to_owned()));
-        if text_parts.is_empty() {
-            obj.insert("content".to_owned(), Value::Null);
-        } else {
-            obj.insert("content".to_owned(), Value::String(text_parts.join("\n")));
-        }
-        if !reasoning_parts.is_empty() && msg.role == Role::Assistant {
-            obj.insert("reasoning_content".to_owned(), Value::String(reasoning_parts.join("\n")));
-        }
-        if !tool_calls.is_empty() && msg.role == Role::Assistant {
-            obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
-        }
-        out.push(Value::Object(obj));
-    }
-    out.extend(trailing_tool_results);
+    Ok(())
 }
 
-#[derive(Debug, Default)]
-struct PendingToolCall {
-    call_id: String,
+fn convert_chat_messages(
+    system_layers: &[String],
+    messages: &[Message],
+    dialect: ChatCompletionsDialect,
+    has_tools: bool,
+    active_turn_start: usize,
+    strip_historical_thinking: bool,
+    image_resolver: Option<&dyn ImageResolver>,
+) -> Result<Vec<Value>, ProviderError> {
+    let mut out = Vec::new();
+
+    let non_empty_sys: Vec<&str> = system_layers
+        .iter()
+        .map(String::as_str)
+        .filter(|s| !s.is_empty())
+        .collect();
+    if !non_empty_sys.is_empty() {
+        out.push(json!({
+            "role": "system",
+            "content": non_empty_sys.join("\n\n"),
+        }));
+    }
+
+    for (msg_idx, msg) in messages.iter().enumerate() {
+        match msg.role {
+            Role::System => {
+                let text: Vec<&str> = msg
+                    .blocks
+                    .iter()
+                    .filter_map(|b| match b {
+                        Block::Text { text } => Some(text.as_str()),
+                        Block::SystemSquash { summary, .. } => Some(summary.as_str()),
+                        _ => None,
+                    })
+                    .collect();
+                if !text.is_empty() {
+                    out.push(json!({
+                        "role": "system",
+                        "content": text.join("\n"),
+                    }));
+                }
+            }
+            Role::User => {
+                let mut parts: Vec<Value> = Vec::new();
+                let mut tool_results: Vec<Value> = Vec::new();
+                for block in &msg.blocks {
+                    match block {
+                        Block::Text { text } => {
+                            parts.push(json!({ "type": "text", "text": text }));
+                        }
+                        Block::Image { blob, .. } => {
+                            if dialect == ChatCompletionsDialect::DeepSeek {
+                                return Err(ProviderError::CapabilityUnsupported {
+                                    capability: format!(
+                                        "vision image blob {} is not supported by DeepSeek Chat Completions",
+                                        blob.rev_short
+                                    ),
+                                });
+                            }
+                            let b64 = resolve_image_base64(image_resolver, blob)?;
+                            let data_uri = format!("data:{};base64,{b64}", blob.media_type);
+                            parts.push(json!({
+                                "type": "image_url",
+                                "image_url": { "url": data_uri },
+                            }));
+                        }
+                        Block::PrefetchedContext { slices } => {
+                            for slice in slices {
+                                parts.push(json!({
+                                    "type": "text",
+                                    "text": format!("[prefetch {}:{}..{} @ {}]\n{}", slice.path, slice.start_line, slice.end_line, slice.rev_short, slice.verbatim_lines),
+                                }));
+                            }
+                        }
+                        Block::SystemSquash { summary, .. } => {
+                            parts.push(json!({ "type": "text", "text": summary }));
+                        }
+                        Block::ToolResult { call_id, content, .. } => {
+                            tool_results.push(json!({
+                                "role": "tool",
+                                "tool_call_id": call_id.as_str(),
+                                "content": content,
+                            }));
+                        }
+                        Block::Reasoning { .. } | Block::ToolUse { .. } => {}
+                    }
+                }
+                if !parts.is_empty() {
+                    let all_text = parts.iter().all(|p| p.get("type").and_then(Value::as_str) == Some("text"));
+                    if all_text {
+                        let merged: Vec<&str> = parts
+                            .iter()
+                            .filter_map(|p| p.get("text").and_then(Value::as_str))
+                            .collect();
+                        out.push(json!({
+                            "role": "user",
+                            "content": merged.join("\n"),
+                        }));
+                    } else {
+                        out.push(json!({
+                            "role": "user",
+                            "content": parts,
+                        }));
+                    }
+                }
+                out.extend(tool_results);
+            }
+            Role::Tool => {
+                for block in &msg.blocks {
+                    if let Block::ToolResult { call_id, content, .. } = block {
+                        out.push(json!({
+                            "role": "tool",
+                            "tool_call_id": call_id.as_str(),
+                            "content": content,
+                        }));
+                    }
+                }
+            }
+            Role::Assistant => {
+                let mut text_parts: Vec<&str> = Vec::new();
+                let mut reasoning_parts: Vec<&str> = Vec::new();
+                let mut tool_calls: Vec<Value> = Vec::new();
+                for block in &msg.blocks {
+                    match block {
+                        Block::Text { text } => text_parts.push(text.as_str()),
+                        Block::Reasoning { text, .. } => reasoning_parts.push(text.as_str()),
+                        Block::ToolUse { call_id, name, input, .. } => {
+                            let arguments = serde_json::to_string(input).map_err(|err| {
+                                ProviderError::Protocol {
+                                    message: format!("failed to serialize chat tool arguments: {err}"),
+                                }
+                            })?;
+                            tool_calls.push(json!({
+                                "id": call_id.as_str(),
+                                "type": "function",
+                                "function": {
+                                    "name": name,
+                                    "arguments": arguments,
+                                }
+                            }));
+                        }
+                        _ => {}
+                    }
+                }
+
+                let mut obj = Map::new();
+                obj.insert("role".to_owned(), json!("assistant"));
+                if text_parts.is_empty() && !tool_calls.is_empty() {
+                    obj.insert("content".to_owned(), Value::Null);
+                } else {
+                    obj.insert("content".to_owned(), json!(text_parts.join("")));
+                }
+                if !tool_calls.is_empty() {
+                    obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
+                }
+
+                // B1: OpenAI 方言绝不发送 DeepSeek reasoning_content；
+                // DeepSeek 在活跃工具循环（msg_idx >= active_turn_start）或工具调用模式下保留 reasoning_content。
+                if dialect == ChatCompletionsDialect::DeepSeek {
+                    let in_active_loop = msg_idx >= active_turn_start || !msg.complete;
+                    let keep_reasoning =
+                        in_active_loop || !strip_historical_thinking || (has_tools && !strip_historical_thinking);
+                    if keep_reasoning && !reasoning_parts.is_empty() {
+                        obj.insert(
+                            "reasoning_content".to_owned(),
+                            json!(reasoning_parts.join("")),
+                        );
+                    }
+                }
+
+                out.push(Value::Object(obj));
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+#[derive(Clone, Debug, Default)]
+struct ActiveChatToolCall {
+    id: String,
     name: String,
     arguments: String,
 }
 
-/// OpenAI Chat Completions / DeepSeek SSE 流解码器。
-/// Stateful SSE event decoder for OpenAI Chat Completions & DeepSeek streams.
+/// Chat Completions SSE 流解码器 / Stateful decoder for OpenAI/DeepSeek Chat Completions SSE streams.
 pub struct ChatCompletionsStreamDecoder {
     quota_bucket_id: QuotaBucketId,
-    tool_calls: BTreeMap<usize, PendingToolCall>,
-    usage: Option<TokenUsage>,
+    tool_calls: BTreeMap<usize, ActiveChatToolCall>,
+    saw_any_event: bool,
+    saw_done: bool,
     finish_reason: Option<String>,
-    native_finish_reason: Option<String>,
-    finished_emitted: bool,
+    latest_usage: Option<TokenUsage>,
+    emitted_usage: bool,
+    emitted_finished: bool,
 }
 
 impl ChatCompletionsStreamDecoder {
@@ -392,58 +588,74 @@ impl ChatCompletionsStreamDecoder {
         Self {
             quota_bucket_id,
             tool_calls: BTreeMap::new(),
-            usage: None,
+            saw_any_event: false,
+            saw_done: false,
             finish_reason: None,
-            native_finish_reason: None,
-            finished_emitted: false,
+            latest_usage: None,
+            emitted_usage: false,
+            emitted_finished: false,
         }
     }
 
-    pub fn normalized_usage(&self) -> Option<NormalizedUsage> {
-        self.usage
-            .as_ref()
-            .map(|u| NormalizedUsage::from_token_usage(self.quota_bucket_id.clone(), u.clone()))
+    fn parse_usage(&self, usage: &Value) -> TokenUsage {
+        let prompt_tokens = usage
+            .get("prompt_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let cache_read_tokens = usage
+            .pointer("/prompt_tokens_details/cached_tokens")
+            .and_then(Value::as_u64)
+            .or_else(|| usage.get("prompt_cache_hit_tokens").and_then(Value::as_u64))
+            .unwrap_or(0);
+        let uncached_input = prompt_tokens.saturating_sub(cache_read_tokens);
+        let output_tokens = usage
+            .get("completion_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning_tokens = usage
+            .pointer("/completion_tokens_details/reasoning_tokens")
+            .and_then(Value::as_u64);
+        TokenUsage {
+            input_tokens: uncached_input,
+            output_tokens,
+            cache_read_tokens,
+            // U3: Chat Completions 不报告显式缓存写入，保留 unknown 状态。
+            cache_write_tokens: 0,
+            reasoning_tokens,
+            cache_write_known: false,
+            cache_write_5m_tokens: None,
+            cache_write_1h_tokens: None,
+            quota_bucket_id: Some(self.quota_bucket_id.clone()),
+        }
     }
 
     fn flush_tool_calls(&mut self, out: &mut Vec<ModelEvent>) -> Result<(), ProviderError> {
-        let pending = std::mem::take(&mut self.tool_calls);
-        for (idx, tc) in pending {
+        let calls = std::mem::take(&mut self.tool_calls);
+        for (_, tc) in calls {
             let input: Value = if tc.arguments.trim().is_empty() {
                 json!({})
             } else {
                 serde_json::from_str(&tc.arguments).map_err(|err| ProviderError::Protocol {
-                    message: format!("invalid Chat Completions tool call arguments JSON: {err}"),
+                    message: format!("invalid Chat Completions tool arguments: {err}"),
                 })?
             };
-            let call_id = if tc.call_id.is_empty() {
-                format!("call_{idx}")
-            } else {
-                tc.call_id
-            };
             out.push(ModelEvent::ToolCall {
-                call_id: CallId::new(call_id),
+                call_id: CallId::new(tc.id),
                 name: tc.name,
                 input,
             });
         }
         Ok(())
     }
+}
 
-    fn finalize_stream(&mut self, out: &mut Vec<ModelEvent>) -> Result<(), ProviderError> {
-        self.flush_tool_calls(out)?;
-        if let Some(usage) = self.usage.take() {
-            out.push(ModelEvent::Usage { usage });
-        }
-        if !self.finished_emitted {
-            if let Some(reason) = self.finish_reason.take() {
-                self.finished_emitted = true;
-                out.push(ModelEvent::Finished {
-                    finish_reason: reason,
-                    native_finish_reason: self.native_finish_reason.take(),
-                });
-            }
-        }
-        Ok(())
+fn map_chat_finish_reason(native: Option<&str>) -> String {
+    match native {
+        Some("tool_calls") => "tool_calls".to_owned(),
+        Some("length") => "length".to_owned(),
+        Some("stop") => "stop".to_owned(),
+        Some(other) if !other.is_empty() => other.to_owned(),
+        _ => "stop".to_owned(),
     }
 }
 
@@ -453,78 +665,84 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
         if trimmed.is_empty() {
             return Ok(Vec::new());
         }
+
         if trimmed == "[DONE]" {
+            self.saw_done = true;
             let mut out = Vec::new();
-            if self.finish_reason.is_none() && !self.finished_emitted {
-                self.finish_reason = Some(if self.tool_calls.is_empty() {
-                    "stop".to_owned()
-                } else {
-                    "tool_calls".to_owned()
-                });
+            if self.saw_any_event && self.finish_reason.is_some() {
+                self.flush_tool_calls(&mut out)?;
+                if !self.emitted_usage {
+                    if let Some(usage) = self.latest_usage.take() {
+                        self.emitted_usage = true;
+                        out.push(ModelEvent::Usage { usage });
+                    }
+                }
+                if !self.emitted_finished {
+                    self.emitted_finished = true;
+                    out.push(ModelEvent::Finished {
+                        finish_reason: map_chat_finish_reason(self.finish_reason.as_deref()),
+                        native_finish_reason: self.finish_reason.clone(),
+                    });
+                }
             }
-            self.finalize_stream(&mut out)?;
             return Ok(out);
         }
 
         let val: Value = serde_json::from_str(trimmed).map_err(|err| ProviderError::Protocol {
-            message: format!("invalid JSON in Chat Completions SSE frame: {err}"),
+            message: format!("invalid Chat Completions SSE JSON: {err}"),
         })?;
+        self.saw_any_event = true;
 
         if let Some(err_obj) = val.get("error") {
             if !err_obj.is_null() {
                 let msg = err_obj
                     .get("message")
                     .and_then(Value::as_str)
-                    .unwrap_or("Chat Completions SSE error")
-                    .to_owned();
-                return Err(ProviderError::Protocol { message: msg });
+                    .unwrap_or("Chat Completions stream error");
+                return Err(ProviderError::Protocol {
+                    message: msg.to_owned(),
+                });
+            }
+        }
+
+        if let Some(usage) = val.get("usage") {
+            if usage.is_object() {
+                self.latest_usage = Some(self.parse_usage(usage));
             }
         }
 
         let mut out = Vec::new();
-
-        if let Some(u) = val.get("usage") {
-            if !u.is_null() {
-                let usage = normalize_chat_completions_usage(u);
-                self.usage = Some(usage);
-            }
-        }
-
         if let Some(choices) = val.get("choices").and_then(Value::as_array) {
-            if let Some(choice) = choices.first() {
+            for choice in choices {
                 if let Some(delta) = choice.get("delta") {
                     if let Some(reasoning) = delta
                         .get("reasoning_content")
-                        .or_else(|| delta.get("reasoning"))
                         .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
                     {
-                        if !reasoning.is_empty() {
-                            out.push(ModelEvent::ReasoningDelta {
-                                text: reasoning.to_owned(),
-                            });
-                        }
+                        out.push(ModelEvent::ReasoningDelta {
+                            text: reasoning.to_owned(),
+                        });
                     }
-                    if let Some(text) = delta.get("content").and_then(Value::as_str) {
-                        if !text.is_empty() {
-                            out.push(ModelEvent::TextDelta {
-                                text: text.to_owned(),
-                            });
-                        }
+                    if let Some(text) = delta
+                        .get("content")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty())
+                    {
+                        out.push(ModelEvent::TextDelta {
+                            text: text.to_owned(),
+                        });
                     }
                     if let Some(tcs) = delta.get("tool_calls").and_then(Value::as_array) {
                         for tc in tcs {
-                            let idx = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
-                            let entry = self.tool_calls.entry(idx).or_default();
+                            let index = tc.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+                            let entry = self.tool_calls.entry(index).or_default();
                             if let Some(id) = tc.get("id").and_then(Value::as_str) {
-                                if !id.is_empty() {
-                                    entry.call_id = id.to_owned();
-                                }
+                                entry.id = id.to_owned();
                             }
                             if let Some(func) = tc.get("function") {
                                 if let Some(name) = func.get("name").and_then(Value::as_str) {
-                                    if !name.is_empty() {
-                                        entry.name.push_str(name);
-                                    }
+                                    entry.name.push_str(name);
                                 }
                                 if let Some(args) = func.get("arguments").and_then(Value::as_str) {
                                     entry.arguments.push_str(args);
@@ -533,10 +751,8 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
                         }
                     }
                 }
-                if let Some(fr) = choice.get("finish_reason").and_then(Value::as_str) {
-                    self.flush_tool_calls(&mut out)?;
-                    self.native_finish_reason = Some(fr.to_owned());
-                    self.finish_reason = Some(fr.to_owned());
+                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                    self.finish_reason = Some(reason.to_owned());
                 }
             }
         }
@@ -545,42 +761,16 @@ impl SseEventDecoder for ChatCompletionsStreamDecoder {
     }
 
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
-        let mut out = Vec::new();
-        self.finalize_stream(&mut out)?;
-        Ok(out)
-    }
-}
-
-/// 将 OpenAI Chat Completions / DeepSeek usage 规范化为 `in(未命中缓存) / cache_read / cache_write(=0) / out`。
-/// Normalize OpenAI Chat Completions / DeepSeek usage into uncached input, cache_read, cache_write (=0), and output.
-pub fn normalize_chat_completions_usage(u: &Value) -> TokenUsage {
-    let prompt_tokens = u.get("prompt_tokens").and_then(Value::as_u64).unwrap_or(0);
-    let ds_hit = u.get("prompt_cache_hit_tokens").and_then(Value::as_u64);
-    let ds_miss = u.get("prompt_cache_miss_tokens").and_then(Value::as_u64);
-    let oai_cached = u
-        .get("prompt_tokens_details")
-        .and_then(|d| d.get("cached_tokens"))
-        .and_then(Value::as_u64);
-
-    let cache_read = ds_hit.or(oai_cached).unwrap_or(0);
-    let input_uncached = match ds_miss {
-        Some(miss) => miss,
-        None => prompt_tokens.saturating_sub(cache_read),
-    };
-    let output = u
-        .get("completion_tokens")
-        .and_then(Value::as_u64)
-        .unwrap_or(0);
-    let reasoning = u
-        .get("completion_tokens_details")
-        .and_then(|d| d.get("reasoning_tokens"))
-        .and_then(Value::as_u64);
-
-    TokenUsage {
-        input_tokens: input_uncached,
-        output_tokens: output,
-        cache_read_tokens: cache_read,
-        cache_write_tokens: 0,
-        reasoning_tokens: reasoning,
+        if !self.saw_any_event && !self.saw_done {
+            return Ok(Vec::new());
+        }
+        if !self.saw_done || self.finish_reason.is_none() {
+            // S2: 提前 EOF 不得刷新未确认的 tool_calls，必须显式报协议错误。
+            self.tool_calls.clear();
+            return Err(ProviderError::Protocol {
+                message: "Chat Completions SSE stream ended prematurely without finish_reason and [DONE]".to_owned(),
+            });
+        }
+        Ok(Vec::new())
     }
 }

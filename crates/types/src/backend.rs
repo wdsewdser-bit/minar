@@ -12,7 +12,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use thiserror::Error;
 
-use crate::events::Message;
+use crate::events::{Message, NativeItem};
 use crate::ids::{CallId, CheckpointId, ProviderId, QuotaBucketId, RunId, SessionId, StepId};
 use crate::tiers::{ThinkingLevel, Tier};
 
@@ -164,6 +164,21 @@ pub struct TokenUsage {
     pub cache_write_tokens: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning_tokens: Option<u64>,
+    /// 缓存写入 Token 是否由供应商明确报告（false 表示未知，禁止与明确报告为 0 混淆）。
+    /// Whether cache write tokens were explicitly reported by the provider (false => unknown, not zero).
+    #[serde(default)]
+    pub cache_write_known: bool,
+    /// 5 分钟 TTL 缓存写入 Token 分项（如 Anthropic ephemeral_5m_input_tokens）。
+    /// 5-minute TTL cache write token breakdown (e.g. Anthropic ephemeral_5m_input_tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_5m_tokens: Option<u64>,
+    /// 1 小时 TTL 缓存写入 Token 分项（如 Anthropic ephemeral_1h_input_tokens）。
+    /// 1-hour TTL cache write token breakdown (e.g. Anthropic ephemeral_1h_input_tokens).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_1h_tokens: Option<u64>,
+    /// 本次请求解析出的归属配额桶 ID / Resolved quota bucket ID for this request.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_bucket_id: Option<QuotaBucketId>,
 }
 
 /// 逻辑层准备好的请求（尚未序列化为具体厂商 wire 格式）/ Logical prepared model request.
@@ -265,6 +280,11 @@ pub enum ModelEvent {
         call_id: CallId,
         name: String,
         input: Value,
+    },
+    /// 原生可验证推理/签名块捕获（如 Anthropic thinking+signature / redacted_thinking 或 OpenAI Responses reasoning item）。
+    /// Captured opaque native item for verbatim replay (e.g. Anthropic thinking+signature / Responses reasoning item).
+    NativeItemCaptured {
+        item: NativeItem,
     },
     Usage {
         usage: TokenUsage,

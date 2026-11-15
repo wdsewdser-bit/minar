@@ -674,6 +674,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
             cache_read_tokens: 900,
             cache_write_tokens: 0,
             reasoning_tokens: Some(50),
+            cache_write_known: true,
+            cache_write_5m_tokens: Some(0),
+            cache_write_1h_tokens: None,
+            quota_bucket_id: Some(QuotaBucketId::new("anthropic:api")),
         },
     });
     assert_eq!(roundtrip(&be), be);

@@ -2,6 +2,8 @@
 //! Byte-level SSE parser, 429/529 exponential backoff with retry-after, and async HTTP transport (W07).
 
 use std::collections::VecDeque;
+use std::fmt;
+use std::future::Future;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
@@ -12,9 +14,14 @@ use futures_core::Stream;
 use harness_types::{ModelEvent, ProviderError};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use tokio_util::sync::CancellationToken;
+use tokio_util::sync::{CancellationToken, WaitForCancellationFutureOwned};
 
 use crate::{BoxFuture, ModelStream};
+
+/// 默认连接超时（秒）/ Default HTTP TCP+TLS connect timeout.
+pub const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// 默认流空闲读超时（秒）/ Default SSE stream idle read timeout.
+pub const DEFAULT_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// 单个解析后的 SSE 事件帧 / Single decoded SSE event frame.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -25,8 +32,6 @@ pub struct SseEvent {
     pub retry_ms: Option<u64>,
 }
 
-/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行。
-/// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
 #[derive(Clone, Debug, Default)]
 struct SseFrameState {
     event_type: Option<String>,
@@ -35,7 +40,7 @@ struct SseFrameState {
     retry_ms: Option<u64>,
 }
 
-/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行。
+/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行（LF / CRLF）。
 /// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
 #[derive(Clone, Debug, Default)]
 pub struct SseParser {
@@ -64,8 +69,6 @@ impl SseParser {
             self.byte_buf.extend_from_slice(chunk);
         }
 
-        // 仅在流开头检查一次 UTF-8 BOM（0xEF 0xBB 0xBF），允许 BOM 本身跨 chunk。
-        // Strip a single leading UTF-8 BOM at stream start, even if split across chunks.
         if !self.bom_checked {
             const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
             if self.byte_buf.len() >= 3 {
@@ -89,8 +92,6 @@ impl SseParser {
             if line_bytes.last() == Some(&b'\r') {
                 line_bytes = &line_bytes[..line_bytes.len() - 1];
             }
-            // 因为 '\n' (0x0A) 绝不会出现在多字节 UTF-8 序列中，到达换行符时多字节字符已完整。
-            // Since '\n' (0x0A) never appears inside multi-byte UTF-8, any split character is complete by '\n'.
             let line = std::str::from_utf8(line_bytes).map_err(|err| ProviderError::Protocol {
                 message: format!("invalid UTF-8 sequence in SSE stream: {err}"),
             })?;
@@ -107,11 +108,9 @@ impl SseParser {
         Ok(out)
     }
 
-    /// 到达流 EOF 时收尾：未闭合的事件（缺少空行终止符或半行字节）安全丢弃且不崩溃。
-    /// Finalize at stream EOF: unclosed trailing events or partial lines are safely discarded without panicking.
+    /// 到达流 EOF 时收尾：未闭合的 SSE 帧安全丢弃且不崩溃。
+    /// Finalize at stream EOF: unclosed trailing frames are safely discarded without panicking.
     pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
-        // 按 WHATWG SSE 规范，未以空行结束的事件不触发派发；清理残留缓冲以确保幂等与安全。
-        // Per WHATWG SSE, events without a terminating blank line are not dispatched.
         self.byte_buf.clear();
         self.state.data_lines.clear();
         self.state.event_type = None;
@@ -150,9 +149,7 @@ impl SseFrameState {
                     }
                 }
             }
-            _ => {
-                // 未知字段按 SSE 规范静默忽略 / Ignore unknown SSE fields per spec.
-            }
+            _ => {}
         }
         None
     }
@@ -212,6 +209,22 @@ impl RetryPolicy {
     }
 }
 
+/// HTTP 连接超时与流空闲超时配置（SEC2）/ HTTP connect and stream idle read timeout settings (SEC2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HttpTimeoutConfig {
+    pub connect_timeout: Duration,
+    pub stream_idle_timeout: Duration,
+}
+
+impl Default for HttpTimeoutConfig {
+    fn default() -> Self {
+        Self {
+            connect_timeout: DEFAULT_CONNECT_TIMEOUT,
+            stream_idle_timeout: DEFAULT_STREAM_IDLE_TIMEOUT,
+        }
+    }
+}
+
 /// 解析 `retry-after-ms` 或 `retry-after`（整数/小数秒或 IMF-fixdate HTTP 日期）为毫秒。
 /// Parse `retry-after-ms` or `retry-after` (numeric seconds or IMF-fixdate HTTP date) into milliseconds.
 pub fn parse_retry_after_ms(
@@ -246,8 +259,6 @@ pub fn parse_retry_after_ms(
     None
 }
 
-/// 解析 IMF-fixdate（例如 `"Sun, 15 Nov 2026 17:45:00 GMT"`）为 Unix 秒。
-/// Parse an IMF-fixdate HTTP date string into Unix seconds (UTC).
 fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<i64> {
     let (_, rest) = raw.split_once(',')?;
     let parts: Vec<&str> = rest.split_whitespace().collect();
@@ -297,12 +308,41 @@ fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
 /// 原始字节块流类型别名 / Boxed stream of raw HTTP response byte chunks.
 pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send + 'static>>;
 
-/// 发往原生 API 端点的 HTTP POST 请求描述 / HTTP POST SSE request specification.
-#[derive(Clone, Debug)]
+/// 发往原生 API 端点的 HTTP POST 请求描述（自定义 `Debug` 屏蔽认证头，SEC1）。
+/// HTTP POST SSE request spec (custom `Debug` redacts sensitive auth headers, SEC1).
+#[derive(Clone)]
 pub struct HttpRequestSpec {
     pub url: String,
     pub headers: Vec<(String, String)>,
     pub body: Value,
+}
+
+impl fmt::Debug for HttpRequestSpec {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let redacted_headers: Vec<(&str, &str)> = self
+            .headers
+            .iter()
+            .map(|(k, v)| {
+                if is_sensitive_header(k) {
+                    (k.as_str(), "[REDACTED]")
+                } else {
+                    (k.as_str(), v.as_str())
+                }
+            })
+            .collect();
+        f.debug_struct("HttpRequestSpec")
+            .field("url", &self.url)
+            .field("headers", &redacted_headers)
+            .field("body", &self.body)
+            .finish()
+    }
+}
+
+fn is_sensitive_header(name: &str) -> bool {
+    matches!(
+        name.to_ascii_lowercase().as_str(),
+        "authorization" | "x-api-key" | "api-key" | "x-goog-api-key" | "proxy-authorization"
+    )
 }
 
 /// 成功的 SSE HTTP 响应 / Successful SSE HTTP response wrapping a byte stream.
@@ -347,17 +387,9 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             true,
             failure.retry_after_ms,
         ),
-        500 | 502 | 503 | 504 => (
-            ProviderError::Transport {
-                message: format!("HTTP {} upstream error: {summary}", failure.status),
-                retryable: true,
-            },
-            true,
-            failure.retry_after_ms,
-        ),
         status if status >= 500 => (
             ProviderError::Transport {
-                message: format!("HTTP {status} server error: {summary}"),
+                message: format!("HTTP {status} upstream error: {summary}"),
                 retryable: true,
             },
             true,
@@ -383,8 +415,7 @@ fn truncate_error_body(body: &str, max_chars: usize) -> String {
     }
 }
 
-/// 可替换的异步 HTTP 传输抽象（默认实现为 `ReqwestTransport`，测试可注入本地 Mock）。
-/// Pluggable async HTTP transport abstraction (defaults to `ReqwestTransport`, mockable in tests).
+/// 可替换的异步 HTTP 传输抽象 / Pluggable async HTTP transport abstraction.
 pub trait HttpTransport: Send + Sync + 'static {
     fn post_sse(
         &self,
@@ -415,8 +446,8 @@ impl HttpTransportError {
     }
 }
 
-/// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现。
-/// Default production HTTP SSE transport backed by `reqwest` (`rustls-tls`).
+/// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现（含连接超时配置）。
+/// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
 #[derive(Clone, Debug)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
@@ -429,9 +460,15 @@ impl Default for ReqwestTransport {
 }
 
 impl ReqwestTransport {
-    /// 使用 `rustls` 客户端构建传输实例 / Construct a `ReqwestTransport` using `rustls`.
+    /// 使用默认连接超时（10s）构建 `rustls` 客户端 / Construct using default connect timeout (10s).
     pub fn new() -> Self {
+        Self::with_timeouts(HttpTimeoutConfig::default())
+    }
+
+    /// 使用指定超时配置构建 `rustls` 客户端 / Construct with explicit `HttpTimeoutConfig`.
+    pub fn with_timeouts(timeouts: HttpTimeoutConfig) -> Self {
         let client = reqwest::Client::builder()
+            .connect_timeout(timeouts.connect_timeout)
             .build()
             .expect("reqwest rustls client builder should succeed");
         Self { client }
@@ -492,7 +529,11 @@ impl HttpTransport for ReqwestTransport {
                     retry_after_ms_hdr.as_deref(),
                     SystemTime::now(),
                 );
-                let body = resp.text().await.unwrap_or_default();
+                // 错误响应体读取同样响应取消（S1）/ Make error-body read responsive to cancellation (S1).
+                let body = tokio::select! {
+                    _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
+                    text_res = resp.text() => text_res.unwrap_or_default(),
+                };
                 return Err(HttpTransportError::Status(HttpStatusFailure {
                     status,
                     retry_after_ms,
@@ -570,25 +611,46 @@ pub async fn post_sse_with_retry(
 pub trait SseEventDecoder: Send + 'static {
     fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError>;
 
-    /// 流正常 EOF 时刷新残留缓冲（例如未带 `[DONE]` 结束的 tool_calls）。
-    /// Flush any buffered trailing events on clean EOF.
+    /// 流正常 EOF 时校验终止完整性；提前 EOF 应返回协议错误且不得刷新未确认工具调用（S2）。
+    /// Validate stream termination on EOF; premature EOF must fail without flushing unconfirmed calls (S2).
     fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
         Ok(Vec::new())
     }
 }
 
-/// 将原始字节流与特定供应商 `SseEventDecoder` 组合为标准 `ModelStream`。
-/// Combine a raw byte chunk stream and provider `SseEventDecoder` into a `ModelStream`.
+/// 使用默认空闲读超时（60s）将原始字节流与 `SseEventDecoder` 组合为 `ModelStream`。
+/// Combine raw byte chunks and `SseEventDecoder` into a `ModelStream` with default idle timeout.
 pub fn sse_bytes_to_model_stream<D: SseEventDecoder + Unpin>(
     chunks: ByteChunkStream,
     decoder: D,
     cancel: CancellationToken,
 ) -> ModelStream {
+    sse_bytes_to_model_stream_with_idle_timeout(
+        chunks,
+        decoder,
+        cancel,
+        DEFAULT_STREAM_IDLE_TIMEOUT,
+    )
+}
+
+/// 使用可配置空闲读超时将原始字节流与 `SseEventDecoder` 组合为 `ModelStream`（S1/SEC2）。
+/// Combine raw byte chunks and `SseEventDecoder` into a `ModelStream` with configurable idle timeout (S1/SEC2).
+pub fn sse_bytes_to_model_stream_with_idle_timeout<D: SseEventDecoder + Unpin>(
+    chunks: ByteChunkStream,
+    decoder: D,
+    cancel: CancellationToken,
+    idle_timeout: Duration,
+) -> ModelStream {
+    let cancel_fut = Box::pin(cancel.clone().cancelled_owned());
+    let idle_sleep = Box::pin(tokio::time::sleep(idle_timeout));
     Box::pin(SseModelStream {
         chunks,
         parser: SseParser::new(),
         decoder,
         cancel,
+        cancel_fut,
+        idle_timeout,
+        idle_sleep,
         pending: VecDeque::new(),
         finished: false,
     })
@@ -599,6 +661,9 @@ struct SseModelStream<D> {
     parser: SseParser,
     decoder: D,
     cancel: CancellationToken,
+    cancel_fut: Pin<Box<WaitForCancellationFutureOwned>>,
+    idle_timeout: Duration,
+    idle_sleep: Pin<Box<tokio::time::Sleep>>,
     pending: VecDeque<Result<ModelEvent, ProviderError>>,
     finished: bool,
 }
@@ -610,6 +675,18 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
         let this = self.get_mut();
 
         loop {
+            if this.finished && this.pending.is_empty() {
+                return Poll::Ready(None);
+            }
+
+            // 优先轮询 cancel future 以注册 waker，确保静默 Pending 连接在取消时立即唤醒（S1）。
+            // Poll cancel future first to register waker so idle pending streams wake immediately (S1).
+            if !this.finished && (this.cancel.is_cancelled() || this.cancel_fut.as_mut().poll(cx).is_ready()) {
+                this.finished = true;
+                this.pending.clear();
+                return Poll::Ready(Some(Err(ProviderError::Cancelled)));
+            }
+
             if let Some(item) = this.pending.pop_front() {
                 if item.is_err() {
                     this.finished = true;
@@ -621,13 +698,21 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
                 return Poll::Ready(None);
             }
 
-            if this.cancel.is_cancelled() {
-                this.finished = true;
-                return Poll::Ready(Some(Err(ProviderError::Cancelled)));
-            }
-
             match this.chunks.as_mut().poll_next(cx) {
-                Poll::Pending => return Poll::Pending,
+                Poll::Pending => {
+                    if this.idle_sleep.as_mut().poll(cx).is_ready() {
+                        this.finished = true;
+                        this.pending.clear();
+                        return Poll::Ready(Some(Err(ProviderError::Transport {
+                            message: format!(
+                                "SSE stream read idle timeout after {}ms",
+                                this.idle_timeout.as_millis()
+                            ),
+                            retryable: true,
+                        })));
+                    }
+                    return Poll::Pending;
+                }
                 Poll::Ready(None) => {
                     this.finished = true;
                     match this.parser.finish() {
@@ -661,6 +746,10 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
                     return Poll::Ready(Some(Err(err)));
                 }
                 Poll::Ready(Some(Ok(bytes))) => {
+                    // 收到数据即重置流空闲计时器 / Reset idle timer whenever bytes arrive.
+                    this.idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + this.idle_timeout);
                     match this.parser.push_bytes(&bytes) {
                         Ok(events) => {
                             for ev in events {
