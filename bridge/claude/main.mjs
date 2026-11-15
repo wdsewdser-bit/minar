@@ -1,5 +1,5 @@
-// Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞控制分发与在途排空退出。
-// Claude bridge main process: stdio private JSON-line protocol, single stdin reader, non-blocking dispatch, graceful EOF drain.
+// Claude 订阅桥接主进程：stdio 私有 JSON 行协议、唯一 stdin 读取器、非阻塞分发、stdout 排空后退出。
+// Claude bridge main process: stdio JSON-line protocol, single stdin reader, non-blocking dispatch, stdout drain before exit.
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { ClaudeBridgeSession } from './session.mjs';
@@ -13,22 +13,74 @@ export function createBridgeServer({
   sessionOptions = {},
   onShutdown = null,
 } = {}) {
+  const inFlightWrites = new Set();
+
   const writeLine = (obj) => {
-    if (!stdout.writableEnded && !stdout.destroyed) {
-      stdout.write(JSON.stringify(obj) + '\n');
-    }
+    if (stdout.writableEnded || stdout.destroyed) return Promise.resolve();
+    const frame = JSON.stringify(obj) + '\n';
+
+    const p = new Promise((resolve) => {
+      let cbDone = false;
+      let drainDone = false;
+      const finish = () => {
+        if (cbDone && drainDone) resolve();
+      };
+      const onError = () => {
+        cbDone = true;
+        drainDone = true;
+        resolve();
+      };
+
+      let ok = true;
+      try {
+        ok = stdout.write(frame, () => {
+          cbDone = true;
+          stdout.off?.('error', onError);
+          finish();
+        });
+      } catch {
+        onError();
+        return;
+      }
+
+      if (ok) {
+        drainDone = true;
+        finish();
+      } else {
+        stdout.once?.('error', onError);
+        stdout.once?.('drain', () => {
+          drainDone = true;
+          stdout.off?.('error', onError);
+          finish();
+        });
+      }
+    });
+
+    inFlightWrites.add(p);
+    p.finally(() => inFlightWrites.delete(p));
+    return p;
   };
+
+  async function flushStdout(timeoutMs = 5000) {
+    while (inFlightWrites.size > 0) {
+      const done = await Promise.race([
+        Promise.allSettled([...inFlightWrites]).then(() => true),
+        new Promise((resolve) => setTimeout(() => resolve(false), timeoutMs).unref?.()),
+      ]);
+      if (!done) break;
+    }
+  }
 
   const session = new ClaudeBridgeSession({
     ...sessionOptions,
-    emitEvent: (ev) => writeLine(ev),
+    emitEvent: (ev) => {
+      void writeLine(ev);
+    },
   });
 
-  const sendResponse = (id, result) => {
-    writeLine({ type: 'response', id, ok: true, result });
-  };
+  const sendResponse = (id, result) => writeLine({ type: 'response', id, ok: true, result });
 
-  const sendError = (id, err) => {
+  const sendError = (id, err) =>
     writeLine({
       type: 'response',
       id,
@@ -39,7 +91,6 @@ export function createBridgeServer({
         details: err?.details || (err?.from ? { from: err.from, to: err.to } : {}),
       },
     });
-  };
 
   const inFlight = new Set();
   const trackDispatch = (req) => {
@@ -60,33 +111,33 @@ export function createBridgeServer({
     const op = req?.op;
     const params = req?.params || {};
     if (!op || typeof op !== 'string') {
-      sendError(id, { code: 'INVALID_REQUEST', message: 'Missing string "op" field' });
+      await sendError(id, { code: 'INVALID_REQUEST', message: 'Missing string "op" field' });
       return;
     }
 
     try {
       switch (op) {
         case 'ping':
-          sendResponse(id, { pong: true, protocol_version: PROTOCOL_VERSION, state: session.state, ts: Date.now() });
+          await sendResponse(id, { pong: true, protocol_version: PROTOCOL_VERSION, state: session.state, ts: Date.now() });
           break;
 
         case 'initialize':
         case 'start': {
           const res = await session.initialize(params);
-          sendResponse(id, { protocol_version: PROTOCOL_VERSION, ...res });
+          await sendResponse(id, { protocol_version: PROTOCOL_VERSION, ...res });
           break;
         }
 
         case 'status':
         case 'capabilities':
-          sendResponse(id, session.getStatus());
+          await sendResponse(id, session.getStatus());
           break;
 
         case 'send_turn':
         case 'rewind': {
           const turnHandle = await session.sendTurn(params);
           turnHandle.completion.catch(() => {});
-          sendResponse(id, {
+          await sendResponse(id, {
             accepted: turnHandle.accepted,
             turn_id: turnHandle.turn_id,
             transport: turnHandle.transport,
@@ -97,13 +148,13 @@ export function createBridgeServer({
 
         case 'steer': {
           const res = await session.steer(params.content ?? '');
-          sendResponse(id, res);
+          await sendResponse(id, res);
           break;
         }
 
         case 'interrupt': {
           const res = await session.interrupt(params.reason || 'rpc_interrupt');
-          sendResponse(id, {
+          await sendResponse(id, {
             interrupted: res.interrupted,
             transport: res.transport,
             ...(res.receipt !== undefined ? { receipt: res.receipt } : {}),
@@ -114,24 +165,25 @@ export function createBridgeServer({
 
         case 'strip_tail': {
           const res = session.stripTail(params);
-          sendResponse(id, res);
+          await sendResponse(id, res);
           break;
         }
 
         case 'shutdown':
         case 'stop': {
           const res = await session.stop(params.reason || 'rpc_shutdown');
-          sendResponse(id, res);
+          await sendResponse(id, res);
+          await flushStdout();
           cleanup();
           if (onShutdown) onShutdown();
           break;
         }
 
         default:
-          sendError(id, { code: 'UNKNOWN_OP', message: `Unknown op: ${op}` });
+          await sendError(id, { code: 'UNKNOWN_OP', message: `Unknown op: ${op}` });
       }
     } catch (err) {
-      sendError(id, err);
+      await sendError(id, err);
     }
   }
 
@@ -149,7 +201,7 @@ export function createBridgeServer({
       try {
         parsed = JSON.parse(line);
       } catch (err) {
-        sendError(null, { code: 'INVALID_JSON', message: `Malformed JSON request: ${err.message}` });
+        void sendError(null, { code: 'INVALID_JSON', message: `Malformed JSON request: ${err.message}` });
         continue;
       }
       void trackDispatch(parsed);
@@ -163,7 +215,7 @@ export function createBridgeServer({
       try {
         void trackDispatch(JSON.parse(rest));
       } catch (err) {
-        sendError(null, { code: 'INVALID_JSON', message: `Malformed trailing JSON request: ${err.message}` });
+        void sendError(null, { code: 'INVALID_JSON', message: `Malformed trailing JSON request: ${err.message}` });
       }
     }
   };
@@ -187,7 +239,7 @@ export function createBridgeServer({
   stdin.on('end', onEnd);
   stdin.on('error', onError);
 
-  return { session, cleanup, writeLine, waitForInFlight };
+  return { session, cleanup, writeLine, waitForInFlight, flushStdout };
 }
 
 const isMain = process.argv[1] && path.resolve(process.argv[1]) === path.resolve(fileURLToPath(import.meta.url));
@@ -197,18 +249,18 @@ if (isMain) {
     onShutdown: () => {
       if (!exitScheduled) {
         exitScheduled = true;
-        setImmediate(() => process.exit(0));
+        void server.flushStdout().finally(() => process.exit(0));
       }
     },
   });
 
-  // stdin EOF 时先等待在途 dispatch 完成，再停机退出，防止响应未写出即退出或与 stop 竞态
   process.stdin.on('end', () => {
     if (exitScheduled) return;
     exitScheduled = true;
     void (async () => {
       await server.waitForInFlight();
       await server.session.stop('stdin_eof');
+      await server.flushStdout();
     })().finally(() => process.exit(0));
   });
 }

@@ -1,5 +1,5 @@
-// Claude 订阅桥接会话控制器：严格 8 状态机、单流泵、SDK 优先 + CLI 备用闪回、默认关闭的 Idle 尾部剥离。
-// Claude bridge session controller: strict 8-state FSM, single pump reader, SDK-first + CLI-fallback rewind, opt-in Idle tail strip.
+// Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
+// Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 import { spawn } from 'node:child_process';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
@@ -10,6 +10,7 @@ import {
   TurnTracker,
 } from './pending.mjs';
 import {
+  StripConcurrentWriteError,
   StripForbiddenError,
   StripVerificationError,
   stripTailFile,
@@ -17,8 +18,8 @@ import {
 } from './jsonl_strip.mjs';
 import {
   assertDirectExecutable,
-  resolveClaudeExecutable,
   runSelfCheck,
+  safeResolveClaudeExecutable,
 } from './selfcheck.mjs';
 
 export const SessionState = Object.freeze({
@@ -96,8 +97,6 @@ export class BridgeError extends Error {
   }
 }
 
-// --- 6.1 纯净初始化基线常量 / Section 6.1 Lean Initialization Baseline Constants ---
-
 export const LEAN_ENV = Object.freeze({
   CLAUDE_CODE_DISABLE_CLAUDE_MDS: '1',
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
@@ -159,10 +158,6 @@ function assertSafeCliToken(name, value, pattern = SAFE_ID_RE) {
   }
 }
 
-/**
- * 构造 SPEC 3.2 能力表默认字段（按架构决定 1：窗口内不剥离，尾部剥离默认 false）。
- * Build SPEC 3.2 RequestCapabilities defaults (Architecture Decision 1: tail strip defaults to false).
- */
 export function buildDefaultCapabilities(overrides = {}) {
   return {
     supports_vision: true,
@@ -314,16 +309,20 @@ export function buildCliArgs(overrides = {}) {
   return args;
 }
 
-/**
- * 直接启动可执行文件（Windows 严禁经 cmd.exe 拼接参数，彻底避免参数注入）。
- * Direct executable spawn (forbids cmd.exe wrapper on Windows to prevent argument injection).
- */
 function defaultCliSpawn(executable, args, options = {}) {
   assertDirectExecutable(executable);
   return spawn(executable, args, {
     ...options,
     shell: false,
     windowsHide: true,
+  });
+}
+
+function defaultTaskkillSpawn(pid) {
+  return spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+    shell: false,
+    windowsHide: true,
+    stdio: 'ignore',
   });
 }
 
@@ -341,14 +340,21 @@ export class ClaudeBridgeSession {
     this.systemPrompt = options.systemPrompt || null;
     this.mcpServers = options.mcpServers || {};
     this.mcpConfigPath = options.mcpConfigPath || null;
-    // 按 HANDOFF.md 架构决定 1：默认关闭窗口内/尾部改写 .jsonl，仅显式开启才启用实验性尾部剥离
     this.enableThinkingTailStrip = options.enableThinkingTailStrip ?? false;
     this.transcriptPath = options.transcriptPath || null;
     this.transcriptResolver = options.transcriptResolver || null;
     this.backupDir = options.backupDir || null;
+    this.env = options.env || {};
+
+    // 构造期绝不因 Windows shim/.cmd 无 .exe 而抛错；交由 initialize() 自检降级
+    this.#rawCliExecutable = options.cliExecutable || null;
     this.#explicitCliExecutable = Boolean(options.cliExecutable || process.env.CLAUDE_EXE);
-    this.cliExecutable = resolveClaudeExecutable(options.cliExecutable);
+    const resolvedCli = safeResolveClaudeExecutable(this.#rawCliExecutable);
+    this.cliExecutable = resolvedCli.executable;
+    this.#cliResolutionError = resolvedCli.unsafeError;
+
     this.interruptTimeoutMs = options.interruptTimeoutMs ?? 5000;
+    this.killGraceTimeoutMs = options.killGraceTimeoutMs ?? 1000;
 
     this.capabilities = buildDefaultCapabilities({
       can_tail_strip_thinking: false,
@@ -369,6 +375,7 @@ export class ClaudeBridgeSession {
     this.#sdkInspector = options.sdkInspector || null;
     this.#cliRunner = options.cliRunner || null;
     this.#cliSpawn = options.cliSpawn || defaultCliSpawn;
+    this.#taskkillSpawn = options.taskkillSpawn || defaultTaskkillSpawn;
     this.#selfCheckFn = options.selfCheckFn || runSelfCheck;
     this.#stripTailFn = options.stripTailFn || stripTailFile;
     this.#fsOps = options.fsOps || fs;
@@ -380,8 +387,8 @@ export class ClaudeBridgeSession {
     this.#activeAbortController = null;
     this.#pendingStripCacheCheck = null;
     this.#idleWaiters = [];
+    // 单一单调代际计数器：stop() 与 #runTurnLoop() 共享同一变量
     this.#turnGeneration = 0;
-    this.#activeTurnGen = 0;
     this.#initGeneration = 0;
   }
 
@@ -392,10 +399,13 @@ export class ClaudeBridgeSession {
   #sdkInspector;
   #cliRunner;
   #cliSpawn;
+  #taskkillSpawn;
   #selfCheckFn;
   #stripTailFn;
   #fsOps;
+  #rawCliExecutable;
   #explicitCliExecutable;
+  #cliResolutionError;
   #activeReader;
   #activeQuery;
   #activeChild;
@@ -404,7 +414,6 @@ export class ClaudeBridgeSession {
   #pendingStripCacheCheck;
   #idleWaiters;
   #turnGeneration;
-  #activeTurnGen;
   #initGeneration;
 
   emit(event, data = {}) {
@@ -468,9 +477,89 @@ export class ClaudeBridgeSession {
   }
 
   /**
-   * 初始化会话：先严格校验 Closed -> Starting 状态转换，再更新配置并自检，防并发 stop() 竞态。
-   * Initialize session: validate Closed -> Starting BEFORE mutating config, guarding against concurrent stop().
+   * 终止底层子进程并等待其真正退出；超时尚未退出则强杀并告警（Windows 使用 taskkill /T /F 清进程树）。
+   * Terminate active child process and wait for actual exit; force-kill tree on timeout and warn.
    */
+  async #terminateActiveChildAndWait(child) {
+    if (!child) return { exited: true, forced: false };
+    const alreadyExited = () =>
+      Boolean(
+        child._bridgeExited ||
+        (child.exitCode !== null && child.exitCode !== undefined) ||
+        (child.signalCode !== null && child.signalCode !== undefined)
+      );
+
+    if (alreadyExited()) {
+      return { exited: true, forced: false };
+    }
+
+    let exitResolved = false;
+    const waitExit = new Promise((resolve) => {
+      const done = () => {
+        if (exitResolved) return;
+        exitResolved = true;
+        resolve(true);
+      };
+      child.once?.('close', done);
+      child.once?.('exit', done);
+      if (alreadyExited()) done();
+    });
+
+    try {
+      child.kill?.();
+    } catch { /* ignore */ }
+
+    const graceMs = Math.max(10, this.killGraceTimeoutMs);
+    const exitedInGrace = await Promise.race([
+      waitExit,
+      new Promise((resolve) => setTimeout(() => resolve(false), graceMs).unref?.()),
+    ]);
+    if (exitedInGrace || alreadyExited()) {
+      return { exited: true, forced: false };
+    }
+
+    this.emitWarning(
+      'CHILD_KILL_TIMEOUT_FORCE_TREE',
+      `Child process (pid=${child.pid ?? 'unknown'}) did not exit within ${graceMs}ms; forcing termination`,
+      { pid: child.pid ?? null, timeoutMs: graceMs }
+    );
+
+    if (process.platform === 'win32' && Number.isInteger(child.pid) && child.pid > 0) {
+      try {
+        const tk = this.#taskkillSpawn(child.pid);
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 1000);
+          t.unref?.();
+          tk?.once?.('close', () => {
+            clearTimeout(t);
+            resolve();
+          });
+          tk?.once?.('error', () => {
+            clearTimeout(t);
+            resolve();
+          });
+        });
+      } catch { /* ignore */ }
+    } else {
+      try {
+        child.kill?.('SIGKILL');
+      } catch { /* ignore */ }
+    }
+
+    const exitedAfterForce = await Promise.race([
+      waitExit,
+      new Promise((resolve) => setTimeout(() => resolve(false), 300).unref?.()),
+    ]);
+    if (!exitedAfterForce && !alreadyExited()) {
+      this.emitWarning(
+        'CHILD_FORCE_KILL_UNCONFIRMED',
+        `Child process (pid=${child.pid ?? 'unknown'}) exit could not be confirmed after force kill`,
+        { pid: child.pid ?? null }
+      );
+    }
+    return { exited: Boolean(exitedAfterForce || alreadyExited()), forced: true };
+  }
+
   async initialize(params = {}) {
     this.transition(SessionState.STARTING, 'initialize');
     const initGen = ++this.#initGeneration;
@@ -484,16 +573,20 @@ export class ClaudeBridgeSession {
       if (params.session_id) this.sessionId = params.session_id;
       if (params.transcript_path) this.transcriptPath = params.transcript_path;
       if (params.backup_dir !== undefined) this.backupDir = params.backup_dir;
+      if (params.env) this.env = { ...this.env, ...params.env };
       if (params.cli_executable) {
+        this.#rawCliExecutable = params.cli_executable;
         this.#explicitCliExecutable = true;
-        this.cliExecutable = resolveClaudeExecutable(params.cli_executable);
+        const resolvedCli = safeResolveClaudeExecutable(params.cli_executable);
+        this.cliExecutable = resolvedCli.executable;
+        this.#cliResolutionError = resolvedCli.unsafeError;
       }
       if (params.enable_thinking_tail_strip !== undefined) {
         this.enableThinkingTailStrip = Boolean(params.enable_thinking_tail_strip);
       }
 
       const selfCheckOpts = {
-        cliExecutable: this.cliExecutable,
+        cliExecutable: this.#rawCliExecutable ?? undefined,
         cwd: this.cwd,
         ...(this.#sdkModuleLoader ? { sdkModuleLoader: this.#sdkModuleLoader } : {}),
         ...(this.#sdkInspector ? { sdkInspector: this.#sdkInspector } : {}),
@@ -501,12 +594,16 @@ export class ClaudeBridgeSession {
       };
       const sc = await this.#selfCheckFn(selfCheckOpts);
 
-      // 若自检等待期间外部调用了 stop()，严禁再把状态拉回 Idle 或 Failed
       if (this.state !== SessionState.STARTING || this.#initGeneration !== initGen) {
         throw new BridgeError('SESSION_STOPPED', `Session state changed to ${this.state} during initialization`);
       }
 
       this.selfcheck = sc;
+      if (sc.cli?.executable) {
+        this.cliExecutable = sc.cli.executable;
+      } else if (this.#cliResolutionError) {
+        this.cliExecutable = null;
+      }
       this.preferredTransport = sc.preferred_transport;
       const tailStripActive = Boolean(this.enableThinkingTailStrip && sc.can_tail_strip_thinking);
       this.capabilities = buildDefaultCapabilities({
@@ -546,10 +643,6 @@ export class ClaudeBridgeSession {
     }
   }
 
-  /**
-   * 入口严格要求 Idle（防止 Gated -> Requesting 旁路合法化），校验参数后再变更状态与字段。
-   * Strictly requires Idle at entry (prevents Gated -> Requesting bypass), validates params before mutating state.
-   */
   async sendTurn(params = {}) {
     if (this.#activeReader) {
       throw new BridgeError('READER_ALREADY_ACTIVE', 'Single stream reader already active');
@@ -574,9 +667,22 @@ export class ClaudeBridgeSession {
       throw new BridgeError('INVALID_ARGUMENT', 'sendTurn requires a non-empty string prompt');
     }
 
-    const resumeSessionAt = params.resume_session_at || params.resumeSessionAt || null;
+    const useSafeAnchor = Boolean(params.use_safe_anchor);
+    const resumeSessionAt =
+      params.resume_session_at ||
+      params.resumeSessionAt ||
+      (useSafeAnchor ? this.lastTurnSummary?.safe_rewind_anchor : null) ||
+      null;
     const resumeDropsTurn = params.resume_drops_turn || params.resumeDropsTurn || undefined;
     const targetSessionId = params.session_id || params.sessionId || this.sessionId;
+
+    if (useSafeAnchor && !resumeSessionAt) {
+      throw new BridgeError(
+        'UNSAFE_REWIND_ANCHOR',
+        'No tool-closed safe_rewind_anchor is available for rewind',
+        { last_assistant_uuid: this.lastTurnSummary?.last_assistant_uuid ?? null }
+      );
+    }
 
     if (resumeSessionAt) {
       if (!targetSessionId) {
@@ -593,6 +699,20 @@ export class ClaudeBridgeSession {
           'Rewind requested but rewind_available is false; use window handoff instead',
           { resume_session_at: resumeSessionAt, rewind_available: false }
         );
+      }
+      // 若同会话上轮记录显示该 UUID 处于未闭合 tool_use 边界，拒绝用于闪回
+      if (this.lastTurnSummary?.session_id === targetSessionId && Array.isArray(this.lastTurnSummary.assistant_uuids)) {
+        const matched = this.lastTurnSummary.assistant_uuids.find((u) => u.uuid === resumeSessionAt);
+        if (matched && matched.tool_closed === false) {
+          throw new BridgeError(
+            'UNSAFE_REWIND_ANCHOR',
+            `Refusing rewind to anchor ${resumeSessionAt} with unclosed tool_use`,
+            {
+              resume_session_at: resumeSessionAt,
+              safe_rewind_anchor: this.lastTurnSummary.safe_rewind_anchor ?? null,
+            }
+          );
+        }
       }
     }
 
@@ -644,8 +764,9 @@ export class ClaudeBridgeSession {
       systemPrompt: params.system_prompt ?? this.systemPrompt,
       mcpServers: params.mcp_servers ?? this.mcpServers,
       mcpConfigPath: params.mcp_config_path ?? this.mcpConfigPath,
-      allowedTools: params.allowed_tools ?? params.allowedTools,
+      allowedTools: params.allowed_tools ?? this.allowedTools,
       streamingInput: params.streaming_input ?? true,
+      env: params.env,
     });
 
     return {
@@ -658,8 +779,8 @@ export class ClaudeBridgeSession {
   }
 
   async #runTurnLoop(turnParams) {
+    // 使用与 stop() 共享的单一单调代数 #turnGeneration
     const turnGen = ++this.#turnGeneration;
-    this.#activeTurnGen = turnGen;
     this.#activeReader = true;
 
     try {
@@ -671,7 +792,7 @@ export class ClaudeBridgeSession {
         throw new BridgeError('NO_TRANSPORT_AVAILABLE', `Unsupported transport: ${turnParams.transport}`);
       }
 
-      if (this.#activeTurnGen !== turnGen) {
+      if (this.#turnGeneration !== turnGen) {
         return null;
       }
 
@@ -685,10 +806,10 @@ export class ClaudeBridgeSession {
       }
       return summary;
     } catch (err) {
-      if (this.#activeTurnGen !== turnGen) {
+      if (this.#turnGeneration !== turnGen) {
         return null;
       }
-      // 置空句柄前强行中止并终止底层 SDK query / CLI 子进程，防孤儿进程泄漏
+
       try {
         this.#activeAbortController?.abort();
       } catch { /* ignore */ }
@@ -698,17 +819,19 @@ export class ClaudeBridgeSession {
       try {
         this.#activeQuery?.close?.();
       } catch { /* ignore */ }
-      try {
-        if (this.#activeChild && !this.#activeChild.killed) {
-          this.#activeChild.kill();
-        }
-      } catch { /* ignore */ }
+      if (this.#activeChild) {
+        await this.#terminateActiveChildAndWait(this.#activeChild);
+      }
+
+      // 在清理过程中若代际已被 stop()/重启推进，放弃后续状态迁移
+      if (this.#turnGeneration !== turnGen) {
+        return null;
+      }
 
       this.pendingTools.clear();
       this.pendingRequests.rejectAll(err);
 
       if (this.state !== SessionState.STOPPING && this.state !== SessionState.CLOSED) {
-        // 区分确定性前序失败 (Failed) 与有输出/工具/中断/提前EOF 的不确定态 (Uncertain)
         const deterministicCodes = new Set(['INVALID_ARGUMENT', 'NO_TRANSPORT_AVAILABLE', 'UNSAFE_EXECUTABLE']);
         const hasProgress = Boolean(
           this.activeTurn?.sawAnyOutput ||
@@ -734,8 +857,7 @@ export class ClaudeBridgeSession {
       }
       throw err;
     } finally {
-      // 仅当回合代数匹配当前活跃代数时才清理锁，防旧回合 finally 清零新回合的 #activeReader
-      if (this.#activeTurnGen === turnGen) {
+      if (this.#turnGeneration === turnGen) {
         this.#activeReader = false;
         this.#activeQuery = null;
         this.#activeChild = null;
@@ -747,10 +869,13 @@ export class ClaudeBridgeSession {
 
   async #executeSdkTurn(p, turnGen) {
     const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
+    // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
+    if (this.#turnGeneration !== turnGen) {
+      return;
+    }
+
     const abortController = new AbortController();
-    this.#activeAbortController = abortController;
     const inputQueue = new AsyncInputQueue(p.prompt, p.sessionId || '');
-    this.#activeInputQueue = inputQueue;
 
     const resolvedCli =
       this.cliExecutable &&
@@ -771,6 +896,7 @@ export class ClaudeBridgeSession {
       resumeDropsTurn: p.resumeDropsTurn,
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
+      env: { ...this.env, ...(p.env || {}) },
       abortController,
       stderr: (chunk) => {
         if (chunk && chunk.trim()) {
@@ -781,10 +907,23 @@ export class ClaudeBridgeSession {
 
     const promptArg = p.streamingInput ? inputQueue : p.prompt;
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
+
+    // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
+    if (this.#turnGeneration !== turnGen) {
+      inputQueue.end();
+      try {
+        abortController.abort();
+        q?.close?.();
+      } catch { /* ignore */ }
+      return;
+    }
+
+    this.#activeAbortController = abortController;
+    this.#activeInputQueue = inputQueue;
     this.#activeQuery = q;
 
     for await (const msg of q) {
-      if (this.#activeTurnGen !== turnGen) {
+      if (this.#turnGeneration !== turnGen) {
         inputQueue.end();
         return;
       }
@@ -795,7 +934,7 @@ export class ClaudeBridgeSession {
     }
     inputQueue.end();
 
-    if (this.#activeTurnGen !== turnGen) {
+    if (this.#turnGeneration !== turnGen) {
       return;
     }
     if (
@@ -824,11 +963,17 @@ export class ClaudeBridgeSession {
 
     const child = this.#cliSpawn(this.cliExecutable, args, {
       cwd: this.cwd,
-      env: { ...process.env, ...LEAN_ENV },
+      env: { ...process.env, ...LEAN_ENV, ...this.env, ...(p.env || {}) },
     });
+    if (this.#turnGeneration !== turnGen) {
+      try {
+        child.kill?.();
+      } catch { /* ignore */ }
+      return;
+    }
+    child._bridgeExited = false;
     this.#activeChild = child;
 
-    // 显式设置 UTF-8 解码器，防止多字节 UTF-8 字符跨 chunk 边界被截断成 U+FFFD
     child.stdout?.setEncoding?.('utf8');
     child.stderr?.setEncoding?.('utf8');
 
@@ -839,9 +984,6 @@ export class ClaudeBridgeSession {
       const settleReject = (err) => {
         if (settled) return;
         settled = true;
-        try {
-          if (!child.killed) child.kill();
-        } catch { /* ignore */ }
         reject(err);
       };
       const settleResolve = () => {
@@ -851,7 +993,7 @@ export class ClaudeBridgeSession {
       };
 
       const processLine = (line) => {
-        if (this.#activeTurnGen !== turnGen) return;
+        if (this.#turnGeneration !== turnGen) return;
         let msg;
         try {
           msg = JSON.parse(line);
@@ -861,7 +1003,6 @@ export class ClaudeBridgeSession {
           });
           return;
         }
-        // #handleStreamMessage 独立于 JSON.parse 的 try/catch：状态机等异常必须中止回合落入故障态
         this.#handleStreamMessage(msg);
         if (msg?.type === 'result' && child.stdin && !child.stdin.writableEnded) {
           child.stdin.end();
@@ -907,8 +1048,9 @@ export class ClaudeBridgeSession {
 
       child.on('error', (err) => settleReject(err));
       child.on('close', (code, signal) => {
+        child._bridgeExited = true;
         if (settled) return;
-        if (this.#activeTurnGen !== turnGen) {
+        if (this.#turnGeneration !== turnGen) {
           settleResolve();
           return;
         }
@@ -961,6 +1103,7 @@ export class ClaudeBridgeSession {
         this.transition(SessionState.GATED, 'tool_use_opened');
       }
     } else if (msg.type === 'user' && Array.isArray(msg.message?.content)) {
+      this.activeTurn?.recordUserMessage(msg);
       for (const block of msg.message.content) {
         if (block?.type === 'tool_result' && block.tool_use_id) {
           this.pendingTools.onToolResult(block.tool_use_id);
@@ -1026,8 +1169,8 @@ export class ClaudeBridgeSession {
       usage,
       cache_check: cacheCheck,
       assistant_uuids: turn?.assistantUuids || [],
-      anchor_uuids: turn?.anchorUuids || [],
       last_assistant_uuid: turn?.lastAssistantUuid || null,
+      safe_rewind_anchor: turn?.safeRewindAnchor || null,
     };
     this.lastTurnSummary = summary;
     this.activeTurn = null;
@@ -1093,7 +1236,7 @@ export class ClaudeBridgeSession {
 
       ackPromise
         .finally(() => clearTimeout(timer))
-        .catch(() => { /* warning already emitted / session stopped */ });
+        .catch(() => {});
 
       const ctrl = {
         type: 'control_request',
@@ -1147,6 +1290,7 @@ export class ClaudeBridgeSession {
     const protectedUuids = [
       ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
       this.lastTurnSummary?.last_assistant_uuid,
+      this.lastTurnSummary?.safe_rewind_anchor,
     ].filter(Boolean);
 
     try {
@@ -1179,7 +1323,13 @@ export class ClaudeBridgeSession {
       return result;
     } catch (err) {
       if (err instanceof StripVerificationError) {
-        this.emitWarning('TAIL_STRIP_VERIFICATION_FAILED_RESTORED', err.message, err.details);
+        if (err.details?.skippedRestoreDueToConcurrentAppend) {
+          this.emitWarning('TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND', err.message, err.details);
+        } else {
+          this.emitWarning('TAIL_STRIP_VERIFICATION_FAILED_RESTORED', err.message, err.details);
+        }
+      } else if (err instanceof StripConcurrentWriteError) {
+        this.emitWarning('TAIL_STRIP_CONCURRENT_MODIFICATION', err.message, err.details);
       }
       throw err;
     }
@@ -1199,16 +1349,16 @@ export class ClaudeBridgeSession {
     try {
       this.#activeAbortController?.abort();
     } catch { /* ignore */ }
-    this.#activeInputQueue?.end();
+    try {
+      this.#activeInputQueue?.end();
+    } catch { /* ignore */ }
     if (this.#activeQuery && typeof this.#activeQuery.close === 'function') {
       try {
         this.#activeQuery.close();
       } catch { /* ignore */ }
     }
-    if (this.#activeChild && !this.#activeChild.killed) {
-      try {
-        this.#activeChild.kill();
-      } catch { /* ignore */ }
+    if (this.#activeChild) {
+      await this.#terminateActiveChildAndWait(this.#activeChild);
     }
 
     this.#activeReader = false;

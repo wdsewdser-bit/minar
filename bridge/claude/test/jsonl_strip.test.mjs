@@ -405,3 +405,83 @@ test('jsonl_strip_post_strip_cache_miss_disables_tail_strip_and_warns', async (t
   assert.equal(direct.degrade, false);
   await session.stop();
 });
+
+test('jsonl_strip_concurrent_lockfile_blocks_parallel_strip', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'locked.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const lockFile = path.join(dir, '.locked.jsonl.strip.lock');
+  fs.writeFileSync(lockFile, '{"pid":999}', 'utf8');
+
+  assert.throws(
+    () => stripTailFile(file),
+    (err) => err instanceof StripConcurrentWriteError && err.code === 'CONCURRENT_TRANSCRIPT_MODIFICATION'
+  );
+  fs.unlinkSync(lockFile);
+});
+
+test('jsonl_strip_concurrent_append_during_verify_skips_restore_and_preserves_backup', async (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'verify-append.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const appended = JSON.stringify({ type: 'user', uuid: 'u-appended', parentUuid: 'a2-text', message: { role: 'user', content: 'new msg' } }) + '\n';
+
+  const warnings = [];
+  const session = new ClaudeBridgeSession({
+    cwd: dir,
+    transcriptPath: file,
+    enableThinkingTailStrip: true,
+    emitEvent: (ev) => {
+      if (ev.event === 'warning') warnings.push(ev);
+    },
+    selfCheckFn: OK_SELFCHECK,
+  });
+  await session.initialize();
+
+  let caughtErr;
+  try {
+    session.stripTail({
+      verifyHook: () => {
+        // 模拟 rename 之后、校验完成之前外部进程并发追加了新消息，并触发校验失败
+        fs.appendFileSync(file, appended, 'utf8');
+        throw new Error('Injected verify failure after concurrent append');
+      },
+    });
+  } catch (err) {
+    caughtErr = err;
+  }
+
+  assert.ok(caughtErr instanceof StripVerificationError);
+  assert.equal(caughtErr.details.restored, false);
+  assert.equal(caughtErr.details.skippedRestoreDueToConcurrentAppend, true);
+  assert.ok(fs.existsSync(caughtErr.details.backupPath));
+  // 绝不能用旧备份覆盖外部新追加的数据
+  assert.ok(fs.readFileSync(file, 'utf8').includes('u-appended'));
+  assert.ok(warnings.some((w) => w.data.code === 'TAIL_STRIP_RESTORE_SKIPPED_CONCURRENT_APPEND'));
+  await session.stop();
+});
+
+test('jsonl_strip_write_error_with_concurrent_append_preserves_disk_and_backup', (t) => {
+  const dir = makeTempDir(t);
+  const file = path.join(dir, 'rename-err-append.jsonl');
+  writeJsonl(file, makeTwoTurnTranscript());
+  const appended = JSON.stringify({ type: 'user', uuid: 'u-race', parentUuid: 'a2-text', message: { role: 'user', content: 'race' } }) + '\n';
+
+  const raceFs = {
+    ...fs,
+    renameSync(src, dst) {
+      if (String(src).includes('.tmp-')) {
+        fs.appendFileSync(dst, appended, 'utf8');
+        throw new Error('Simulated rename failure during concurrent append');
+      }
+      return fs.renameSync(src, dst);
+    },
+  };
+
+  assert.throws(
+    () => stripTailFile(file, { fsOps: raceFs }),
+    (err) => err instanceof StripConcurrentWriteError && err.details.skippedRestoreDueToConcurrentAppend === true
+  );
+  assert.ok(fs.readFileSync(file, 'utf8').includes('u-race'));
+  assert.ok(fs.existsSync(fs.readdirSync(dir).map((f) => path.join(dir, f)).find((f) => f.includes('.bak-'))));
+});

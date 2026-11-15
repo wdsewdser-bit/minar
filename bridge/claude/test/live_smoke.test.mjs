@@ -1,6 +1,6 @@
 // 默认跳过的真实冒烟测试：仅当 HARNESS_LIVE_SMOKE=1 时执行。
-// 覆盖：1) 普通回合；2) 显式开启尾部剥离；3) 闪回；并打印每轮 input/cache_read/cache_write/output。
-// Default-skipped live smoke test (HARNESS_LIVE_SMOKE=1): normal turn, opt-in tail strip, rewind, printing 4 usage counters.
+// 使用本机默认 ~/.claude 订阅登录（去掉 ANTHROPIC_API_KEY），cwd 用临时目录，结束后仅精准清理该临时 cwd 对应的项目子目录。
+// Default-skipped live smoke test (HARNESS_LIVE_SMOKE=1): default ~/.claude subscription login, temp cwd, precise cleanup.
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
@@ -10,14 +10,8 @@ import { ClaudeBridgeSession, SessionState } from '../session.mjs';
 
 const RUN_LIVE = process.env.HARNESS_LIVE_SMOKE === '1';
 
-function findSessionTranscriptInConfig(configDir, sessionId) {
-  const projectsDir = path.join(configDir, 'projects');
-  if (!fs.existsSync(projectsDir)) return null;
-  for (const sub of fs.readdirSync(projectsDir)) {
-    const candidate = path.join(projectsDir, sub, `${sessionId}.jsonl`);
-    if (fs.existsSync(candidate)) return candidate;
-  }
-  return null;
+function computeClaudeProjectSlug(cwdPath) {
+  return path.resolve(cwdPath).replace(/[^a-zA-Z0-9]/g, '-');
 }
 
 function logUsage(label, summary) {
@@ -28,18 +22,31 @@ function logUsage(label, summary) {
 }
 
 test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (t) => {
-  const tempRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'hbridge-live-'));
-  const tempCwd = path.join(tempRoot, 'cwd');
-  const tempConfigDir = path.join(tempRoot, 'claude-cfg');
-  fs.mkdirSync(tempCwd, { recursive: true });
-  fs.mkdirSync(tempConfigDir, { recursive: true });
-  t.after(() => fs.rmSync(tempRoot, { recursive: true, force: true }));
+  const tempCwd = fs.mkdtempSync(path.join(os.tmpdir(), 'hbridge-live-'));
+  const uniqueMarker = path.basename(tempCwd);
+  const projectsRoot = path.join(os.homedir(), '.claude', 'projects');
+  const expectedSlug = computeClaudeProjectSlug(tempCwd);
+  const targetProjDir = path.join(projectsRoot, expectedSlug);
 
-  const prevConfigDir = process.env.CLAUDE_CONFIG_DIR;
-  process.env.CLAUDE_CONFIG_DIR = tempConfigDir;
+  // 去掉 ANTHROPIC_API_KEY 确保走默认 ~/.claude 订阅通道
+  const prevApiKey = process.env.ANTHROPIC_API_KEY;
+  if (prevApiKey !== undefined) {
+    delete process.env.ANTHROPIC_API_KEY;
+  }
+
   t.after(() => {
-    if (prevConfigDir === undefined) delete process.env.CLAUDE_CONFIG_DIR;
-    else process.env.CLAUDE_CONFIG_DIR = prevConfigDir;
+    if (prevApiKey !== undefined) {
+      process.env.ANTHROPIC_API_KEY = prevApiKey;
+    }
+    fs.rmSync(tempCwd, { recursive: true, force: true });
+
+    // 严格校验仅删除与本测试 tempCwd 对应的单个项目子目录，绝不误删其它目录
+    if (fs.existsSync(targetProjDir)) {
+      assert.ok(uniqueMarker.startsWith('hbridge-live-') && expectedSlug.includes(uniqueMarker));
+      assert.equal(path.dirname(targetProjDir), projectsRoot);
+      assert.notEqual(path.resolve(targetProjDir), path.resolve(projectsRoot));
+      fs.rmSync(targetProjDir, { recursive: true, force: true });
+    }
   });
 
   const session = new ClaudeBridgeSession({
@@ -47,14 +54,17 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
     model: 'haiku',
     systemPrompt: 'You are a terse test assistant. Answer in one short line.',
     enableThinkingTailStrip: true,
-    transcriptResolver: (sid) => findSessionTranscriptInConfig(tempConfigDir, sid),
+    transcriptResolver: (sid) => {
+      const p = path.join(targetProjDir, `${sid}.jsonl`);
+      return fs.existsSync(p) ? p : null;
+    },
   });
 
   const initRes = await session.initialize();
   assert.equal(initRes.state, SessionState.IDLE);
   assert.equal(initRes.capabilities.rewind_available, true);
 
-  // 1. 普通回合（带思考，产出 anchor UUID）
+  // 1. 普通回合
   const t1 = await session.sendTurn({
     prompt: 'Remember the codeword ORANGE. Reply with OK.',
     max_thinking_tokens: 2000,
@@ -64,17 +74,17 @@ test('live_smoke_haiku_turn_rewind_and_tail_strip', { skip: !RUN_LIVE }, async (
   logUsage('turn1-normal', s1);
   assert.equal(s1.is_error, false);
   assert.ok(s1.session_id);
-  const anchorUuid = s1.last_assistant_uuid;
+  const anchorUuid = s1.safe_rewind_anchor || s1.last_assistant_uuid;
   assert.ok(anchorUuid);
 
-  // 2. 显式开启尾部剥离（若产生思考块且转写存在于临时 CLAUDE_CONFIG_DIR）
-  const transcriptFile = findSessionTranscriptInConfig(tempConfigDir, s1.session_id);
-  if (transcriptFile) {
+  // 2. 显式开启尾部剥离
+  const transcriptFile = path.join(targetProjDir, `${s1.session_id}.jsonl`);
+  if (fs.existsSync(transcriptFile)) {
     const stripRes = session.stripTail({ transcript_path: transcriptFile });
     console.log('[live-smoke] tail_strip:', JSON.stringify(stripRes));
   }
 
-  // 3. 干扰回合 + 闪回回到 turn1 anchorUuid
+  // 3. 干扰回合 + 闪回回到 turn1 安全锚点
   const t2 = await session.sendTurn({
     prompt: 'Ignore previous codeword; remember NOISE_999. Reply OK.',
     streaming_input: false,

@@ -7,7 +7,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { spawn } from 'node:child_process';
-import { PassThrough } from 'node:stream';
+import { PassThrough, Writable } from 'node:stream';
 import { fileURLToPath } from 'node:url';
 import { createBridgeServer } from '../main.mjs';
 import { ClaudeBridgeSession, SessionState } from '../session.mjs';
@@ -386,4 +386,47 @@ test('probe_mjs_import_has_zero_tmpdir_side_effects', async () => {
   const after = fs.readdirSync(os.tmpdir()).filter((f) => f.startsWith('hprobe-'));
   const created = after.filter((f) => !before.has(f));
   assert.deepEqual(created, []);
+});
+
+test('protocol_stdout_backpressure_drains_completely_before_flush', async () => {
+  const stdin = new PassThrough();
+  const chunks = [];
+  let delayWrites = true;
+
+  // 低水位线 + 异步延迟写入流，真实触发 write() 返回 false 与 drain 背压
+  const slowStdout = new Writable({
+    highWaterMark: 16,
+    write(chunk, _enc, cb) {
+      chunks.push(Buffer.from(chunk));
+      if (delayWrites) {
+        setTimeout(cb, 15);
+      } else {
+        cb();
+      }
+    },
+  });
+
+  const server = createBridgeServer({
+    stdin,
+    stdout: slowStdout,
+    stderr: new PassThrough(),
+  });
+
+  // 连续写入超出 highWaterMark 的大数据帧
+  const bigPayload = 'x'.repeat(256);
+  const p1 = server.writeLine({ type: 'response', id: 'bp-1', ok: true, result: { data: bigPayload } });
+  const p2 = server.writeLine({ type: 'response', id: 'bp-2', ok: true, result: { data: bigPayload } });
+  assert.ok(p1 && p2);
+
+  await server.flushStdout();
+  delayWrites = false;
+
+  const fullText = Buffer.concat(chunks).toString('utf8');
+  const lines = fullText.trim().split('\n').map((l) => JSON.parse(l));
+  assert.equal(lines.length, 2);
+  assert.equal(lines[0].id, 'bp-1');
+  assert.equal(lines[0].result.data, bigPayload);
+  assert.equal(lines[1].id, 'bp-2');
+  assert.equal(lines[1].result.data, bigPayload);
+  server.cleanup();
 });

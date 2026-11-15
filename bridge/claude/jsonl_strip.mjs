@@ -1,5 +1,5 @@
-// 安全尾部思考块剥离器：仅在 Idle 边界且进程退出后执行；写前备份、原子重命名、TOCTOU 复核、写后校验与失败自动还原。
-// Safe tail thinking stripper: Idle-only after exit; pre-write backup, atomic rename, mtime/size guard, post-verify, auto-restore.
+// 安全尾部思考块剥离器：仅在 Idle 边界执行；同目录锁文件互斥、二次 stat 校验、安全还原检查与备份轮转。
+// Safe tail thinking stripper: Idle-only; same-dir lockfile mutex, double stat check, safe restore guard, backup rotation.
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
@@ -33,15 +33,6 @@ export class StripConcurrentWriteError extends Error {
   }
 }
 
-/**
- * 判断转写条目是否为“真实用户输入”：
- * - 排除 isMeta、toolUseResult 与包含 tool_result 块的条目（即使附带 <system-reminder> text 块）
- * - 识别纯字符串以及图片/文档等非纯文本真实用户输入块
- *
- * Determine whether a transcript entry is a real user prompt:
- * - Excludes isMeta, toolUseResult, and entries containing tool_result (even if paired with <system-reminder> text)
- * - Recognizes string prompts as well as non-text user inputs (image, document, etc.)
- */
 export function isRealUserEntry(entry) {
   if (!entry || entry.type !== 'user' || entry.isMeta === true || entry.toolUseResult !== undefined || !entry.message) {
     return false;
@@ -86,10 +77,6 @@ function isThinkingBlock(block) {
   return block && (block.type === 'thinking' || block.type === 'redacted_thinking');
 }
 
-/**
- * 检查最后一个真实用户输入之后的转写尾部是否存在未闭合的 tool_use。
- * Detect any unclosed tool_use in the transcript tail after lastRealUserIdx.
- */
 export function findUnclosedTailTools(entries, lastRealUserIdx) {
   const openTools = new Set();
   for (let i = lastRealUserIdx + 1; i < entries.length; i++) {
@@ -111,10 +98,6 @@ export function findUnclosedTailTools(entries, lastRealUserIdx) {
   return [...openTools];
 }
 
-/**
- * 纯函数：剥离最后一个真实用户输入之后的助手思考块，并保护受保护 UUID（如 last_assistant_uuid）与链尾不被删空。
- * Pure transform: strip tail assistant thinking blocks, preserving protected UUIDs (e.g. last_assistant_uuid) and unclosed tool guard.
- */
 export function stripTailFromEntries(entries, options = {}) {
   const { protectedUuids = [] } = options;
   const protectedSet = new Set((protectedUuids || []).filter(Boolean));
@@ -147,7 +130,6 @@ export function stripTailFromEntries(entries, options = {}) {
     );
   }
 
-  // 找出最后一条助手条目 UUID：若其仅有思考块且受保护或位于链尾无后续非思考子节点，则保留以防悬空
   let lastAssistantIdx = -1;
   for (let i = cloned.length - 1; i > lastRealUserIdx; i--) {
     if (cloned[i]?.type === 'assistant') {
@@ -172,7 +154,6 @@ export function stripTailFromEntries(entries, options = {}) {
         const isProtected = Boolean(entry.uuid && protectedSet.has(entry.uuid));
         const isTerminalAssistantTip = i === lastAssistantIdx && wouldEmpty;
 
-        // 若删除思考块会清空已上报的 last_assistant_uuid 或链尾条目，保留该条目不动以防 UUID 悬空
         if (wouldEmpty && (isProtected || isTerminalAssistantTip)) {
           if (entry.uuid) preservedUuids.add(entry.uuid);
           out.push(entry);
@@ -226,10 +207,6 @@ function stableEqual(a, b) {
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
-/**
- * 写后校验：JSON 可解析、parentUuid 链连续无环、仅允许范围内的尾轮思考块被移除。
- * Post-write verification: valid JSON, continuous acyclic parentUuid chain, only expected tail thinking blocks removed.
- */
 export function verifyStrippedTranscript({
   beforeEntries,
   afterEntries,
@@ -329,17 +306,13 @@ export function verifyStrippedTranscript({
   }
 }
 
-/**
- * 轮转历史 .bak-* 备份，只保留最近 maxBackups 份以防磁盘膨胀。
- * Rotate historical .bak-* backups, keeping only the most recent maxBackups copies.
- */
 function rotateBackups(dir, baseName, maxBackups, fsOps) {
   if (!Number.isInteger(maxBackups) || maxBackups < 1) return [];
   const prefix = `${baseName}.bak-`;
   const candidates = fsOps
     .readdirSync(dir)
     .filter((f) => f.startsWith(prefix))
-    .sort(); // ISO 时间戳前缀可直接按字典序升序排列
+    .sort();
   const removed = [];
   while (candidates.length > maxBackups) {
     const oldest = candidates.shift();
@@ -352,10 +325,26 @@ function rotateBackups(dir, baseName, maxBackups, fsOps) {
   return removed;
 }
 
+function statEquals(a, b) {
+  return Boolean(a && b && a.mtimeMs === b.mtimeMs && a.size === b.size);
+}
+
 /**
- * 原地安全剥离 .jsonl 尾部思考块（状态门禁 + 先备份 + 原子 write/rename + mtime/size TOCTOU 复核 + 写后校验还原 + 备份轮转）。
- * Safely strip tail thinking blocks in-place (guard + backup + temp write + mtime/size check + atomic rename + verify/restore + backup rotation).
+ * 检查磁盘当前原文件是否已被并发追加/修改；仅当仍与 expectedRaw 完全一致时才安全。
+ * Verify whether on-disk file was concurrently appended/modified vs expectedRaw.
  */
+function isUnmodifiedOnDisk(filePath, expectedStat, expectedRaw, fsOps) {
+  try {
+    if (!fsOps.existsSync(filePath)) return false;
+    const st = fsOps.statSync(filePath);
+    if (!statEquals(st, expectedStat)) return false;
+    const diskRaw = fsOps.readFileSync(filePath, 'utf8');
+    return diskRaw === expectedRaw;
+  } catch {
+    return false;
+  }
+}
+
 export function stripTailFile(filePath, options = {}) {
   const {
     guard = null,
@@ -382,126 +371,208 @@ export function stripTailFile(filePath, options = {}) {
     throw new Error(`Transcript file not found: ${filePath}`);
   }
 
-  const initialStat = fsOps.statSync(filePath);
-  const originalRaw = fsOps.readFileSync(filePath, 'utf8');
-  const beforeEntries = parseTranscriptJsonl(originalRaw);
-  const plan = stripTailFromEntries(beforeEntries, { protectedUuids });
+  const targetDir = path.dirname(filePath);
+  const baseName = path.basename(filePath);
+  const lockPath = path.join(targetDir, `.${baseName}.strip.lock`);
 
-  if (!plan.changed) {
-    return {
-      changed: false,
-      filePath,
-      backupPath: null,
-      strippedBlocks: 0,
-      droppedEntries: 0,
-      lastRealUserIdx: plan.lastRealUserIdx,
-      restored: false,
-    };
+  // 持有同目录排他锁文件（O_CREAT | O_EXCL），防止多个剥离动作并发交错
+  let lockAcquired = false;
+  try {
+    const fd = fsOps.openSync(lockPath, 'wx');
+    try {
+      fsOps.writeFileSync(fd, JSON.stringify({ pid: process.pid, ts: Date.now() }));
+    } finally {
+      fsOps.closeSync(fd);
+    }
+    lockAcquired = true;
+  } catch (lockErr) {
+    throw new StripConcurrentWriteError(
+      `Failed to acquire transcript strip lock (${lockPath}): ${lockErr.message}`,
+      { lockPath }
+    );
   }
 
-  if (dryRun) {
+  try {
+    const initialStat = fsOps.statSync(filePath);
+    const originalRaw = fsOps.readFileSync(filePath, 'utf8');
+    const afterReadStat = fsOps.statSync(filePath);
+    if (!statEquals(initialStat, afterReadStat)) {
+      throw new StripConcurrentWriteError('Transcript changed while reading initial snapshot', {
+        initialStat,
+        afterReadStat,
+      });
+    }
+
+    const beforeEntries = parseTranscriptJsonl(originalRaw);
+    const plan = stripTailFromEntries(beforeEntries, { protectedUuids });
+
+    if (!plan.changed) {
+      return {
+        changed: false,
+        filePath,
+        backupPath: null,
+        strippedBlocks: 0,
+        droppedEntries: 0,
+        lastRealUserIdx: plan.lastRealUserIdx,
+        restored: false,
+      };
+    }
+
+    if (dryRun) {
+      return {
+        changed: true,
+        dryRun: true,
+        filePath,
+        backupPath: null,
+        strippedBlocks: plan.strippedBlocks,
+        droppedEntries: plan.droppedEntries,
+        lastRealUserIdx: plan.lastRealUserIdx,
+        restored: false,
+      };
+    }
+
+    // 1. 写前备份 / Pre-write backup
+    const ts = new Date().toISOString().replace(/[:.]/g, '-');
+    const suffix = `bak-${ts}-${crypto.randomBytes(3).toString('hex')}`;
+    const actualBackupDir = backupDir || targetDir;
+    if (backupDir) {
+      fsOps.mkdirSync(backupDir, { recursive: true });
+    }
+    const backupPath = path.join(actualBackupDir, `${baseName}.${suffix}`);
+    fsOps.writeFileSync(backupPath, originalRaw, 'utf8');
+
+    // 2. 写临时文件 -> rename 前复核 mtimeMs/size -> 原子 rename
+    const newRaw = plan.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
+    const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+
+    let postRenameStat = null;
+    try {
+      fsOps.writeFileSync(tmpPath, newRaw, 'utf8');
+      if (beforeRenameHook) {
+        beforeRenameHook({ filePath, tmpPath, backupPath });
+      }
+      const preRenameStat = fsOps.statSync(filePath);
+      if (!statEquals(preRenameStat, initialStat)) {
+        throw new StripConcurrentWriteError(
+          `Transcript modified concurrently before rename (mtime ${initialStat.mtimeMs}->${preRenameStat.mtimeMs}, size ${initialStat.size}->${preRenameStat.size})`,
+          { initialStat, preRenameStat, backupPath }
+        );
+      }
+      fsOps.renameSync(tmpPath, filePath);
+      postRenameStat = fsOps.statSync(filePath);
+    } catch (writeErr) {
+      try {
+        if (fsOps.existsSync(tmpPath)) fsOps.unlinkSync(tmpPath);
+      } catch { /* ignore cleanup failure */ }
+
+      if (writeErr instanceof StripConcurrentWriteError) {
+        throw writeErr;
+      }
+
+      // 写入/rename 错误后：仅当原文件未发生并发追加且确实受损时才还原，否则保留原文件与备份并告警
+      const diskNow = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
+      if (diskNow === originalRaw) {
+        throw writeErr;
+      }
+      const concurrentlyAppended =
+        typeof diskNow === 'string' &&
+        diskNow.length > originalRaw.length &&
+        diskNow.startsWith(originalRaw);
+      if (concurrentlyAppended) {
+        throw new StripConcurrentWriteError(
+          `Write error occurred alongside concurrent append; keeping disk file intact and preserving backup (${writeErr.message})`,
+          { backupPath, skippedRestoreDueToConcurrentAppend: true, cause: writeErr.message }
+        );
+      }
+      if (isUnmodifiedOnDisk(filePath, initialStat, originalRaw, fsOps)) {
+        throw writeErr;
+      }
+      throw writeErr;
+    }
+
+    // 3. 写后校验：失败时先确认未被并发追加再从备份还原；若已被并发追加，绝不覆盖，只抛错保留备份
+    try {
+      const writtenRaw = fsOps.readFileSync(filePath, 'utf8');
+      const afterEntries = parseTranscriptJsonl(writtenRaw);
+      verifyStrippedTranscript({
+        beforeEntries,
+        afterEntries,
+        lastRealUserIdx: plan.lastRealUserIdx,
+        droppedUuids: plan.droppedUuids,
+        preservedUuids: plan.preservedUuids,
+      });
+      if (verifyHook) {
+        verifyHook({ filePath, beforeEntries, afterEntries, plan });
+      }
+      // 校验结束再二次核对文件未被外部并发修改
+      const endStat = fsOps.statSync(filePath);
+      if (!statEquals(endStat, postRenameStat)) {
+        throw new StripConcurrentWriteError(
+          'Transcript modified concurrently during post-strip verification',
+          { postRenameStat, endStat, backupPath }
+        );
+      }
+    } catch (verifyErr) {
+      if (verifyErr instanceof StripConcurrentWriteError) {
+        throw verifyErr;
+      }
+
+      // 检查自 postRenameStat 之后是否发生并发追加
+      const nowStat = fsOps.existsSync(filePath) ? fsOps.statSync(filePath) : null;
+      const nowRaw = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
+      const concurrentAppendAfterRename =
+        Boolean(nowStat && postRenameStat && !statEquals(nowStat, postRenameStat)) ||
+        (typeof nowRaw === 'string' && nowRaw.length > newRaw.length && nowRaw.startsWith(newRaw));
+
+      if (concurrentAppendAfterRename) {
+        throw new StripVerificationError(
+          `Post-strip verification failed (${verifyErr.message}); skipped restore due to concurrent append, backup preserved at ${backupPath}`,
+          {
+            restored: false,
+            skippedRestoreDueToConcurrentAppend: true,
+            backupPath,
+            reason: verifyErr.message,
+          }
+        );
+      }
+
+      let restored = false;
+      const restoreTmp = path.join(targetDir, `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
+      try {
+        const backupRaw = fsOps.readFileSync(backupPath, 'utf8');
+        fsOps.writeFileSync(restoreTmp, backupRaw, 'utf8');
+        fsOps.renameSync(restoreTmp, filePath);
+        restored = fsOps.readFileSync(filePath, 'utf8') === originalRaw;
+      } catch {
+        try {
+          if (fsOps.existsSync(restoreTmp)) fsOps.unlinkSync(restoreTmp);
+        } catch { /* ignore */ }
+        restored = false;
+      }
+      throw new StripVerificationError(
+        `Post-strip verification failed (${verifyErr.message}); restored=${restored}`,
+        { restored, skippedRestoreDueToConcurrentAppend: false, backupPath, reason: verifyErr.message }
+      );
+    }
+
+    rotateBackups(actualBackupDir, baseName, maxBackups, fsOps);
+
     return {
       changed: true,
-      dryRun: true,
       filePath,
-      backupPath: null,
+      backupPath,
       strippedBlocks: plan.strippedBlocks,
       droppedEntries: plan.droppedEntries,
       lastRealUserIdx: plan.lastRealUserIdx,
       restored: false,
     };
-  }
-
-  // 1. 先备份 / Pre-write backup
-  const ts = new Date().toISOString().replace(/[:.]/g, '-');
-  const suffix = `bak-${ts}-${crypto.randomBytes(3).toString('hex')}`;
-  const targetDir = path.dirname(filePath);
-  const baseName = path.basename(filePath);
-  const actualBackupDir = backupDir || targetDir;
-  if (backupDir) {
-    fsOps.mkdirSync(backupDir, { recursive: true });
-  }
-  const backupPath = path.join(actualBackupDir, `${baseName}.${suffix}`);
-  fsOps.writeFileSync(backupPath, originalRaw, 'utf8');
-
-  // 2. 写同目录临时文件 -> 并发修改复核(mtimeMs/size) -> 原子 rename
-  const newRaw = plan.entries.map((e) => JSON.stringify(e)).join('\n') + '\n';
-  const tmpPath = path.join(targetDir, `.${baseName}.tmp-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-
-  try {
-    fsOps.writeFileSync(tmpPath, newRaw, 'utf8');
-    if (beforeRenameHook) {
-      beforeRenameHook({ filePath, tmpPath, backupPath });
-    }
-    const currentStat = fsOps.statSync(filePath);
-    if (currentStat.mtimeMs !== initialStat.mtimeMs || currentStat.size !== initialStat.size) {
-      throw new StripConcurrentWriteError(
-        `Transcript modified concurrently before rename (mtime ${initialStat.mtimeMs}->${currentStat.mtimeMs}, size ${initialStat.size}->${currentStat.size})`,
-        { initialStat, currentStat }
-      );
-    }
-    fsOps.renameSync(tmpPath, filePath);
-  } catch (writeErr) {
-    try {
-      if (fsOps.existsSync(tmpPath)) fsOps.unlinkSync(tmpPath);
-    } catch { /* ignore cleanup failure */ }
-    if (!(writeErr instanceof StripConcurrentWriteError)) {
+  } finally {
+    if (lockAcquired) {
       try {
-        const current = fsOps.existsSync(filePath) ? fsOps.readFileSync(filePath, 'utf8') : null;
-        if (current !== originalRaw) {
-          fsOps.writeFileSync(filePath, originalRaw, 'utf8');
-        }
-      } catch { /* ignore */ }
+        if (fsOps.existsSync(lockPath)) fsOps.unlinkSync(lockPath);
+      } catch { /* ignore unlock failure */ }
     }
-    throw writeErr;
   }
-
-  // 3. 写后校验，失败则从备份原子还原并清理恢复临时文件
-  try {
-    const writtenRaw = fsOps.readFileSync(filePath, 'utf8');
-    const afterEntries = parseTranscriptJsonl(writtenRaw);
-    verifyStrippedTranscript({
-      beforeEntries,
-      afterEntries,
-      lastRealUserIdx: plan.lastRealUserIdx,
-      droppedUuids: plan.droppedUuids,
-      preservedUuids: plan.preservedUuids,
-    });
-    if (verifyHook) {
-      verifyHook({ filePath, beforeEntries, afterEntries, plan });
-    }
-  } catch (verifyErr) {
-    let restored = false;
-    const restoreTmp = path.join(targetDir, `.${baseName}.restore-${process.pid}-${crypto.randomBytes(4).toString('hex')}`);
-    try {
-      const backupRaw = fsOps.readFileSync(backupPath, 'utf8');
-      fsOps.writeFileSync(restoreTmp, backupRaw, 'utf8');
-      fsOps.renameSync(restoreTmp, filePath);
-      restored = fsOps.readFileSync(filePath, 'utf8') === originalRaw;
-    } catch {
-      try {
-        if (fsOps.existsSync(restoreTmp)) fsOps.unlinkSync(restoreTmp);
-      } catch { /* ignore */ }
-      restored = false;
-    }
-    throw new StripVerificationError(
-      `Post-strip verification failed (${verifyErr.message}); restored=${restored}`,
-      { restored, backupPath, reason: verifyErr.message }
-    );
-  }
-
-  // 4. 成功后轮转历史备份，防止磁盘膨胀 / Rotate old backups on success
-  rotateBackups(actualBackupDir, baseName, maxBackups, fsOps);
-
-  return {
-    changed: true,
-    filePath,
-    backupPath,
-    strippedBlocks: plan.strippedBlocks,
-    droppedEntries: plan.droppedEntries,
-    lastRealUserIdx: plan.lastRealUserIdx,
-    restored: false,
-  };
 }
 
 export function verifyPostStripCacheHit({

@@ -1,5 +1,5 @@
-// 启动自检：用 require.resolve/import.meta.resolve 定位 SDK、禁止 cmd.exe 拼接、隔离标志探测 CLI。
-// Startup self-check: locate SDK via require.resolve/import.meta.resolve, forbid cmd.exe wrapper, isolate CLI probe.
+// 启动自检：用 require.resolve/import.meta.resolve 定位 SDK、禁止 cmd.exe 拼接、shim 解析失败不阻断 SDK。
+// Startup self-check: locate SDK via require.resolve/import.meta.resolve, forbid cmd.exe, non-fatal shim fallback for SDK.
 import { execFile } from 'node:child_process';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -34,11 +34,6 @@ function resolveCmdShimToExe(cmdPath) {
   return null;
 }
 
-/**
- * 解析并校验 claude 可执行文件路径：
- * Windows 下严格解析为直接可执行 .exe（拒绝回退 cmd.exe /d /s /c 防止参数注入）。
- * Resolve claude executable strictly to a direct binary (.exe on Windows, never cmd.exe wrapper).
- */
 export function resolveClaudeExecutable(explicitPath = null) {
   const rawCandidate = explicitPath || process.env.CLAUDE_EXE || null;
 
@@ -57,7 +52,6 @@ export function resolveClaudeExecutable(explicitPath = null) {
     if (path.isAbsolute(rawCandidate) || rawCandidate.toLowerCase().endsWith('.exe')) {
       return rawCandidate;
     }
-    // 裸命令名（如 "claude"）按 PATH 解析为 .exe
   }
 
   const appData = process.env.APPDATA;
@@ -81,10 +75,21 @@ export function resolveClaudeExecutable(explicitPath = null) {
 }
 
 /**
- * 断言可执行文件在 Windows 下绝非 .cmd/.bat（禁止经 cmd.exe 启动）。
- * Assert executable on Windows is never a .cmd/.bat wrapper.
+ * 无异常安全解析 claude 可执行文件路径：shim 找不到 .exe 时不抛错，交由自检标记 CLI 不可用。
+ * Non-throwing wrapper for resolveClaudeExecutable so constructor never aborts SDK startup on bad shims.
  */
+export function safeResolveClaudeExecutable(explicitPath = null) {
+  try {
+    return { executable: resolveClaudeExecutable(explicitPath), unsafeError: null };
+  } catch (err) {
+    return { executable: null, unsafeError: err.message, candidate: explicitPath || process.env.CLAUDE_EXE || null };
+  }
+}
+
 export function assertDirectExecutable(executable) {
+  if (!executable || typeof executable !== 'string') {
+    throw new UnsafeExecutableError('Missing executable path', { executable });
+  }
   if (process.platform === 'win32' && /\.(cmd|bat)$/i.test(executable)) {
     throw new UnsafeExecutableError(`Refusing to spawn .cmd/.bat wrapper via cmd.exe: ${executable}`, {
       executable,
@@ -92,10 +97,6 @@ export function assertDirectExecutable(executable) {
   }
 }
 
-/**
- * 默认离线命令行执行器（直调可执行文件，绝不经 cmd.exe）。
- * Default offline CLI runner (direct execFile, never cmd.exe).
- */
 export function defaultCliRunner(executable, args, options = {}) {
   const { timeoutMs = 5000, input = '', env = process.env, cwd = os.tmpdir() } = options;
   return new Promise((resolve) => {
@@ -138,10 +139,6 @@ function locateInstalledSdkDir() {
   return entryPath ? path.dirname(entryPath) : null;
 }
 
-/**
- * 检测 @anthropic-ai/claude-agent-sdk 可用性与 resumeSessionAt 支持（修复 exports 限制）。
- * Check @anthropic-ai/claude-agent-sdk availability & resumeSessionAt support (avoids ERR_PACKAGE_PATH_NOT_EXPORTED).
- */
 export async function checkSdkAvailability(options = {}) {
   const {
     sdkModuleLoader = () => import('@anthropic-ai/claude-agent-sdk'),
@@ -204,23 +201,19 @@ export async function checkSdkAvailability(options = {}) {
   }
 }
 
-/**
- * 检测本机 claude CLI 版本与隐藏参数 --resume-session-at 支持（注入 LEAN_ENV 与隔离标志，零网络请求）。
- * Check local claude CLI version and --resume-session-at support with LEAN_ENV & isolation flags (zero network calls).
- */
 export async function checkCliAvailability(options = {}) {
-  let cliExecutable;
-  try {
-    cliExecutable = resolveClaudeExecutable(options.cliExecutable);
-  } catch (err) {
+  const rawExplicit = options.cliExecutable === undefined ? null : options.cliExecutable;
+  const resolved = safeResolveClaudeExecutable(rawExplicit);
+  if (resolved.unsafeError || !resolved.executable) {
     return {
       available: false,
-      executable: options.cliExecutable || null,
+      executable: null,
       version: null,
       resume_session_at_supported: false,
-      error: err.message,
+      error: resolved.unsafeError || 'Unable to resolve safe claude executable',
     };
   }
+  const cliExecutable = resolved.executable;
 
   const {
     cliRunner = defaultCliRunner,
@@ -244,7 +237,6 @@ export async function checkCliAvailability(options = {}) {
   const verMatch = rawVer.match(/(\d+\.\d+\.\d+(?:[-+][\w.]+)?)/);
   const version = verMatch ? verMatch[1] : rawVer || null;
 
-  // 注入隔离参数 + 空 stdin + 不传 --resume：CLI 会在发起任何请求前校验 --resume-session-at 依赖
   const flagRes = await cliRunner(
     cliExecutable,
     [

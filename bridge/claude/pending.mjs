@@ -1,10 +1,6 @@
 // 待决请求、工具网关与回合跟踪器 / Pending requests, tool-gate, and turn tracker.
 import crypto from 'node:crypto';
 
-/**
- * 异步输入队列：向 Agent SDK query() 提供非阻塞流式用户输入（支持中途 steer）。
- * Async push queue providing non-blocking streaming user messages to Agent SDK query() (supports mid-turn steer).
- */
 export class AsyncInputQueue {
   constructor(initialPrompt = null, sessionId = '') {
     this.initialPrompt = initialPrompt;
@@ -72,9 +68,6 @@ export class AsyncInputQueue {
   }
 }
 
-/**
- * 跟踪进行中的控制/RPC 请求 / Tracks in-flight control or RPC requests by request_id.
- */
 export class PendingRequestTracker {
   constructor() {
     this.#pending = new Map();
@@ -132,10 +125,6 @@ export class PendingRequestTracker {
   }
 }
 
-/**
- * 跟踪当前回合内未闭合的 tool_use 调用（决定是否处于 Gated/工具循环中）。
- * Tracks open tool_use calls in the active turn (governs Gated/tool-loop safety checks).
- */
 export class ToolGateTracker {
   constructor() {
     this.#openTools = new Map();
@@ -167,8 +156,8 @@ export class ToolGateTracker {
 }
 
 /**
- * 跟踪单回合元数据与按 message.id 去重的用量计量。
- * Tracks per-turn metadata and usage deduplicated by assistant message.id.
+ * 跟踪单回合元数据、真实 last_assistant_uuid、经过工具闭合检查的 safe_rewind_anchor，以及去重用量。
+ * Tracks per-turn metadata, true last_assistant_uuid, tool-closed safe_rewind_anchor, and deduped usage.
  */
 export class TurnTracker {
   constructor({ turnId, transport, resumeUsed = false, resumeSessionAt = null }) {
@@ -179,34 +168,53 @@ export class TurnTracker {
     this.startedAt = Date.now();
     this.usageByMessageId = new Map();
     this.assistantUuids = [];
-    this.anchorUuids = [];
     this.lastAssistantUuid = null;
+    this.safeRewindAnchor = null;
     this.resultEvent = null;
     this.sawToolUse = false;
     this.sawAnyOutput = false;
     this.interrupted = false;
+    this.#openToolIds = new Set();
   }
+
+  #openToolIds;
 
   recordAssistantMessage(ev) {
     if (!ev?.message) return;
     this.sawAnyOutput = true;
     const content = Array.isArray(ev.message.content) ? ev.message.content : [];
     const kinds = content.map((c) => c.type);
-    const hasNonThinking = kinds.some((k) => k !== 'thinking' && k !== 'redacted_thinking');
-    if (ev.uuid) {
-      this.assistantUuids.push({ uuid: ev.uuid, kinds, anchorable: hasNonThinking });
-      if (hasNonThinking) {
-        this.anchorUuids.push(ev.uuid);
-        this.lastAssistantUuid = ev.uuid;
-      } else if (!this.lastAssistantUuid) {
-        this.lastAssistantUuid = ev.uuid;
+
+    for (const c of content) {
+      if (c?.type === 'tool_use' && c.id) {
+        this.#openToolIds.add(c.id);
+        this.sawToolUse = true;
       }
     }
-    if (kinds.includes('tool_use')) {
-      this.sawToolUse = true;
+
+    // 仅当本条助手消息之后不存在未闭合 tool_use 时，才可作为安全闪回锚点
+    // Only assistant messages with zero open tool_use at their boundary qualify as safe_rewind_anchor
+    const toolClosed = this.#openToolIds.size === 0;
+    if (ev.uuid) {
+      this.lastAssistantUuid = ev.uuid;
+      this.assistantUuids.push({ uuid: ev.uuid, kinds, tool_closed: toolClosed });
+      if (toolClosed) {
+        this.safeRewindAnchor = ev.uuid;
+      }
     }
+
     if (ev.message.id && ev.message.usage) {
       this.usageByMessageId.set(ev.message.id, ev.message.usage);
+    }
+  }
+
+  recordUserMessage(ev) {
+    const content = ev?.message?.content;
+    if (!Array.isArray(content)) return;
+    for (const c of content) {
+      if (c?.type === 'tool_result' && c.tool_use_id) {
+        this.#openToolIds.delete(c.tool_use_id);
+      }
     }
   }
 

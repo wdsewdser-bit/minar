@@ -170,3 +170,86 @@ test('rewind_both_unavailable_degrades_with_warning_and_rejects_missing_session_
   assert.equal(session.state, SessionState.IDLE);
   await session.stop();
 });
+
+test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection', async () => {
+  const sdkCalls = [];
+  let scenario = 1;
+
+  const session = new ClaudeBridgeSession({
+    cwd: HERE,
+    selfCheckFn: async () => ({
+      checked_at: Date.now(),
+      sdk: { available: true, version: '0.3.325', resume_session_at_supported: true, error: null },
+      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
+      rewind_available: true,
+      preferred_transport: 'sdk',
+      can_tail_strip_thinking: false,
+      warnings: [],
+    }),
+    sdkQuery: ({ prompt, options }) => {
+      sdkCalls.push({ prompt, options });
+      if (scenario === 1) {
+        // tool_use(A) -> tool_result -> 纯思考消息(B)：last_assistant_uuid 与 safe_rewind_anchor 都应是 B
+        return (async function* () {
+          yield { type: 'system', subtype: 'init', session_id: 's-anchor-1' };
+          yield {
+            type: 'assistant',
+            uuid: 'A-tool-use',
+            message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu-1', name: 'mcp__harness__read', input: {} }] },
+          };
+          yield {
+            type: 'user',
+            message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'tu-1', content: 'ok' }] },
+          };
+          yield {
+            type: 'assistant',
+            uuid: 'B-pure-thinking',
+            message: { id: 'm2', role: 'assistant', content: [{ type: 'thinking', thinking: 'after tool' }] },
+          };
+          yield { type: 'result', subtype: 'success', session_id: 's-anchor-1', result: 'done', is_error: false };
+        })();
+      }
+      // scenario 2: T0(已闭合) -> tool_use(A2 未闭合) 结束
+      return (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's-anchor-1' };
+        yield {
+          type: 'assistant',
+          uuid: 'T0-closed',
+          message: { id: 'm3', role: 'assistant', content: [{ type: 'text', text: 'before tool' }] },
+        };
+        yield {
+          type: 'assistant',
+          uuid: 'A2-unclosed-tool',
+          message: { id: 'm4', role: 'assistant', content: [{ type: 'tool_use', id: 'tu-2', name: 'mcp__harness__edit', input: {} }] },
+        };
+        yield { type: 'result', subtype: 'error_during_execution', session_id: 's-anchor-1', result: 'interrupted', is_error: true };
+      })();
+    },
+  });
+
+  await session.initialize();
+
+  const t1 = await session.sendTurn({ prompt: 'turn 1' });
+  const s1 = await t1.completion;
+  assert.equal(s1.last_assistant_uuid, 'B-pure-thinking');
+  assert.equal(s1.safe_rewind_anchor, 'B-pure-thinking');
+
+  scenario = 2;
+  const t2 = await session.sendTurn({ prompt: 'turn 2', session_id: 's-anchor-1' });
+  const s2 = await t2.completion;
+  assert.equal(s2.last_assistant_uuid, 'A2-unclosed-tool');
+  assert.equal(s2.safe_rewind_anchor, 'T0-closed');
+
+  // 禁止直接闪回到未闭合 tool_use 的 A2-unclosed-tool
+  await assert.rejects(
+    () => session.sendTurn({ prompt: 'bad rewind', session_id: 's-anchor-1', resume_session_at: 'A2-unclosed-tool' }),
+    (err) => err.code === 'UNSAFE_REWIND_ANCHOR'
+  );
+
+  // use_safe_anchor 自动选取经过工具闭合检查的 T0-closed
+  scenario = 1;
+  const t3 = await session.sendTurn({ prompt: 'safe rewind', session_id: 's-anchor-1', use_safe_anchor: true });
+  await t3.completion;
+  assert.equal(sdkCalls.at(-1).options.resumeSessionAt, 'T0-closed');
+  await session.stop();
+});

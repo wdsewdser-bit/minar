@@ -302,3 +302,112 @@ test('state_machine_cli_stream_error_not_swallowed_and_kills_child_no_orphan', a
   assert.equal(sSdk.state, SessionState.UNCERTAIN);
   await sSdk.stop();
 });
+
+test('state_machine_sdk_loader_generation_race_discards_stale_query', async () => {
+  let releaseLoader;
+  const loaderGate = new Promise((r) => {
+    releaseLoader = r;
+  });
+  let sdkQueryCalled = 0;
+
+  const s = new ClaudeBridgeSession({
+    selfCheckFn: OK_SELFCHECK,
+    sdkQueryLoader: async () => {
+      await loaderGate;
+      return () => {
+        sdkQueryCalled++;
+        return (async function* () {
+          yield { type: 'result', subtype: 'success', session_id: 'stale', result: 'x' };
+        })();
+      };
+    },
+  });
+
+  await s.initialize();
+  const t1 = await s.sendTurn({ prompt: 'slow loader' });
+  await s.stop('abort_while_loading');
+  assert.equal(s.state, SessionState.CLOSED);
+
+  releaseLoader();
+  await t1.completion;
+  assert.equal(sdkQueryCalled, 0);
+  assert.equal(s.state, SessionState.CLOSED);
+});
+
+test('state_machine_child_exit_wait_and_force_tree_kill_on_timeout', async () => {
+  const warnings = [];
+  const taskkillPids = [];
+  const killSignals = [];
+  let childRef;
+
+  const s = new ClaudeBridgeSession({
+    killGraceTimeoutMs: 30,
+    emitEvent: (ev) => {
+      if (ev.event === 'warning') warnings.push(ev);
+    },
+    selfCheckFn: async () => ({
+      checked_at: Date.now(),
+      sdk: { available: false, version: null, resume_session_at_supported: false, error: 'none' },
+      cli: { available: true, version: '2.1.319', resume_session_at_supported: true, error: null },
+      rewind_available: true,
+      preferred_transport: 'cli',
+      can_tail_strip_thinking: false,
+      warnings: [],
+    }),
+    cliSpawn: () => {
+      const child = new EventEmitter();
+      child.pid = 43210;
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.exitCode = null;
+      child.signalCode = null;
+      child.killed = false;
+      child.kill = (sig) => {
+        killSignals.push(sig || 'SIGTERM');
+        // 故意忽略第一次优雅 kill，强制触发超时强杀路径
+        if (sig === 'SIGKILL') {
+          child.exitCode = 1;
+          child.emit('close', 1, 'SIGKILL');
+        }
+      };
+      childRef = child;
+      setImmediate(() => {
+        child.stdout.write(
+          JSON.stringify({
+            type: 'assistant',
+            uuid: 'a1',
+            message: { id: 'm1', role: 'assistant', content: [{ type: 'tool_use', id: 'tu1', name: 'w', input: {} }] },
+          }) + '\n'
+        );
+        // 触发流错误进入 catch 异常清理
+        child.emit('error', new Error('Simulated stream failure'));
+      });
+      return child;
+    },
+    taskkillSpawn: (pid) => {
+      taskkillPids.push(pid);
+      const tk = new EventEmitter();
+      setImmediate(() => {
+        childRef.exitCode = 1;
+        childRef.emit('close', 1, 'SIGKILL');
+        tk.emit('close', 0);
+      });
+      return tk;
+    },
+  });
+
+  await s.initialize();
+  const t = await s.sendTurn({ prompt: 'hang child' });
+  await assert.rejects(() => t.completion, /Simulated stream failure/);
+
+  assert.ok(killSignals.includes('SIGTERM'));
+  assert.ok(warnings.some((w) => w.data.code === 'CHILD_KILL_TIMEOUT_FORCE_TREE'));
+  if (process.platform === 'win32') {
+    assert.deepEqual(taskkillPids, [43210]);
+  } else {
+    assert.ok(killSignals.includes('SIGKILL'));
+  }
+  assert.equal(s.state, SessionState.UNCERTAIN);
+  await s.stop();
+});

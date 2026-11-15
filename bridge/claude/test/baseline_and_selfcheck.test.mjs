@@ -2,6 +2,7 @@
 // Test 6.1 lean baseline, real SDK resolution, no cmd.exe wrapper on Windows, and CLI flag validation.
 import test from 'node:test';
 import assert from 'node:assert/strict';
+import { ClaudeBridgeSession, SessionState } from '../session.mjs';
 import {
   CLAUDE_FIXED_OVERHEAD,
   LEAN_CLI_BASELINE,
@@ -176,4 +177,42 @@ test('selfcheck_rejects_cmd_wrapper_and_cli_args_rejects_flag_injection', () => 
   assert.throws(() => buildCliArgs({ resume: '--dangerously-skip-permissions' }), (err) => err.code === 'INVALID_ARGUMENT');
   assert.throws(() => buildCliArgs({ resumeSessionAt: 'bad uuid & calc' }), (err) => err.code === 'INVALID_ARGUMENT');
   assert.throws(() => buildCliArgs({ extraArgs: ['--permission-mode', 'bypassPermissions'] }), (err) => err.code === 'INVALID_ARGUMENT');
+});
+
+test('selfcheck_windows_shim_without_exe_keeps_sdk_working_without_constructor_throw', async () => {
+  if (process.platform !== 'win32') return;
+  const sdkCalls = [];
+  const warnings = [];
+
+  // 构造期传入找不到 claude.exe 的 .cmd shim，绝不能抛错阻断会话创建
+  const s = new ClaudeBridgeSession({
+    cliExecutable: 'Z:/nonexistent-dir/claude.cmd',
+    emitEvent: (ev) => {
+      if (ev.event === 'warning') warnings.push(ev);
+    },
+    sdkModuleLoader: async () => ({ query: () => {} }),
+    sdkInspector: async () => ({ available: true, version: '0.3.325', resume_session_at_supported: true }),
+    sdkQuery: ({ prompt, options }) => {
+      sdkCalls.push({ prompt, options });
+      return (async function* () {
+        yield { type: 'system', subtype: 'init', session_id: 's-shim-sdk' };
+        yield { type: 'result', subtype: 'success', session_id: 's-shim-sdk', result: 'ok', is_error: false };
+      })();
+    },
+  });
+
+  const initRes = await s.initialize();
+  assert.equal(initRes.state, SessionState.IDLE);
+  assert.equal(initRes.selfcheck.cli.available, false);
+  assert.equal(initRes.selfcheck.sdk.available, true);
+  assert.equal(initRes.preferred_transport, 'sdk');
+  assert.equal(initRes.capabilities.rewind_available, true);
+  assert.ok(warnings.some((w) => w.data.code === 'CLI_UNAVAILABLE_OR_NO_REWIND'));
+
+  // SDK 应使用自身内置可执行入口，不透传无效的 .cmd pathToClaudeCodeExecutable
+  const t = await s.sendTurn({ prompt: 'hi via sdk' });
+  await t.completion;
+  assert.equal(sdkCalls.length, 1);
+  assert.equal(sdkCalls[0].options.pathToClaudeCodeExecutable, undefined);
+  await s.stop();
 });
