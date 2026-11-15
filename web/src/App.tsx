@@ -1,0 +1,753 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Settings } from "./Settings.tsx";
+import {
+  HarnessRpcClient,
+  RpcError,
+  fetchAuthSession,
+  logoutSession,
+  pairConsume,
+} from "./rpc.tsx";
+import { buildTierSetParams } from "./settingsCore.ts";
+import { createAppStore } from "./state.tsx";
+import type {
+  AuthSessionInfo,
+  FeaturePreset,
+  HarnessFeatures,
+  PermissionDecision,
+  QuotaBucketStatus,
+  RevertMode,
+  TierBindingInfo,
+} from "./types.ts";
+
+function formatCountdown(ms: number | null): string {
+  if (ms === null || ms <= 0) return "00:00";
+  const totalSec = Math.ceil(ms / 1000);
+  const min = Math.floor(totalSec / 60);
+  const sec = totalSec % 60;
+  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+function formatQuotaPool(qb: QuotaBucketStatus): string {
+  const first = qb.windows[0];
+  if (!first || first.used_percent === undefined) return "--%";
+  return `${Math.round(first.used_percent)}%`;
+}
+
+export function App() {
+  const { state, dispatch } = createAppStore();
+  const [view, setView] = createSignal<"chat" | "settings">("chat");
+  const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
+  const [pairCode, setPairCode] = createSignal("");
+  const [composerText, setComposerText] = createSignal("");
+  const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
+  const [targetCheckpointId, setTargetCheckpointId] = createSignal("cp-latest");
+  const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
+  const [showPinMobile, setShowPinMobile] = createSignal(false);
+  const [nowMs, setNowMs] = createSignal(Date.now());
+
+  const wsUrl = () => {
+    const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
+    return `${proto}//${window.location.host}/rpc`;
+  };
+
+  const client = new HarnessRpcClient({
+    url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
+    onStatusChange: (status, detail) => {
+      dispatch({ type: "connection.status", status, error: detail ?? null });
+    },
+    onInitialized: (init) => {
+      dispatch({
+        type: "connection.initialized",
+        serverInstanceId: init.server_instance_id,
+        logEpoch: init.log_epoch,
+        device: init.device,
+        advertisedMethods: init.capabilities.methods ?? [],
+      });
+    },
+    onNotification: (note) => {
+      switch (note.type) {
+        case "baseline.commit":
+          dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
+          break;
+        case "event":
+          dispatch({ type: "event.received", event: note.event });
+          break;
+        case "stream.snapshot":
+          dispatch({ type: "stream.snapshot", block: note.block });
+          break;
+        case "stream.delta":
+          dispatch({ type: "stream.delta", delta: note.delta });
+          break;
+        case "watermark":
+        case "resume.synced":
+          dispatch({
+            type: "watermark.update",
+            cursor: {
+              subscription_key: note.subscriptionKey,
+              log_epoch: note.logEpoch,
+              gseq: note.gseq,
+            },
+          });
+          break;
+        case "server.warning":
+          dispatch({
+            type: "notice.push",
+            message: `Server warning: ${JSON.stringify(note.warning)}`,
+          });
+          break;
+      }
+    },
+    onCapabilityUnsupported: (method) => {
+      dispatch({ type: "capability.unsupported", method });
+    },
+  });
+
+  async function safeRpc<T>(fn: () => Promise<T>): Promise<T | null> {
+    try {
+      return await fn();
+    } catch (err) {
+      if (err instanceof RpcError && err.isCapabilityUnsupported) {
+        return null;
+      }
+      dispatch({
+        type: "notice.push",
+        message: err instanceof Error ? err.message : String(err),
+      });
+      return null;
+    }
+  }
+
+  async function connectAndBootstrap() {
+    try {
+      await client.connect();
+      await client.subscribe([], true);
+      // Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
+      await safeRpc(async () => {
+        const tiersRes = await client.call<{
+          tiers: TierBindingInfo[];
+          available_models: any[];
+        }>("tier.list", {});
+        if (tiersRes?.tiers) {
+          dispatch({
+            type: "tiers.updated",
+            tiers: tiersRes.tiers,
+            availableModels: tiersRes.available_models,
+          });
+        }
+      });
+      await safeRpc(async () => {
+        const featRes = await client.call<{
+          features: HarnessFeatures;
+          active_preset?: FeaturePreset;
+        }>("features.get", { scope: "machine" });
+        if (featRes?.features) {
+          dispatch({
+            type: "features.updated",
+            features: featRes.features,
+            activePreset: featRes.active_preset ?? null,
+          });
+        }
+      });
+      await safeRpc(async () => {
+        const usageRes = await client.call<{
+          quota_buckets?: QuotaBucketStatus[];
+          cache_ttl_remaining_ms?: number | null;
+        }>("usage.get", {});
+        if (usageRes) {
+          dispatch({
+            type: "usage.updated",
+            quotaBuckets: usageRes.quota_buckets,
+            cacheTtlRemainingMs: usageRes.cache_ttl_remaining_ms ?? null,
+            observedAtMs: Date.now(),
+          });
+        }
+      });
+    } catch (err) {
+      dispatch({
+        type: "notice.push",
+        message: `连接失败 / Connect failed: ${err instanceof Error ? err.message : String(err)}`,
+      });
+    }
+  }
+
+  onMount(async () => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    onCleanup(() => {
+      clearInterval(timer);
+      client.disconnect();
+    });
+
+    try {
+      const session = await fetchAuthSession();
+      setAuthSession(session);
+      if (session) {
+        await connectAndBootstrap();
+      }
+    } catch {
+      // Not authenticated yet or offline
+    }
+  });
+
+  createEffect(() => {
+    const s = activeSession();
+    if (s && s.checkpoints.length > 0) {
+      setTargetCheckpointId(s.checkpoints[s.checkpoints.length - 1]);
+    }
+  });
+
+  const activeSession = createMemo(() => {
+    const sid = state().activeSessionId;
+    return sid ? state().sessions[sid] ?? null : null;
+  });
+
+  const sessionList = createMemo(() => Object.values(state().sessions));
+
+  const liveBlockList = createMemo(() => {
+    const s = activeSession();
+    return s ? Object.values(s.liveBlocks) : [];
+  });
+
+  const remainingCacheMs = createMemo(() => {
+    const base = state().cacheTtlRemainingMs;
+    const obs = state().cacheTtlObservedAtMs;
+    if (base === null || obs === null) return null;
+    return Math.max(0, base - (nowMs() - obs));
+  });
+
+  const quotaOrder = ["agy:gemini", "agy:argon", "claude:weekly"];
+
+  const handlePair = async (e: Event) => {
+    e.preventDefault();
+    if (!pairCode().trim()) return;
+    try {
+      await pairConsume(pairCode().trim(), "web-client");
+      setPairCode("");
+      const session = await fetchAuthSession();
+      setAuthSession(session);
+      if (session) {
+        await connectAndBootstrap();
+      }
+    } catch (err) {
+      dispatch({
+        type: "notice.push",
+        message: err instanceof Error ? err.message : String(err),
+      });
+    }
+  };
+
+  const handleLogout = async () => {
+    const s = authSession();
+    if (!s) return;
+    await logoutSession(s.csrf_token);
+    client.disconnect();
+    setAuthSession(null);
+  };
+
+  const handleSendTurn = async (e: Event) => {
+    e.preventDefault();
+    const s = activeSession();
+    const text = composerText().trim();
+    if (!text) return;
+    const sid = s?.session_id ?? "default";
+    await safeRpc(() =>
+      client.mutate("turn.send", {
+        session_id: sid,
+        expected_seq: s?.lastSeq ?? "0",
+        content: [{ type: "text", text }],
+        delivery: delivery(),
+      }),
+    );
+    setComposerText("");
+  };
+
+  const handleStopRun = async () => {
+    const s = activeSession();
+    if (!s || !s.activeRunId) return;
+    await safeRpc(() =>
+      client.mutate(
+        "turn.interrupt",
+        {
+          session_id: s.session_id,
+          run_id: s.activeRunId,
+          reason: "user_stop",
+        },
+        { dedupeKey: `turn.interrupt:${s.session_id}:${s.activeRunId}` },
+      ),
+    );
+  };
+
+  const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
+    await safeRpc(() =>
+      client.mutate(
+        "permission.reply",
+        {
+          permission_id: permissionId,
+          decision,
+        },
+        { dedupeKey: `permission.reply:${permissionId}:${decision}` },
+      ),
+    );
+  };
+
+  const handleRevert = async (mode: RevertMode) => {
+    const s = activeSession();
+    if (!s) return;
+    await safeRpc(() =>
+      client.mutate("session.revert", {
+        session_id: s.session_id,
+        expected_seq: s.lastSeq,
+        target_checkpoint_id: targetCheckpointId(),
+        mode,
+      }),
+    );
+  };
+
+  const handleTogglePin = async (
+    targetKind: "message" | "file_slice" | "note",
+    targetId: string,
+    pinned: boolean,
+  ) => {
+    const s = activeSession();
+    if (!s) return;
+    await safeRpc(() =>
+      client.mutate("pin.toggle", {
+        session_id: s.session_id,
+        target_kind: targetKind,
+        target_id: targetId,
+        pinned,
+      }),
+    );
+  };
+
+  const handleCreateSession = async () => {
+    await safeRpc(() =>
+      client.mutate("session.create", {
+        workspace_id: "default",
+        title: `会话 / Session ${sessionList().length + 1}`,
+        baseline_tier: "med",
+        policy_id: "default",
+      }),
+    );
+  };
+
+  const isUnsupported = (method: string) => Boolean(state().connection.unsupportedMethods[method]);
+
+  return (
+    <div class="app-shell">
+      {/* Top Bar: Quota Pools + Cache Countdown + Connection + Settings */}
+      <header class="topbar">
+        <div class="topbar-brand">
+          <strong>Harness</strong>
+          <span class={`status-dot status-${state().connection.status}`}>
+            {state().connection.status}
+          </span>
+          <Show when={state().connection.device}>
+            {(dev) => <span class="muted hide-mobile">dev:{dev().id.slice(0, 8)}</span>}
+          </Show>
+        </div>
+
+        <div class="quota-strip" aria-label="Quota Pools & Cache TTL">
+          <For each={quotaOrder}>
+            {(bucketId) => {
+              const qb = () => state().quotaBuckets[bucketId];
+              return (
+                <div class="quota-chip">
+                  <span class="quota-label">{qb()?.label ?? bucketId}</span>
+                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "--%"}</strong>
+                </div>
+              );
+            }}
+          </For>
+          <div class="quota-chip cache-chip">
+            <span class="quota-label">Cache TTL</span>
+            <strong class="quota-val">{formatCountdown(remainingCacheMs())}</strong>
+          </div>
+        </div>
+
+        <div class="topbar-actions">
+          <button
+            type="button"
+            class="btn-secondary btn-sm show-mobile"
+            onClick={() => setShowSessionsMobile((v) => !v)}
+          >
+            会话 / Sessions
+          </button>
+          <button
+            type="button"
+            class="btn-secondary btn-sm show-mobile"
+            onClick={() => setShowPinMobile((v) => !v)}
+          >
+            📌 Pin
+          </button>
+          <button
+            type="button"
+            class={view() === "settings" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+            onClick={() => setView((v) => (v === "chat" ? "settings" : "chat"))}
+          >
+            {view() === "chat" ? "设置 / Settings" : "返回对话 / Chat"}
+          </button>
+          <Show when={authSession()}>
+            <button type="button" class="btn-secondary btn-sm" onClick={handleLogout}>
+              注销 / Logout
+            </button>
+          </Show>
+        </div>
+      </header>
+
+      {/* Capability / Warning Notices */}
+      <Show when={state().notices.length > 0}>
+        <div class="notices-bar">
+          <For each={state().notices}>
+            {(msg, idx) => (
+              <div class="notice-banner">
+                <span>{msg}</span>
+                <button
+                  type="button"
+                  class="btn-link"
+                  onClick={() => dispatch({ type: "notice.clear", index: idx() })}
+                >
+                  ×
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+      </Show>
+
+      {/* Pair / Auth Banner when disconnected */}
+      <Show when={!authSession() && state().connection.status !== "connected"}>
+        <form class="pair-bar" onSubmit={handlePair}>
+          <span>未配对 / Unpaired:</span>
+          <input
+            type="password"
+            placeholder="输入配对码或主密钥 / Pair code or key"
+            value={pairCode()}
+            onInput={(e) => setPairCode(e.currentTarget.value)}
+          />
+          <button type="submit" class="btn-primary btn-sm">
+            配对连接 / Pair & Connect
+          </button>
+        </form>
+      </Show>
+
+      <Show
+        when={view() === "chat"}
+        fallback={
+          <Settings
+            tiers={state().tiers}
+            availableModels={state().availableModels}
+            features={state().features}
+            activePreset={state().activePreset}
+            unsupportedMethods={state().connection.unsupportedMethods}
+            onSaveTier={async (scope, binding) => {
+              dispatch({
+                type: "tiers.updated",
+                tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)),
+              });
+              await safeRpc(() =>
+                client.mutate("tier.set", buildTierSetParams(scope, binding), {
+                  dedupeKey: `tier.set:${scope}:${binding.tier}`,
+                }),
+              );
+            }}
+            onApplyPreset={async (preset, nextFeatures) => {
+              dispatch({ type: "features.updated", features: nextFeatures, activePreset: preset });
+              await safeRpc(() =>
+                client.mutate(
+                  "features.set",
+                  { scope: "machine", preset },
+                  { dedupeKey: `features.set:preset:${preset}` },
+                ),
+              );
+            }}
+            onToggleFeature={async (patch, nextFeatures) => {
+              dispatch({ type: "features.updated", features: nextFeatures });
+              await safeRpc(() =>
+                client.mutate("features.set", { scope: "machine", patch }),
+              );
+            }}
+            onClose={() => setView("chat")}
+          />
+        }
+      >
+        <main class="workspace-grid">
+          {/* Left: Sessions */}
+          <aside class={showSessionsMobile() ? "sidebar open" : "sidebar"}>
+            <div class="sidebar-header">
+              <strong>会话 / Sessions</strong>
+              <button
+                type="button"
+                class="btn-secondary btn-sm"
+                disabled={isUnsupported("session.create")}
+                title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
+                onClick={handleCreateSession}
+              >
+                + 新建 / New
+              </button>
+            </div>
+            <Show when={isUnsupported("session.create")}>
+              <div class="badge-warn">session.create 不可用 / Unavailable</div>
+            </Show>
+            <div class="session-list">
+              <For
+                each={sessionList()}
+                fallback={<div class="muted pad-sm">暂无会话 / No sessions yet</div>}
+              >
+                {(sess) => (
+                  <button
+                    type="button"
+                    class={
+                      sess.session_id === state().activeSessionId
+                        ? "session-item active"
+                        : "session-item"
+                    }
+                    onClick={() => {
+                      dispatch({ type: "session.select", sessionId: sess.session_id });
+                      setShowSessionsMobile(false);
+                    }}
+                  >
+                    <div class="session-title">{sess.title}</div>
+                    <div class="muted small">
+                      tier: {sess.active_tier} · seq: {sess.lastSeq}
+                    </div>
+                  </button>
+                )}
+              </For>
+            </div>
+          </aside>
+
+          {/* Center: Timeline + Live Blocks + Three-Way Revert + Composer */}
+          <section class="chat-pane">
+            <div class="chat-toolbar">
+              <div>
+                <strong>{activeSession()?.title ?? "未选择会话 / No Session"}</strong>
+                <Show when={activeSession()}>
+                  {(s) => (
+                    <span class="muted small">
+                      {" "}
+                      ({s().active_tier} / {s().model ?? "default"})
+                    </span>
+                  )}
+                </Show>
+              </div>
+
+              {/* Three-way independent revert buttons */}
+              <div class="revert-bar" aria-label="Three-way Revert / 三向独立回退">
+                <span class="muted small">回退 / Revert:</span>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  onClick={() => handleRevert("context_only")}
+                >
+                  仅上下文 / Context Only
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  onClick={() => handleRevert("files_only")}
+                >
+                  仅文件 / Files Only
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  onClick={() => handleRevert("both")}
+                >
+                  双回退 / Both
+                </button>
+                <Show when={isUnsupported("session.revert")}>
+                  <span class="badge-warn">不可用 / Unavailable</span>
+                </Show>
+              </div>
+            </div>
+
+            <div class="messages-scroll">
+              <Show
+                when={
+                  (activeSession()?.messages.length ?? 0) > 0 || liveBlockList().length > 0
+                }
+                fallback={
+                  <div class="empty-state muted">
+                    等待会话事件或发送消息 / Waiting for events or send a message...
+                  </div>
+                }
+              >
+                <For each={activeSession()?.messages ?? []}>
+                  {(msg) => (
+                    <article class={`msg-card role-${msg.role}`}>
+                      <div class="msg-meta">
+                        <strong>{msg.role}</strong>
+                        <span class="muted small">seq #{msg.seq ?? "-"}</span>
+                        <button
+                          type="button"
+                          class="btn-link small"
+                          disabled={isUnsupported("pin.toggle")}
+                          onClick={() => handleTogglePin("message", msg.message_id, true)}
+                        >
+                          📌 Pin
+                        </button>
+                      </div>
+                      <pre class="msg-body">{msg.text}</pre>
+                    </article>
+                  )}
+                </For>
+
+                <For each={liveBlockList()}>
+                  {(block) => (
+                    <article class="msg-card live-block">
+                      <div class="msg-meta">
+                        <strong>{block.role ?? "assistant"}</strong>
+                        <span class="badge-live">LIVE rev {block.rev}</span>
+                      </div>
+                      <pre class="msg-body">{block.text}</pre>
+                    </article>
+                  )}
+                </For>
+              </Show>
+            </div>
+
+            {/* Composer */}
+            <form class="composer" onSubmit={handleSendTurn}>
+              <select
+                value={delivery()}
+                onChange={(e) => setDelivery(e.currentTarget.value as "queue" | "steer")}
+                aria-label="Delivery mode"
+              >
+                <option value="queue">queue (排队)</option>
+                <option value="steer">steer (插话)</option>
+              </select>
+              <input
+                type="text"
+                placeholder="输入指令 / Type message..."
+                value={composerText()}
+                onInput={(e) => setComposerText(e.currentTarget.value)}
+              />
+              <button
+                type="submit"
+                class="btn-primary"
+                disabled={isUnsupported("turn.send")}
+              >
+                发送 / Send
+              </button>
+            </form>
+          </section>
+
+          {/* Right: Live Ledger Pin Panel */}
+          <aside class={showPinMobile() ? "pin-panel open" : "pin-panel"}>
+            <div class="sidebar-header">
+              <strong>📌 活体账本 / Live Ledger</strong>
+            </div>
+            <div class="pin-list">
+              <div class="muted small pad-sm">
+                已钉住 / Pinned ({activeSession()?.pinnedItems.length ?? 0})
+              </div>
+              <For each={activeSession()?.pinnedItems ?? []}>
+                {(item) => (
+                  <div class="pin-item">
+                    <span>
+                      📌 [{item.target_kind}] {item.target_id}
+                    </span>
+                    <button
+                      type="button"
+                      class="btn-link small"
+                      disabled={isUnsupported("pin.toggle")}
+                      onClick={() => handleTogglePin(item.target_kind, item.target_id, false)}
+                    >
+                      取消 / Unpin
+                    </button>
+                  </div>
+                )}
+              </For>
+
+              <div class="muted small pad-sm">
+                账本笔记 / Notes ({activeSession()?.ledgerNotes.length ?? 0})
+              </div>
+              <For
+                each={activeSession()?.ledgerNotes ?? []}
+                fallback={<div class="muted small pad-sm">暂无笔记 / No notes</div>}
+              >
+                {(note) => (
+                  <div class="note-item">
+                    <div class="row-between">
+                      <span class="muted small">
+                        {note.kind} {note.status ? `· ${note.status}` : ""}
+                      </span>
+                      <button
+                        type="button"
+                        class="btn-link small"
+                        disabled={isUnsupported("pin.toggle")}
+                        onClick={() => handleTogglePin("note", note.note_id, !note.is_pinned)}
+                      >
+                        {note.is_pinned ? "📌 已钉" : "Pin"}
+                      </button>
+                    </div>
+                    <div>{note.content}</div>
+                  </div>
+                )}
+              </For>
+            </div>
+          </aside>
+        </main>
+      </Show>
+
+      {/* Narrow-screen & desktop persistent Stop / Approve bar */}
+      <footer class="sticky-action-bar" aria-label="Quick Stop and Approve / 快捷停止与批准">
+        <button
+          type="button"
+          class="btn-danger"
+          disabled={!activeSession()?.activeRunId || isUnsupported("turn.interrupt")}
+          onClick={handleStopRun}
+        >
+          ⏹ 停止 / Stop
+          <Show when={isUnsupported("turn.interrupt")}> (不可用)</Show>
+        </button>
+
+        <Show
+          when={(activeSession()?.pendingPermissions.length ?? 0) > 0}
+          fallback={
+            <span class="muted small">无待批准权限 / No pending approvals</span>
+          }
+        >
+          <For each={activeSession()?.pendingPermissions ?? []}>
+            {(perm) => (
+              <div class="approval-group">
+                <span class="small">
+                  批准 / Approve: <strong>{perm.action}</strong>
+                </span>
+                <button
+                  type="button"
+                  class="btn-primary btn-sm"
+                  disabled={isUnsupported("permission.reply")}
+                  onClick={() => handlePermissionReply(perm.permission_id, "once")}
+                >
+                  允许一次 / Once
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={isUnsupported("permission.reply")}
+                  onClick={() => handlePermissionReply(perm.permission_id, "always")}
+                >
+                  总是 / Always
+                </button>
+                <button
+                  type="button"
+                  class="btn-danger btn-sm"
+                  disabled={isUnsupported("permission.reply")}
+                  onClick={() => handlePermissionReply(perm.permission_id, "reject")}
+                >
+                  拒绝 / Reject
+                </button>
+              </div>
+            )}
+          </For>
+        </Show>
+      </footer>
+    </div>
+  );
+}
+
+export default App;

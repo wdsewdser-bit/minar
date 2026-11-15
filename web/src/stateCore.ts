@@ -1,0 +1,628 @@
+import type { AssembledBaseline } from "./rpcCore.ts";
+import { DEFAULT_MODEL_POOL, DEFAULT_TIERS, PRESET_FEATURES, detectPreset } from "./settingsCore.ts";
+import type {
+  AppState,
+  Cursor,
+  DeviceScope,
+  DurableEvent,
+  FeaturePreset,
+  HarnessFeatures,
+  LiveBlock,
+  ModelPoolItem,
+  QuotaBucketStatus,
+  SessionView,
+  StreamDelta,
+  Tier,
+  TierBindingInfo,
+  TimelineMessage,
+} from "./types.ts";
+
+export function compareDecimal(a: string, b: string): number {
+  const ba = BigInt(a || "0");
+  const bb = BigInt(b || "0");
+  if (ba < bb) return -1;
+  if (ba > bb) return 1;
+  return 0;
+}
+
+export function createEmptySession(sessionId: string, title?: string): SessionView {
+  return {
+    session_id: sessionId,
+    title: title ?? sessionId,
+    baseline_tier: "med",
+    active_tier: "med",
+    events: [],
+    seenGseqs: {},
+    seenEventIds: {},
+    liveBlocks: {},
+    messages: [],
+    activeRunId: null,
+    lastSeq: "0",
+    pendingPermissions: [],
+    ledgerNotes: [],
+    pinnedItems: [],
+    checkpoints: [],
+  };
+}
+
+export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
+  return {
+    "agy:gemini": {
+      quota_bucket_id: "agy:gemini",
+      provider_id: "agy",
+      label: "agy:gemini",
+      windows: [],
+    },
+    "agy:argon": {
+      quota_bucket_id: "agy:argon",
+      provider_id: "agy",
+      label: "agy:argon",
+      windows: [],
+    },
+    "claude:weekly": {
+      quota_bucket_id: "claude:weekly",
+      provider_id: "claude",
+      label: "Claude",
+      windows: [],
+    },
+  };
+}
+
+export function createInitialState(): AppState {
+  return {
+    connection: {
+      status: "disconnected",
+      serverInstanceId: null,
+      logEpoch: null,
+      device: null,
+      advertisedMethods: [],
+      unsupportedMethods: {},
+      lastError: null,
+    },
+    cursor: null,
+    sessions: {},
+    activeSessionId: null,
+    quotaBuckets: createDefaultQuotaBuckets(),
+    cacheTtlRemainingMs: null,
+    cacheTtlObservedAtMs: null,
+    tiers: DEFAULT_TIERS.map((t) => ({ ...t, primary: { ...t.primary }, fallback: t.fallback ? { ...t.fallback } : null })),
+    availableModels: DEFAULT_MODEL_POOL,
+    features: { ...PRESET_FEATURES.ultra_saver },
+    activePreset: "ultra_saver",
+    notices: [],
+  };
+}
+
+export type StateAction =
+  | {
+      type: "connection.status";
+      status: "disconnected" | "connecting" | "connected" | "error";
+      error?: string | null;
+    }
+  | {
+      type: "connection.initialized";
+      serverInstanceId: string;
+      logEpoch: string;
+      device: { id: string; scopes: DeviceScope[] };
+      advertisedMethods: string[];
+    }
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
+  | { type: "event.received"; event: DurableEvent }
+  | { type: "stream.delta"; delta: StreamDelta }
+  | { type: "stream.snapshot"; block: LiveBlock }
+  | { type: "watermark.update"; cursor: Cursor }
+  | { type: "session.select"; sessionId: string }
+  | { type: "capability.unsupported"; method: string; message?: string }
+  | {
+      type: "features.updated";
+      features: HarnessFeatures;
+      activePreset?: FeaturePreset | null;
+    }
+  | {
+      type: "tiers.updated";
+      tiers: TierBindingInfo[];
+      availableModels?: ModelPoolItem[];
+    }
+  | {
+      type: "usage.updated";
+      quotaBuckets?: QuotaBucketStatus[];
+      cacheTtlRemainingMs?: number | null;
+      observedAtMs?: number;
+    }
+  | { type: "notice.push"; message: string }
+  | { type: "notice.clear"; index: number };
+
+function insertSortedEvent(events: DurableEvent[], evt: DurableEvent): DurableEvent[] {
+  if (events.length === 0 || compareDecimal(events[events.length - 1].gseq, evt.gseq) <= 0) {
+    return [...events, evt];
+  }
+  const next = [...events, evt];
+  next.sort((a, b) => compareDecimal(a.gseq, b.gseq));
+  return next;
+}
+
+function upsertMessage(messages: TimelineMessage[], msg: TimelineMessage): TimelineMessage[] {
+  const idx = messages.findIndex((m) => m.message_id === msg.message_id);
+  if (idx === -1) return [...messages, msg];
+  const next = [...messages];
+  next[idx] = { ...next[idx], ...msg };
+  return next;
+}
+
+function applyEventToSession(session: SessionView, evt: DurableEvent): SessionView {
+  if (session.seenGseqs[evt.gseq] || session.seenEventIds[evt.event_id]) {
+    return session;
+  }
+
+  let next: SessionView = {
+    ...session,
+    events: insertSortedEvent(session.events, evt),
+    seenGseqs: { ...session.seenGseqs, [evt.gseq]: true },
+    seenEventIds: { ...session.seenEventIds, [evt.event_id]: true },
+    lastSeq:
+      compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
+  };
+
+  const d = evt.data ?? {};
+
+  switch (evt.type) {
+    case "session.created": {
+      next = {
+        ...next,
+        title: typeof d.title === "string" && d.title ? d.title : next.title,
+        baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
+        active_tier: (d.active_tier as Tier) ?? next.active_tier,
+        model: typeof d.model === "string" ? d.model : next.model,
+      };
+      break;
+    }
+    case "session.changed": {
+      const patch = (d.patch as Record<string, unknown>) ?? {};
+      next = {
+        ...next,
+        title: typeof patch.title === "string" ? patch.title : next.title,
+        baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
+        active_tier: (patch.active_tier as Tier) ?? next.active_tier,
+      };
+      break;
+    }
+    case "effort.changed": {
+      next = {
+        ...next,
+        active_tier: (d.active_tier as Tier) ?? next.active_tier,
+        model: typeof d.active_model === "string" ? d.active_model : next.model,
+      };
+      break;
+    }
+    case "run.started": {
+      next = {
+        ...next,
+        activeRunId: (evt.run_id ?? (d.run_id as string)) ?? next.activeRunId,
+      };
+      break;
+    }
+    case "run.finished": {
+      const finishedRunId = evt.run_id ?? (d.run_id as string);
+      next = {
+        ...next,
+        activeRunId: next.activeRunId === finishedRunId ? null : next.activeRunId,
+        active_tier:
+          typeof d.reverted_to_baseline_tier === "string"
+            ? (d.reverted_to_baseline_tier as Tier)
+            : next.active_tier,
+      };
+      break;
+    }
+    case "message.started": {
+      const messageId = String(d.message_id ?? "");
+      const role = String(d.role ?? "assistant");
+      if (messageId && !next.liveBlocks[messageId]) {
+        next = {
+          ...next,
+          liveBlocks: {
+            ...next.liveBlocks,
+            [messageId]: {
+              session_id: next.session_id,
+              message_id: messageId,
+              rev: "0",
+              text: "",
+              role,
+            },
+          },
+        };
+      }
+      break;
+    }
+    case "message.finalized": {
+      const messageId = String(d.message_id ?? "");
+      const role = String(d.role ?? "assistant");
+      const live = next.liveBlocks[messageId];
+      const text =
+        typeof d.text === "string"
+          ? d.text
+          : live?.text ?? (typeof d.content_ref === "string" ? `[ref:${d.content_ref}]` : "");
+      const restLive = { ...next.liveBlocks };
+      delete restLive[messageId];
+      next = {
+        ...next,
+        liveBlocks: restLive,
+        messages: upsertMessage(next.messages, {
+          message_id: messageId,
+          session_id: next.session_id,
+          role: live?.role ?? role,
+          text,
+          finalized: true,
+          gseq: evt.gseq,
+          seq: evt.seq,
+          at_ms: evt.at_ms,
+          extracted_notes: Array.isArray(d.extracted_notes)
+            ? (d.extracted_notes as string[])
+            : undefined,
+        }),
+      };
+      break;
+    }
+    case "permission.requested": {
+      const permId = String(d.permission_id ?? "");
+      if (permId && !next.pendingPermissions.some((p) => p.permission_id === permId)) {
+        next = {
+          ...next,
+          pendingPermissions: [
+            ...next.pendingPermissions,
+            {
+              permission_id: permId,
+              call_id: String(d.call_id ?? ""),
+              action: String(d.action ?? "tool"),
+              resources: Array.isArray(d.resources) ? (d.resources as string[]) : [],
+              expires_at_ms: Number(d.expires_at_ms ?? 0),
+            },
+          ],
+        };
+      }
+      break;
+    }
+    case "permission.resolved": {
+      const permId = String(d.permission_id ?? "");
+      next = {
+        ...next,
+        pendingPermissions: next.pendingPermissions.filter((p) => p.permission_id !== permId),
+      };
+      break;
+    }
+    case "note.recorded": {
+      const noteId = String(d.note_id ?? "");
+      if (noteId) {
+        const note = {
+          note_id: noteId,
+          session_id: next.session_id,
+          kind: String(d.kind ?? "note"),
+          task_key: typeof d.task_key === "string" ? d.task_key : undefined,
+          status: typeof d.status === "string" ? d.status : undefined,
+          content: String(d.content ?? ""),
+          evidence_seq: typeof d.evidence_seq === "string" ? d.evidence_seq : undefined,
+          is_pinned: Boolean(d.is_pinned),
+          source: String(d.source ?? "inline_note"),
+        };
+        const exists = next.ledgerNotes.some((n) => n.note_id === noteId);
+        next = {
+          ...next,
+          ledgerNotes: exists
+            ? next.ledgerNotes.map((n) => (n.note_id === noteId ? note : n))
+            : [...next.ledgerNotes, note],
+        };
+      }
+      break;
+    }
+    case "pin.changed": {
+      const targetKind = (d.target_kind as "message" | "file_slice" | "note") ?? "note";
+      const targetId = String(d.target_id ?? "");
+      const pinned = Boolean(d.pinned);
+      const filtered = next.pinnedItems.filter(
+        (p) => !(p.target_kind === targetKind && p.target_id === targetId),
+      );
+      next = {
+        ...next,
+        pinnedItems: pinned
+          ? [...filtered, { target_kind: targetKind, target_id: targetId, pinned: true }]
+          : filtered,
+        ledgerNotes:
+          targetKind === "note"
+            ? next.ledgerNotes.map((n) =>
+                n.note_id === targetId ? { ...n, is_pinned: pinned } : n,
+              )
+            : next.ledgerNotes,
+      };
+      break;
+    }
+    case "checkpoint.sealed": {
+      const cpId = String(d.checkpoint_id ?? "");
+      if (cpId && !next.checkpoints.includes(cpId)) {
+        next = {
+          ...next,
+          checkpoints: [...next.checkpoints, cpId],
+        };
+      }
+      break;
+    }
+  }
+
+  return next;
+}
+
+export function reduceState(state: AppState, action: StateAction): AppState {
+  switch (action.type) {
+    case "connection.status": {
+      return {
+        ...state,
+        connection: {
+          ...state.connection,
+          status: action.status,
+          lastError: action.error !== undefined ? action.error : state.connection.lastError,
+        },
+      };
+    }
+
+    case "connection.initialized": {
+      return {
+        ...state,
+        connection: {
+          ...state.connection,
+          status: "connected",
+          serverInstanceId: action.serverInstanceId,
+          logEpoch: action.logEpoch,
+          device: action.device,
+          advertisedMethods: action.advertisedMethods,
+          lastError: null,
+        },
+      };
+    }
+
+    case "baseline.commit": {
+      const { baseline, logEpoch } = action;
+      const nextSessions: Record<string, SessionView> = {};
+
+      // Group timeline events by stream_id
+      const sortedTimeline = [...baseline.timeline].sort((a, b) =>
+        compareDecimal(a.gseq, b.gseq),
+      );
+      let nextQuotaBuckets = { ...state.quotaBuckets };
+
+      for (const evt of sortedTimeline) {
+        if (evt.type === "quota.updated") {
+          const qb = evt.data as unknown as QuotaBucketStatus;
+          if (qb.quota_bucket_id) {
+            nextQuotaBuckets[qb.quota_bucket_id] = qb;
+          }
+        }
+        const sid = evt.stream_id || "global";
+        if (sid === "global") continue;
+        const cur = nextSessions[sid] ?? createEmptySession(sid);
+        nextSessions[sid] = applyEventToSession(cur, evt);
+      }
+
+      for (const block of baseline.liveBlocks) {
+        const cur = nextSessions[block.session_id] ?? createEmptySession(block.session_id);
+        nextSessions[block.session_id] = {
+          ...cur,
+          liveBlocks: {
+            ...cur.liveBlocks,
+            [block.message_id]: block,
+          },
+        };
+      }
+
+      const sessionIds = Object.keys(nextSessions);
+      const activeSessionId =
+        state.activeSessionId && nextSessions[state.activeSessionId]
+          ? state.activeSessionId
+          : sessionIds[0] ?? state.activeSessionId;
+
+      return {
+        ...state,
+        sessions: nextSessions,
+        activeSessionId,
+        quotaBuckets: nextQuotaBuckets,
+        cursor: {
+          subscription_key: baseline.subscriptionKey,
+          log_epoch: logEpoch,
+          gseq: baseline.cutGseq,
+        },
+      };
+    }
+
+    case "event.received": {
+      const evt = action.event;
+      let nextState = state;
+
+      // Global quota update
+      if (evt.type === "quota.updated") {
+        const qb = evt.data as unknown as QuotaBucketStatus;
+        if (qb.quota_bucket_id) {
+          nextState = {
+            ...nextState,
+            quotaBuckets: {
+              ...nextState.quotaBuckets,
+              [qb.quota_bucket_id]: qb,
+            },
+          };
+        }
+      }
+
+      if (evt.type === "usage.recorded" && typeof evt.data?.cache_ttl_remaining_ms === "number") {
+        nextState = {
+          ...nextState,
+          cacheTtlRemainingMs: evt.data.cache_ttl_remaining_ms,
+          cacheTtlObservedAtMs: evt.at_ms ?? Date.now(),
+        };
+      }
+
+      const sid = evt.stream_id || "global";
+      if (sid === "global") {
+        const nextCursor =
+          nextState.cursor && compareDecimal(evt.gseq, nextState.cursor.gseq) > 0
+            ? { ...nextState.cursor, gseq: evt.gseq }
+            : nextState.cursor;
+        return { ...nextState, cursor: nextCursor };
+      }
+
+      const existing = nextState.sessions[sid] ?? createEmptySession(sid);
+      const updatedSession = applyEventToSession(existing, evt);
+      const nextCursor =
+        nextState.cursor && compareDecimal(evt.gseq, nextState.cursor.gseq) > 0
+          ? { ...nextState.cursor, gseq: evt.gseq }
+          : nextState.cursor;
+
+      return {
+        ...nextState,
+        sessions: {
+          ...nextState.sessions,
+          [sid]: updatedSession,
+        },
+        activeSessionId: nextState.activeSessionId ?? sid,
+        cursor: nextCursor,
+      };
+    }
+
+    case "stream.delta": {
+      const d = action.delta;
+      const session = state.sessions[d.session_id] ?? createEmptySession(d.session_id);
+      const prev = session.liveBlocks[d.message_id];
+      if (prev && compareDecimal(d.rev, prev.rev) < 0) {
+        return state;
+      }
+      const nextText =
+        typeof d.text === "string" ? d.text : (prev?.text ?? "") + (d.delta ?? "");
+      const updated: LiveBlock = {
+        session_id: d.session_id,
+        message_id: d.message_id,
+        rev: d.rev,
+        text: nextText,
+        role: d.role ?? prev?.role ?? "assistant",
+      };
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [d.session_id]: {
+            ...session,
+            liveBlocks: {
+              ...session.liveBlocks,
+              [d.message_id]: updated,
+            },
+          },
+        },
+      };
+    }
+
+    case "stream.snapshot": {
+      const b = action.block;
+      const session = state.sessions[b.session_id] ?? createEmptySession(b.session_id);
+      const prev = session.liveBlocks[b.message_id];
+      if (prev && compareDecimal(b.rev, prev.rev) < 0) {
+        return state;
+      }
+      return {
+        ...state,
+        sessions: {
+          ...state.sessions,
+          [b.session_id]: {
+            ...session,
+            liveBlocks: {
+              ...session.liveBlocks,
+              [b.message_id]: {
+                ...prev,
+                ...b,
+                role: b.role ?? prev?.role ?? "assistant",
+              },
+            },
+          },
+        },
+      };
+    }
+
+    case "watermark.update": {
+      return {
+        ...state,
+        cursor: action.cursor,
+      };
+    }
+
+    case "session.select": {
+      return {
+        ...state,
+        activeSessionId: action.sessionId,
+      };
+    }
+
+    case "capability.unsupported": {
+      const notice =
+        action.message ??
+        `${action.method}: CAPABILITY_UNSUPPORTED (服务端暂不支持 / Unavailable on server)`;
+      return {
+        ...state,
+        connection: {
+          ...state.connection,
+          unsupportedMethods: {
+            ...state.connection.unsupportedMethods,
+            [action.method]: true,
+          },
+        },
+        notices: state.notices.includes(notice) ? state.notices : [...state.notices, notice],
+      };
+    }
+
+    case "features.updated": {
+      return {
+        ...state,
+        features: { ...action.features },
+        activePreset:
+          action.activePreset !== undefined
+            ? action.activePreset
+            : detectPreset(action.features),
+      };
+    }
+
+    case "tiers.updated": {
+      return {
+        ...state,
+        tiers: action.tiers,
+        availableModels: action.availableModels ?? state.availableModels,
+      };
+    }
+
+    case "usage.updated": {
+      const nextBuckets = { ...state.quotaBuckets };
+      if (action.quotaBuckets) {
+        for (const qb of action.quotaBuckets) {
+          nextBuckets[qb.quota_bucket_id] = qb;
+        }
+      }
+      return {
+        ...state,
+        quotaBuckets: nextBuckets,
+        cacheTtlRemainingMs:
+          action.cacheTtlRemainingMs !== undefined
+            ? action.cacheTtlRemainingMs
+            : state.cacheTtlRemainingMs,
+        cacheTtlObservedAtMs: action.observedAtMs ?? Date.now(),
+      };
+    }
+
+    case "notice.push": {
+      return {
+        ...state,
+        notices: [...state.notices, action.message],
+      };
+    }
+
+    case "notice.clear": {
+      return {
+        ...state,
+        notices: state.notices.filter((_, i) => i !== action.index),
+      };
+    }
+
+    default:
+      return state;
+  }
+}

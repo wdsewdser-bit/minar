@@ -1,0 +1,605 @@
+import type {
+  AuthSessionInfo,
+  Cursor,
+  DurableEvent,
+  InitializeResult,
+  LiveBlock,
+  SnapshotChunk,
+  StreamDelta,
+} from "./types.ts";
+
+export const RPC_SUBPROTOCOL = "harness.rpc.v1";
+
+export class RpcError extends Error {
+  readonly code: number;
+  readonly codeName: string;
+  readonly method: string;
+
+  constructor(code: number, codeName: string, method: string, message?: string) {
+    super(message ?? `${method}: ${codeName} (${code})`);
+    this.name = "RpcError";
+    this.code = code;
+    this.codeName = codeName;
+    this.method = method;
+  }
+
+  get isCapabilityUnsupported(): boolean {
+    return this.code === -32007 || this.codeName === "CAPABILITY_UNSUPPORTED";
+  }
+}
+
+export function canonicalJson(value: unknown): string {
+  if (value === null || typeof value !== "object") {
+    return JSON.stringify(value);
+  }
+  if (Array.isArray(value)) {
+    return "[" + value.map(canonicalJson).join(",") + "]";
+  }
+  const obj = value as Record<string, unknown>;
+  const keys = Object.keys(obj).sort();
+  return (
+    "{" +
+    keys
+      .filter((k) => obj[k] !== undefined)
+      .map((k) => JSON.stringify(k) + ":" + canonicalJson(obj[k]))
+      .join(",") +
+    "}"
+  );
+}
+
+export interface AssembledBaseline {
+  subscriptionKey: string;
+  cutGseq: string;
+  timeline: DurableEvent[];
+  liveBlocks: LiveBlock[];
+}
+
+export class BaselineAssembler {
+  private subscriptionKey: string | null = null;
+  private cutGseq: string | null = null;
+  private chunks = new Map<number, SnapshotChunk>();
+  private finalIndex: number | null = null;
+  private syncedGseq: string | null = null;
+
+  pushChunk(chunk: SnapshotChunk): void {
+    const idx = Number.parseInt(chunk.chunk_index, 10);
+    if (!Number.isFinite(idx) || idx < 0 || String(idx) !== chunk.chunk_index) {
+      throw new Error(`Invalid chunk_index: ${chunk.chunk_index}`);
+    }
+    if (
+      this.subscriptionKey !== null &&
+      (this.subscriptionKey !== chunk.subscription_key || this.cutGseq !== chunk.cut_gseq)
+    ) {
+      this.discard();
+    }
+    this.subscriptionKey = chunk.subscription_key;
+    this.cutGseq = chunk.cut_gseq;
+    this.chunks.set(idx, chunk);
+    if (chunk.complete) {
+      this.finalIndex = idx;
+    }
+  }
+
+  markSynced(subscriptionKey: string, gseq: string): void {
+    if (this.subscriptionKey === null) {
+      this.subscriptionKey = subscriptionKey;
+      this.cutGseq = gseq;
+    }
+    if (this.subscriptionKey === subscriptionKey && this.cutGseq === gseq) {
+      this.syncedGseq = gseq;
+    }
+  }
+
+  hasPartial(): boolean {
+    return this.chunks.size > 0 || this.syncedGseq !== null;
+  }
+
+  isReady(): boolean {
+    if (
+      this.subscriptionKey === null ||
+      this.cutGseq === null ||
+      this.finalIndex === null ||
+      this.syncedGseq === null
+    ) {
+      return false;
+    }
+    if (this.chunks.size !== this.finalIndex + 1) {
+      return false;
+    }
+    for (let i = 0; i <= this.finalIndex; i++) {
+      if (!this.chunks.has(i)) return false;
+    }
+    return true;
+  }
+
+  commit(): AssembledBaseline {
+    if (!this.isReady() || this.finalIndex === null || !this.subscriptionKey || !this.cutGseq) {
+      throw new Error("Baseline is not complete");
+    }
+    const timeline: DurableEvent[] = [];
+    const liveBlocks: LiveBlock[] = [];
+    for (let i = 0; i <= this.finalIndex; i++) {
+      const chunk = this.chunks.get(i)!;
+      if (Array.isArray(chunk.timeline)) {
+        timeline.push(...chunk.timeline);
+      }
+      if (Array.isArray(chunk.live_blocks)) {
+        liveBlocks.push(...chunk.live_blocks);
+      }
+    }
+    const result: AssembledBaseline = {
+      subscriptionKey: this.subscriptionKey,
+      cutGseq: this.cutGseq,
+      timeline,
+      liveBlocks,
+    };
+    this.discard();
+    return result;
+  }
+
+  discard(): void {
+    this.subscriptionKey = null;
+    this.cutGseq = null;
+    this.chunks.clear();
+    this.finalIndex = null;
+    this.syncedGseq = null;
+  }
+}
+
+export interface WsLike {
+  readyState: number;
+  send(data: string): void;
+  close(code?: number, reason?: string): void;
+  addEventListener(type: string, listener: (ev: any) => void): void;
+  removeEventListener?(type: string, listener: (ev: any) => void): void;
+}
+
+export type WsConstructor = new (url: string, protocols?: string | string[]) => WsLike;
+
+export type RpcNotification =
+  | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
+  | { type: "resume.synced"; subscriptionKey: string; gseq: string; logEpoch: string }
+  | { type: "watermark"; subscriptionKey: string; gseq: string; logEpoch: string }
+  | { type: "event"; event: DurableEvent }
+  | { type: "stream.snapshot"; block: LiveBlock }
+  | { type: "stream.delta"; delta: StreamDelta }
+  | { type: "server.warning"; warning: Record<string, unknown> };
+
+export interface RpcClientOptions {
+  url: string;
+  WebSocketImpl?: WsConstructor;
+  clientInstanceId?: string;
+  reconnectDelayMs?: number;
+  maxReconnectDelayMs?: number;
+  onStatusChange?: (status: "disconnected" | "connecting" | "connected" | "error", detail?: string) => void;
+  onInitialized?: (init: InitializeResult) => void;
+  onNotification?: (note: RpcNotification) => void;
+  onCapabilityUnsupported?: (method: string, err: RpcError) => void;
+}
+
+interface PendingRequest {
+  method: string;
+  resolve: (value: unknown) => void;
+  reject: (err: unknown) => void;
+}
+
+export class HarnessRpcClient {
+  private readonly url: string;
+  private readonly WsImpl: WsConstructor;
+  private readonly clientInstanceId: string;
+  private readonly baseReconnectMs: number;
+  private readonly maxReconnectMs: number;
+  private readonly opts: RpcClientOptions;
+
+  private ws: WsLike | null = null;
+  private reqSeq = 0;
+  private pending = new Map<string, PendingRequest>();
+  private inFlightMutations = new Map<string, Promise<unknown>>();
+  private assembler = new BaselineAssembler();
+
+  private manualClose = false;
+  private reconnectAttempts = 0;
+  private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+  private activeSubscribeMode: "baseline" | "resume" = "baseline";
+  private subscribedSessions: string[] = [];
+  private includeGlobal = true;
+
+  public initResult: InitializeResult | null = null;
+  public appliedCursor: Cursor | null = null;
+  public unsupportedMethods = new Set<string>();
+
+  constructor(opts: RpcClientOptions) {
+    this.opts = opts;
+    this.url = opts.url;
+    this.WsImpl = opts.WebSocketImpl ?? (globalThis.WebSocket as unknown as WsConstructor);
+    this.clientInstanceId = opts.clientInstanceId ?? crypto.randomUUID();
+    this.baseReconnectMs = opts.reconnectDelayMs ?? 1000;
+    this.maxReconnectMs = opts.maxReconnectDelayMs ?? 15000;
+  }
+
+  get isConnected(): boolean {
+    return this.ws !== null && this.ws.readyState === 1 && this.initResult !== null;
+  }
+
+  connect(): Promise<InitializeResult> {
+    this.manualClose = false;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.opts.onStatusChange?.("connecting");
+
+    return new Promise<InitializeResult>((resolve, reject) => {
+      let settled = false;
+      const ws = new this.WsImpl(this.url, [RPC_SUBPROTOCOL]);
+      this.ws = ws;
+
+      const onOpen = () => {
+        this.call<InitializeResult>("initialize", {
+          client: { name: "web", version: "0.2.4" },
+          protocol: { major: 1, min_minor: 0, max_minor: 0 },
+          features: [
+            "ephemeral_blocks_v1",
+            "skeletal_tower_v1",
+            "tier_matrix_v1",
+            "feature_flags_v1",
+          ],
+          client_instance_id: this.clientInstanceId,
+        })
+          .then((res) => {
+            this.initResult = res;
+            this.reconnectAttempts = 0;
+            this.opts.onStatusChange?.("connected");
+            this.opts.onInitialized?.(res);
+            settled = true;
+            resolve(res);
+          })
+          .catch((err) => {
+            this.opts.onStatusChange?.("error", err instanceof Error ? err.message : String(err));
+            if (!settled) {
+              settled = true;
+              reject(err);
+            }
+          });
+      };
+
+      const onMessage = (ev: { data: string }) => {
+        this.handleRawMessage(ev.data);
+      };
+
+      const onError = () => {
+        this.opts.onStatusChange?.("error", "WebSocket error");
+      };
+
+      const onClose = (ev: { code?: number; reason?: string }) => {
+        // Discard any incomplete baseline chunks on disconnect
+        this.assembler.discard();
+        this.initResult = null;
+        for (const [, p] of this.pending) {
+          p.reject(new Error(`WebSocket closed (${ev?.code ?? 1006})`));
+        }
+        this.pending.clear();
+        this.ws = null;
+        this.opts.onStatusChange?.("disconnected", ev?.reason);
+        if (!settled) {
+          settled = true;
+          reject(new Error(`WebSocket closed before initialize (${ev?.code ?? 1006})`));
+        }
+        if (!this.manualClose && ev?.code !== 4401) {
+          this.scheduleReconnect();
+        }
+      };
+
+      ws.addEventListener("open", onOpen);
+      ws.addEventListener("message", onMessage);
+      ws.addEventListener("error", onError);
+      ws.addEventListener("close", onClose);
+    });
+  }
+
+  disconnect(): void {
+    this.manualClose = true;
+    if (this.reconnectTimer) {
+      clearTimeout(this.reconnectTimer);
+      this.reconnectTimer = null;
+    }
+    this.assembler.discard();
+    if (this.ws) {
+      try {
+        this.ws.close(1000, "client disconnect");
+      } catch {
+        // ignore
+      }
+      this.ws = null;
+    }
+    this.initResult = null;
+    this.opts.onStatusChange?.("disconnected");
+  }
+
+  private scheduleReconnect(): void {
+    if (this.reconnectTimer || this.manualClose) return;
+    const delay = Math.min(
+      this.baseReconnectMs * Math.pow(2, this.reconnectAttempts),
+      this.maxReconnectMs,
+    );
+    this.reconnectAttempts += 1;
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      this.connect()
+        .then(() => {
+          if (this.subscribedSessions.length > 0 || this.includeGlobal) {
+            return this.subscribe(this.subscribedSessions, this.includeGlobal);
+          }
+          return undefined;
+        })
+        .catch(() => {
+          // scheduleReconnect will trigger on close if needed
+        });
+    }, delay);
+  }
+
+  async subscribe(
+    sessionIds: string[],
+    includeGlobal = true,
+  ): Promise<{ subscription_key: string; mode: "baseline" | "resume"; cut_gseq: string }> {
+    this.subscribedSessions = [...sessionIds].sort();
+    this.includeGlobal = includeGlobal;
+    this.assembler.discard();
+
+    const canResume =
+      this.appliedCursor !== null &&
+      this.initResult !== null &&
+      this.appliedCursor.log_epoch === this.initResult.log_epoch;
+
+    if (canResume && this.appliedCursor) {
+      this.activeSubscribeMode = "resume";
+      try {
+        return await this.call("event.subscribe", {
+          session_ids: this.subscribedSessions,
+          include_global: includeGlobal,
+          mode: "resume",
+          cursor: this.appliedCursor,
+        });
+      } catch (err) {
+        if (
+          err instanceof RpcError &&
+          (err.codeName === "CURSOR_EXPIRED" ||
+            err.codeName === "RESET_REQUIRED" ||
+            err.codeName === "CURSOR_AHEAD")
+        ) {
+          this.appliedCursor = null;
+        } else {
+          throw err;
+        }
+      }
+    }
+
+    this.activeSubscribeMode = "baseline";
+    return await this.call("event.subscribe", {
+      session_ids: this.subscribedSessions,
+      include_global: includeGlobal,
+      mode: "baseline",
+    });
+  }
+
+  call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
+    if (!this.ws || this.ws.readyState !== 1) {
+      return Promise.reject(new Error("WebSocket is not open"));
+    }
+    const id = `req-${++this.reqSeq}`;
+    const payload = JSON.stringify({
+      jsonrpc: "2.0",
+      id,
+      method,
+      params,
+    });
+    return new Promise<T>((resolve, reject) => {
+      this.pending.set(id, {
+        method,
+        resolve: resolve as (v: unknown) => void,
+        reject,
+      });
+      try {
+        this.ws!.send(payload);
+      } catch (err) {
+        this.pending.delete(id);
+        reject(err);
+      }
+    });
+  }
+
+  mutate<T = unknown>(
+    method: string,
+    businessParams: Record<string, unknown>,
+    options?: { dedupeKey?: string; commandId?: string },
+  ): Promise<T> {
+    const dedupeKey = options?.dedupeKey ?? `${method}:${canonicalJson(businessParams)}`;
+    const existing = this.inFlightMutations.get(dedupeKey);
+    if (existing) {
+      return existing as Promise<T>;
+    }
+    const commandId = options?.commandId ?? crypto.randomUUID();
+    const params = {
+      ...businessParams,
+      command: {
+        id: commandId,
+        created_at_ms: Date.now(),
+      },
+    };
+    const promise = this.call<T>(method, params).finally(() => {
+      this.inFlightMutations.delete(dedupeKey);
+    });
+    this.inFlightMutations.set(dedupeKey, promise);
+    return promise;
+  }
+
+  handleRawMessage(raw: string): void {
+    let msg: any;
+    try {
+      msg = JSON.parse(raw);
+    } catch {
+      return;
+    }
+    if (msg && typeof msg === "object" && "id" in msg && msg.id !== null) {
+      const req = this.pending.get(String(msg.id));
+      if (!req) return;
+      this.pending.delete(String(msg.id));
+      if ("error" in msg && msg.error) {
+        const code = Number(msg.error.code ?? -32603);
+        const codeName = String(
+          msg.error.data?.code_name ?? msg.error.message ?? "INTERNAL_ERROR",
+        );
+        const err = new RpcError(code, codeName, req.method, msg.error.message);
+        if (err.isCapabilityUnsupported) {
+          this.unsupportedMethods.add(req.method);
+          this.opts.onCapabilityUnsupported?.(req.method, err);
+        }
+        req.reject(err);
+      } else {
+        req.resolve(msg.result);
+      }
+      return;
+    }
+
+    if (msg && typeof msg === "object" && typeof msg.method === "string") {
+      this.handleNotification(msg.method, msg.params ?? {});
+    }
+  }
+
+  private handleNotification(method: string, params: any): void {
+    const logEpoch = this.initResult?.log_epoch ?? this.appliedCursor?.log_epoch ?? "";
+    switch (method) {
+      case "subscription.snapshot": {
+        this.assembler.pushChunk(params as SnapshotChunk);
+        if (this.assembler.isReady()) {
+          const baseline = this.assembler.commit();
+          this.appliedCursor = {
+            subscription_key: baseline.subscriptionKey,
+            log_epoch: logEpoch,
+            gseq: baseline.cutGseq,
+          };
+          this.opts.onNotification?.({ type: "baseline.commit", baseline, logEpoch });
+        }
+        break;
+      }
+      case "subscription.synced": {
+        const subKey = String(params.subscription_key ?? "");
+        const gseq = String(params.gseq ?? "0");
+        const epoch = String(params.log_epoch ?? logEpoch);
+        if (this.activeSubscribeMode === "baseline") {
+          this.assembler.markSynced(subKey, gseq);
+          if (this.assembler.isReady()) {
+            const baseline = this.assembler.commit();
+            this.appliedCursor = {
+              subscription_key: baseline.subscriptionKey,
+              log_epoch: epoch,
+              gseq: baseline.cutGseq,
+            };
+            this.opts.onNotification?.({
+              type: "baseline.commit",
+              baseline,
+              logEpoch: epoch,
+            });
+          }
+        } else {
+          this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
+          this.opts.onNotification?.({
+            type: "resume.synced",
+            subscriptionKey: subKey,
+            gseq,
+            logEpoch: epoch,
+          });
+        }
+        break;
+      }
+      case "subscription.watermark": {
+        const subKey = String(params.subscription_key ?? "");
+        const gseq = String(params.gseq ?? "0");
+        const epoch = String(params.log_epoch ?? logEpoch);
+        this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
+        this.opts.onNotification?.({
+          type: "watermark",
+          subscriptionKey: subKey,
+          gseq,
+          logEpoch: epoch,
+        });
+        break;
+      }
+      case "event": {
+        const evt = params as DurableEvent;
+        if (this.appliedCursor && evt.gseq) {
+          if (BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq)) {
+            this.appliedCursor = {
+              ...this.appliedCursor,
+              gseq: evt.gseq,
+            };
+          }
+        }
+        this.opts.onNotification?.({ type: "event", event: evt });
+        break;
+      }
+      case "stream.snapshot": {
+        this.opts.onNotification?.({ type: "stream.snapshot", block: params as LiveBlock });
+        break;
+      }
+      case "stream.delta": {
+        this.opts.onNotification?.({ type: "stream.delta", delta: params as StreamDelta });
+        break;
+      }
+      case "server.warning": {
+        this.opts.onNotification?.({ type: "server.warning", warning: params });
+        break;
+      }
+    }
+  }
+}
+
+export async function fetchAuthSession(baseUrl = ""): Promise<AuthSessionInfo | null> {
+  const res = await fetch(`${baseUrl}/auth/session`, {
+    method: "GET",
+    credentials: "same-origin",
+  });
+  if (res.status === 401 || res.status === 403) {
+    return null;
+  }
+  if (!res.ok) {
+    throw new Error(`/auth/session failed: ${res.status}`);
+  }
+  return (await res.json()) as AuthSessionInfo;
+}
+
+export async function pairConsume(
+  codeOrToken: string,
+  label = "web",
+  baseUrl = "",
+): Promise<{ device_id: string; scopes: string[]; expires_at_ms?: number | null }> {
+  const res = await fetch(`${baseUrl}/auth/pair/consume`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      code_or_token: codeOrToken,
+      label,
+      client_kind: "web",
+    }),
+  });
+  if (!res.ok) {
+    throw new Error(`/auth/pair/consume failed: ${res.status}`);
+  }
+  return await res.json();
+}
+
+export async function logoutSession(csrfToken: string, baseUrl = ""): Promise<void> {
+  const res = await fetch(`${baseUrl}/auth/logout`, {
+    method: "POST",
+    credentials: "same-origin",
+    headers: {
+      "Content-Type": "application/json",
+      "X-Harness-CSRF": csrfToken,
+    },
+    body: "{}",
+  });
+  if (!res.ok) {
+    throw new Error(`/auth/logout failed: ${res.status}`);
+  }
+}

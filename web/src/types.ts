@@ -1,0 +1,207 @@
+export type DeviceScope = "read" | "send" | "approve" | "manage" | "exec";
+
+export type Tier = "low" | "med" | "high" | "xhigh";
+export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
+export type ToolSurfaceMode = "compact_2" | "classic_tools";
+export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
+export type RevertMode = "context_only" | "files_only" | "both";
+export type PermissionDecision = "once" | "always" | "reject";
+
+export interface HarnessFeatures {
+  enable_prefetch: boolean;
+  enable_rationale: boolean;
+  enable_rewind_squash: boolean;
+  enable_thinking_tail_strip: boolean;
+  enable_silent_preflight: boolean;
+  enable_skeletal_handoff: boolean;
+  enable_inline_notes: boolean;
+  enable_anti_slump: boolean;
+  enable_bash_compress: boolean;
+  tool_surface_mode: ToolSurfaceMode;
+}
+
+export interface TierBindingTarget {
+  provider_id: string;
+  model_id: string;
+  default_thinking: ThinkingLevel;
+}
+
+export interface TierBindingInfo {
+  tier: Tier;
+  primary: TierBindingTarget;
+  fallback?: TierBindingTarget | null;
+}
+
+export interface ModelPoolItem {
+  provider_id: string;
+  model_id: string;
+  alias: string;
+  default_thinking: ThinkingLevel;
+  supports_vision: boolean;
+  context_window: number;
+  max_output_tokens: number;
+}
+
+export interface Cursor {
+  subscription_key: string;
+  log_epoch: string;
+  gseq: string;
+}
+
+export interface InitializeResult {
+  server_instance_id: string;
+  protocol: { major: number; minor: number };
+  device: { id: string; scopes: DeviceScope[] };
+  limits: { max_frame_bytes: number };
+  capabilities: {
+    methods: string[];
+    ephemeral_blocks_v1?: boolean;
+  };
+  log_epoch: string;
+}
+
+export interface AuthSessionInfo {
+  device_id: string;
+  scopes: DeviceScope[];
+  csrf_token: string;
+}
+
+export interface LiveBlock {
+  session_id: string;
+  message_id: string;
+  rev: string;
+  text: string;
+  role?: string;
+}
+
+export interface StreamDelta {
+  session_id: string;
+  message_id: string;
+  rev: string;
+  delta?: string;
+  text?: string;
+  role?: string;
+}
+
+export interface DurableEvent {
+  event_id: string;
+  stream_id: string;
+  seq: string;
+  gseq: string;
+  type: string;
+  event_version: number;
+  at_ms: number;
+  operation_id?: string;
+  run_id?: string;
+  data: Record<string, unknown>;
+}
+
+export interface SnapshotChunk {
+  subscription_key: string;
+  cut_gseq: string;
+  chunk_index: string;
+  complete: boolean;
+  timeline: DurableEvent[];
+  live_blocks: LiveBlock[];
+}
+
+export interface TimelineMessage {
+  message_id: string;
+  session_id: string;
+  role: string;
+  text: string;
+  finalized: boolean;
+  gseq?: string;
+  seq?: string;
+  rev?: string;
+  at_ms?: number;
+  extracted_notes?: string[];
+}
+
+export interface PendingPermission {
+  permission_id: string;
+  call_id: string;
+  action: string;
+  resources: string[];
+  expires_at_ms: number;
+}
+
+export interface LedgerNote {
+  note_id: string;
+  session_id: string;
+  kind: string;
+  task_key?: string;
+  status?: string;
+  content: string;
+  evidence_seq?: string;
+  is_pinned: boolean;
+  source: string;
+}
+
+export interface PinnedItem {
+  target_kind: "message" | "file_slice" | "note";
+  target_id: string;
+  label?: string;
+  pinned: boolean;
+}
+
+export interface QuotaWindow {
+  id: string;
+  used_percent?: number;
+  reset_at_ms?: number;
+  source: string;
+  observed_at_ms: number;
+}
+
+export interface QuotaBucketStatus {
+  quota_bucket_id: string;
+  provider_id: string;
+  label: string;
+  windows: QuotaWindow[];
+  unknown_fields?: Record<string, unknown>;
+}
+
+export interface SessionView {
+  session_id: string;
+  title: string;
+  baseline_tier: Tier;
+  active_tier: Tier;
+  model?: string;
+  thinking?: ThinkingLevel;
+  events: DurableEvent[];
+  seenGseqs: Record<string, true>;
+  seenEventIds: Record<string, true>;
+  liveBlocks: Record<string, LiveBlock>;
+  messages: TimelineMessage[];
+  activeRunId: string | null;
+  lastSeq: string;
+  pendingPermissions: PendingPermission[];
+  ledgerNotes: LedgerNote[];
+  pinnedItems: PinnedItem[];
+  checkpoints: string[];
+}
+
+export interface ConnectionState {
+  status: "disconnected" | "connecting" | "connected" | "error";
+  serverInstanceId: string | null;
+  logEpoch: string | null;
+  device: { id: string; scopes: DeviceScope[] } | null;
+  advertisedMethods: string[];
+  unsupportedMethods: Record<string, boolean>;
+  lastError: string | null;
+}
+
+export interface AppState {
+  connection: ConnectionState;
+  cursor: Cursor | null;
+  sessions: Record<string, SessionView>;
+  activeSessionId: string | null;
+  quotaBuckets: Record<string, QuotaBucketStatus>;
+  cacheTtlRemainingMs: number | null;
+  cacheTtlObservedAtMs: number | null;
+  tiers: TierBindingInfo[];
+  availableModels: ModelPoolItem[];
+  features: HarnessFeatures;
+  activePreset: FeaturePreset | null;
+  notices: string[];
+}
