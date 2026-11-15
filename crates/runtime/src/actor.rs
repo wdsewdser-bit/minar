@@ -27,7 +27,9 @@ use tokio::sync::{mpsc, oneshot};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-use crate::cache_guard::CacheDowngradeEvent;
+use crate::cache_guard::{
+    CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock,
+};
 use crate::policy::{evaluate_idle_squash_policy, IdleSquashContext, SquashDecision};
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
@@ -130,16 +132,32 @@ pub enum RuntimeError {
     Rejected(#[from] RejectionError),
     #[error("max steps per turn ({0}) exceeded")]
     MaxStepsExceeded(usize),
+    #[error("capability downgrade store i/o error: {0}")]
+    DowngradeStoreIo(String),
 }
 
 /// 会话 Actor 启动配置 / Configuration used to spawn a `SessionActor`.
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct SessionActorConfig {
     pub session_id: SessionId,
     pub features: HarnessFeatures,
     pub router_config: TierRouterConfig,
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
+    downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
+}
+
+impl std::fmt::Debug for SessionActorConfig {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("SessionActorConfig")
+            .field("session_id", &self.session_id)
+            .field("features", &self.features)
+            .field("router_config", &self.router_config)
+            .field("estimated_window_tokens", &self.estimated_window_tokens)
+            .field("max_steps_per_turn", &self.max_steps_per_turn)
+            .field("has_downgrade_store", &self.downgrade_store.is_some())
+            .finish()
+    }
 }
 
 impl SessionActorConfig {
@@ -155,12 +173,24 @@ impl SessionActorConfig {
             router_config,
             estimated_window_tokens: 0,
             max_steps_per_turn: 32,
+            downgrade_store: None,
         }
     }
 
     /// 设置估计的上下文窗口 Token 数（用于路径 A/B 路由判断）/ Set estimated window token count.
     pub fn with_estimated_window_tokens(mut self, tokens: u64) -> Self {
         self.estimated_window_tokens = tokens;
+        self
+    }
+
+    /// 绑定跨会话能力降级持久化存储、能力表版本与时钟 / Attach cross-session downgrade store.
+    pub fn with_downgrade_store(
+        mut self,
+        store: Arc<dyn CapabilityDowngradeStore>,
+        capability_table_version: impl Into<String>,
+        clock: Arc<dyn Clock>,
+    ) -> Self {
+        self.downgrade_store = Some((store, capability_table_version.into(), clock));
         self
     }
 }
@@ -254,6 +284,7 @@ pub struct SessionActorSnapshot {
     pub pending_turns: usize,
     pub hot_cache_preserved: bool,
     pub completed_turns: u64,
+    pub startup_warnings: Vec<EphemeralNotification>,
 }
 
 enum ActorCommand {
@@ -271,6 +302,14 @@ enum ActorCommand {
     },
     CancelActiveTurn {
         reply: oneshot::Sender<bool>,
+    },
+    ClearCapabilityDowngrade {
+        provider_id: ProviderId,
+        model_id: String,
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
+    },
+    ClearAllCapabilityDowngrades {
+        reply: oneshot::Sender<Result<(), RuntimeError>>,
     },
     Snapshot {
         reply: oneshot::Sender<SessionActorSnapshot>,
@@ -298,7 +337,13 @@ impl SessionActorHandle {
         B: RuntimeBackend,
         T: ToolRunner,
     {
-        let router = TierRouter::new(config.router_config.clone())?;
+        let guard = match config.downgrade_store {
+            Some((store, table_version, clock)) => {
+                CacheInvalidationGuard::with_store(table_version, clock, store)
+            }
+            None => CacheInvalidationGuard::new(),
+        };
+        let router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
         let (tx, rx) = mpsc::channel(64);
         let actor = SessionActor {
             session_id: config.session_id,
@@ -370,6 +415,34 @@ impl SessionActorHandle {
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)
+    }
+
+    /// 手动清除指定「模型 + 通道」的跨会话降级记录 / Clear downgrade for a specific model+channel.
+    pub async fn clear_capability_downgrade(
+        &self,
+        provider_id: ProviderId,
+        model_id: impl Into<String>,
+    ) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::ClearCapabilityDowngrade {
+                provider_id,
+                model_id: model_id.into(),
+                reply: reply_tx,
+            })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// 手动清除全部能力降级记录 / Clear all capability downgrades.
+    pub async fn clear_all_capability_downgrades(&self) -> Result<(), RuntimeError> {
+        let (reply_tx, reply_rx) = oneshot::channel();
+        self.tx
+            .send(ActorCommand::ClearAllCapabilityDowngrades { reply: reply_tx })
+            .await
+            .map_err(|_| RuntimeError::ActorClosed)?;
+        reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
     }
 
     /// 获取当前 Actor 状态快照 / Fetch a point-in-time snapshot of the actor state.
@@ -543,6 +616,26 @@ where
                 }
                 false
             }
+            ActorCommand::ClearCapabilityDowngrade {
+                provider_id,
+                model_id,
+                reply,
+            } => {
+                let res = self
+                    .tier_router
+                    .clear_capability_downgrade(&provider_id, &model_id)
+                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
+                let _ = reply.send(res);
+                false
+            }
+            ActorCommand::ClearAllCapabilityDowngrades { reply } => {
+                let res = self
+                    .tier_router
+                    .clear_all_capability_downgrades()
+                    .map_err(|e| RuntimeError::DowngradeStoreIo(e.to_string()));
+                let _ = reply.send(res);
+                false
+            }
             ActorCommand::Snapshot { reply } => {
                 let _ = reply.send(SessionActorSnapshot {
                     session_id: self.session_id.clone(),
@@ -555,6 +648,11 @@ where
                     pending_turns: self.pending_turns.len(),
                     hot_cache_preserved: self.hot_cache_preserved,
                     completed_turns: self.completed_turns,
+                    startup_warnings: self
+                        .tier_router
+                        .cache_guard()
+                        .startup_warnings()
+                        .to_vec(),
                 });
                 false
             }
@@ -729,7 +827,11 @@ where
                                 &turn.step_model_id,
                                 usage.cache_read_tokens,
                             ) {
+                                turn.events.push(alert.persistent_event.clone());
                                 turn.warnings.push(alert.notification.clone());
+                                if let Some(pw) = alert.persist_warning.clone() {
+                                    turn.warnings.push(pw);
+                                }
                                 turn.cache_downgrades.push(alert);
                             }
                         }

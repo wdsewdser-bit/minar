@@ -98,6 +98,15 @@ impl TierRouter {
     /// 根据基准档位、四档绑定与已启用模型池构建路由器。
     /// Construct a `TierRouter` from baseline tier, tier bindings, and enabled model pool.
     pub fn new(config: TierRouterConfig) -> Result<Self, TierRouterError> {
+        Self::new_with_guard(config, CacheInvalidationGuard::new())
+    }
+
+    /// 使用预加载的 `CacheInvalidationGuard` 构建路由器（支持跨会话降级持久化）。
+    /// Construct a `TierRouter` with a pre-loaded `CacheInvalidationGuard`.
+    pub fn new_with_guard(
+        config: TierRouterConfig,
+        cache_guard: CacheInvalidationGuard,
+    ) -> Result<Self, TierRouterError> {
         let mut tier_bindings = BTreeMap::new();
         for info in config.tier_bindings {
             tier_bindings.insert(info.tier, info);
@@ -131,7 +140,7 @@ impl TierRouter {
             active_override_duration: None,
             tier_bindings,
             enabled_pool: config.enabled_pool,
-            cache_guard: CacheInvalidationGuard::new(),
+            cache_guard,
         })
     }
 
@@ -190,6 +199,20 @@ impl TierRouter {
     ) -> Option<CacheDowngradeEvent> {
         self.cache_guard
             .observe_usage(provider_id, model_id, cache_read_tokens)
+    }
+
+    /// 手动清除指定「模型 + 通道」的能力降级记录 / Manually clear downgrade for a model+channel.
+    pub fn clear_capability_downgrade(
+        &mut self,
+        provider_id: &ProviderId,
+        model_id: &str,
+    ) -> std::io::Result<()> {
+        self.cache_guard.clear_channel(provider_id, model_id)
+    }
+
+    /// 手动清除全部能力降级记录 / Manually clear all persisted capability downgrades.
+    pub fn clear_all_capability_downgrades(&mut self) -> std::io::Result<()> {
+        self.cache_guard.clear_all()
     }
 
     /// 校验并应用一次模型/思考越级请求（SPEC 0.6 & 1.8 `UNAVAILABLE_MODEL_OVERRIDE`）。

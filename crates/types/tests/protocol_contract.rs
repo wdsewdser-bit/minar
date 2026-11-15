@@ -540,10 +540,10 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     };
     assert_eq!(roundtrip(&msg), msg);
 
-    // 1.4 持久事件信封与 35 种事件清单校验
-    assert_eq!(PERSISTENT_EVENT_TYPES.len(), 35);
+    // 1.4 持久事件信封与 36 种事件清单校验
+    assert_eq!(PERSISTENT_EVENT_TYPES.len(), 36);
     let event_type_set: HashSet<&str> = PERSISTENT_EVENT_TYPES.iter().copied().collect();
-    assert_eq!(event_type_set.len(), 35);
+    assert_eq!(event_type_set.len(), 36);
 
     let env = EventEnvelope {
         event_id: EventId::new("evt-1"),
@@ -580,6 +580,24 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
         policy_id: PolicyId::new("default"),
     };
     assert_eq!(roundtrip(&created_evt), created_evt);
+
+    let downgraded_evt = PersistentEvent::BackendCapabilityDowngraded {
+        provider_id: ProviderId::new("claude"),
+        model_id: "opus".into(),
+        capability: "lossless_thinking_switch".into(),
+        expected_cache_read: 10_000,
+        actual_cache_read: 4_000,
+        capability_table_version: "v1".into(),
+    };
+    let downgraded_val = serde_json::to_value(&downgraded_evt).unwrap();
+    assert_eq!(downgraded_val["type"], "backend.capability_downgraded");
+    assert_eq!(downgraded_val["data"]["provider_id"], "claude");
+    assert_eq!(downgraded_val["data"]["model_id"], "opus");
+    assert_eq!(downgraded_val["data"]["capability"], "lossless_thinking_switch");
+    assert_eq!(downgraded_val["data"]["expected_cache_read"], 10_000);
+    assert_eq!(downgraded_val["data"]["actual_cache_read"], 4_000);
+    assert_eq!(downgraded_val["data"]["capability_table_version"], "v1");
+    assert_eq!(roundtrip(&downgraded_evt), downgraded_evt);
 
     let eph = EphemeralNotification::StreamDelta {
         session_id: SessionId::new("sess-1"),

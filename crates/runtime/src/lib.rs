@@ -12,8 +12,13 @@ pub mod slump_guard;
 pub mod tier_router;
 
 pub use cache_guard::{
-    CacheDowngradeEvent, CacheInvalidationGuard, ModelChannelKey, PendingSwitchCheck,
-    CACHE_DROP_THRESHOLD_PERCENT, CACHE_INVALIDATION_WARNING_CODE,
+    default_capability_downgrades_path, BeforeRenameHook, CacheDowngradeEvent,
+    CacheInvalidationGuard, CapabilityDowngradeKey, CapabilityDowngradeLoadResult,
+    CapabilityDowngradeStore, Clock, DowngradeRecord, FileCapabilityDowngradeStore, ManualClock,
+    ModelChannelKey, PendingSwitchCheck, SystemClock, CACHE_DROP_THRESHOLD_PERCENT,
+    CACHE_INVALIDATION_WARNING_CODE, CAPABILITY_DOWNGRADE_FILE_CORRUPTED_WARNING_CODE,
+    CAPABILITY_DOWNGRADE_PERSIST_FAILED_WARNING_CODE, CAPABILITY_DOWNGRADE_TTL_MS,
+    CAPABILITY_NAME_LOSSLESS_THINKING_SWITCH, DEFAULT_CAPABILITY_TABLE_VERSION,
 };
 pub use actor::{
     RuntimeBackend, RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot,

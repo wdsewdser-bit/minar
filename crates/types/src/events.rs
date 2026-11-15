@@ -179,7 +179,7 @@ pub struct EventEnvelope {
     pub event: PersistentEvent,
 }
 
-/// 全部 35 种持久事件类型名 / All 35 persistent event type names from SPEC 1.4.
+/// 全部 36 种持久事件类型名 / All 36 persistent event type names from SPEC 1.4.
 pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "session.created",
     "session.changed",
@@ -216,6 +216,7 @@ pub const PERSISTENT_EVENT_TYPES: &[&str] = &[
     "catalog.changed",
     "server.recovered",
     "error.recorded",
+    "backend.capability_downgraded",
 ];
 
 /// 上下文纪元激活原因 / Reason for activating a new context epoch.
@@ -349,7 +350,7 @@ pub struct QuotaWindow {
     pub observed_at_ms: i64,
 }
 
-/// 持久事件载荷（对应 SPEC 1.4 表全部 35 种事件）/ Persistent event payload variants.
+/// 持久事件载荷（对应 SPEC 1.4 表全部 36 种事件）/ Persistent event payload variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum PersistentEvent {
@@ -701,6 +702,15 @@ pub enum PersistentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         detail_ref: Option<BlobRef>,
         retryable: bool,
+    },
+    #[serde(rename = "backend.capability_downgraded")]
+    BackendCapabilityDowngraded {
+        provider_id: ProviderId,
+        model_id: String,
+        capability: String,
+        expected_cache_read: u64,
+        actual_cache_read: u64,
+        capability_table_version: String,
     },
 }
 
