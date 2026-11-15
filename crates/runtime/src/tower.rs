@@ -453,7 +453,11 @@ impl TowerEngine {
         let mut changed = false;
         match target_kind {
             PinTargetKind::Message => {
-                for msg in window_messages.iter_mut() {
+                // 同步更新当前窗口与已转入抽骨底座的历史消息，防止二次换窗时旧状态重钉或新 Pin 漏网。
+                for msg in window_messages
+                    .iter_mut()
+                    .chain(self.state.recent_skeletal_history.iter_mut())
+                {
                     if msg.id.0 == target_id && msg.is_pinned != pinned {
                         msg.is_pinned = pinned;
                         msg.canonical_bytes_ref = None;
@@ -461,8 +465,13 @@ impl TowerEngine {
                     }
                 }
                 if pinned {
-                    if let Some(msg) = window_messages.iter().find(|m| m.id.0 == target_id) {
-                        self.promote_pinned_message(msg);
+                    if let Some(msg) = window_messages
+                        .iter()
+                        .chain(self.state.recent_skeletal_history.iter())
+                        .find(|m| m.id.0 == target_id)
+                        .cloned()
+                    {
+                        self.promote_pinned_message(&msg);
                         changed = true;
                     }
                 } else {
@@ -545,20 +554,30 @@ impl TowerEngine {
         }
     }
 
-    /// 新增或更新热文件工作集条目（按 path_display 幂等更新，保留已有 is_pinned）。
-    /// Insert or update a hot file workset entry by path_display, preserving existing Pin.
-    pub fn upsert_hot_file(&mut self, mut file: HotFileEntry) {
-        if let Some(existing) = self
-            .state
-            .hot_files
+    /// 与事件重放共用的热文件合并逻辑：按规范化路径幂等更新并保留既有 Pin。
+    /// Shared hot-file merge helper preserving existing Pin, used by live actor and event replay.
+    pub fn merge_hot_file_entry(
+        hot_files: &mut Vec<HotFileEntry>,
+        mut file: HotFileEntry,
+    ) -> HotFileEntry {
+        let target_key = file.path_display.replace('\\', "/").to_lowercase();
+        if let Some(existing) = hot_files
             .iter_mut()
-            .find(|f| f.path_display == file.path_display)
+            .find(|f| f.path_display.replace('\\', "/").to_lowercase() == target_key)
         {
             file.is_pinned = file.is_pinned || existing.is_pinned;
-            *existing = file;
+            *existing = file.clone();
+            file
         } else {
-            self.state.hot_files.push(file);
+            hot_files.push(file.clone());
+            file
         }
+    }
+
+    /// 新增或更新热文件工作集条目（按 path_display 幂等更新，保留已有 is_pinned）。
+    /// Insert or update a hot file workset entry by path_display, preserving existing Pin.
+    pub fn upsert_hot_file(&mut self, file: HotFileEntry) {
+        let _ = Self::merge_hot_file_entry(&mut self.state.hot_files, file);
     }
 
     /// 重新构建并锁定当前 epoch 的 Layer 3 抽骨文本（在 Pin 变更或回退后调用）。

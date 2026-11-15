@@ -14,11 +14,11 @@ use harness_runtime::{
     ActorRevertRequest, ContextAssemblyConfig, ContextRevertMode, ManualClock, RestoreApplyHook,
     RevertRequest, RevertTarget, RuntimeBackend, SessionActorConfig, SessionActorHandle,
     StoreRewindSquashRequest, TierRouterConfig, ToolExecResult, ToolRunner, TowerEngine,
-    TurnRequest,
+    TurnRequest, WindowUsageSource,
 };
 use harness_store::{
     CompletePreparedFileChangeRequest, CreateSessionRequest, RecordFileChangeRequest, Store,
-    StoreConfig,
+    StoreConfig, StoreError,
 };
 use harness_types::events::{Block, PinTargetKind, PreflightCompileStatus, RunStatus};
 use harness_types::features::ContextLimits;
@@ -2278,4 +2278,584 @@ async fn pre_request_cache_ttl_expiration_triggers_skeletal_handoff() {
     );
 
     handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn both_revert_tx_commit_failure_compensates_disk_back_to_pre_revert_state() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-revert-comp".to_string());
+    let workspace_id = WorkspaceId("ws-revert-comp".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    // 1. 先跑 Turn 0 拿到基线检查点 cp0（此时磁盘上已有 a.txt=orig 与 c.txt=c-orig，尚无 b.txt）
+    fs::write(ws_root.join("a.txt"), b"v1-original").unwrap();
+    fs::write(ws_root.join("c.txt"), b"c-original").unwrap();
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![],
+    ));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
+
+    handle.submit_turn(TurnRequest::new("Baseline turn")).await.unwrap();
+    let cp0 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+
+    // Turn 1 期间 agent：覆写 a.txt，新建 b.txt，删除 c.txt
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "a.txt", "replace", Some(b"v1-original"), Some(b"v2-agent-edit"), 1, true,
+    );
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "b.txt", "create", None, Some(b"agent-created-b"), 2, true,
+    );
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "c.txt", "delete", Some(b"c-original"), None, 3, true,
+    );
+    handle.submit_turn(TurnRequest::new("Mutate files")).await.unwrap();
+    let pre_revert_snap = handle.context_snapshot().await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    // 2. 注入“磁盘文件全部恢复成功后，最终 SQLite 提交失败”的钩子
+    struct FailOnCommitHook {
+        applied: Mutex<Vec<String>>,
+        saw_a_restored_before_commit: Mutex<bool>,
+        fail_compensate_on: Option<String>,
+    }
+    impl RestoreApplyHook for FailOnCommitHook {
+        fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error> {
+            self.applied
+                .lock()
+                .unwrap()
+                .push(abs_path.file_name().unwrap().to_string_lossy().to_string());
+            Ok(())
+        }
+        fn before_store_commit(&self) -> Result<(), StoreError> {
+            // 提交前那一刻磁盘已经被恢复成 v1-original 了
+            let a_path = self.applied.lock().unwrap().iter().find(|n| *n == "a.txt").cloned();
+            if a_path.is_some() {
+                *self.saw_a_restored_before_commit.lock().unwrap() = true;
+            }
+            Err(StoreError::InvalidArgument("forced final tx commit failure".to_string()))
+        }
+        fn before_compensate(&self, abs_path: &Path) -> Result<(), std::io::Error> {
+            if let Some(ref target) = self.fail_compensate_on {
+                if abs_path.to_string_lossy().contains(target) {
+                    return Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated compensation i/o error",
+                    ));
+                }
+            }
+            Ok(())
+        }
+    }
+
+    let hook = Arc::new(FailOnCommitHook {
+        applied: Mutex::new(Vec::new()),
+        saw_a_restored_before_commit: Mutex::new(false),
+        fail_compensate_on: None,
+    });
+    let res = execute_store_revert_with_hook(
+        &store,
+        &RevertRequest {
+            session_id: session_id.clone(),
+            target: RevertTarget::Checkpoint(cp0.clone()),
+            mode: RevertMode::Both,
+            workspace_root: Some(ws_root.clone()),
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        },
+        &test_context_config(200_000, ContextLimits::default()),
+        &HarnessFeatures::default(),
+        Some(hook.clone()),
+    );
+    assert!(res.is_err(), "forced final tx failure must return Err");
+    assert!(*hook.saw_a_restored_before_commit.lock().unwrap());
+
+    // 3. 断言磁盘三类变更全部被进程内 CAS 补偿回“回退前状态”
+    assert_eq!(fs::read(ws_root.join("a.txt")).unwrap(), b"v2-agent-edit");
+    assert_eq!(fs::read(ws_root.join("b.txt")).unwrap(), b"agent-created-b");
+    assert!(!ws_root.join("c.txt").exists(), "c.txt must be deleted back after compensation");
+
+    // 4. 断言数据库未发生回退
+    let post_fail_ctx = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(post_fail_ctx.window_messages.len(), pre_revert_snap.window_messages.len());
+    assert!(post_fail_ctx
+        .file_changes
+        .iter()
+        .all(|fc| fc.phase == harness_types::events::FileChangePhase::Applied));
+
+    // 5. 若某文件补偿失败，错误消息必须明确包含失败路径与失败原因
+    let fail_comp_hook = Arc::new(FailOnCommitHook {
+        applied: Mutex::new(Vec::new()),
+        saw_a_restored_before_commit: Mutex::new(false),
+        fail_compensate_on: Some("b.txt".to_string()),
+    });
+    let err = execute_store_revert_with_hook(
+        &store,
+        &RevertRequest {
+            session_id: session_id.clone(),
+            target: RevertTarget::Checkpoint(cp0),
+            mode: RevertMode::Both,
+            workspace_root: Some(ws_root.clone()),
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        },
+        &test_context_config(200_000, ContextLimits::default()),
+        &HarnessFeatures::default(),
+        Some(fail_comp_hook),
+    )
+    .unwrap_err();
+    let err_msg = err.to_string();
+    assert!(err_msg.contains("b.txt"), "error must include failed compensation path: {err_msg}");
+    assert!(
+        err_msg.contains("simulated compensation i/o error"),
+        "error must include compensation failure reason: {err_msg}"
+    );
+}
+
+#[tokio::test]
+async fn pin_toggle_updates_skeletal_history_across_two_handoffs_and_post_handoff_pin() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-pin-history".to_string());
+    let workspace_id = WorkspaceId("ws-pin-history".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![],
+    ));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
+
+    // Turn 1: Pin m1 -> 第一次换窗
+    handle.submit_turn(TurnRequest::new("Pinned earlier requirement")).await.unwrap();
+    let m1_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
+    let p1 = handle.toggle_pin(PinTargetKind::Message, &m1_id, true).await.unwrap();
+    assert!(p1.changed);
+
+    handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    let snap_after_h1 = handle.context_snapshot().await.unwrap();
+    assert!(snap_after_h1.tower_state.pinned_items.iter().any(|p| p.id == m1_id));
+    assert!(snap_after_h1
+        .tower_state
+        .recent_skeletal_history
+        .iter()
+        .any(|m| m.id.0 == m1_id && m.is_pinned));
+
+    // 取消 Pin m1（此时 m1 已在 recent_skeletal_history，不在 window_messages）
+    let unpin_out = handle.toggle_pin(PinTargetKind::Message, &m1_id, false).await.unwrap();
+    assert!(unpin_out.changed);
+    let snap_unpinned = handle.context_snapshot().await.unwrap();
+    assert!(
+        !snap_unpinned.tower_state.pinned_items.iter().any(|p| p.id == m1_id),
+        "m1 must be removed from pinned_items"
+    );
+    assert!(
+        snap_unpinned
+            .tower_state
+            .recent_skeletal_history
+            .iter()
+            .any(|m| m.id.0 == m1_id && !m.is_pinned),
+        "recent_skeletal_history must sync m1.is_pinned = false"
+    );
+
+    // Turn 2（不 Pin） -> 第二次换窗：m1 绝不能被重新钉回，m2 进入历史
+    handle.submit_turn(TurnRequest::new("Unpinned turn 2 later promoted")).await.unwrap();
+    let m2_id = handle.context_snapshot().await.unwrap().window_messages[0].id.0.clone();
+    handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    let snap_after_h2 = handle.context_snapshot().await.unwrap();
+    assert!(
+        !snap_after_h2.tower_state.pinned_items.iter().any(|p| p.id == m1_id),
+        "second handoff must NOT re-pin m1 after unpin!"
+    );
+
+    // 给已经进入抽骨历史（recent_skeletal_history）的 m2 新加 Pin，必须立即生效且跨换窗/重启持久保留
+    let pin_hist = handle.toggle_pin(PinTargetKind::Message, &m2_id, true).await.unwrap();
+    assert!(pin_hist.changed, "pinning message already in skeletal history must take effect");
+    let snap_m2_pinned = handle.context_snapshot().await.unwrap();
+    assert!(snap_m2_pinned.tower_state.pinned_items.iter().any(|p| p.id == m2_id));
+    assert!(snap_m2_pinned
+        .tower_state
+        .recent_skeletal_history
+        .iter()
+        .any(|m| m.id.0 == m2_id && m.is_pinned));
+
+    // Turn 3 -> 第三次换窗 + 重启重放：m1 仍未 Pin，m2 依然永驻
+    handle.submit_turn(TurnRequest::new("Turn 3")).await.unwrap();
+    handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::SkeletalHandoff,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    let online_final = handle.context_snapshot().await.unwrap();
+    handle.shutdown().await.unwrap();
+
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert!(!reconstructed.tower_state.pinned_items.iter().any(|p| p.id == m1_id));
+    assert!(reconstructed.tower_state.pinned_items.iter().any(|p| p.id == m2_id));
+    assert_eq!(reconstructed.tower_state.pinned_items, online_final.tower_state.pinned_items);
+}
+
+#[tokio::test]
+async fn upsert_hot_file_preserves_pin_and_matches_replay_on_immediate_restart() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-hotfile-pin-parity".to_string());
+    let workspace_id = WorkspaceId("ws-hotfile-pin-parity".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(
+        cfg,
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+
+    // 1. 写入已 Pin 的热文件
+    handle
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/lib.rs".to_string(),
+            rev_short: "rev1".to_string(),
+            last_touched_seq: 1,
+            is_pinned: true,
+        })
+        .await
+        .unwrap();
+
+    // 2. 更新同一热文件时传 is_pinned = false，在线与 Store 都必须保留原 Pin
+    handle
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/lib.rs".to_string(),
+            rev_short: "rev2".to_string(),
+            last_touched_seq: 5,
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+
+    let online_snap = handle.context_snapshot().await.unwrap();
+    assert_eq!(online_snap.tower_state.hot_files.len(), 1);
+    assert_eq!(online_snap.tower_state.hot_files[0].rev_short, "rev2");
+    assert!(online_snap.tower_state.hot_files[0].is_pinned);
+
+    // 3. 立即关闭并重启重建，事件重放与重建后的在线状态必须与重启前完全一致
+    handle.shutdown().await.unwrap();
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(reconstructed.tower_state.hot_files, online_snap.tower_state.hot_files);
+
+    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()))
+        .with_reconstructed_context(reconstructed);
+    let handle2 = SessionActorHandle::spawn(
+        cfg2,
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(300), vec![])),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+    let restarted_snap = handle2.context_snapshot().await.unwrap();
+    assert_eq!(restarted_snap.tower_state, online_snap.tower_state);
+    handle2.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    fs::write(ws_root.join("target.rs"), b"fn orig() {}").unwrap();
+    let session_id = SessionId("sess-both-revert-ro-compact".to_string());
+    let workspace_id = WorkspaceId("ws-both-revert-ro-compact".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "Baseline".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::ToolCall { call_id: CallId("c-w".to_string()), name: "apply_patch".to_string(), input: json!({}) },
+                    ModelEvent::Finished { finish_reason: "tool_calls".to_string(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "Edited target.rs".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+                ],
+            },
+            ScriptedStep {
+                events: vec![
+                    ModelEvent::TextDelta { text: "Readonly probe".to_string() },
+                    ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+                ],
+            },
+        ],
+    ));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
+        output: "applied".to_string(),
+        is_error: false,
+        applied_file_changes: 1,
+        squash_requested: false,
+        tracked_op_succeeded: true,
+        preflight_status: Some(PreflightCompileStatus::Passed),
+        slump_signal: None,
+    }]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
+
+    // Turn 0: 基线 cp0
+    handle.submit_turn(TurnRequest::new("Turn 0 baseline")).await.unwrap();
+    let cp0 = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+
+    // Turn 1: 真实文件写入（磁盘 + file_change applied + checkpoint.has_applied_writes=true）
+    record_disk_and_store_write(
+        &store, &workspace_id, &session_id, &ws_root,
+        "target.rs", "replace", Some(b"fn orig() {}"), Some(b"fn changed() {}"), 1, true,
+    );
+    handle.submit_turn(TurnRequest::new("Modify target.rs")).await.unwrap();
+    assert_eq!(fs::read(ws_root.join("target.rs")).unwrap(), b"fn changed() {}");
+
+    // Both 撤销回 cp0：文件回到 fn orig() {}，file_change 标为 restored
+    handle
+        .revert(ActorRevertRequest {
+            target: RevertTarget::Checkpoint(cp0.clone()),
+            mode: RevertMode::Both,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(fs::read(ws_root.join("target.rs")).unwrap(), b"fn orig() {}");
+
+    // Turn 2: 只读探查
+    handle.submit_turn(TurnRequest::new("Readonly probe after revert")).await.unwrap();
+
+    // 手动 compact（无论是默认 basis 还是显式传 cp0）都不能折叠！
+    let out_default = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: None,
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    match out_default.squash_outcome.unwrap() {
+        SquashOutcome::Rejected(rej) => assert_eq!(rej.code, RejectionCode::ReadonlyTxNoAutoSquash),
+        other => panic!("expected ReadonlyTxNoAutoSquash with default basis, got {:?}", other),
+    }
+
+    let out_cp0 = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: Some(cp0),
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    match out_cp0.squash_outcome.unwrap() {
+        SquashOutcome::Rejected(rej) => assert_eq!(rej.code, RejectionCode::ReadonlyTxNoAutoSquash),
+        other => panic!("expected ReadonlyTxNoAutoSquash with cp0 basis, got {:?}", other),
+    }
+
+    handle.shutdown().await.unwrap();
+
+    // 无 Store 路径同样不得受撤销分支 checkpoint 污染
+    let mem_backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![
+            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T0".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
+            ScriptedStep { events: vec![ModelEvent::ToolCall { call_id: CallId("c-m".into()), name: "apply_patch".into(), input: json!({}) }, ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }] },
+            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T1".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
+            ScriptedStep { events: vec![ModelEvent::TextDelta { text: "T2 ro".into() }, ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }] },
+        ],
+    ));
+    let mem_tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
+        output: "applied".into(),
+        is_error: false,
+        applied_file_changes: 1,
+        squash_requested: false,
+        tracked_op_succeeded: true,
+        preflight_status: Some(PreflightCompileStatus::Passed),
+        slump_signal: None,
+    }]));
+    let mem_sid = SessionId("sess-mem-revert-compact".to_string());
+    let mem_cfg = SessionActorConfig::new(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let mem_handle = SessionActorHandle::spawn(mem_cfg, mem_backend, mem_tools).unwrap();
+    mem_handle.submit_turn(TurnRequest::new("T0")).await.unwrap();
+    let mem_cp0 = mem_handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    mem_handle.submit_turn(TurnRequest::new("T1 write")).await.unwrap();
+    mem_handle
+        .revert(ActorRevertRequest {
+            target: RevertTarget::Checkpoint(mem_cp0.clone()),
+            mode: RevertMode::ContextOnly,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    mem_handle.submit_turn(TurnRequest::new("T2 ro")).await.unwrap();
+    let mem_compact = mem_handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: Some(mem_cp0),
+            explicit_squash_requested: false,
+        })
+        .await
+        .unwrap();
+    match mem_compact.squash_outcome.unwrap() {
+        SquashOutcome::Rejected(rej) => assert_eq!(rej.code, RejectionCode::ReadonlyTxNoAutoSquash),
+        other => panic!("expected ReadonlyTxNoAutoSquash in memory mode, got {:?}", other),
+    }
+    mem_handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_handoff() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-restart-ttl-usage".to_string());
+    let workspace_id = WorkspaceId("ws-restart-ttl-usage".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let clock = Arc::new(ManualClock::new(1_000_000));
+
+    // 1. Turn 1 报告规范输入用量 30_000（~30.6% > 25% cache_expiry_handoff_ratio）
+    let backend1 = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "Turn 1 cached response".to_string() },
+                ModelEvent::Usage {
+                    usage: TokenUsage {
+                        input_tokens: 10_000,
+                        output_tokens: 9_000, // 输出绝不计入换窗输入用量
+                        cache_read_tokens: 15_000,
+                        cache_write_tokens: 5_000,
+                        reasoning_tokens: None,
+                        cache_write_known: true,
+                        cache_write_5m_tokens: None,
+                        cache_write_1h_tokens: None,
+                        quota_bucket_id: None,
+                    },
+                },
+                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+            ],
+        }],
+    ));
+    let cfg1 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+        .with_clock(Arc::clone(&clock) as Arc<dyn harness_runtime::Clock>);
+    let h1 = SessionActorHandle::spawn(cfg1, backend1, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+
+    let t1 = h1.submit_turn(TurnRequest::new("Turn 1")).await.unwrap();
+    assert_eq!(t1.epoch_no, 1);
+    let snap1 = h1.context_snapshot().await.unwrap();
+    assert_eq!(snap1.window_usage_source, WindowUsageSource::ReportedCanonical);
+    assert_eq!(snap1.effective_window_tokens, 30_000);
+    h1.shutdown().await.unwrap();
+
+    // 2. 重启重建（不传 estimated_window_tokens，验证从事件恢复规范用量 30_000）
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(
+        reconstructed.last_canonical_input_usage.map(|u| u.total_input_tokens),
+        Some(30_000)
+    );
+
+    let backend2 = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(300),
+        vec![ScriptedStep {
+            events: vec![
+                ModelEvent::TextDelta { text: "Turn 2 post-restart ttl handoff".to_string() },
+                ModelEvent::Finished { finish_reason: "stop".to_string(), native_finish_reason: None },
+            ],
+        }],
+    ));
+    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(100_000, ContextLimits::default()).with_auto_handoff_on_force(true))
+        .with_reconstructed_context(reconstructed)
+        .with_clock(Arc::clone(&clock) as Arc<dyn harness_runtime::Clock>);
+    let h2 = SessionActorHandle::spawn(cfg2, backend2.clone(), Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    let snap_restarted = h2.context_snapshot().await.unwrap();
+    assert_eq!(snap_restarted.window_usage_source, WindowUsageSource::ReportedCanonical);
+    assert_eq!(snap_restarted.effective_window_tokens, 30_000);
+
+    // 3. 超过 300s TTL，Turn 2 首次请求组装前必须触发 CacheExpired 抽骨换窗
+    clock.advance_ms(301_000);
+    let t2 = h2.submit_turn(TurnRequest::new("Turn 2 after restart and TTL")).await.unwrap();
+    assert_eq!(t2.epoch_no, 2);
+    assert_eq!(
+        t2.handoff_decision.as_ref().map(|d| d.action),
+        Some(HandoffAction::ForceHandoff {
+            reason: HandoffReason::CacheExpired,
+        })
+    );
+    let snap2 = h2.context_snapshot().await.unwrap();
+    let layer3 = snap2
+        .tower_state
+        .sealed_layer3_text
+        .as_deref()
+        .expect("Turn 2 epoch must have sealed Layer 3");
+    let reqs = backend2.requests();
+    assert!(reqs[0].system_layers.iter().any(|l| l.contains(layer3)));
+    // Turn 2 本身无 Usage 回报，因此明确回退标为 LocalEstimated
+    assert_eq!(snap2.window_usage_source, WindowUsageSource::LocalEstimated);
+
+    h2.shutdown().await.unwrap();
 }

@@ -10,8 +10,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_context::{
-    assemble_rewind_squash, normalize_newlines, ChapterCard, HandoffReason, HotFileEntry,
-    LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput, SquashOutcome,
+    assemble_rewind_squash, normalize_newlines, ChapterCard, HandoffInputUsage, HandoffReason,
+    HotFileEntry, LedgerNoteEntry, PinnedItem, PreflightGateStatus, RewindSquashInput,
+    SquashOutcome,
 };
 use harness_store::{FileChangeRecord, Store, StoreError, INLINE_BLOB_THRESHOLD};
 use harness_tools::files::{
@@ -228,6 +229,8 @@ pub struct ContextSpecPayload {
     pub last_canonical_blake3: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cache_activity_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canonical_input_usage: Option<HandoffInputUsage>,
 }
 
 /// 检查点索引条目 / Checkpoint index entry kept in memory and reconstructed from events.
@@ -300,6 +303,8 @@ pub struct ReconstructedSessionContext {
     pub tx_start_checkpoint_id: Option<CheckpointId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cache_activity_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canonical_input_usage: Option<HandoffInputUsage>,
     pub file_changes: Vec<FileChangeReplayState>,
 }
 
@@ -368,6 +373,8 @@ pub struct StoreTurnCommitRequest {
     pub mark_tx_start_checkpoint_id: Option<CheckpointId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_cache_activity_ms: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canonical_input_usage: Option<HandoffInputUsage>,
     pub tower_state: TowerStateSnapshot,
     pub context_hash: String,
     pub at_ms: i64,
@@ -388,10 +395,18 @@ pub struct TxAuditStatus {
     pub preflight_status: PreflightGateStatus,
 }
 
-/// 恢复写入/删除执行前同步屏障钩子（供同步竞态与中途 I/O 故障注入测试使用）。
-/// Pre-apply barrier hook for deterministic race-condition and partial-I/O testing.
+/// 恢复写入/删除及提交阶段的钩子（供同步竞态、中途 I/O 故障及事务失败补偿测试使用）。
+/// Pre-apply & commit barrier hook for deterministic race, partial-I/O, and tx-failure compensation testing.
 pub trait RestoreApplyHook: Send + Sync + 'static {
     fn before_apply(&self, abs_path: &Path) -> Result<(), std::io::Error>;
+
+    fn before_store_commit(&self) -> Result<(), StoreError> {
+        Ok(())
+    }
+
+    fn before_compensate(&self, _abs_path: &Path) -> Result<(), std::io::Error> {
+        Ok(())
+    }
 }
 
 #[derive(Clone)]
@@ -404,6 +419,7 @@ struct PreparedFileRestore {
     before_bytes: Option<Vec<u8>>,
     before_blake3: Option<String>,
     sampled_disk_blake3: Option<String>,
+    sampled_disk_bytes: Option<Vec<u8>>,
     last_change_id: ChangeId,
 }
 
@@ -417,6 +433,8 @@ struct PlannedFileRestore {
     before_bytes: Option<Vec<u8>>,
     before_blake3: Option<String>,
     last_after_blake3: Option<String>,
+    pre_revert_disk_bytes: Option<Vec<u8>>,
+    restored_disk_blake3: Option<String>,
     last_change_id: ChangeId,
 }
 
@@ -517,6 +535,7 @@ fn build_context_spec_payload(
     file_change_cut: Option<u64>,
     tx_start_checkpoint_id: Option<CheckpointId>,
     last_cache_activity_ms: Option<i64>,
+    last_canonical_input_usage: Option<HandoffInputUsage>,
 ) -> ContextSpecPayload {
     ContextSpecPayload {
         epoch_no: state.epoch_no,
@@ -537,6 +556,7 @@ fn build_context_spec_payload(
         last_prefix_blake3: state.last_prefix_blake3.clone(),
         last_canonical_blake3: state.last_canonical_blake3.clone(),
         last_cache_activity_ms,
+        last_canonical_input_usage,
     }
 }
 
@@ -866,8 +886,8 @@ fn prepare_file_restores(
             }
         };
 
-        // 对目标磁盘文件执行只读预检与外部修改冲突检测（symlink / 目录 / 内容哈希不一致均拒绝覆盖）。
-        let disk_check: Result<Option<String>, String> = match fs::symlink_metadata(&wp.abs) {
+        // 对目标磁盘文件执行只读预检与外部修改冲突检测，并采样回退前原内容供事务失败时进程内 CAS 补偿。
+        let disk_check: Result<Option<(String, Vec<u8>)>, String> = match fs::symlink_metadata(&wp.abs) {
             Ok(meta) => {
                 if is_reparse_or_symlink(&meta) {
                     Err("target on disk was replaced by a symlink or reparse point".to_string())
@@ -877,7 +897,10 @@ fn prepare_file_restores(
                     Err("target on disk is not a regular file".to_string())
                 } else {
                     match fs::read(&wp.abs) {
-                        Ok(bytes) => Ok(Some(blake3::hash(&bytes).to_hex().to_string())),
+                        Ok(bytes) => {
+                            let h = blake3::hash(&bytes).to_hex().to_string();
+                            Ok(Some((h, bytes)))
+                        }
                         Err(e) => Err(format!("failed to read disk file: {e}")),
                     }
                 }
@@ -886,7 +909,7 @@ fn prepare_file_restores(
             Err(e) => Err(format!("failed to inspect disk metadata: {e}")),
         };
 
-        let sampled_disk_blake3 = match disk_check {
+        let (sampled_disk_blake3, sampled_disk_bytes) = match disk_check {
             Err(reason) => {
                 conflicts.push(FileRestoreConflict {
                     change_id: last.id.clone(),
@@ -899,7 +922,7 @@ fn prepare_file_restores(
                 });
                 continue;
             }
-            Ok(Some(actual_hash)) => {
+            Ok(Some((actual_hash, actual_bytes))) => {
                 if !last.after_exists {
                     conflicts.push(FileRestoreConflict {
                         change_id: last.id.clone(),
@@ -925,7 +948,7 @@ fn prepare_file_restores(
                     });
                     continue;
                 }
-                Some(actual_hash)
+                (Some(actual_hash), Some(actual_bytes))
             }
             Ok(None) => {
                 if last.after_exists {
@@ -941,7 +964,7 @@ fn prepare_file_restores(
                     });
                     continue;
                 }
-                None
+                (None, None)
             }
         };
 
@@ -976,6 +999,7 @@ fn prepare_file_restores(
             before_bytes,
             before_blake3: first.before_blake3.clone(),
             sampled_disk_blake3,
+            sampled_disk_bytes,
             last_change_id: last.id.clone(),
         });
     }
@@ -1118,6 +1142,11 @@ fn apply_prepared_file_restores(
 
         restored_paths.push(item.path_display.clone());
         restored_change_ids.extend(item.change_ids.iter().cloned());
+        let restored_disk_blake3 = if item.before_bytes.is_some() {
+            item.before_blake3.clone()
+        } else {
+            None
+        };
         planned.push(PlannedFileRestore {
             change_ids: item.change_ids.clone(),
             path_display: item.path_display.clone(),
@@ -1127,6 +1156,8 @@ fn apply_prepared_file_restores(
             before_bytes: None,
             before_blake3: item.before_blake3.clone(),
             last_after_blake3: item.sampled_disk_blake3.clone(),
+            pre_revert_disk_bytes: item.sampled_disk_bytes.clone(),
+            restored_disk_blake3,
             last_change_id: item.last_change_id.clone(),
         });
     }
@@ -1141,6 +1172,84 @@ fn apply_prepared_file_restores(
         all_restored,
     };
     (planned, report)
+}
+
+/// 进程内补偿回滚：当 SQLite 事务提交失败时，用 CAS 把已恢复的磁盘文件写回/删回回退前原状。
+/// In-process CAS compensation when the final SQLite commit fails after files were restored.
+///
+/// 已知限制（单用户本机单进程）：不在磁盘落盘持久化恢复意图日志；若进程在磁盘写入与 SQLite 提交之间意外崩溃，
+/// 重启后无法自动补偿未完恢复（仅靠进程内内存快照在事务失败时回滚）。
+fn compensate_restored_files(
+    planned: &[PlannedFileRestore],
+    hook: Option<&dyn RestoreApplyHook>,
+) -> Vec<(String, String)> {
+    let mut failures = Vec::new();
+    for item in planned.iter().rev() {
+        if let Some(h) = hook {
+            if let Err(err) = h.before_compensate(&item.abs_path) {
+                failures.push((item.path_display.clone(), err.to_string()));
+                continue;
+            }
+        }
+        match &item.pre_revert_disk_bytes {
+            Some(orig_bytes) => {
+                if let Err(err) = atomic_write_bytes_cas(
+                    &item.abs_path,
+                    item.restored_disk_blake3.as_deref(),
+                    orig_bytes,
+                ) {
+                    failures.push((item.path_display.clone(), err.to_string()));
+                }
+            }
+            None => {
+                // 回退前磁盘原本无此文件（例如 agent 删除后由回退重建）；补偿需在 CAS 校验后删除它。
+                match fs::symlink_metadata(&item.abs_path) {
+                    Ok(meta) => {
+                        if is_reparse_or_symlink(&meta) || meta.is_dir() || !meta.is_file() {
+                            failures.push((
+                                item.path_display.clone(),
+                                "target changed into non-regular file before compensation delete"
+                                    .to_string(),
+                            ));
+                            continue;
+                        }
+                        match fs::read(&item.abs_path) {
+                            Ok(cur_bytes) => {
+                                let cur_hash = blake3::hash(&cur_bytes).to_hex().to_string();
+                                if item.restored_disk_blake3.as_deref() != Some(cur_hash.as_str()) {
+                                    failures.push((
+                                        item.path_display.clone(),
+                                        format!(
+                                            "CAS mismatch before compensation delete: expected {:?}, got {cur_hash}",
+                                            item.restored_disk_blake3
+                                        ),
+                                    ));
+                                    continue;
+                                }
+                                if let Err(err) = atomic_remove_file(&item.abs_path) {
+                                    failures.push((item.path_display.clone(), err.to_string()));
+                                }
+                            }
+                            Err(err) => {
+                                failures.push((item.path_display.clone(), err.to_string()));
+                            }
+                        }
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                        failures.push((
+                            item.path_display.clone(),
+                            "restored file disappeared externally before compensation delete"
+                                .to_string(),
+                        ));
+                    }
+                    Err(err) => {
+                        failures.push((item.path_display.clone(), err.to_string()));
+                    }
+                }
+            }
+        }
+    }
+    failures
 }
 
 #[allow(dead_code)]
@@ -1233,6 +1342,7 @@ pub fn execute_store_revert_with_hook(
     let mut base_active_messages = latest_ctx.window_messages.clone();
     let mut squash_template: Option<Message> = None;
     let mut rebuilt_tower_state = latest_ctx.tower_state.clone();
+    let mut restored_canonical_usage = latest_ctx.last_canonical_input_usage;
 
     if do_context {
         let target_ctx = reconstruct_session_context_up_to(
@@ -1241,6 +1351,7 @@ pub fn execute_store_revert_with_hook(
             Some(resolved.through_seq),
             resolved.through_gseq,
         )?;
+        restored_canonical_usage = target_ctx.last_canonical_input_usage;
         truncated_message_ids = latest_ctx
             .window_messages
             .iter()
@@ -1343,8 +1454,9 @@ pub fn execute_store_revert_with_hook(
         .unwrap_or("RESTORE_EXTERNAL_MODIFIED")
         .to_string();
 
-    let (persisted_events, final_squash_msg, final_active_msgs, new_checkpoint) =
-        store.write_with(move |tx, tx_root_dir| {
+    let hook_for_tx = hook.clone();
+    let planned_for_comp = planned_restores.clone();
+    let tx_res = store.write_with(move |tx, tx_root_dir| {
             let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
             let mut s_rows = s_stmt.query((sid.as_str(),))?;
             let Some(s_row) = s_rows.next()? else {
@@ -1514,6 +1626,7 @@ pub fn execute_store_revert_with_hook(
                     Some(file_change_cut),
                     None,
                     None,
+                    restored_canonical_usage,
                 );
                 let spec_bytes = serde_json::to_vec(&spec)?;
                 let spec_ref = insert_blob_in_tx!(
@@ -1626,8 +1739,34 @@ pub fn execute_store_revert_with_hook(
                 )?;
             }
 
+            if let Some(ref h) = hook_for_tx {
+                h.before_store_commit()?;
+            }
+
             Ok((events_out, updated_squash_msg, active_msgs_tx, sealed_cp_out))
-        })?;
+        });
+
+    let (persisted_events, final_squash_msg, final_active_msgs, new_checkpoint) = match tx_res {
+        Ok(res) => res,
+        Err(tx_err) => {
+            // 已知限制（单用户本机单进程）：不在磁盘写入持久化恢复意图日志；若进程在磁盘写入与 SQLite 提交之间意外崩溃，
+            // 重启后不会自动重放/回滚，仅在当前进程内使用预采样的内存原内容通过 CAS 把已恢复文件写回原状。
+            if !planned_for_comp.is_empty() {
+                let comp_failures = compensate_restored_files(&planned_for_comp, hook.as_deref());
+                if !comp_failures.is_empty() {
+                    let detail = comp_failures
+                        .iter()
+                        .map(|(p, r)| format!("{p}: {r}"))
+                        .collect::<Vec<_>>()
+                        .join("; ");
+                    return Err(RuntimeError::Io(format!(
+                        "revert store commit failed ({tx_err}); in-process disk compensation failed for: {detail}"
+                    )));
+                }
+            }
+            return Err(tx_err.into());
+        }
+    };
 
     Ok(RevertOutcome {
         session_id: req.session_id.clone(),
@@ -1701,6 +1840,7 @@ pub fn execute_store_rewind_squash(
         req.squash_input.tx_start_checkpoint_id.clone(),
         Some(req.squash_input.through_seq),
         Some(req.file_change_cut),
+        None,
         None,
         None,
     );
@@ -1956,6 +2096,7 @@ pub fn execute_store_skeletal_handoff(
         Some(file_change_cut),
         None,
         None,
+        None,
     );
     let spec_bytes = serde_json::to_vec(&spec)
         .map_err(|e| RuntimeError::InvalidArgument(format!("serialize context spec failed: {e}")))?;
@@ -2177,6 +2318,7 @@ pub fn execute_store_pin_toggle(
         None,
         None,
         None,
+        None,
     );
     let spec_bytes = serde_json::to_vec(&spec)
         .map_err(|e| RuntimeError::InvalidArgument(format!("serialize context spec failed: {e}")))?;
@@ -2384,7 +2526,7 @@ pub fn execute_store_upsert_hot_file(
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
     let now_ms = now_unix_ms();
     let sid = session_id.clone();
-    let file = file.clone();
+    let mut file = file.clone();
 
     store
         .write_with(move |tx, _| {
@@ -2406,6 +2548,20 @@ pub fn execute_store_upsert_hot_file(
                 |r| r.get(0),
             )?;
             let path_key = file.path_display.replace('\\', "/").to_lowercase();
+            // 查询已有 is_pinned 并执行与在线一致的 Pin 保留合并，保证事件载荷与表行完全等价。
+            let existing_pinned: i64 = {
+                let mut p_stmt = tx.prepare(
+                    "SELECT is_pinned FROM file_workset WHERE session_id = ?1 AND path_key = ?2 LIMIT 1",
+                )?;
+                let mut p_rows = p_stmt.query((sid.as_str(), path_key.as_str()))?;
+                if let Some(r) = p_rows.next()? {
+                    r.get::<_, i64>(0)?
+                } else {
+                    0
+                }
+            };
+            file.is_pinned = file.is_pinned || (existing_pinned != 0);
+
             let blob_hash = if file.rev_short.is_empty() {
                 "hotfile"
             } else {
@@ -2423,7 +2579,7 @@ pub fn execute_store_upsert_hot_file(
                     rev_short = excluded.rev_short,
                     last_touched_seq = excluded.last_touched_seq,
                     is_hot = 1,
-                    is_pinned = excluded.is_pinned,
+                    is_pinned = MAX(file_workset.is_pinned, excluded.is_pinned),
                     updated_at_ms = excluded.updated_at_ms",
                 (
                     workspace_id.as_str(),
@@ -2584,6 +2740,7 @@ pub fn persist_turn_commit(
     let preflight_status = req.preflight_status;
     let mark_tx_start_cp_id = req.mark_tx_start_checkpoint_id.clone();
     let last_cache_activity_ms = req.last_cache_activity_ms;
+    let last_canonical_input_usage = req.last_canonical_input_usage;
     let epoch_no = req.tower_state.epoch_no;
     let mut messages = req.messages.clone();
     let prior_messages = req.prior_window_messages.clone();
@@ -2805,6 +2962,7 @@ pub fn persist_turn_commit(
                 Some(max_gseq),
                 effective_tx_start.clone(),
                 last_cache_activity_ms,
+                last_canonical_input_usage,
             );
             let spec_bytes = serde_json::to_vec(&spec)?;
             let spec_ref = insert_blob_in_tx!(
@@ -3021,6 +3179,7 @@ pub fn reconstruct_session_context_up_to(
     let mut active_checkpoint: Option<CheckpointEntry> = None;
     let mut tx_start_checkpoint: Option<CheckpointEntry> = None;
     let mut last_cache_activity_ms: Option<i64> = None;
+    let mut last_canonical_input_usage: Option<HandoffInputUsage> = None;
     let mut pending_preflight_status: Option<PreflightCompileStatus> = None;
     let mut file_changes_map: BTreeMap<String, FileChangeReplayState> = BTreeMap::new();
     let mut current_features = HarnessFeatures::default();
@@ -3058,16 +3217,10 @@ pub fn reconstruct_session_context_up_to(
                 if revision_reason == "hot_file_upsert" {
                     if let Some(hf_val) = patch.get("hot_file") {
                         if let Ok(hf) = serde_json::from_value::<HotFileEntry>(hf_val.clone()) {
-                            let target_key = hf.path_display.replace('\\', "/").to_lowercase();
-                            if let Some(existing) = tower_state
-                                .hot_files
-                                .iter_mut()
-                                .find(|h| h.path_display.replace('\\', "/").to_lowercase() == target_key)
-                            {
-                                *existing = hf;
-                            } else {
-                                tower_state.hot_files.push(hf);
-                            }
+                            let _ = TowerEngine::merge_hot_file_entry(
+                                &mut tower_state.hot_files,
+                                hf,
+                            );
                         }
                     }
                 } else if revision_reason == "tx_start_marked" {
@@ -3181,8 +3334,14 @@ pub fn reconstruct_session_context_up_to(
                             ContextActivationReason::SkeletalHandoff | ContextActivationReason::Revert
                         ) {
                             last_cache_activity_ms = spec.last_cache_activity_ms;
-                        } else if let Some(ts) = spec.last_cache_activity_ms {
-                            last_cache_activity_ms = Some(ts);
+                            last_canonical_input_usage = spec.last_canonical_input_usage;
+                        } else {
+                            if let Some(ts) = spec.last_cache_activity_ms {
+                                last_cache_activity_ms = Some(ts);
+                            }
+                            if let Some(u) = spec.last_canonical_input_usage {
+                                last_canonical_input_usage = Some(u);
+                            }
                         }
                         let msgs = apply_spec_into_tower_state(spec, &mut tower_state);
                         if matches!(
@@ -3215,6 +3374,7 @@ pub fn reconstruct_session_context_up_to(
                         if let Some(ts) = spec.last_cache_activity_ms {
                             last_cache_activity_ms = Some(ts);
                         }
+                        last_canonical_input_usage = spec.last_canonical_input_usage;
                         let spec_tx_start = spec.tx_start_checkpoint_id.clone();
                         let msgs = apply_spec_into_tower_state(spec, &mut tower_state);
                         if !msgs.is_empty() || window_messages.is_empty() {
@@ -3291,6 +3451,7 @@ pub fn reconstruct_session_context_up_to(
         active_checkpoint_id: active_checkpoint.map(|c| c.checkpoint_id),
         tx_start_checkpoint_id: tx_start_checkpoint.map(|c| c.checkpoint_id),
         last_cache_activity_ms,
+        last_canonical_input_usage,
         file_changes: file_changes_map.into_values().collect(),
     })
 }

@@ -17,8 +17,8 @@ use futures_core::Stream;
 use harness_context::{
     assemble_rewind_squash, compute_handoff_input_usage, estimate_tokens,
     extract_notes_with_seqs, should_mark_tx_start, AssembledContext, HandoffAction,
-    HandoffDecision, HandoffReason, HotFileEntry, LedgerNoteEntry, PreflightGateStatus,
-    RewindSquashInput, SquashOutcome,
+    HandoffDecision, HandoffInputUsage, HandoffReason, HotFileEntry, LedgerNoteEntry,
+    PreflightGateStatus, RewindSquashInput, SquashOutcome,
 };
 use harness_store::{Store, StoreError};
 use harness_tools::ToolsError;
@@ -516,6 +516,15 @@ pub struct CompactOutcome {
     pub persisted_events: Vec<(u64, PersistentEvent)>,
 }
 
+/// 窗口输入用量来源标记（区分真实后端规范回报与本地回退估算）/ Source provenance for window input token accounting.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowUsageSource {
+    ReportedCanonical,
+    #[default]
+    LocalEstimated,
+}
+
 /// 会话上下文与记忆塔只读快照 / Read-only snapshot of live context window, tower, and checkpoints.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextStateSnapshot {
@@ -530,6 +539,12 @@ pub struct ContextStateSnapshot {
     pub active_checkpoint_id: Option<CheckpointId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tx_start_checkpoint_id: Option<CheckpointId>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_canonical_input_usage: Option<HandoffInputUsage>,
+    #[serde(default)]
+    pub window_usage_source: WindowUsageSource,
+    #[serde(default)]
+    pub effective_window_tokens: u64,
 }
 
 enum ActorCommand {
@@ -656,6 +671,9 @@ impl SessionActorHandle {
             last_file_change_cut,
             completed_turns,
             last_cache_activity_ms,
+            last_canonical_input_usage,
+            estimated_window_tokens,
+            window_usage_source,
         ) = if let Some(reconstructed) = config.reconstructed_context {
             let max_msg_seq = reconstructed
                 .window_messages
@@ -692,6 +710,21 @@ impl SessionActorHandle {
             let engine = config
                 .context_config
                 .map(|cfg| TowerEngine::from_snapshot(cfg, reconstructed.tower_state));
+            let (reported, win_tokens, source) =
+                if let Some(u) = reconstructed.last_canonical_input_usage {
+                    (
+                        Some(u),
+                        u.total_input_tokens,
+                        WindowUsageSource::ReportedCanonical,
+                    )
+                } else {
+                    let est = if config.estimated_window_tokens > 0 {
+                        config.estimated_window_tokens
+                    } else {
+                        estimate_local_window_tokens(engine.as_ref(), &reconstructed.window_messages)
+                    };
+                    (None, est, WindowUsageSource::LocalEstimated)
+                };
             (
                 engine,
                 reconstructed.window_messages,
@@ -702,6 +735,9 @@ impl SessionActorHandle {
                 file_cut,
                 reconstructed.completed_turns,
                 reconstructed.last_cache_activity_ms,
+                reported,
+                win_tokens,
+                source,
             )
         } else {
             (
@@ -714,6 +750,9 @@ impl SessionActorHandle {
                 0,
                 0,
                 None,
+                None,
+                config.estimated_window_tokens,
+                WindowUsageSource::LocalEstimated,
             )
         };
 
@@ -723,7 +762,9 @@ impl SessionActorHandle {
             features: config.features,
             tier_router: router,
             slump_guard: SlumpGuard::new(),
-            estimated_window_tokens: config.estimated_window_tokens,
+            estimated_window_tokens,
+            last_canonical_input_usage,
+            window_usage_source,
             max_steps_per_turn: config.max_steps_per_turn,
             max_pending_turns: config.max_pending_turns,
             backend,
@@ -1121,6 +1162,8 @@ struct SessionActor<B, T> {
     tier_router: TierRouter,
     slump_guard: SlumpGuard,
     estimated_window_tokens: u64,
+    last_canonical_input_usage: Option<HandoffInputUsage>,
+    window_usage_source: WindowUsageSource,
     max_steps_per_turn: usize,
     max_pending_turns: usize,
     backend: Arc<B>,
@@ -1463,16 +1506,22 @@ where
             }
             ActorCommand::UpsertHotFile { file, reply } => {
                 let res = if let Some(engine) = self.tower_engine.as_mut() {
+                    // 写时复制：先在副本上按在线逻辑合并（含保留已有 Pin），持久化成功后才替换在线状态。
+                    let mut working_engine = engine.clone();
+                    let merged_file = TowerEngine::merge_hot_file_entry(
+                        &mut working_engine.state_mut().hot_files,
+                        file,
+                    );
                     if let Some(store) = self.store.as_ref() {
-                        match execute_store_upsert_hot_file(store, &self.session_id, &file) {
+                        match execute_store_upsert_hot_file(store, &self.session_id, &merged_file) {
                             Ok(_) => {
-                                engine.upsert_hot_file(file);
+                                *engine = working_engine;
                                 Ok(())
                             }
                             Err(err) => Err(err),
                         }
                     } else {
-                        engine.upsert_hot_file(file);
+                        *engine = working_engine;
                         Ok(())
                     }
                 } else {
@@ -1709,8 +1758,9 @@ where
                 (self.tower_engine.as_ref(), self.last_cache_activity_ms)
             {
                 let idle_secs = ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64;
+                let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let decision = engine_ref.evaluate_handoff(
-                    self.estimated_window_tokens,
+                    usage_tokens,
                     &self.features,
                     &caps,
                     Some(idle_secs),
@@ -1769,6 +1819,9 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
+                            self.last_canonical_input_usage = None;
+                            self.estimated_window_tokens = 0;
+                            self.window_usage_source = WindowUsageSource::LocalEstimated;
                             self.tier_router.notify_all_context_compacted();
                             self.hot_cache_preserved = false;
                             turn.pre_request_handoff_decision = Some(decision);
@@ -2272,9 +2325,19 @@ where
                 .saturating_add(turn_thinking_tokens);
 
             if let Some(ref usage) = turn.last_usage {
-                self.estimated_window_tokens = compute_handoff_input_usage(usage).total_input_tokens;
+                let canonical = compute_handoff_input_usage(usage);
+                self.last_canonical_input_usage = Some(canonical);
+                self.estimated_window_tokens = canonical.total_input_tokens;
+                self.window_usage_source = WindowUsageSource::ReportedCanonical;
             } else if let Some(ref assembled) = turn.last_assembled {
+                self.last_canonical_input_usage = None;
                 self.estimated_window_tokens = assembled.budget.total_tokens;
+                self.window_usage_source = WindowUsageSource::LocalEstimated;
+            } else {
+                self.last_canonical_input_usage = None;
+                self.estimated_window_tokens =
+                    estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages);
+                self.window_usage_source = WindowUsageSource::LocalEstimated;
             }
 
             // 探查累计跨阈值时绑定“探查开始前”最近的封口检查点作为 tx-start。
@@ -2332,6 +2395,7 @@ where
                     preflight_status: turn.preflight_status,
                     mark_tx_start_checkpoint_id: mark_prior_tx_start_id.clone(),
                     last_cache_activity_ms: self.last_cache_activity_ms,
+                    last_canonical_input_usage: self.last_canonical_input_usage,
                     tower_state: tower_snapshot,
                     context_hash: context_hash.clone(),
                     at_ms: now_unix_ms_actor(),
@@ -2526,16 +2590,7 @@ where
             }
 
             if let Some(engine) = self.tower_engine.as_ref() {
-                let usage_tokens = turn
-                    .last_usage
-                    .as_ref()
-                    .map(|u| compute_handoff_input_usage(u).total_input_tokens)
-                    .unwrap_or_else(|| {
-                        turn.last_assembled
-                            .as_ref()
-                            .map(|a| a.budget.total_tokens)
-                            .unwrap_or(self.estimated_window_tokens)
-                    });
+                let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let idle_secs = self
                     .last_cache_activity_ms
                     .map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
@@ -2605,6 +2660,9 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
+                            self.last_canonical_input_usage = None;
+                            self.estimated_window_tokens = 0;
+                            self.window_usage_source = WindowUsageSource::LocalEstimated;
                             self.tier_router.notify_all_context_compacted();
                             hot_cache_preserved = false;
                         }
@@ -2722,6 +2780,7 @@ where
                 last_prefix_blake3: None,
                 last_canonical_blake3: None,
             });
+        let (effective_window_tokens, window_usage_source) = self.effective_window_input_tokens();
         ContextStateSnapshot {
             epoch_no: tower_state.epoch_no,
             epoch_id: tower_state.epoch_id.clone(),
@@ -2737,6 +2796,22 @@ where
                 .tx_start_checkpoint
                 .as_ref()
                 .map(|c| c.checkpoint_id.clone()),
+            last_canonical_input_usage: self.last_canonical_input_usage,
+            window_usage_source,
+            effective_window_tokens,
+        }
+    }
+
+    fn effective_window_input_tokens(&self) -> (u64, WindowUsageSource) {
+        if let Some(ref usage) = self.last_canonical_input_usage {
+            (usage.total_input_tokens, WindowUsageSource::ReportedCanonical)
+        } else if self.estimated_window_tokens > 0 {
+            (self.estimated_window_tokens, WindowUsageSource::LocalEstimated)
+        } else {
+            (
+                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages),
+                WindowUsageSource::LocalEstimated,
+            )
         }
     }
 
@@ -2791,11 +2866,15 @@ where
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
                     self.last_cache_activity_ms = None;
+                    self.last_canonical_input_usage = None;
                     if let (Some(engine), Some(ts)) =
                         (self.tower_engine.as_mut(), outcome.tower_state.clone())
                     {
                         *engine.state_mut() = ts;
                     }
+                    self.estimated_window_tokens =
+                        estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
+                    self.window_usage_source = WindowUsageSource::LocalEstimated;
                     self.last_assembled = None;
                     self.tier_router.notify_all_context_compacted();
                     self.hot_cache_preserved = false;
@@ -2974,12 +3053,19 @@ where
                     ),
                     None => (None, 0, None),
                 };
-                let mem_has_writes = self
+                // 忽略回退点及其之前的被撤销分支检查点，避免撤销分支残留状态污染写入/预检判定。
+                let active_branch_cps = match self
                     .checkpoints
                     .iter()
+                    .rposition(|c| c.checkpoint_id.0.starts_with("ckpt-revert"))
+                {
+                    Some(idx) => &self.checkpoints[idx + 1..],
+                    None => &self.checkpoints[..],
+                };
+                let mem_has_writes = active_branch_cps
+                    .iter()
                     .any(|c| c.through_seq > tx_through && c.has_applied_writes);
-                let mem_pf = self
-                    .checkpoints
+                let mem_pf = active_branch_cps
                     .iter()
                     .rev()
                     .filter(|c| c.through_seq > tx_through)
@@ -2992,6 +3078,8 @@ where
                     None => PreflightGateStatus::NotRun,
                 };
                 let (has_writes, preflight_status) = if let Some(store) = self.store.as_ref() {
+                    // 有 Store 时“是否有写入”只信任数据库当前仍处于 applied 的真实 file_change，
+                    // 不与历史 checkpoint.has_applied_writes 做 OR（防止 Both 撤销后再探查被误判为有写）。
                     let audit = query_tx_writes_and_preflight(
                         store,
                         &self.session_id,
@@ -3010,7 +3098,7 @@ where
                     } else {
                         PreflightGateStatus::NotRun
                     };
-                    (audit.has_applied_file_writes || mem_has_writes, pf)
+                    (audit.has_applied_file_writes, pf)
                 } else {
                     (mem_has_writes, mem_pf_gate)
                 };
@@ -3118,6 +3206,9 @@ where
                 self.cumulative_tx_exploration_tokens = 0;
                 self.cumulative_tx_thinking_tokens = 0;
                 self.last_cache_activity_ms = None;
+                self.last_canonical_input_usage = None;
+                self.estimated_window_tokens = 0;
+                self.window_usage_source = WindowUsageSource::LocalEstimated;
                 self.last_assembled = None;
                 self.tier_router.notify_all_context_compacted();
                 self.hot_cache_preserved = false;
@@ -3226,6 +3317,16 @@ where
             .unwrap_or(0);
         if let Some(engine) = self.tower_engine.as_mut() {
             *engine.state_mut() = reconstructed.tower_state;
+        }
+        if let Some(u) = reconstructed.last_canonical_input_usage {
+            self.last_canonical_input_usage = Some(u);
+            self.estimated_window_tokens = u.total_input_tokens;
+            self.window_usage_source = WindowUsageSource::ReportedCanonical;
+        } else {
+            self.last_canonical_input_usage = None;
+            self.estimated_window_tokens =
+                estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
+            self.window_usage_source = WindowUsageSource::LocalEstimated;
         }
         self.last_assembled = None;
         Ok(self.build_context_snapshot())
@@ -3464,6 +3565,24 @@ fn parse_effort_selector(input: &Value) -> Result<ModelSelector, String> {
         thinking,
         duration,
     })
+}
+
+fn estimate_local_window_tokens(
+    engine: Option<&TowerEngine>,
+    window_messages: &[Message],
+) -> u64 {
+    let msg_tokens: u64 = window_messages
+        .iter()
+        .map(|m| {
+            let s = serde_json::to_string(m).unwrap_or_default();
+            (s.len() as u64).div_ceil(4)
+        })
+        .sum();
+    let layer3_tokens = engine
+        .and_then(|e| e.state().sealed_layer3_text.as_deref())
+        .map(estimate_tokens)
+        .unwrap_or(0);
+    msg_tokens.saturating_add(layer3_tokens)
 }
 
 fn now_unix_ms_actor() -> i64 {

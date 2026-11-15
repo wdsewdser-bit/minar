@@ -17,7 +17,8 @@ pub mod tower;
 pub use actor::{
     ActorCompactRequest, ActorRevertRequest, CompactOutcome, ContextStateSnapshot, RuntimeBackend,
     RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot, SessionActorState,
-    ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, DEFAULT_MAX_PENDING_TURNS,
+    ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowUsageSource,
+    DEFAULT_MAX_PENDING_TURNS,
     RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
     RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED,
 };
