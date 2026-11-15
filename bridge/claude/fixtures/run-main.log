@@ -1,0 +1,60 @@
+=== thinking
+{"label":"think-t1","code":0,"sessionId":"d9fc2d1f-7478-4904-9564-d54984bb30dd","usage":[{"input":2,"cache_read":0,"cache_write":12476,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":12476},"output":6}],"thinkingChars":0,"assistantUuids":[{"uuid":"80c1c7a2-e9bc-4acf-8fe8-8770d3039c4b","kinds":["thinking"]},{"uuid":"b28931f9-ead2-4b96-8d12-f3484aa99100","kinds":["text"]}],"resultText":"191","resultUsage":{"input":2,"cache_read":0,"cache_write":12476,"output":108},"isError":false,"stderr":""}
+{"label":"think-t2","code":0,"sessionId":"d9fc2d1f-7478-4904-9564-d54984bb30dd","usage":[{"input":4,"cache_read":12476,"cache_write":116,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":116},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"eb3a00ef-e70b-4334-9025-1b729625b960","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":12476,"cache_write":116,"output":4},"isError":false,"stderr":""}
+{"label":"think-t3","code":0,"sessionId":"d9fc2d1f-7478-4904-9564-d54984bb30dd","usage":[{"input":4,"cache_read":12592,"cache_write":14,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":14},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"0d062416-613d-47e1-98e3-c0e8fe56f854","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":12592,"cache_write":14,"output":4},"isError":false,"stderr":""}
+{"note":"stripped thinking blocks","stripped":1}
+{"label":"think-stripped-a","code":0,"sessionId":"87585d38-2711-45a3-8528-8e952398e0df","usage":[{"input":2,"cache_read":11858,"cache_write":916,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":916},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"0d446e67-8a02-4b43-a5a0-ef177abbfec9","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":2,"cache_read":11858,"cache_write":916,"output":4},"isError":false,"stderr":""}
+{"label":"think-stripped-b","code":0,"sessionId":"87585d38-2711-45a3-8528-8e952398e0df","usage":[{"input":4,"cache_read":12511,"cache_write":271,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":271},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"994f15fe-59a7-437c-bbb6-34e53ed8f507","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":12511,"cache_write":271,"output":4},"isError":false,"stderr":""}
+{"label":"think-off-resume","code":0,"sessionId":"d9fc2d1f-7478-4904-9564-d54984bb30dd","usage":[{"input":4,"cache_read":12606,"cache_write":13,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":13},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"6f43176d-2536-47c0-9eb1-160d5369d0f1","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":12606,"cache_write":13,"output":4},"isError":false,"stderr":""}
+=== rewind
+{"label":"rw-t1","code":0,"sessionId":"3f51934c-30cf-4a74-bff0-5a820b22a3b7","usage":[{"input":2,"cache_read":0,"cache_write":7830,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":7830},"output":3}],"thinkingChars":0,"assistantUuids":[{"uuid":"a3fcc5b7-eae5-469f-ae82-56d7307eb297","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":2,"cache_read":0,"cache_write":7830,"output":4},"isError":false,"stderr":""}
+{"label":"rw-t2-junk","code":0,"sessionId":"3f51934c-30cf-4a74-bff0-5a820b22a3b7","usage":[{"input":4,"cache_read":7211,"cache_write":19093,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":19093},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"f60c5bdf-a74d-4ac8-8892-5af16574a383","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":7211,"cache_write":19093,"output":4},"isError":false,"stderr":""}
+{"label":"rw-t3-normal","code":0,"sessionId":"3f51934c-30cf-4a74-bff0-5a820b22a3b7","usage":[{"input":4,"cache_read":26304,"cache_write":11,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"597dc223-7b9e-4e98-8cbe-6dc2fef3684e","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":26304,"cache_write":11,"output":4},"isError":false,"stderr":""}
+{"label":"rw-rewound","code":0,"sessionId":"3f51934c-30cf-4a74-bff0-5a820b22a3b7","usage":[{"input":4,"cache_read":7211,"cache_write":645,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":645},"output":5}],"thinkingChars":0,"assistantUuids":[{"uuid":"514506c0-f9ea-47f2-a64e-24de56d04a16","kinds":["text"]}],"resultText":"The code word was APPLE, and yes, your message was followed by a long run of \"base0\" through \"base96\" repeated filler wo","resultUsage":{"input":4,"cache_read":7211,"cache_write":645,"output":50},"isError":false,"stderr":""}
+{"label":"rw-after-rewind","code":0,"sessionId":"3f51934c-30cf-4a74-bff0-5a820b22a3b7","usage":[{"input":4,"cache_read":7856,"cache_write":57,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":57},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"4e9619f4-9918-4d2e-aadf-a0302476b229","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":7856,"cache_write":57,"output":4},"isError":false,"stderr":""}
+{"note":"transcript after rewind","entries":59,"junkStillInFile":true}
+=== effort
+{"label":"eff-t1-think4k","code":0,"sessionId":"d92cc3b5-0543-4b85-931a-fe29f72672a7","usage":[{"input":2,"cache_read":0,"cache_write":10126,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":10126},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"8f705d08-b2ea-4abe-bfd1-16c71b70f793","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":2,"cache_read":0,"cache_write":10126,"output":4},"isError":false,"stderr":""}
+{"label":"eff-t2-same","code":0,"sessionId":"d92cc3b5-0543-4b85-931a-fe29f72672a7","usage":[{"input":4,"cache_read":9508,"cache_write":628,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":628},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"4d1f55d2-2686-46a7-9faf-1c1817af7bd1","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":9508,"cache_write":628,"output":4},"isError":false,"stderr":""}
+{"label":"eff-t3-think16k","code":0,"sessionId":"d92cc3b5-0543-4b85-931a-fe29f72672a7","usage":[{"input":4,"cache_read":10136,"cache_write":11,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"6c228e10-3db5-4053-8634-b2de8fff753b","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":10136,"cache_write":11,"output":4},"isError":false,"stderr":""}
+{"label":"eff-t4-think0","code":0,"sessionId":"d92cc3b5-0543-4b85-931a-fe29f72672a7","usage":[{"input":4,"cache_read":10147,"cache_write":11,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"d44803df-7af8-4b1e-9776-f7cf821db7c7","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":10147,"cache_write":11,"output":4},"isError":false,"stderr":""}
+{"label":"eff-t5-effort-low","code":0,"sessionId":"d92cc3b5-0543-4b85-931a-fe29f72672a7","usage":[{"input":4,"cache_read":10158,"cache_write":11,"cache_write_detail":{"ephemeral_5m_input_tokens":0,"ephemeral_1h_input_tokens":11},"output":4}],"thinkingChars":0,"assistantUuids":[{"uuid":"7d9b0a60-e136-4f15-9b89-3a9fb4f3664c","kinds":["text"]}],"resultText":"OK","resultUsage":{"input":4,"cache_read":10158,"cache_write":11,"output":4},"isError":false,"stderr":""}
+=== handoff
+node:internal/child_process:441
+    throw new ErrnoException(err, 'spawn');
+          ^
+
+Error: spawn ENAMETOOLONG
+    at ChildProcess.spawn (node:internal/child_process:441:11)
+    at spawn (node:child_process:796:9)
+    at file:///D:/Harness/bridge/claude/probe.mjs:37:19
+    at new Promise (<anonymous>)
+    at run (file:///D:/Harness/bridge/claude/probe.mjs:34:10)
+    at Object.handoff (file:///D:/Harness/bridge/claude/probe.mjs:166:22)
+    at file:///D:/Harness/bridge/claude/probe.mjs:221:69
+    at process.processTicksAndRejections (node:internal/process/task_queues:104:5) {
+  errno: -4064,
+  code: 'ENAMETOOLONG',
+  syscall: 'spawn'
+}
+
+Node.js v24.17.0
+=== ttl
+node:fs:441
+    return binding.readFileUtf8(path, stringToFlags(options.flag));
+                   ^
+
+Error: ENOENT: no such file or directory, open 'D:\Harness\bridge\claude\fixtures\raw\ttl-session.txt'
+    at Object.readFileSync (node:fs:441:20)
+    at Object.ttl (file:///D:/Harness/bridge/claude/probe.mjs:172:20)
+    at file:///D:/Harness/bridge/claude/probe.mjs:221:69
+    at ModuleJob.run (node:internal/modules/esm/module_job:439:25)
+    at async node:internal/modules/esm/loader:633:26
+    at async asyncRunEntryPointWithESMLoader (node:internal/modules/run_main:101:5) {
+  errno: -4058,
+  code: 'ENOENT',
+  syscall: 'open',
+  path: 'D:\\Harness\\bridge\\claude\\fixtures\\raw\\ttl-session.txt'
+}
+
+Node.js v24.17.0
