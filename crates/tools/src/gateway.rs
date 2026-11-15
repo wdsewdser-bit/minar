@@ -686,6 +686,11 @@ impl ToolGateway {
     /// 统一 JSON 工具分发入口（兼容 classic_tools 与 run_code h.* 工具名）。
     /// Unified JSON tool dispatcher (supports both classic_tools and h.* names).
     pub fn call_tool(&mut self, name: &str, args: Value) -> Result<Value, ToolsError> {
+        self.call_tool_with_cancel(name, args, None)
+    }
+
+    /// Dispatch with the owning turn's process cancellation token.
+    pub fn call_tool_with_cancel(&mut self, name: &str, args: Value, cancel: Option<crate::CancelToken>) -> Result<Value, ToolsError> {
         match name {
             "read" | "h.read" => {
                 #[derive(Deserialize)]
@@ -784,6 +789,8 @@ impl ToolGateway {
                         cwd: a.cwd,
                         timeout_ms: a.timeout_ms,
                         shell: a.shell,
+                        cancel,
+                        cleanup_timeout: Some(Duration::from_secs(2)),
                         ..BashOptions::default()
                     },
                 )?;

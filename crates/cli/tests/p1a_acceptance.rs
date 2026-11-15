@@ -167,9 +167,10 @@ impl RequestProvider for FakeRecordedProvider {
             .lock()
             .expect("requests")
             .push(request.clone());
-        let payload = serde_json::to_value(&request).map_err(|e| ProviderError::Protocol {
+        let mut payload = serde_json::to_value(&request).map_err(|e| ProviderError::Protocol {
             message: e.to_string(),
         })?;
+        payload["tools"] = request.tools_schema["tools"].clone();
         Ok(WireRequest {
             request_key: format!("{}:{}", request.run_id.as_str(), request.step_id.as_str()),
             provider_id: request.provider_id,
@@ -208,7 +209,7 @@ impl RequestProvider for FakeRecordedProvider {
             self.scripts.lock().expect("scripts").pop_front()
         };
         Box::pin(async move {
-            let s = script.unwrap_or(RecordedScript {
+            let mut s = script.unwrap_or(RecordedScript {
                 chunks: vec![
                     ModelEvent::TextDelta {
                         text: "default-part1 ".to_owned(),
@@ -223,6 +224,15 @@ impl RequestProvider for FakeRecordedProvider {
                 ],
                 delay_per_chunk: Duration::from_millis(40),
             });
+            // The fake model selects names from the tools actually received on the wire.
+            for event in &mut s.chunks {
+                if let ModelEvent::ToolCall { name, .. } = event {
+                    let advertised = request.payload["tools"].as_array().expect("request tools");
+                    let selected = advertised.iter().find(|t| t["name"].as_str() == Some(name.as_str()))
+                        .unwrap_or_else(|| panic!("fake model attempted unadvertised tool {name}"));
+                    *name = selected["name"].as_str().unwrap().to_owned();
+                }
+            }
             let stream: ModelStream = Box::pin(RecordedModelStream {
                 queue: VecDeque::from(s.chunks),
                 delay: s.delay_per_chunk,
@@ -1113,24 +1123,6 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         ],
         Duration::from_millis(10),
     );
-    // Step 1d: unwired tool run_code -> deterministic rejection, never fake success
-    harness.provider.push_events_script(
-        vec![
-            ModelEvent::ToolCall {
-                call_id: CallId::new("c_unwired"),
-                name: "run_code".to_owned(),
-                input: json!({
-                    "code": "console.log(1)",
-                    "rationale": "Verify unwired run_code rejects instead of faking success"
-                }),
-            },
-            ModelEvent::Finished {
-                finish_reason: "tool_calls".to_owned(),
-                native_finish_reason: None,
-            },
-        ],
-        Duration::from_millis(10),
-    );
     // Step 1e: final response
     harness.provider.push_events_script(
         vec![
@@ -1187,7 +1179,12 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
     let tool_req_str = serde_json::to_string(&reqs).unwrap();
     assert!(tool_req_str.contains("MISSING_RATIONALE"), "expected MISSING_RATIONALE error");
     assert!(tool_req_str.contains("line1-alpha"), "expected real file content");
-    assert!(tool_req_str.contains("CAPABILITY_UNSUPPORTED"), "expected explicit rejection for run_code");
+    for request in reqs.iter().filter(|r| r.run_id.as_str() != "prefetch") {
+        let tools = request.tools_schema["tools"].as_array().unwrap();
+        assert!(tools.iter().any(|t| t["name"] == "read"));
+        assert!(tools.iter().any(|t| t["name"] == "write"));
+        assert!(!tools.iter().any(|t| t["name"] == "run_code"));
+    }
 
     // Item 8: post-turn resume after finalized gseq must NOT replay stale live blocks
     drop(ws);

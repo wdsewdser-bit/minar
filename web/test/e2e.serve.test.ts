@@ -812,6 +812,9 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     content: [{ type: "text", text: "Attempt forbidden calls" }],
     delivery: "queue",
   });
+  await waitUntil(() => sessionEvents.some((e) => e.type === "permission.requested"), 15_000, "permission requested");
+  const permission = sessionEvents.find((e) => e.type === "permission.requested")!;
+  await client.mutate("permission.reply", { permission_id: permission.data.permission_id, decision: "reject" });
   await waitUntil(
     () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 2,
     15_000,

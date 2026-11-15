@@ -172,6 +172,7 @@ pub struct SessionActorConfig {
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
     /// 跨重启单调起始回合序号（默认 1）/ Initial monotonic run sequence across restarts (default: 1).
     pub initial_run_seq: u64,
+    pub initial_baseline: Option<ModelSelector>,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -204,6 +205,7 @@ impl SessionActorConfig {
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             downgrade_store: None,
             initial_run_seq: 1,
+            initial_baseline: None,
         }
     }
 
@@ -404,7 +406,10 @@ impl SessionActorHandle {
             }
             None => CacheInvalidationGuard::new(),
         };
-        let router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
+        let mut router = TierRouter::new_with_guard(config.router_config.clone(), guard)?;
+        if let Some(selector) = config.initial_baseline {
+            router.update_baseline(selector).map_err(RuntimeError::Rejected)?;
+        }
         let (tx, rx) = mpsc::channel(64);
         let (shutdown_status_tx, shutdown_status) = watch::channel(None);
         let actor = SessionActor {

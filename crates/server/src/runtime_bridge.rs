@@ -94,7 +94,7 @@ macro_rules! insert_dedupe_in_tx {
     }};
 }
 
-const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(2);
+const DEFAULT_PERMISSION_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
 #[derive(Clone)]
@@ -239,7 +239,7 @@ impl RuntimeBackend for ProviderRegistry {
 
     fn run_step(
         &self,
-        request: PreparedRequest,
+        mut request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         let provider = self.get_provider(request.provider_id.as_str());
@@ -281,7 +281,7 @@ impl RuntimeBackend for ProviderRegistry {
                 }
             };
             if emit_started {
-                let _ = append_internal_event(
+                append_observed_event(
                     &dispatcher,
                     &session_id,
                     "run.started",
@@ -296,6 +296,15 @@ impl RuntimeBackend for ProviderRegistry {
                     None,
                     auth::now_ms(),
                 );
+            }
+            // W12 JS executor is unavailable. Publish only the W11 executable surface.
+            request.tools_schema = harness_types::features::tool_surface(
+                harness_types::features::ToolSurfaceMode::ClassicTools);
+            if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+                tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "effort" || is_supported_gateway_tool(n)));
+                for tool in tools {
+                    tool["parameters"]["properties"]["rationale"] = json!({"type": "string", "description": "Explain the judgment and next step (at least 15 non-whitespace characters when rationale is enabled)."});
+                }
             }
             let wire = provider.prepare(request)?;
             let inner = provider.start(wire, cancel).await?;
@@ -431,6 +440,7 @@ struct PendingPermission {
     action: String,
     waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
     resolved_decision: Option<PermissionDecisionKind>,
+    expires_at_ms: i64,
     seq: u64,
 }
 
@@ -463,10 +473,12 @@ impl PermissionManager {
         call_id: &str,
         action: &str,
         resources: Value,
-    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>)> {
+    ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = auth::now_ms();
+        let expires_at_ms = now + DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64;
+        let deadline = tokio::time::Instant::now() + DEFAULT_PERMISSION_TIMEOUT;
         let event_id = format!("evt_{}", auth::random_secret()?);
         let payload = json!({
             "permission_id": permission_id,
@@ -474,8 +486,9 @@ impl PermissionManager {
             "action": action,
             "resources": resources,
             "rule_matches": [],
-            "expires_at_ms": now + 300_000,
+            "expires_at_ms": expires_at_ms,
         });
+        let mut guard = self.entries.lock().expect("permissions");
         let seq = append_internal_event(
             &self.dispatcher,
             session_id,
@@ -485,7 +498,6 @@ impl PermissionManager {
             Some(event_id),
             now,
         )?;
-        let mut guard = self.entries.lock().expect("permissions");
         guard.insert(
             permission_id.clone(),
             PendingPermission {
@@ -493,10 +505,11 @@ impl PermissionManager {
                 action: action.to_owned(),
                 waiter: Some(tx),
                 resolved_decision: None,
+                expires_at_ms,
                 seq,
             },
         );
-        Ok((permission_id, rx))
+        Ok((permission_id, rx, deadline))
     }
 
     pub fn resolve_timeout(&self, permission_id: &str) {
@@ -518,7 +531,7 @@ impl PermissionManager {
             "decision": "reject",
             "reason": "timeout",
         });
-        let _ = append_internal_event(
+        let result = append_internal_event(
             &self.dispatcher,
             &session_id,
             "permission.resolved",
@@ -527,6 +540,9 @@ impl PermissionManager {
             None,
             now,
         );
+        if let Err(e) = result {
+            record_runtime_error(&self.dispatcher, &session_id, None, "permission.timeout", &e.to_string());
+        }
     }
 
     pub fn reply(
@@ -544,6 +560,11 @@ impl PermissionManager {
                     "decision": prev.as_str(),
                     "seq": entry.seq.to_string(),
                 }));
+            }
+            if auth::now_ms() >= entry.expires_at_ms {
+                drop(guard);
+                self.resolve_timeout(permission_id);
+                return self.reply(device, permission_id, PermissionDecisionKind::Reject);
             }
             entry.resolved_decision = Some(decision.clone());
             (
@@ -716,7 +737,7 @@ impl ToolRunner for SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            let _ = append_internal_event(
+            append_observed_event(
                 &dispatcher,
                 &session_id,
                 "tool.state",
@@ -736,7 +757,7 @@ impl ToolRunner for SessionToolRunner {
             // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
             if let Err(rej) = validate_rationale(rationale_opt.as_deref(), &features) {
                 let msg = format!("{}: {}", rej.code.code_name(), rej.message);
-                let _ = append_internal_event(
+                append_observed_event(
                     &dispatcher,
                     &session_id,
                     "tool.state",
@@ -766,7 +787,7 @@ impl ToolRunner for SessionToolRunner {
             // 2. Unwired tools (e.g. W12 run_code or unknown tools) must fail explicitly.
             if !is_supported_gateway_tool(&name) {
                 let msg = format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not wired in W11");
-                let _ = append_internal_event(
+                append_observed_event(
                     &dispatcher,
                     &session_id,
                     "tool.state",
@@ -800,7 +821,7 @@ impl ToolRunner for SessionToolRunner {
             {
                 if policy == "deny_unapproved" {
                     let msg = format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
-                    let _ = append_internal_event(
+                    append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
@@ -832,7 +853,7 @@ impl ToolRunner for SessionToolRunner {
                     .cloned()
                     .map(|v| json!([v]))
                     .unwrap_or_else(|| json!([]));
-                let Ok((perm_id, rx)) =
+                let Ok((perm_id, rx, deadline)) =
                     permissions.request_permission(&session_id, call_id.as_str(), &name, resources)
                 else {
                     return ToolExecResult {
@@ -859,7 +880,7 @@ impl ToolRunner for SessionToolRunner {
                             slump_signal: None,
                         };
                     }
-                    _ = tokio::time::sleep(DEFAULT_PERMISSION_TIMEOUT) => {
+                    _ = tokio::time::sleep_until(deadline) => {
                         permissions.resolve_timeout(&perm_id);
                         PermissionDecisionKind::Reject
                     }
@@ -868,7 +889,7 @@ impl ToolRunner for SessionToolRunner {
 
                 if decision == PermissionDecisionKind::Reject {
                     let msg = format!("PERMISSION_DENIED: '{name}' was not approved");
-                    let _ = append_internal_event(
+                    append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
@@ -899,7 +920,10 @@ impl ToolRunner for SessionToolRunner {
             // 4. Execute through real ToolGateway (workspace sandbox + two-tier silent preflight).
             let exec_name = name.clone();
             let exec_input = input.clone();
-            let exec_res = tokio::task::block_in_place(move || {
+            let tool_cancel = harness_tools::CancelToken::new();
+            if cancel.is_cancelled() { tool_cancel.cancel(); }
+            let worker_cancel = tool_cancel.clone();
+            let mut worker = tokio::task::spawn_blocking(move || {
                 let mut gw = gateway.lock().expect("gateway");
                 gw.set_features(features);
                 if is_file_write_tool(&exec_name) {
@@ -915,10 +939,19 @@ impl ToolRunner for SessionToolRunner {
                         }
                     }
                 } else {
-                    let val = gw.call_tool(&exec_name, exec_input)?;
+                    let val = gw.call_tool_with_cancel(&exec_name, exec_input, Some(worker_cancel))?;
                     Ok((val, 0usize, None))
                 }
             });
+            let joined = tokio::select! {
+                res = &mut worker => res,
+                _ = cancel.cancelled() => {
+                    tool_cancel.cancel();
+                    // The process runner bounds tree termination and pipe draining to two seconds.
+                    worker.await
+                }
+            };
+            let exec_res = joined.unwrap_or_else(|e| Err(harness_tools::ToolsError::Io(std::io::Error::other(e.to_string()))));
 
             match exec_res {
                 Ok((val, applied_changes, preflight)) => {
@@ -929,7 +962,7 @@ impl ToolRunner for SessionToolRunner {
                             PreflightStatus::Failed => "failed",
                             PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
                         };
-                        let _ = append_internal_event(
+                        append_observed_event(
                             &dispatcher,
                             &session_id,
                             "preflight.checked",
@@ -947,7 +980,7 @@ impl ToolRunner for SessionToolRunner {
                         );
                     }
                     let out_str = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
-                    let _ = append_internal_event(
+                    append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
@@ -977,7 +1010,7 @@ impl ToolRunner for SessionToolRunner {
                         .map(|c| format!("{}: ", c.code_name()))
                         .unwrap_or_default();
                     let msg = format!("{code_prefix}{err}");
-                    let _ = append_internal_event(
+                    append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
@@ -1024,6 +1057,8 @@ pub struct RuntimeService {
     pub default_bindings: Mutex<Vec<TierBindingInfo>>,
     sessions: Mutex<HashMap<String, ActiveSessionState>>,
     workspaces_base_dir: PathBuf,
+    prefetch_slots: Arc<tokio::sync::Semaphore>,
+    update_gate: tokio::sync::Mutex<()>,
 }
 
 impl RuntimeService {
@@ -1044,6 +1079,8 @@ impl RuntimeService {
             default_bindings: Mutex::new(default_bindings),
             sessions: Mutex::new(HashMap::new()),
             workspaces_base_dir,
+            prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
+            update_gate: tokio::sync::Mutex::new(()),
         };
         svc.seed_tiers_if_empty()?;
         Ok(svc)
@@ -1291,8 +1328,22 @@ impl RuntimeService {
         Ok(max_seq + 1)
     }
 
+    fn session_selector(&self, session_id: &str, tier: Tier, patch: Option<&Value>) -> Result<harness_types::ModelSelector> {
+        let settings: String = self.store.read_with(|c| Ok(c.query_row(
+            "SELECT settings_json FROM session WHERE id=?1", [session_id], |r| r.get(0))?))?;
+        let mut settings: Value = serde_json::from_str(&settings)?;
+        if let Some(patch) = patch {
+            for key in ["explicit_model", "thinking"] {
+                if let Some(value) = patch.get(key) { settings[key] = value.clone(); }
+            }
+        }
+        parse_session_selector(&settings, tier)
+    }
+
     fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
-        if let Some(s) = self.sessions.lock().expect("sessions").get(session_id) {
+        // Hold initialization through sequence recovery, spawn and publication.
+        let mut sessions = self.sessions.lock().expect("sessions");
+        if let Some(s) = sessions.get(session_id) {
             return Ok(s.handle.clone());
         }
         let row: Option<(String, String, String, String, String)> = self.store.read_with(|c| {
@@ -1323,12 +1374,13 @@ impl RuntimeService {
         let router_config =
             self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
-        let cfg = SessionActorConfig::new(
+        let mut cfg = SessionActorConfig::new(
             SessionId::new(session_id),
             features.clone(),
             router_config,
         )
         .with_initial_run_seq(initial_run_seq);
+        cfg.initial_baseline = Some(self.session_selector(session_id, baseline_tier, None)?);
 
         let features_arc = Arc::new(Mutex::new(features));
         let policy_arc = Arc::new(Mutex::new(policy_id));
@@ -1345,7 +1397,7 @@ impl RuntimeService {
 
         let handle = SessionActorHandle::spawn(cfg, Arc::clone(&self.registry), tool_runner)
             .map_err(|_| Error::internal())?;
-        self.sessions.lock().expect("sessions").insert(
+        sessions.insert(
             session_id.to_owned(),
             ActiveSessionState {
                 handle: handle.clone(),
@@ -1404,7 +1456,10 @@ impl RuntimeService {
 
         let router_config =
             self.load_tier_config(&session_id, baseline_tier, Some(&workspace_id))?;
-        let router = TierRouter::new(router_config).map_err(|_| Error::invalid())?;
+        let mut router = TierRouter::new(router_config).map_err(|_| Error::invalid())?;
+        let selector = parse_session_selector(&params, baseline_tier)?;
+        router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
+        let settings_str = serde_json::to_string(&selector)?;
         let resolved = router.baseline().clone();
         let features_json = serde_json::to_value(&features)?;
 
@@ -1452,9 +1507,9 @@ impl RuntimeService {
                     tx.execute(
                         "INSERT INTO session (
                             id, workspace_id, title, baseline_tier, active_tier,
-                            backend_id, model_id, features_json, policy_json, settings_json,
+                            backend_id, model_id, features_json, policy_json, settings_json, current_thinking,
                             state, created_at_ms, updated_at_ms
-                         ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, '{}', 'idle', ?9, ?9)",
+                         ) VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?10, ?11, 'idle', ?9, ?9)",
                         (
                             &sid,
                             &ws_id,
@@ -1465,6 +1520,8 @@ impl RuntimeService {
                             &features_str,
                             &policy_str,
                             now,
+                            &settings_str,
+                            thinking_to_str(resolved.thinking),
                         ),
                     )?;
                     tx.execute(
@@ -1927,6 +1984,7 @@ impl RuntimeService {
     }
 
     pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
+        let _update_guard = self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "session.update", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -1990,6 +2048,16 @@ impl RuntimeService {
             .get("policy_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
+        let baseline: String = self.store.read_with(|c| Ok(c.query_row(
+            "SELECT baseline_tier FROM session WHERE id=?1", [&session_id], |r| r.get(0))?))?;
+        let tier = tier_upd.as_ref().map(|(_, t)| *t).unwrap_or(parse_tier(&baseline)?);
+        let selector = self.session_selector(&session_id, tier, Some(&patch))?;
+        let workspace_id = self.sessions.lock().expect("sessions")[&session_id].workspace_id.clone();
+        let mut validation_router = TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
+            .map_err(|_| Error::invalid())?;
+        validation_router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
+        let settings_str = serde_json::to_string(&selector)?;
+        let selected = validation_router.baseline().clone();
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
 
         // 先在单写事务内做 expected_seq CAS 校验 + 落盘更新 + session.changed + command_dedupe
@@ -2037,6 +2105,8 @@ impl RuntimeService {
                             actual_seq,
                         });
                     }
+                    tx.execute("UPDATE session SET settings_json=?1, model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
                     if let Some(t) = &title_clone {
                         tx.execute(
                             "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
@@ -2094,14 +2164,12 @@ impl RuntimeService {
         })?;
 
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
-        if tier_upd.is_some() || explicit_model.is_some() || thinking_upd.is_some() {
-            let sel = harness_types::ModelSelector {
-                tier: tier_upd.map(|(_, t)| t),
-                explicit_model,
-                thinking: thinking_upd,
-                duration: harness_types::OverrideDuration::Pinned,
-            };
-            let _ = handle.update_baseline(sel).await;
+        if tier_upd.is_some() || explicit_model.is_some() || thinking_upd.is_some() || patch_obj.contains_key("explicit_model") || patch_obj.contains_key("thinking") {
+            if let Err(e) = handle.update_baseline(selector).await {
+                record_runtime_error(&self.dispatcher, &session_id, None, "session.update.apply", &e.to_string());
+                self.sessions.lock().expect("sessions").remove(&session_id);
+                return Err(Error::internal());
+            }
         }
         if let Some(f) = features_upd {
             {
@@ -2110,7 +2178,11 @@ impl RuntimeService {
                     *st.features.lock().expect("features") = f.clone();
                 }
             }
-            let _ = handle.update_features(f).await;
+            if let Err(e) = handle.update_features(f).await {
+                record_runtime_error(&self.dispatcher, &session_id, None, "session.update.features", &e.to_string());
+                self.sessions.lock().expect("sessions").remove(&session_id);
+                return Err(Error::internal());
+            }
         }
         if let Some(pid) = policy_upd {
             let map = self.sessions.lock().expect("sessions");
@@ -2254,6 +2326,7 @@ impl RuntimeService {
             let sid = session_id.clone();
             let inp_id = input_id.clone();
             let features = self.load_features("session", &session_id)?;
+            let prefetch_slots = Arc::clone(&self.prefetch_slots);
 
             tokio::spawn(async move {
                 // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
@@ -2265,8 +2338,9 @@ impl RuntimeService {
                     }),
                     Arc::new(NoopPrefetchEvents),
                 );
-                let (hot_files, ledger_text, recent_turns) =
-                    collect_prefetch_context(&store, &sid, &workspace_root);
+                let (hot_files, ledger_text, recent_turns) = collect_prefetch_bounded(
+                    &features, skip_prefetch, store.clone(), sid.clone(), workspace_root.clone(), prefetch_slots,
+                ).await;
                 let mut prefetched_layers = Vec::new();
                 if let Ok(router) = TierRouter::new(tier_cfg) {
                     let pre_out = prefetcher
@@ -2286,7 +2360,9 @@ impl RuntimeService {
                             },
                         )
                         .await;
-                    let _ = commit_persistent_event(&dispatcher, &sid, None, &pre_out.event);
+                    if let Err(e) = commit_persistent_event(&dispatcher, &sid, None, &pre_out.event) {
+                        record_runtime_error(&dispatcher, &sid, None, "prefetch.event", &e.to_string());
+                    }
                     for slice in &pre_out.slices {
                         prefetched_layers.push(format!(
                             "<prefetched_slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\">\n{}\n</prefetched_slice>",
@@ -2305,7 +2381,7 @@ impl RuntimeService {
                 let reply_rx = match handle.submit_turn_channel(req).await {
                     Ok(rx) => rx,
                     Err(err) => {
-                        let _ = append_internal_event(
+                        append_observed_event(
                             &dispatcher,
                             &sid,
                             "input.cancelled",
@@ -2320,7 +2396,7 @@ impl RuntimeService {
                 let outcome = match reply_rx.await {
                     Ok(Ok(o)) => o,
                     Ok(Err(err)) => {
-                        let _ = append_internal_event(
+                        append_observed_event(
                             &dispatcher,
                             &sid,
                             "input.cancelled",
@@ -2332,7 +2408,7 @@ impl RuntimeService {
                         return;
                     }
                     Err(_) => {
-                        let _ = append_internal_event(
+                        append_observed_event(
                             &dispatcher,
                             &sid,
                             "input.cancelled",
@@ -2354,24 +2430,46 @@ impl RuntimeService {
                     if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
                         continue;
                     }
-                    let _ = commit_persistent_event(&dispatcher, &sid, Some(&run_id_str), ev);
+                    if let Err(e) = commit_persistent_event(&dispatcher, &sid, Some(&run_id_str), ev) {
+                        record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.event", &e.to_string());
+                    }
                 }
 
                 // 3. 正文 <note> 提取、evidence_seq 校验、ledger_note 持久化与消息定稿
                 // 3. Extract inline <note>, validate evidence_seq, persist ledger_note, and finalize message.
                 let valid_seqs = load_session_seqs(&store, &sid);
-                let note_res =
+                let mut note_res =
                     extract_notes_with_seqs(&outcome.assistant_text, &features, &valid_seqs);
+                let mut attribute_diagnostics = Vec::new();
+                for note in &mut note_res.notes {
+                    if !matches!(note.kind.as_str(), "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice") {
+                        attribute_diagnostics.push(format!("INVALID_NOTE_KIND: {} -> progress", note.kind));
+                        note.kind = "progress".to_owned();
+                    }
+                    if let Some(status) = note.status.as_deref() {
+                        if status == "completed" {
+                            attribute_diagnostics.push("NORMALIZED_NOTE_STATUS: completed -> done".to_owned());
+                            note.status = Some("done".to_owned());
+                        } else if !matches!(status, "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence") {
+                            attribute_diagnostics.push(format!("INVALID_NOTE_STATUS: {status} discarded"));
+                            note.status = None;
+                        }
+                    }
+                }
                 let finalized_text = note_res.cleaned_text.clone();
-                let body_ref = store
-                    .put_blob(finalized_text.as_bytes(), "text/plain")
-                    .ok();
+                let body_ref = match store.put_blob(finalized_text.as_bytes(), "text/plain") {
+                    Ok(blob) => Some(blob),
+                    Err(e) => {
+                        record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "message.blob", &e.to_string());
+                        None
+                    }
+                };
                 let fin_evt_id = format!(
                     "evt_{}",
                     auth::random_secret().unwrap_or_else(|_| run_id_str.clone())
                 );
                 let now_fin = auth::now_ms();
-                let complete = outcome.status == RunStatus::Succeeded;
+                let complete = outcome.status == RunStatus::Succeeded && body_ref.is_some();
 
                 let mut note_ids = Vec::new();
                 let mut note_records = Vec::new();
@@ -2391,14 +2489,19 @@ impl RuntimeService {
                     "text": finalized_text,
                     "extracted_notes": note_ids,
                     "note_diagnostics": note_res.diagnostics,
-                    "finish": if complete { "stop" } else { "cancelled" },
+                    "note_attribute_diagnostics": attribute_diagnostics,
+                    "finish": if body_ref.is_none() { "error" } else if complete { "stop" } else { "cancelled" },
                     "complete": complete,
                 });
                 let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
                 let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
                 let summary: String = finalized_text.chars().take(160).collect();
 
-                let _ = dispatcher.commit(move |s| {
+                let error_sid = sid.clone();
+                let error_run = run_id_str.clone();
+                let error_message = msg_id.clone();
+                let error_text = finalized_text.clone();
+                let finalized_commit = dispatcher.commit(move |s| {
                     s.write_with(move |tx, _| {
                         let cur: i64 = tx.query_row(
                             "SELECT last_seq FROM stream WHERE id = ?1",
@@ -2480,8 +2583,16 @@ impl RuntimeService {
                         )?;
                         Ok(())
                     })
-                    .map_err(Error::from)
+                    .map_err(|e| { eprintln!("message finalization transaction failed: {e}"); Error::from(e) })
                 });
+                if let Err(e) = finalized_commit {
+                    record_runtime_error(&dispatcher, &error_sid, Some(&error_run), "message.finalize", &e.to_string());
+                    if let Err(fallback) = append_internal_event(&dispatcher, &error_sid, "message.finalized", Some(&error_run),
+                        json!({"message_id": error_message, "role": "assistant", "text": error_text,
+                            "complete": false, "finish": "error", "error": "FINALIZATION_FAILED"}), None, auth::now_ms()) {
+                        eprintln!("failed to persist finalization failure: {fallback}");
+                    }
+                }
             });
         }
 
@@ -2561,6 +2672,10 @@ impl RuntimeService {
             "reject" => PermissionDecisionKind::Reject,
             _ => return Err(Error::invalid()),
         };
+        // Restricted rules are not implemented: never silently broaden their scope.
+        if params.get("rule").is_some_and(|r| !r.is_null()) {
+            return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED: restricted permission rules"));
+        }
         let acceptance = self.permissions.reply(device, permission_id, decision)?;
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
@@ -2614,6 +2729,42 @@ impl RuntimeService {
     }
 }
 
+fn parse_session_selector(value: &Value, tier: Tier) -> Result<harness_types::ModelSelector> {
+    let explicit_model = match value.get("explicit_model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => return Err(Error::invalid()),
+    };
+    let thinking = match value.get("thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_thinking(s)?),
+        _ => return Err(Error::invalid()),
+    };
+    Ok(harness_types::ModelSelector { tier: Some(tier), explicit_model, thinking,
+        duration: harness_types::OverrideDuration::Pinned })
+}
+
+fn record_runtime_error(dispatcher: &Dispatcher, session_id: &str, run_id: Option<&str>, phase: &str, error: &str) {
+    eprintln!("runtime {phase} failed for {session_id}: {error}");
+    if let Err(e) = append_internal_event(dispatcher, session_id, "error.recorded", run_id,
+        json!({"code": "RUNTIME_COMMIT_FAILED", "scope": phase, "session_id": session_id, "run_id": run_id, "message_key": error, "retryable": false, "terminal": true}), None, auth::now_ms()) {
+        eprintln!("runtime error event commit failed: {e}");
+    }
+}
+
+async fn collect_prefetch_bounded(
+    features: &HarnessFeatures, skip: bool, store: Store, session_id: String,
+    root: PathBuf, slots: Arc<tokio::sync::Semaphore>,
+) -> (Vec<HotFile>, String, Vec<String>) {
+    if !features.enable_prefetch || skip { return Default::default(); }
+    // Timed-out blocking filesystem calls may finish later, but at most two can exist.
+    let Ok(permit) = slots.try_acquire_owned() else { return Default::default(); };
+    tokio::time::timeout(Duration::from_millis(300), tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        collect_prefetch_context(&store, &session_id, &root)
+    })).await.ok().and_then(|r| r.ok()).unwrap_or_default()
+}
+
 fn collect_prefetch_context(
     store: &Store,
     session_id: &str,
@@ -2623,8 +2774,16 @@ fn collect_prefetch_context(
     if let Ok(entries) = std::fs::read_dir(workspace_root) {
         for entry in entries.flatten().take(16) {
             let p = entry.path();
-            if p.is_file() {
-                if let Ok(bytes) = std::fs::read(&p) {
+            if p.is_file() && !p.is_symlink() {
+                use std::io::Read;
+                let read_bounded = || -> std::io::Result<Vec<u8>> {
+                    let file = std::fs::File::open(&p)?;
+                    if file.metadata()?.len() > 64 * 1024 { return Err(std::io::Error::other("prefetch file exceeds size limit")); }
+                    let mut bytes = Vec::new();
+                    file.take(64 * 1024 + 1).read_to_end(&mut bytes)?;
+                    Ok(bytes)
+                };
+                if let Ok(bytes) = read_bounded() {
                     if bytes.len() <= 64 * 1024 {
                         let hash = blake3::hash(&bytes).to_hex().to_string();
                         if let Some(name) = p.file_name().and_then(|n| n.to_str()) {
@@ -2702,6 +2861,16 @@ fn lookup_dedupe(store: &Store, cmd: &IdempotentCommand) -> Result<Option<Value>
 
 
 
+// Best-effort events must still leave a diagnostic when persistence fails.
+fn append_observed_event(
+    dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
+    payload: Value, event_id: Option<String>, at_ms: i64,
+) {
+    if let Err(e) = append_internal_event(dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms) {
+        record_runtime_error(dispatcher, stream_id, run_id, event_type, &e.to_string());
+    }
+}
+
 fn append_internal_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
@@ -2758,7 +2927,7 @@ fn commit_persistent_event(
         .unwrap_or("unknown")
         .to_owned();
     let payload_json = val.get("data").cloned().unwrap_or_else(|| json!({}));
-    let _ = append_internal_event(
+    append_internal_event(
         dispatcher,
         session_id,
         &event_type,
@@ -2836,6 +3005,9 @@ fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
         _ => Err(Error::invalid()),
     }
 }
+
+#[cfg(test)]
+mod w11_review_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {
