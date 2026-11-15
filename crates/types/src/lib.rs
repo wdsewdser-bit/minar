@@ -11,8 +11,8 @@ pub mod tiers;
 
 pub use backend::{
     BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent, OpenSession,
-    OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy, TokenUsage,
-    WireRequest,
+    OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,
+    ThinkingTextAvailability, TokenUsage, WireRequest,
 };
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 pub use events::{

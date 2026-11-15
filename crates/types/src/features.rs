@@ -213,8 +213,8 @@ pub struct ContextLimits {
     pub thresholds: ContextThresholds,
     /// 默认 0.25：闲置超过缓存 TTL 且用量超该比例时换窗 / Cache-expiry handoff ratio.
     pub cache_expiry_handoff_ratio: f32,
-    /// 默认 0.10：agy-bridge 微窗口重建阈值 / agy-bridge micro-window rebuild ratio.
-    pub agy_micro_window_ratio: f32,
+    /// 默认 None（关闭）：显式配置 (0, 1) 时启用 agy-bridge 微窗口重建 / Optional agy-bridge micro-window rebuild ratio (default None).
+    pub agy_micro_window_ratio: Option<f32>,
 }
 
 impl Default for ContextLimits {
@@ -223,7 +223,7 @@ impl Default for ContextLimits {
             limit_tokens: 256_000,
             thresholds: ContextThresholds::default(),
             cache_expiry_handoff_ratio: 0.25,
-            agy_micro_window_ratio: 0.10,
+            agy_micro_window_ratio: None,
         }
     }
 }
@@ -264,11 +264,12 @@ impl ContextLimits {
             });
         }
 
-        let r2 = self.agy_micro_window_ratio;
-        if !r2.is_finite() || !(0.0 < r2 && r2 < 1.0) {
-            return Err(ContextLimitsError {
-                reason: "agy_micro_window_ratio must be in (0, 1)".into(),
-            });
+        if let Some(r2) = self.agy_micro_window_ratio {
+            if !r2.is_finite() || !(0.0 < r2 && r2 < 1.0) {
+                return Err(ContextLimitsError {
+                    reason: "agy_micro_window_ratio must be in (0, 1)".into(),
+                });
+            }
         }
 
         Ok(())

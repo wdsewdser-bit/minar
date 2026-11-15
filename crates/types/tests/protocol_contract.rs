@@ -5,7 +5,7 @@ use std::collections::HashSet;
 
 use harness_types::backend::{
     BackendAck, BackendCommand, BackendEvent, ModelEvent, RequestCapabilities, SquashStrategy,
-    TokenUsage,
+    ThinkingTextAvailability, TokenUsage,
 };
 use harness_types::errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 use harness_types::events::{
@@ -246,10 +246,18 @@ fn context_limits_defaults_validation_and_effective_limit() {
     assert_eq!(limits.thresholds.urge, 0.75);
     assert_eq!(limits.thresholds.force, 0.90);
     assert_eq!(limits.cache_expiry_handoff_ratio, 0.25);
-    assert_eq!(limits.agy_micro_window_ratio, 0.10);
+    assert_eq!(limits.agy_micro_window_ratio, None);
     assert_eq!(HANDOFF_RESERVE_TOKENS, 20_000);
     assert!(limits.validate().is_ok());
     assert_eq!(roundtrip(&limits), limits);
+
+    // 显式开启 AGY 微窗口比例时应校验通过并可往返序列化
+    let with_micro = ContextLimits {
+        agy_micro_window_ratio: Some(0.10),
+        ..Default::default()
+    };
+    assert!(with_micro.validate().is_ok());
+    assert_eq!(roundtrip(&with_micro), with_micro);
 
     // 正常上限裁剪 / Capped by configured limit_tokens vs window headroom.
     assert_eq!(limits.effective_limit(1_000_000, 32_000), 256_000);
@@ -314,11 +322,19 @@ fn context_limits_defaults_validation_and_effective_limit() {
             ..Default::default()
         },
         ContextLimits {
-            agy_micro_window_ratio: -0.1,
+            agy_micro_window_ratio: Some(-0.1),
             ..Default::default()
         },
         ContextLimits {
-            agy_micro_window_ratio: 1.2,
+            agy_micro_window_ratio: Some(0.0),
+            ..Default::default()
+        },
+        ContextLimits {
+            agy_micro_window_ratio: Some(1.0),
+            ..Default::default()
+        },
+        ContextLimits {
+            agy_micro_window_ratio: Some(1.2),
             ..Default::default()
         },
     ];
@@ -565,6 +581,40 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert_eq!(caps.squash_strategy, SquashStrategy::NativeArrayRewind);
     assert_eq!(roundtrip(&caps), caps);
 
+    let claude_caps = RequestCapabilities::claude_subscription();
+    assert_eq!(claude_caps.cache_ttl_secs, 3600);
+    assert!(!claude_caps.can_strip_thinking_in_window);
+    assert!(claude_caps.rewind_available);
+    assert!(!claude_caps.lossless_thinking_switch);
+    assert!(claude_caps.thinking_counts_in_later_input);
+    assert!(claude_caps.reports_cache_write);
+    assert_eq!(claude_caps.thinking_text_available, ThinkingTextAvailability::Never);
+    assert_eq!(claude_caps.squash_strategy, SquashStrategy::ResumeSessionAt);
+    assert_eq!(roundtrip(&claude_caps), claude_caps);
+
+    let agy_caps = RequestCapabilities::agy_cli();
+    assert!(!agy_caps.can_strip_thinking_in_window);
+    assert!(!agy_caps.rewind_available);
+    assert!(!agy_caps.reports_cache_write);
+    assert!(agy_caps.thinking_counts_in_later_input);
+    assert!(!agy_caps.lossless_thinking_switch);
+    assert_eq!(agy_caps.cache_ttl_secs, 300);
+    assert_eq!(agy_caps.min_cacheable_prefix_tokens, Some(1024));
+    assert_eq!(agy_caps.thinking_text_available, ThinkingTextAvailability::BestEffort);
+    assert_eq!(agy_caps.squash_strategy, SquashStrategy::MicroWindowRebuild);
+    assert_eq!(roundtrip(&agy_caps), agy_caps);
+
+    let native_caps = RequestCapabilities::native_api(300);
+    assert!(native_caps.can_strip_thinking_in_window);
+    assert!(native_caps.rewind_available);
+    assert!(native_caps.reports_cache_write);
+    assert!(!native_caps.thinking_counts_in_later_input);
+    assert!(!native_caps.lossless_thinking_switch);
+    assert_eq!(native_caps.cache_ttl_secs, 300);
+    assert_eq!(native_caps.thinking_text_available, ThinkingTextAvailability::Always);
+    assert_eq!(native_caps.squash_strategy, SquashStrategy::NativeArrayRewind);
+    assert_eq!(roundtrip(&native_caps), native_caps);
+
     let cmd = BackendCommand::RewindTo {
         checkpoint_id: CheckpointId::new("ckpt-1"),
         backend_checkpoint_ref: Some("uuid-1".into()),
@@ -590,8 +640,8 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     });
     assert_eq!(roundtrip(&be), be);
 
-    let bucket = QuotaBucketId::new("agy:hydrogen");
-    assert_eq!(bucket.as_str(), "agy:hydrogen");
+    let bucket = QuotaBucketId::new("agy:gemini");
+    assert_eq!(bucket.as_str(), "agy:gemini");
 
     let call = CallId::new("call-1");
     assert_eq!(call.to_string(), "call-1");

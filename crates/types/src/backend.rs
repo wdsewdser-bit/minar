@@ -1,4 +1,4 @@
-//! 后端与供应商纯数据类型（SPEC 3.2）。
+//! 后端与供应商纯数据契约（SPEC 3.2）。
 //! 注意：依赖异步 Stream / CancellationToken 的核心 trait
 //! （RequestProvider、SessionBackendFactory、BackendControl）定义在 harness-providers crate，
 //! 本包不引入 tokio/futures/tokio-util，仅冻结零生命周期 'a 的共享数据结构。
@@ -22,10 +22,22 @@ use crate::tiers::{ThinkingLevel, Tier};
 pub enum SquashStrategy {
     /// LoopBackend：API 直连直接回退消息数组 / Direct array rewind.
     NativeArrayRewind,
-    /// claude-bridge：调用官方 SDK resumeSessionAt(uuid) / SDK resumeSessionAt rewind.
+    /// claude-bridge：优先调用官方 SDK resumeSessionAt(uuid) 或 CLI --resume-session-at / SDK resumeSessionAt rewind.
     ResumeSessionAt,
-    /// agy-bridge：依靠源头输出压缩与微窗口重建 / Micro-window rebuild.
+    /// agy-bridge：仅换窗重建（不做窗口内 Rewind-Squash；微窗口默认关闭，仅在显式配置时启用）/ Handoff-only rebuild (micro-window disabled by default).
     MicroWindowRebuild,
+}
+
+/// 思考文本输出可用性 / Availability of thinking text in backend output.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThinkingTextAvailability {
+    /// 总是可用（原生 API 返回完整思考文本）/ Always returned in stream.
+    Always,
+    /// 尽力获取（如 AGY CLI stream-json 不直接给文本，仅在部分转写日志中偶现）/ Best-effort only.
+    BestEffort,
+    /// 不可获取（如 Claude CLI 流中思考文本为空、仅含签名）/ Never available in stream.
+    Never,
 }
 
 /// 后端请求能力声明（lossless_thinking_switch 默认为 false）/ Provider request capabilities.
@@ -39,6 +51,20 @@ pub struct RequestCapabilities {
     pub lossless_thinking_switch: bool,
     /// 该后端对应的闪回策略 / Rewind-Squash strategy for this backend.
     pub squash_strategy: SquashStrategy,
+    /// 窗口内是否支持回合后剥离历史 thinking（桥接 false，原生 API true）/ Whether historical thinking can be stripped in-window.
+    pub can_strip_thinking_in_window: bool,
+    /// 闪回能力在运行时是否可用（桥接启动自检结果；失败时退化为仅换窗瘦身并告警）/ Runtime self-check result for rewind availability.
+    pub rewind_available: bool,
+    /// 缓存有效期（秒）：Claude 订阅 3600；原生 API 取各供应商默认（Anthropic 300 等）/ Per-channel cache TTL in seconds.
+    pub cache_ttl_secs: u64,
+    /// 思考文本流可用性 / Availability of thinking text in backend output.
+    pub thinking_text_available: ThinkingTextAvailability,
+    /// 历史思考 token 是否计入后续请求输入 / Whether historical thinking tokens count in later input.
+    pub thinking_counts_in_later_input: bool,
+    /// 用量统计是否回报缓存写入 token（AGY 为 false，记为未知不估算）/ Whether cache write tokens are reported.
+    pub reports_cache_write: bool,
+    /// 命中前缀缓存的最小前缀 token 门槛（如 AGY 约 1024）/ Minimum prefix tokens required for cache hit.
+    pub min_cacheable_prefix_tokens: Option<u32>,
 }
 
 impl Default for RequestCapabilities {
@@ -48,10 +74,72 @@ impl Default for RequestCapabilities {
             supports_explicit_cache_breakpoints: false,
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::NativeArrayRewind,
+            can_strip_thinking_in_window: false,
+            rewind_available: false,
+            cache_ttl_secs: 300,
+            thinking_text_available: ThinkingTextAvailability::Never,
+            thinking_counts_in_later_input: false,
+            reports_cache_write: false,
+            min_cacheable_prefix_tokens: None,
         }
     }
 }
 
+impl RequestCapabilities {
+    /// Claude 官方订阅桥接能力预设（TTL 3600s；窗口内不剥离 thinking；Opus/Fable 切思考待 W13 前探针，保守默认 false）。
+    /// Capability preset for Claude subscription bridge.
+    pub fn claude_subscription() -> Self {
+        Self {
+            supports_vision: true,
+            supports_explicit_cache_breakpoints: false,
+            lossless_thinking_switch: false,
+            squash_strategy: SquashStrategy::ResumeSessionAt,
+            can_strip_thinking_in_window: false,
+            rewind_available: true,
+            cache_ttl_secs: 3600,
+            thinking_text_available: ThinkingTextAvailability::Never,
+            thinking_counts_in_later_input: true,
+            reports_cache_write: true,
+            min_cacheable_prefix_tokens: None,
+        }
+    }
+
+    /// 官方 agy CLI 桥接能力预设（不做 Rewind-Squash；不可剥离思考；不回报缓存写；最小缓存前缀约 1024）。
+    /// Capability preset for official agy CLI bridge.
+    pub fn agy_cli() -> Self {
+        Self {
+            supports_vision: true,
+            supports_explicit_cache_breakpoints: false,
+            lossless_thinking_switch: false,
+            squash_strategy: SquashStrategy::MicroWindowRebuild,
+            can_strip_thinking_in_window: false,
+            rewind_available: false,
+            cache_ttl_secs: 300,
+            thinking_text_available: ThinkingTextAvailability::BestEffort,
+            thinking_counts_in_later_input: true,
+            reports_cache_write: false,
+            min_cacheable_prefix_tokens: Some(1024),
+        }
+    }
+
+    /// 原生 HTTP API 直连能力预设（支持回合后剥离 thinking 与显式缓存断点，TTL 按供应商配置）。
+    /// Capability preset for native HTTP API providers.
+    pub fn native_api(cache_ttl_secs: u64) -> Self {
+        Self {
+            supports_vision: true,
+            supports_explicit_cache_breakpoints: true,
+            lossless_thinking_switch: false,
+            squash_strategy: SquashStrategy::NativeArrayRewind,
+            can_strip_thinking_in_window: true,
+            rewind_available: true,
+            cache_ttl_secs,
+            thinking_text_available: ThinkingTextAvailability::Always,
+            thinking_counts_in_later_input: false,
+            reports_cache_write: true,
+            min_cacheable_prefix_tokens: None,
+        }
+    }
+}
 /// 步级控制粒度 / Step-level control granularity.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
