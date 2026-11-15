@@ -11,14 +11,20 @@ use harness_types::{BlobRef, HarnessFeatures, RejectionCode, SessionId, Workspac
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
+use crate::daemon::{
+    DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus,
+};
+use crate::exec::{execute_bash, BashOptions, BashResult, BashShell};
 use crate::files::{
     atomic_write_bytes_cas, grep_workspace, prepare_edit, prepare_write, read_file, EditHunk,
     GrepOptions, GrepResult, ReadOptions, ReadResult, WriteOptions,
 };
+use crate::jobs::JobRegistry;
 use crate::journal::{ChangeJournal, ChangeOperation, RollbackReport};
 use crate::preflight::{
-    run_preflight_gate, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
-    PreflightOutcome, PreflightStatus, TouchedFile,
+    run_preflight_gate_with_timeouts, DefaultPreflightChecker, PreflightChecker,
+    PreflightDiagnostic, PreflightOutcome, PreflightStatus, TouchedFile,
+    DEFAULT_SYNTAX_TOOL_TIMEOUT,
 };
 use crate::ToolsError;
 
@@ -33,6 +39,8 @@ pub struct BatchOptions {
     /// 显式覆盖是否执行 Tier 2（None 时跟随 squash_transaction）。
     /// Explicit override for Tier 2 execution (follows squash_transaction when None).
     pub run_tier2: Option<bool>,
+    /// Tier 1 预检阶段总超时预算（默认 10 秒）/ Tier 1 preflight total timeout budget (default: 10s).
+    pub tier1_timeout: Duration,
     /// Tier 2 编译器/检查器超时预算（SPEC 4.4 默认 15 秒）。
     /// Tier 2 compiler/checker timeout budget (SPEC 4.4 default: 15s).
     pub tier2_timeout: Duration,
@@ -43,6 +51,7 @@ impl Default for BatchOptions {
         Self {
             squash_transaction: false,
             run_tier2: None,
+            tier1_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
             tier2_timeout: Duration::from_secs(15),
         }
     }
@@ -54,6 +63,7 @@ impl BatchOptions {
         Self {
             squash_transaction: true,
             run_tier2: Some(true),
+            tier1_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
             tier2_timeout: Duration::from_secs(15),
         }
     }
@@ -119,11 +129,14 @@ struct ActiveBatch {
 /// 宿主工具统一网关（W04）/ Unified host tool gateway (W04).
 pub struct ToolGateway {
     workspace_root: PathBuf,
+    store: Store,
     features: HarnessFeatures,
     journal: ChangeJournal,
     checker: Arc<dyn PreflightChecker>,
     write_lock: Arc<Mutex<()>>,
     active_batch: Option<ActiveBatch>,
+    jobs: JobRegistry,
+    daemons: DaemonManager,
 }
 
 impl ToolGateway {
@@ -148,24 +161,40 @@ impl ToolGateway {
         features: HarnessFeatures,
         checker: Arc<dyn PreflightChecker>,
     ) -> Self {
+        let workspace_root = workspace_root.into();
+        let jobs = JobRegistry::new(Some(store.clone()));
+        let daemons = DaemonManager::new(&workspace_root, Some(store.clone()));
         Self {
-            workspace_root: workspace_root.into(),
+            workspace_root,
+            store: store.clone(),
             features,
             journal: ChangeJournal::new(store),
             checker,
             write_lock: Arc::new(Mutex::new(())),
             active_batch: None,
+            jobs,
+            daemons,
         }
     }
 
     /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
-        self.journal.attach_session(workspace_id, session_id);
+        self.journal
+            .attach_session(workspace_id.clone(), session_id.clone());
+        self.jobs.attach_session(session_id.clone(), None);
+        self.daemons
+            .attach_session(workspace_id, session_id, None);
     }
 
     /// 在 store 中初始化默认会话并绑定审计上下文 / Bootstrap default session rows in store and attach context.
     pub fn bootstrap_session(&mut self) -> Result<(WorkspaceId, SessionId), ToolsError> {
-        self.journal.bootstrap_default_session(&self.workspace_root)
+        let (ws_id, sess_id) = self
+            .journal
+            .bootstrap_default_session(&self.workspace_root)?;
+        self.jobs.attach_session(sess_id.clone(), None);
+        self.daemons
+            .attach_session(ws_id.clone(), sess_id.clone(), None);
+        Ok((ws_id, sess_id))
     }
 
     /// 返回工作区根目录 / Return workspace root path.
@@ -191,6 +220,66 @@ impl ToolGateway {
     /// 获取工作区写锁句柄（用于跨组件共享租约测试）/ Clone the workspace write lock handle.
     pub fn write_lock(&self) -> Arc<Mutex<()>> {
         Arc::clone(&self.write_lock)
+    }
+
+    /// 访问后台作业注册表 / Access the managed JobRegistry.
+    pub fn jobs(&self) -> &JobRegistry {
+        &self.jobs
+    }
+
+    /// 访问后台守护服务管理器 / Access the managed DaemonManager.
+    pub fn daemons(&self) -> &DaemonManager {
+        &self.daemons
+    }
+
+    /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
+    /// h.bash: execute a shell command under workspace write lease and Windows Job Object isolation.
+    pub fn bash(&mut self, cmd: &str, opts: BashOptions) -> Result<BashResult, ToolsError> {
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot execute h.bash",
+                json!({ "cmd": cmd }),
+            )
+        })?;
+        execute_bash(
+            &self.workspace_root,
+            cmd,
+            opts,
+            &self.features,
+            &self.jobs,
+            Some(&self.store),
+        )
+    }
+
+    /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.
+    pub fn daemon_start(
+        &mut self,
+        id: &str,
+        cmd: &str,
+        opts: DaemonStartOptions,
+    ) -> Result<DaemonStatus, ToolsError> {
+        self.daemons.start(id, cmd, opts)
+    }
+
+    /// h.daemon_logs：从环形缓冲拉取守护服务日志 / h.daemon_logs: fetch trailing ring-buffer logs.
+    pub fn daemon_logs(
+        &self,
+        id: &str,
+        opts: DaemonLogsOptions,
+    ) -> Result<DaemonLogs, ToolsError> {
+        self.daemons.logs(id, opts)
+    }
+
+    /// h.daemon_stop：停止守护服务并清理整棵进程树 / h.daemon_stop: terminate daemon process tree.
+    pub fn daemon_stop(&mut self, id: &str) -> Result<DaemonStatus, ToolsError> {
+        self.daemons.stop(id)
+    }
+
+    /// 列出全部受管守护服务 / List all managed daemons.
+    pub fn daemon_list(&self) -> Vec<DaemonStatus> {
+        self.daemons.list()
     }
 
     /// 尝试立即获取工作区写租约；若已被占用返回 WORKSPACE_LOCKED。
@@ -502,10 +591,11 @@ impl ToolGateway {
             .options
             .run_tier2
             .unwrap_or(batch.options.squash_transaction);
-        let outcome = run_preflight_gate(
+        let outcome = run_preflight_gate_with_timeouts(
             self.checker.as_ref(),
             &self.workspace_root,
             &batch.touched_files,
+            batch.options.tier1_timeout,
             run_tier2,
             batch.options.tier2_timeout,
         );
@@ -675,6 +765,76 @@ impl ToolGateway {
                         force: a.force,
                     },
                 )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "bash" | "h.bash" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    cmd: String,
+                    #[serde(default)]
+                    cwd: Option<String>,
+                    #[serde(default)]
+                    timeout_ms: Option<u64>,
+                    #[serde(default)]
+                    shell: BashShell,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.bash(
+                    &a.cmd,
+                    BashOptions {
+                        cwd: a.cwd,
+                        timeout_ms: a.timeout_ms,
+                        shell: a.shell,
+                        ..BashOptions::default()
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "daemon_start" | "h.daemon_start" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                    cmd: String,
+                    #[serde(default)]
+                    cwd: Option<String>,
+                    #[serde(default)]
+                    shell: BashShell,
+                    #[serde(default)]
+                    max_log_lines: Option<usize>,
+                    #[serde(default)]
+                    port: Option<u16>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.daemon_start(
+                    &a.id,
+                    &a.cmd,
+                    DaemonStartOptions {
+                        cwd: a.cwd,
+                        shell: a.shell,
+                        max_log_lines: a.max_log_lines,
+                        port: a.port,
+                    },
+                )?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "daemon_logs" | "h.daemon_logs" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                    #[serde(default)]
+                    lines: Option<usize>,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.daemon_logs(&a.id, DaemonLogsOptions { lines: a.lines })?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "daemon_stop" | "h.daemon_stop" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    id: String,
+                }
+                let a: Args = serde_json::from_value(args)?;
+                let res = self.daemon_stop(&a.id)?;
                 Ok(serde_json::to_value(res)?)
             }
             other => Err(ToolsError::InvalidArgument(format!(

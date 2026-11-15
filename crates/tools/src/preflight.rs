@@ -6,17 +6,21 @@
 //! - 找不到工具时退化为保守词法检查，无可靠手段语言直接标 skipped。
 //! Batch two-tier silent preflight gate (SPEC 4.4 / W04).
 
-use std::io::{ErrorKind, Read, Write};
+use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, ExitStatus, Stdio};
+use std::process::{Command, ExitStatus};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use serde::{Deserialize, Serialize};
 
+use crate::jobs::CancelToken;
 use crate::journal::ChangeOperation;
+use crate::windows_process::{
+    run_command_in_job, ProcessTreeRunConfig, ProcessTreeStatus, DEFAULT_MAX_CAPTURE_BYTES,
+};
 
-const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
+pub const DEFAULT_SYNTAX_TOOL_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// 预检执行状态（与 SQLite file_change.preflight_status 枚举对齐）。
 /// Preflight execution status (aligned with SQLite file_change.preflight_status).
@@ -114,6 +118,17 @@ pub trait SyntaxToolRunner: Send + Sync {
         ext_lower: &str,
         file_path: &Path,
     ) -> SyntaxToolOutcome;
+
+    /// 带显式剩余超时预算的语法检查（默认委托给 check_syntax）/ Bounded-timeout syntax check.
+    fn check_syntax_with_timeout(
+        &self,
+        workspace_root: &Path,
+        ext_lower: &str,
+        file_path: &Path,
+        _timeout: Duration,
+    ) -> SyntaxToolOutcome {
+        self.check_syntax(workspace_root, ext_lower, file_path)
+    }
 }
 
 /// 外部子进程限时执行结果 / Result of bounded-timeout external command execution.
@@ -128,73 +143,36 @@ pub enum CommandExecOutcome {
     SpawnFailed,
 }
 
-/// 带超时上限与 stdin 投喂的跨平台子进程执行器；超时立即 kill 并 wait 回收子进程。
-/// Cross-platform bounded-timeout command runner with optional stdin; kills and reaps on timeout.
+/// 带超时上限与 stdin 投喂的跨平台子进程执行器；
+/// 在 Windows 上放入 Job Object（KILL_ON_JOB_CLOSE），超时强杀父子孙整棵进程树并回收。
+/// Cross-platform bounded-timeout command runner; on Windows runs inside a Job Object
+/// (KILL_ON_JOB_CLOSE) so timeout terminates and reaps the entire process tree (including grandchildren).
 pub fn run_command_with_timeout(
-    mut cmd: Command,
+    cmd: Command,
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> CommandExecOutcome {
-    if stdin_bytes.is_some() {
-        cmd.stdin(Stdio::piped());
-    } else {
-        cmd.stdin(Stdio::null());
-    }
-    cmd.stdout(Stdio::null());
-    cmd.stderr(Stdio::piped());
-
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
-        Err(err) if err.kind() == ErrorKind::NotFound => return CommandExecOutcome::NotFound,
-        Err(_) => return CommandExecOutcome::SpawnFailed,
+    let cancel = CancelToken::new();
+    let config = ProcessTreeRunConfig {
+        timeout,
+        max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+        stdin_bytes: stdin_bytes.map(|b| b.to_vec()),
     };
-
-    if let Some(bytes) = stdin_bytes {
-        if let Some(mut stdin) = child.stdin.take() {
-            let owned = bytes.to_vec();
-            std::thread::spawn(move || {
-                let _ = stdin.write_all(&owned);
-            });
-        }
-    }
-
-    let stderr_handle = child.stderr.take().map(|mut pipe| {
-        std::thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = pipe.read_to_end(&mut buf);
-            String::from_utf8_lossy(&buf).into_owned()
-        })
-    });
-
-    let deadline = Instant::now() + timeout;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                std::thread::sleep(Duration::from_millis(5));
+    match run_command_in_job(cmd, config, &cancel, None) {
+        Ok(out) => match out.status {
+            ProcessTreeStatus::Completed => match out.exit_status {
+                Some(status) => CommandExecOutcome::Completed {
+                    status,
+                    stderr: out.stderr.text,
+                },
+                None => CommandExecOutcome::SpawnFailed,
+            },
+            ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => {
+                CommandExecOutcome::TimedOut
             }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    };
-
-    match status {
-        Some(st) => {
-            let stderr = stderr_handle
-                .and_then(|h| h.join().ok())
-                .unwrap_or_default();
-            CommandExecOutcome::Completed { status: st, stderr }
-        }
-        // 超时后子进程已被 kill + wait；直接返回 TimedOut，不再阻塞等待可能继承管道的后代进程。
-        None => CommandExecOutcome::TimedOut,
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => CommandExecOutcome::NotFound,
+        Err(_) => CommandExecOutcome::SpawnFailed,
     }
 }
 
@@ -328,9 +306,23 @@ impl SyntaxToolRunner for SystemSyntaxToolRunner {
         ext_lower: &str,
         file_path: &Path,
     ) -> SyntaxToolOutcome {
+        self.check_syntax_with_timeout(workspace_root, ext_lower, file_path, self.timeout)
+    }
+
+    fn check_syntax_with_timeout(
+        &self,
+        workspace_root: &Path,
+        ext_lower: &str,
+        file_path: &Path,
+        timeout: Duration,
+    ) -> SyntaxToolOutcome {
+        let budget = timeout.min(self.timeout);
+        if budget.is_zero() {
+            return SyntaxToolOutcome::Skipped;
+        }
         match ext_lower {
-            "js" | "mjs" | "cjs" => run_node_check(file_path, self.timeout),
-            "rs" => run_rustfmt_syntax_check(workspace_root, file_path, self.timeout),
+            "js" | "mjs" | "cjs" => run_node_check(file_path, budget),
+            "rs" => run_rustfmt_syntax_check(workspace_root, file_path, budget),
             _ => SyntaxToolOutcome::Unavailable,
         }
     }
@@ -421,6 +413,16 @@ pub trait PreflightChecker: Send + Sync {
     /// Tier 1（快速语法检查，遵循“拿不准就放行”原则）/ Tier 1 fast conservative syntax check.
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult;
 
+    /// 带整体超时预算的 Tier 1 预检（默认委托给 check_tier1）/ Bounded-timeout Tier 1 preflight check.
+    fn check_tier1_with_timeout(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        _timeout: Duration,
+    ) -> TierCheckResult {
+        self.check_tier1(workspace_root, touched_files)
+    }
+
     /// Tier 2（编译/类型检查，带超时预算）/ Tier 2 compiler/type check with timeout budget.
     fn check_tier2(
         &self,
@@ -430,16 +432,28 @@ pub trait PreflightChecker: Send + Sync {
     ) -> TierCheckResult;
 }
 
-/// 支持注入语言工具执行器的可配置预检器。
-/// Configurable preflight checker supporting injectable SyntaxToolRunner for Tier 1.
+/// 支持注入语言工具执行器与整阶段超时上限的可配置预检器。
+/// Configurable preflight checker supporting injectable SyntaxToolRunner and total Tier 1 timeout budget.
 #[derive(Clone)]
 pub struct SyntaxPreflightChecker {
     tool_runner: Arc<dyn SyntaxToolRunner>,
+    total_timeout: Duration,
 }
 
 impl SyntaxPreflightChecker {
     pub fn with_runner(tool_runner: Arc<dyn SyntaxToolRunner>) -> Self {
-        Self { tool_runner }
+        Self {
+            tool_runner,
+            total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
+        }
+    }
+
+    /// 构造带整体 Tier 1 超时上限的预检器 / Construct a checker with an explicit Tier 1 total timeout budget.
+    pub fn with_timeouts(tool_runner: Arc<dyn SyntaxToolRunner>, total_timeout: Duration) -> Self {
+        Self {
+            tool_runner,
+            total_timeout,
+        }
     }
 }
 
@@ -447,16 +461,35 @@ impl Default for SyntaxPreflightChecker {
     fn default() -> Self {
         Self {
             tool_runner: Arc::new(SystemSyntaxToolRunner::default()),
+            total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
         }
     }
 }
 
 impl PreflightChecker for SyntaxPreflightChecker {
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
+        self.check_tier1_with_timeout(workspace_root, touched_files, self.total_timeout)
+    }
+
+    fn check_tier1_with_timeout(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        timeout: Duration,
+    ) -> TierCheckResult {
+        let budget = timeout.min(self.total_timeout);
+        let deadline = Instant::now() + budget;
         let mut diagnostics = Vec::new();
         let mut any_skipped = false;
 
         for file in touched_files {
+            if Instant::now() >= deadline {
+                return if diagnostics.is_empty() {
+                    TierCheckResult::TimedOut
+                } else {
+                    TierCheckResult::Failed { diagnostics }
+                };
+            }
             if matches!(file.operation, ChangeOperation::Delete) || !file.abs_path.exists() {
                 continue;
             }
@@ -482,10 +515,21 @@ impl PreflightChecker for SyntaxPreflightChecker {
                 continue;
             }
 
-            match self
-                .tool_runner
-                .check_syntax(workspace_root, &ext_lower, &file.abs_path)
-            {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                return if diagnostics.is_empty() {
+                    TierCheckResult::TimedOut
+                } else {
+                    TierCheckResult::Failed { diagnostics }
+                };
+            }
+
+            match self.tool_runner.check_syntax_with_timeout(
+                workspace_root,
+                &ext_lower,
+                &file.abs_path,
+                remaining,
+            ) {
                 SyntaxToolOutcome::Passed => {}
                 SyntaxToolOutcome::Failed { line, message } => {
                     diagnostics.push(PreflightDiagnostic {
@@ -558,6 +602,19 @@ impl PreflightChecker for DefaultPreflightChecker {
         SyntaxPreflightChecker::default().check_tier1(workspace_root, touched_files)
     }
 
+    fn check_tier1_with_timeout(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        timeout: Duration,
+    ) -> TierCheckResult {
+        SyntaxPreflightChecker::default().check_tier1_with_timeout(
+            workspace_root,
+            touched_files,
+            timeout,
+        )
+    }
+
     fn check_tier2(
         &self,
         workspace_root: &Path,
@@ -568,11 +625,31 @@ impl PreflightChecker for DefaultPreflightChecker {
     }
 }
 
-/// 运行批次级双层静默预检门禁 / Execute the two-tier batch preflight gate.
+/// 运行批次级双层静默预检门禁（使用默认 Tier 1 超时预算）/ Execute the two-tier batch preflight gate.
 pub fn run_preflight_gate(
     checker: &dyn PreflightChecker,
     workspace_root: &Path,
     touched_files: &[TouchedFile],
+    run_tier2: bool,
+    tier2_timeout: Duration,
+) -> PreflightOutcome {
+    run_preflight_gate_with_timeouts(
+        checker,
+        workspace_root,
+        touched_files,
+        DEFAULT_SYNTAX_TOOL_TIMEOUT,
+        run_tier2,
+        tier2_timeout,
+    )
+}
+
+/// 运行带显式 Tier 1 + Tier 2 超时预算的批次级双层静默预检门禁。
+/// Execute the two-tier batch preflight gate with explicit Tier 1 and Tier 2 timeout budgets.
+pub fn run_preflight_gate_with_timeouts(
+    checker: &dyn PreflightChecker,
+    workspace_root: &Path,
+    touched_files: &[TouchedFile],
+    tier1_timeout: Duration,
     run_tier2: bool,
     tier2_timeout: Duration,
 ) -> PreflightOutcome {
@@ -589,7 +666,7 @@ pub fn run_preflight_gate(
     }
 
     let mut diagnostics = Vec::new();
-    let tier1_status = match checker.check_tier1(workspace_root, touched_files) {
+    let tier1_status = match checker.check_tier1_with_timeout(workspace_root, touched_files, tier1_timeout) {
         TierCheckResult::Passed => PreflightStatus::Passed,
         TierCheckResult::Skipped | TierCheckResult::TimedOut => PreflightStatus::Skipped,
         TierCheckResult::Failed { diagnostics: diags } => {

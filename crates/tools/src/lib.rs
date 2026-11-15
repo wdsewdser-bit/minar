@@ -1,10 +1,14 @@
 //! harness-tools：宿主文件工具网关、两阶段 BLAKE3 快照日志与批次静默预检（W04）。
 //! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight (W04).
 
+pub mod daemon;
+pub mod exec;
 pub mod files;
 pub mod gateway;
+pub mod jobs;
 pub mod journal;
 pub mod preflight;
+pub mod windows_process;
 
 use harness_store::StoreError;
 use harness_types::{RejectionCode, RejectionError};
@@ -22,12 +26,28 @@ pub use gateway::{
 pub use journal::{
     ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
 };
+pub use daemon::{
+    DaemonLogs, DaemonLogsOptions, DaemonManager, DaemonStartOptions, DaemonStatus, LogLine,
+    LogRingBuffer, LogStream, DEFAULT_DAEMON_LOG_LINES, DEFAULT_DAEMON_LOG_TAIL,
+};
+pub use exec::{
+    execute_bash, extract_error_context, fold_exit_zero_output, BashCompressConfig, BashOptions,
+    BashResult, BashShell, ErrorExtract, ErrorSnippet, ExecStatus, DEFAULT_BASH_TIMEOUT,
+    DEFAULT_ERROR_CONTEXT_RADIUS,
+};
+pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use preflight::{
     classify_node_output, classify_rustfmt_output, detect_rust_edition, run_command_with_timeout,
-    run_preflight_gate, safe_cli_path_arg, CommandExecOutcome, DefaultPreflightChecker,
-    PreflightChecker, PreflightDiagnostic, PreflightOutcome, PreflightStatus,
-    SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner, SystemSyntaxToolRunner,
-    TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
+    run_preflight_gate, run_preflight_gate_with_timeouts, safe_cli_path_arg, CommandExecOutcome,
+    DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic, PreflightOutcome,
+    PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,
+    SystemSyntaxToolRunner, TierCheckResult, TouchedFile, UnavailableSyntaxToolRunner,
+    DEFAULT_SYNTAX_TOOL_TIMEOUT,
+};
+pub use windows_process::{
+    decode_raw_output, is_process_alive, run_command_in_job, spawn_in_job, DecodedOutput,
+    JobObject, ProcessTreeOutcome, ProcessTreeRunConfig, ProcessTreeStatus,
+    DEFAULT_MAX_CAPTURE_BYTES,
 };
 
 /// 工具层统一错误类型 / Unified error type for harness-tools.
@@ -54,6 +74,12 @@ pub enum ToolsError {
     /// 目标文件不存在 / Target file not found.
     #[error("file not found: {path}")]
     NotFound { path: String },
+    /// 守护进程不存在 / Managed daemon not found.
+    #[error("daemon not found: {id}")]
+    DaemonNotFound { id: String },
+    /// 同名守护进程已在运行 / Managed daemon with same id is already running.
+    #[error("daemon already running: {id}")]
+    DaemonAlreadyRunning { id: String },
 }
 
 impl ToolsError {
