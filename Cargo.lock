@@ -442,10 +442,19 @@ dependencies = [
 name = "harness-cli"
 version = "0.1.0"
 dependencies = [
+ "futures-core",
+ "futures-util",
+ "harness-providers",
+ "harness-runtime",
  "harness-server",
  "harness-store",
+ "harness-types",
+ "serde",
+ "serde_json",
  "tempfile",
  "tokio",
+ "tokio-tungstenite",
+ "tokio-util",
 ]
 
 [[package]]
@@ -503,6 +512,8 @@ dependencies = [
  "blake3",
  "futures-util",
  "getrandom 0.2.17",
+ "harness-providers",
+ "harness-runtime",
  "harness-store",
  "harness-types",
  "http-body-util",
@@ -511,6 +522,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tokio-tungstenite",
+ "tokio-util",
  "tower",
  "windows-sys 0.61.2",
 ]

@@ -2,6 +2,7 @@
 pub mod auth;
 pub mod replay;
 pub mod rpc;
+pub mod runtime_bridge;
 use auth::{Allowlist, Auth, COOKIE_NAME};
 use axum::{
     extract::{DefaultBodyLimit, Request, State},
@@ -15,7 +16,7 @@ use harness_store::Store;
 use replay::Dispatcher;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use std::{fmt, sync::Arc};
+use std::{fmt, path::{Component, Path, PathBuf}, sync::Arc};
 
 pub type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug, Clone, Serialize)]
@@ -79,6 +80,8 @@ pub struct Server {
     pub dispatcher: Dispatcher,
     pub allowlist: Allowlist,
     pub rpc: Arc<rpc::RpcService>,
+    pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
+    pub web_dist: Option<PathBuf>,
 }
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
@@ -89,7 +92,19 @@ impl Server {
             auth,
             dispatcher,
             allowlist,
+            runtime: None,
+            web_dist: None,
         })
+    }
+    /// 挂载已装配的运行时服务 / Attach wired runtime service.
+    pub fn with_runtime(mut self, runtime: Arc<runtime_bridge::RuntimeService>) -> Self {
+        self.runtime = Some(runtime);
+        self
+    }
+    /// 配置静态前端目录（web/dist）/ Configure static web/dist directory.
+    pub fn with_web_dist(mut self, web_dist: PathBuf) -> Self {
+        self.web_dist = Some(web_dist);
+        self
     }
     pub fn router(self) -> Router {
         Router::new()
@@ -98,6 +113,7 @@ impl Server {
                 get(|| async { Json(json!({"ok":true,"protocol_major":1})) }),
             )
             .route("/", get(index))
+            .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
             .route("/auth/pair/consume", post(consume))
             .route("/auth/session", get(session))
@@ -136,8 +152,67 @@ async fn boundary(State(server): State<Server>, request: Request, next: Next) ->
     );
     response
 }
-async fn index() -> Response {
+const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+async fn index(State(server): State<Server>) -> Response {
+    if let Some(dist) = &server.web_dist {
+        let index_path = dist.join("index.html");
+        if let Ok(bytes) = tokio::fs::read(&index_path).await {
+            return (
+                [
+                    (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+                    (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+                ],
+                bytes,
+            )
+                .into_response();
+        }
+    }
     ([(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")],"<!doctype html><html><title>Harness</title><body>Harness RPC v1</body></html>").into_response()
+}
+
+async fn static_asset(
+    State(server): State<Server>,
+    axum::extract::Path(path): axum::extract::Path<String>,
+) -> Response {
+    let Some(dist) = &server.web_dist else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let Ok(base) = std::fs::canonicalize(dist) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let rel = Path::new(&path);
+    if rel.components().any(|c| !matches!(c, Component::Normal(_))) {
+        return StatusCode::FORBIDDEN.into_response();
+    }
+    let candidate = base.join(rel);
+    let Ok(canonical) = std::fs::canonicalize(&candidate) else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    if !canonical.starts_with(&base) || !canonical.is_file() {
+        return StatusCode::NOT_FOUND.into_response();
+    }
+    let Ok(bytes) = tokio::fs::read(&canonical).await else {
+        return StatusCode::NOT_FOUND.into_response();
+    };
+    let mime = match canonical.extension().and_then(|e| e.to_str()) {
+        Some("html") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json" | "map") => "application/json; charset=utf-8",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("wasm") => "application/wasm",
+        _ => "application/octet-stream",
+    };
+    (
+        [
+            (header::CONTENT_TYPE, mime),
+            (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+        ],
+        bytes,
+    )
+        .into_response()
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

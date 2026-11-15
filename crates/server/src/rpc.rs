@@ -295,7 +295,17 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                     if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
                         match serde_json::from_value::<InitializeParams>(params.clone()) {
                             Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
-                                initialized=true;Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":["event.subscribe","session.events","device.pair.create","device.list","device.revoke"],"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
+                                initialized=true;
+                                let mut methods = vec!["event.subscribe","session.events","device.pair.create","device.list","device.revoke"];
+                                if server.runtime.is_some() {
+                                    methods.extend_from_slice(&[
+                                        "session.create","session.list","session.get","session.update",
+                                        "turn.send","turn.interrupt","permission.reply",
+                                        "tier.list","tier.set","features.get","features.set",
+                                        "provider.list","model.list",
+                                    ]);
+                                }
+                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
                     }
@@ -313,13 +323,13 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                         }
                         subscription=Some(sub);continue;
                     },Err(e)=>Err(e)}
-                }else{dispatch(&server,&device,&method,params)};
+                }else{dispatch(&server,&device,&method,params).await};
                 if !send(&mut socket,response(json!(id),result),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
             }
         }
     }
 }
-fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
     let known = RpcMethod::ALL
         .iter()
         .find(|m| m.as_str() == method)
@@ -395,6 +405,58 @@ fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Re
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )
         }
+        "session.create" => match &server.runtime {
+            Some(rt) => rt.session_create(device, params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.list" => match &server.runtime {
+            Some(rt) => rt.session_list(params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.get" => match &server.runtime {
+            Some(rt) => rt.session_get(params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.update" => match &server.runtime {
+            Some(rt) => rt.session_update(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "turn.send" => match &server.runtime {
+            Some(rt) => rt.turn_send(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "turn.interrupt" => match &server.runtime {
+            Some(rt) => rt.turn_interrupt(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "permission.reply" => match &server.runtime {
+            Some(rt) => rt.permission_reply(device, params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "tier.list" => match &server.runtime {
+            Some(rt) => rt.tier_list(),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "tier.set" => match &server.runtime {
+            Some(rt) => rt.tier_set(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "features.get" => match &server.runtime {
+            Some(rt) => rt.features_get(params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "features.set" => match &server.runtime {
+            Some(rt) => rt.features_set(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "provider.list" => match &server.runtime {
+            Some(rt) => Ok(rt.provider_list()),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "model.list" => match &server.runtime {
+            Some(rt) => Ok(rt.model_list(params)),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
         _ => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }

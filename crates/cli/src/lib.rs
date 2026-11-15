@@ -1,0 +1,3 @@
+//! harness-cli library exports for configuration and integration testing (W11).
+
+pub mod config;
