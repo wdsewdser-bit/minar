@@ -1,0 +1,14 @@
+data: {"id":"chatcmpl_01","choices":[{"index":0,"delta":{"role":"assistant","content":"Checking "},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_01","choices":[{"index":0,"delta":{"content":"files"},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_01","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call_oai_1","type":"function","function":{"name":"grep","arguments":"{\"pattern\":"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_01","choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"function":{"arguments":"\"fn main\"}"}}]},"finish_reason":null}]}
+
+data: {"id":"chatcmpl_01","choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}
+
+data: {"id":"chatcmpl_01","choices":[],"usage":{"prompt_tokens":1500,"completion_tokens":60,"prompt_tokens_details":{"cached_tokens":1000},"completion_tokens_details":{"reasoning_tokens":12}}}
+
+data: [DONE]
+

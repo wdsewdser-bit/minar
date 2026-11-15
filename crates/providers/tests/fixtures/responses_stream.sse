@@ -1,0 +1,36 @@
+event: response.created
+data: {"type":"response.created","response":{"id":"resp_01"}}
+
+event: response.in_progress
+data: {"type":"response.in_progress","response":{"id":"resp_01"}}
+
+event: response.reasoning_summary_text.delta
+data: {"type":"response.reasoning_summary_text.delta","delta":"Plan: inspect cargo config."}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"准备执行 "}
+
+event: response.output_text.delta
+data: {"type":"response.output_text.delta","delta":"🔍"}
+
+event: response.output_item.added
+data: {"type":"response.output_item.added","output_index":0,"item":{"id":"fc_01","type":"function_call","call_id":"call_resp_01","name":"read","arguments":""}}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_01","output_index":0,"delta":"{\"path\":\""}
+
+event: response.function_call_arguments.delta
+data: {"type":"response.function_call_arguments.delta","item_id":"fc_01","output_index":0,"delta":"Cargo.toml\"}"}
+
+event: response.function_call_arguments.done
+data: {"type":"response.function_call_arguments.done","item_id":"fc_01","output_index":0,"arguments":"{\"path\":\"Cargo.toml\"}"}
+
+event: response.output_item.done
+data: {"type":"response.output_item.done","output_index":0,"item":{"id":"fc_01","type":"function_call","call_id":"call_resp_01","name":"read","arguments":"{\"path\":\"Cargo.toml\"}"}}
+
+event: response.unknown_future_event
+data: {"type":"response.unknown_future_event","note":"safe to ignore"}
+
+event: response.completed
+data: {"type":"response.completed","response":{"id":"resp_01","usage":{"input_tokens":2500,"input_tokens_details":{"cached_tokens":2000},"output_tokens":120,"output_tokens_details":{"reasoning_tokens":45}}}}
+

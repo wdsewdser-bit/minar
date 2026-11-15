@@ -1,0 +1,684 @@
+//! SSE 字节流解析、429/529 指数退避重试与异步 HTTP 传输层（W07）。
+//! Byte-level SSE parser, 429/529 exponential backoff with retry-after, and async HTTP transport (W07).
+
+use std::collections::VecDeque;
+use std::pin::Pin;
+use std::sync::Arc;
+use std::task::{Context, Poll};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use bytes::Bytes;
+use futures_core::Stream;
+use harness_types::{ModelEvent, ProviderError};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use tokio_util::sync::CancellationToken;
+
+use crate::{BoxFuture, ModelStream};
+
+/// 单个解析后的 SSE 事件帧 / Single decoded SSE event frame.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SseEvent {
+    pub event: Option<String>,
+    pub data: String,
+    pub id: Option<String>,
+    pub retry_ms: Option<u64>,
+}
+
+/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行。
+/// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
+#[derive(Clone, Debug, Default)]
+struct SseFrameState {
+    event_type: Option<String>,
+    data_lines: Vec<String>,
+    last_event_id: Option<String>,
+    retry_ms: Option<u64>,
+}
+
+/// 字节级流式 SSE 解析器：正确拼接跨 chunk 的多字节 UTF-8 与分段 JSON 行。
+/// Byte-level streaming SSE parser: losslessly reassembles split multi-byte UTF-8 and chunked JSON.
+#[derive(Clone, Debug, Default)]
+pub struct SseParser {
+    byte_buf: Vec<u8>,
+    bom_checked: bool,
+    state: SseFrameState,
+}
+
+impl SseParser {
+    /// 创建新的 SSE 解析器 / Create a new SSE parser.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// 是否仍有未闭合的事件或未换行字节 / Whether unclosed event data or partial line bytes remain.
+    pub fn has_pending_data(&self) -> bool {
+        !self.byte_buf.is_empty()
+            || !self.state.data_lines.is_empty()
+            || self.state.event_type.is_some()
+    }
+
+    /// 喂入一段原始字节切片，返回所有已完整闭合的 SSE 事件。
+    /// Push a raw byte chunk and return all completely terminated SSE events.
+    pub fn push_bytes(&mut self, chunk: &[u8]) -> Result<Vec<SseEvent>, ProviderError> {
+        if !chunk.is_empty() {
+            self.byte_buf.extend_from_slice(chunk);
+        }
+
+        // 仅在流开头检查一次 UTF-8 BOM（0xEF 0xBB 0xBF），允许 BOM 本身跨 chunk。
+        // Strip a single leading UTF-8 BOM at stream start, even if split across chunks.
+        if !self.bom_checked {
+            const BOM: [u8; 3] = [0xEF, 0xBB, 0xBF];
+            if self.byte_buf.len() >= 3 {
+                if self.byte_buf.starts_with(&BOM) {
+                    self.byte_buf.drain(..3);
+                }
+                self.bom_checked = true;
+            } else if !self.byte_buf.is_empty() && !BOM.starts_with(&self.byte_buf) {
+                self.bom_checked = true;
+            } else {
+                return Ok(Vec::new());
+            }
+        }
+
+        let mut out = Vec::new();
+        let mut cursor = 0usize;
+
+        while let Some(rel_nl) = self.byte_buf[cursor..].iter().position(|&b| b == b'\n') {
+            let line_end = cursor + rel_nl;
+            let mut line_bytes = &self.byte_buf[cursor..line_end];
+            if line_bytes.last() == Some(&b'\r') {
+                line_bytes = &line_bytes[..line_bytes.len() - 1];
+            }
+            // 因为 '\n' (0x0A) 绝不会出现在多字节 UTF-8 序列中，到达换行符时多字节字符已完整。
+            // Since '\n' (0x0A) never appears inside multi-byte UTF-8, any split character is complete by '\n'.
+            let line = std::str::from_utf8(line_bytes).map_err(|err| ProviderError::Protocol {
+                message: format!("invalid UTF-8 sequence in SSE stream: {err}"),
+            })?;
+            if let Some(ev) = self.state.process_line(line) {
+                out.push(ev);
+            }
+            cursor = line_end + 1;
+        }
+
+        if cursor > 0 {
+            self.byte_buf.drain(..cursor);
+        }
+
+        Ok(out)
+    }
+
+    /// 到达流 EOF 时收尾：未闭合的事件（缺少空行终止符或半行字节）安全丢弃且不崩溃。
+    /// Finalize at stream EOF: unclosed trailing events or partial lines are safely discarded without panicking.
+    pub fn finish(&mut self) -> Result<Vec<SseEvent>, ProviderError> {
+        // 按 WHATWG SSE 规范，未以空行结束的事件不触发派发；清理残留缓冲以确保幂等与安全。
+        // Per WHATWG SSE, events without a terminating blank line are not dispatched.
+        self.byte_buf.clear();
+        self.state.data_lines.clear();
+        self.state.event_type = None;
+        Ok(Vec::new())
+    }
+}
+
+impl SseFrameState {
+    fn process_line(&mut self, line: &str) -> Option<SseEvent> {
+        if line.is_empty() {
+            return self.dispatch_event();
+        }
+        if line.starts_with(':') {
+            return None;
+        }
+        let (field, value) = match line.split_once(':') {
+            Some((f, v)) => (f, v.strip_prefix(' ').unwrap_or(v)),
+            None => (line, ""),
+        };
+        match field {
+            "event" => {
+                self.event_type = Some(value.to_owned());
+            }
+            "data" => {
+                self.data_lines.push(value.to_owned());
+            }
+            "id" => {
+                if !value.contains('\0') {
+                    self.last_event_id = Some(value.to_owned());
+                }
+            }
+            "retry" => {
+                if !value.is_empty() && value.bytes().all(|b| b.is_ascii_digit()) {
+                    if let Ok(ms) = value.parse::<u64>() {
+                        self.retry_ms = Some(ms);
+                    }
+                }
+            }
+            _ => {
+                // 未知字段按 SSE 规范静默忽略 / Ignore unknown SSE fields per spec.
+            }
+        }
+        None
+    }
+
+    fn dispatch_event(&mut self) -> Option<SseEvent> {
+        let event = self.event_type.take();
+        if self.data_lines.is_empty() {
+            return None;
+        }
+        let data = self.data_lines.join("\n");
+        self.data_lines.clear();
+        Some(SseEvent {
+            event,
+            data,
+            id: self.last_event_id.clone(),
+            retry_ms: self.retry_ms,
+        })
+    }
+}
+
+/// 429 / 529 / 5xx 指数退避重试策略 / Exponential backoff retry policy for 429 / 529 / 5xx.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct RetryPolicy {
+    pub max_retries: u32,
+    pub initial_backoff_ms: u64,
+    pub max_backoff_ms: u64,
+    pub multiplier: f64,
+}
+
+impl Default for RetryPolicy {
+    fn default() -> Self {
+        Self {
+            max_retries: 4,
+            initial_backoff_ms: 500,
+            max_backoff_ms: 30_000,
+            multiplier: 2.0,
+        }
+    }
+}
+
+impl RetryPolicy {
+    /// 计算第 `attempt` 次重试（从 0 开始）的退避等待时长；若服务端给出 `retry_after_ms` 则严格尊重。
+    /// Compute delay for zero-based retry `attempt`, strictly respecting `retry_after_ms` when present.
+    pub fn delay_for_attempt(&self, attempt: u32, retry_after_ms: Option<u64>) -> Duration {
+        let exp_f = (self.initial_backoff_ms as f64)
+            * self.multiplier.max(1.0).powi(attempt.min(30) as i32);
+        let exp_ms = if exp_f.is_finite() {
+            (exp_f as u64).min(self.max_backoff_ms.max(self.initial_backoff_ms))
+        } else {
+            self.max_backoff_ms
+        };
+        let final_ms = match retry_after_ms {
+            Some(ra) => ra.max(exp_ms),
+            None => exp_ms,
+        };
+        Duration::from_millis(final_ms)
+    }
+}
+
+/// 解析 `retry-after-ms` 或 `retry-after`（整数/小数秒或 IMF-fixdate HTTP 日期）为毫秒。
+/// Parse `retry-after-ms` or `retry-after` (numeric seconds or IMF-fixdate HTTP date) into milliseconds.
+pub fn parse_retry_after_ms(
+    retry_after: Option<&str>,
+    retry_after_ms_header: Option<&str>,
+    now: SystemTime,
+) -> Option<u64> {
+    if let Some(raw_ms) = retry_after_ms_header.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Ok(ms) = raw_ms.parse::<f64>() {
+            if ms.is_finite() && ms >= 0.0 {
+                return Some(ms.ceil() as u64);
+            }
+        }
+    }
+
+    let raw = retry_after.map(str::trim).filter(|s| !s.is_empty())?;
+    if let Ok(secs) = raw.parse::<f64>() {
+        if secs.is_finite() && secs >= 0.0 {
+            return Some((secs * 1000.0).ceil() as u64);
+        }
+    }
+
+    if let Some(target_unix_secs) = parse_imf_fixdate_unix_secs(raw) {
+        let now_secs = now
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs() as i64)
+            .unwrap_or(0);
+        let delta = (target_unix_secs - now_secs).max(0) as u64;
+        return Some(delta.saturating_mul(1000));
+    }
+
+    None
+}
+
+/// 解析 IMF-fixdate（例如 `"Sun, 15 Nov 2026 17:45:00 GMT"`）为 Unix 秒。
+/// Parse an IMF-fixdate HTTP date string into Unix seconds (UTC).
+fn parse_imf_fixdate_unix_secs(raw: &str) -> Option<i64> {
+    let (_, rest) = raw.split_once(',')?;
+    let parts: Vec<&str> = rest.split_whitespace().collect();
+    if parts.len() != 5 || !parts[4].eq_ignore_ascii_case("GMT") {
+        return None;
+    }
+    let day: i64 = parts[0].parse().ok()?;
+    let month: i64 = match parts[1] {
+        "Jan" => 1,
+        "Feb" => 2,
+        "Mar" => 3,
+        "Apr" => 4,
+        "May" => 5,
+        "Jun" => 6,
+        "Jul" => 7,
+        "Aug" => 8,
+        "Sep" => 9,
+        "Oct" => 10,
+        "Nov" => 11,
+        "Dec" => 12,
+        _ => return None,
+    };
+    let year: i64 = parts[2].parse().ok()?;
+    let hms: Vec<&str> = parts[3].split(':').collect();
+    if hms.len() != 3 {
+        return None;
+    }
+    let hour: i64 = hms[0].parse().ok()?;
+    let min: i64 = hms[1].parse().ok()?;
+    let sec: i64 = hms[2].parse().ok()?;
+    if !(1..=31).contains(&day) || hour > 23 || min > 59 || sec > 59 {
+        return None;
+    }
+    let days = days_from_civil(year, month, day);
+    Some(days * 86_400 + hour * 3_600 + min * 60 + sec)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - i64::from(m <= 2);
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+/// 原始字节块流类型别名 / Boxed stream of raw HTTP response byte chunks.
+pub type ByteChunkStream = Pin<Box<dyn Stream<Item = Result<Bytes, ProviderError>> + Send + 'static>>;
+
+/// 发往原生 API 端点的 HTTP POST 请求描述 / HTTP POST SSE request specification.
+#[derive(Clone, Debug)]
+pub struct HttpRequestSpec {
+    pub url: String,
+    pub headers: Vec<(String, String)>,
+    pub body: Value,
+}
+
+/// 成功的 SSE HTTP 响应 / Successful SSE HTTP response wrapping a byte stream.
+pub struct HttpSseResponse {
+    pub status: u16,
+    pub stream: ByteChunkStream,
+}
+
+/// HTTP 状态码失败描述 / HTTP non-2xx failure payload.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct HttpStatusFailure {
+    pub status: u16,
+    pub retry_after_ms: Option<u64>,
+    pub body: String,
+}
+
+/// 将 HTTP 非 2xx 状态码映射为 `(ProviderError, retryable, retry_after_ms)`。
+/// Classify a non-2xx HTTP status into `(ProviderError, retryable, retry_after_ms)`.
+pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool, Option<u64>) {
+    let summary = truncate_error_body(&failure.body, 400);
+    match failure.status {
+        401 | 403 => (
+            ProviderError::AuthRequired {
+                message: format!("HTTP {}: {summary}", failure.status),
+            },
+            false,
+            None,
+        ),
+        429 => (
+            ProviderError::RateLimited {
+                message: format!("HTTP 429 rate limited: {summary}"),
+                retry_after_ms: failure.retry_after_ms,
+            },
+            true,
+            failure.retry_after_ms,
+        ),
+        529 => (
+            ProviderError::Transport {
+                message: format!("HTTP 529 overloaded: {summary}"),
+                retryable: true,
+            },
+            true,
+            failure.retry_after_ms,
+        ),
+        500 | 502 | 503 | 504 => (
+            ProviderError::Transport {
+                message: format!("HTTP {} upstream error: {summary}", failure.status),
+                retryable: true,
+            },
+            true,
+            failure.retry_after_ms,
+        ),
+        status if status >= 500 => (
+            ProviderError::Transport {
+                message: format!("HTTP {status} server error: {summary}"),
+                retryable: true,
+            },
+            true,
+            failure.retry_after_ms,
+        ),
+        status => (
+            ProviderError::Protocol {
+                message: format!("HTTP {status} client error: {summary}"),
+            },
+            false,
+            None,
+        ),
+    }
+}
+
+fn truncate_error_body(body: &str, max_chars: usize) -> String {
+    let trimmed = body.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars).collect();
+        format!("{prefix}...")
+    }
+}
+
+/// 可替换的异步 HTTP 传输抽象（默认实现为 `ReqwestTransport`，测试可注入本地 Mock）。
+/// Pluggable async HTTP transport abstraction (defaults to `ReqwestTransport`, mockable in tests).
+pub trait HttpTransport: Send + Sync + 'static {
+    fn post_sse(
+        &self,
+        req: HttpRequestSpec,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>>;
+}
+
+/// 传输层单次尝试结果错误 / Single-attempt error returned by `HttpTransport`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum HttpTransportError {
+    Status(HttpStatusFailure),
+    Transport { message: String, retryable: bool },
+    Cancelled,
+}
+
+impl HttpTransportError {
+    fn into_retry_parts(self) -> (ProviderError, bool, Option<u64>) {
+        match self {
+            Self::Status(failure) => classify_http_failure(failure),
+            Self::Transport { message, retryable } => (
+                ProviderError::Transport { message, retryable },
+                retryable,
+                None,
+            ),
+            Self::Cancelled => (ProviderError::Cancelled, false, None),
+        }
+    }
+}
+
+/// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现。
+/// Default production HTTP SSE transport backed by `reqwest` (`rustls-tls`).
+#[derive(Clone, Debug)]
+pub struct ReqwestTransport {
+    client: reqwest::Client,
+}
+
+impl Default for ReqwestTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ReqwestTransport {
+    /// 使用 `rustls` 客户端构建传输实例 / Construct a `ReqwestTransport` using `rustls`.
+    pub fn new() -> Self {
+        let client = reqwest::Client::builder()
+            .build()
+            .expect("reqwest rustls client builder should succeed");
+        Self { client }
+    }
+
+    /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
+    pub fn with_client(client: reqwest::Client) -> Self {
+        Self { client }
+    }
+}
+
+impl HttpTransport for ReqwestTransport {
+    fn post_sse(
+        &self,
+        req: HttpRequestSpec,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
+        let client = self.client.clone();
+        Box::pin(async move {
+            if cancel.is_cancelled() {
+                return Err(HttpTransportError::Cancelled);
+            }
+
+            let body_bytes = serde_json::to_vec(&req.body).map_err(|err| {
+                HttpTransportError::Transport {
+                    message: format!("failed to serialize request JSON: {err}"),
+                    retryable: false,
+                }
+            })?;
+            let mut builder = client.post(&req.url).body(body_bytes);
+            for (k, v) in &req.headers {
+                builder = builder.header(k.as_str(), v.as_str());
+            }
+
+            let send_fut = builder.send();
+            let resp = tokio::select! {
+                _ = cancel.cancelled() => return Err(HttpTransportError::Cancelled),
+                res = send_fut => res.map_err(|err| HttpTransportError::Transport {
+                    message: err.to_string(),
+                    retryable: err.is_timeout() || err.is_connect() || err.is_request(),
+                })?,
+            };
+
+            let status = resp.status().as_u16();
+            if !resp.status().is_success() {
+                let retry_after = resp
+                    .headers()
+                    .get("retry-after")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let retry_after_ms_hdr = resp
+                    .headers()
+                    .get("retry-after-ms")
+                    .and_then(|v| v.to_str().ok())
+                    .map(str::to_owned);
+                let retry_after_ms = parse_retry_after_ms(
+                    retry_after.as_deref(),
+                    retry_after_ms_hdr.as_deref(),
+                    SystemTime::now(),
+                );
+                let body = resp.text().await.unwrap_or_default();
+                return Err(HttpTransportError::Status(HttpStatusFailure {
+                    status,
+                    retry_after_ms,
+                    body,
+                }));
+            }
+
+            let byte_stream = ByteStreamAdapter {
+                inner: Box::pin(resp.bytes_stream()),
+            };
+            Ok(HttpSseResponse {
+                status,
+                stream: Box::pin(byte_stream),
+            })
+        })
+    }
+}
+
+struct ByteStreamAdapter<S> {
+    inner: Pin<Box<S>>,
+}
+
+impl<S> Stream for ByteStreamAdapter<S>
+where
+    S: Stream<Item = Result<Bytes, reqwest::Error>> + Send + 'static,
+{
+    type Item = Result<Bytes, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        match self.inner.as_mut().poll_next(cx) {
+            Poll::Pending => Poll::Pending,
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Ready(Some(Ok(bytes))) => Poll::Ready(Some(Ok(bytes))),
+            Poll::Ready(Some(Err(err))) => Poll::Ready(Some(Err(ProviderError::Transport {
+                message: err.to_string(),
+                retryable: err.is_timeout() || err.is_body() || err.is_decode(),
+            }))),
+        }
+    }
+}
+
+/// 带 429/529 指数退避重试的 SSE 请求执行器（支持取消）。
+/// Execute an SSE POST request with 429/529 exponential backoff retry and cancellation support.
+pub async fn post_sse_with_retry(
+    transport: &Arc<dyn HttpTransport>,
+    req: HttpRequestSpec,
+    policy: &RetryPolicy,
+    cancel: CancellationToken,
+) -> Result<HttpSseResponse, ProviderError> {
+    let mut attempt: u32 = 0;
+    loop {
+        if cancel.is_cancelled() {
+            return Err(ProviderError::Cancelled);
+        }
+        match transport.post_sse(req.clone(), cancel.clone()).await {
+            Ok(resp) => return Ok(resp),
+            Err(err) => {
+                let (mapped, retryable, retry_after_ms) = err.into_retry_parts();
+                if !retryable || attempt >= policy.max_retries {
+                    return Err(mapped);
+                }
+                let delay = policy.delay_for_attempt(attempt, retry_after_ms);
+                attempt += 1;
+                tokio::select! {
+                    _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
+                    _ = tokio::time::sleep(delay) => {}
+                }
+            }
+        }
+    }
+}
+
+/// 将单个 SSE 事件解码为零个或多个 `ModelEvent` 的状态机接口。
+/// Stateful decoder trait converting parsed `SseEvent` frames into `ModelEvent` items.
+pub trait SseEventDecoder: Send + 'static {
+    fn on_sse_event(&mut self, event: SseEvent) -> Result<Vec<ModelEvent>, ProviderError>;
+
+    /// 流正常 EOF 时刷新残留缓冲（例如未带 `[DONE]` 结束的 tool_calls）。
+    /// Flush any buffered trailing events on clean EOF.
+    fn on_eof(&mut self) -> Result<Vec<ModelEvent>, ProviderError> {
+        Ok(Vec::new())
+    }
+}
+
+/// 将原始字节流与特定供应商 `SseEventDecoder` 组合为标准 `ModelStream`。
+/// Combine a raw byte chunk stream and provider `SseEventDecoder` into a `ModelStream`.
+pub fn sse_bytes_to_model_stream<D: SseEventDecoder + Unpin>(
+    chunks: ByteChunkStream,
+    decoder: D,
+    cancel: CancellationToken,
+) -> ModelStream {
+    Box::pin(SseModelStream {
+        chunks,
+        parser: SseParser::new(),
+        decoder,
+        cancel,
+        pending: VecDeque::new(),
+        finished: false,
+    })
+}
+
+struct SseModelStream<D> {
+    chunks: ByteChunkStream,
+    parser: SseParser,
+    decoder: D,
+    cancel: CancellationToken,
+    pending: VecDeque<Result<ModelEvent, ProviderError>>,
+    finished: bool,
+}
+
+impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
+    type Item = Result<ModelEvent, ProviderError>;
+
+    fn poll_next(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let this = self.get_mut();
+
+        loop {
+            if let Some(item) = this.pending.pop_front() {
+                if item.is_err() {
+                    this.finished = true;
+                }
+                return Poll::Ready(Some(item));
+            }
+
+            if this.finished {
+                return Poll::Ready(None);
+            }
+
+            if this.cancel.is_cancelled() {
+                this.finished = true;
+                return Poll::Ready(Some(Err(ProviderError::Cancelled)));
+            }
+
+            match this.chunks.as_mut().poll_next(cx) {
+                Poll::Pending => return Poll::Pending,
+                Poll::Ready(None) => {
+                    this.finished = true;
+                    match this.parser.finish() {
+                        Ok(events) => {
+                            for ev in events {
+                                match this.decoder.on_sse_event(ev) {
+                                    Ok(items) => {
+                                        this.pending.extend(items.into_iter().map(Ok));
+                                    }
+                                    Err(err) => {
+                                        this.pending.push_back(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                            if !this.pending.iter().any(|r| r.is_err()) {
+                                match this.decoder.on_eof() {
+                                    Ok(items) => this.pending.extend(items.into_iter().map(Ok)),
+                                    Err(err) => this.pending.push_back(Err(err)),
+                                }
+                            }
+                        }
+                        Err(err) => this.pending.push_back(Err(err)),
+                    }
+                    if this.pending.is_empty() {
+                        return Poll::Ready(None);
+                    }
+                }
+                Poll::Ready(Some(Err(err))) => {
+                    this.finished = true;
+                    return Poll::Ready(Some(Err(err)));
+                }
+                Poll::Ready(Some(Ok(bytes))) => {
+                    match this.parser.push_bytes(&bytes) {
+                        Ok(events) => {
+                            for ev in events {
+                                match this.decoder.on_sse_event(ev) {
+                                    Ok(items) => this.pending.extend(items.into_iter().map(Ok)),
+                                    Err(err) => {
+                                        this.pending.push_back(Err(err));
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            this.pending.push_back(Err(err));
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

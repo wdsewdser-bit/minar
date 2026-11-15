@@ -1,0 +1,11 @@
+: sse comment line
+unknown_field: ignored
+
+event: future_unknown_event
+data: {"type":"future_unknown_event","payload":[1,2,3]}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"已完整事件"}}
+
+event: content_block_delta
+data: {"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"未闭合尾部
