@@ -37,6 +37,8 @@ pub struct HarnessFeatures {
     pub enable_rationale: bool,
     /// 微事务检查点闪回折叠 / Checkpoint-based Rewind-Squash compaction.
     pub enable_rewind_squash: bool,
+    /// Idle 边界尾部剥离同会话转写中的思考块（仅支持该能力的桥接生效）/ Tail-strip assistant thinking in transcript at Idle boundary.
+    pub enable_thinking_tail_strip: bool,
     /// 批次级双层静默语法预检 / Batch two-tier silent preflight gate.
     pub enable_silent_preflight: bool,
     /// 15k 抽骨换窗与三级章节塔 / 15k skeletal handoff and 3-level chapter tower.
@@ -58,6 +60,7 @@ impl HarnessFeatures {
             enable_prefetch: true,
             enable_rationale: true,
             enable_rewind_squash: true,
+            enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
             enable_inline_notes: true,
@@ -73,6 +76,7 @@ impl HarnessFeatures {
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: true,
+            enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
             enable_inline_notes: true,
@@ -88,6 +92,7 @@ impl HarnessFeatures {
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: false,
+            enable_thinking_tail_strip: false,
             enable_silent_preflight: false,
             enable_skeletal_handoff: false,
             enable_inline_notes: false,
@@ -130,6 +135,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_rewind_squash {
             self.enable_rewind_squash = v;
         }
+        if let Some(v) = patch.enable_thinking_tail_strip {
+            self.enable_thinking_tail_strip = v;
+        }
         if let Some(v) = patch.enable_silent_preflight {
             self.enable_silent_preflight = v;
         }
@@ -166,6 +174,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_rationale: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_rewind_squash: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_thinking_tail_strip: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_silent_preflight: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -140,6 +140,16 @@ fn features_presets_and_individual_toggles_roundtrip() {
     assert_ne!(balanced, vanilla);
     assert_ne!(ultra, vanilla);
 
+    assert_eq!(ultra.enable_thinking_tail_strip, ultra.enable_rewind_squash);
+    assert_eq!(
+        balanced.enable_thinking_tail_strip,
+        balanced.enable_rewind_squash
+    );
+    assert_eq!(
+        vanilla.enable_thinking_tail_strip,
+        vanilla.enable_rewind_squash
+    );
+
     assert_eq!(
         serde_json::to_value(&ultra).unwrap(),
         presets_fixture["ultra_saver"]
@@ -172,8 +182,8 @@ fn features_presets_and_individual_toggles_roundtrip() {
         Some(FeaturePreset::VanillaClassic)
     );
 
-    // 独立切换 9 个开关并校验往返与 preset 失配
-    // Independently toggle all 9 feature switches and verify JSON roundtrip.
+    // 独立切换 10 个开关并校验往返与 preset 失配
+    // Independently toggle all 10 feature switches and verify JSON roundtrip.
     let mut toggles: Vec<HarnessFeatures> = Vec::new();
     let mut f = ultra.clone();
     f.enable_prefetch = !f.enable_prefetch;
@@ -185,6 +195,10 @@ fn features_presets_and_individual_toggles_roundtrip() {
 
     let mut f = ultra.clone();
     f.enable_rewind_squash = !f.enable_rewind_squash;
+    toggles.push(f);
+
+    let mut f = ultra.clone();
+    f.enable_thinking_tail_strip = !f.enable_thinking_tail_strip;
     toggles.push(f);
 
     let mut f = ultra.clone();
@@ -230,10 +244,12 @@ fn features_presets_and_individual_toggles_roundtrip() {
     let mut patched = HarnessFeatures::vanilla_classic();
     patched.apply_patch(&HarnessFeaturesPatch {
         enable_rewind_squash: Some(true),
+        enable_thinking_tail_strip: Some(true),
         tool_surface_mode: Some(ToolSurfaceMode::Compact2),
         ..Default::default()
     });
     assert!(patched.enable_rewind_squash);
+    assert!(patched.enable_thinking_tail_strip);
     assert!(!patched.enable_prefetch);
     assert_eq!(patched.tool_surface_mode, ToolSurfaceMode::Compact2);
 }
@@ -578,12 +594,14 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 3.2 backend 纯数据类型
     let caps = RequestCapabilities::default();
     assert!(!caps.lossless_thinking_switch);
+    assert!(!caps.can_tail_strip_thinking);
     assert_eq!(caps.squash_strategy, SquashStrategy::NativeArrayRewind);
     assert_eq!(roundtrip(&caps), caps);
 
     let claude_caps = RequestCapabilities::claude_subscription();
     assert_eq!(claude_caps.cache_ttl_secs, 3600);
     assert!(!claude_caps.can_strip_thinking_in_window);
+    assert!(claude_caps.can_tail_strip_thinking);
     assert!(claude_caps.rewind_available);
     assert!(!claude_caps.lossless_thinking_switch);
     assert!(claude_caps.thinking_counts_in_later_input);
@@ -594,6 +612,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
 
     let agy_caps = RequestCapabilities::agy_cli();
     assert!(!agy_caps.can_strip_thinking_in_window);
+    assert!(!agy_caps.can_tail_strip_thinking);
     assert!(!agy_caps.rewind_available);
     assert!(!agy_caps.reports_cache_write);
     assert!(agy_caps.thinking_counts_in_later_input);
@@ -606,6 +625,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
 
     let native_caps = RequestCapabilities::native_api(300);
     assert!(native_caps.can_strip_thinking_in_window);
+    assert!(!native_caps.can_tail_strip_thinking);
     assert!(native_caps.rewind_available);
     assert!(native_caps.reports_cache_write);
     assert!(!native_caps.thinking_counts_in_later_input);

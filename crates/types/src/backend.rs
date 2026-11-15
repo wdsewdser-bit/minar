@@ -53,6 +53,8 @@ pub struct RequestCapabilities {
     pub squash_strategy: SquashStrategy,
     /// 窗口内是否支持回合后剥离历史 thinking（桥接 false，原生 API true）/ Whether historical thinking can be stripped in-window.
     pub can_strip_thinking_in_window: bool,
+    /// 空闲边界是否支持尾部剥离同会话转写中的思考块（claude-bridge 为 true，agy-bridge 与原生 API 为 false）/ Whether Idle-boundary transcript tail-stripping of thinking is supported.
+    pub can_tail_strip_thinking: bool,
     /// 闪回能力在运行时是否可用（桥接启动自检结果；失败时退化为仅换窗瘦身并告警）/ Runtime self-check result for rewind availability.
     pub rewind_available: bool,
     /// 缓存有效期（秒）：Claude 订阅 3600；原生 API 取各供应商默认（Anthropic 300 等）/ Per-channel cache TTL in seconds.
@@ -75,6 +77,7 @@ impl Default for RequestCapabilities {
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::NativeArrayRewind,
             can_strip_thinking_in_window: false,
+            can_tail_strip_thinking: false,
             rewind_available: false,
             cache_ttl_secs: 300,
             thinking_text_available: ThinkingTextAvailability::Never,
@@ -95,6 +98,7 @@ impl RequestCapabilities {
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::ResumeSessionAt,
             can_strip_thinking_in_window: false,
+            can_tail_strip_thinking: true,
             rewind_available: true,
             cache_ttl_secs: 3600,
             thinking_text_available: ThinkingTextAvailability::Never,
@@ -113,6 +117,7 @@ impl RequestCapabilities {
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::MicroWindowRebuild,
             can_strip_thinking_in_window: false,
+            can_tail_strip_thinking: false,
             rewind_available: false,
             cache_ttl_secs: 300,
             thinking_text_available: ThinkingTextAvailability::BestEffort,
@@ -131,6 +136,7 @@ impl RequestCapabilities {
             lossless_thinking_switch: false,
             squash_strategy: SquashStrategy::NativeArrayRewind,
             can_strip_thinking_in_window: true,
+            can_tail_strip_thinking: false,
             rewind_available: true,
             cache_ttl_secs,
             thinking_text_available: ThinkingTextAvailability::Always,
