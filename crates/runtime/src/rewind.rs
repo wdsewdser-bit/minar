@@ -2729,12 +2729,14 @@ pub fn query_tx_writes_and_preflight(
                             ..
                         } = ev
                         {
-                            preflight_status = if !tier1_syntax_passed
+                            preflight_status = if (!tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed)
                                 || tier2_compile_status == PreflightCompileStatus::Failed
                             {
                                 PreflightGateStatus::Failed {
                                     diagnostics: Vec::new(),
                                 }
+                            } else if tier2_compile_status == PreflightCompileStatus::Skipped {
+                                PreflightGateStatus::SkippedTimeout
                             } else {
                                 PreflightGateStatus::Passed
                             };
@@ -3324,7 +3326,7 @@ pub fn reconstruct_session_context_up_to(
                 tier2_compile_status,
                 ..
             } => {
-                pending_preflight_status = Some(if !tier1_syntax_passed {
+                pending_preflight_status = Some(if !tier1_syntax_passed && tier2_compile_status == PreflightCompileStatus::Passed {
                     PreflightCompileStatus::Failed
                 } else {
                     tier2_compile_status

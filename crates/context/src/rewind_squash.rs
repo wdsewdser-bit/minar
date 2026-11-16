@@ -550,12 +550,12 @@ fn format_system_squash_summary(
     lines.push(format!("- 思考结晶 (Rationale): {}", rationale_text));
 
     let preflight_tag = if preflight_skipped_timeout {
-        "preflight_status = skipped (预检超时已跳过)"
+        "preflight_status = skipped (不支持、未配置或超时；未完成校验)"
     } else {
         match input.preflight_status {
             PreflightGateStatus::Passed => "预检通过",
             PreflightGateStatus::NotRun => "未运行预检",
-            PreflightGateStatus::SkippedTimeout => "preflight_status = skipped (预检超时已跳过)",
+            PreflightGateStatus::SkippedTimeout => "preflight_status = skipped (不支持、未配置或超时；未完成校验)",
             PreflightGateStatus::Failed { .. } => "预检失败",
         }
     };
