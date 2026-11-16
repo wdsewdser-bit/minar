@@ -3169,9 +3169,19 @@ fn decode_message_from_blob(
     })
 }
 
+// 提醒去重和待发提示只属于当前窗口，包括规格缺失的降级路径。
+// Advice deduplication and pending prompts belong only to the current epoch, even without a spec.
+fn apply_epoch_into_tower_state(epoch_id: EpochId, tower_state: &mut TowerStateSnapshot) {
+    if tower_state.epoch_id != epoch_id {
+        tower_state.handoff_advice_level = 0;
+        tower_state.handoff_advice_prompt = None;
+    }
+    tower_state.epoch_id = epoch_id;
+}
+
 fn apply_spec_into_tower_state(spec: ContextSpecPayload, tower_state: &mut TowerStateSnapshot) -> Vec<Message> {
+    apply_epoch_into_tower_state(spec.epoch_id, tower_state);
     tower_state.epoch_no = spec.epoch_no;
-    tower_state.epoch_id = spec.epoch_id;
     tower_state.sealed_layer3_text = spec.sealed_layer3_text;
     tower_state.core_ledger_summary = spec.core_ledger_summary;
     tower_state.pinned_items = spec.pinned_items;
@@ -3414,10 +3424,10 @@ pub fn reconstruct_session_context_up_to(
                             pending_preflight_status = None;
                         }
                     } else {
-                        tower_state.epoch_id = epoch_id;
+                        apply_epoch_into_tower_state(epoch_id, &mut tower_state);
                     }
                 } else {
-                    tower_state.epoch_id = epoch_id;
+                    apply_epoch_into_tower_state(epoch_id, &mut tower_state);
                 }
             }
             PersistentEvent::CheckpointSealed {

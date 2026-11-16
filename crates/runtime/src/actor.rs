@@ -1859,7 +1859,7 @@ where
             }
         }
 
-        let (mut system_layers, req_messages, tools_schema) =
+        let (system_layers, mut req_messages, tools_schema) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 let mut combined_window = self.window_messages.clone();
                 combined_window.extend(turn.messages.clone());
@@ -1888,8 +1888,20 @@ where
                 )
             };
 
-        if let Some(prompt)=self.tower_engine.as_mut().and_then(|e|e.state_mut().handoff_advice_prompt.take()) {
-            system_layers.push(prompt);
+        // 一次性建议只进入当前请求的末尾，不改系统前缀或持久历史。
+        // One-shot advice lives only at the request tail, never in the system prefix or durable history.
+        if let Some(prompt) = self.tower_engine.as_mut().and_then(|e| e.state_mut().handoff_advice_prompt.take()) {
+            if let Some(message) = req_messages.last_mut().filter(|m| m.role == Role::User) {
+                // 沿用当前用户边界，避免改变 Anthropic 的缓存断点及历史思考裁剪。
+                // Reuse the current user boundary to preserve Anthropic cache breakpoints and thinking retention.
+                message.blocks.push(Block::Text { text: prompt });
+            } else {
+                req_messages.push(self.make_message(
+                    Role::User,
+                    vec![Block::Text { text: prompt }],
+                    Provenance::CoreSynthetic,
+                ));
+            }
         }
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
