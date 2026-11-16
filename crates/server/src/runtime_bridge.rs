@@ -2263,7 +2263,7 @@ impl RuntimeService {
                 if !done {
                     let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('provider',primary_provider_id,'model',primary_model_id)),'[]') FROM tier_binding WHERE tier='low'",[],|r|r.get(0))?;
                     tx.execute("INSERT INTO meta VALUES ('w16d_workbuddy_low_v18',?1)",[backup])?;
-                    tx.execute("UPDATE tier_binding SET primary_provider_id='workbuddy',primary_model_id='deepseek-v4.1-flash',default_thinking='off',fallback_provider_id=NULL,fallback_model_id=NULL,fallback_thinking=NULL WHERE tier='low' AND primary_provider_id='command' AND primary_model_id='deepseek/deepseek-v4.1-flash'",[])?;
+                    tx.execute("UPDATE tier_binding SET primary_provider_id='workbuddy',primary_model_id='deepseek-v4.1-flash',default_thinking='off',fallback_provider_id=NULL,fallback_model_id=NULL,fallback_thinking=NULL WHERE scope='machine' AND owner_id='default' AND tier='low' AND primary_provider_id='command' AND primary_model_id='deepseek/deepseek-v4.1-flash' AND default_thinking='off' AND fallback_provider_id IS NULL AND fallback_model_id IS NULL AND fallback_thinking IS NULL",[])?;
                 }
                 Ok(())
             })?;
@@ -4528,6 +4528,8 @@ mod thinking_tests;
 mod revert_target_tests;
 #[cfg(test)]
 mod policy_tests;
+#[cfg(test)]
+mod workbuddy_migration_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

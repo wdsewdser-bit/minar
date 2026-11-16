@@ -179,7 +179,7 @@ impl AppConfig {
                 providers.push(defaults["providers"].as_array().unwrap().iter().find(|p|p["id"]=="workbuddy").unwrap().clone());
             }
             let low=&value["tiers"]["low"]["primary"];
-            if low["provider_id"]=="command" && low["model_id"]=="deepseek/deepseek-v4.1-flash" {
+            if low==&serde_json::json!({"provider_id":"command","model_id":"deepseek/deepseek-v4.1-flash","default_thinking":"off"}) && value["tiers"]["low"]["fallback"].is_null() {
                 value["tiers"]["low"]=defaults["tiers"]["low"].clone();
             }
             value["schema_version"]=serde_json::json!(18);
@@ -446,5 +446,14 @@ mod tests {
             resolve_lan_addresses(&enabled, false, &[]).unwrap(),
             vec![Ipv4Addr::new(10, 0, 0, 5)]
         );
+    }
+
+    #[test]
+    fn workbuddy_migration_preserves_custom_thinking_and_fallback() {
+        for (thinking,fallback,expected) in [("off",false,"workbuddy"),("high",false,"command"),("off",true,"command")] {
+            let dir=tempfile::tempdir().unwrap();let path=dir.path().join("config.json");let mut value=serde_json::to_value(AppConfig::default()).unwrap();
+            value["schema_version"]=serde_json::json!(17);value["tiers"]["low"]=serde_json::json!({"primary":{"provider_id":"command","model_id":"deepseek/deepseek-v4.1-flash","default_thinking":thinking},"fallback":if fallback {serde_json::json!({"provider_id":"custom","model_id":"custom-model","default_thinking":"high"})}else{serde_json::Value::Null}});
+            std::fs::write(&path,value.to_string()).unwrap();let loaded=AppConfig::load(Some(&path),dir.path()).unwrap();assert_eq!(loaded.tiers.low.primary.provider_id,expected);assert_eq!(loaded.tiers.low.primary.default_thinking,if thinking=="high"{ThinkingLevel::High}else{ThinkingLevel::Off});assert_eq!(loaded.tiers.low.fallback.is_some(),fallback);
+        }
     }
 }
