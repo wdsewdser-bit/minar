@@ -33,6 +33,20 @@ pub struct DecodedOutput {
 /// 将任意原始字节安全解码为 UTF-8（遇到非 UTF-8 字节使用 U+FFFD 替换并标记 lossy=true，绝不报错崩溃）。
 /// Decode arbitrary raw bytes into UTF-8 safely (replaces invalid sequences with U+FFFD and flags lossy=true).
 pub fn decode_raw_output(raw: &[u8]) -> DecodedOutput {
+    #[cfg(windows)]
+    if std::str::from_utf8(raw).is_err() {
+        use windows_sys::Win32::Globalization::{MultiByteToWideChar, CP_OEMCP, MB_ERR_INVALID_CHARS};
+        if let Ok(len) = i32::try_from(raw.len()) {
+            // Detached cmd.exe can retain the OEM page even after chcp; decode strictly, never guess invalid bytes.
+            let n = unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, raw.as_ptr(), len, std::ptr::null_mut(), 0) };
+            if n > 0 {
+                let mut wide = vec![0u16; n as usize];
+                if unsafe { MultiByteToWideChar(CP_OEMCP, MB_ERR_INVALID_CHARS, raw.as_ptr(), len, wide.as_mut_ptr(), n) } == n {
+                    if let Ok(text) = String::from_utf16(&wide) { return DecodedOutput { text, lossy: false, raw: raw.to_vec() }; }
+                }
+            }
+        }
+    }
     match std::str::from_utf8(raw) {
         Ok(valid) => DecodedOutput {
             text: valid.to_owned(),

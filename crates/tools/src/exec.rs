@@ -232,7 +232,7 @@ pub(crate) fn build_shell_command(
                     ));
                 }
                 let mut c = Command::new("cmd.exe");
-                c.raw_arg(format!("/D /S /C \"{cmd_str}\""));
+                c.raw_arg(format!("/D /S /C \"chcp 65001 >nul & {cmd_str}\""));
                 c
             }
             #[cfg(not(windows))]
@@ -249,7 +249,8 @@ pub(crate) fn build_shell_command(
             } else {
                 "pwsh"
             });
-            c.args(["-NoProfile", "-NonInteractive", "-Command", cmd_str]);
+            let script = format!("[Console]::OutputEncoding = [System.Text.UTF8Encoding]::new($false); $OutputEncoding = [Console]::OutputEncoding; {cmd_str}");
+            c.args(["-NoProfile", "-NonInteractive", "-Command", &script]);
             c
         }
         BashShell::Sh | BashShell::Auto => {
@@ -259,6 +260,8 @@ pub(crate) fn build_shell_command(
         }
     };
 
+    // Pipes have no console encoding negotiation; make common child runtimes emit UTF-8.
+    command.env("PYTHONIOENCODING", "utf-8").env("PYTHONUTF8", "1");
     command.current_dir(cwd);
     Ok(command)
 }

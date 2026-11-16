@@ -493,6 +493,19 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
 
 #[test]
 #[cfg(windows)]
+fn chinese_output_is_utf8_in_cmd_powershell_and_python_pipes() {
+    let fx = TestFixture::new();
+    let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::vanilla_classic());
+    for (shell, cmd) in [(BashShell::Cmd, "echo 中文验收"), (BashShell::PowerShell, "Write-Output 中文验收"), (BashShell::Cmd, r#"python -c "import sys; print('中文验收'); print('中文错误', file=sys.stderr)""#)] {
+        let result = gw.bash(cmd, BashOptions {shell,..Default::default()}).unwrap();
+        assert_eq!(result.status, ExecStatus::Succeeded, "{}", result.stderr);
+        assert!(result.stdout.contains("中文验收"), "{}", result.stdout);
+        assert!(!result.stdout_lossy);
+        if cmd.starts_with("python") { assert!(result.stderr.contains("中文错误")); assert!(!result.stderr_lossy); }
+    }
+}
+
+#[test]
 fn non_utf8_output_empty_command_compression_and_error_stack_extraction() {
     let fx = TestFixture::new();
     let mut gw = ToolGateway::new(
@@ -559,7 +572,8 @@ exit 0
         .expect("non-UTF-8 command output must succeed without panicking");
     assert_eq!(non_utf8_res.status, ExecStatus::Succeeded);
     assert!(non_utf8_res.stdout_lossy);
-    assert!(non_utf8_res.stderr_lossy);
+    // 0xC0 0xAF is valid OEM Chinese on this Windows locale; lossless transcoding is not corruption.
+    assert_eq!(non_utf8_res.stderr_lossy, non_utf8_res.stderr.contains('\u{FFFD}'));
     assert_eq!(
         non_utf8_res.raw_stdout,
         vec![0xFF, 0xFE, 0x80, 0x81, b'o', b'k', b'\n']
