@@ -99,7 +99,7 @@ pub struct Server {
     pub rpc: Arc<rpc::RpcService>,
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
-    pub lan_url: Option<String>,
+    lan_entries: Arc<std::sync::RwLock<Vec<Option<String>>>>,
 }
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
@@ -112,13 +112,20 @@ impl Server {
             allowlist,
             runtime: None,
             web_dist: None,
-            lan_url: None,
+            lan_entries: Arc::new(std::sync::RwLock::new(Vec::new())),
         })
     }
-    /// 记录局域网入口基址，供配对二维码使用 / LAN base URL used by the pairing QR payload.
-    pub fn with_lan_url(mut self, lan_url: Option<String>) -> Self {
-        self.lan_url = lan_url;
-        self
+    /// 仅从已绑定监听器生成手机链接，保留配置顺序 / Build phone links only from bound listeners, in configuration order.
+    fn phone_pair_info(&self, code: &str, expires: i64) -> serde_json::Value {
+        let entries = self.lan_entries.read().expect("LAN entry lock");
+        let base = entries.iter().flatten().next();
+        let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));
+        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"expires_at_ms":expires})
+    }
+    fn register_lan_listener(&self, index: usize, listener: &tokio::net::TcpListener) -> std::io::Result<()> {
+        let base = format!("http://{}", listener.local_addr()?);
+        self.lan_entries.write().expect("LAN entry lock")[index] = Some(base);
+        Ok(())
     }
     /// 挂载已装配的运行时服务 / Attach wired runtime service.
     pub fn with_runtime(mut self, runtime: Arc<runtime_bridge::RuntimeService>) -> Self {
@@ -210,24 +217,28 @@ impl Server {
                 let _ = local_stop.wait_for(|stop| *stop).await;
             }).await
         }));
-        for addr in lan {
+        *self.lan_entries.write().expect("LAN entry lock") = vec![None; lan.len()];
+        for (index, addr) in lan.into_iter().enumerate() {
             let server = self.clone();
             let mut stop_rx = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
                 let Some(listener) = lan::bind_when_available(addr, &mut stop_rx).await else { return Ok(()); };
-                let base = format!("http://{addr}");
+                server.register_lan_listener(index, &listener)?;
+                let base = format!("http://{}", listener.local_addr()?);
                 eprintln!("Harness LAN entry / 手机入口: {base}");
                 if let Ok(actor) = server.auth.local_admin() {
                     if let Ok((code, _)) = server.auth.create_pair_short(&actor, vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve], 120, auth::now_ms()) {
                         eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
                     }
                 }
-                let router = server.router_lan();
-                axum::serve(listener, router)
+                let router = server.clone().router_lan();
+                let result = axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         let _ = stop_rx.wait_for(|stop| *stop).await;
                     })
-                    .await
+                    .await;
+                server.lan_entries.write().expect("LAN entry lock")[index] = None;
+                result
             }));
         }
         ready();
@@ -248,6 +259,9 @@ impl Server {
         result
     }
 }
+#[cfg(test)]
+mod pairing_entry_tests;
+
 async fn boundary(State(server): State<Server>, mut request: Request, next: Next) -> Response {
     if let Err(e) = server.allowlist.check(request.headers()) {
         return auth::rejection_response(request.method(), request.uri().path(), request.headers(), e);

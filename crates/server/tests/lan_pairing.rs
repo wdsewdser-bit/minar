@@ -45,9 +45,7 @@ impl Fixture {
             vec![LOOPBACK_ORIGIN.into(), LAN_ORIGIN.into()],
         )
         .unwrap();
-        let server = Server::new(store, allowlist)
-            .unwrap()
-            .with_lan_url(Some(LAN_ORIGIN.to_owned()));
+        let server = Server::new(store, allowlist).unwrap();
         server.auth.bootstrap(&token, 1000).unwrap();
         let admin = server.auth.by_token(&token, 1000).unwrap();
         Self {

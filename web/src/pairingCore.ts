@@ -69,7 +69,8 @@ export function formatCountdown(ms: number): string {
 
 export interface PairInfo {
   code: string;
-  pair_url: string;
+  pair_url: string | null;
+  phone_entry_ready: boolean;
   lan_url?: string | null;
   expires_at_ms: number;
 }
@@ -101,7 +102,8 @@ export function describeScopes(scopes: string[]): string {
 /** 启动与 hashchange 共用；兑换前清片段，队列避免并发消费 / Shared startup/hashchange path; clear before exchange and serialize consumption. */
 export function watchLoginFragments(
   target: Pick<Window, "location" | "history" | "addEventListener" | "removeEventListener">,
-  consume: (secret: string, local: boolean) => Promise<unknown>,
+  consume: (secret: string, local: boolean) => Promise<boolean>,
+  recover: () => Promise<boolean> = async () => false,
 ): { initial: Promise<boolean>; dispose: () => void } {
   let pending = Promise.resolve();
   const handle = (): Promise<boolean> => {
@@ -110,9 +112,13 @@ export function watchLoginFragments(
     const pair = parsePairFragment(hash);
     if (!local && !pair) return Promise.resolve(false);
     target.history.replaceState(null, "", target.location.pathname + target.location.search);
-    const next = pending.then(() => consume(local ?? pair!, !!local));
+    const next = pending.then(async () => {
+      const exchanged = await consume(local ?? pair!, !!local).catch(() => false);
+      // 失效片段不能遮蔽已有 Cookie；hashchange 也走恢复路径 / Stale fragments must not mask cookies, including on hashchange.
+      return exchanged || await recover();
+    });
     pending = next.then(() => {}, () => {});
-    return next.then(() => true, () => true);
+    return next.catch(() => false);
   };
   const changed = () => { void handle(); };
   target.addEventListener("hashchange", changed);

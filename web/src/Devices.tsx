@@ -41,7 +41,7 @@ export function Devices(props: DevicesProps) {
   const expired = createMemo(() => pair() !== null && remaining() <= 0);
   const qrMarkup = createMemo(() => {
     const info = pair();
-    if (!info) return "";
+    if (!info?.phone_entry_ready || !info.pair_url) return "";
     const url = absolutePairUrl(info.pair_url, window.location.origin);
     try {
       return qrSvg(url, {
@@ -138,7 +138,7 @@ export function Devices(props: DevicesProps) {
                 when={qrMarkup()}
                 fallback={
                   <div class="qr-box qr-fallback muted small">
-                    二维码不可用，请手输短码 / QR unavailable, type the code
+                    {info().phone_entry_ready ? "二维码不可用，请手输短码 / QR unavailable, type the code" : "手机入口尚未就绪 / Phone entry not ready"}
                   </div>
                 }
               >
@@ -160,13 +160,13 @@ export function Devices(props: DevicesProps) {
                   </div>
                 </Show>
                 <div class="muted small pair-url">
-                  {absolutePairUrl(info().pair_url, window.location.origin)}
+                  {info().phone_entry_ready && info().pair_url ? absolutePairUrl(info().pair_url!, window.location.origin) : ""}
                 </div>
                 <Show
                   when={info().lan_url}
                   fallback={
                     <div class="badge-warn">
-                      局域网入口未开启（手机只能访问 127.0.0.1）/ LAN entry is off
+                      手机入口尚未就绪 / Phone entry not ready
                     </div>
                   }
                 >

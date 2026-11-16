@@ -265,13 +265,23 @@ export function App() {
       client.disconnect();
     });
 
-    const fragments = watchLoginFragments(window, pairWith);
+    const restoreCookie = async (): Promise<boolean> => {
+      const session = await fetchAuthSession();
+      setAuthSession(session);
+      if (session) await connectAndBootstrap();
+      return !!session;
+    };
+    const fragments = watchLoginFragments(window, pairWith, async () => {
+      setPairError("链接已失效 / Link expired or already used");
+      return restoreCookie();
+    });
     const refreshAuth = async () => {
-      if (!authSession()) return;
       try {
+        const hadSession = !!authSession();
         const session = await fetchAuthSession();
         setAuthSession(session);
         if (!session) client.disconnect();
+        else if (!hadSession) await connectAndBootstrap();
       } catch { /* 离线保留重连机会 / Keep reconnect possible while offline. */ }
     };
     const authTimer = setInterval(() => void refreshAuth(), 12 * 60 * 60 * 1000);
@@ -283,9 +293,7 @@ export function App() {
     });
     if (await fragments.initial) return;
     try {
-      const session = await fetchAuthSession();
-      setAuthSession(session);
-      if (session) await connectAndBootstrap();
+      await restoreCookie();
     } catch { /* 尚未认证或离线 / Not authenticated yet or offline. */ }
   });
 

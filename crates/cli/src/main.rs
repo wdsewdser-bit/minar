@@ -70,7 +70,6 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if save_lan {
         AppConfig::save_lan(config_path.as_deref().unwrap_or(&auth_dir.join("config.json")), &lan_ips)?;
     }
-    let lan_url = lan_ips.first().map(|ip| lan::base_url(*ip, port));
 
     let web_dist = web_dist_override
         .or_else(|| cfg.web_dist.clone())
@@ -121,8 +120,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let runtime_for_shutdown = Arc::clone(&runtime);
     server = server
         .with_runtime(runtime)
-        .with_web_dist(web_dist)
-        .with_lan_url(lan_url.clone());
+        .with_web_dist(web_dist);
     server
         .auth
         .bootstrap(&load_or_create_key(&auth_dir)?, now_ms())?;
