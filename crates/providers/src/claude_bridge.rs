@@ -105,6 +105,9 @@ impl std::fmt::Debug for ClaudeMcpSessionEnv {
 pub struct ClaudeTurnOptions {
     pub thinking: ThinkingLevel,
     pub resume_session_at: Option<String>,
+    /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
+    /// Persisted claude_session_id restored after a restart (only applied when none is live).
+    pub restore_session_id: Option<String>,
     pub use_safe_anchor: bool,
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
@@ -116,6 +119,7 @@ impl Default for ClaudeTurnOptions {
         Self {
             thinking: ThinkingLevel::Medium,
             resume_session_at: None,
+            restore_session_id: None,
             use_safe_anchor: false,
             system_squash: None,
             mcp_env: None,
@@ -1132,33 +1136,31 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
         let cleaned_script = PathBuf::from(strip_windows_verbatim_prefix(
             &script_path.to_string_lossy(),
         ));
-        let mut cmd = Command::new(node_bin);
-        cmd.arg(&cleaned_script);
-        if cwd.is_dir() {
-            cmd.current_dir(cwd);
-        }
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        cmd.stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
+        // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
+        let build_cmd = || {
+            let mut cmd = Command::new(node_bin);
+            cmd.arg(&cleaned_script);
+            if cwd.is_dir() {
+                cmd.current_dir(cwd);
+            }
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            cmd.stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            cmd
+        };
 
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-            cmd.creation_flags(CREATE_NO_WINDOW);
-        }
-
-        let mut child: Child = cmd.spawn().map_err(|e| ProviderError::Transport {
-            message: format!(
-                "failed to spawn claude-bridge ({} {}): {e}",
-                node_bin.display(),
-                script_path.display()
-            ),
-            retryable: false,
-        })?;
+        let mut child: Child =
+            crate::process_job::spawn_child(build_cmd).map_err(|e| ProviderError::Transport {
+                message: format!(
+                    "failed to spawn claude-bridge ({} {}): {e}",
+                    node_bin.display(),
+                    script_path.display()
+                ),
+                retryable: false,
+            })?;
 
         let pid = child.id();
         let stdin = child.stdin.take().ok_or_else(|| ProviderError::Transport {
@@ -1905,6 +1907,67 @@ impl ClaudeBridge {
         })
     }
 
+    /// 当前活跃回合的 run_id（无活跃回合时返回 None）/ Run id of the active turn, if any.
+    pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
+        self.active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .filter(|c| !c.finished.load(Ordering::Acquire))
+            .map(|c| c.run_id.clone())
+    }
+
+    /// 服务退出时关闭全部桥接进程与临时 MCP 配置，等待完成（带超时），再强杀残留进程。
+    /// Close every bridge process on service exit, bounded by `timeout`, then force-kill leftovers.
+    pub async fn shutdown(&self, timeout: Duration) -> usize {
+        let sids: Vec<String> = self
+            .sessions
+            .lock()
+            .expect("sessions")
+            .keys()
+            .cloned()
+            .collect();
+        for sid in &sids {
+            self.signal_session_cancel(sid);
+        }
+        let entries: Vec<Arc<tokio::sync::Mutex<ClaudeSessionEntry>>> = {
+            let mut map = self.sessions.lock().expect("sessions");
+            sids.iter().filter_map(|sid| map.remove(sid)).collect()
+        };
+        let count = entries.len();
+        let rpc_timeout = self.config.shutdown_timeout;
+        let graceful = async move {
+            let mut clients = Vec::new();
+            for entry in &entries {
+                let mut g = entry.lock().await;
+                if let Some(p) = g.process.take() {
+                    clients.push(p);
+                }
+                g.cleanup_process_and_files();
+            }
+            for client in &clients {
+                let _ = client
+                    .call_rpc(
+                        "shutdown",
+                        json!({ "reason": "service_shutdown" }),
+                        rpc_timeout,
+                    )
+                    .await;
+            }
+            clients
+        };
+        match tokio::time::timeout(timeout, graceful).await {
+            Ok(clients) => {
+                for client in &clients {
+                    client.kill();
+                }
+            }
+            // 超时：entries 在超时的 future 内被丢弃，Drop 会强杀进程并清理临时文件。
+            Err(_) => {}
+        }
+        count
+    }
+
     /// 关闭并清理会话进程与临时 MCP 配置 / Close session process and clean up temp files.
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
@@ -2022,6 +2085,13 @@ impl ClaudeBridge {
             }
             if !system_layers.is_empty() {
                 guard.system_layers = system_layers.clone();
+            }
+            // 重启续接：仅在内存中尚无原生会话时套用持久化读回的 claude_session_id。
+            if let Some(restore) = options.restore_session_id.as_deref() {
+                let restore = restore.trim();
+                if !restore.is_empty() && guard.claude_session_id.is_none() {
+                    guard.claude_session_id = Some(restore.to_owned());
+                }
             }
 
             let needs_spawn = guard.process.as_ref().is_none_or(|p| p.is_closed());

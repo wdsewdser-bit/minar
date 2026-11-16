@@ -1,12 +1,14 @@
 //! CLI 服务配置与供应商装配（W11）/ CLI service config and provider assembly (W11).
 
 use std::{
+    net::Ipv4Addr,
     path::{Path, PathBuf},
     sync::Arc,
 };
 
 use harness_providers::{
     AgyBridge, AgyBridgeConfig, AnthropicConfig, AnthropicProvider, ChatCompletionsConfig,
+    ClaudeBridge, ClaudeBridgeConfig,
     ChatCompletionsDialect, ChatCompletionsProvider, RequestProvider, ResponsesConfig,
     ResponsesProvider,
 };
@@ -56,6 +58,63 @@ pub struct TierConfigMap {
     pub xhigh: TierBindingConfig,
 }
 
+/// 局域网入口配置（默认关闭）/ LAN ingress configuration, off by default.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct LanConfig {
+    /// 是否在回环之外再监听局域网地址 / Also listen on LAN addresses besides loopback.
+    #[serde(default)]
+    pub enabled: bool,
+    /// 显式局域网 IPv4；为空时自动探测 / Explicit LAN IPv4 addresses; auto-detected when empty.
+    #[serde(default)]
+    pub addresses: Vec<String>,
+}
+
+/// 解析生效的局域网监听地址：CLI > 配置，显式 > 自动探测；只接受 RFC1918 私网地址。
+/// Resolve LAN listeners: CLI beats config, explicit beats detection, RFC1918 only.
+pub fn resolve_lan_addresses(
+    config: &LanConfig,
+    cli_enabled: bool,
+    cli_addresses: &[String],
+) -> Result<Vec<Ipv4Addr>, String> {
+    let enabled = cli_enabled || config.enabled || !cli_addresses.is_empty();
+    if !enabled {
+        return Ok(Vec::new());
+    }
+    let explicit: &[String] = if cli_addresses.is_empty() {
+        &config.addresses
+    } else {
+        cli_addresses
+    };
+    let mut addresses = Vec::new();
+    if explicit.is_empty() {
+        addresses.extend(harness_server::lan::local_ipv4_addresses());
+        if addresses.is_empty() {
+            return Err("no private IPv4 address found; pass --lan-address 192.168.x.x".to_owned());
+        }
+    } else {
+        for raw in explicit {
+            let ip: Ipv4Addr = raw
+                .trim()
+                .parse()
+                .map_err(|_| format!("invalid LAN address: {raw}"))?;
+            if ip.is_loopback() || !ip.is_private() {
+                return Err(format!(
+                    "LAN address must be a private non-loopback IPv4: {raw}"
+                ));
+            }
+            addresses.push(ip);
+        }
+    }
+    // 保留顺序：探测优先级或 --lan-address 的参数顺序，只按首次出现去重
+    // Keep order: detection priority or the --lan-address argument order; dedupe by first appearance.
+    let mut seen = std::collections::BTreeSet::new();
+    addresses.retain(|ip| seen.insert(*ip));
+    if addresses.len() > 8 {
+        return Err("too many LAN addresses".to_owned());
+    }
+    Ok(addresses)
+}
+
 /// CLI serve 完整配置 / Complete configuration for harness serve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
@@ -63,6 +122,8 @@ pub struct AppConfig {
     pub tiers: TierConfigMap,
     #[serde(default)]
     pub web_dist: Option<PathBuf>,
+    #[serde(default)]
+    pub lan: LanConfig,
 }
 
 impl Default for AppConfig {
@@ -93,6 +154,21 @@ impl Default for AppConfig {
                     base_url: "https://api.deepseek.com".to_owned(),
                     api_key_env: "DEEPSEEK_API_KEY".to_owned(),
                     models: vec!["deepseek-chat".to_owned(), "deepseek-reasoner".to_owned()],
+                },
+                ProviderConfig {
+                    id: "claude-bridge".to_owned(),
+                    kind: "claude-bridge".to_owned(),
+                    base_url: "cli://claude".to_owned(),
+                    api_key_env: String::new(),
+                    models: vec![
+                        "haiku".to_owned(),
+                        "sonnet".to_owned(),
+                        "opus".to_owned(),
+                        "claude-haiku-5-5".to_owned(),
+                        "claude-sonnet-5-5".to_owned(),
+                        "claude-opus-5-5".to_owned(),
+                        "claude-fable-5-2".to_owned(),
+                    ],
                 },
                 ProviderConfig {
                     id: "agy".to_owned(),
@@ -143,6 +219,7 @@ impl Default for AppConfig {
                 },
             },
             web_dist: None,
+            lan: LanConfig::default(),
         }
     }
 }
@@ -178,8 +255,10 @@ impl AppConfig {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig::default()));
         registry.set_agy_bridge(agy_bridge);
+        let claude_bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig::default()));
+        registry.set_claude_bridge(claude_bridge);
         for p in &self.providers {
-            if p.kind == "agy" {
+            if p.kind == "agy" || p.kind == "claude-bridge" || p.kind == "claude" {
                 registry.register(ProviderEntry {
                     id: p.id.clone(),
                     kind: p.kind.clone(),
@@ -254,5 +333,79 @@ fn to_binding(tier: Tier, cfg: &TierBindingConfig) -> TierBindingInfo {
             model_id: f.model_id.clone(),
             default_thinking: f.default_thinking,
         }),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lan_is_off_by_default() {
+        let cfg = LanConfig::default();
+        assert!(!cfg.enabled);
+        assert!(resolve_lan_addresses(&cfg, false, &[]).unwrap().is_empty());
+        assert!(AppConfig::default().lan.addresses.is_empty());
+    }
+
+    #[test]
+    fn explicit_addresses_keep_argument_order_and_dedupe_by_first_occurrence() {
+        let cfg = LanConfig::default();
+        assert_eq!(
+            resolve_lan_addresses(
+                &cfg,
+                true,
+                &[
+                    "10.0.0.5".to_owned(),
+                    "192.168.1.6".to_owned(),
+                    "10.0.0.5".to_owned(),
+                ],
+            )
+            .unwrap(),
+            vec![
+                Ipv4Addr::new(10, 0, 0, 5),
+                Ipv4Addr::new(192, 168, 1, 6)
+            ]
+        );
+        // 配置里的顺序同样保留，绝不被排序 / Config order is preserved too, never sorted.
+        let cfg = LanConfig {
+            enabled: true,
+            addresses: vec!["172.16.5.4".to_owned(), "192.168.1.6".to_owned()],
+        };
+        assert_eq!(
+            resolve_lan_addresses(&cfg, false, &[]).unwrap(),
+            vec![
+                Ipv4Addr::new(172, 16, 5, 4),
+                Ipv4Addr::new(192, 168, 1, 6)
+            ]
+        );
+    }
+
+    #[test]
+    fn explicit_lan_addresses_must_be_private_and_non_loopback() {
+        let cfg = LanConfig::default();
+        for bad in ["127.0.0.1", "8.8.8.8", "0.0.0.0", "not-an-ip", "::1"] {
+            assert!(
+                resolve_lan_addresses(&cfg, true, &[bad.to_owned()]).is_err(),
+                "{bad}"
+            );
+        }
+        let ips =
+            resolve_lan_addresses(&cfg, true, &["192.168.1.6".into(), "192.168.1.6".into()]).unwrap();
+        assert_eq!(ips, vec![Ipv4Addr::new(192, 168, 1, 6)]);
+        // 配置里的地址也接受，但必须显式开启 / Config addresses need the switch too.
+        let disabled = LanConfig {
+            enabled: false,
+            addresses: vec!["10.0.0.5".into()],
+        };
+        assert!(resolve_lan_addresses(&disabled, false, &[]).unwrap().is_empty());
+        let enabled = LanConfig {
+            enabled: true,
+            addresses: vec!["10.0.0.5".into()],
+        };
+        assert_eq!(
+            resolve_lan_addresses(&enabled, false, &[]).unwrap(),
+            vec![Ipv4Addr::new(10, 0, 0, 5)]
+        );
     }
 }

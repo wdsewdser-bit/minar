@@ -1,20 +1,23 @@
-//! Harness CLI 入口（W11 装配）/ Harness CLI entrypoint (W11).
+//! Harness CLI 入口（W11 装配 + W16a 局域网入口）/ Harness CLI entrypoint (W11 wiring + W16a LAN ingress).
 
-use std::{error::Error, path::PathBuf, sync::Arc};
+use std::{error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 
-use harness_cli::config::AppConfig;
+use harness_cli::config::{resolve_lan_addresses, AppConfig};
 use harness_server::{
     auth::{load_or_create_key, now_ms, Allowlist},
+    lan,
     runtime_bridge::RuntimeService,
     Server,
 };
 use harness_store::{Store, StoreConfig};
 
+const USAGE: &str = "usage: harness serve [--port N] [--data-dir PATH] [--auth-dir PATH] [--config PATH] [--web-dist PATH] [--host HOST:PORT] [--origin SCHEME://HOST:PORT] [--lan] [--lan-address IPV4]";
+
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
     if args.next().as_deref() != Some("serve") {
-        return Err("usage: harness serve [--port N] [--data-dir PATH] [--auth-dir PATH] [--config PATH] [--web-dist PATH] [--host HOST:PORT] [--origin SCHEME://HOST:PORT]".into());
+        return Err(USAGE.into());
     }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
@@ -27,7 +30,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut web_dist_override: Option<PathBuf> = None;
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
+    let mut lan_enabled = false;
+    let mut lan_overrides: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
+        // 布尔开关不带值 / Boolean switches take no value.
+        if arg == "--lan" {
+            lan_enabled = true;
+            continue;
+        }
         let value = args.next().ok_or("missing option value")?;
         match arg.as_str() {
             "--port" => port = value.parse()?,
@@ -37,6 +47,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
             "--web-dist" => web_dist_override = Some(PathBuf::from(value)),
             "--host" => hosts.push(value),
             "--origin" => origins.push(value),
+            "--lan-address" => lan_overrides.push(value),
             _ => return Err("unknown option".into()),
         }
     }
@@ -47,6 +58,14 @@ async fn main() -> Result<(), Box<dyn Error>> {
     origins.push(format!("http://127.0.0.1:{port}"));
 
     let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
+    // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
+    let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
+    for ip in &lan_ips {
+        hosts.push(lan::host_for(*ip, port));
+        origins.push(lan::origin_for(*ip, port));
+    }
+    let lan_url = lan_ips.first().map(|ip| lan::base_url(*ip, port));
+
     let web_dist = web_dist_override
         .or_else(|| cfg.web_dist.clone())
         .unwrap_or_else(|| PathBuf::from("web/dist"));
@@ -63,21 +82,67 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if let Some(agy) = registry.agy_bridge() {
         let _ = agy.cleanup_stale_agents();
     }
+    if let Some(claude) = registry.claude_bridge() {
+        let report = claude.startup_self_check().await;
+        if !report.available {
+            eprintln!(
+                "Warning: claude-bridge unavailable/degraded: {}",
+                report.error.as_deref().unwrap_or("unknown error")
+            );
+        } else if !report.rewind_available {
+            eprintln!(
+                "Warning: claude-bridge rewind_available=false (degraded to window-handoff only): {}",
+                report.error.as_deref().unwrap_or("self-check failed")
+            );
+        }
+        for w in &report.warnings {
+            eprintln!("Warning: claude-bridge [{}]: {}", w.code, w.message);
+        }
+    }
     let runtime = Arc::new(RuntimeService::new(
         store,
         server.dispatcher.clone(),
         registry,
         cfg.to_tier_bindings(),
     )?);
-    server = server.with_runtime(runtime).with_web_dist(web_dist);
+    let runtime_for_shutdown = Arc::clone(&runtime);
+    server = server
+        .with_runtime(runtime)
+        .with_web_dist(web_dist)
+        .with_lan_url(lan_url.clone());
     server
         .auth
         .bootstrap(&load_or_create_key(&auth_dir)?, now_ms())?;
     eprintln!("Harness listening on 127.0.0.1:{port}");
-    server
-        .serve(port, async {
-            let _ = tokio::signal::ctrl_c().await;
-        })
-        .await?;
+    if let Some(url) = &lan_url {
+        // 全部入口都列出来，二维码用第一项 / List every entry; the QR payload uses the first one.
+        let entries: Vec<String> = lan_ips.iter().map(|ip| lan::base_url(*ip, port)).collect();
+        eprintln!(
+            "Harness LAN entries: {} (paired devices only; pairing code required)",
+            entries.join(", ")
+        );
+        eprintln!("Harness LAN pairing entry (QR payload base): {url}");
+    }
+    let sockets: Vec<SocketAddr> = lan_ips.iter().map(|ip| lan::socket_for(*ip, port)).collect();
+    let serve_result = server
+        .serve_lan(
+            port,
+            sockets,
+            async {
+                let _ = tokio::signal::ctrl_c().await;
+            },
+        )
+        .await;
+    // 服务退出（Ctrl+C 或监听失败）：关闭 agy / claude 桥接的全部会话与子进程并等待清理完成。
+    // Service exit (Ctrl+C or listener failure): close both bridges' sessions and child processes.
+    let (agy_sessions, claude_sessions) = runtime_for_shutdown
+        .shutdown_backends(std::time::Duration::from_secs(5))
+        .await;
+    if agy_sessions > 0 || claude_sessions > 0 {
+        eprintln!(
+            "Harness shutdown: closed {agy_sessions} agy and {claude_sessions} claude bridge session(s)"
+        );
+    }
+    serve_result?;
     Ok(())
 }

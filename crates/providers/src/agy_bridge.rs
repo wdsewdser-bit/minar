@@ -658,7 +658,9 @@ pub struct AgyStreamParser {
     pub saw_result: bool,
     emitted_conv_checkpoint: bool,
     emitted_text_any: bool,
-    emitted_usage_any: bool,
+    /// 本回合是否已有工具步骤进入 ACTIVE/DONE/ERROR（即已产生副作用）。
+    /// Whether any tool step reached ACTIVE/DONE/ERROR in this turn (side effects exist).
+    pub had_tool_step: bool,
     pub active_tool: Option<String>,
     pub last_active_tool: Option<String>,
     pub last_tool_command: Option<String>,
@@ -683,7 +685,7 @@ impl AgyStreamParser {
             saw_result: false,
             emitted_conv_checkpoint: false,
             emitted_text_any: false,
-            emitted_usage_any: false,
+            had_tool_step: false,
             active_tool: None,
             last_active_tool: None,
             last_tool_command: None,
@@ -800,8 +802,8 @@ impl AgyStreamParser {
                                     })));
                                 }
                             }
+                            // 逐步 usage 仅用于实时显示；回合汇总在 `result` 处发出。
                             if let Some(u) = su.get("usage") {
-                                self.emitted_usage_any = true;
                                 out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
                                     usage: self.map_usage(u),
                                 })));
@@ -822,6 +824,9 @@ impl AgyStreamParser {
                             self.last_tool_command = Some(cmd_line.to_owned());
                         }
                         let (restored_name, restored_input) = restore_mcp_tool_call(raw_tool, params);
+                        if state == "ACTIVE" || state == "DONE" || state == "ERROR" {
+                            self.had_tool_step = true;
+                        }
 
                         if state == "ACTIVE" {
                             self.active_tool = Some(restored_name.clone());
@@ -882,13 +887,10 @@ impl AgyStreamParser {
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("DENIED_ACTIONS: [{}]{cmd_hint}", summary.join(", ")),
                     }));
-                    if !self.emitted_usage_any {
-                        if let Some(u) = res.get("usage") {
-                            self.emitted_usage_any = true;
-                            out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
-                                usage: self.map_usage(u),
-                            })));
-                        }
+                    if let Some(u) = res.get("usage") {
+                        out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
+                            usage: self.map_usage(u),
+                        })));
                     }
                     out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                         finish_reason: "denied".to_owned(),
@@ -924,13 +926,14 @@ impl AgyStreamParser {
                         }
                     }
                 }
-                if !self.emitted_usage_any {
-                    if let Some(u) = res.get("usage") {
-                        self.emitted_usage_any = true;
-                        out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
-                            usage: self.map_usage(u),
-                        })));
-                    }
+                // 回合汇总用量必须始终发出：逐步 usage 只用于实时显示，runtime 对同一步流内
+                // 的 usage 按字段取最大值累计，因此最终记账以 result 里的回合汇总为准。
+                // Always emit the turn-level `result.usage`; per-step usage is live-display only
+                // and the runtime merges usage fields by max, so the summary wins at turn end.
+                if let Some(u) = res.get("usage") {
+                    out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
+                        usage: self.map_usage(u),
+                    })));
                 }
                 out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                     finish_reason: "stop".to_owned(),
@@ -1125,23 +1128,24 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
         stdin_payload: &str,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError> {
-        let mut cmd = Command::new(agy_bin);
-        cmd.args(args)
-            .current_dir(cwd)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped());
-        for (k, v) in env_vars {
-            cmd.env(k, v);
-        }
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let mut child: Child = cmd.spawn().map_err(|e| ProviderError::Transport {
-            message: format!("failed to spawn agy ({}): {e}", agy_bin.display()),
-            retryable: false,
+        // 子进程统一在 kill-on-close Job Object 内启动：即使服务被强杀也由 OS 清理整棵进程树。
+        let build_cmd = || {
+            let mut cmd = Command::new(agy_bin);
+            cmd.args(args)
+                .current_dir(cwd)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped());
+            for (k, v) in env_vars {
+                cmd.env(k, v);
+            }
+            cmd
+        };
+        let mut child: Child = crate::process_job::spawn_child(build_cmd).map_err(|e| {
+            ProviderError::Transport {
+                message: format!("failed to spawn agy ({}): {e}", agy_bin.display()),
+                retryable: false,
+            }
         })?;
         let pid = child.id();
 
@@ -1242,6 +1246,9 @@ pub struct AgyBridge {
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    /// 仍在运行的子进程 PID（服务退出清理与 Job Object 兜底共用）。
+    /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
+    live_pids: Arc<Mutex<HashSet<u32>>>,
 }
 
 impl AgyBridge {
@@ -1259,6 +1266,7 @@ impl AgyBridge {
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            live_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
 
@@ -1383,6 +1391,103 @@ impl AgyBridge {
         }
     }
 
+    /// 当前活跃回合的 run_id（无活跃回合时返回 None）。
+    /// Run id of the currently active turn for this session, if any.
+    pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {
+        self.active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .filter(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
+            .map(|c| c.run_id.clone())
+    }
+
+    /// 仍在运行的 AGY 子进程 PID 快照 / Snapshot of live child PIDs.
+    pub fn live_child_pids(&self) -> Vec<u32> {
+        self.live_pids
+            .lock()
+            .expect("live_pids")
+            .iter()
+            .copied()
+            .collect()
+    }
+
+    /// 重启后按会话恢复后端 conversation 引用（服务端从持久化存储读回）。
+    /// 返回 true 表示恢复值已生效；false 表示内存中已有另一个存活 conversation（内存优先）。
+    /// Restore a persisted conversation ref after a restart; false means a different live ref won.
+    pub fn restore_conversation(&self, session_id: &str, conversation_id: &str) -> bool {
+        let conv = conversation_id.trim();
+        if conv.is_empty() {
+            return false;
+        }
+        let state = {
+            let mut map = self.sessions.lock().expect("sessions");
+            map.entry(session_id.to_owned())
+                .or_insert_with(|| {
+                    Arc::new(Mutex::new(AgySessionState {
+                        session_id: session_id.to_owned(),
+                        model_id: String::new(),
+                        thinking: ThinkingLevel::Medium,
+                        workspace_root: String::new(),
+                        system_layers: Vec::new(),
+                        conversation_id: None,
+                        was_interrupted: false,
+                        last_active_tool: None,
+                        extra_allow_rules: Vec::new(),
+                    }))
+                })
+                .clone()
+        };
+        let mut g = state.lock().expect("session_state");
+        match g.conversation_id.as_deref() {
+            Some(existing) if existing != conv => false,
+            Some(_) => true,
+            None => {
+                g.conversation_id = Some(conv.to_owned());
+                true
+            }
+        }
+    }
+
+    /// 服务退出时关闭全部 AGY 回合与子进程：先取消，等待（有超时），再强杀残留进程树。
+    /// Close every AGY turn and child process on service exit, bounded by `timeout`.
+    pub async fn shutdown(&self, timeout: Duration) -> usize {
+        let ctrls: Vec<ActiveTurnControl> = {
+            let turns = self.active_turns.lock().expect("active_turns");
+            turns.values().cloned().collect()
+        };
+        // 连发两次取消：第二次绕过工具宽限期立即强杀。
+        for c in &ctrls {
+            c.cancel_started
+                .store(true, std::sync::atomic::Ordering::Release);
+            let _ = c.cancel_tx.send(());
+            let _ = c.cancel_tx.send(());
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        while tokio::time::Instant::now() < deadline
+            && ctrls
+                .iter()
+                .any(|c| !c.finished.load(std::sync::atomic::Ordering::Acquire))
+        {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        let remaining = self.live_child_pids();
+        for pid in &remaining {
+            kill_process_tree(*pid);
+        }
+        let sids: Vec<String> = self
+            .sessions
+            .lock()
+            .expect("sessions")
+            .keys()
+            .cloned()
+            .collect();
+        for sid in &sids {
+            self.close_session(sid);
+        }
+        remaining.len()
+    }
+
     /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态。
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
@@ -1453,6 +1558,7 @@ impl AgyBridge {
         let runner = Arc::clone(&self.runner);
         let concurrency = Arc::clone(&self.concurrency);
         let active_turns = Arc::clone(&self.active_turns);
+        let live_pids = Arc::clone(&self.live_pids);
 
         let agy_version = self
             .record_version()
@@ -1594,6 +1700,8 @@ impl AgyBridge {
                         kill_fn,
                     } = spawned;
 
+                    live_pids.lock().expect("live_pids").insert(pid);
+
                     let (exit_tx, mut exit_rx) = tokio::sync::oneshot::channel();
                     std::thread::spawn(move || {
                         let code = wait_handle.join().ok().flatten();
@@ -1723,6 +1831,7 @@ impl AgyBridge {
                         }
                     }
 
+                    live_pids.lock().expect("live_pids").remove(&pid);
                     let (exit_code, stderr) = exit_info.unwrap_or((None, String::new()));
                     if we_killed && !parser.saw_result {
                         let mut g = session_state.lock().expect("session_state");
@@ -1754,7 +1863,14 @@ impl AgyBridge {
                             None => (false, None),
                         };
 
+                        // 本回合已有工具步骤进入 ACTIVE/DONE，说明副作用已经发生：
+                        // 原样重放 stdin_payload 会再次提交原始任务并重复执行非幂等命令。
+                        // 此时不自动重试，改为标记 Interrupted，由下一回合的续接前缀恢复。
+                        // Side effects already happened, so never replay the same payload;
+                        // mark the turn interrupted and let the resume prefix continue it.
+                        let had_side_effects = parser.had_tool_step;
                         if !exhausted
+                            && !had_side_effects
                             && attempt < config.rate_limit_max_retries
                             && !we_killed
                             && !cancel.is_cancelled()
@@ -1771,9 +1887,22 @@ impl AgyBridge {
                             }
                         }
 
+                        let continuation_hint = if had_side_effects && !we_killed {
+                            let mut g = session_state.lock().expect("session_state");
+                            g.was_interrupted = true;
+                            g.last_active_tool =
+                                parser.last_active_tool.clone().or(parser.active_tool.clone());
+                            let tool = g.last_active_tool.clone().unwrap_or_else(|| "无".to_owned());
+                            format!(
+                                "；本回合已执行工具步骤（最后活跃工具 {tool}），未自动重放原任务，下一回合将按「上一回合被中断」续接"
+                            )
+                        } else {
+                            String::new()
+                        };
+
                         let _ = ev_tx.send(Err(ProviderError::RateLimited {
                             message: format!(
-                                "RESOURCE_EXHAUSTED for {} (reset_time={:?}): {}",
+                                "RESOURCE_EXHAUSTED for {} (reset_time={:?}): {}{continuation_hint}",
                                 bucket_id.as_str(),
                                 reset_time,
                                 rl_msg

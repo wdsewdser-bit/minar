@@ -818,3 +818,99 @@ async fn idle_without_result_is_an_explicit_error() {
     );
 }
 
+// ── W14 r1 回归：重启后按持久化 claude_session_id 续接 ──
+
+#[tokio::test]
+async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
+    let tmp = TempDir::new("restore_csid");
+    let ws_dir = tmp.path.join("ws");
+    std::fs::create_dir_all(&ws_dir).unwrap();
+
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        let id = req["id"].clone();
+        match req["op"].as_str().unwrap_or("") {
+            "initialize" => {
+                emit(json!({
+                    "type": "response", "id": id, "ok": true,
+                    "result": {
+                        "state": "Idle",
+                        "preferred_transport": "cli",
+                        "capabilities": { "rewind_available": true, "can_tail_strip_thinking": true },
+                        "selfcheck": {
+                            "sdk": { "available": true, "resume_session_at_supported": true },
+                            "cli": { "available": true, "version": "2.1.319", "resume_session_at_supported": true },
+                            "rewind_available": true,
+                            "preferred_transport": "cli",
+                            "can_tail_strip_thinking": true,
+                            "warnings": []
+                        }
+                    }
+                }));
+            }
+            "send_turn" => {
+                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": "t1" } }));
+                emit(json!({ "type": "event", "event": "stream_message", "data": {
+                    "type": "assistant", "session_id": "cs-restored-1", "uuid": "u-restored-1",
+                    "message": { "role": "assistant", "content": [{ "type": "text", "text": "resumed" }] }
+                }}));
+                emit(json!({ "type": "event", "event": "turn_completed", "data": {
+                    "session_id": "cs-restored-1", "safe_rewind_anchor": "u-restored-1", "is_error": false,
+                    "usage": { "resultUsage": { "input": 4, "cache_read": 0, "cache_write": 0, "output": 1 } }
+                }}));
+                emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
+            }
+            "strip_tail" => {
+                emit(json!({
+                    "type": "response", "id": id, "ok": true,
+                    "result": { "changed": false, "strippedBlocks": 0, "droppedEntries": 0 }
+                }));
+            }
+            "shutdown" => {
+                emit(json!({ "type": "response", "id": id, "ok": true, "result": { "state": "Closed" } }));
+            }
+            _ => {}
+        }
+    })));
+
+    let mut cfg = ClaudeBridgeConfig::default();
+    cfg.bridge_script = Some(PathBuf::from("fake_main.mjs"));
+    let bridge =
+        ClaudeBridge::with_runner(cfg, Arc::clone(&runner) as Arc<dyn ClaudeBridgeRunner>);
+
+    // 模拟进程重启：全新 bridge（内存无会话），只靠持久化读回的 claude_session_id 续接。
+    assert_eq!(bridge.claude_session_id("sess-restart"), None);
+    let mut opts = ClaudeTurnOptions::with_thinking(ThinkingLevel::Medium);
+    opts.restore_session_id = Some("cs-restored-1".to_owned());
+    let mut stream = bridge
+        .run_turn_with_options(
+            "sess-restart",
+            "run-1",
+            "haiku",
+            ws_dir.to_string_lossy().into_owned(),
+            vec!["sys".to_owned()],
+            "follow up",
+            opts,
+            CancellationToken::new(),
+        )
+        .await
+        .expect("turn after restart");
+    while next_item(&mut stream).await.is_some() {}
+
+    let inits: Vec<Value> = runner
+        .recorded_rpcs
+        .lock()
+        .unwrap()
+        .iter()
+        .filter(|r| r["op"] == "initialize")
+        .cloned()
+        .collect();
+    assert_eq!(inits.len(), 1, "one process init expected");
+    assert_eq!(
+        inits[0]["params"]["session_id"], "cs-restored-1",
+        "restored claude_session_id must be passed to bridge initialize"
+    );
+    assert_eq!(
+        bridge.claude_session_id("sess-restart").as_deref(),
+        Some("cs-restored-1")
+    );
+}

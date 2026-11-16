@@ -11,7 +11,7 @@ use harness_providers::agy_bridge::{
     agent_name_for_session, build_agent_markdown, build_turn_argv, build_turn_settings_json,
     cleanup_stale_harness_agents, encode_stdin_user_message, ensure_harness_mcp_registered_with,
     parse_agy_usage_json, read_new_thinking_from_transcript, AgyBridge, AgyBridgeConfig,
-    AgyCommandRunner, AgyStreamParser, SpawnedAgyTurn,
+    AgyCommandRunner, AgyStreamParser, SpawnedAgyTurn, SystemAgyCommandRunner,
 };
 use harness_providers::{BackendControl, SessionBackendFactory};
 use harness_types::{
@@ -894,4 +894,349 @@ async fn session_backend_factory_and_backend_control_lifecycle() {
     let shutdown = bridge.command(BackendCommand::Shutdown).await.unwrap();
     assert!(shutdown.accepted);
     assert!(!agents_dir.join("harness-ses-open-1").exists());
+}
+
+// ── W14 r1 回归：usage 汇总 / 限流重放 / 重启续接 / 退出清理 ──
+
+#[test]
+fn multi_step_turn_keeps_result_usage_summary() {
+    // 真实夹具：一次工具调用前后各有 agent_response，result 里是整回合汇总。
+    let raw = read_fixture("w14d/q4-mcp-skip.jsonl");
+    let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    let mut usages = Vec::new();
+    for line in raw.lines() {
+        for ev in parser.feed_line(line) {
+            if let Ok(BackendEvent::Model(ModelEvent::Usage { usage })) = ev {
+                usages.push(usage);
+            }
+        }
+    }
+    assert_eq!(usages.len(), 3, "expected step usages + result summary");
+    // runtime 语义：同一步模型流内的 usage 按字段取最大值累计。
+    let mut merged: Option<(u64, u64, Option<u64>)> = None;
+    for u in &usages {
+        merged = Some(match merged {
+            None => (u.input_tokens, u.output_tokens, u.reasoning_tokens),
+            Some((i, o, r)) => (
+                i.max(u.input_tokens),
+                o.max(u.output_tokens),
+                match (r, u.reasoning_tokens) {
+                    (Some(a), Some(b)) => Some(a.max(b)),
+                    (a, b) => a.or(b),
+                },
+            ),
+        });
+    }
+    assert_eq!(merged, Some((1847, 185, Some(85))), "usages={usages:?}");
+    let last = usages.last().expect("last usage");
+    assert_eq!(
+        (last.input_tokens, last.output_tokens, last.reasoning_tokens),
+        (1847, 185, Some(85)),
+        "final usage must be the result summary"
+    );
+}
+
+#[tokio::test]
+async fn rate_limit_after_tool_step_does_not_replay_the_original_task() {
+    let tmp = TempDir::new("rl_tool");
+    let work_dir = tmp.path.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+
+    let runner = Arc::new(MockRunner::new());
+    // 回合 1：工具成功执行后，下一次模型调用收到 429。
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-side-effect","step_index":1,"state":"ACTIVE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"echo hi >> counter.txt"}}}}}"#.to_owned(),
+            r#"{"event":"step_update","step_update":{"conversation_id":"conv-side-effect","step_index":1,"state":"DONE","step_type":"tool","tool_name":"call_mcp_tool","tool_info":{"name":"call_mcp_tool","parameters":{"ServerName":"harness","ToolName":"bash","Arguments":{"cmd":"echo hi >> counter.txt"}},"output":"hi"}}}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-side-effect","status":"ERROR","error":"429 RESOURCE_EXHAUSTED: transient"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(1),
+        stderr: String::new(),
+    });
+    // 陷阱：任何自动重试都会消费这段脚本并"成功"。
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-side-effect","status":"SUCCESS","response":"REPLAYED"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    // 回合 2：续接回合。
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"init","conversation_id":"conv-side-effect"}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-side-effect","status":"SUCCESS","response":"continued"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        rate_limit_max_retries: 2,
+        rate_limit_initial_backoff: Duration::from_millis(5),
+        ..AgyBridgeConfig::default()
+    };
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    let mut s1 = bridge
+        .run_turn(
+            "ses-rl-tool",
+            "run-1",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "append a line then report",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut err = None;
+    let mut replayed = false;
+    while let Some(ev) = next_item(&mut s1).await {
+        match ev {
+            Err(e) => {
+                err = Some(e);
+                break;
+            }
+            Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "REPLAYED" => {
+                replayed = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(!replayed, "original task was replayed after a side effect");
+    match err.expect("rate limited error") {
+        ProviderError::RateLimited { message, .. } => {
+            assert!(message.contains("未自动重放"), "msg={message}");
+            assert!(message.contains("bash"), "msg={message}");
+        }
+        other => panic!("expected RateLimited, got {other:?}"),
+    }
+    assert_eq!(
+        runner.recorded_calls.lock().unwrap().len(),
+        1,
+        "the original task must not be submitted twice"
+    );
+    let (interrupted, last_tool) = bridge.session_interrupted_info("ses-rl-tool");
+    assert!(interrupted, "turn with side effects must be marked interrupted");
+    assert_eq!(last_tool.as_deref(), Some("bash"));
+
+    // 下一回合用既有的续接前缀恢复，而不是重放原任务。
+    let mut s2 = bridge
+        .run_turn(
+            "ses-rl-tool",
+            "run-2",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "continue safely",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while next_item(&mut s2).await.is_some() {}
+    {
+        let calls = runner.recorded_calls.lock().unwrap();
+        assert_eq!(calls.len(), 2);
+        let stdin_json: serde_json::Value =
+            serde_json::from_str(calls[1].stdin_payload.trim()).unwrap();
+        let sent = stdin_json["message"]["content"].as_str().unwrap();
+        assert!(
+            sent.starts_with("上一回合被用户中断，最后活跃工具为 bash"),
+            "unexpected resume prefix: {sent}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn restored_conversation_ref_is_used_after_restart() {
+    let tmp = TempDir::new("restore_conv");
+    let work_dir = tmp.path.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    };
+
+    let runner1 = Arc::new(MockRunner::new());
+    runner1.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"init","conversation_id":"conv-restart-1"}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-restart-1","status":"SUCCESS","response":"hi","usage":{"input_tokens":10,"output_tokens":2,"thinking_tokens":1}}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let bridge1 = AgyBridge::with_runner(cfg.clone(), runner1);
+    let mut s1 = bridge1
+        .run_turn(
+            "ses-restore",
+            "run-1",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "hi",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let mut captured = Vec::new();
+    while let Some(ev) = next_item(&mut s1).await {
+        if let Ok(BackendEvent::CheckpointCaptured {
+            backend_checkpoint_ref,
+        }) = ev
+        {
+            captured.push(backend_checkpoint_ref);
+        }
+    }
+    assert_eq!(captured, vec!["conv-restart-1".to_owned()]);
+    assert_eq!(
+        bridge1.session_conversation_id("ses-restore").as_deref(),
+        Some("conv-restart-1")
+    );
+
+    // 模拟进程重启：新 bridge 内存里没有会话，只能靠持久化引用恢复。
+    let runner2 = Arc::new(MockRunner::new());
+    runner2.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines: vec![
+            r#"{"event":"init","conversation_id":"conv-restart-1"}"#.to_owned(),
+            r#"{"event":"result","result":{"conversation_id":"conv-restart-1","status":"SUCCESS","response":"resumed"}}"#.to_owned(),
+        ],
+        delay_between_lines: Duration::ZERO,
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let bridge2 = AgyBridge::with_runner(cfg, runner2.clone());
+    assert_eq!(bridge2.session_conversation_id("ses-restore"), None);
+    assert!(bridge2.restore_conversation("ses-restore", &captured[0]));
+    let mut s2 = bridge2
+        .run_turn(
+            "ses-restore",
+            "run-2",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "follow up",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    while next_item(&mut s2).await.is_some() {}
+    let calls = runner2.recorded_calls.lock().unwrap();
+    assert_eq!(calls.len(), 1);
+    assert!(
+        calls[0]
+            .args
+            .windows(2)
+            .any(|w| w == ["--conversation", "conv-restart-1"]),
+        "restored conversation id missing from argv: {:?}",
+        calls[0].args
+    );
+}
+
+#[cfg(windows)]
+#[tokio::test]
+async fn shutdown_kills_live_child_processes() {
+    struct LongRunningRunner;
+
+    impl AgyCommandRunner for LongRunningRunner {
+        fn version(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
+            Ok("1.5.9-long".to_owned())
+        }
+        fn usage(&self, _agy_bin: &Path) -> Result<String, ProviderError> {
+            Ok(read_fixture("w14p/usage.json"))
+        }
+        fn mcp_add(&self, _agy_bin: &Path, _script_path: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn spawn_turn(
+            &self,
+            _agy_bin: &Path,
+            _args: &[String],
+            cwd: &Path,
+            stdin_payload: &str,
+            env_vars: &[(String, String)],
+        ) -> Result<SpawnedAgyTurn, ProviderError> {
+            // 真实长跑子进程：退出清理必须把它连根杀掉。
+            SystemAgyCommandRunner.spawn_turn(
+                Path::new("ping.exe"),
+                &["-n".to_owned(), "120".to_owned(), "127.0.0.1".to_owned()],
+                cwd,
+                stdin_payload,
+                env_vars,
+            )
+        }
+    }
+
+    let tmp = TempDir::new("shutdown");
+    let work_dir = tmp.path.join("work");
+    std::fs::create_dir_all(&work_dir).unwrap();
+    let cfg = AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    };
+    let bridge = AgyBridge::with_runner(cfg, Arc::new(LongRunningRunner));
+    let _stream = bridge
+        .run_turn(
+            "ses-shutdown",
+            "run-1",
+            "gemini-4-hydrogen-low",
+            work_dir.to_string_lossy().as_ref(),
+            vec![],
+            "long task",
+            None,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let pids = loop {
+        let pids = bridge.live_child_pids();
+        if !pids.is_empty() {
+            break pids;
+        }
+        assert!(Instant::now() < deadline, "agy child never started");
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    };
+    assert!(pids.iter().any(|p| harness_tools::is_process_alive(*p)));
+
+    bridge.shutdown(Duration::from_secs(5)).await;
+
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        if pids.iter().all(|p| !harness_tools::is_process_alive(*p)) {
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "child process still alive after shutdown: {pids:?}"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert!(bridge.live_child_pids().is_empty());
+    assert!(!bridge.has_active_turn("ses-shutdown"));
 }

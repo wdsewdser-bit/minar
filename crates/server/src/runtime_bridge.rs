@@ -19,7 +19,8 @@ use std::{
 use futures_util::{Stream, StreamExt};
 use harness_context::{extract_notes_with_seqs, validate_rationale};
 use harness_providers::{
-    AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv, RequestProvider,
+    AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv,
+    ClaudeTurnOptions, RequestProvider,
 };
 use harness_runtime::{
     actor::{
@@ -164,12 +165,126 @@ impl Stream for LiveBridgeStream {
     }
 }
 
+/// 后端原生会话引用的持久化键：按后端种类与会话区分，重启后据此续接。
+/// Meta key for a backend-native resume ref, scoped by backend kind and session.
+fn backend_resume_key(backend_kind: &str, session_id: &str) -> String {
+    format!("provider_resume:{backend_kind}:{session_id}")
+}
+
+/// 读取某会话持久化的后端原生会话引用 / Load the persisted native resume ref of a session.
+fn load_backend_resume(store: &Store, backend_kind: &str, session_id: &str) -> Option<String> {
+    let key = backend_resume_key(backend_kind, session_id);
+    let raw: Option<String> = store
+        .read_with(move |c| {
+            Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1", [&key], |r| {
+                r.get::<_, String>(0)
+            })
+            .ok())
+        })
+        .ok()
+        .flatten();
+    let value: Value = serde_json::from_str(raw.as_deref()?).ok()?;
+    value
+        .get("native_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
+fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str) {
+    let native_ref = native_ref.trim();
+    if native_ref.is_empty() {
+        return;
+    }
+    let key = backend_resume_key(backend_kind, session_id);
+    let value = json!({ "native_ref": native_ref }).to_string();
+    let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
+        tx.execute(
+            "INSERT INTO meta(key,value_json) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+            (&key, &value),
+        )?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        eprintln!("failed to persist backend resume ref ({backend_kind}/{session_id}): {e}");
+    }
+}
+
+/// 把后端原生会话引用写回 store，供重启后按会话续接。
+/// Sink persisting backend-native resume refs so a restarted process resumes the same conversation.
+#[derive(Clone)]
+struct BackendCheckpointSink {
+    store: Store,
+    session_id: String,
+    backend_kind: String,
+}
+
+impl BackendCheckpointSink {
+    fn persist(&self, native_ref: &str) {
+        persist_backend_resume(&self.store, &self.backend_kind, &self.session_id, native_ref);
+    }
+}
+
 /// 多供应商运行时后端 / Multi-provider RuntimeBackend backed by RequestProviders.
 struct AgyModelStreamAdapter {
     inner: BackendStream,
     dispatcher: Dispatcher,
     session_id: String,
     run_id: String,
+    /// 重启后期望续接的原生引用；用于检测后端静默另起新会话。
+    expected_resume_ref: Option<String>,
+    /// 事件中的 checkpoint 引用 -> 可用于续接的原生会话引用
+    /// （agy: conversation_id；claude: claude_session_id）。
+    resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync>,
+    checkpoint_sink: Option<BackendCheckpointSink>,
+    persisted_ref: Option<String>,
+    warned_divergence: bool,
+}
+
+impl AgyModelStreamAdapter {
+    fn persist_native_ref(&mut self, native_ref: String) {
+        if self.persisted_ref.as_deref() == Some(native_ref.as_str()) {
+            return;
+        }
+        if let Some(ref sink) = self.checkpoint_sink {
+            sink.persist(&native_ref);
+        }
+        self.persisted_ref = Some(native_ref);
+    }
+
+    /// 处理 CheckpointCaptured：持久化续接引用，并在后端另起新会话时明确告警。
+    /// Handle CheckpointCaptured: persist the resume ref and warn on silent conversation resets.
+    fn on_checkpoint(&mut self, raw_ref: &str) {
+        let Some(native_ref) = (self.resume_ref_of)(raw_ref) else {
+            return;
+        };
+        if !self.warned_divergence {
+            if let Some(expected) = self.expected_resume_ref.clone() {
+                if expected != native_ref {
+                    self.warned_divergence = true;
+                    append_observed_event(
+                        &self.dispatcher,
+                        &self.session_id,
+                        "provider.warning",
+                        Some(&self.run_id),
+                        json!({
+                            "message": format!(
+                                "BACKEND_CONTEXT_RESET: 期望续接的原生会话为 {expected}，后端实际使用 {native_ref}；此前对话历史对该后端不可见（未静默当作新会话）。"
+                            ),
+                            "expected_session_ref": expected,
+                            "observed_session_ref": native_ref,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+            }
+        }
+        self.persist_native_ref(native_ref);
+    }
 }
 
 impl Stream for AgyModelStreamAdapter {
@@ -195,10 +310,22 @@ impl Stream for AgyModelStreamAdapter {
                         continue;
                     }
                     BackendEvent::StateChanged { .. } => continue,
-                    BackendEvent::CheckpointCaptured { .. } => continue,
+                    BackendEvent::CheckpointCaptured {
+                        backend_checkpoint_ref,
+                    } => {
+                        self.on_checkpoint(&backend_checkpoint_ref);
+                        continue;
+                    }
                 },
                 Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
-                Poll::Ready(None) => return Poll::Ready(None),
+                Poll::Ready(None) => {
+                    // 流结束时补一次：claude 的会话 id 可能只在 turn_completed 事件里出现。
+                    let tail_ref = (self.resume_ref_of)("");
+                    if let Some(native_ref) = tail_ref {
+                        self.persist_native_ref(native_ref);
+                    }
+                    return Poll::Ready(None);
+                }
                 Poll::Pending => return Poll::Pending,
             }
         }
@@ -212,6 +339,9 @@ pub struct ProviderRegistry {
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
+    /// Injected by RuntimeService to persist backend-native resume refs.
+    store: Mutex<Option<Store>>,
 }
 
 impl ProviderRegistry {
@@ -223,6 +353,7 @@ impl ProviderRegistry {
             agy_bridge: Mutex::new(None),
             claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
+            store: Mutex::new(None),
         }
     }
 
@@ -244,6 +375,16 @@ impl ProviderRegistry {
 
     pub fn agy_mcp(&self) -> Arc<crate::agy_mcp::AgyMcpServer> {
         Arc::clone(&self.agy_mcp)
+    }
+
+    /// 注入 store（由 RuntimeService 装配），用于持久化后端原生会话引用。
+    /// Attach the store so backend-native resume refs can be persisted and restored.
+    pub fn set_store(&self, store: Store) {
+        *self.store.lock().expect("registry_store") = Some(store);
+    }
+
+    fn store(&self) -> Option<Store> {
+        self.store.lock().expect("registry_store").clone()
     }
 
     pub fn register(&self, entry: ProviderEntry) {
@@ -337,6 +478,7 @@ impl RuntimeBackend for ProviderRegistry {
         let agy_bridge = self.agy_bridge();
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
+        let resume_store = self.store();
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -418,24 +560,44 @@ impl RuntimeBackend for ProviderRegistry {
                             .join("\n")
                     })
                     .unwrap_or_default();
+                // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
+                let resume_ref = resume_store
+                    .as_ref()
+                    .and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                opts.mcp_env = Some(mcp_env);
+                opts.restore_session_id = resume_ref.clone();
                 let stream = claude
-                    .run_turn(
+                    .run_turn_with_options(
                         &session_id,
                         &run_id_ev,
                         &request.model_id,
                         ws_root.to_string_lossy().into_owned(),
                         request.system_layers,
                         &user_prompt,
-                        Some(mcp_env),
-                        request.thinking,
+                        opts,
                         cancel,
                     )
                     .await?;
+                let claude_cb = Arc::clone(&claude);
+                let claude_sid_cb = session_id.clone();
+                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                    Arc::new(move |_raw: &str| claude_cb.claude_session_id(&claude_sid_cb));
+                let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
+                    store: store.clone(),
+                    session_id: session_id.clone(),
+                    backend_kind: entry.kind.clone(),
+                });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
                     inner: stream,
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev,
+                    expected_resume_ref: resume_ref,
+                    resume_ref_of,
+                    checkpoint_sink,
+                    persisted_ref: None,
+                    warned_divergence: false,
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
                     inner,
@@ -479,6 +641,28 @@ impl RuntimeBackend for ProviderRegistry {
                             .join("\n")
                     })
                     .unwrap_or_default();
+                // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态。
+                let resume_ref = resume_store
+                    .as_ref()
+                    .and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                if let Some(ref persisted) = resume_ref {
+                    if !agy.restore_conversation(&session_id, persisted) {
+                        append_observed_event(
+                            &dispatcher,
+                            &session_id,
+                            "provider.warning",
+                            Some(&run_id_ev),
+                            json!({
+                                "message": format!(
+                                    "AGY_RESUME_IGNORED: 内存中已有另一个 AGY conversation，本回合沿用内存值而非持久化值 {persisted}"
+                                ),
+                                "persisted_session_ref": persisted,
+                            }),
+                            None,
+                            auth::now_ms(),
+                        );
+                    }
+                }
                 let stream = agy
                     .run_turn(
                         &session_id,
@@ -491,11 +675,25 @@ impl RuntimeBackend for ProviderRegistry {
                         cancel,
                     )
                     .await?;
+                let resume_ref_of: Arc<dyn Fn(&str) -> Option<String> + Send + Sync> =
+                    Arc::new(|raw: &str| {
+                        Some(raw.trim().to_owned()).filter(|s| !s.is_empty())
+                    });
+                let checkpoint_sink = resume_store.as_ref().map(|store| BackendCheckpointSink {
+                    store: store.clone(),
+                    session_id: session_id.clone(),
+                    backend_kind: entry.kind.clone(),
+                });
                 let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
                     inner: stream,
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev,
+                    expected_resume_ref: resume_ref,
+                    resume_ref_of,
+                    checkpoint_sink,
+                    persisted_ref: None,
+                    warned_divergence: false,
                 });
                 let wrapped: ModelStream = Box::pin(LiveBridgeStream {
                     inner,
@@ -1768,6 +1966,9 @@ struct ActiveSessionState {
     workspace_root: PathBuf,
     features: Arc<Mutex<HarnessFeatures>>,
     policy_id: Arc<Mutex<String>>,
+    /// 保留工具执行器，取消归档时可原样重新注册 MCP 凭证。
+    /// Kept so un-archiving can re-register the MCP credentials for this session.
+    tool_runner: Arc<dyn ToolRunner>,
 }
 
 /// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
@@ -1793,6 +1994,8 @@ impl RuntimeService {
         let workspaces_base_dir = store.root_dir().join("workspaces");
         let _ = std::fs::create_dir_all(&workspaces_base_dir);
         let permissions = Arc::new(PermissionManager::new(dispatcher.clone()));
+        // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
+        registry.set_store(store.clone());
         let svc = Self {
             store,
             dispatcher,
@@ -1806,6 +2009,21 @@ impl RuntimeService {
         };
         svc.seed_tiers_if_empty()?;
         Ok(svc)
+    }
+
+    /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
+    /// 返回 (agy 会话数, claude 会话数)。
+    /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
+    pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
+        let mut agy_sessions = 0usize;
+        let mut claude_sessions = 0usize;
+        if let Some(agy) = self.registry.agy_bridge() {
+            agy_sessions = agy.shutdown(timeout).await;
+        }
+        if let Some(claude) = self.registry.claude_bridge() {
+            claude_sessions = claude.shutdown(timeout).await;
+        }
+        (agy_sessions, claude_sessions)
     }
 
     fn seed_tiers_if_empty(&self) -> Result<()> {
@@ -2117,10 +2335,11 @@ impl RuntimeService {
             Arc::clone(&self.permissions),
         ));
 
+        let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
         self.registry.agy_mcp().register_session(
             session_id,
             workspace_root.clone(),
-            Arc::clone(&tool_runner) as Arc<dyn ToolRunner>,
+            Arc::clone(&tool_runner_dyn),
         );
 
         let handle = SessionActorHandle::spawn(cfg, Arc::clone(&self.registry), tool_runner)
@@ -2133,6 +2352,7 @@ impl RuntimeService {
                 workspace_root,
                 features: features_arc,
                 policy_id: policy_arc,
+                tool_runner: tool_runner_dyn,
             },
         );
         Ok(handle)
@@ -2940,6 +3160,30 @@ impl RuntimeService {
             if let Some(claude) = self.registry.claude_bridge() {
                 claude.close_session(&session_id);
             }
+        } else if archived_upd == Some(false) {
+            // 取消归档：MCP 凭证在归档时被注销，而 Actor 仍在 sessions 中，
+            // 若不重新注册，下一回合会在 session_env 处报 "MCP session not registered"。
+            // Un-archiving must re-register the MCP credentials (or rebuild the runtime state),
+            // otherwise the next turn cannot even start AGY.
+            let live = {
+                let sessions = self.sessions.lock().expect("sessions");
+                sessions
+                    .get(&session_id)
+                    .map(|st| (st.workspace_root.clone(), Arc::clone(&st.tool_runner)))
+            };
+            match live {
+                Some((workspace_root, tool_runner)) => {
+                    self.registry.agy_mcp().register_session(
+                        &session_id,
+                        workspace_root,
+                        tool_runner,
+                    );
+                }
+                None => {
+                    // 运行态已被销毁：走完整初始化（会重新注册 MCP）。
+                    let _ = self.ensure_session(&session_id)?;
+                }
+            }
         }
 
         Ok(out)
@@ -3065,18 +3309,38 @@ impl RuntimeService {
 
         if !was_replayed {
             if delivery == "steer" {
+                let agy_run_before = self
+                    .registry
+                    .agy_bridge()
+                    .and_then(|agy| agy.active_turn_run_id(&session_id));
                 let was_cancelling = self
                     .registry
                     .agy_bridge()
                     .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
+                let claude_run_before = self
+                    .registry
+                    .claude_bridge()
+                    .and_then(|claude| claude.active_turn_run_id(&session_id));
                 let actor_cancelled = handle.cancel_active_turn().await.unwrap_or(false);
                 if let Some(agy) = self.registry.agy_bridge() {
-                    if was_cancelling || (!actor_cancelled && agy.has_active_turn(&session_id)) {
+                    // 兜底强杀同样必须落在同一个回合上：取消前后活跃 run 必须一致，
+                    // 否则会误杀刚启动的新回合。
+                    // The fallback cancel must target the same run observed before cancellation.
+                    let agy_run_after = agy.active_turn_run_id(&session_id);
+                    if should_signal_backend_cancel_for_active_run(
+                        actor_cancelled,
+                        was_cancelling,
+                        agy_run_before.as_deref(),
+                        agy_run_after.as_deref(),
+                    ) {
                         agy.signal_session_cancel(&session_id);
                     }
                 }
                 if let Some(claude) = self.registry.claude_bridge() {
-                    if !actor_cancelled && claude.has_active_turn(&session_id) {
+                    let claude_run_after = claude.active_turn_run_id(&session_id);
+                    if !actor_cancelled
+                        && matched_active_run(claude_run_before.as_deref(), claude_run_after.as_deref())
+                    {
                         claude.signal_session_cancel(&session_id);
                     }
                 }
@@ -3391,21 +3655,36 @@ impl RuntimeService {
             .to_owned();
 
         let handle = self.ensure_session(&session_id)?;
+        let agy_run = self
+            .registry
+            .agy_bridge()
+            .and_then(|agy| agy.active_turn_run_id(&session_id));
         let was_cancelling = self
             .registry
             .agy_bridge()
             .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
+        let claude_run = self
+            .registry
+            .claude_bridge()
+            .and_then(|claude| claude.active_turn_run_id(&session_id));
         let cancelled = handle
             .cancel_run(RunId::new(&run_id))
             .await
             .map_err(|_| Error::internal())?;
         if let Some(agy) = self.registry.agy_bridge() {
-            if was_cancelling || (!cancelled && agy.has_active_turn(&session_id)) {
+            // 兜底强杀前必须核对 run_id：针对旧 run 的停止请求不得取消已经启动的新 run。
+            // The fallback kill must match the requested run id, never just "session is busy".
+            if should_signal_backend_cancel(
+                cancelled,
+                was_cancelling,
+                agy_run.as_deref(),
+                &run_id,
+            ) {
                 agy.signal_session_cancel(&session_id);
             }
         }
         if let Some(claude) = self.registry.claude_bridge() {
-            if !cancelled && claude.has_active_turn(&session_id) {
+            if !cancelled && claude_run.as_deref() == Some(run_id.as_str()) {
                 claude.signal_session_cancel(&session_id);
             }
         }
@@ -3529,6 +3808,33 @@ fn parse_session_selector(value: &Value, tier: Tier) -> Result<harness_types::Mo
     };
     Ok(harness_types::ModelSelector { tier: Some(tier), explicit_model, thinking,
         duration: harness_types::OverrideDuration::Pinned })
+}
+
+/// 兜底后端取消是否应发出：请求针对的 run 必须仍是该会话的活跃回合。
+/// Whether a fallback backend cancel may fire: the requested run must still be active.
+fn should_signal_backend_cancel(
+    actor_cancelled: bool,
+    was_cancelling: bool,
+    active_run_id: Option<&str>,
+    target_run_id: &str,
+) -> bool {
+    active_run_id == Some(target_run_id) && (was_cancelling || !actor_cancelled)
+}
+
+/// 取消前后仍是同一个活跃回合 / Same active run before and after (no explicit run id case).
+fn matched_active_run(before: Option<&str>, after: Option<&str>) -> bool {
+    matches!((before, after), (Some(b), Some(a)) if b == a)
+}
+
+/// steer 的兜底取消：只有同一回合仍活跃才允许二次信号，避免误杀新回合。
+/// Steer fallback cancel, bound to the run that was active before the actor cancel.
+fn should_signal_backend_cancel_for_active_run(
+    actor_cancelled: bool,
+    was_cancelling: bool,
+    run_before: Option<&str>,
+    run_after: Option<&str>,
+) -> bool {
+    matched_active_run(run_before, run_after) && (was_cancelling || !actor_cancelled)
 }
 
 fn record_runtime_error(dispatcher: &Dispatcher, session_id: &str, run_id: Option<&str>, phase: &str, error: &str) {

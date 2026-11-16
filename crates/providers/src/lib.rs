@@ -9,6 +9,7 @@ pub mod chat_completions;
 pub mod chatgpt;
 pub mod responses;
 pub mod stream;
+pub(crate) mod process_job;
 
 use std::collections::VecDeque;
 use std::future::Future;
