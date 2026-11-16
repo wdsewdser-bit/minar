@@ -7,7 +7,7 @@ pub mod replay;
 pub mod rpc;
 pub mod runtime_bridge;
 pub mod provider_catalog;
-use auth::{Allowlist, Auth, COOKIE_NAME};
+use auth::{Allowlist, Auth};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, HeaderMap, StatusCode},
@@ -157,6 +157,7 @@ impl Server {
             .route("/rpc", get(rpc::upgrade))
             .route("/auth/pair/consume", post(consume))
             .route("/auth/local/consume", post(consume_local))
+            .route("/auth/local/browser", post(local_browser))
             .route("/auth/session", get(session))
             .route("/auth/logout", post(logout))
             .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -278,7 +279,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(headers) = renew_headers {
             if let Ok(Some(token)) = server.auth.renew_cookie(&headers, auth::now_ms()) {
-                if let Ok(value) = session_cookie(&token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
+                if let Ok(value) = session_cookie(&headers, &token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
                     response.headers_mut().insert(header::SET_COOKIE, value);
                 }
             }
@@ -356,14 +357,26 @@ async fn static_asset(
     )
         .into_response()
 }
-fn session_cookie(token: &str, secure: bool) -> Result<header::HeaderValue> {
+fn session_cookie(headers: &HeaderMap, token: &str, secure: bool) -> Result<header::HeaderValue> {
+    let name = auth::cookie_name(headers)?;
     let secure = if secure { "; Secure" } else { "" };
-    format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
+    format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
         .parse().map_err(|_| Error::internal())
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalConsume { token: String }
+async fn local_browser(
+    State(server): State<Server>, Extension(ingress): Extension<Ingress>, headers: HeaderMap,
+) -> Result<Response> {
+    let origin = auth::single(&headers, "origin")?.ok_or_else(Error::forbidden)?;
+    let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
+    if ingress.lan || !server.allowlist.local_origin_allowed(origin, host) { return Err(Error::forbidden()); }
+    let (grant, token) = server.auth.login_local_browser(auth::now_ms())?;
+    let mut response = Json(grant).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&headers, &token, false)?);
+    Ok(response)
+}
 async fn consume_local(
     State(server): State<Server>,
     Extension(ingress): Extension<Ingress>,
@@ -376,7 +389,7 @@ async fn consume_local(
     let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
     let (grant, token) = server.auth.consume_local_login(&input.token, local, auth::now_ms())?;
     let mut response = Json(grant).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, origin.is_some_and(|o| o.starts_with("https://")))?);
+    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&headers, &token, origin.is_some_and(|o| o.starts_with("https://")))?);
     Ok(response)
 }
 #[derive(Deserialize)]
@@ -417,7 +430,7 @@ async fn consume(
     let mut response;
     if let Some(o) = origin {
         response = Json(grant).into_response();
-        response.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, o.starts_with("https://"))?);
+        response.headers_mut().insert(header::SET_COOKIE, session_cookie(&headers, &token, o.starts_with("https://"))?);
     } else {
         grant.token = Some(token);
         response = Json(grant).into_response();
@@ -458,7 +471,7 @@ async fn logout(
     let mut response = Json(json!({"ok":true})).into_response();
     response.headers_mut().insert(
         header::SET_COOKIE,
-        format!("{COOKIE_NAME}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}")
+        format!("{}=; Path=/; HttpOnly; SameSite=Strict; Max-Age=0{secure}", auth::cookie_name(&headers)?)
             .parse()
             .map_err(|_| Error::internal())?,
     );

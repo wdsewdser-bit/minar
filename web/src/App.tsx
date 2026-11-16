@@ -286,7 +286,12 @@ export function App() {
 
     const restoreCookie = async (): Promise<boolean> => {
       const version=authGeneration.current();
-      const session = await fetchAuthSession();
+      let session = await fetchAuthSession();
+      if (!session && !isLanEntry(window.location.hostname)) {
+        const response = await fetch("/auth/local/browser", {method:"POST", credentials:"same-origin"});
+        if (!response.ok) throw new Error("本机登录失败 / Local login failed");
+        session = await fetchAuthSession();
+      }
       if(!authGeneration.isCurrent(version))return !!authSession();
       setAuthSession(session);
       if (session && !client.isConnected) await connectAndBootstrap();
@@ -299,7 +304,12 @@ export function App() {
     const refreshAuth = async () => {
       try {
         const hadSession = !!authSession();const version=authGeneration.current();
-        const session = await fetchAuthSession();
+        let session = await fetchAuthSession();
+      if (!session && !isLanEntry(window.location.hostname)) {
+        const response = await fetch("/auth/local/browser", {method:"POST", credentials:"same-origin"});
+        if (!response.ok) throw new Error("本机登录失败 / Local login failed");
+        session = await fetchAuthSession();
+      }
         if(!authGeneration.isCurrent(version))return;
         setAuthSession(session);
         if (!session) client.disconnect();
@@ -601,10 +611,10 @@ export function App() {
           <Show when={canManage()}>
             <button
               type="button"
-              class={view() === "devices" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+              class="btn-primary" title="手机扫码配对入口 / Phone pairing QR"
               onClick={() => setView((v) => (v === "devices" ? "chat" : "devices"))}
             >
-              📱 手机配对 / Pair phone
+              📱 显示手机配对二维码 / Phone pairing QR
             </button>
           </Show>
           <button type="button" class="btn-secondary btn-sm" onClick={()=>setView("providers")}>供应商 / 账户</button>
@@ -656,10 +666,10 @@ export function App() {
       </Show>
 
       {/* Pair / Auth Banner when disconnected */}
-      <Show when={!authSession() && state().connection.status !== "connected"}>
+      <Show when={isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected"}>
         <form class="pair-bar" onSubmit={handlePair}>
           <strong>电脑登录 / 手机配对 · Desktop login / Phone pairing</strong>
-          <Show when={!isLanEntry(window.location.hostname)}><p>电脑通常由启动时自动打开的链接登录。链接失效时重新打开启动链接，或从认证目录的 auth.key 读取主密钥兜底（默认 %USERPROFILE%/.harness/auth.key；使用 --auth-dir 时在该目录）。/ Desktop: use the startup login link, or the auth.key file in your auth directory.</p></Show>
+
           <span>手机请扫电脑“手机配对”页上的二维码，配对一次即可。/ Scan the PC pairing QR once.</span>
           <Show when={pairError()}><span role="alert" class="pair-error">{pairError()}</span></Show>
           <input

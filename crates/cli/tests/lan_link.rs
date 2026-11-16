@@ -78,7 +78,7 @@ fn http_blocking(
         request.push_str(&format!("Origin: {o}\r\n"));
     }
     if let Some(c) = cookie {
-        request.push_str(&format!("Cookie: harness_session={c}\r\n"));
+        request.push_str(&format!("Cookie: harness_session_{}={c}\r\n", host.rsplit(':').next().unwrap()));
     }
     request.push_str("\r\n");
     request.push_str(body);
@@ -194,7 +194,7 @@ async fn connect(
     if let Some(c) = cookie {
         request
             .headers_mut()
-            .insert("cookie", format!("harness_session={c}").parse().unwrap());
+            .insert("cookie", format!("harness_session_{port}={c}").parse().unwrap());
     }
     if let Some(b) = bearer {
         request
@@ -302,7 +302,7 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     let raw_cookie = headers.iter().find(|(k, _)| k == "set-cookie").unwrap().1.clone();
     assert!(raw_cookie.contains("Max-Age=34560000"));
     assert!(raw_cookie.contains("HttpOnly; SameSite=Strict"));
-    let cookie = raw_cookie.split(';').next().unwrap().strip_prefix("harness_session=").unwrap().to_owned();
+    let cookie = raw_cookie.split(';').next().unwrap().split_once('=').unwrap().1.to_owned();
     let device_id = serde_json::from_str::<Value>(&body).unwrap()["device_id"].as_str().unwrap().to_owned();
     for _ in 0..2 {
         let (status, _, _) = http((ip, port), "GET", "/auth/session", host.clone(), Some(origin.clone()), Some(cookie.clone()), String::new()).await;
@@ -472,8 +472,8 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
         .split(';')
         .next()
         .unwrap()
-        .strip_prefix("harness_session=")
-        .unwrap()
+        .split_once('=')
+        .unwrap().1
         .to_owned();
     let grant: Value = serde_json::from_str(&body).unwrap();
     let phone_device = grant["device_id"].as_str().unwrap().to_owned();

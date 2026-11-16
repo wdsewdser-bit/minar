@@ -41,3 +41,63 @@ async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
     assert!(info["pair_url"].is_null());
     assert!(info["lan_url"].is_null());
 }
+
+#[tokio::test]
+async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
+    use axum::{body::Body,http::Request};
+    use tower::ServiceExt;
+    let (mut server,_dir)=fixture();
+    let mut hosts=Vec::new(); let mut origins=Vec::new();
+    Allowlist::add_loopback(8787,&mut hosts,&mut origins);
+    server.allowlist=Allowlist::new(hosts,origins).unwrap();
+    server.auth.bootstrap(&auth::random_secret().unwrap(),auth::now_ms()).unwrap();
+    for (lan,method,origin,host,ok) in [
+        (false,"POST",Some("http://127.0.0.1:8787"),"127.0.0.1:8787",true),
+        (false,"POST",Some("http://localhost:8787"),"localhost:8787",true),
+        (false,"POST",Some("http://[::1]:8787"),"[::1]:8787",true),
+        (true,"POST",Some("http://127.0.0.1:8787"),"127.0.0.1:8787",false),
+        (false,"POST",Some("http://127.0.0.1:18803"),"127.0.0.1:8787",false),
+        (false,"POST",None,"127.0.0.1:8787",false),
+        (false,"GET",Some("http://127.0.0.1:8787"),"127.0.0.1:8787",false),
+    ] {
+        let mut request=Request::builder().method(method).uri("/auth/local/browser").header("host",host)
+            .header("x-forwarded-for","127.0.0.1").header("x-forwarded-host","127.0.0.1:8787");
+        if let Some(origin)=origin {request=request.header("origin",origin);}
+        let router=if lan {server.clone().router_lan()}else{server.clone().router()};
+        let response=router.oneshot(request.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(response.status().is_success(),ok,"{lan} {method} {origin:?} {host}");
+        assert_eq!(response.headers().contains_key("set-cookie"),ok);
+    }
+}
+
+#[tokio::test]
+async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
+    use axum::{body::Body,http::Request};
+    use tower::ServiceExt;
+    let (server,_dir)=fixture();
+    server.auth.bootstrap(&auth::random_secret().unwrap(),auth::now_ms()).unwrap();
+    let mut cookies=Vec::new();
+    for port in [18801,18803] {
+        let mut instance=server.clone();
+        let mut hosts=Vec::new();let mut origins=Vec::new();
+        Allowlist::add_loopback(port,&mut hosts,&mut origins);
+        instance.allowlist=Allowlist::new(hosts,origins).unwrap();
+        let response=instance.clone().router().oneshot(Request::builder().method("POST").uri("/auth/local/browser")
+            .header("host",format!("127.0.0.1:{port}")).header("origin",format!("http://127.0.0.1:{port}"))
+            .body(Body::empty()).unwrap()).await.unwrap();
+        assert!(response.status().is_success());
+        let cookie=response.headers()["set-cookie"].to_str().unwrap();
+        assert!(cookie.starts_with(&format!("harness_session_{port}=")));
+        assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
+        cookies.push(cookie.split(';').next().unwrap().to_owned());
+    }
+    let jar=cookies.join("; ");
+    for port in [18801,18803] {
+        let mut instance=server.clone();let mut h=Vec::new();let mut o=Vec::new();
+        Allowlist::add_loopback(port,&mut h,&mut o);instance.allowlist=Allowlist::new(h,o).unwrap();
+        let response=instance.router().oneshot(Request::builder().uri("/auth/session")
+            .header("host",format!("127.0.0.1:{port}")).header("origin",format!("http://127.0.0.1:{port}"))
+            .header("cookie",&jar).body(Body::empty()).unwrap()).await.unwrap();
+        assert!(response.status().is_success(),"each port must retain its own login");
+    }
+}

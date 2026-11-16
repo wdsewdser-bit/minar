@@ -31,7 +31,12 @@ pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
 const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
-pub const COOKIE_NAME: &str = "harness_session";
+pub const COOKIE_NAME: &str = "harness_session_8787";
+pub fn cookie_name(headers: &HeaderMap) -> Result<String> {
+    let host = single(headers, "host")?.unwrap_or("127.0.0.1:8787");
+    let authority: axum::http::uri::Authority = host.parse().map_err(|_| Error::forbidden())?;
+    Ok(format!("harness_session_{}", authority.port_u16().unwrap_or(80)))
+}
 /// 浏览器凭据滑动保留 400 天 / Sliding browser credential lifetime: 400 days.
 pub const COOKIE_MAX_AGE: i64 = 400 * 24 * 60 * 60;
 pub const COOKIE_RENEW_MS: i64 = 24 * 60 * 60 * 1000;
@@ -142,6 +147,14 @@ impl Allowlist {
         }
     }
 
+    pub(crate) fn local_origin_allowed(&self, origin: &str, host: &str) -> bool {
+        self.hosts.iter().filter_map(|h| h.parse::<axum::http::uri::Authority>().ok())
+            .filter(|a| matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]"))
+            .filter_map(|a| a.port_u16()).next().is_some_and(|port| {
+                let aliases = [format!("127.0.0.1:{port}"), format!("localhost:{port}"), format!("[::1]:{port}")];
+                aliases.iter().any(|h| h == host) && aliases.iter().any(|h| origin == format!("http://{h}"))
+            })
+    }
     pub fn new(hosts: Vec<String>, origins: Vec<String>) -> Result<Self> {
         if hosts.is_empty()
             || hosts
@@ -220,7 +233,7 @@ fn cookie(h: &HeaderMap) -> Result<Option<String>> {
     let mut found = None;
     for piece in raw.split(';') {
         if let Some((k, v)) = piece.trim().split_once('=') {
-            if k == COOKIE_NAME {
+            if k == cookie_name(h)? {
                 if found.is_some() {
                     return Err(Error::unauthenticated());
                 }
@@ -334,6 +347,11 @@ impl Auth {
         self.consume(&code, "Local browser", "web", true, at)
     }
     /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
+    pub fn login_local_browser(&self, at: i64) -> Result<(PairGrant, String)> {
+        let actor = self.local_admin()?;
+        let (code, _) = self.create_pair(&actor, ALL_SCOPES.to_vec(), 1, at)?;
+        self.consume(&code, "Local browser", "web", true, at)
+    }
     pub fn renew_cookie(&self, headers: &HeaderMap, at: i64) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
         let device = self.cookie_session(headers, at)?;

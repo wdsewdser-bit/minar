@@ -87,7 +87,7 @@ impl Fixture {
         }
         if let Some(c) = cookie {
             // 传设备 token，这里拼成 Cookie 头 / Callers pass the device token; the header is built here.
-            req = req.header("cookie", format!("{COOKIE_NAME}={c}"));
+            req = req.header("cookie", format!("harness_session_{}={c}", host.rsplit(':').next().unwrap()));
         }
         let router = if lan {
             self.server.clone().router_lan()
@@ -157,7 +157,7 @@ async fn durable_cookie_renews_daily_and_revocation_is_immediate() {
     assert_eq!(status, StatusCode::OK);
     let cookie = headers["set-cookie"].to_str().unwrap();
     assert!(cookie.contains("Max-Age=34560000"));
-    let token = cookie.split(';').next().unwrap().strip_prefix("harness_session=").unwrap();
+    let token = cookie.split(';').next().unwrap().split_once('=').unwrap().1;
     let (status, headers, _) = f.http(true, "GET", "/auth/session", LAN_HOST, None, Some(token), Value::Null).await;
     assert_eq!(status, StatusCode::OK);
     assert!(!headers.contains_key("set-cookie"));
@@ -259,7 +259,7 @@ impl Running {
         }
         if let Some(c) = cookie {
             r.headers_mut()
-                .insert("cookie", format!("{COOKIE_NAME}={c}").parse().unwrap());
+                .insert("cookie", format!("harness_session_{}={c}", host.rsplit(':').next().unwrap()).parse().unwrap());
         }
         if let Some(b) = bearer {
             r.headers_mut()
