@@ -1,0 +1,2 @@
+import test from "node:test";import assert from "node:assert/strict";import {buildWarning} from "../src/buildVersion.ts";
+test("matching builds are silent; mismatched and old unmarked backends warn clearly",()=>{assert.equal(buildWarning("abc","abc"),"");assert.match(buildWarning("abc","def"),/版本不一致/);assert.match(buildWarning("abc",undefined),/无法核对/);assert.match(buildWarning("abc-dirty","abc-dirty"),/未提交/);});

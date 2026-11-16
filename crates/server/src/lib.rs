@@ -150,7 +150,7 @@ impl Server {
         let router = Router::new()
             .route(
                 "/healthz",
-                get(|| async { Json(json!({"ok":true,"protocol_major":1})) }),
+                get(|| async { Json(json!({"ok":true,"protocol_major":1,"backend_commit":env!("HARNESS_BUILD_COMMIT")})) }),
             )
             .route("/", get(index))
             .route("/{*path}", get(static_asset))

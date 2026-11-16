@@ -591,7 +591,7 @@ async fn http_boundary_health_and_csrf_cookie_logout_contract() {
         .http("GET", "/healthz", None, None, None, Value::Null)
         .await;
     assert_eq!(status, StatusCode::OK);
-    assert_eq!(v, json!({"ok":true,"protocol_major":1}));
+    assert_eq!(v["ok"],true);assert_eq!(v["protocol_major"],1);assert_eq!(v["backend_commit"],env!("HARNESS_BUILD_COMMIT"));
     assert_eq!(
         f.http("GET", "/healthz", Some("null"), None, None, Value::Null)
             .await

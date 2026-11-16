@@ -75,7 +75,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let web_dist = web_dist_override
         .or_else(|| cfg.web_dist.clone())
-        .unwrap_or_else(|| PathBuf::from("web/dist"));
+        .map(Ok).unwrap_or_else(harness_cli::web_assets::resolve_default_dist)?;
+    let web_dist=std::fs::canonicalize(&web_dist).unwrap_or(web_dist);
+    eprintln!("Web dist: {}",web_dist.display());
     if !web_dist.join("index.html").is_file() {
         eprintln!(
             "Warning: web/dist not found at {}; serving built-in fallback page (build web/ to enable UI).",

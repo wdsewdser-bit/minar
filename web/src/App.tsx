@@ -8,6 +8,7 @@ import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { followTimeline } from "./followScroll.ts";
+import {buildWarning,webCommit} from "./buildVersion.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
@@ -56,6 +57,8 @@ export function App() {
   const [pairError, setPairError] = createSignal("");
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration=new AuthGeneration();
+  const [buildMismatch,setBuildMismatch]=createSignal("");
+  onMount(()=>{void fetch("/healthz",{cache:"no-store"}).then(r=>r.json()).then(info=>setBuildMismatch(buildWarning(webCommit,info.backend_commit))).catch(()=>setBuildMismatch("构建版本检查失败 / Build version check failed"));});
   const [actionFeedback,setActionFeedback]=createSignal("");
   let timelineContainer:HTMLDivElement|undefined;
   const attachTimeline=(content:HTMLDivElement)=>{onMount(()=>{if(timelineContainer){const cleanup=followTimeline(timelineContainer,content);onCleanup(cleanup);}});};
@@ -645,6 +648,7 @@ export function App() {
         </div>
       </header>
 
+      <Show when={buildMismatch()}><div class="notice-banner badge-warn" role="alert">{buildMismatch()}</div></Show>
       {/* Capability / Warning Notices */}
       <Show when={state().notices.length > 0}>
         <div class="notices-bar">
