@@ -112,6 +112,8 @@ pub struct ClaudeTurnOptions {
     pub system_squash: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
+    /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
+    pub enable_thinking_tail_strip: Option<bool>,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -124,6 +126,7 @@ impl Default for ClaudeTurnOptions {
             system_squash: None,
             mcp_env: None,
             streaming_input: true,
+            enable_thinking_tail_strip: None,
         }
     }
 }
@@ -2136,6 +2139,7 @@ impl ClaudeBridge {
         let model_id = model_id.into();
         let workspace_root = workspace_root.into();
         let user_prompt = user_prompt.into();
+        let strip_for_turn = options.enable_thinking_tail_strip.unwrap_or(true);
 
         let config = self.config.clone();
         let runner = Arc::clone(&self.runner);
@@ -2592,6 +2596,7 @@ impl ClaudeBridge {
                                     .expect("capabilities")
                                     .can_tail_strip_thinking;
                                 let can_strip = config.enable_thinking_tail_strip
+                                    && strip_for_turn
                                     && config.auto_strip_tail_on_idle
                                     && live_can_strip
                                     && !strip_degraded;

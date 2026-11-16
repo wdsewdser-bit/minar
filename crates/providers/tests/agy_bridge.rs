@@ -303,7 +303,7 @@ fn parses_usage_fixture_into_gemini_and_argon_buckets() {
 }
 
 #[test]
-fn builds_stripped_agent_md_and_cleans_only_harness_prefix_dirs() {
+fn builds_stripped_agent_md_and_preserves_unowned_harness_dirs() {
     let tmp = TempDir::new("agents");
     let agents_dir = &tmp.path;
 
@@ -326,11 +326,32 @@ fn builds_stripped_agent_md_and_cleans_only_harness_prefix_dirs() {
     std::fs::create_dir_all(agents_dir.join("other-agent")).unwrap();
 
     let removed = cleanup_stale_harness_agents(agents_dir).expect("cleanup");
-    assert_eq!(removed, 2);
-    assert!(!agents_dir.join("harness-old-1").exists());
-    assert!(!agents_dir.join("harness-old-2").exists());
+    assert_eq!(removed, 0);
+    assert!(agents_dir.join("harness-old-1").exists());
+    assert!(agents_dir.join("harness-old-2").exists());
     assert!(agents_dir.join("cc-delegate-work/agent.md").is_file());
     assert!(agents_dir.join("other-agent").is_dir());
+}
+
+#[test]
+fn startup_cleanup_preserves_other_databases_live_sessions_and_legacy_agents() {
+    use harness_providers::agy_bridge::{write_owned_session_agent,cleanup_owned_harness_agents};
+    let dir=TempDir::new("owned_agents"); let owner=TempDir::new("owner");let foreign=TempDir::new("foreign_owner");
+    for (sid,root) in [("live",owner.path.as_path()),("orphan",owner.path.as_path()),("foreign",foreign.path.as_path())] {
+        write_owned_session_agent(dir.path.as_path(),sid,"keep bytes",Some(root)).unwrap();
+    }
+    write_owned_session_agent(dir.path.as_path(),"legacy","legacy bytes",None).unwrap();
+    write_owned_session_agent(dir.path.as_path(),"malformed","malformed bytes",None).unwrap();
+    std::fs::write(dir.path.join("harness-malformed/harness-owner.json"),"{").unwrap();
+    write_owned_session_agent(dir.path.as_path(),"wrong-name","mismatch bytes",Some(owner.path.as_path())).unwrap();
+    std::fs::rename(dir.path.join("harness-wrong-name"),dir.path.join("harness-renamed")).unwrap();
+    let sessions=std::collections::BTreeSet::from(["live".to_owned()]);
+    assert_eq!(cleanup_owned_harness_agents(dir.path.as_path(),owner.path.as_path(),&sessions).unwrap(),1);
+    assert!(!dir.path.as_path().join("harness-orphan").exists());
+    for sid in ["live","foreign","legacy","malformed","renamed"] {assert!(dir.path.as_path().join(format!("harness-{sid}/agent.md")).is_file());}
+    // 不同服务数据目录不能互删，现存会话重复启动也保留。/ Different services cannot cross-delete; restarts preserve existing sessions.
+    assert_eq!(cleanup_owned_harness_agents(dir.path.as_path(),owner.path.as_path(),&sessions).unwrap(),0);
+    assert_eq!(cleanup_owned_harness_agents(dir.path.as_path(),foreign.path.as_path(),&std::collections::BTreeSet::from(["foreign".into()])).unwrap(),0);
 }
 
 #[test]
@@ -589,6 +610,8 @@ async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
         });
     }
     let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        // 取消替身也必须隔离 agent，不能写入用户全局目录。/ Cancellation mocks must also isolate agents from the user directory.
+        agents_dir: Some(tmp.path.join("agents")),
         auto_register_mcp: false, ..AgyBridgeConfig::default()
     }, runner.clone());
     let cwd = tmp.path.to_string_lossy();

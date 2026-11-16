@@ -44,6 +44,8 @@ pub struct AgyBridgeConfig {
     pub usage_cache_ttl: Duration,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
+    /// 归属数据目录；无归属标记的 agent 不参与启动清理。/ Data-directory owner; unmarked agents are never startup-cleaned.
+    pub agent_owner: Option<PathBuf>,
     pub brain_dir: Option<PathBuf>,
     pub mcp_config_path: Option<PathBuf>,
     pub mcp_server_script: Option<PathBuf>,
@@ -63,6 +65,7 @@ impl Default for AgyBridgeConfig {
             usage_cache_ttl: Duration::from_secs(30),
             agy_bin: None,
             agents_dir: default_agents_dir(),
+            agent_owner: None,
             brain_dir: default_brain_dir(),
             mcp_config_path: default_mcp_config_path(),
             mcp_server_script: default_mcp_server_script(),
@@ -337,26 +340,36 @@ pub fn remove_session_agent(agents_dir: &Path, session_id: &str) -> std::io::Res
     Ok(())
 }
 
-/// 守护进程启动清理：仅删除 `harness-*` 前缀目录，绝不触碰 `cc-delegate-*` 等其他目录。
-pub fn cleanup_stale_harness_agents(agents_dir: &Path) -> std::io::Result<usize> {
-    if !agents_dir.exists() {
-        return Ok(0);
+/// 旧接口无法证明归属，保守保留所有目录。/ Legacy callers cannot prove ownership, so preserve all directories.
+pub fn cleanup_stale_harness_agents(_agents_dir: &Path) -> std::io::Result<usize> { Ok(0) }
+
+/// 写入可验证归属；只有同数据目录且数据库已无该会话才允许启动清理。/ Record ownership; cleanup requires the same data directory and a missing DB session.
+pub fn write_owned_session_agent(dir: &Path, sid: &str, content: &str, owner: Option<&Path>) -> Result<PathBuf, ProviderError> {
+    let path=write_session_agent(dir,sid,content)?;
+    if let Some(owner)=owner {
+        let owner=std::fs::canonicalize(owner).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+        let marker=serde_json::json!({"data_dir":owner.to_string_lossy(),"session_id":sid});
+        std::fs::write(path.parent().unwrap().join("harness-owner.json"),marker.to_string()).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
     }
-    let mut removed = 0usize;
-    for entry in std::fs::read_dir(agents_dir)? {
-        let entry = entry?;
-        let file_name = entry.file_name();
-        let Some(name) = file_name.to_str() else {
-            continue;
-        };
-        if !name.starts_with("harness-") {
-            continue;
-        }
-        let ft = entry.file_type()?;
-        if ft.is_dir() {
-            std::fs::remove_dir_all(entry.path())?;
-            removed += 1;
-        }
+    Ok(path)
+}
+
+/// 不删除其他数据目录、数据库内仍存在、旧版未标记或标记损坏的 agent。/ Preserve foreign, live, legacy and malformed-marker agents.
+pub fn cleanup_owned_harness_agents(dir: &Path, owner: &Path, sessions: &std::collections::BTreeSet<String>) -> std::io::Result<usize> {
+    if !dir.exists() {return Ok(0);}
+    let owner=std::fs::canonicalize(owner)?.to_string_lossy().into_owned();
+    let mut removed=0;
+    for entry in std::fs::read_dir(dir)? {
+        let entry=entry?;
+        if !entry.file_type()?.is_dir() {continue;}
+        let name=entry.file_name().to_string_lossy().into_owned();
+        if !name.starts_with("harness-") {continue;}
+        let marker=std::fs::read(entry.path().join("harness-owner.json")).ok().and_then(|b|serde_json::from_slice::<serde_json::Value>(&b).ok());
+        let Some(marker)=marker else {continue;};
+        let Some(sid)=marker["session_id"].as_str() else {continue;};
+        if marker["data_dir"].as_str()!=Some(owner.as_str()) || name!=agent_name_for_session(sid) || sessions.contains(sid) {continue;}
+        std::fs::remove_dir_all(entry.path())?;
+        removed+=1;
     }
     Ok(removed)
 }
@@ -1391,12 +1404,15 @@ impl AgyBridge {
         self.agy_version.lock().expect("agy_version").clone()
     }
 
-    /// 启动时清理残留的 `harness-*` agent 目录 / Clean up leftover `harness-*` agent dirs.
-    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> {
-        let Some(dir) = self.config.agents_dir.as_deref() else {
-            return Ok(0);
-        };
-        cleanup_stale_harness_agents(dir)
+    /// 兼容旧调用：未知会话存活状态时不清理。/ Legacy call: never clean without session-liveness evidence.
+    pub fn cleanup_stale_agents(&self) -> std::io::Result<usize> { Ok(0) }
+
+    /// 仅回收已证明属于本数据库且会话已不存在的 agent。/ Reclaim only agents owned by this database whose session is gone.
+    pub fn cleanup_stale_agents_for_sessions(&self, sessions: &std::collections::BTreeSet<String>) -> std::io::Result<usize> {
+        match (self.config.agents_dir.as_deref(), self.config.agent_owner.as_deref()) {
+            (Some(dir),Some(owner)) => cleanup_owned_harness_agents(dir,owner,sessions),
+            _ => Ok(0),
+        }
     }
 
     /// 确保 `harness` MCP 服务器已全局注册（不动其他服务器）。
@@ -1743,7 +1759,7 @@ impl AgyBridge {
             let agent_name = agent_name_for_session(&session_id);
             if let Some(agents_dir) = config.agents_dir.as_deref() {
                 let md = build_agent_markdown(&agent_name, &system_layers, &workspace_root);
-                write_session_agent(agents_dir, &session_id, &md)?;
+                write_owned_session_agent(agents_dir, &session_id, &md, config.agent_owner.as_deref())?;
             }
 
             let (conv_id, effective_prompt, mut allow_rules) = {
@@ -2084,7 +2100,7 @@ impl SessionBackendFactory for AgyBridge {
                 &spec.system_layers,
                 &spec.workspace_root,
             );
-            write_session_agent(dir, &sid, &md)
+            write_owned_session_agent(dir, &sid, &md, self.config.agent_owner.as_deref())
         });
 
         Box::pin(async move {

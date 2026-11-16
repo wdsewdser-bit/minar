@@ -75,11 +75,18 @@ async fn main() -> Result<(), Box<dyn Error>> {
         );
     }
 
-    let store = Store::open(StoreConfig::new(data))?;
+    let store = Store::open(StoreConfig::new(&data))?;
     let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
-    let registry = cfg.build_registry(server.dispatcher.clone());
+    let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
     if let Some(agy) = registry.agy_bridge() {
-        let _ = agy.cleanup_stale_agents();
+        let sessions = store.read_with(|c| {
+            let mut query=c.prepare("SELECT id FROM session")?;
+            let sessions=query.query_map([], |r|r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::BTreeSet<_>,_>>()?;
+            Ok(sessions)
+        })?;
+        if let Err(err)=agy.cleanup_stale_agents_for_sessions(&sessions) {
+            eprintln!("Warning: AGY owned-agent cleanup skipped: {err}");
+        }
     }
     if let Some(claude) = registry.claude_bridge() {
         let report = claude.startup_self_check().await;

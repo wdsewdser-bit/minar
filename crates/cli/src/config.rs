@@ -264,9 +264,15 @@ impl AppConfig {
     /// 装配供应商注册表（从环境变量读取 API Key，缺失时不崩溃，仅标记未配置）。
     /// Build ProviderRegistry by reading API keys from env vars; missing keys do not panic.
     pub fn build_registry(&self, dispatcher: Dispatcher) -> Arc<ProviderRegistry> {
+        self.build_registry_for_data(dispatcher, None)
+    }
+
+    /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
+    pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
             context_windows: self.agy_context_windows.clone(),
+            agent_owner: data,
             ..AgyBridgeConfig::default()
         }));
         registry.set_agy_bridge(agy_bridge);

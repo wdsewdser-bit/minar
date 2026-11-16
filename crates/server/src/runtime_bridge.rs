@@ -669,6 +669,11 @@ impl RuntimeBackend for ProviderRegistry {
                     }
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                if let Some(store) = resume_store.as_ref() {
+                    let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_,String>(0))?)).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+                    let features:HarnessFeatures=serde_json::from_str(&serialized).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+                    opts.enable_thinking_tail_strip=Some(features.enable_thinking_tail_strip);
+                }
                 opts.mcp_env = Some(mcp_env);
                 opts.restore_session_id = if reset { None } else { resume_ref.clone() };
                 let stream = claude
@@ -1288,6 +1293,7 @@ struct SessionRunCodeHost {
     tokio_handle: tokio::runtime::Handle,
     async_cancel: CancellationToken,
     tracked_op_succeeded: bool,
+    slump_signal: Option<harness_runtime::SlumpSignal>,
 }
 
 struct RpcCancelHookGuard {
@@ -1397,18 +1403,31 @@ impl RunCodeHost for SessionRunCodeHost {
             ));
         }
 
-        let val = {
+        let result = {
             let mut gw = self.gateway.lock().expect("gateway");
-            gw.call_tool_with_cancel(tool, args, cancel)?
+            gw.call_tool_with_cancel(tool, args, cancel)
         };
+        let signal = gateway_slump_signal(tool, result.as_ref());
+        if signal.is_some() { self.slump_signal=signal; self.tracked_op_succeeded=false; }
+        let val=result?;
         if is_mutating_tool(tool) {
             let bash_aborted = matches!(tool, "bash" | "h.bash")
-                && val.get("cancelled").and_then(Value::as_bool) == Some(true);
-            if !bash_aborted {
+                && val["status"] != "succeeded";
+            if !bash_aborted && gateway_slump_signal(tool, Ok(&val)).is_none() {
+                self.slump_signal=None;
                 self.tracked_op_succeeded = true;
             }
         }
         Ok(val)
+    }
+}
+
+/// 只采集已定义的修订/锚点拒绝与真实 Bash 非零退出，不把权限拒绝计作滑坡。/ Track defined revision/anchor rejections and real nonzero exits, never permission denial.
+fn gateway_slump_signal(tool: &str, result: std::result::Result<&Value,&ToolsError>) -> Option<harness_runtime::SlumpSignal> {
+    match result {
+        Err(err)=>err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
+        Ok(value) if matches!(tool,"bash"|"h.bash") && value["status"]=="failed"=>value["exit_code"].as_i64().filter(|c|*c!=0).and_then(|c|i32::try_from(c).ok()).map(|exit_code|harness_runtime::SlumpSignal::BashNonZeroExit{exit_code}),
+        _=>None,
     }
 }
 
@@ -1612,6 +1631,7 @@ impl ToolRunner for SessionToolRunner {
                         tokio_handle,
                         async_cancel,
                         tracked_op_succeeded: false,
+                        slump_signal: None,
                     };
                     let exec_res = {
                         let mut runner = run_code_runner.lock().expect("run_code_runner");
@@ -1629,7 +1649,7 @@ impl ToolRunner for SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    Ok((exec_res, report, host.tracked_op_succeeded))
+                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_signal))
                 });
 
                 let joined = tokio::select! {
@@ -1644,7 +1664,7 @@ impl ToolRunner for SessionToolRunner {
                 });
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_signal)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
                             let t2 = match pf.status {
@@ -1714,7 +1734,7 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: squash_transaction && report.squash_allowed,
                                     tracked_op_succeeded,
                                     preflight_status: pf_status,
-                                    slump_signal: None,
+                                    slump_signal: slump_signal.clone(),
                                 }
                             }
                             Ok(outcome) => {
@@ -1752,7 +1772,7 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: false,
                                     tracked_op_succeeded: false,
                                     preflight_status: pf_status,
-                                    slump_signal: None,
+                                    slump_signal: slump_signal.clone(),
                                 }
                             }
                             Err(err) => {
@@ -1782,7 +1802,7 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: false,
                                     tracked_op_succeeded: false,
                                     preflight_status: pf_status,
-                                    slump_signal: None,
+                                    slump_signal: slump_signal.clone(),
                                 }
                             }
                         }
@@ -2030,14 +2050,15 @@ impl ToolRunner for SessionToolRunner {
                         None,
                         auth::now_ms(),
                     );
+                    let slump_signal=gateway_slump_signal(&name,Ok(&val));
                     ToolExecResult {
                         output: out_str,
-                        is_error: false,
+                        is_error: slump_signal.is_some(),
                         applied_file_changes: applied_changes,
                         squash_requested: false,
-                        tracked_op_succeeded: is_mutating_tool(&name),
+                        tracked_op_succeeded: is_mutating_tool(&name) && slump_signal.is_none() && (!matches!(name.as_str(),"bash"|"h.bash") || val["status"]=="succeeded"),
                         preflight_status: pf_status,
-                        slump_signal: None,
+                        slump_signal,
                     }
                 }
                 Err(err) => {
@@ -2068,7 +2089,7 @@ impl ToolRunner for SessionToolRunner {
                         squash_requested: false,
                         tracked_op_succeeded: false,
                         preflight_status: None,
-                        slump_signal: None,
+                        slump_signal: err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
                     }
                 }
             }
@@ -4316,6 +4337,21 @@ fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
     }
 }
 
+#[cfg(test)]
+mod review_feature_signal_tests {
+    use super::*;
+    #[test]
+    fn anti_slump_ignores_permissions_cancellation_and_timeout() {
+        let failed=json!({"status":"failed","exit_code":7});
+        assert!(matches!(gateway_slump_signal("bash",Ok(&failed)),Some(harness_runtime::SlumpSignal::BashNonZeroExit{exit_code:7})));
+        for status in ["cancelled","timed_out","succeeded"] {
+            assert!(gateway_slump_signal("bash",Ok(&json!({"status":status,"exit_code":7}))).is_none());
+        }
+        assert!(gateway_slump_signal("bash",Err(&ToolsError::PermissionDenied("denied".into()))).is_none());
+        assert!(gateway_slump_signal("bash",Err(&ToolsError::Cancelled("cancelled".into()))).is_none());
+        assert!(gateway_slump_signal("read",Ok(&failed)).is_none());
+    }
+}
 #[cfg(test)]
 mod w11_review_tests;
 
