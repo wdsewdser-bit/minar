@@ -333,7 +333,8 @@ async fn changed_file_is_rejected_even_when_model_coordinates_are_valid() {
     f.changed = Some((dir.path().join("source.rs"), "changed\n".into()));
     let out = run(Arc::new(f), i).await;
     assert!(out.slices.is_empty());
-    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(out.action, PrefetchAction::Skipped);
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { reason: Some(_), .. }));
 }
 #[tokio::test]
 async fn path_escape_and_unknown_workset_file_are_rejected() {

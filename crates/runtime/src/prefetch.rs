@@ -265,7 +265,7 @@ impl SmartSlicePrefetcher {
                 Ok(Err(e)) => (PrefetchAction::Skipped, vec![], None, vec![e]),
                 Ok(Ok((s, v, d))) => (
                     if s.is_empty() {
-                        PrefetchAction::Pass
+                        if d.is_empty() { PrefetchAction::Pass } else { PrefetchAction::Skipped }
                     } else {
                         PrefetchAction::Prefetch
                     },
