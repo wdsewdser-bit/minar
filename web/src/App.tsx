@@ -7,6 +7,7 @@ import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { followTimeline } from "./followScroll.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
@@ -56,6 +57,8 @@ export function App() {
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration=new AuthGeneration();
   const [actionFeedback,setActionFeedback]=createSignal("");
+  let timelineContainer:HTMLDivElement|undefined;
+  const attachTimeline=(content:HTMLDivElement)=>{onMount(()=>{if(timelineContainer){const cleanup=followTimeline(timelineContainer,content);onCleanup(cleanup);}});};
   const [stopping,setStopping]=createSignal(false);
   const [updatingSession,setUpdatingSession]=createSignal(false);
   const ready = () => !!authSession() && state().connection.status === "connected";
@@ -113,6 +116,8 @@ export function App() {
           }
           break;
         case "event": {
+          if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
+          if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在收尾|finalizing/.test(prev)?"已停止 / Stopped":prev);
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
@@ -427,6 +432,7 @@ export function App() {
     if(!s){await handleCreateSession();return;}
     const sid = s.session_id;
     if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){setView("providers");return;}
+    setActionFeedback("");
     setSendingSince(v=>({...v,[sid]:Date.now()}));
     const sent=await safeRpc(() =>
       sendComposerDraft(
@@ -852,7 +858,7 @@ export function App() {
               </div>
             </div>
 
-            <div class="messages-scroll">
+            <div class="messages-scroll" ref={timelineContainer}><div class="timeline-content" ref={attachTimeline}>
               <Show when={ready() && !state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
               <Show when={waitingSince()}>{since=><div role="status">正在思考 · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
               <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
@@ -911,7 +917,7 @@ export function App() {
                   )}
                 </For>
               </Show>
-            </div>
+            </div></div>
 
             {/* Composer */}
             <form class="composer" onSubmit={handleSendTurn}>

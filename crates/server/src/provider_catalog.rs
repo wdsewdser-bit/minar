@@ -35,7 +35,7 @@ impl ProviderRegistry {
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
-        json!({"items": specs.values().map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback"}))).collect::<Vec<_>>()})
+        json!({"items": specs.values().map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback","models_supplemental":p.models.iter().filter(|id|p.kind.starts_with("claude") && harness_providers::catalog::CLAUDE_KNOWN_AVAILABLE.contains(&id.as_str())).collect::<Vec<_>>()}))).collect::<Vec<_>>()})
     }
     pub async fn check_provider(&self,id:&str)->Result<Value> {
         let p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;

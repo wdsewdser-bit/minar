@@ -10,8 +10,12 @@ export interface ProviderStatus {
 }
 export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh)$/, "");
 export function modelChoices(p?: ProviderStatus, showSonnet=false): string[] {
-  return [...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))]
-    .filter(m=>showSonnet || !p?.kind.startsWith("claude") || !/sonnet/i.test(m));
+  const models=[...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))];
+  const version=(id:string)=>id.match(/^claude-(fable|opus|haiku|sonnet)-(\d+)-(\d+)$/);
+  return models.filter(m=>showSonnet || !p?.kind.startsWith("claude") || !/sonnet/i.test(m)).filter(id=>{
+    const current=version(id);if(!current)return true;
+    return !models.some(other=>{const next=version(other);return next?.[1]===current[1] && (+next[2]>+current[2] || (+next[2]===+current[2] && +next[3]>+current[3]));});
+  });
 }
 export function modelOptionLabel(id:string,p?:ProviderStatus):string {
   return modelLabel(id)+(p?.models_supplemental?.includes(id)?" · 列表未收录，按已知可用加入":"");

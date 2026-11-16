@@ -162,7 +162,9 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 
 .revert-bar { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 
+.timeline-content { flex: 0 0 auto; display: flex; flex-direction: column; gap: 10px; }
 .messages-scroll {
+  overflow-anchor: none;
   flex: 1;
   min-height: 0;
   overflow-y: auto;
