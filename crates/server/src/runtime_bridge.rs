@@ -959,7 +959,7 @@ fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static str> {
     let needs_read=["read","inspect","locate","debug","why","bug","review","explain","where","源码","读取","定位","分析","为什么","排查","修复","哪","检查","错"].iter().any(|word|query.contains(word));
     let execution_only=["run ","execute ","use bash","运行","执行","write ","create ","写入","创建"].iter().any(|word|query.trim_start().starts_with(word));
     if execution_only && !needs_read { return Some("rule:execution_or_write_only; source lookup not requested"); }
-    let source_hint=needs_read || ["code","file","function","代码","文件","函数","仓库",".rs",".js",".ts",".py",".json",".toml",".md"].iter().any(|word|query.contains(word)) || prompt.hot_files.iter().any(|file|query.contains(&file.path.to_lowercase()));
+    let source_hint=["source","code","file","function","debug","bug","源码","代码","文件","函数","仓库",".rs",".js",".ts",".py",".json",".toml",".md"].iter().any(|word|query.contains(word)) || prompt.hot_files.iter().any(|file|query.contains(&file.path.to_lowercase()));
     if !source_hint { return Some("rule:non_source_request; no source/file intent"); }
     None
 }

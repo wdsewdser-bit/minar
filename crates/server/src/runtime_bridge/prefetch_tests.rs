@@ -5,7 +5,7 @@ use super::w11_review_tests::Fixture;
 async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
  let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned()};
- for query in ["hello","谢谢，晚安","Run python tests and report results","Create hello.py containing print(1)"] {
+ for query in ["hello","谢谢，晚安","Why did those two intentional commands return exit 3?","Run python tests and report results","Create hello.py containing print(1)"] {
   let result=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"existing notes".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["previous".into()],user_text:query.into()}).await.unwrap();
   assert!(matches!(result,PrefetchDecision::Skipped{reason} if reason.starts_with("rule:")));
  }
