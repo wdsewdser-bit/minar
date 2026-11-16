@@ -1,0 +1,18 @@
+import fs from 'node:fs';import path from 'node:path';import http from 'node:http';import {spawn,spawnSync} from 'node:child_process';import assert from 'node:assert/strict';import {Rpc} from './live-rpc.mjs';
+const root=fs.mkdtempSync('D:/harness-tmp/w16d-r2-E1-');const delay=ms=>new Promise(r=>setTimeout(r,ms));
+const mock=http.createServer((req,res)=>{if(req.method==='GET'){res.setHeader('Content-Type','application/json');res.end(JSON.stringify({data:[{id:'fixture'}]}));return;}req.resume();req.on('end',()=>{res.writeHead(200,{'Content-Type':'text/event-stream'});res.write('data: '+JSON.stringify({choices:[{delta:{content:'hi'},finish_reason:null}]})+'\n\n');res.write('data: '+JSON.stringify({choices:[{delta:{},finish_reason:'stop'}]})+'\n\ndata: [DONE]\n\n');res.end();});});
+await new Promise(r=>mock.listen(0,'127.0.0.1',r));const mockPort=mock.address().port;
+try{for(const [label,source,version]of [['4cc89eb','D:/harness-tmp/w16d-4cc89eb-e1.exe',17],['HEAD','D:/harness-target/debug/harness.exe',19]]){
+ const dir=path.join(root,label);fs.mkdirSync(dir);const exe=path.join(dir,'harness.exe');fs.copyFileSync(source,exe);
+ const provider={id:'fixture',kind:'chat_completions',base_url:'http://127.0.0.1:'+mockPort+'/v1',api_key_env:'HARNESS_E1_FAKE_KEY',models:['fixture']};const target={provider_id:'fixture',model_id:'fixture',default_thinking:'off'};
+ fs.writeFileSync(path.join(dir,'config.json'),JSON.stringify({schema_version:version,providers:[provider],tiers:Object.fromEntries(['low','med','high','xhigh'].map(t=>[t,{primary:target,fallback:null}]))}));
+ const out=fs.openSync(path.join(dir,'server.log'),'w');const child=spawn(exe,['serve','--port','18805','--data-dir',path.join(dir,'data'),'--auth-dir',path.join(dir,'auth'),'--config',path.join(dir,'config.json'),'--no-open'],{env:{...process.env,HARNESS_E1_FAKE_KEY:'test-only'},stdio:['ignore',out,out]});let rpc;
+ try{
+  const base='http://127.0.0.1:18805';for(let i=0;i<120;i++){try{if((await fetch(base+'/healthz')).ok)break;}catch{}await delay(250);}
+  const key=fs.readFileSync(path.join(dir,'auth/auth.key'),'utf8');const res=await fetch(base+'/auth/pair/consume',{method:'POST',headers:{Origin:base,'Content-Type':'application/json'},body:JSON.stringify({code_or_token:key,label:'isolated e1',client_kind:'web'})});assert.equal(res.status,200);rpc=new Rpc(res.headers.get('set-cookie').split(';')[0],18805);await rpc.connect();await rpc.call('provider.check',{provider_id:'fixture'});
+  const session=await rpc.mutate('session.create',{workspace_id:'isolated',baseline_tier:'low',policy_id:'default'});await rpc.call('event.subscribe',{session_ids:[session.session_id],include_global:false,mode:'baseline'});
+  await rpc.mutate('turn.send',{session_id:session.session_id,skip_prefetch:true,content:[{type:'text',text:'say hi'}]});
+  for(let i=0;i<100;i++){if(rpc.notes.some(n=>JSON.stringify(n).includes('run.finished')))break;await delay(100);}
+  const py=spawnSync('python',['-I','-c',"import sqlite3,sys,json; c=sqlite3.connect(sys.argv[1]);print(json.dumps({'user_rows':c.execute(\"select count(*) from message where role='user'\").fetchone()[0],'lifecycle':c.execute(\"select type,seq from event where type in ('input.enqueued','message.finalized')\").fetchall()}))",path.join(dir,'data/database.sqlite')],{encoding:'utf8'});assert.equal(py.status,0);const evidence=JSON.parse(py.stdout);assert.equal(evidence.user_rows,label==='HEAD'?1:2);console.log(JSON.stringify({label,...evidence,dir}));
+ }finally{rpc?.close();spawnSync('taskkill.exe',['/PID',String(child.pid),'/T','/F'],{stdio:'ignore'});fs.closeSync(out);await delay(300);}
+}}finally{await new Promise(r=>mock.close(r));}

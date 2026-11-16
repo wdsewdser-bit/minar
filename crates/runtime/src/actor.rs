@@ -1131,6 +1131,7 @@ struct QueuedTurn {
 
 #[derive(Debug)]
 struct StepModelOutput {
+    native_items: Vec<harness_types::NativeItem>,
     text: String,
     reasoning_text: String,
     tool_calls: Vec<CollectedToolCall>,
@@ -2140,7 +2141,7 @@ where
                     blocks.push(Block::Text { text: output.text });
                 }
                 let active = self.tier_router.active().clone();
-                let assistant_msg = self.make_message(
+                let mut assistant_msg = self.make_message(
                     Role::Assistant,
                     blocks,
                     Provenance::Model {
@@ -2149,6 +2150,7 @@ where
                         tier: active.tier,
                     },
                 );
+                assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
             }
             self.finish_turn(turn, RunStatus::Succeeded, None);
@@ -2174,7 +2176,7 @@ where
             });
         }
         let active = self.tier_router.active().clone();
-        let assistant_msg = self.make_message(
+        let mut assistant_msg = self.make_message(
             Role::Assistant,
             blocks,
             Provenance::Model {
@@ -2183,6 +2185,7 @@ where
                 tier: active.tier,
             },
         );
+        assistant_msg.native_items = output.native_items;
         turn.messages.push(assistant_msg);
 
         if turn.steps_executed >= self.max_steps_per_turn {
@@ -3543,6 +3546,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
     let mut text = String::new();
     let mut reasoning_text = String::new();
+    let mut native_items = Vec::new();
     let mut tool_calls = Vec::new();
     let mut last_usage: Option<TokenUsage> = None;
 
@@ -3556,7 +3560,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
-            Some(Ok(ModelEvent::NativeItemCaptured { .. })) => {}
+            Some(Ok(ModelEvent::NativeItemCaptured { item })) => native_items.push(item),
             Some(Ok(ModelEvent::Usage { usage })) => {
                 last_usage = Some(match last_usage.take() {
                     None => usage,
@@ -3599,6 +3603,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     }
 
     Ok(StepModelOutput {
+        native_items,
         text,
         reasoning_text,
         tool_calls,

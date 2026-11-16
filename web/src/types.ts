@@ -67,6 +67,7 @@ export interface AuthSessionInfo {
 }
 
 export interface LiveBlock {
+  reasoning?: string;
   session_id: string;
   message_id: string;
   rev: string;
@@ -75,6 +76,7 @@ export interface LiveBlock {
 }
 
 export interface StreamDelta {
+  reasoning?: string;
   session_id: string;
   message_id: string;
   rev: string;
@@ -106,6 +108,9 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  reasoning?: string;
+  actualModel?: string;
+  selectedModel?: string;
   run_id?: string;
   status?: string;
   failureReason?: string;
@@ -160,6 +165,7 @@ export interface QuotaWindow {
 }
 
 export interface QuotaBucketStatus {
+  unavailable_reason?: string;
   quota_bucket_id: string;
   provider_id: string;
   label: string;

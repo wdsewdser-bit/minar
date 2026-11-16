@@ -364,6 +364,9 @@ export class HarnessRpcClient {
     }
     this.assembler.discard();
     this.subscribePhase = "idle";
+    for (const [, pending] of this.pending) pending.reject(new Error("Connection disconnected"));
+    this.pending.clear();
+    this.inFlightMutations.clear();
     if (this.ws) {
       try {
         this.ws.close(1000, "client disconnect");
@@ -561,7 +564,7 @@ export class HarnessRpcClient {
       },
     };
     const promise = this.call<T>(method, params).finally(() => {
-      this.inFlightMutations.delete(dedupeKey);
+      if (this.inFlightMutations.get(dedupeKey) === promise) this.inFlightMutations.delete(dedupeKey);
     });
     this.inFlightMutations.set(dedupeKey, promise);
     return promise;

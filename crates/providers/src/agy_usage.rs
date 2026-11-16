@@ -28,6 +28,7 @@ pub struct UsageSnapshot {
     pub stale: bool,
     pub refreshing: bool,
     pub observed_at_ms: Option<i64>,
+    pub error: Option<String>,
 }
 
 pub(crate) struct UsageProbe {
@@ -125,6 +126,7 @@ impl UsageProbe {
         UsageSnapshot {
             snapshot: state.last_good.clone(),
             observed_at_ms: state.observed_at_ms,
+            error: state.result.as_ref().and_then(|r|r.as_ref().err()).map(|e|e.to_string()),
             stale: state.result.as_ref().is_none_or(|r| r.is_err())
                 || state.attempted.is_none_or(|t| t.elapsed() >= self.ttl),
             refreshing: state.active.is_some(),

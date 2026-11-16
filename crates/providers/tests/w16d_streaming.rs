@@ -38,3 +38,23 @@ fn r2_growing_and_delayed_snapshots_do_not_repeat_already_emitted_prefix(){
  }
  assert_eq!(text,"hello world");
 }
+
+#[test]
+fn e_thinking_then_text_sdk_frames_emit_once_and_capture_actual_model() {
+ let mut p=ClaudeStreamParser::new();let mut text=String::new();let mut reasoning=String::new();let mut actual=Vec::new();
+ for frame in [
+ json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"native-thinking","model":"claude-haiku-5-5"}}}),
+ json!({"type":"stream_event","event":{"type":"content_block_start","index":0,"content_block":{"type":"thinking","thinking":""}}}),
+ json!({"type":"stream_event","event":{"type":"content_block_delta","index":0,"delta":{"type":"thinking_delta","thinking":"consider"}}}),
+ json!({"type":"stream_event","event":{"type":"content_block_stop","index":0}}),
+ json!({"type":"stream_event","event":{"type":"content_block_start","index":1,"content_block":{"type":"text","text":""}}}),
+ json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"type":"text_delta","text":"hello"}}}),
+ json!({"type":"assistant","message":{"id":"native-thinking","model":"claude-haiku-5-5","content":[{"type":"text","text":"hello"}]}}),
+ json!({"type":"result","is_error":false,"modelUsage":{"claude-haiku-5-5":{"inputTokens":1}}}),
+ ] {for item in p.feed_value(&frame) {match item {
+ Ok(BackendEvent::Model(ModelEvent::TextDelta{text:chunk}))=>text.push_str(&chunk),
+ Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:chunk}))=>reasoning.push_str(&chunk),
+ Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured{item})) if item.kind=="actual_model"=>actual.push(item.payload["model"].clone()),_=>{}
+ }}}
+ assert_eq!(text,"hello");assert_eq!(reasoning,"consider");assert!(actual.iter().all(|m|m=="claude-haiku-5-5"));assert!(!actual.is_empty());
+}

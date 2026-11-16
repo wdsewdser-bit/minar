@@ -14,18 +14,18 @@ pub struct ProviderConfig {
     pub models: Vec<String>,
 }
 
-/// 进程环境优先；Windows 同时读取当前用户环境，无需重开终端。
-/// Prefer process environment; also read Windows user environment without restarting the terminal.
+/// Windows 用户级密钥优先，显式重检能看到重新导入的值；进程变量仅兜底。
+/// Prefer refreshed Windows user credentials; inherited process values are fallback only.
 pub fn user_key(name: &str) -> Option<String> {
     if name.is_empty() { return None; }
-    if let Ok(v) = std::env::var(name) { if !v.trim().is_empty() { return Some(v); } }
     #[cfg(windows)]
     {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
-        let out = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output().ok()?;
-        if out.status.success() { let v = String::from_utf8(out.stdout).ok()?; if !v.trim().is_empty() { return Some(v); } }
+        if let Ok(out) = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output() {
+            if out.status.success() { if let Ok(v)=String::from_utf8(out.stdout) {if !v.trim().is_empty() { return Some(v); }} }
+        }
     }
-    None
+    std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
 pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
@@ -50,25 +50,71 @@ fn cli(program: &str, args: &[&str]) -> Result<String,String> {
     String::from_utf8(out.stdout).map_err(|_|"CLI 输出不是 UTF-8 / Invalid CLI output".into())
 }
 
+pub const CLAUDE_FALLBACK: &[&str]=&["claude-fable-5-1","claude-opus-5-5","claude-haiku-5-5"];
+pub const CLAUDE_KNOWN_AVAILABLE: &[&str]=&["claude-fable-5-2"];
+pub fn merge_claude_models(mut discovered:Vec<String>)->(Vec<String>,Vec<String>) {
+    let mut supplemental=Vec::new();
+    let mut seen=std::collections::BTreeSet::new();discovered.retain(|id|seen.insert(id.clone()));
+    for id in CLAUDE_KNOWN_AVAILABLE {if seen.insert((*id).to_owned()){discovered.push((*id).to_owned());supplemental.push((*id).to_owned());}}
+    (discovered,supplemental)
+}
+pub fn discovered_claude_models(raw:&Value)->Vec<String> {
+    let mut models=Vec::new();
+    for model in raw.as_array().into_iter().flatten() {
+        if let Some(id)=model["resolvedModel"].as_str().or_else(||model["value"].as_str()) {
+            if id!="default" && !models.iter().any(|v|v==id) {models.push(id.to_owned());}
+        }
+    }
+    models
+}
+async fn claude_models() -> Result<Vec<String>,String> {
+    let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
+    let mut command=tokio::process::Command::new("node");
+    command.arg(script).kill_on_drop(true);
+    // Subscription discovery must not inherit the caller's unrelated native API overrides.
+    for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {command.env_remove(key);}
+    let output=tokio::time::timeout(Duration::from_secs(15),command.output()).await.map_err(|_|"模型发现超时".to_owned())?.map_err(|_|"SDK模型发现启动失败".to_owned())?;
+    if !output.status.success(){return Err("SDK模型发现失败".into());}
+    let models=discovered_claude_models(&serde_json::from_slice(&output.stdout).map_err(|_|"SDK模型列表格式错误")?);
+    if models.is_empty(){Err("SDK模型列表为空".into())}else{Ok(models)}
+}
+pub fn agy_login_reason(version_ok: bool, credentials: bool, timed_out: bool) -> Option<&'static str> {
+    if timed_out {Some("AGY 版本检测超时 / AGY version check timed out")}
+    else if !version_ok {Some("AGY 未安装或版本检测失败 / AGY unavailable")}
+    else if !credentials {Some("AGY 登录凭证不存在，请运行 agy login / AGY credentials missing")}
+    else {None}
+}
+fn agy_credentials_exist() -> bool {
+    let home=std::env::var_os("USERPROFILE").or_else(||std::env::var_os("HOME")).map(std::path::PathBuf::from);
+    let mut paths=Vec::new();
+    if let Some(home)=home {for suffix in [".gemini/oauth_creds.json",".config/agy/auth.json",".gemini/antigravity-cli/auth.json","AppData/Roaming/Antigravity/credential-user-scope"] {paths.push(home.join(suffix));}}
+    paths.into_iter().any(|p|p.is_file())
+}
 pub async fn inspect(p: &ProviderConfig) -> Value {
     let checked=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
-    if p.kind=="agy" || p.kind.starts_with("claude") {
-        let agy=p.kind=="agy";
-        let output=tokio::time::timeout(Duration::from_secs(12),tokio::task::spawn_blocking(move || if agy {cli("agy", &["models"])} else {cli("claude", &["auth","status"])})).await;
+    if p.kind=="agy" {
+        let mut command=tokio::process::Command::new(crate::agy_bridge::resolve_agy_bin(None));
+        command.arg("--version").kill_on_drop(true);
+        let output=tokio::time::timeout(Duration::from_secs(5),command.output()).await;
+        let timed_out=output.is_err();let version_ok=output.as_ref().ok().and_then(|r|r.as_ref().ok()).is_some_and(|o|o.status.success());
+        if let Some(reason)=agy_login_reason(version_ok,agy_credentials_exist(),timed_out) {result["reason"]=json!(reason);}
+        else {result["available"]=json!(true);result["connectivity"]=json!("reachable");result["conversation_status"]=json!("ready");result["key_set"]=json!(true);result["reason"]=json!("AGY 已安装且登录凭证存在 / Version and credentials present");result["models_source"]=json!("builtin");}
+        return result;
+    }
+    if p.kind.starts_with("claude") {
+        let output=tokio::time::timeout(Duration::from_secs(12),tokio::task::spawn_blocking(move || cli("claude", &["auth","status"]))).await;
         match output {
             Ok(Ok(Ok(raw))) => {
-                if agy {
-                    let models:Vec<_>=raw.lines().filter_map(|l|l.split_whitespace().next()).filter(|m| m.starts_with("gemini-") || m.starts_with("claude-") || m.starts_with("gpt-")).map(str::to_owned).collect();
-                    if models.is_empty() {result["reason"]=json!("AGY 未返回模型，请运行 agy login / No models; log in with agy login");return result;}
-                    result["models"]=json!(models);result["models_source"]=json!("cli");
-                    result["account"]=json!("CLI 已登录（账户未公开）/ CLI authenticated; account not exposed");
-                } else {
                     let status:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);
                     if status["loggedIn"]!=true {result["reason"]=json!("Claude 未登录，请运行 claude auth login / Claude not logged in");return result;}
                     result["account"]=status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
-                    result["models_source"]=json!("verified_builtin");
-                }
+                    match claude_models().await {
+                        Ok(models)=>{result["models"]=json!(models);result["models_source"]=json!("sdk");}
+                        Err(reason)=>{result["models"]=json!(CLAUDE_FALLBACK);result["models_source"]=json!("fallback");result["models_error"]=json!(format!("回退列表：{reason}"));}
+                    }
+                let (models,supplemental)=merge_claude_models(serde_json::from_value(result["models"].clone()).unwrap_or_default());
+                result["models"]=json!(models);result["models_supplemental"]=json!(supplemental);
                 result["available"]=json!(true);result["connectivity"]=json!("reachable");result["conversation_status"]=json!("ready");result["key_set"]=json!(true);result["reason"]=json!("已登录 / Authenticated");
             }
             Ok(Ok(Err(reason))) => result["reason"]=json!(reason),
@@ -125,6 +171,32 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
     let p=ProviderConfig{id:"workbuddy".into(),kind:"chat_completions".into(),base_url:format!("http://127.0.0.1:{port}/v1"),api_key_env:"PATH".into(),models:vec!["deepseek-v4.1-flash".into()]};
     let status=inspect(&p).await;
     assert_eq!(status["available"],false);assert!(status["reason"].as_str().unwrap().contains("不可用：workbuddy 桥接未启动"));
+ }
+ #[test] fn e_agy_availability_is_not_usage_and_timeout_is_not_login_failure() {
+    assert_eq!(agy_login_reason(true,true,false),None);
+    assert!(agy_login_reason(true,false,false).unwrap().contains("凭证不存在"));
+    let timeout=agy_login_reason(false,true,true).unwrap();assert!(timeout.contains("超时"));assert!(!timeout.contains("登录"));
+ }
+ #[test] fn e_sdk_discovery_uses_resolved_fable_id_without_inventing_52() {
+    let raw=json!([{"value":"claude-fable-5-1[1m]","resolvedModel":"claude-fable-5-1"},{"value":"haiku","resolvedModel":"claude-haiku-5-5"}]);
+    let ids=discovered_claude_models(&raw);assert_eq!(ids,vec!["claude-fable-5-1","claude-haiku-5-5"]);
+    assert_eq!(crate::claude_bridge::normalize_claude_model(&ids[0]),ids[0]);
+ }
+ #[test] fn e_known_model_merge_deduplicates_and_marks_only_missing_supplements() {
+    let (ids,marked)=merge_claude_models(vec!["claude-fable-5-1".into()]);
+    assert_eq!(ids,vec!["claude-fable-5-1","claude-fable-5-2"]);assert_eq!(marked,vec!["claude-fable-5-2"]);
+    let (ids,marked)=merge_claude_models(vec!["claude-fable-5-2".into(),"claude-fable-5-2".into()]);
+    assert_eq!(ids,vec!["claude-fable-5-2"]);assert!(marked.is_empty());
+ }
+ #[cfg(windows)]
+ #[test] fn e_reimported_user_key_wins_over_inherited_process_key() {
+    let name=format!("HARNESS_E_KEY_RELOAD_TEST_{}",std::process::id());
+    struct Reset(String);impl Drop for Reset {fn drop(&mut self){let _=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{}',$null,'User')",self.0)]).output();std::env::remove_var(&self.0);}}
+    let _reset=Reset(name.clone());std::env::set_var(&name,"inherited-old-test-key");
+    for value in ["imported-first-test-key","imported-second-test-key"] {
+        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}','{value}','User')")]).output().unwrap();assert!(output.status.success());
+        assert_eq!(user_key(&name).as_deref(),Some(value));
+    }
  }
  #[test] fn discovery_paths_and_agy_single_source(){let mut p=ProviderConfig{id:"x".into(),kind:"responses".into(),base_url:"https://example.test/provider/v1/".into(),api_key_env:"X".into(),models:vec![]};assert_eq!(models_url(&p),"https://example.test/provider/v1/models");p.kind="deepseek".into();p.base_url="https://api.deepseek.com".into();assert_eq!(models_url(&p),"https://api.deepseek.com/models");assert_eq!(agy_model("gemini-4-hydrogen-medium",harness_types::ThinkingLevel::High),"gemini-4-hydrogen-high");}
 }

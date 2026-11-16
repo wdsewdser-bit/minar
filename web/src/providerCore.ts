@@ -1,6 +1,7 @@
 import type { ThinkingLevel, TierBindingTarget } from "./types.ts";
 export interface ProviderStatus {
   provider_id: string; kind: string; base_url: string; api_key_env: string;
+  models_supplemental?: string[];
   models: string[]; available: boolean; reason: string; checked_at_ms: number | null;
   connectivity?: "unchecked" | "reachable" | "unreachable";
   conversation_status?: "unverified" | "ready" | "auth_invalid" | "unavailable";
@@ -8,8 +9,21 @@ export interface ProviderStatus {
   models_source: string; models_error?: string | null; key_set: boolean; account?: string | null;
 }
 export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh)$/, "");
-export function modelChoices(p?: ProviderStatus): string[] {
-  return [...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))];
+export function modelChoices(p?: ProviderStatus, showSonnet=false): string[] {
+  return [...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))]
+    .filter(m=>showSonnet || !p?.kind.startsWith("claude") || !/sonnet/i.test(m));
+}
+export function modelOptionLabel(id:string,p?:ProviderStatus):string {
+  return modelLabel(id)+(p?.models_supplemental?.includes(id)?" · 列表未收录，按已知可用加入":"");
+}
+export function modelLabel(id: string): string {
+  const match=id.match(/^claude-(fable|opus|haiku|sonnet)-(\d+)-(\d+)(.*)$/);
+  return match ? match[1][0].toUpperCase()+match[1].slice(1)+" "+match[2]+"."+match[3]+" ("+id+")" : id;
+}
+export function modelMismatch(selected?: string, actual?: string): boolean {
+  if (!selected || !actual) return false;
+  const aliases:Record<string,string>={haiku:"claude-haiku-5-5",opus:"claude-opus-5-5",sonnet:"claude-sonnet-5-5",fable:"claude-fable-5-2"};
+  return (aliases[selected]??selected)!==actual;
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string): ThinkingLevel[] {
   if (p?.kind === "agy") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(t => p.models.includes(family(model) + "-" + t));

@@ -296,14 +296,14 @@ pub fn resolve_claude_transcript_path(
 
 /// 规范化模型名称 / Normalize model ID or alias for Claude bridge.
 pub fn normalize_claude_model(model_id: &str) -> String {
-    let trimmed = model_id.trim();
-    if let Some(rest) = trimmed.strip_prefix("claude/") {
-        return match rest {
-            "fable" => "claude-fable-5-2".to_owned(),
-            other => other.to_owned(),
-        };
-    }
-    trimmed.to_owned()
+    let trimmed = model_id.trim().strip_prefix("claude/").unwrap_or(model_id.trim());
+    match trimmed {
+        "haiku" => "claude-haiku-5-5",
+        "opus" => "claude-opus-5-5",
+        "sonnet" => "claude-sonnet-5-5",
+        "fable" => "claude-fable-5-2",
+        other => other,
+    }.to_owned()
 }
 
 /// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`。
@@ -482,7 +482,7 @@ pub fn parse_selfcheck_from_init_result(
     caps.rewind_available = rewind_available;
     caps.can_tail_strip_thinking = cap_tail_strip;
     caps.thinking_counts_in_later_input = !cap_tail_strip;
-    caps.thinking_text_available = ThinkingTextAvailability::Never;
+    caps.thinking_text_available = ThinkingTextAvailability::BestEffort;
     caps.cache_ttl_secs = CLAUDE_CACHE_TTL_SECS;
     if let Some(min_prefix) = result
         .get("capabilities")
@@ -868,6 +868,13 @@ impl ClaudeStreamParser {
                 self.claude_session_id = Some(sid.to_owned());
             }
         }
+        let actual = v["message"]["model"].as_str().or_else(||v["model"].as_str())
+            .map(str::to_owned).or_else(||v["modelUsage"].as_object().filter(|m|m.len()==1).and_then(|m|m.keys().next().cloned()));
+        if let Some(model)=actual {
+            out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured {item: NativeItem {
+                backend:"claude-bridge".into(),kind:"actual_model".into(),payload:json!({"model":model}),
+            }})));
+        }
         let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
         match msg_type {
             "stream_event" => {
@@ -1206,6 +1213,7 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
         let build_cmd = || {
             let mut cmd = Command::new(node_bin);
             cmd.arg(&cleaned_script);
+            for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {cmd.env_remove(key);}
             if cwd.is_dir() {
                 cmd.current_dir(cwd);
             }
@@ -2254,12 +2262,13 @@ impl ClaudeBridge {
 
             let needs_spawn = guard.process.as_ref().is_none_or(|p| p.is_closed());
             let mut recovery_warning = None;
+            let mut recovery_input = None;
             if needs_spawn {
                 let lost_rewind = guard.pending_rewind.take();
                 guard.cleanup_process_and_files();
                 if let Some(reservation) = lost_rewind {
                     guard.claude_session_id = None;
-                    guard.system_layers.push(format!("[Rewind-Squash Summary]\n{}",options.recovery_context.clone().or(reservation.system_squash).unwrap_or_default()));
+                    recovery_input = options.recovery_context.clone().or(reservation.system_squash);
                     recovery_warning = Some("[REWIND_RECOVERED] 闪回白名单已丢失，已新开 Claude 会话并带 Squash 前缀 / Lost rewind whitelist; started a new Claude conversation with Squash prefix".to_owned());
                 }
             }
@@ -2387,7 +2396,7 @@ impl ClaudeBridge {
                 });
             }
 
-            let effective_prompt = match effective_squash.filter(|s| !s.trim().is_empty()) {
+            let effective_prompt = match recovery_input.or(effective_squash).filter(|s| !s.trim().is_empty()) {
                 Some(sq) => format!("[Rewind-Squash Summary]\n{sq}\n\n{user_prompt}"),
                 None => user_prompt.clone(),
             };

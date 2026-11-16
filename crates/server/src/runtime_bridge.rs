@@ -121,6 +121,7 @@ struct TurnLiveState {
     run_started_emitted: bool,
     rev: u64,
     text: String,
+    reasoning: String,
 }
 
 /// 包装 ModelStream，整回合共用同一 message_id 与单调 revision 推送 LiveBlock，确保回合结束时一次性退役。
@@ -138,29 +139,26 @@ impl Stream for LiveBridgeStream {
 
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
-        if let Poll::Ready(Some(Ok(ModelEvent::TextDelta { ref text }))) = poll {
-            let snapshot = {
-                let mut st = self.live_state.lock().expect("live_state");
-                if st.last_step_id != self.step_id {
-                    st.last_step_id = self.step_id.clone();
-                    st.step_has_emitted = false;
-                }
-                if !st.step_has_emitted {
-                    st.step_has_emitted = true;
-                    if !st.text.is_empty() {
-                        st.text.push('\n');
-                    }
-                }
-                st.text.push_str(text);
-                st.rev += 1;
-                LiveBlock {
-                    session_id: self.session_id.clone(),
-                    message_id: st.message_id.clone(),
-                    rev: st.rev.to_string(),
-                    text: st.text.clone(),
-                }
+        if let Poll::Ready(Some(Ok(ref event))) = poll {
+            let chunk = match event {
+                ModelEvent::TextDelta {text} => Some((text, false)),
+                ModelEvent::ReasoningDelta {text} => Some((text, true)),
+                _ => None,
             };
-            let _ = self.dispatcher.set_live(snapshot);
+            if let Some((text, reasoning)) = chunk {
+                let snapshot = {
+                    let mut st = self.live_state.lock().expect("live_state");
+                    if st.last_step_id != self.step_id { st.last_step_id=self.step_id.clone(); st.step_has_emitted=false; }
+                    if reasoning { st.reasoning.push_str(text); }
+                    else {
+                        if !st.step_has_emitted { st.step_has_emitted=true; if !st.text.is_empty(){st.text.push('\n');} }
+                        st.text.push_str(text);
+                    }
+                    st.rev+=1;
+                    LiveBlock { session_id:self.session_id.clone(),message_id:st.message_id.clone(),rev:st.rev.to_string(),text:st.text.clone(),reasoning:st.reasoning.clone() }
+                };
+                let _=self.dispatcher.set_live(snapshot);
+            }
         }
         poll
     }
@@ -613,6 +611,7 @@ impl RuntimeBackend for ProviderRegistry {
                         run_started_emitted: false,
                         rev: 0,
                         text: String::new(),
+                        reasoning: String::new(),
                     }))
                 }))
             };
@@ -658,7 +657,7 @@ impl RuntimeBackend for ProviderRegistry {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
                     })),
                 };
-                let user_prompt = request
+                let mut user_prompt = request
                     .messages
                     .iter()
                     .rev()
@@ -690,7 +689,7 @@ impl RuntimeBackend for ProviderRegistry {
                         if !prepared {
                             // 只恢复已持久接受的激活，不放宽 RPC 锚点校验 / Recover accepted activations only; keep RPC anchor validation.
                             claude.close_session(&session_id);reset=true;
-                            request.system_layers.push(format!("[Rewind-Squash Summary]\n{}",spec.active_messages.iter().map(message_text).collect::<Vec<_>>().join("\n")));
+                            user_prompt=format!("[Rewind-Squash Summary]\n{}\n\n{user_prompt}",spec.active_messages.iter().map(message_text).collect::<Vec<_>>().join("\n"));
                             append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"REWIND_RECOVERED","message":"回退后的桥接已重建，已用 Squash 上下文新开 Claude 会话，可继续对话 / Lost bridge whitelist; resumed a new Claude conversation with Squash context"}),None,auth::now_ms());
                         }
                     } else {
@@ -2851,7 +2850,10 @@ impl RuntimeService {
         }
         if include == "timeline" {
             resp["messages"] = json!(context.window_messages.iter().rev().take(limit as usize).collect::<Vec<_>>().into_iter().rev().map(|m| json!({
-                "message_id": m.id, "role": m.role, "seq": m.seq.to_string(), "text": message_text(m), "complete": m.complete
+                "message_id": m.id, "role": m.role, "seq": m.seq.to_string(), "text": message_text(m), "complete": m.complete,
+                "actual_model":m.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()),
+                "selected_model":match &m.source {Provenance::Model{model_id,..}=>Some(model_id.as_str()),_=>None},
+                "reasoning":m.blocks.iter().filter_map(|b|if let Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n")
             })).collect::<Vec<_>>());
         }
 
@@ -4045,6 +4047,19 @@ impl RuntimeService {
         Ok(out)
     }
 
+    pub fn usage_get(&self, params: Value) -> Result<Value> {
+        let mut result=crate::usage::get(&self.registry);
+        result["cache_ttl_remaining_ms"]=Value::Null;
+        if let Some(sid)=params["session_id"].as_str() {
+            let context=harness_runtime::reconstruct_session_context_from_events(&self.store,&SessionId::new(sid)).map_err(runtime_rpc_error)?;
+            let provider:String=self.store.read_with(|c|Ok(c.query_row("SELECT backend_id FROM session WHERE id=?1",[sid],|r|r.get(0))?))?;
+            let ttl=self.registry.get_provider(&provider).map(|entry|entry.provider.map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300})).unwrap_or(300);
+            if let Some(at)=context.last_cache_activity_ms {
+                result["cache_ttl_remaining_ms"]=json!((at.saturating_add((ttl*1000) as i64)-auth::now_ms()).max(0));
+            }
+        }
+        Ok(result)
+    }
     pub fn provider_list(&self) -> Value {
         if !self.registry.catalog_list()["items"].as_array().is_none_or(|v| v.is_empty()) { return self.registry.catalog_list(); }
         let items: Vec<Value> = self

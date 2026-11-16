@@ -259,7 +259,7 @@ fn parses_sanitized_fixtures_including_tools_thinking_usage_and_safe_anchors() {
 
 #[test]
 fn helpers_slug_model_and_thinking_mapping_are_consistent() {
-    assert_eq!(normalize_claude_model("claude/haiku"), "haiku");
+    assert_eq!(normalize_claude_model("claude/haiku"), "claude-haiku-5-5");
     assert_eq!(normalize_claude_model("claude/fable"), "claude-fable-5-2");
     assert_eq!(normalize_claude_model("claude-haiku-5-5"), "claude-haiku-5-5");
     assert_eq!(restore_mcp_tool_name("mcp__harness__write"), "write");
@@ -1691,7 +1691,9 @@ async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_war
         let calls=runner.recorded_rpcs.lock().unwrap()[before..].to_vec();
         let init=calls.iter().find(|r|r["op"]=="initialize").unwrap();
         assert!(init["params"]["session_id"].is_null());
-        assert!(init["params"]["system_prompt"].as_str().unwrap().contains("accepted summary"));
+        let recovered=calls.iter().find(|r|r["op"]=="send_turn").unwrap();
+        assert!(recovered["params"]["prompt"].as_str().unwrap().contains("accepted summary"));
+        assert!(!init["params"]["system_prompt"].as_str().unwrap_or("").contains("accepted summary"));
         assert!(calls.iter().any(|r|r["op"]=="send_turn"));
         assert!(!calls.iter().any(|r|r["op"]=="rewind"));
         // 恢复之后下一回合仍可继续 / The next turn continues after recovery.

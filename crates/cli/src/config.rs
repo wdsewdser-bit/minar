@@ -124,8 +124,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             agy_context_windows: std::collections::BTreeMap::new(),
-            providers: serde_json::from_str(r#"[{"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]},{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["haiku","sonnet","opus"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
-            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"sonnet","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
+            providers: serde_json::from_str(r#"[{"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]},{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["claude-fable-5-1","claude-opus-5-5","claude-haiku-5-5","claude-sonnet-5-5"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
+            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
             lan: LanConfig::default(),
         }
@@ -183,6 +183,23 @@ impl AppConfig {
                 value["tiers"]["low"]=defaults["tiers"]["low"].clone();
             }
             value["schema_version"]=serde_json::json!(18);
+            std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
+        }
+        if version<19 {
+            let backup=path.with_file_name("config.json.bak-w16d-v19");
+            if !backup.exists(){std::fs::write(&backup,&text)?;}
+            for provider in value["providers"].as_array_mut().into_iter().flatten() {
+                if provider["kind"].as_str().is_some_and(|k|k.starts_with("claude")) {
+                    for model in provider["models"].as_array_mut().into_iter().flatten() {
+                        if let Some(id)=model.as_str().filter(|s|matches!(*s,"haiku"|"opus"|"sonnet"|"fable"|"claude/haiku"|"claude/opus"|"claude/sonnet"|"claude/fable")) {*model=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}
+                    }
+                }
+            }
+            for tier in ["low","med","high","xhigh"] {for kind in ["primary","fallback"] {
+                let target=&mut value["tiers"][tier][kind];
+                if target["provider_id"]=="claude-bridge" {if let Some(id)=target["model_id"].as_str().filter(|s|matches!(*s,"haiku"|"opus"|"sonnet"|"fable"|"claude/haiku"|"claude/opus"|"claude/sonnet"|"claude/fable")) {target["model_id"]=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}}
+            }}
+            value["schema_version"]=serde_json::json!(19);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
         }
         Ok(serde_json::from_value(value)?)
@@ -301,7 +318,7 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.tiers.low.primary.model_id, "deepseek-v4.1-flash");
         assert_eq!(cfg.tiers.med.primary.provider_id, "claude-bridge");
-        assert_eq!(cfg.tiers.high.primary.model_id, "opus");
+        assert_eq!(cfg.tiers.high.primary.model_id, "claude-opus-5-5");
         assert_eq!(cfg.tiers.xhigh.primary.default_thinking, ThinkingLevel::XHigh);
         for binding in cfg.to_tier_bindings() {
             for target in std::iter::once(binding.primary).chain(binding.fallback) {
@@ -318,7 +335,7 @@ mod tests {
         let path = dir.path().join("config.json");
         std::fs::write(&path, saved.to_string()).unwrap();
         let loaded = AppConfig::load(Some(&path), dir.path()).unwrap();
-        assert_eq!(loaded.tiers.med.primary.model_id, "haiku");
+        assert_eq!(loaded.tiers.med.primary.model_id, "claude-haiku-5-5");
         std::fs::write(&path, "not-json").unwrap();
         assert!(AppConfig::load(Some(&path), dir.path()).is_err());
     }

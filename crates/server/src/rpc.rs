@@ -469,7 +469,7 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "usage.get" => match &server.runtime {
-            Some(rt) => Ok(crate::usage::get(&rt.registry)),
+            Some(rt) => rt.usage_get(params),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "provider.save" => match &server.runtime {Some(rt)=>rt.provider_save(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},

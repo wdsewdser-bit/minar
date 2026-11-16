@@ -34,3 +34,16 @@ fn r2_schema18_preserves_custom_workbuddy_and_custom_low() {
     assert_eq!(loaded.providers[0].base_url,"http://custom:123/v1");
     assert_eq!(loaded.tiers.low.primary.model_id,"custom-model");
 }
+
+#[test]
+fn e_schema19_normalizes_known_aliases_and_preserves_custom_claude_settings() {
+ let dir=tempfile::tempdir().unwrap();let path=dir.path().join("config.json");
+ let mut value=serde_json::to_value(AppConfig::default()).unwrap();value["schema_version"]=json!(18);
+ let claude=value["providers"].as_array_mut().unwrap().iter_mut().find(|p|p["id"]=="claude-bridge").unwrap();
+ claude["models"]=json!(["haiku","claude/my-custom-model"]);claude["base_url"]=json!("cli://custom-claude");claude["api_key_env"]=json!("CUSTOM_CLAUDE_KEY");
+ value["tiers"]["high"]["primary"]["model_id"]=json!("opus");value["extra"]=json!("keep");
+ std::fs::write(&path,value.to_string()).unwrap();let config=AppConfig::load(Some(&path),dir.path()).unwrap();
+ let claude=config.providers.iter().find(|p|p.id=="claude-bridge").unwrap();
+ assert_eq!(claude.models,vec!["claude-haiku-5-5","claude/my-custom-model"]);assert_eq!(claude.base_url,"cli://custom-claude");assert_eq!(claude.api_key_env,"CUSTOM_CLAUDE_KEY");
+ assert_eq!(config.tiers.high.primary.model_id,"claude-opus-5-5");assert!(path.with_file_name("config.json.bak-w16d-v19").is_file());
+}

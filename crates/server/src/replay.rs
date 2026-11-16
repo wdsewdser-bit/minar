@@ -37,6 +37,7 @@ pub struct LiveBlock {
     pub message_id: String,
     pub rev: String,
     pub text: String,
+    pub reasoning: String,
 }
 struct State {
     live: BTreeMap<String, Arc<LiveBlock>>,
@@ -361,6 +362,15 @@ impl Dispatcher {
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
+            if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
+                if let Some(id)=event["data"]["model"].as_str() {event["data"]["model"]=json!(harness_providers::claude_bridge::normalize_claude_model(id));}
+            }
+            for pointer in ["/data/explicit_model","/data/patch/explicit_model"] {
+                if let Some(id)=event.pointer(pointer).and_then(Value::as_str).and_then(|id|id.strip_prefix("claude-bridge/")) {
+                    let canonical=format!("claude-bridge/{}",harness_providers::claude_bridge::normalize_claude_model(id));
+                    if let Some(value)=event.pointer_mut(pointer){*value=json!(canonical);}
+                }
+            }
             if let Some(id) = event["data"]["message_id"].as_str() {
                 let canonical: Option<String> = self.store.read_with(|c| {
                     let mut q=c.prepare("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
@@ -376,6 +386,9 @@ impl Dispatcher {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {
                         if let Ok(message) = serde_json::from_slice::<harness_types::Message>(&bytes) {
+                            event["data"]["reasoning"] = json!(message.blocks.iter().filter_map(|b|if let harness_types::Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n"));
+                            if let harness_types::Provenance::Model{model_id,..}=&message.source {event["data"]["selected_model"]=json!(model_id);}
+                            if let Some(model)=message.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()) {event["data"]["actual_model"]=json!(model);}
                             let text = message.blocks.iter().filter_map(|b| match b { harness_types::Block::Text {text} => Some(text.as_str()), harness_types::Block::SystemSquash {summary,..} => Some(summary.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
                             if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
                                 let sid=event["stream_id"].as_str().unwrap_or("");

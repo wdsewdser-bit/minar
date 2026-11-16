@@ -1065,6 +1065,11 @@ export class ClaudeBridgeSession {
 
   #handleStreamMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
+    // Opt-in test evidence records only frame kinds/counts, never prompts or credentials.
+    if (process.env.HARNESS_CLAUDE_EVENT_TRACE) {
+      const event=msg.event ?? {};
+      fs.appendFileSync(process.env.HARNESS_CLAUDE_EVENT_TRACE,JSON.stringify({at:Date.now(),type:msg.type,event:event.type,index:event.index,delta:event.delta?.type,textChars:event.delta?.text?.length??0,thinkingChars:event.delta?.thinking?.length??0,model:msg.message?.model??msg.model,modelUsage:msg.modelUsage?Object.keys(msg.modelUsage):undefined})+'\n');
+    }
     if (msg.session_id) {
       this.sessionId = msg.session_id;
     }

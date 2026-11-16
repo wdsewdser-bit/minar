@@ -159,7 +159,7 @@ fn append(store: &Store, stream: &str, kind: &str, data: Value) -> u64 {
 fn live(f: &Fixture, rev: &str, text: &str) {
     f.server
         .dispatcher
-        .set_live(LiveBlock {
+        .set_live(LiveBlock { reasoning: String::new(),
             session_id: "s-a".into(),
             message_id: "m-a".into(),
             rev: rev.into(),
@@ -885,7 +885,7 @@ fn resume_events_during_replay_and_finalize_after_cut_are_exactly_once() {
     assert!(f
         .server
         .dispatcher
-        .set_live(LiveBlock {
+        .set_live(LiveBlock { reasoning: String::new(),
             session_id: "s-a".into(),
             message_id: "m-a".into(),
             rev: "3".into(),
@@ -1162,7 +1162,7 @@ fn live_revision_boundaries_and_private_management_events() {
         assert!(f
             .server
             .dispatcher
-            .set_live(LiveBlock {
+            .set_live(LiveBlock { reasoning: String::new(),
                 session_id: "s-a".into(),
                 message_id: "m-a".into(),
                 rev: rev.into(),
@@ -2066,7 +2066,7 @@ fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
     for i in 0..6 {
         f.server
             .dispatcher
-            .set_live(LiveBlock {
+            .set_live(LiveBlock { reasoning: String::new(),
                 session_id: "s-a".into(),
                 message_id: format!("m-{i}"),
                 rev: "1".into(),
@@ -2084,7 +2084,7 @@ fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
     let mut messages = b.notifications;
     f.server
         .dispatcher
-        .set_live(LiveBlock {
+        .set_live(LiveBlock { reasoning: String::new(),
             session_id: "s-a".into(),
             message_id: "m-0".into(),
             rev: "2".into(),
@@ -2489,7 +2489,7 @@ fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {
     for (mid, text) in [("m-a", "turn A partial"), ("m-b", "turn B partial")] {
         f.server
             .dispatcher
-            .set_live(LiveBlock { session_id: "s-a".into(), message_id: mid.into(), rev: "1".into(), text: text.into() })
+            .set_live(LiveBlock { reasoning: String::new(), session_id: "s-a".into(), message_id: mid.into(), rev: "1".into(), text: text.into() })
             .unwrap();
     }
     assert_eq!(f.server.dispatcher.live_message_ids("s-a"), vec!["m-a".to_owned(), "m-b".to_owned()]);

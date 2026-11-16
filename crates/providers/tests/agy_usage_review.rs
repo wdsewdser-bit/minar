@@ -153,6 +153,7 @@ async fn lifecycle(shutdown: bool) {
         .await
         .unwrap();
     assert!(result.is_err());
+    assert!(bridge.cached_usage().error.is_some(),"quota error must be available to explain missing values");
     assert_reaped(&pids).await;
     for _ in 0..20 {
         assert!(!bridge.cached_usage().refreshing);

@@ -1,10 +1,11 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import {formatCountdown,formatQuotaPool} from "./usageCore.ts";
 import { Devices } from "./Devices.tsx";
 import { Settings } from "./Settings.tsx";
 import { AuthGeneration, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
-import { explainError, type ProviderStatus } from "./providerCore.ts";
+import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
   HarnessRpcClient,
@@ -42,19 +43,6 @@ import type {
   TierBindingInfo,
 } from "./types.ts";
 
-function formatCountdown(ms: number | null): string {
-  if (ms === null || ms <= 0) return "00:00";
-  const totalSec = Math.ceil(ms / 1000);
-  const min = Math.floor(totalSec / 60);
-  const sec = totalSec % 60;
-  return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
-}
-
-function formatQuotaPool(qb: QuotaBucketStatus): string {
-  const first = qb.windows[0];
-  if (!first || first.used_percent === undefined) return "--";
-  return `${Math.round(first.used_percent)}%`;
-}
 
 export function App() {
   const { state, dispatch } = createAppStore();
@@ -125,6 +113,7 @@ export function App() {
         case "event": {
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
+          if(note.event.type==="run.finished")setUsageRefreshPending(true);
           // session.listed（global）与 session.created 都能带出新会话 id / Both directory events yield a new id.
           const newSid = sessionDirectoryId(note.event);
           if (newSid && !client.isSessionTracked(newSid)) {
@@ -246,7 +235,7 @@ export function App() {
           quota_buckets?: QuotaBucketStatus[];
           cache_ttl_remaining_ms?: number | null;
           refreshing?: boolean;
-        }>("usage.get", {});
+        }>("usage.get", {session_id:state().activeSessionId??undefined});
         if (usageRes?.refreshing) setUsageRefreshPending(true);
         if (usageRes) {
           dispatch({
@@ -267,14 +256,15 @@ export function App() {
 
   onMount(async () => {
     let usageBusy = false;
+    let lastUsagePoll=0;
     const timer = setInterval(() => {
       setNowMs(Date.now());
-      if (usageRefreshPending() && !usageBusy) {
-        usageBusy = true;
+      if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
+        usageBusy = true;lastUsagePoll=Date.now();
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
-        void client.call<{ quota_buckets?: QuotaBucketStatus[]; refreshing?: boolean }>("usage.get", {})
+        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; refreshing?: boolean }>("usage.get", {session_id:state().activeSessionId??undefined})
           .then((res) => {
-            dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, observedAtMs: Date.now() });
+            dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, cacheTtlRemainingMs:res.cache_ttl_remaining_ms??null, observedAtMs: Date.now() });
             setUsageRefreshPending(!!res.refreshing);
           }).catch(() => setUsageRefreshPending(false)).finally(() => { usageBusy = false; });
       }
@@ -354,6 +344,8 @@ export function App() {
     return s ? Object.values(s.liveBlocks) : [];
   });
 
+  let usageSessionId:string|null|undefined;
+  createEffect(()=>{const id=state().activeSessionId;if(id!==usageSessionId){usageSessionId=id;setUsageRefreshPending(true);dispatch({type:"usage.updated",cacheTtlRemainingMs:null,observedAtMs:Date.now()});}});
   const remainingCacheMs = createMemo(() => {
     const base = state().cacheTtlRemainingMs;
     const obs = state().cacheTtlObservedAtMs;
@@ -581,7 +573,7 @@ export function App() {
               return (
                 <div class="quota-chip">
                   <span class="quota-label">{qb()?.label ?? bucketId}</span>
-                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "--"}</strong>
+                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "暂不可用：尚未取得额度数据"}</strong>
                 </div>
               );
             }}
@@ -864,7 +856,7 @@ export function App() {
                       <Show when={msg.status === "interrupted" || msg.status === "cancelled"}><div>已中断 / Interrupted</div></Show>
                       <div class="msg-meta">
                         <strong>{msg.role}</strong>
-                        <span class="muted small">seq #{msg.seq ?? "-"}</span>
+
                         <button
                           type="button"
                           class="btn-link small"
@@ -874,6 +866,10 @@ export function App() {
                           📌 Pin
                         </button>
                       </div>
+                      <Show when={msg.reasoning}><details><summary>思考过程 / Thinking</summary><pre>{msg.reasoning}</pre></details></Show>
+                      <Show when={msg.actualModel}><span class="muted small">实际模型：{msg.actualModel}</span></Show>
+                      <Show when={msg.actualModel?.startsWith("claude-") && !msg.reasoning}><span class="muted small">此回合供应商未返回思考正文 / No thinking text was returned for this turn</span></Show>
+                      <Show when={modelMismatch(msg.selectedModel,msg.actualModel)}><strong role="alert" class="badge-warn">所选模型与实际模型不一致：{msg.selectedModel} → {msg.actualModel}</strong></Show>
                       <pre class="msg-body">{msg.text}</pre>
                       <Show when={msg.contentDeferred}>
                         <button type="button" class="btn-link small" onClick={() => void loadMessageContent(msg.session_id, msg.message_id)}>
@@ -891,6 +887,7 @@ export function App() {
                         <strong>{block.role ?? "assistant"}</strong>
                         <span class="badge-live">LIVE rev {block.rev}</span>
                       </div>
+                      <Show when={block.reasoning}><details open><summary>思考过程 / Thinking</summary><pre>{block.reasoning}</pre></details></Show>
                       <pre class="msg-body">{block.text}</pre>
                     </article>
                   )}

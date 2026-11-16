@@ -347,6 +347,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           session_id: next.session_id,
           role: live?.role ?? role,
           text,
+          reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
+          actualModel: typeof d.actual_model === "string" ? d.actual_model : undefined,
+          selectedModel: typeof d.selected_model === "string" ? d.selected_model : undefined,
           contentDeferred: d.content_deferred === true,
           finalized: true,
           gseq: evt.gseq,
@@ -637,6 +640,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         message_id: d.message_id,
         rev: d.rev,
         text: nextText,
+        reasoning: d.reasoning ?? prev?.reasoning,
         role: d.role ?? prev?.role ?? "assistant",
       };
       return {

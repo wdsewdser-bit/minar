@@ -13,11 +13,24 @@ pub fn get(registry: &ProviderRegistry) -> Value {
             }
         }
     }
+    let reason=unavailable_reason(cache.as_ref().and_then(|c|c.error.as_deref()));
+    for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
+        if bucket["windows"].as_array().is_none_or(|w|w.is_empty()) {
+            bucket["unavailable_reason"]=json!(if bucket["provider_id"]=="agy" {reason} else {"Claude SDK 未提供订阅额度接口"});
+        }
+    }
     result["stale"] = json!(cache.as_ref().is_none_or(|c| c.stale));
     result["refreshing"] = json!(cache.as_ref().is_some_and(|c| c.refreshing));
     result
 }
 
+fn unavailable_reason(error:Option<&str>)->&'static str {
+    match error.map(str::to_lowercase) {
+        Some(e) if e.contains("timeout")||e.contains("timed out")||e.contains("deadline")=>"额度查询超时",
+        Some(e) if e.contains("auth")||e.contains("401")||e.contains("login")=>"额度查询登录失败",
+        Some(_)=>"额度查询失败",None=>"尚未取得额度数据",
+    }
+}
 fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     let mut buckets = Vec::new();
     for (id, label, quota) in [
@@ -39,6 +52,12 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn e_usage_timeout_is_not_auth_failure() {
+        assert_eq!(unavailable_reason(Some("agy usage deadline exceeded")),"额度查询超时");
+        assert_eq!(unavailable_reason(Some("HTTP 401 unauthorized")),"额度查询登录失败");
+        assert_eq!(unavailable_reason(None),"尚未取得额度数据");
+    }
     #[tokio::test]
     async fn usage_missing_cli_is_unknown_without_error() {
         use std::sync::Arc;

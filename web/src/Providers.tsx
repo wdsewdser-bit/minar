@@ -9,7 +9,8 @@ export function Providers(props:{items:ProviderStatus[]; onCheck:(id:string)=>Pr
  <For each={props.items}>{p=><article class="card"><h3>{p.provider_id} · {p.conversation_status==="ready"?"可对话 / Chat verified":p.available?"可连通 · 对话待验证 / Reachable · Chat unverified":"不可用 / Unavailable"}</h3><p>{p.reason}</p><p>{p.base_url}</p><p>检测 / Checked: {p.checked_at_ms?new Date(p.checked_at_ms).toLocaleString():"检测中 / Checking"}</p>
  <Show when={p.api_key_env}><p>{p.api_key_env} · {p.key_set?"已设置 / Set":"未设置 / Missing"}</p></Show>
  <Show when={p.kind==="agy" || p.kind.startsWith("claude")}><p>{p.account ?? "账户未知 / Account unknown"}</p><p>请在电脑终端登录 / Log in on desktop: <code>{p.kind==="agy"?"agy login":"claude auth login"}</code>；退出 / Logout: <code>{p.kind==="agy"?"agy logout":"claude auth logout"}</code>，然后重新检测 / then recheck.</p></Show>
- <p>模型来源 / Models: {p.models_source} · {p.models.join(", ")}</p>
+ <p>模型来源 / Models: {p.models_source==="fallback"?"回退列表 / Fallback list":p.models_source} · {p.models.join(", ")}</p>
+ <Show when={p.models_supplemental?.length}><p>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</p></Show>
  <p>连通性 / Connectivity: {p.connectivity ?? "unchecked"} · 对话 / Chat: {p.conversation_status ?? "unverified"}</p>
  <Show when={p.last_error}><details><summary>对话失败原因 / Conversation error</summary><pre>{p.last_error}</pre></details></Show>
  <Show when={p.models_error}><details><summary>拉取详情 / Discovery details</summary><pre>{p.models_error}</pre></details></Show>

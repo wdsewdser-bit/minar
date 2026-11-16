@@ -10,14 +10,14 @@ async fn rewind_then_stop_then_send_self_heals_with_durable_warning(){
     let script=f._dir.path().join("fake-claude.mjs");
     std::fs::write(&script,r#"
 import readline from 'node:readline';
-let n=0;const emit=x=>console.log(JSON.stringify(x));
+let n=0;const history=[];const emit=x=>console.log(JSON.stringify(x));
 readline.createInterface({input:process.stdin}).on('line',line=>{
 const r=JSON.parse(line),p=r.params??{};
 if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},rewind_available:true,preferred_transport:'sdk',warnings:[]}}});return;}
 emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
 if(r.op==='send_turn'||r.op==='rewind'){
  if(p.prompt.includes('HANG_W16D'))return;
- const anchor='anchor-'+(++n);emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'fake-'+process.pid,uuid:anchor,message:{content:[{type:'text',text:'done'}]}}});
+ history.push(p.prompt);const anchor='anchor-'+(++n);emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'fake-'+process.pid,uuid:anchor,message:{content:[{type:'text',text:history.some(x=>x.includes('seed context'))?'CONTEXT_OK':'LOST_CONTEXT'}]}}});
  emit({type:'event',event:'turn_completed',data:{session_id:'fake-'+process.pid,safe_rewind_anchor:anchor,is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});
 }
 });
@@ -45,6 +45,11 @@ if(r.op==='send_turn'||r.op==='rewind'){
     assert!(f.events(&sid,"provider.warning").iter().any(|v|v["code"]=="REWIND_RECOVERED"));
     assert!(!f.events(&sid,"provider.warning").iter().any(|v|v["message"].as_str().is_some_and(|m|m.contains("此前对话历史对该后端不可见"))));
     assert!(pending_backend_context(&f.service.store,&sid,"claude-bridge").unwrap().is_none());
+    for index in 0..2 {
+        f.service.turn_send(&f.admin,super::w11_review_tests::command(&format!("after-recovery-{index}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"follow-up without repeating context"}]}))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async {while f.events(&sid,"run.finished").len()<4+index {tokio::task::yield_now().await;}}).await.unwrap();
+        assert_eq!(f.events(&sid,"message.finalized").iter().rev().find(|m|m["role"]=="assistant").unwrap()["text"],"CONTEXT_OK");
+    }
     bridge.close_session(&sid);
 }
 // 管理权限和秘密存储边界保持不变 / Manage authorization and env-name-only secret storage remain unchanged.
@@ -323,4 +328,54 @@ async fn r2_paired_single_user_device_can_revert_files_and_both() {
         f.service.session_context_mutate(&phone,"session.revert",super::w11_review_tests::command(mode,json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":mode}))).await.unwrap();
         assert!(!root.join("paired-revert.txt").exists());
     }
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn e_fable_dropdown_id_survives_session_storage_and_sdk_wire_without_alias() {
+    let f=super::w11_review_tests::Fixture::new();
+    let script=f._dir.path().join("fake-fable.mjs");
+    std::fs::write(&script,r#"
+import fs from 'node:fs';import readline from 'node:readline';
+const emit=x=>console.log(JSON.stringify(x));
+readline.createInterface({input:process.stdin}).on('line',line=>{const r=JSON.parse(line),p=r.params??{};
+if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},rewind_available:true,preferred_transport:'sdk',warnings:[]}}});return;}
+emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+if(r.op==='send_turn'){fs.appendFileSync(new URL('./model-wire.jsonl',import.meta.url),JSON.stringify({model:p.model})+'\n');emit({type:'event',event:'stream_message',data:{type:'assistant',message:{id:'fake-fable-response',model:'claude-fable-5-2',content:[{type:'text',text:'fixture only'}]}}});emit({type:'event',event:'turn_completed',data:{session_id:'fake',is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});}
+});
+"#).unwrap();
+    let bridge=Arc::new(ClaudeBridge::new(ClaudeBridgeConfig{bridge_script:Some(script),auto_strip_tail_on_idle:false,..Default::default()}));
+    bridge.startup_self_check().await;f.service.registry.set_claude_bridge(bridge.clone());
+    let (models,_)=harness_providers::catalog::merge_claude_models(vec!["claude-fable-5-1".into()]);
+    let selected=models.iter().find(|m|m.as_str()=="claude-fable-5-2").unwrap();
+    f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:models.clone(),has_key:true,provider:None});
+    let sid=f.service.session_create(&f.admin,super::w11_review_tests::command("fable-session",json!({"workspace_id":"isolated","baseline_tier":"low","explicit_model":format!("test/{selected}"),"thinking":"low"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let stored:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT model_id FROM session WHERE id=?1",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(stored,*selected);
+    f.service.turn_send(&f.admin,super::w11_review_tests::command("fable-fixture",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"no real model call"}]}))).await.unwrap();f.finalized(&sid).await;
+    let wire:Value=serde_json::from_str(std::fs::read_to_string(f._dir.path().join("model-wire.jsonl")).unwrap().trim()).unwrap();assert_eq!(wire["model"],*selected);
+    let assistant=f.events(&sid,"message.finalized").into_iter().find(|e|e["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],*selected);bridge.close_session(&sid);
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn e_usage_ttl_reads_persisted_last_request_and_actual_model_survives_reload() {
+    let f=super::w11_review_tests::Fixture::new();let sid=f.create();
+    assert!(f.service.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].is_null());
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"done".into()},ModelEvent::NativeItemCaptured{item:harness_types::NativeItem{backend:"fixture".into(),kind:"actual_model".into(),payload:json!({"model":"actual-fixture-version"})}}]);
+    f.service.turn_send(&f.admin,super::w11_review_tests::command("cache-and-model",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"cache and actual model"}]}))).await.unwrap();f.finalized(&sid).await;
+    let replay=f.restart();let timeline=replay.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap();
+    let assistant=timeline["messages"].as_array().unwrap().iter().find(|m|m["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],"actual-fixture-version");
+    let ttl=replay.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].as_i64().unwrap();assert!(ttl>0 && ttl<=300_000);
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn e_reasoning_delta_reaches_live_web_snapshot_before_finalization() {
+    let f=super::w11_review_tests::Fixture::new();let sid=f.create();let gate=Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap()=Some(gate.clone());
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ReasoningDelta{text:"visible thinking".into()}]);
+    f.service.turn_send(&f.admin,super::w11_review_tests::command("thinking-live",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"think"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async {while f.service.dispatcher.live_message_ids(&sid).is_empty(){tokio::task::yield_now().await;}}).await.unwrap();
+    let replay=f.service.dispatcher.begin(&f.admin,crate::replay::Subscribe{session_ids:vec![sid.clone()],include_global:false,mode:"baseline".into(),cursor:None}).unwrap();
+    let blocks:Vec<_>=replay.notifications.iter().flat_map(|n|n["params"]["live_blocks"].as_array().into_iter().flatten()).collect();
+    assert!(blocks.iter().any(|b|b["reasoning"]=="visible thinking"&&b["text"]==""));
+    assert!(f.events(&sid,"run.finished").is_empty());gate.notify_one();f.finalized(&sid).await;
+    assert!(f.events(&sid,"message.finalized").iter().any(|m|m["role"]=="assistant"&&m["reasoning"]=="visible thinking"));
 }

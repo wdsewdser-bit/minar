@@ -1088,3 +1088,13 @@ test("W16d expired pair/local hashchange keeps exactly one initialized socket",a
    await new Promise(r=>setTimeout(r,10));assert.equal(recoveries,1);assert.equal(MockWebSocket.instances.length,before);assert.equal(client.isConnected,true);assert.equal(ws.readyState,1);watcher.dispose();client.disconnect();
  }
 });
+
+test("E disconnect rejects old mutations and a retry gets a fresh Promise",async()=>{
+ MockWebSocket.instances=[];const client=new HarnessRpcClient({url:"ws://127.0.0.1:8787/rpc",WebSocketImpl:MockWebSocket as any,autoReconnect:false});
+ const open=client.connect();const ws=MockWebSocket.instances.at(-1)!;ws.open();
+ const init=JSON.parse(ws.sent[0]);ws.receiveJson({jsonrpc:"2.0",id:init.id,result:{protocol:{major:1,minor:0},device:{id:"d",scopes:["read","send"]},log_epoch:"e"}});await open;
+ const old=client.mutate("turn.send",{session_id:"s",content:[]});const rejected=assert.rejects(old,/disconnect|closed/);client.disconnect();await rejected;
+ const reconnect=client.connect();const next=MockWebSocket.instances.at(-1)!;next.open();const initialize=JSON.parse(next.sent[0]);next.receiveJson({jsonrpc:"2.0",id:initialize.id,result:{protocol:{major:1,minor:0},device:{id:"d",scopes:["read","send"]},log_epoch:"e"}});await reconnect;
+ const retry=client.mutate("turn.send",{session_id:"s",content:[]});assert.notEqual(retry,old);
+ const request=JSON.parse(next.sent.at(-1)!);next.receiveJson({jsonrpc:"2.0",id:request.id,result:{status:"queued"}});await retry;client.disconnect();
+});
