@@ -79,7 +79,7 @@ impl Catalog {
             let key=harness_providers::catalog::user_key(&p.api_key_env).unwrap_or_default();
             let detail:String=if key.is_empty(){message.clone()}else{message.replace(&key,"[REDACTED]")}.chars().take(600).collect();
             let reason=if p.base_url.contains("commandcode.ai"){
-                format!("不可用：{} 密钥无效或过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
+                format!("不可用：{} 密钥已过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
             }else{format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)};
             let failure=json!({"fingerprint":fingerprint,"reason":reason,"detail":detail});self.auth_failures.lock().unwrap().insert(id.into(),failure.clone());
             if let Some(state)=self.states.lock().unwrap().get_mut(id){state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=json!(reason);state["last_error"]=json!(detail);}

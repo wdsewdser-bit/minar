@@ -14,7 +14,7 @@ export function compatibilityKeys(text, only = null) {
    if(!entry)continue;
    const key=line.match(/^\s*-?\s*api-key:\s*(.*)$/);if(key&&!entry.key)entry.key=scalar(key[1]);
  }
- const urls={DEEPSEEK:'https://api.deepseek.com',COMMAND:'https://api.commandcode.ai/provider/v1',MOYUU:'https://moyuu.cc/v1'};
+ const urls={WORKBUDDY:'http://127.0.0.1:8788/v1',DEEPSEEK:'https://api.deepseek.com',COMMAND:'https://api.commandcode.ai/provider/v1',MOYUU:'https://moyuu.cc/v1'};
  if(only && !Object.hasOwn(urls,only.toUpperCase()))throw new Error('Unknown provider');
  return Object.fromEntries(Object.entries(urls).filter(([id])=>!only||id===only.toUpperCase()).map(([id,url])=>{const candidates=entries.filter(e=>e.url.replace(/\/$/,'')===url && e.key);const key=candidates.at(-1)?.key;if(!key)throw new Error('Missing upstream for HARNESS_KEY_'+id);return ['HARNESS_KEY_'+id,key];}));
 }
@@ -27,6 +27,15 @@ if(process.argv[1] && fileURLToPath(import.meta.url)===fs.realpathSync(process.a
    const ps="$ErrorActionPreference='Stop'; $x=[Console]::In.ReadToEnd()|ConvertFrom-Json; $x.PSObject.Properties | ForEach-Object { [Environment]::SetEnvironmentVariable($_.Name,[string]$_.Value,'User') }";
    const r=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-Command',ps],{input:JSON.stringify(keys),encoding:'utf8',windowsHide:true});
    if(r.status!==0)throw new Error('User environment import failed');
-   console.log('已写入 / Written: '+Object.keys(keys).join(', '));
+    if(!only || only.toLowerCase()==='workbuddy') {
+      const path=await import('node:path');const os=await import('node:os');
+      const configPath=path.join(os.homedir(),'.harness','config.json');
+      const raw=fs.readFileSync(configPath,'utf8');const config=JSON.parse(raw);
+      const backup=configPath+'.bak-workbuddy-import';if(!fs.existsSync(backup))fs.writeFileSync(backup,raw);
+      config.providers??=[];
+      if(!config.providers.some(p=>p.id==='workbuddy'))config.providers.push({id:'workbuddy',kind:'chat_completions',base_url:'http://127.0.0.1:8788/v1',api_key_env:'HARNESS_KEY_WORKBUDDY',models:['deepseek-v4.1-flash']});
+      fs.writeFileSync(configPath,JSON.stringify(config,null,2)+'\n');
+    }
+    console.log('已写入 / Written: '+Object.keys(keys).join(', '));
  } catch { console.error('密钥导入失败（未输出密钥）/ Key import failed (no secrets printed)'); process.exitCode=1; }
 }

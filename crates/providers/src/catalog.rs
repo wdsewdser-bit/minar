@@ -97,7 +97,7 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
                 result["models_error"]=json!(summary);
             }
         }
-        Err(e) => {result["connectivity"]=json!("unreachable");result["reason"]=json!(if p.base_url.trim_end_matches('/')=="http://127.0.0.1:8788/v1" {"不可用：本机桥接 127.0.0.1:8788 未运行 / Unavailable: local bridge 127.0.0.1:8788 is not running"} else if e.is_timeout(){"连接超时，请启动本地桥接或检查网络 / Timeout; start local bridge or check network"}else{"连接失败，请启动本地桥接或检查地址 / Connection failed; check bridge and URL"});result["models_error"]=json!("未取得模型列表 / Model discovery failed");}
+        Err(e) => {result["connectivity"]=json!("unreachable");result["reason"]=json!(if p.id=="workbuddy" {"不可用：workbuddy 桥接未启动 / Unavailable: workbuddy bridge is not running"} else if e.is_timeout(){"连接超时，请启动本地桥接或检查网络 / Timeout; start local bridge or check network"}else{"连接失败，请启动本地桥接或检查地址 / Connection failed; check bridge and URL"});result["models_error"]=json!("未取得模型列表 / Model discovery failed");}
     }
     result
 }
@@ -119,5 +119,12 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
  }
 
  use super::*;
+ #[tokio::test]
+ async fn r2_workbuddy_unlistening_bridge_has_specific_reason() {
+    let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let port=listener.local_addr().unwrap().port();drop(listener);
+    let p=ProviderConfig{id:"workbuddy".into(),kind:"chat_completions".into(),base_url:format!("http://127.0.0.1:{port}/v1"),api_key_env:"PATH".into(),models:vec!["deepseek-v4.1-flash".into()]};
+    let status=inspect(&p).await;
+    assert_eq!(status["available"],false);assert!(status["reason"].as_str().unwrap().contains("不可用：workbuddy 桥接未启动"));
+ }
  #[test] fn discovery_paths_and_agy_single_source(){let mut p=ProviderConfig{id:"x".into(),kind:"responses".into(),base_url:"https://example.test/provider/v1/".into(),api_key_env:"X".into(),models:vec![]};assert_eq!(models_url(&p),"https://example.test/provider/v1/models");p.kind="deepseek".into();p.base_url="https://api.deepseek.com".into();assert_eq!(models_url(&p),"https://api.deepseek.com/models");assert_eq!(agy_model("gemini-4-hydrogen-medium",harness_types::ThinkingLevel::High),"gemini-4-hydrogen-high");}
 }

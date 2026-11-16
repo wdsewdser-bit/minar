@@ -124,8 +124,8 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             agy_context_windows: std::collections::BTreeMap::new(),
-            providers: serde_json::from_str(r#"[{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["haiku","sonnet","opus"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
-            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"command","model_id":"deepseek/deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"sonnet","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
+            providers: serde_json::from_str(r#"[{"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]},{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["haiku","sonnet","opus"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
+            tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"sonnet","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"opus","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
             lan: LanConfig::default(),
         }
@@ -152,19 +152,37 @@ impl AppConfig {
         let text=std::fs::read_to_string(&path)?;
         let mut value:serde_json::Value=serde_json::from_str(&text)?;
         if !value.is_object(){return Err("config must be an object".into());}
-        if value["schema_version"]!=17 {
+        let version=value["schema_version"].as_u64().unwrap_or(0);
+        if version<17 {
             // 先完整备份，保留 LAN 和未知字段；仅执行一次 / Back up first, preserve LAN/unknown fields, migrate once.
             let backup=path.with_file_name("config.json.bak-w16d");
             if !backup.exists(){std::fs::copy(&path,backup)?;}
             let defaults=serde_json::to_value(Self::default())?;
             let mut providers=value["providers"].as_array().cloned().unwrap_or_default();
-            providers.retain(|p| !matches!(p["id"].as_str(),Some("workbuddy"|"deepseek"|"command"|"moyuu"|"claude-bridge"|"agy")));
-            for p in &mut providers {if let Some(models)=p["models"].as_array_mut(){models.retain(|m| !m.as_str().is_some_and(|s|s.contains("-4-5")||s=="gpt-5"||s=="gpt-5-mini"));}}
-            providers.extend(defaults["providers"].as_array().unwrap().clone());
+            // Keep user protocol, endpoint, key variable and custom model settings.
+            for preset in defaults["providers"].as_array().unwrap() {
+                if !providers.iter().any(|p| p["id"]==preset["id"]) {providers.push(preset.clone());}
+            }
             value["providers"]=serde_json::json!(providers);
-            if value["schema_version"]!=16 {value["tiers"]=defaults["tiers"].clone();}
-            else {for tier in ["low","med","high","xhigh"] {if value["tiers"][tier]["primary"]["provider_id"]=="workbuddy" || value["tiers"][tier]["fallback"]["provider_id"]=="workbuddy" {value["tiers"][tier]=defaults["tiers"][tier].clone();}}}
+            for tier in ["low","med","high","xhigh"] {
+                if value["tiers"][tier].is_null() {value["tiers"][tier]=defaults["tiers"][tier].clone();}
+            }
             value["schema_version"]=serde_json::json!(17);
+            std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
+        }
+        if version<18 {
+            let backup=path.with_file_name("config.json.bak-w16d-v18");
+            if !backup.exists(){std::fs::write(&backup,&text)?;}
+            let defaults=serde_json::to_value(Self::default())?;
+            let providers=value["providers"].as_array_mut().ok_or("providers must be an array")?;
+            if !providers.iter().any(|p|p["id"]=="workbuddy") {
+                providers.push(defaults["providers"].as_array().unwrap().iter().find(|p|p["id"]=="workbuddy").unwrap().clone());
+            }
+            let low=&value["tiers"]["low"]["primary"];
+            if low["provider_id"]=="command" && low["model_id"]=="deepseek/deepseek-v4.1-flash" {
+                value["tiers"]["low"]=defaults["tiers"]["low"].clone();
+            }
+            value["schema_version"]=serde_json::json!(18);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
         }
         Ok(serde_json::from_value(value)?)
@@ -281,7 +299,7 @@ mod tests {
     #[test]
     fn defaults_use_registered_personal_backends_and_saved_models_survive() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.tiers.low.primary.model_id, "deepseek/deepseek-v4.1-flash");
+        assert_eq!(cfg.tiers.low.primary.model_id, "deepseek-v4.1-flash");
         assert_eq!(cfg.tiers.med.primary.provider_id, "claude-bridge");
         assert_eq!(cfg.tiers.high.primary.model_id, "opus");
         assert_eq!(cfg.tiers.xhigh.primary.default_thinking, ThinkingLevel::XHigh);
@@ -330,18 +348,18 @@ mod tests {
         v["tiers"]["low"]["primary"]["model_id"]=serde_json::json!("gpt-5");
         let old=serde_json::to_string(&v).unwrap();std::fs::write(&path,&old).unwrap();
         let cfg=AppConfig::load(Some(&path),dir.path()).unwrap();
-        assert_eq!(cfg.tiers.low.primary.provider_id,"command");assert_eq!(cfg.tiers.med.fallback.unwrap().default_thinking,ThinkingLevel::High);
+        assert_eq!(cfg.tiers.low.primary.provider_id,"workbuddy");assert_eq!(cfg.tiers.med.fallback.unwrap().default_thinking,ThinkingLevel::High);
         assert_eq!(std::fs::read_to_string(dir.path().join("config.json.bak-w16d")).unwrap(),old);
         let saved:serde_json::Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();assert_eq!(saved["other"],v["other"]);assert_eq!(saved["lan"],v["lan"]);
         AppConfig::load(Some(&path),dir.path()).unwrap();assert_eq!(std::fs::read_to_string(dir.path().join("config.json.bak-w16d")).unwrap(),old);
     }
 
     #[test]
-    fn w16d_removes_deprecated_workbuddy_and_resets_referencing_tiers(){
+    fn w16d_preserves_workbuddy_and_user_referencing_tiers(){
         let dir=tempfile::tempdir().unwrap();let path=dir.path().join("config.json");let mut v=serde_json::to_value(AppConfig::default()).unwrap();v["schema_version"]=serde_json::json!(16);
         v["providers"].as_array_mut().unwrap().push(serde_json::json!({"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]}));
         v["tiers"]["low"]["primary"]["provider_id"]=serde_json::json!("workbuddy");v["tiers"]["high"]["fallback"]=v["tiers"]["low"]["primary"].clone();
-        std::fs::write(&path,v.to_string()).unwrap();let cfg=AppConfig::load(Some(&path),dir.path()).unwrap();assert!(!cfg.providers.iter().any(|p|p.id=="workbuddy"));assert_eq!(cfg.tiers.low.primary.provider_id,"command");assert!(cfg.tiers.low.fallback.is_none());assert!(cfg.tiers.high.fallback.is_none());
+        std::fs::write(&path,v.to_string()).unwrap();let cfg=AppConfig::load(Some(&path),dir.path()).unwrap();assert!(cfg.providers.iter().any(|p|p.id=="workbuddy"));assert_eq!(cfg.tiers.low.primary.provider_id,"workbuddy");assert!(cfg.tiers.low.fallback.is_none());assert_eq!(cfg.tiers.high.fallback.unwrap().provider_id,"workbuddy");
     }
 
     #[test]

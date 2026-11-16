@@ -2251,6 +2251,18 @@ impl RuntimeService {
                 |r| r.get(0),
             )?)
         })?;
+        let workbuddy_ready=self.registry.catalog_list()["items"].as_array().is_some_and(|items|items.iter().any(|p|p["provider_id"]=="workbuddy"));
+        if workbuddy_ready {
+            self.store.write_with(|tx,_| {
+                let done:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_workbuddy_low_v18')",[],|r|r.get(0))?;
+                if !done {
+                    let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('provider',primary_provider_id,'model',primary_model_id)),'[]') FROM tier_binding WHERE tier='low'",[],|r|r.get(0))?;
+                    tx.execute("INSERT INTO meta VALUES ('w16d_workbuddy_low_v18',?1)",[backup])?;
+                    tx.execute("UPDATE tier_binding SET primary_provider_id='workbuddy',primary_model_id='deepseek-v4.1-flash',default_thinking='off',fallback_provider_id=NULL,fallback_model_id=NULL,fallback_thinking=NULL WHERE tier='low' AND primary_provider_id='command' AND primary_model_id='deepseek/deepseek-v4.1-flash'",[])?;
+                }
+                Ok(())
+            })?;
+        }
         let catalog_ready=self.registry.catalog_list()["items"].as_array().is_some_and(|items|items.iter().any(|p|p["provider_id"]=="command"));
         let migrated:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",[],|r|r.get(0))?))?;
         let migrate=catalog_ready && !migrated;
@@ -2262,7 +2274,7 @@ impl RuntimeService {
                 // 保存旧档位快照再迁移，避免 DB 缓存盖住已迁移的 config.json / Back up bindings before migration so DB cache cannot mask migrated config.
                 let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('scope',scope,'owner_id',owner_id,'tier',tier,'primary_provider_id',primary_provider_id,'primary_model_id',primary_model_id,'default_thinking',default_thinking,'fallback_provider_id',fallback_provider_id,'fallback_model_id',fallback_model_id,'fallback_thinking',fallback_thinking)), '[]') FROM tier_binding WHERE scope='machine' AND owner_id='default'",[],|r|r.get(0))?;
                 tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers_backup',?1) ON CONFLICT(key) DO NOTHING",[backup])?;
-                tx.execute("DELETE FROM tier_binding WHERE scope='machine' AND owner_id='default'",[])?;
+                // Preserve user bindings; fill only missing tiers below.
                 tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers','17') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[])?;
             }
             for binding in &bindings {
