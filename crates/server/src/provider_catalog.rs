@@ -1,0 +1,110 @@
+//! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
+use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
+use harness_providers::catalog::{ProviderConfig,assemble,inspect};
+use serde_json::{json,Value};
+use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
+
+#[derive(Default)]
+pub struct Catalog {
+    specs:Mutex<BTreeMap<String,ProviderConfig>>,
+    states:Mutex<BTreeMap<String,Value>>,
+    path:Mutex<Option<PathBuf>>,
+    save_lock:Mutex<()>,
+    auth_failures:Mutex<BTreeMap<String,Value>>,
+}
+impl ProviderRegistry {
+    pub fn configure_catalog(&self,path:PathBuf,specs:Vec<ProviderConfig>){
+        *self.catalog.path.lock().unwrap()=Some(path);
+        *self.catalog.specs.lock().unwrap()=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
+    }
+    pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
+    pub fn catalog_list(&self)->Value {
+        let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
+        json!({"items": specs.values().map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback"}))).collect::<Vec<_>>()})
+    }
+    pub async fn check_provider(&self,id:&str)->Result<Value> {
+        let p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
+        let mut state=inspect(&p).await;
+        let fingerprint=self.catalog.fingerprint(id);
+        let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
+        if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
+        let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
+        entry.models=serde_json::from_value(state["models"].clone()).unwrap_or(p.models.clone());
+        entry.has_key=state["key_set"]==true;
+        if !p.kind.starts_with("claude") && p.kind!="agy" {entry.provider=assemble(&p);}
+        self.register(entry);
+        self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
+    }
+    pub async fn recheck_provider(&self,id:&str)->Result<Value>{
+        self.catalog.auth_failures.lock().unwrap().remove(id);
+        if let Some(store)=self.store(){let key=format!("provider_auth:{id}");store.write_with(move|tx,_|{tx.execute("DELETE FROM meta WHERE key=?1",[key])?;Ok(())})?;}
+        self.check_provider(id).await
+    }
+    pub async fn check_all(self:&Arc<Self>){
+        let ids:Vec<_>=self.catalog.specs.lock().unwrap().keys().cloned().collect();
+        let jobs=ids.into_iter().map(|id|{let registry=Arc::clone(self);tokio::spawn(async move{registry.check_provider(&id).await})}).collect::<Vec<_>>();
+        for job in jobs {let _=job.await;}
+    }
+    pub async fn provider_save(&self,device:&Device,params:Value)->Result<Value>{
+        device.require(harness_types::DeviceScope::Manage)?;
+        let p:ProviderConfig=serde_json::from_value(params["provider"].clone())?;
+        if p.id.is_empty() || p.id.len()>80 || !p.id.chars().all(|c|c.is_ascii_alphanumeric()||c=='-'||c=='_') || !matches!(p.kind.as_str(),"responses"|"chat_completions"|"deepseek"|"anthropic") || p.api_key_env.is_empty() || !p.api_key_env.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') || !(p.base_url.starts_with("http://")||p.base_url.starts_with("https://")) || p.base_url.contains('@') || p.base_url.contains('?') || p.base_url.contains('#') {return Err(Error::invalid());}
+        {
+            let _save=self.catalog.save_lock.lock().unwrap();
+            let path=self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
+            let mut value:Value=if path.is_file(){serde_json::from_str(&std::fs::read_to_string(&path).map_err(|_|Error::internal())?)?}else{json!({"schema_version":17})};
+            let mut providers=self.catalog.specs.lock().unwrap().clone();
+            if providers.get(&p.id).is_some_and(|v|v.kind=="agy"||v.kind.starts_with("claude")){return Err(Error::invalid());}
+            providers.insert(p.id.clone(),p.clone());
+            value["providers"]=json!(providers.values().collect::<Vec<_>>());
+            if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|_|Error::internal())?;}
+            std::fs::write(&path,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
+            *self.catalog.specs.lock().unwrap()=providers;
+        }
+        // 添加后立即检测与拉取，不等待首条消息失败 / Check and discover immediately, before the first message.
+        self.check_provider(&p.id).await
+    }
+}
+
+impl Catalog {
+    pub(crate) fn fingerprint(&self,id:&str)->String {
+        let env=self.specs.lock().unwrap().get(id).map(|p|p.api_key_env.clone()).unwrap_or_default();
+        harness_providers::catalog::user_key(&env).map(|key|blake3::hash(key.as_bytes()).to_hex().to_string()).unwrap_or_default()
+    }
+    // 仅实际回合更新对话权限，不额外消耗对话额度 / Only real turns update chat authorization; no probe conversations.
+    pub(crate) fn observe(&self,id:&str,fingerprint:&str,result:&std::result::Result<harness_types::ModelEvent,harness_types::ProviderError>,store:Option<&harness_store::Store>,dispatcher:&crate::replay::Dispatcher,session:&str){
+        if let Err(harness_types::ProviderError::AuthRequired{message})=result {
+            if self.fingerprint(id)!=fingerprint{return;}
+            let p=self.specs.lock().unwrap().get(id).cloned();let Some(p)=p else{return;};
+            let key=harness_providers::catalog::user_key(&p.api_key_env).unwrap_or_default();
+            let detail:String=if key.is_empty(){message.clone()}else{message.replace(&key,"[REDACTED]")}.chars().take(600).collect();
+            let reason=if p.base_url.contains("commandcode.ai"){
+                format!("不可用：{} 密钥无效或过期，请到 commandcode 控制台重新生成密钥，更新导入源并运行 node scripts/import-w16d-keys.mjs --only command 后点重新检测 / Invalid or expired key: regenerate in commandcode, update import source, run the importer, then recheck",p.id)
+            }else{format!("不可用：{} 密钥无效或过期，请到供应商控制台重新生成密钥，更新用户级环境变量后点重新检测 / Invalid or expired key: regenerate it, update the user environment variable and recheck",p.id)};
+            let failure=json!({"fingerprint":fingerprint,"reason":reason,"detail":detail});self.auth_failures.lock().unwrap().insert(id.into(),failure.clone());
+            if let Some(state)=self.states.lock().unwrap().get_mut(id){state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=json!(reason);state["last_error"]=json!(detail);}
+            if let Some(store)=store {let k=format!("provider_auth:{id}");let v=failure.to_string();let _=store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(k,v))?;Ok(())});}
+            crate::runtime_bridge::append_observed_event(dispatcher,session,"provider.warning",None,json!({"code":"PROVIDER_AUTH_INVALID","provider_id":id,"message":reason}),None,crate::auth::now_ms());
+        }else if matches!(result,Ok(harness_types::ModelEvent::Finished{..})){
+            if let Some(state)=self.states.lock().unwrap().get_mut(id){if state["conversation_status"]!="auth_invalid"{state["conversation_status"]=json!("ready");state["reason"]=json!("可连通，真实对话已验证 / Reachable; actual conversation verified");}}
+        }
+    }
+}
+
+pub(crate) struct HealthStream {
+    pub inner:harness_providers::ModelStream,
+    pub catalog:Arc<Catalog>,
+    pub provider_id:String,
+    pub fingerprint:String,
+    pub store:Option<harness_store::Store>,
+    pub dispatcher:crate::replay::Dispatcher,
+    pub session_id:String,
+}
+impl futures_util::Stream for HealthStream {
+    type Item=std::result::Result<harness_types::ModelEvent,harness_types::ProviderError>;
+    fn poll_next(mut self:std::pin::Pin<&mut Self>,cx:&mut std::task::Context<'_>)->std::task::Poll<Option<Self::Item>>{
+        let result=self.inner.as_mut().poll_next(cx);
+        if let std::task::Poll::Ready(Some(item))=&result{self.catalog.observe(&self.provider_id,&self.fingerprint,item,self.store.as_ref(),&self.dispatcher,&self.session_id);}
+        result
+    }
+}

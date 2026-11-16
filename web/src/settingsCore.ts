@@ -114,8 +114,8 @@ export const DEFAULT_TIERS: TierBindingInfo[] = [
   {
     "tier": "low",
     "primary": {
-      "provider_id": "deepseek",
-      "model_id": "ds4.1-flash",
+      "provider_id": "command",
+      "model_id": "deepseek/deepseek-v4.1-flash",
       "default_thinking": "off"
     },
     "fallback": null
@@ -124,33 +124,29 @@ export const DEFAULT_TIERS: TierBindingInfo[] = [
     "tier": "med",
     "primary": {
       "provider_id": "claude-bridge",
-      "model_id": "claude-sonnet-5-5",
+      "model_id": "sonnet",
       "default_thinking": "medium"
     },
     "fallback": {
       "provider_id": "agy",
-      "model_id": "gemini-4-hydrogen-high",
-      "default_thinking": "medium"
+      "model_id": "gemini-4-hydrogen",
+      "default_thinking": "high"
     }
   },
   {
     "tier": "high",
     "primary": {
       "provider_id": "claude-bridge",
-      "model_id": "claude-opus-5-5",
+      "model_id": "opus",
       "default_thinking": "high"
     },
-    "fallback": {
-      "provider_id": "agy",
-      "model_id": "gemini-4-argon-medium",
-      "default_thinking": "high"
-    }
+    "fallback": null
   },
   {
     "tier": "xhigh",
     "primary": {
       "provider_id": "claude-bridge",
-      "model_id": "claude-opus-5-5",
+      "model_id": "opus",
       "default_thinking": "xhigh"
     },
     "fallback": null
@@ -159,57 +155,39 @@ export const DEFAULT_TIERS: TierBindingInfo[] = [
 
 export const DEFAULT_MODEL_POOL: ModelPoolItem[] = [
   {
-    "provider_id": "deepseek",
-    "model_id": "ds4.1-flash",
-    "alias": "deepseek/ds4.1-flash",
+    "provider_id": "command",
+    "model_id": "deepseek/deepseek-v4.1-flash",
     "default_thinking": "off",
-    "context_window": 128000,
+    "alias": "command/deepseek/deepseek-v4.1-flash",
+    "context_window": 200000,
     "supports_vision": false,
     "max_output_tokens": 16384
   },
   {
     "provider_id": "claude-bridge",
-    "model_id": "claude-sonnet-5-5",
-    "alias": "claude-bridge/claude-sonnet-5-5",
+    "model_id": "sonnet",
     "default_thinking": "medium",
-    "context_window": 200000,
-    "supports_vision": true,
-    "max_output_tokens": 16384
-  },
-  {
-    "provider_id": "claude-bridge",
-    "model_id": "claude-opus-5-5",
-    "alias": "claude-bridge/claude-opus-5-5",
-    "default_thinking": "high",
+    "alias": "claude-bridge/sonnet",
     "context_window": 200000,
     "supports_vision": true,
     "max_output_tokens": 16384
   },
   {
     "provider_id": "agy",
-    "model_id": "gemini-4-hydrogen-high",
-    "alias": "agy/gemini-4-hydrogen-high",
+    "model_id": "gemini-4-hydrogen",
     "default_thinking": "high",
+    "alias": "agy/gemini-4-hydrogen",
     "context_window": 512000,
     "supports_vision": false,
     "max_output_tokens": 16384
   },
   {
-    "provider_id": "agy",
-    "model_id": "gemini-4-hydrogen-medium",
-    "alias": "agy/gemini-4-hydrogen-medium",
-    "default_thinking": "medium",
-    "context_window": 256000,
-    "supports_vision": false,
-    "max_output_tokens": 16384
-  },
-  {
-    "provider_id": "agy",
-    "model_id": "gemini-4-argon-medium",
-    "alias": "agy/gemini-4-argon-medium",
-    "default_thinking": "high",
-    "context_window": 512000,
-    "supports_vision": false,
+    "provider_id": "claude-bridge",
+    "model_id": "opus",
+    "default_thinking": "xhigh",
+    "alias": "claude-bridge/opus",
+    "context_window": 200000,
+    "supports_vision": true,
     "max_output_tokens": 16384
   }
 ];

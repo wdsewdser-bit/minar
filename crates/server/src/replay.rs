@@ -342,7 +342,7 @@ impl Dispatcher {
         let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
         let limit = params.get("limit").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(32768).clamp(1, 32768);
         let raw: Option<(String,u64)> = self.store.read_with(|c| {
-            let mut q = c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+            let mut q = c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type IN ('message.finalized','input.enqueued') AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
             let mut rows = q.query((sid,id))?;
             Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?)) } else { None })
         })?;
@@ -361,6 +361,9 @@ impl Dispatcher {
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
+            if kind == "input.enqueued" {
+                if let Some(hash)=event["data"]["content_ref"]["blake3"].as_str(){if let Some(bytes)=self.store.get_blob(hash)?{if let Ok(text)=String::from_utf8(bytes){event["data"]["text"]=json!(text.chars().take(4000).collect::<String>());event["data"]["content_deferred"]=json!(text.chars().count()>4000);}}}
+            }
             if kind == "message.finalized" {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {

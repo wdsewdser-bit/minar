@@ -138,7 +138,7 @@ export function Devices(props: DevicesProps) {
                 when={qrMarkup()}
                 fallback={
                   <div class="qr-box qr-fallback muted small">
-                    {info().phone_entry_ready ? "二维码不可用，请手输短码 / QR unavailable, type the code" : "手机入口尚未就绪 / Phone entry not ready"}
+                    {info().phone_entry_ready ? "二维码不可用，请手输短码 / QR unavailable, type the code" : "手机入口未就绪：未开启 LAN 或网卡尚未就绪。电脑可继续使用；下次启动加 --lan 或 --lan-address 私网IP --save-lan。仅限可信局域网/VPN，勿开放公网端口。/ LAN disabled or interface unavailable; desktop still works. Start with --lan or --lan-address private-IP --save-lan; trusted LAN/VPN only."}
                   </div>
                 }
               >
@@ -166,7 +166,7 @@ export function Devices(props: DevicesProps) {
                   when={info().lan_url}
                   fallback={
                     <div class="badge-warn">
-                      手机入口尚未就绪 / Phone entry not ready
+                      手机入口未就绪：未开启 LAN 或网卡尚未就绪。电脑可继续使用；下次启动加 --lan 或 --lan-address 私网IP --save-lan。仅限可信局域网/VPN，勿开放公网端口。/ LAN disabled or interface unavailable; desktop still works. Start with --lan or --lan-address private-IP --save-lan; trusted LAN/VPN only.
                     </div>
                   }
                 >

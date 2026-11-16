@@ -52,14 +52,14 @@ impl RequestProvider for Model {
         })
     }
 }
-struct Fixture {
-    _dir: tempfile::TempDir,
-    service: Arc<RuntimeService>,
+pub(super) struct Fixture {
+    pub(super) _dir: tempfile::TempDir,
+    pub(super) service: Arc<RuntimeService>,
     model: Arc<Model>,
-    admin: Device,
+    pub(super) admin: Device,
 }
 impl Fixture {
-    fn new() -> Self {
+    pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StoreConfig::new(dir.path().join("data"));
         config.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
@@ -99,7 +99,7 @@ impl Fixture {
             admin,
         }
     }
-    fn create(&self) -> String {
+    pub(super) fn create(&self) -> String {
         self.service
             .session_create(
                 &self.admin,
@@ -121,7 +121,7 @@ impl Fixture {
             .unwrap(),
         )
     }
-    fn events(&self, sid: &str, kind: &str) -> Vec<Value> {
+    pub(super) fn events(&self, sid: &str, kind: &str) -> Vec<Value> {
         let events:Vec<Value>=self.service.store.read_with(|c| {
             let mut q=c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;
             let rows=q.query_map((sid,kind),|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?)))?;
@@ -129,7 +129,7 @@ impl Fixture {
         }).unwrap();
         events.into_iter().map(|mut event| {self.service.dispatcher.project_event(&mut event).unwrap();event["data"].take()}).collect()
     }
-    fn seq(&self, sid: &str) -> String {
+    pub(super) fn seq(&self, sid: &str) -> String {
         self.service
             .store
             .read_with(|c| {
@@ -142,7 +142,7 @@ impl Fixture {
             .unwrap()
             .to_string()
     }
-    async fn finalized(&self, sid: &str) -> Value {
+    pub(super) async fn finalized(&self, sid: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
                 // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
@@ -319,7 +319,7 @@ async fn handoff_advice_replay_scopes_dedupe_to_spec_or_fallback_epoch() {
     }
 }
 
-fn command(id: &str, mut value: Value) -> Value {
+pub(super) fn command(id: &str, mut value: Value) -> Value {
     value["command"] = json!({"id": id, "created_at_ms": auth::now_ms()});
     value
 }

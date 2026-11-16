@@ -4,9 +4,9 @@ import { DEFAULT_TIERS, DEFAULT_MODEL_POOL } from "../src/settingsCore.ts";
 import { createInitialState, reduceState, backendNotices } from "../src/stateCore.ts";
 
 test("personal defaults only reference registered model pool entries", () => {
-  assert.equal(DEFAULT_TIERS[0].primary.model_id, "ds4.1-flash");
-  assert.equal(DEFAULT_TIERS[1].primary.model_id, "claude-sonnet-5-5");
-  assert.equal(DEFAULT_TIERS[2].primary.model_id, "claude-opus-5-5");
+  assert.equal(DEFAULT_TIERS[0].primary.model_id, "deepseek/deepseek-v4.1-flash");
+  assert.equal(DEFAULT_TIERS[1].primary.model_id, "sonnet");
+  assert.equal(DEFAULT_TIERS[2].primary.model_id, "opus");
   for (const tier of DEFAULT_TIERS) for (const target of [tier.primary, tier.fallback]) {
     if (!target) continue;
     assert.ok(DEFAULT_MODEL_POOL.some(m => m.provider_id === target.provider_id && m.model_id === target.model_id));

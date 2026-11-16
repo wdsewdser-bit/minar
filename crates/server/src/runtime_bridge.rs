@@ -316,6 +316,8 @@ impl Stream for AgyModelStreamAdapter {
                         return Poll::Ready(Some(Ok(m)));
                     },
                     BackendEvent::Warning { message } => {
+                        // 已明确携带 Squash 重建，不能再误报历史丢失 / An explicit Squash rebuild must not also report lost history.
+                        if message.contains("REWIND_RECOVERED"){self.expected_resume_ref=None;}
                         append_observed_event(
                             &self.dispatcher,
                             &self.session_id,
@@ -351,6 +353,7 @@ impl Stream for AgyModelStreamAdapter {
 }
 
 pub struct ProviderRegistry {
+    pub(crate) catalog: Arc<crate::provider_catalog::Catalog>,
     providers: Mutex<BTreeMap<String, ProviderEntry>>,
     dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
@@ -365,6 +368,7 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     pub fn new(dispatcher: Dispatcher) -> Self {
         Self {
+            catalog: Default::default(),
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
@@ -401,7 +405,7 @@ impl ProviderRegistry {
         *self.store.lock().expect("registry_store") = Some(store);
     }
 
-    fn store(&self) -> Option<Store> {
+    pub(crate) fn store(&self) -> Option<Store> {
         self.store.lock().expect("registry_store").clone()
     }
 
@@ -438,7 +442,9 @@ impl ProviderRegistry {
             } else {
                 RequestCapabilities::default()
             };
-            for m in &entry.models {
+            let models:std::collections::BTreeSet<String>=entry.models.iter().map(|m|if entry.kind=="agy" {m.rsplit_once('-').filter(|(_,s)|matches!(*s,"off"|"low"|"medium"|"high"|"xhigh")).map(|(b,_)|b).unwrap_or(m).to_owned()}else{m.clone()}).collect();
+            let models:std::collections::BTreeSet<String>=models.into_iter().chain(entry.models.iter().cloned()).collect();
+            for m in &models {
                 items.push(ModelPoolItem {
                     provider_id: ProviderId::new(&entry.id),
                     model_id: m.clone(),
@@ -562,6 +568,22 @@ impl RuntimeBackend for ProviderRegistry {
         mut request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        let mut fallback_reason=None;
+        if self.catalog_available(request.provider_id.as_str())==Some(false) {
+            if let Some(store)=self.store(){
+                let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
+                    let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
+                    let mut rows=q.query((tier_to_str(request.tier),request.session_id.as_str()))?;
+                    Ok(if let Some(r)=rows.next()?{Some((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?))}else{None})
+                }).ok().flatten();
+                if let Some((primary,model,provider,alternative,thinking))=route {
+                    if primary==request.provider_id.as_str() && model==request.model_id && self.catalog_available(&provider)==Some(true){
+                        fallback_reason=Some(format!("主供应商 {primary} 检测不可用，本回合由备用 {provider} / {alternative} 回答 / Primary unavailable; using configured fallback"));
+                        request.provider_id=ProviderId::new(provider);request.model_id=alternative;if let Ok(level)=parse_thinking(&thinking){request.thinking=level;}
+                    }
+                }
+            }
+        }
         let provider = self.get_provider(request.provider_id.as_str());
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
@@ -569,6 +591,7 @@ impl RuntimeBackend for ProviderRegistry {
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
+        let catalog=Arc::clone(&self.catalog);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -576,6 +599,7 @@ impl RuntimeBackend for ProviderRegistry {
             })?;
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
+            if let Some(reason)=fallback_reason {append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id),json!({"code":"PROVIDER_FALLBACK","message":reason}),None,auth::now_ms());}
             let step_id = request.step_id.as_str().to_owned();
             let message_id = format!("msg_{run_id}");
             let run_id_ev = run_id.clone();
@@ -658,9 +682,17 @@ impl RuntimeBackend for ProviderRegistry {
                 let mut reset = false;
                 if let Some((_,spec)) = &transition {
                     if matches!(spec.reason,harness_types::events::ContextActivationReason::Revert | harness_types::events::ContextActivationReason::RewindSquash) && claude.capabilities().rewind_available {
-                        let (anchor,cut) = spec.rewound_to_checkpoint_id.as_ref().and_then(|cp| resume_store.as_ref().and_then(|s|checkpoint_native_ref(s,&session_id,cp.as_str()))).ok_or_else(||ProviderError::Protocol{message:"UNSAFE_REWIND_ANCHOR: no native checkpoint ref".into()})?;
-                        let delta = spec.active_messages.iter().filter(|m| m.role == Role::System || m.seq > cut).map(message_text).collect::<Vec<_>>().join("\n");
-                        claude.prepare_rewind(&session_id,Some(&anchor),&delta)?;
+                        let native=spec.rewound_to_checkpoint_id.as_ref().and_then(|cp| resume_store.as_ref().and_then(|s|checkpoint_native_ref(s,&session_id,cp.as_str())));
+                        let prepared=native.as_ref().is_some_and(|(anchor,cut)| {
+                            let delta=spec.active_messages.iter().filter(|m|m.role==Role::System || m.seq>*cut).map(message_text).collect::<Vec<_>>().join("\n");
+                            claude.prepare_rewind(&session_id,Some(anchor),&delta).is_ok()
+                        });
+                        if !prepared {
+                            // 只恢复已持久接受的激活，不放宽 RPC 锚点校验 / Recover accepted activations only; keep RPC anchor validation.
+                            claude.close_session(&session_id);reset=true;
+                            request.system_layers.push(format!("[Rewind-Squash Summary]\n{}",spec.active_messages.iter().map(message_text).collect::<Vec<_>>().join("\n")));
+                            append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"REWIND_RECOVERED","message":"回退后的桥接已重建，已用 Squash 上下文新开 Claude 会话，可继续对话 / Lost bridge whitelist; resumed a new Claude conversation with Squash context"}),None,auth::now_ms());
+                        }
                     } else {
                         claude.close_session(&session_id);
                         reset = true;
@@ -674,6 +706,7 @@ impl RuntimeBackend for ProviderRegistry {
                     let features:HarnessFeatures=serde_json::from_str(&serialized).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                     opts.enable_thinking_tail_strip=Some(features.enable_thinking_tail_strip);
                 }
+                opts.recovery_context=transition.as_ref().map(|(_,spec)|spec.active_messages.iter().map(message_text).collect::<Vec<_>>().join("\n"));
                 opts.mcp_env = Some(mcp_env);
                 opts.restore_session_id = if reset { None } else { resume_ref.clone() };
                 let stream = claude
@@ -702,7 +735,7 @@ impl RuntimeBackend for ProviderRegistry {
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
                     run_id: run_id_ev,
-                    expected_resume_ref: resume_ref,
+                    expected_resume_ref: if reset {None}else{resume_ref},
                     resume_ref_of,
                     checkpoint_sink,
                     persisted_ref: None,
@@ -719,6 +752,7 @@ impl RuntimeBackend for ProviderRegistry {
                 return Ok(wrapped);
             }
             if entry.kind == "agy" {
+                request.model_id=harness_providers::catalog::agy_model(&request.model_id,request.thinking);
                 if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
                     append_observed_event(&dispatcher, &session_id, "provider.warning", Some(&run_id_ev),
                         json!({"code":"AGY_IMAGES_SKIPPED", "message":"AGY 图片已跳过以保护本地会话上限 / Images skipped to protect AGY local data limit"}), None, auth::now_ms());
@@ -845,7 +879,9 @@ impl RuntimeBackend for ProviderRegistry {
                 }
             }
             let wire = provider.prepare(request)?;
-            let inner = provider.start(wire, cancel).await?;
+            let fingerprint=catalog.fingerprint(&entry.id);
+            let inner=match provider.start(wire,cancel).await {Ok(stream)=>stream,Err(error)=>{catalog.observe(&entry.id,&fingerprint,&Err(error.clone()),resume_store.as_ref(),&dispatcher,&session_id);return Err(error);}};
+            let inner:ModelStream=Box::pin(crate::provider_catalog::HealthStream{inner,catalog,provider_id:entry.id,fingerprint,store:resume_store,dispatcher:dispatcher.clone(),session_id:session_id.clone()});
             let wrapped: ModelStream = Box::pin(LiveBridgeStream {
                 inner,
                 dispatcher,
@@ -2205,12 +2241,20 @@ impl RuntimeService {
                 |r| r.get(0),
             )?)
         })?;
-        if count > 0 {
-            return Ok(());
-        }
+        let catalog_ready=self.registry.catalog_list()["items"].as_array().is_some_and(|items|items.iter().any(|p|p["provider_id"]=="command"));
+        let migrated:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",[],|r|r.get(0))?))?;
+        let migrate=catalog_ready && !migrated;
+        if count > 0 && !migrate {return Ok(());}
         let bindings = self.default_bindings.lock().expect("tiers").clone();
         let now = auth::now_ms();
         self.store.write_with(move |tx, _| {
+            if migrate {
+                // 保存旧档位快照再迁移，避免 DB 缓存盖住已迁移的 config.json / Back up bindings before migration so DB cache cannot mask migrated config.
+                let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('scope',scope,'owner_id',owner_id,'tier',tier,'primary_provider_id',primary_provider_id,'primary_model_id',primary_model_id,'default_thinking',default_thinking,'fallback_provider_id',fallback_provider_id,'fallback_model_id',fallback_model_id,'fallback_thinking',fallback_thinking)), '[]') FROM tier_binding WHERE scope='machine' AND owner_id='default'",[],|r|r.get(0))?;
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers_backup',?1) ON CONFLICT(key) DO NOTHING",[backup])?;
+                tx.execute("DELETE FROM tier_binding WHERE scope='machine' AND owner_id='default'",[])?;
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers','17') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[])?;
+            }
             for binding in &bindings {
                 tx.execute(
                     "INSERT OR IGNORE INTO tier_binding (
@@ -2232,6 +2276,7 @@ impl RuntimeService {
                         now,
                     ),
                 )?;
+                if migrate {tx.execute("UPDATE tier_binding SET primary_provider_id=?1,primary_model_id=?2,default_thinking=?3,fallback_provider_id=?4,fallback_model_id=?5,fallback_thinking=?6 WHERE scope='project' AND tier=?7 AND (primary_provider_id='workbuddy' OR fallback_provider_id='workbuddy')",(binding.primary.provider_id.as_str(),&binding.primary.model_id,thinking_to_str(binding.primary.default_thinking),binding.fallback.as_ref().map(|f|f.provider_id.as_str()),binding.fallback.as_ref().map(|f|f.model_id.as_str()),binding.fallback.as_ref().map(|f|thinking_to_str(f.default_thinking)),tier_to_str(binding.tier)))?;}
             }
             Ok(())
         })?;
@@ -2600,6 +2645,7 @@ impl RuntimeService {
             "active_tier": baseline_tier_str,
             "backend": resolved.provider_id.as_str(),
             "model": resolved.model_id,
+            "explicit_model": selector.explicit_model,
             "thinking": thinking_to_str(resolved.thinking),
             "features": features_json,
             "policy_id": policy_id,
@@ -3481,6 +3527,9 @@ impl RuntimeService {
         let dev_tx = device.id.clone();
         let payload_str = serde_json::to_string(&json!({
             "input_id": inp_tx,
+            "message_id": user_msg_id,
+            "text": user_text.chars().take(4000).collect::<String>(),
+            "content_deferred": user_text.chars().count()>4000,
             "content_ref": content_ref,
             "requested_delivery": delivery,
             "device_id": dev_tx,
@@ -3973,6 +4022,7 @@ impl RuntimeService {
     }
 
     pub fn provider_list(&self) -> Value {
+        if !self.registry.catalog_list()["items"].as_array().is_none_or(|v| v.is_empty()) { return self.registry.catalog_list(); }
         let items: Vec<Value> = self
             .registry
             .list_entries()
@@ -3989,6 +4039,14 @@ impl RuntimeService {
             .collect();
         json!({ "items": items })
     }
+
+    async fn refresh_catalog_sessions(&self)->Result<()> {
+        let sessions:Vec<_>=self.sessions.lock().expect("sessions").iter().map(|(sid,s)|(sid.clone(),s.workspace_id.clone(),s.handle.clone())).collect();
+        for(sid,ws,handle) in sessions {let snap=handle.snapshot().await.map_err(|_|Error::internal())?;let cfg=self.load_tier_config(&sid,snap.baseline.tier,Some(&ws))?;handle.refresh_tier_bindings(cfg.tier_bindings,cfg.enabled_pool).await.map_err(|_|Error::internal())?;}
+        Ok(())
+    }
+    pub async fn provider_save(&self, device:&Device, params:Value)->Result<Value>{let result=self.registry.provider_save(device,params).await?;self.refresh_catalog_sessions().await?;Ok(result)}
+    pub async fn provider_check(&self, device:&Device, params:Value)->Result<Value>{device.require(harness_types::DeviceScope::Manage)?;let result=self.registry.recheck_provider(params["provider_id"].as_str().ok_or_else(Error::invalid)?).await?;self.refresh_catalog_sessions().await?;Ok(result)}
 
     pub fn model_list(&self, params: Value) -> Value {
         let filter_provider = params.get("provider_id").and_then(Value::as_str);
@@ -4197,7 +4255,7 @@ fn lookup_dedupe(store: &Store, cmd: &IdempotentCommand) -> Result<Option<Value>
 
 
 // Best-effort events must still leave a diagnostic when persistence fails.
-fn append_observed_event(
+pub(crate) fn append_observed_event(
     dispatcher: &Dispatcher, stream_id: &str, event_type: &str, run_id: Option<&str>,
     payload: Value, event_id: Option<String>, at_ms: i64,
 ) {
@@ -4370,6 +4428,8 @@ mod review_feature_signal_tests {
 }
 #[cfg(test)]
 mod w11_review_tests;
+#[cfg(test)]
+mod w16d_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

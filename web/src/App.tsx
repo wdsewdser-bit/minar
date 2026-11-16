@@ -1,6 +1,10 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Devices } from "./Devices.tsx";
 import { Settings } from "./Settings.tsx";
+import { Providers } from "./Providers.tsx";
+import { ModelChoice } from "./ModelChoice.tsx";
+import { explainError, type ProviderStatus } from "./providerCore.ts";
+import type { Tier, TierBindingTarget } from "./types.ts";
 import {
   HarnessRpcClient,
   RpcError,
@@ -54,7 +58,7 @@ function formatQuotaPool(qb: QuotaBucketStatus): string {
 export function App() {
   const { state, dispatch } = createAppStore();
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
-  const [view, setView] = createSignal<"chat" | "settings" | "devices">("chat");
+  const [view, setView] = createSignal<"chat" | "settings" | "devices" | "providers">("chat");
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
   const [pairCode, setPairCode] = createSignal("");
   const [pairError, setPairError] = createSignal("");
@@ -68,6 +72,13 @@ export function App() {
   const [tower, setTower] = createSignal<{ sessionId: string; revision: string; text: string } | null>(null);
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
+  const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
+  const [creating,setCreating]=createSignal(false);
+  const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
+  const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
+  const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
+  const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
+  const refreshProviders=async()=>{const res=await client.call<{items:ProviderStatus[]}>("provider.list",{});setProviders(res.items);const tiers=await client.call<{tiers:TierBindingInfo[];available_models:any[]}>("tier.list",{});dispatch({type:"tiers.updated",tiers:tiers.tiers,availableModels:tiers.available_models});};
 
   const wsUrl = () => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
@@ -108,6 +119,7 @@ export function App() {
           break;
         case "event": {
           dispatch({ type: "event.received", event: note.event });
+          if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           // session.listed（global）与 session.created 都能带出新会话 id / Both directory events yield a new id.
           const newSid = sessionDirectoryId(note.event);
           if (newSid && !client.isSessionTracked(newSid)) {
@@ -189,13 +201,15 @@ export function App() {
   async function connectAndBootstrap() {
     try {
       await client.connect();
-      await bootstrapSessionSubscription(client, (err) => {
+      const subscribed = await bootstrapSessionSubscription(client, (err) => {
         dispatch({
           type: "notice.push",
           message: err instanceof Error ? err.message : String(err),
         });
       });
-      // Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
+      await safeRpc(refreshProviders);
+      if(subscribed.length===0 && state().tiers.some(t=>tierReady(t.tier)))await handleCreateSession();
+      // 检测可选业务方法 / Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
       await safeRpc(async () => {
         const tiersRes = await client.call<{
           tiers: TierBindingInfo[];
@@ -268,7 +282,7 @@ export function App() {
     const restoreCookie = async (): Promise<boolean> => {
       const session = await fetchAuthSession();
       setAuthSession(session);
-      if (session) await connectAndBootstrap();
+      if (session && !client.isConnected) await connectAndBootstrap();
       return !!session;
     };
     const fragments = watchLoginFragments(window, pairWith, async () => {
@@ -392,8 +406,11 @@ export function App() {
     e.preventDefault();
     const s = activeSession();
     if (!composerText().trim()) return;
-    const sid = s?.session_id ?? "default";
-    await safeRpc(() =>
+    if(!s){await handleCreateSession();return;}
+    const sid = s.session_id;
+    if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){setView("providers");return;}
+    setSendingSince(v=>({...v,[sid]:Date.now()}));
+    const sent=await safeRpc(() =>
       sendComposerDraft(
         client,
         {
@@ -405,6 +422,7 @@ export function App() {
         () => setComposerText(""),
       ),
     );
+    if(!sent.ok)setSendingSince(v=>{const n={...v};delete n[sid];return n;});
   };
 
   const handleStopRun = async () => {
@@ -487,23 +505,43 @@ export function App() {
   };
 
   const handleCreateSession = async () => {
+    if(creating())return;setCreating(true);
+    const tier=state().tiers.find(t=>t.tier==="med" && tierReady(t.tier))?.tier ?? state().tiers.find(t=>tierReady(t.tier))?.tier ?? "low";
     const res = await safeRpc(() =>
       client.mutate<{ session_id?: string }>("session.create", {
         workspace_id: "default",
         title: `会话 / Session ${sessionList().length + 1}`,
-        baseline_tier: "med",
+        baseline_tier: tier,
         policy_id: "default",
       }),
     );
     if (res.ok && res.value?.session_id) {
       const sid = res.value.session_id;
+      dispatch({type:"session.select",sessionId:sid});
+      setView("chat");setShowSessionsMobile(false);
       if (!client.getSubscribedSessions().includes(sid)) {
         await safeRpc(() =>
           client.subscribe([...client.getSubscribedSessions(), sid], true),
         );
       }
     }
+    setCreating(false);
   };
+
+  const currentTarget=():TierBindingTarget=>{
+    const s=activeSession();const override=sessionChoices()[s?.session_id??""];
+    if(override)return override;
+    if(s?.explicit_model){const slash=s.explicit_model.indexOf("/");return {provider_id:s.explicit_model.slice(0,slash),model_id:s.explicit_model.slice(slash+1),default_thinking:s.thinking??"off"};}
+    const binding=state().tiers.find(t=>t.tier===s?.baseline_tier)??state().tiers[0];
+    if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return binding.fallback;
+    return binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off"};
+  };
+  const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
+    const s=activeSession();if(!s)return;
+    const res=await safeRpc(()=>client.mutate("session.update",{session_id:s.session_id,expected_seq:s.lastSeq,patch}));
+    if(res.ok)setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});
+  };
+  const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 
   const isUnsupported = (method: string) =>
     isMethodUnsupported(
@@ -569,6 +607,7 @@ export function App() {
               📱 手机配对 / Pair phone
             </button>
           </Show>
+          <button type="button" class="btn-secondary btn-sm" onClick={()=>setView("providers")}>供应商 / 账户</button>
           <button
             type="button"
             class={view() === "settings" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
@@ -591,7 +630,7 @@ export function App() {
           <For each={state().notices}>
             {(msg, idx) => (
               <div class="notice-banner">
-                <span>{msg}</span>
+                <span>{explainError(msg)}<details><summary>原始信息 / Details</summary>{msg}</details></span>
                 <button
                   type="button"
                   class="btn-link"
@@ -617,7 +656,8 @@ export function App() {
       {/* Pair / Auth Banner when disconnected */}
       <Show when={!authSession() && state().connection.status !== "connected"}>
         <form class="pair-bar" onSubmit={handlePair}>
-          <strong>先配对 / Pair first</strong>
+          <strong>电脑登录 / 手机配对 · Desktop login / Phone pairing</strong>
+          <Show when={!isLanEntry(window.location.hostname)}><p>电脑通常由启动时自动打开的链接登录。链接失效时重新打开启动链接，或从认证目录的 auth.key 读取主密钥兜底（默认 %USERPROFILE%/.harness/auth.key；使用 --auth-dir 时在该目录）。/ Desktop: use the startup login link, or the auth.key file in your auth directory.</p></Show>
           <span>手机请扫电脑“手机配对”页上的二维码，配对一次即可。/ Scan the PC pairing QR once.</span>
           <Show when={pairError()}><span role="alert" class="pair-error">{pairError()}</span></Show>
           <input
@@ -626,7 +666,7 @@ export function App() {
             autocapitalize="characters"
             autocomplete="one-time-code"
             spellcheck={false}
-            placeholder="配对码 XXXX-XXXX 或主密钥 / Pair code or key"
+            placeholder={isLanEntry(window.location.hostname)?"手机配对码 XXXX-XXXX / Phone pairing code":"电脑主密钥或配对码 / Desktop key or pairing code"}
             value={pairCode()}
             onInput={(e) => setPairCode(e.currentTarget.value)}
           />
@@ -642,6 +682,7 @@ export function App() {
         when={view() === "chat"}
         fallback={
           <>
+            <Show when={view() === "providers"}><Providers items={providers()} onClose={()=>setView("chat")} onCheck={async id=>{await client.call("provider.check",{provider_id:id});await refreshProviders();}} onSave={async provider=>{await client.call("provider.save",{provider});await refreshProviders();}}/></Show>
             <Show when={view() === "devices"}>
               <Devices
                 connected={state().connection.status === "connected"}
@@ -653,23 +694,16 @@ export function App() {
             </Show>
             <Show when={view() === "settings"}>
           <Settings
+            providers={providers()}
+            onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}}
+            onConfigure={()=>setView("providers")}
             tiers={state().tiers}
             availableModels={state().availableModels}
             features={state().features}
             activePreset={state().activePreset}
             advertisedMethods={state().connection.advertisedMethods}
             unsupportedMethods={state().connection.unsupportedMethods}
-            onSaveTier={async (scope, binding) => {
-              dispatch({
-                type: "tiers.updated",
-                tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)),
-              });
-              await safeRpc(() =>
-                client.mutate("tier.set", buildTierSetParams(scope, binding), {
-                  dedupeKey: `tier.set:${scope}:${binding.tier}`,
-                }),
-              );
-            }}
+            onSaveTier={async (scope,binding)=>{await client.mutate("tier.set",buildTierSetParams(scope,binding));dispatch({type:"tiers.updated",tiers:state().tiers.map(t=>t.tier===binding.tier?binding:t)});}}
             onApplyPreset={async (preset, nextFeatures) => {
               dispatch({ type: "features.updated", features: nextFeatures, activePreset: preset });
               await safeRpc(() =>
@@ -708,7 +742,7 @@ export function App() {
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
-                  disabled={isUnsupported("session.create")}
+                  disabled={creating() || isUnsupported("session.create")}
                   title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
                   onClick={handleCreateSession}
                 >
@@ -752,14 +786,13 @@ export function App() {
             <div class="chat-toolbar">
               <div>
                 <strong>{activeSession()?.title ?? "未选择会话 / No Session"}</strong>
-                <Show when={activeSession()}>
-                  {(s) => (
-                    <span class="muted small">
-                      {" "}
-                      ({s().active_tier} / {s().model ?? "default"})
-                    </span>
-                  )}
-                </Show>
+                <Show when={activeSession()}><div class="row-gap">
+                  <select aria-label="会话档位 / Session tier" disabled={!!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value,explicit_model:null,thinking:null})}>
+                    <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
+                  </select>
+                  <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={!!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
+                  <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking}</span>
+                </div></Show>
               </div>
 
               {/* Three-way independent revert buttons */}
@@ -796,8 +829,10 @@ export function App() {
             </div>
 
             <div class="messages-scroll">
+              <Show when={!state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
+              <Show when={waitingSince()}>{since=><div role="status">正在思考 · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
               <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
-                <div class="notice-banner" role="alert">后端提示 / Backend: {message}</div>
+                <div class="notice-banner" role="alert">{explainError(message)}<details><summary>原始信息 / Details</summary>{message}</details></div>
               }</For>
               <Show
                 when={
@@ -811,7 +846,9 @@ export function App() {
               >
                 <For each={activeSession()?.messages ?? []}>
                   {(msg) => (
-                    <article class={`msg-card role-${msg.role}`}>
+                    <article class={`msg-card role-${msg.role} ${msg.status === "failed" || msg.status === "uncertain" ? "turn-failed" : ""}`}>
+                      <Show when={msg.status === "failed" || msg.status === "uncertain"}><div role="alert">发送失败 / Failed: {explainError(msg.failureReason ?? "")}<details><summary>原因 / Reason</summary>{msg.failureReason}</details></div></Show>
+                      <Show when={msg.status === "interrupted" || msg.status === "cancelled"}><div>已中断 / Interrupted</div></Show>
                       <div class="msg-meta">
                         <strong>{msg.role}</strong>
                         <span class="muted small">seq #{msg.seq ?? "-"}</span>

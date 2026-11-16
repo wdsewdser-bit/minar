@@ -217,6 +217,7 @@ export class HarnessRpcClient {
   private sessionProbe: Promise<void> | null = null;
 
   private ws: WsLike | null = null;
+  private connecting: Promise<InitializeResult> | null = null;
   private reqSeq = 0;
   private pending = new Map<string, PendingRequest>();
   private inFlightMutations = new Map<string, Promise<unknown>>();
@@ -249,6 +250,16 @@ export class HarnessRpcClient {
   }
 
   connect(): Promise<InitializeResult> {
+    if (this.isConnected) return Promise.resolve(this.initResult!);
+    if (this.connecting) return this.connecting;
+    const promise=this.openConnection();
+    this.connecting=promise;
+    void promise.finally(()=>{if(this.connecting===promise)this.connecting=null;}).catch(()=>{});
+    return promise;
+  }
+
+  private openConnection(): Promise<InitializeResult> {
+    if(this.ws) this.disconnect();
     this.manualClose = false;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
@@ -265,6 +276,7 @@ export class HarnessRpcClient {
       this.ws = ws;
 
       const onOpen = () => {
+        if(this.ws!==ws)return;
         opened = true;
         this.call<InitializeResult>("initialize", {
           client: { name: "web", version: "0.2.4" },
@@ -278,6 +290,7 @@ export class HarnessRpcClient {
           client_instance_id: this.clientInstanceId,
         })
           .then((res) => {
+            if(this.ws!==ws)return;
             this.initResult = res;
             this.reconnectAttempts = 0;
             this.opts.onStatusChange?.("connected");
@@ -286,6 +299,7 @@ export class HarnessRpcClient {
             resolve(res);
           })
           .catch((err) => {
+            if(this.ws!==ws){if(!settled){settled=true;reject(err);}return;}
             this.opts.onStatusChange?.("error", err instanceof Error ? err.message : String(err));
             if (!settled) {
               settled = true;
@@ -295,14 +309,16 @@ export class HarnessRpcClient {
       };
 
       const onMessage = (ev: { data: string }) => {
-        this.handleRawMessage(ev.data);
+        if(this.ws===ws)this.handleRawMessage(ev.data);
       };
 
       const onError = () => {
+        if(this.ws!==ws)return;
         this.opts.onStatusChange?.("error", "WebSocket error");
       };
 
       const onClose = (ev: { code?: number; reason?: string }) => {
+        if(this.ws!==ws){if(!settled){settled=true;reject(new Error("Connection replaced"));}return;}
         // Discard any incomplete baseline chunks on disconnect
         this.assembler.discard();
         this.subscribePhase = "idle";
@@ -341,6 +357,7 @@ export class HarnessRpcClient {
 
   disconnect(): void {
     this.manualClose = true;
+    this.connecting = null;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;

@@ -203,6 +203,10 @@ pub enum RpcMethod {
     DaemonControl,
     #[serde(rename = "model.list")]
     ModelList,
+    #[serde(rename = "provider.save")]
+    ProviderSave,
+    #[serde(rename = "provider.check")]
+    ProviderCheck,
     #[serde(rename = "provider.list")]
     ProviderList,
     #[serde(rename = "auth.login.start")]
@@ -246,7 +250,7 @@ pub enum RpcMethod {
 }
 
 impl RpcMethod {
-    /// 全部 44 个方法列表 / Complete list of all 44 RPC methods.
+    /// 全部 46 个方法列表 / Complete list of all 46 RPC methods.
     pub const ALL: &'static [RpcMethod] = &[
         Self::Initialize,
         Self::EventSubscribe,
@@ -272,6 +276,8 @@ impl RpcMethod {
         Self::DaemonList,
         Self::DaemonControl,
         Self::ModelList,
+        Self::ProviderSave,
+        Self::ProviderCheck,
         Self::ProviderList,
         Self::AuthLoginStart,
         Self::AuthLoginSubmit,
@@ -321,6 +327,8 @@ impl RpcMethod {
             Self::DaemonList => "daemon.list",
             Self::DaemonControl => "daemon.control",
             Self::ModelList => "model.list",
+            Self::ProviderSave => "provider.save",
+            Self::ProviderCheck => "provider.check",
             Self::ProviderList => "provider.list",
             Self::AuthLoginStart => "auth.login.start",
             Self::AuthLoginSubmit => "auth.login.submit",

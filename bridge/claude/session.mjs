@@ -206,6 +206,7 @@ export function buildSdkOptions(overrides = {}) {
     permissionMode: LEAN_SDK_BASELINE.permissionMode,
     allowedTools: mergedAllowedTools,
     mcpServers: { ...mcpServers },
+    includePartialMessages: true,
     extraArgs: { ...LEAN_SDK_BASELINE.extraArgs, ...(extraArgs || {}) },
     env: { ...process.env, ...LEAN_ENV, ...env },
     ...rest,
@@ -262,7 +263,7 @@ export function buildCliArgs(overrides = {}) {
     }
   }
 
-  const args = ['-p', '--output-format', 'stream-json', '--verbose'];
+  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
   if (streamingInput) {
     args.push('--input-format', 'stream-json');
   }

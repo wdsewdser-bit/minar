@@ -1,3 +1,5 @@
+.turn-failed { border: 1px solid #e35b65; background: #551b2520; }
+.turn-failed { border: 1px solid #e35b65; background: #551b2520; }
 :root {
   color-scheme: light dark;
   --bg: #0f1117;

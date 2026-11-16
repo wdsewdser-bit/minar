@@ -1,11 +1,12 @@
 import { For, Show, createSignal } from "solid-js";
+import { ModelChoice } from "./ModelChoice.tsx";
+import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
   TIER_LABELS,
   TIER_ORDER,
-  THINKING_LEVELS,
   applyPreset,
   buildTierSetParams,
   detectPreset,
@@ -23,6 +24,9 @@ import type {
 
 export interface SettingsProps {
   tiers: TierBindingInfo[];
+  providers: ProviderStatus[];
+  onConfigure: () => void;
+  onRecheck: (id:string) => Promise<void>;
   availableModels: ModelPoolItem[];
   features: HarnessFeatures;
   activePreset: FeaturePreset | null;
@@ -44,61 +48,10 @@ export function Settings(props: SettingsProps) {
   const featuresUnavailable = () =>
     isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
 
-  const providers = () => {
-    const set = new Set<string>(["agy", "claude-bridge", "deepseek", "anthropic", "openai"]);
-    for (const m of props.availableModels) set.add(m.provider_id);
-    for (const t of props.tiers) {
-      set.add(t.primary.provider_id);
-      if (t.fallback) set.add(t.fallback.provider_id);
-    }
-    return Array.from(set);
-  };
-
-  const modelsForProvider = (providerId: string) => {
-    const filtered = props.availableModels.filter((m) => m.provider_id === providerId);
-    return filtered.length > 0
-      ? filtered.map((m) => m.model_id)
-      : ["default"];
-  };
-
-  const handleTierFieldChange = async (
-    tier: Tier,
-    role: "primary" | "fallback",
-    field: keyof TierBindingTarget,
-    value: string,
-  ) => {
-    const current = props.tiers.find((t) => t.tier === tier);
-    if (!current) return;
-    const baseTarget: TierBindingTarget =
-      role === "primary"
-        ? { ...current.primary }
-        : current.fallback
-          ? { ...current.fallback }
-          : { provider_id: "agy", model_id: "gemini-4-hydrogen-high", default_thinking: "medium" };
-
-    const updatedTarget: TierBindingTarget = {
-      ...baseTarget,
-      [field]: value,
-    };
-    if (field === "provider_id") {
-      const models = modelsForProvider(value);
-      if (!models.includes(updatedTarget.model_id)) {
-        updatedTarget.model_id = models[0] ?? "default";
-      }
-    }
-
-    const nextTiers = updateTierBinding(props.tiers, tier, role, updatedTarget);
-    const nextBinding = nextTiers.find((t) => t.tier === tier)!;
-    setSavingKey(`tier:${tier}`);
-    setFeedback(null);
-    try {
-      await props.onSaveTier(scope(), nextBinding);
-      setFeedback(`已保存档位 / Saved tier: ${tier}`);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingKey(null);
-    }
+  const handleTargetChange = async (tier: Tier, role: "primary" | "fallback", target: TierBindingTarget) => {
+    const next = updateTierBinding(props.tiers, tier, role, target).find(t=>t.tier===tier)!;
+    setSavingKey("tier:"+tier);setFeedback(null);
+    try {await props.onSaveTier(scope(),next);setFeedback("已保存 / Saved: "+tier);}catch(e){setFeedback(e instanceof Error?e.message:String(e));}finally{setSavingKey(null);}
   };
 
   const handleClearFallback = async (tier: Tier) => {
@@ -202,100 +155,12 @@ export function Settings(props: SettingsProps) {
                     </Show>
                   </div>
 
-                  <div class="tier-row">
-                    <span class="role-label">主 / Primary</span>
-                    <select
-                      disabled={tierUnavailable()}
-                      value={binding().primary.provider_id}
-                      onChange={(e) =>
-                        handleTierFieldChange(tierName, "primary", "provider_id", e.currentTarget.value)
-                      }
-                    >
-                      <For each={providers()}>
-                        {(p) => <option value={p}>{p}</option>}
-                      </For>
-                    </select>
-                    <input
-                      type="text"
-                      disabled={tierUnavailable()}
-                      value={binding().primary.model_id}
-                      list={`models-${binding().primary.provider_id}`}
-                      onChange={(e) =>
-                        handleTierFieldChange(tierName, "primary", "model_id", e.currentTarget.value)
-                      }
-                    />
-                    <select
-                      disabled={tierUnavailable()}
-                      value={binding().primary.default_thinking}
-                      onChange={(e) =>
-                        handleTierFieldChange(tierName, "primary", "default_thinking", e.currentTarget.value)
-                      }
-                    >
-                      <For each={THINKING_LEVELS}>
-                        {(lvl) => <option value={lvl}>thinking: {lvl}</option>}
-                      </For>
-                    </select>
+                  <div class="tier-row"><span class="role-label">主 / Primary</span>
+                    <ModelChoice target={binding().primary} providers={props.providers} disabled={tierUnavailable() || !!savingKey()} onChange={t=>void handleTargetChange(tierName,"primary",t)} onConfigure={props.onConfigure} onRecheck={props.onRecheck}/>
                   </div>
-
-                  <div class="tier-row">
-                    <span class="role-label">备 / Fallback</span>
-                    <Show
-                      when={binding().fallback}
-                      fallback={
-                        <button
-                          type="button"
-                          class="btn-secondary btn-sm"
-                          disabled={tierUnavailable()}
-                          onClick={() =>
-                            handleTierFieldChange(tierName, "fallback", "provider_id", "agy")
-                          }
-                        >
-                          + 添加备选 / Add Fallback
-                        </button>
-                      }
-                    >
-                      {(fb) => (
-                        <>
-                          <select
-                            disabled={tierUnavailable()}
-                            value={fb().provider_id}
-                            onChange={(e) =>
-                              handleTierFieldChange(tierName, "fallback", "provider_id", e.currentTarget.value)
-                            }
-                          >
-                            <For each={providers()}>
-                              {(p) => <option value={p}>{p}</option>}
-                            </For>
-                          </select>
-                          <input
-                            type="text"
-                            disabled={tierUnavailable()}
-                            value={fb().model_id}
-                            onChange={(e) =>
-                              handleTierFieldChange(tierName, "fallback", "model_id", e.currentTarget.value)
-                            }
-                          />
-                          <select
-                            disabled={tierUnavailable()}
-                            value={fb().default_thinking}
-                            onChange={(e) =>
-                              handleTierFieldChange(tierName, "fallback", "default_thinking", e.currentTarget.value)
-                            }
-                          >
-                            <For each={THINKING_LEVELS}>
-                              {(lvl) => <option value={lvl}>thinking: {lvl}</option>}
-                            </For>
-                          </select>
-                          <button
-                            type="button"
-                            class="btn-secondary btn-sm"
-                            disabled={tierUnavailable()}
-                            onClick={() => handleClearFallback(tierName)}
-                          >
-                            清除 / Clear
-                          </button>
-                        </>
-                      )}
+                  <div class="tier-row"><span class="role-label">备 / Fallback</span>
+                    <Show when={binding().fallback} fallback={<button disabled={!!savingKey() || !props.providers.some(p=>p.available)} onClick={()=>{const p=props.providers.find(p=>p.available);if(p)void handleTargetChange(tierName,"fallback",{provider_id:p.provider_id,model_id:p.models[0]??"",default_thinking:"off"});}}>添加备选 / Add fallback</button>}>
+                      {fb=><><ModelChoice target={fb()} providers={props.providers} disabled={tierUnavailable() || !!savingKey()} onChange={t=>void handleTargetChange(tierName,"fallback",t)} onConfigure={props.onConfigure} onRecheck={props.onRecheck}/><button onClick={()=>void handleClearFallback(tierName)}>清除 / Clear</button></>}
                     </Show>
                   </div>
                 </div>

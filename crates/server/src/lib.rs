@@ -6,6 +6,7 @@ pub mod lan;
 pub mod replay;
 pub mod rpc;
 pub mod runtime_bridge;
+pub mod provider_catalog;
 use auth::{Allowlist, Auth, COOKIE_NAME};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},
@@ -120,7 +121,7 @@ impl Server {
         let entries = self.lan_entries.read().expect("LAN entry lock");
         let base = entries.iter().flatten().next();
         let pair_url = base.map(|base| format!("{base}/#p={}", code.replace('-', "")));
-        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"expires_at_ms":expires})
+        json!({"code":code,"pair_url":pair_url,"lan_url":base,"phone_entry_ready":base.is_some(),"phone_entry_reason":if base.is_some(){"手机需在同一可信 LAN 或 VPN / Use the same trusted LAN or VPN"}else{"未开启局域网监听或配置的网卡尚未就绪。电脑可继续使用。下次启动加 --lan 或 --lan-address <本机私网IP> --save-lan；网卡晚到会自动重试。勿开放公网端口。/ LAN is disabled or the interface is not ready. Desktop still works. Next start: --lan or --lan-address <private-IP> --save-lan; late interfaces retry automatically. Never expose a public port."},"expires_at_ms":expires})
     }
     fn register_lan_listener(&self, index: usize, listener: &tokio::net::TcpListener) -> std::io::Result<()> {
         let base = format!("http://{}", listener.local_addr()?);

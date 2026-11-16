@@ -24,6 +24,11 @@ use crate::files::{
 use crate::preflight::{PreflightOutcome, PreflightStatus};
 use crate::ToolsError;
 
+/// 工具审计复用发起输入的真实设备，不制造已配对设备 / Attribute tool audit to the real input device, not a synthetic paired device.
+pub(crate) fn input_device(store:&Store,session:&str)->Option<DeviceId>{
+    store.read_with(|c|{let mut q=c.prepare("SELECT json_extract(payload_json,'$.device_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' ORDER BY seq DESC LIMIT 1")?;let mut rows=q.query([session])?;Ok(if let Some(r)=rows.next()?{r.get::<_,Option<String>>(0)?}else{None})}).ok().flatten().map(DeviceId::new)
+}
+
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// 文件变更操作类型 / File change operation kind.
@@ -461,8 +466,8 @@ impl ChangeJournal {
                 .update_file_change_preflight_status(&change_ids, outcome.status.as_str());
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
             let now_ms = now_unix_ms();
-            let device_id = match &ctx.device_id {
-                Some(id) => id.clone(),
+            let device_id = match ctx.device_id.clone().or_else(|| input_device(&self.store,ctx.session_id.as_str())) {
+                Some(id) => id,
                 None => {
                     let fallback = DeviceId::new(format!("tools-preflight-dev-{seq}"));
                     if self

@@ -4,6 +4,7 @@
 pub mod agy_bridge;
 pub mod agy_usage;
 pub mod claude_bridge;
+pub mod catalog;
 pub mod anthropic;
 pub mod capabilities;
 pub mod chat_completions;

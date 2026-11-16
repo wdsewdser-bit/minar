@@ -301,7 +301,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.revert","session.compact",
                                         "turn.send","turn.interrupt","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","model.list","usage.get",
+                                        "provider.list","provider.save","provider.check","model.list","usage.get",
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -335,7 +335,7 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
         .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
     // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
     let scope = match known.as_str() {
-        "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+        "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
         | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
             DeviceScope::Manage
         }
@@ -472,6 +472,8 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
             Some(rt) => Ok(crate::usage::get(&rt.registry)),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
+        "provider.save" => match &server.runtime {Some(rt)=>rt.provider_save(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        "provider.check" => match &server.runtime {Some(rt)=>rt.provider_check(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "provider.list" => match &server.runtime {
             Some(rt) => Ok(rt.provider_list()),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),

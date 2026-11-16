@@ -106,6 +106,9 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  run_id?: string;
+  status?: string;
+  failureReason?: string;
   /** 正文可通过有界 RPC 加载 / Full text can be loaded with bounded RPC chunks. */
   contentDeferred?: boolean;
   message_id: string;
@@ -170,6 +173,7 @@ export interface SessionView {
   active_tier: Tier;
   model?: string;
   thinking?: ThinkingLevel;
+  explicit_model?: string | null;
   events: DurableEvent[];
   seenGseqs: Record<string, true>;
   seenEventIds: Record<string, true>;

@@ -1074,3 +1074,17 @@ test("25. directory events captured inside a baseline timeline still trigger dis
   const ids = directorySessionIds([listed, dup, tracked, plain], (id) => id === "s-a");
   assert.deepEqual(ids, ["s-b"]);
 });
+
+test("W16d expired pair/local hashchange keeps exactly one initialized socket",async()=>{
+ const {watchLoginFragments}=await import("../src/pairingCore.ts");
+ for(const hash of ["#p=01234567","#local="+"a".repeat(64)]){
+   const {client,ws}=await connectedClient();const before=MockWebSocket.instances.length;
+   await client.connect();assert.equal(MockWebSocket.instances.length,before);
+   const location={hash:"",pathname:"/",search:""};const handlers=new Set<()=>void>();
+   const target={location,history:{replaceState(){location.hash="";}},addEventListener(_n:string,f:()=>void){handlers.add(f);},removeEventListener(_n:string,f:()=>void){handlers.delete(f);}};
+   let recoveries=0;
+   const watcher=watchLoginFragments(target,async()=>false,async()=>{recoveries++;if(!client.isConnected)await client.connect();return true;});
+   await watcher.initial;location.hash=hash;for(const f of handlers)f();
+   await new Promise(r=>setTimeout(r,10));assert.equal(recoveries,1);assert.equal(MockWebSocket.instances.length,before);assert.equal(client.isConnected,true);assert.equal(ws.readyState,1);watcher.dispose();client.disconnect();
+ }
+});

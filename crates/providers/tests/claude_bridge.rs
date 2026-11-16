@@ -1588,7 +1588,7 @@ async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() 
 }
 
 #[tokio::test]
-async fn accepted_rewind_after_process_loss_is_rejected_without_send_turn() {
+async fn accepted_rewind_after_process_loss_recovers_new_session_with_squash_warning() {
     // Test both loss detected at the next start and prior background fault cleanup.
     for background_cleanup in [false, true] {
         let (release, wait) = std::sync::mpsc::channel();
@@ -1685,18 +1685,16 @@ async fn accepted_rewind_after_process_loss_is_rejected_without_send_turn() {
                 CancellationToken::new(),
             )
             .await;
-        match result {
-            Err(ProviderError::Protocol { message }) => {
-                assert!(message.contains("REWIND_WHITELIST_LOST"), "{message}")
-            }
-            _ => panic!("lost rewind must not silently become ordinary continuation"),
-        }
-        assert_eq!(
-            runner.recorded_rpcs.lock().unwrap().len(),
-            before,
-            "no RPC allowed for rejected turn"
-        );
-        // A separate explicit caller decision may continue without rewind afterwards.
+        let events=regression_drain(result.unwrap()).await;
+        assert!(events.iter().all(Result::is_ok));
+        assert!(events.iter().any(|e|matches!(e,Ok(BackendEvent::Warning{message}) if message.contains("REWIND_RECOVERED"))));
+        let calls=runner.recorded_rpcs.lock().unwrap()[before..].to_vec();
+        let init=calls.iter().find(|r|r["op"]=="initialize").unwrap();
+        assert!(init["params"]["session_id"].is_null());
+        assert!(init["params"]["system_prompt"].as_str().unwrap().contains("accepted summary"));
+        assert!(calls.iter().any(|r|r["op"]=="send_turn"));
+        assert!(!calls.iter().any(|r|r["op"]=="rewind"));
+        // 恢复之后下一回合仍可继续 / The next turn continues after recovery.
         regression_drain(
             bridge
                 .run_turn(

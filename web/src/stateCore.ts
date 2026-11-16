@@ -250,6 +250,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
         model: typeof d.model === "string" ? d.model : next.model,
+        explicit_model: typeof d.explicit_model === "string" ? d.explicit_model : null,
+        thinking: d.thinking as SessionView["thinking"],
       };
       break;
     }
@@ -258,6 +260,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       next = {
         ...next,
         title: typeof patch.title === "string" ? patch.title : next.title,
+        explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
+        thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? next.active_tier,
       };
@@ -269,6 +273,11 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
         model: typeof d.active_model === "string" ? d.active_model : next.model,
       };
+      break;
+    }
+    case "input.enqueued": {
+      const id=String(d.message_id ?? d.input_id ?? "");
+      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true})};
       break;
     }
     case "run.started": {
@@ -284,7 +293,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         ...next,
         activeRunId: next.activeRunId === finishedRunId ? null : next.activeRunId,
         liveBlocks: {},
-        messages: next.messages.filter((m) => m.finalized),
+        messages: next.messages.filter((m) => m.finalized).map(m=>m.run_id===finishedRunId ? {...m,status:String(d.status),failureReason:typeof d.reason==="string"?d.reason:undefined}:m),
         active_tier:
           typeof d.reverted_to_baseline_tier === "string"
             ? (d.reverted_to_baseline_tier as Tier)
@@ -330,6 +339,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         liveBlocks: restLive,
         messages: upsertMessage(next.messages, {
           message_id: messageId,
+          run_id: evt.run_id ?? undefined,
+          status: String(next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.status ?? (d.finish==="cancelled"?"cancelled":"")),
+          failureReason: next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.reason as string | undefined,
           session_id: next.session_id,
           role: live?.role ?? role,
           text,

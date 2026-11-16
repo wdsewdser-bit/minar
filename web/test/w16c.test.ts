@@ -72,13 +72,13 @@ test("unpaired and offline UI gates actions and prominently exposes pairing and 
   const devices = readFileSync(new URL("../src/Devices.tsx", import.meta.url), "utf8");
   const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
   assert.equal(app.split('<fieldset class="auth-controls" disabled={!ready()}').length - 1, 2);
-  assert.ok(app.includes("先配对 / Pair first"));
+  assert.ok(app.includes("电脑登录 / 手机配对"));
   assert.ok(app.includes("watchLoginFragments(window, pairWith, async () =>"));
   assert.ok(app.includes('setPairError("链接已失效'));
   assert.ok(app.includes("return restoreCookie()"));
   assert.ok(!app.includes("if (!authSession()) return;"));
   assert.ok(devices.includes('if (!info?.phone_entry_ready || !info.pair_url) return ""'));
-  assert.match(devices, /手机入口尚未就绪/);
+  assert.match(devices, /手机入口未就绪：未开启 LAN/);
   assert.match(app, /role="alert"/);
   assert.ok(devices.includes("if (!untrack(pair)) void untrack(handleCreate)"));
   assert.ok(css.includes("font-size: clamp(32px, 7vw, 48px)"));

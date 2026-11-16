@@ -452,7 +452,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 44);
+    assert_eq!(RpcMethod::ALL.len(), 46);
     assert!(method_strs.contains("message.content"));
 
     // 1.2 握手与 MutationHeader 往返

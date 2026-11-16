@@ -61,6 +61,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     Allowlist::add_loopback(port, &mut hosts, &mut origins);
 
     let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
+    let effective_config=config_path.clone().unwrap_or_else(||auth_dir.join("config.json"));
+    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(17);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
     let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
     for ip in &lan_ips {
@@ -84,6 +86,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let store = Store::open(StoreConfig::new(&data))?;
     let mut server = Server::new(store.clone(), Allowlist::new(hosts, origins)?)?;
     let registry = cfg.build_registry_for_data(server.dispatcher.clone(), Some(data));
+    registry.set_store(store.clone());
+    registry.configure_catalog(effective_config,cfg.providers.clone());
+    registry.check_all().await;
     if let Some(agy) = registry.agy_bridge() {
         let sessions = store.read_with(|c| {
             let mut query=c.prepare("SELECT id FROM session")?;

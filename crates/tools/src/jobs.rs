@@ -371,7 +371,7 @@ impl JobRegistry {
 
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let now_ms = now_unix_ms();
-        let device_id = match ctx.device_id {
+        let device_id = match ctx.device_id.clone().or_else(|| crate::journal::input_device(store,ctx.session_id.as_str())) {
             Some(id) => id,
             None => {
                 let fallback = DeviceId::new(format!("tools-job-dev-{seq}"));

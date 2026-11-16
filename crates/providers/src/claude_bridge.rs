@@ -110,6 +110,8 @@ pub struct ClaudeTurnOptions {
     pub restore_session_id: Option<String>,
     pub use_safe_anchor: bool,
     pub system_squash: Option<String>,
+    /// 白名单丢失时重建的完整已接受上下文 / Complete accepted context for whitelist-loss recovery.
+    pub recovery_context: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
@@ -124,6 +126,7 @@ impl Default for ClaudeTurnOptions {
             restore_session_id: None,
             use_safe_anchor: false,
             system_squash: None,
+            recovery_context: None,
             mcp_env: None,
             streaming_input: true,
             enable_thinking_tail_strip: None,
@@ -571,6 +574,8 @@ pub struct ClaudeStreamParser {
     claude_session_id: Option<String>,
     open_tool_ids: HashSet<String>,
     last_assistant_uuid: Option<String>,
+    partial_text_blocks: std::collections::HashSet<u64>,
+    partial_thinking_blocks: std::collections::HashSet<u64>,
     safe_rewind_anchor: Option<String>,
     observed_safe_anchors: Vec<String>,
     emitted_anchors: HashSet<String>,
@@ -599,6 +604,8 @@ impl ClaudeStreamParser {
             claude_session_id: None,
             open_tool_ids: HashSet::new(),
             last_assistant_uuid: None,
+            partial_text_blocks: Default::default(),
+            partial_thinking_blocks: Default::default(),
             safe_rewind_anchor: None,
             observed_safe_anchors: Vec::new(),
             emitted_anchors: HashSet::new(),
@@ -857,16 +864,26 @@ impl ClaudeStreamParser {
         }
         let msg_type = v.get("type").and_then(Value::as_str).unwrap_or("");
         match msg_type {
+            "stream_event" => {
+                let event=&v["event"];
+                if event["type"]=="message_start" {self.partial_text_blocks.clear();self.partial_thinking_blocks.clear();}
+                if event["type"]=="content_block_delta" {
+                    let index=event["index"].as_u64().unwrap_or(0);
+                    if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
+                    if let Some(text)=event["delta"]["thinking"].as_str(){self.partial_thinking_blocks.insert(index);out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));}
+                }
+            }
             "system" => {}
             "assistant" => {
                 let Some(message) = v.get("message") else {
                     return;
                 };
                 if let Some(content) = message.get("content").and_then(Value::as_array) {
-                    for block in content {
+                    for (index,block) in content.iter().enumerate() {
                         let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
                             "text" => {
+                                if self.partial_text_blocks.contains(&(index as u64)){continue;}
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
                                     if !text.is_empty() {
                                         self.emitted_text_any = true;
@@ -879,7 +896,7 @@ impl ClaudeStreamParser {
                             "thinking" => {
                                 let thinking_txt =
                                     block.get("thinking").and_then(Value::as_str).unwrap_or("");
-                                if !thinking_txt.is_empty() {
+                                if !thinking_txt.is_empty() && !self.partial_thinking_blocks.contains(&(index as u64)) {
                                     out.push(Ok(BackendEvent::Model(
                                         ModelEvent::ReasoningDelta {
                                             text: thinking_txt.to_owned(),
@@ -2221,13 +2238,14 @@ impl ClaudeBridge {
             }
 
             let needs_spawn = guard.process.as_ref().is_none_or(|p| p.is_closed());
+            let mut recovery_warning = None;
             if needs_spawn {
-                let lost_rewind = guard.pending_rewind.take().is_some();
+                let lost_rewind = guard.pending_rewind.take();
                 guard.cleanup_process_and_files();
-                if lost_rewind {
-                    return Err(ProviderError::Protocol {
-                        message: "[REWIND_WHITELIST_LOST] scheduled rewind cannot execute after bridge process loss; caller must choose how to continue".to_owned(),
-                    });
+                if let Some(reservation) = lost_rewind {
+                    guard.claude_session_id = None;
+                    guard.system_layers.push(format!("[Rewind-Squash Summary]\n{}",options.recovery_context.clone().or(reservation.system_squash).unwrap_or_default()));
+                    recovery_warning = Some("[REWIND_RECOVERED] 闪回白名单已丢失，已新开 Claude 会话并带 Squash 前缀 / Lost rewind whitelist; started a new Claude conversation with Squash prefix".to_owned());
                 }
             }
 
@@ -2430,6 +2448,7 @@ impl ClaudeBridge {
             drop(guard);
 
             let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+            if let Some(message)=recovery_warning {let _=ev_tx.send(Ok(BackendEvent::Warning{message}));}
             for w in startup_warnings {
                 let _ = ev_tx.send(Ok(BackendEvent::Warning {
                     message: format!("[{}] {}", w.code, w.message),

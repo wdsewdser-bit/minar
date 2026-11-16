@@ -1,0 +1,36 @@
+import type { ThinkingLevel, TierBindingTarget } from "./types.ts";
+export interface ProviderStatus {
+  provider_id: string; kind: string; base_url: string; api_key_env: string;
+  models: string[]; available: boolean; reason: string; checked_at_ms: number | null;
+  connectivity?: "unchecked" | "reachable" | "unreachable";
+  conversation_status?: "unverified" | "ready" | "auth_invalid" | "unavailable";
+  last_error?: string | null;
+  models_source: string; models_error?: string | null; key_set: boolean; account?: string | null;
+}
+export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh)$/, "");
+export function modelChoices(p?: ProviderStatus): string[] {
+  return [...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))];
+}
+export function thinkingChoices(p: ProviderStatus | undefined, model: string): ThinkingLevel[] {
+  if (p?.kind === "agy") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(t => p.models.includes(family(model) + "-" + t));
+  if (/deepseek/i.test(model)) return ["off", "high"];
+  if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus/.test(model) ? ["off","low","medium","high","xhigh"] : ["off","low","medium","high"];
+  return /gpt-[56]|o[134]/.test(model) ? ["off","low","medium","high","xhigh"] : ["off"];
+}
+export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {
+  const model = p?.kind === "agy" ? family(t.model_id) : t.model_id;
+  const levels = thinkingChoices(p, model);
+  return {...t, model_id:model, default_thinking:levels.includes(t.default_thinking) ? t.default_thinking : levels[0] ?? "off"};
+}
+/** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
+export function explainError(raw: string): string {
+  if (/密钥无效或过期/.test(raw)) return raw;
+  if (/主供应商.*备用/.test(raw)) return raw;
+  if (/REWIND_RECOVERED|Squash.*prefix|Squash.*上下文/.test(raw)) return "回退上下文已恢复，已新开后端会话，可以继续对话 / Context recovered in a new backend conversation.";
+  if (/key missing|missing key|auth required|401|缺密钥|未登录/i.test(raw)) return "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置 / Check provider login and key configuration.";
+  if (/UNSAFE_REWIND|WHITELIST/.test(raw)) return "无法使用这个回退点，请选择其他检查点或新建会话 / Choose another checkpoint or start a new conversation.";
+  if (/CAPABILITY_UNSUPPORTED|METHOD_NOT_FOUND/.test(raw)) return "此操作暂不可用，请重新检测供应商并检查设置 / Recheck provider capabilities and settings.";
+  if (/WebSocket|connect|transport|timeout|网络/i.test(raw)) return "连接中断或超时，请检查网络和供应商状态后重试 / Check connectivity and retry.";
+  if (/中断|cancel|interrupt|user_stop/i.test(raw)) return "已中断 / Interrupted";
+  return "后端提示：请检查供应商状态；必要时重试 / Check provider status and retry if needed.";
+}
