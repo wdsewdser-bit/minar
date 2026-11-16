@@ -2171,7 +2171,7 @@ where
             }
             if native_escalated && turn.steps_executed < self.max_steps_per_turn {
                 let header = turn.slump_escalations.last().expect("native escalation").header.clone();
-                let message = self.make_message(Role::User, vec![Block::Text { text: format!("{header}\nReview the failed tools and continue the original task; do not repeat already completed writes.") }], Provenance::CoreSynthetic);
+                let message = self.make_message(Role::System, vec![Block::Text { text: format!("{header}\nReview the failed tools and continue the original task; do not repeat already completed writes.") }], Provenance::CoreSynthetic);
                 turn.messages.push(message);
                 self.launch_next_step(&mut turn);
                 self.active_turn = Some(turn);
