@@ -1003,7 +1003,7 @@ export function App() {
                   <div class="note-item">
                     <div class="row-between">
                       <span class="muted small">
-                        {note.kind} {note.status ? `· ${note.status}` : ""}
+                        {note.kind} {note.status ? `· ${note.status}` : ""} {note.evidence_status ? "· 证据未验证 / Evidence unverified" : ""}
                       </span>
                       <button
                         type="button"

@@ -123,7 +123,8 @@
         {
           "kind": "decision",
           "task_key": "x",
-          "status": "unverified_evidence",
+          "status": "done",
+          "evidence_status": "unverified_evidence",
           "evidence_seq": null,
           "content": "keep text even if evidence invalid"
         }

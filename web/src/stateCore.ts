@@ -423,7 +423,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           task_key: typeof d.task_key === "string" ? d.task_key : undefined,
           status: typeof d.status === "string" ? d.status : undefined,
           content: String(d.content ?? ""),
-          evidence_seq: typeof d.evidence_seq === "string" ? d.evidence_seq : undefined,
+          evidence_seq: typeof d.evidence_seq === "string" || typeof d.evidence_seq === "number" ? String(d.evidence_seq) : undefined,
+          evidence_status: typeof d.evidence_status === "string" ? d.evidence_status : undefined,
           is_pinned: Boolean(d.is_pinned),
           source: String(d.source ?? "inline_note"),
         };

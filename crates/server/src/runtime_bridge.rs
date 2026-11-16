@@ -3933,6 +3933,7 @@ impl RuntimeService {
                                 "status": note.status,
                                 "content": note.content,
                                 "evidence_seq": note.evidence_seq,
+                                "evidence_status": note.evidence_status,
                                 "is_pinned": false,
                                 "source": "inline_note",
                             }))?;

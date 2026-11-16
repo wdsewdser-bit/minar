@@ -147,6 +147,7 @@ export interface LedgerNote {
   status?: string;
   content: string;
   evidence_seq?: string;
+  evidence_status?: string;
   is_pinned: boolean;
   source: string;
 }

@@ -359,7 +359,7 @@ fn build_note_tag(
         .map(|(_, v)| v.clone())
         .filter(|v| !v.is_empty());
 
-    let mut status = attrs
+    let status = attrs
         .iter()
         .find(|(k, _)| k == "status")
         .map(|(_, v)| v.clone())
@@ -384,9 +384,7 @@ fn build_note_tag(
                 if is_valid {
                     evidence_seq = Some(seq);
                 } else {
-                    // SPEC 1.8 INVALID_NOTE_EVIDENCE: 仍保存笔记文本，但清空 evidence_seq 并标注 unverified_evidence。
-                    // Keep note text, clear evidence_seq, and mark status as unverified_evidence.
-                    status = Some("unverified_evidence".to_string());
+                    // Invalid evidence never overwrites the task lifecycle status.
                     diagnostic = Some(RejectionError::new(
                         RejectionCode::InvalidNoteEvidence,
                         format!(
@@ -397,7 +395,6 @@ fn build_note_tag(
                 }
             }
             Err(_) => {
-                status = Some("unverified_evidence".to_string());
                 diagnostic = Some(RejectionError::new(
                     RejectionCode::InvalidNoteEvidence,
                     format!(
@@ -415,6 +412,7 @@ fn build_note_tag(
             task_key,
             status,
             evidence_seq,
+            evidence_status: diagnostic.as_ref().map(|_| "unverified_evidence".into()),
             content: body.to_string(),
         },
         diagnostic,

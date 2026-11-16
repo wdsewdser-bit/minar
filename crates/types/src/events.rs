@@ -53,6 +53,8 @@ pub struct NoteTag {
     pub status: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_seq: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_status: Option<String>,
     pub content: String,
 }
 
@@ -512,6 +514,8 @@ pub enum PersistentEvent {
         content: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         evidence_seq: Option<u64>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        evidence_status: Option<String>,
         is_pinned: bool,
         source: NoteSource,
     },

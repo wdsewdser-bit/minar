@@ -524,6 +524,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
             task_key: Some("w00".into()),
             status: Some("done".into()),
             evidence_seq: Some(7),
+            evidence_status: None,
             content: "freeze types".into(),
         }],
         skeletal_summary: "user asked to fix bug".into(),

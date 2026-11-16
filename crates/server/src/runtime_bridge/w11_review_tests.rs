@@ -632,6 +632,19 @@ async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn invalid_evidence_preserves_done_and_blocked_status() {
+    let f=Fixture::new();let sid=f.create();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"Answer<note kind="progress" status="done" evidence="change-42">written</note><note kind="progress" status="blocked" evidence="99999">blocked</note>"#.into()}]);
+    f.service.turn_send(&f.admin,command("evidence",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"notes"}]}))).await.unwrap();
+    f.finalized(&sid).await;
+    let notes=f.events(&sid,"note.recorded");
+    assert_eq!(notes[0]["status"],"done");assert_eq!(notes[1]["status"],"blocked");
+    for n in notes {assert!(n["evidence_seq"].is_null());assert_eq!(n["evidence_status"],"unverified_evidence");}
+    let states:Vec<String>=f.service.store.read_with(|c|{let mut q=c.prepare("SELECT status FROM ledger_note WHERE session_id=?1 ORDER BY rowid")?;let rows=q.query_map([&sid],|r|r.get(0))?;Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)}).unwrap();
+    assert_eq!(states,vec!["done","blocked"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_note_attributes_do_not_rollback_finalization() {
     let f = Fixture::new();
     let sid = f.create();

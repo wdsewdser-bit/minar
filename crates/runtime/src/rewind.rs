@@ -2531,6 +2531,7 @@ pub fn execute_store_record_note(
                 status: note.status.clone(),
                 content: note.content.clone(),
                 evidence_seq: note.evidence_seq,
+                evidence_status: None,
                 is_pinned: note.is_pinned,
                 source: NoteSource::UserRpc,
             };
@@ -2908,6 +2909,7 @@ pub fn persist_turn_commit(
                     status: note.status.clone(),
                     content: note.content.clone(),
                     evidence_seq: note.evidence_seq,
+                    evidence_status: messages.iter().flat_map(|m|&m.extracted_notes).find(|n|n.content==note.content && n.task_key==note.task_key).and_then(|n|n.evidence_status.clone()),
                     is_pinned: note.is_pinned,
                     source: NoteSource::InlineNote,
                 };

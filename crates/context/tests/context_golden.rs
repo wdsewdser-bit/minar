@@ -746,6 +746,7 @@ fn regression_rewind_squash_preserves_pins_last_user_notes_suffix_and_tool_pairs
         task_key: Some("fix-api".to_string()),
         status: Some("active".to_string()),
         evidence_seq: Some(15),
+        evidence_status: None,
         content: "接口已对齐，待补测试".to_string(),
     });
 
@@ -920,6 +921,7 @@ fn regression_skeletal_tower_contiguous_suffix_last_user_pin_notes_and_budget_ga
         task_key: Some("pin-note".to_string()),
         status: Some("active".to_string()),
         evidence_seq: Some(5),
+        evidence_status: None,
         content: "已剥离正文后的结构化笔记".to_string(),
     });
     let msgs_b = vec![
