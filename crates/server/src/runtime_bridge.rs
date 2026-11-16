@@ -1328,7 +1328,7 @@ fn canonical_permission_action(name: &str) -> &str {
 struct SessionRunCodeHost {
     session_id: String,
     call_id: String,
-    policy: String,
+    policy: Arc<Mutex<String>>,
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
     tokio_handle: tokio::runtime::Handle,
@@ -1373,11 +1373,12 @@ impl RunCodeHost for SessionRunCodeHost {
             let action = canonical_permission_action(tool);
             let always = self.permissions.has_always_rule(&self.session_id, tool)
                 || self.permissions.has_always_rule(&self.session_id, action);
-            if self.policy != "auto_approve" && !always {
-                if self.policy == "deny_unapproved" {
+            let policy=self.policy.lock().expect("policy").clone();
+            if policy != "auto_approve" && !(policy=="auto_edits" && is_file_write_tool(tool)) && !always {
+                if policy == "deny_unapproved" {
                     return Err(ToolsError::PermissionDenied(format!(
                         "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
-                        self.policy
+                        policy
                     )));
                 }
 
@@ -1676,7 +1677,7 @@ impl ToolRunner for SessionToolRunner {
                     let mut host = SessionRunCodeHost {
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
-                        policy,
+                        policy: policy_lock,
                         permissions: permissions_clone,
                         gateway: Arc::clone(&gateway_clone),
                         tokio_handle,
@@ -1929,6 +1930,7 @@ impl ToolRunner for SessionToolRunner {
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
             if is_mutating_tool(&name)
                 && policy != "auto_approve"
+                && !(policy=="auto_edits" && is_file_write_tool(&name))
                 && !permissions.has_always_rule(&session_id, &name)
             {
                 if policy == "deny_unapproved" {
@@ -2808,7 +2810,7 @@ impl RuntimeService {
             .read_with(move |c| {
                 let mut q = c.prepare(
                     "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
-                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq
+                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id')
                      FROM session s JOIN stream st ON st.id = s.id
                      WHERE s.id = ?1 AND s.state <> 'deleted'",
                 )?;
@@ -2825,6 +2827,7 @@ impl RuntimeService {
                             "active_tier": row.get::<_, String>(4)?,
                             "backend": row.get::<_, String>(5)?,
                             "model": row.get::<_, String>(6)?,
+                            "policy_id": row.get::<_,Option<String>>(13)?.unwrap_or_else(||"default".into()),
                             "thinking": row.get::<_, String>(7)?,
                             "features": features,
                             "state": row.get::<_, String>(9)?,
@@ -4523,6 +4526,8 @@ mod recovery_tests;
 mod thinking_tests;
 #[cfg(test)]
 mod revert_target_tests;
+#[cfg(test)]
+mod policy_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

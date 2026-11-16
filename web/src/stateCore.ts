@@ -254,6 +254,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         model: typeof d.model === "string" ? d.model : next.model,
         explicit_model: typeof d.explicit_model === "string" ? d.explicit_model : null,
         thinking: d.thinking as SessionView["thinking"],
+        policyId: typeof d.policy_id==="string"?d.policy_id:"default",
       };
       break;
     }
@@ -264,6 +265,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         title: typeof patch.title === "string" ? patch.title : next.title,
         explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
         thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
+        policyId: typeof patch.policy_id==="string"?patch.policy_id:next.policyId,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };

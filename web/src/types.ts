@@ -176,6 +176,7 @@ export interface QuotaBucketStatus {
 }
 
 export interface SessionView {
+  policyId?: string;
   lastActivityAtMs?: number;
   session_id: string;
   title: string;

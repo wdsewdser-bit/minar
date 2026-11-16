@@ -807,6 +807,9 @@ export function App() {
                     <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
                   </select>
                   <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
+                  <label>权限模式 / Permissions <select aria-label="权限模式 / Permissions" disabled={updatingSession()} value={activeSession()?.policyId??"default"} onChange={e=>void changeSession({policy_id:e.currentTarget.value})}>
+                    <option value="default">每次询问 / Ask every time</option><option value="auto_edits">自动允许编辑 / Allow edits</option><option value="auto_approve">全部允许 / Allow all</option>
+                  </select></label>
                   <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking}</span>
                 </div></Show>
               </div>
