@@ -2565,6 +2565,13 @@ where
                             self.exploration_basis_checkpoint = None;
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
+                            // 与手动 Squash 一致：上下文已变，旧规范用量失效，回落到本地估算。
+                            self.last_canonical_input_usage = None;
+                            self.estimated_window_tokens = estimate_local_window_tokens(
+                                self.tower_engine.as_ref(),
+                                &self.window_messages,
+                            );
+                            self.window_usage_source = WindowUsageSource::LocalEstimated;
                         }
                         SquashOutcome::DegradeToHandoffOnly { warning } => {
                             turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -3167,6 +3174,12 @@ where
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
                     self.last_assembled = None;
+                    // Squash 后上下文已变，旧的规范用量不再准确（快照中写的是 None）：
+                    // 在线也清空并回落到本地估算，保证在线快照与重启重放完全一致。
+                    self.last_canonical_input_usage = None;
+                    self.estimated_window_tokens =
+                        estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
+                    self.window_usage_source = WindowUsageSource::LocalEstimated;
                     self.tier_router.notify_all_context_compacted();
                     self.hot_cache_preserved = false;
                 }

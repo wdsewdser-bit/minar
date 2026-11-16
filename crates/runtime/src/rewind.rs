@@ -2526,7 +2526,7 @@ pub fn execute_store_upsert_hot_file(
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
     let now_ms = now_unix_ms();
     let sid = session_id.clone();
-    let mut file = file.clone();
+    let file = file.clone();
 
     store
         .write_with(move |tx, _| {
@@ -2548,19 +2548,10 @@ pub fn execute_store_upsert_hot_file(
                 |r| r.get(0),
             )?;
             let path_key = file.path_display.replace('\\', "/").to_lowercase();
-            // 查询已有 is_pinned 并执行与在线一致的 Pin 保留合并，保证事件载荷与表行完全等价。
-            let existing_pinned: i64 = {
-                let mut p_stmt = tx.prepare(
-                    "SELECT is_pinned FROM file_workset WHERE session_id = ?1 AND path_key = ?2 LIMIT 1",
-                )?;
-                let mut p_rows = p_stmt.query((sid.as_str(), path_key.as_str()))?;
-                if let Some(r) = p_rows.next()? {
-                    r.get::<_, i64>(0)?
-                } else {
-                    0
-                }
-            };
-            file.is_pinned = file.is_pinned || (existing_pinned != 0);
+            // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
+            // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
+            // The live actor already performed the single merge: persist the payload verbatim so the
+            // table row, the event payload, and the online state can never disagree.
 
             let blob_hash = if file.rev_short.is_empty() {
                 "hotfile"
@@ -2579,7 +2570,7 @@ pub fn execute_store_upsert_hot_file(
                     rev_short = excluded.rev_short,
                     last_touched_seq = excluded.last_touched_seq,
                     is_hot = 1,
-                    is_pinned = MAX(file_workset.is_pinned, excluded.is_pinned),
+                    is_pinned = excluded.is_pinned,
                     updated_at_ms = excluded.updated_at_ms",
                 (
                     workspace_id.as_str(),
@@ -3217,10 +3208,8 @@ pub fn reconstruct_session_context_up_to(
                 if revision_reason == "hot_file_upsert" {
                     if let Some(hf_val) = patch.get("hot_file") {
                         if let Ok(hf) = serde_json::from_value::<HotFileEntry>(hf_val.clone()) {
-                            let _ = TowerEngine::merge_hot_file_entry(
-                                &mut tower_state.hot_files,
-                                hf,
-                            );
+                            // 事件载荷已是在线 Actor 合并后的唯一来源，重放不再二次合并 Pin。
+                            TowerEngine::apply_hot_file_event(&mut tower_state.hot_files, hf);
                         }
                     }
                 } else if revision_reason == "tx_start_marked" {
@@ -3331,8 +3320,11 @@ pub fn reconstruct_session_context_up_to(
                     if let Ok(spec) = serde_json::from_slice::<ContextSpecPayload>(&bytes) {
                         if matches!(
                             reason,
-                            ContextActivationReason::SkeletalHandoff | ContextActivationReason::Revert
+                            ContextActivationReason::SkeletalHandoff
+                                | ContextActivationReason::Revert
+                                | ContextActivationReason::RewindSquash
                         ) {
+                            // Squash 规格里的规范用量就是 None：必须照采，不能被旧值残留覆盖。
                             last_cache_activity_ms = spec.last_cache_activity_ms;
                             last_canonical_input_usage = spec.last_canonical_input_usage;
                         } else {

@@ -2859,3 +2859,252 @@ async fn canonical_input_usage_persists_across_restart_and_triggers_cache_ttl_ha
 
     h2.shutdown().await.unwrap();
 }
+#[tokio::test]
+async fn hot_file_pin_after_context_revert_matches_replay_on_immediate_restart() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-hotfile-revert-pin-parity".to_string());
+    let workspace_id = WorkspaceId("ws-hotfile-revert-pin-parity".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(
+        cfg,
+        Arc::new(RecordingBackend::new(
+            RequestCapabilities::native_api(200_000),
+            vec![],
+        )),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+
+    // 1. 先登记一个未 Pin 的热文件
+    handle
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/pinned.rs".to_string(),
+            rev_short: "rev1".to_string(),
+            last_touched_seq: 1,
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+
+    // 2. 建 checkpoint（快照里该热文件仍未 Pin）
+    handle
+        .submit_turn(TurnRequest::new("Checkpoint before pin"))
+        .await
+        .unwrap();
+    let cp1 = handle
+        .context_snapshot()
+        .await
+        .unwrap()
+        .active_checkpoint_id
+        .unwrap();
+
+    // 3. Pin 该热文件（此时库内 file_workset.is_pinned = 1）
+    let pin = handle
+        .toggle_pin(PinTargetKind::FileSlice, "src/pinned.rs".to_string(), true)
+        .await
+        .unwrap();
+    assert!(pin.changed);
+    assert!(handle.context_snapshot().await.unwrap().tower_state.hot_files[0].is_pinned);
+
+    // 4. 再走一个回合，然后 ContextOnly 回退到该 checkpoint：在线 Pin 必须消失
+    handle
+        .submit_turn(TurnRequest::new("After pin"))
+        .await
+        .unwrap();
+    handle
+        .revert(ActorRevertRequest {
+            target: RevertTarget::Checkpoint(cp1),
+            mode: RevertMode::ContextOnly,
+            context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None,
+            operation_id: None,
+        })
+        .await
+        .unwrap();
+    let after_revert = handle.context_snapshot().await.unwrap();
+    assert_eq!(after_revert.tower_state.hot_files.len(), 1);
+    assert!(
+        !after_revert.tower_state.hot_files[0].is_pinned,
+        "revert to the pre-pin checkpoint must drop the Pin online"
+    );
+
+    // 5. 回退后以 is_pinned = false 更新同一热文件
+    handle
+        .upsert_hot_file(HotFileEntry {
+            path_display: "src/pinned.rs".to_string(),
+            rev_short: "rev2".to_string(),
+            last_touched_seq: 5,
+            is_pinned: false,
+        })
+        .await
+        .unwrap();
+
+    let online = handle.context_snapshot().await.unwrap();
+    assert_eq!(online.tower_state.hot_files.len(), 1);
+    assert_eq!(online.tower_state.hot_files[0].rev_short, "rev2");
+    assert!(
+        !online.tower_state.hot_files[0].is_pinned,
+        "Store must not resurrect the stale DB pin over the online state"
+    );
+
+    // 6. 立即重启重放：热文件 Pin 状态必须与在线完全一致
+    handle.shutdown().await.unwrap();
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(
+        reconstructed.tower_state.hot_files, online.tower_state.hot_files,
+        "event replay must adopt the hot_file_upsert payload verbatim"
+    );
+
+    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()))
+        .with_reconstructed_context(reconstructed);
+    let handle2 = SessionActorHandle::spawn(
+        cfg2,
+        Arc::new(RecordingBackend::new(
+            RequestCapabilities::native_api(200_000),
+            vec![],
+        )),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+    let restarted = handle2.context_snapshot().await.unwrap();
+    assert_eq!(restarted.tower_state.hot_files, online.tower_state.hot_files);
+    handle2.shutdown().await.unwrap();
+}
+
+fn usage_step(text: &str) -> ScriptedStep {
+    ScriptedStep {
+        events: vec![
+            ModelEvent::TextDelta {
+                text: text.to_string(),
+            },
+            ModelEvent::Usage {
+                usage: TokenUsage {
+                    input_tokens: 10_000,
+                    output_tokens: 9_000,
+                    cache_read_tokens: 15_000,
+                    cache_write_tokens: 5_000,
+                    reasoning_tokens: None,
+                    cache_write_known: true,
+                    cache_write_5m_tokens: None,
+                    cache_write_1h_tokens: None,
+                    quota_bucket_id: None,
+                },
+            },
+            ModelEvent::Finished {
+                finish_reason: "stop".to_string(),
+                native_finish_reason: None,
+            },
+        ],
+    }
+}
+
+#[tokio::test]
+async fn manual_squash_clears_canonical_usage_and_matches_restart() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-squash-usage-parity".to_string());
+    let workspace_id = WorkspaceId("ws-squash-usage-parity".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    // 两个回合都回报规范输入用量 30_000（10k 未命中 + 15k cache_read + 5k cache_write），约 30%。
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![
+            usage_step("Turn 1 cached response"),
+            usage_step("Turn 2 cached response"),
+        ],
+    ));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(100_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+
+    handle
+        .submit_turn(TurnRequest::new("Turn 1 canonical usage"))
+        .await
+        .unwrap();
+    let snap_before = handle.context_snapshot().await.unwrap();
+    assert_eq!(snap_before.window_usage_source, WindowUsageSource::ReportedCanonical);
+    assert_eq!(snap_before.effective_window_tokens, 30_000);
+    let cp1 = snap_before.active_checkpoint_id.clone().unwrap();
+
+    // 手动 Squash 需要微事务内存在真实 applied 写入，否则会被判定为只读事务。
+    record_disk_and_store_write(
+        &store,
+        &workspace_id,
+        &session_id,
+        &ws_root,
+        "usage.rs",
+        "create",
+        None,
+        Some(b"fn usage() {}"),
+        1,
+        true,
+    );
+    handle
+        .submit_turn(TurnRequest::new("Turn 2 with applied write"))
+        .await
+        .unwrap();
+    let snap_pre_squash = handle.context_snapshot().await.unwrap();
+    assert_eq!(
+        snap_pre_squash.window_usage_source,
+        WindowUsageSource::ReportedCanonical,
+        "precondition: the live actor still holds the canonical usage before the squash"
+    );
+    assert_eq!(snap_pre_squash.effective_window_tokens, 30_000);
+
+    let compact = handle
+        .compact(ActorCompactRequest {
+            mode: CompactMode::RewindSquash,
+            target_checkpoint_id: Some(cp1),
+            explicit_squash_requested: true,
+        })
+        .await
+        .unwrap();
+    assert!(
+        matches!(compact.squash_outcome, Some(SquashOutcome::Executed { .. })),
+        "manual squash must execute, got {:?}",
+        compact.squash_outcome
+    );
+
+    let online = handle.context_snapshot().await.unwrap();
+    assert!(
+        online.last_canonical_input_usage.is_none(),
+        "post-squash the stale canonical usage must be cleared online"
+    );
+    assert_eq!(online.window_usage_source, WindowUsageSource::LocalEstimated);
+    handle.shutdown().await.unwrap();
+
+    // 重启重放：三要素必须与在线快照完全一致
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert!(reconstructed.last_canonical_input_usage.is_none());
+
+    let cfg2 = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(100_000, ContextLimits::default()))
+        .with_reconstructed_context(reconstructed);
+    let handle2 = SessionActorHandle::spawn(
+        cfg2,
+        Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000), vec![])),
+        Arc::new(ScriptedToolRunner::new(vec![])),
+    )
+    .unwrap();
+    let restarted = handle2.context_snapshot().await.unwrap();
+    assert_eq!(restarted.last_canonical_input_usage, online.last_canonical_input_usage);
+    assert_eq!(restarted.window_usage_source, online.window_usage_source);
+    assert_eq!(restarted.effective_window_tokens, online.effective_window_tokens);
+    handle2.shutdown().await.unwrap();
+}
