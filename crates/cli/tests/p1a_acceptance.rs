@@ -810,7 +810,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     run_full_chain_for_preset(&harness, &token, "ultra_saver", "pass").await;
 
     // 3) 原生经典模式（vanilla_classic 全关）全链路
-    run_full_chain_for_preset(&harness, &token, "vanilla_classic", "disabled").await;
+    run_full_chain_for_preset(&harness, &token, "vanilla_classic", "skipped").await;
 
     // 4) tier.set 改绑 med 档位到 model-b，验证下一回合确实走新模型
     let mut ws = harness.connect_ws(&token).await;
