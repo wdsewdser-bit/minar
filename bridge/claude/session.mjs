@@ -1073,7 +1073,7 @@ export class ClaudeBridgeSession {
       // Match Rust's public checkpoint stream, including intermediate tool-closed UUIDs.
       const observed = this.activeTurn?.assistantUuids.at(-1);
       if (this.sessionId && typeof msg.uuid === 'string' && msg.uuid.length > 0 &&
-          observed?.uuid === msg.uuid && observed.tool_closed === true) {
+          observed?.uuid === msg.uuid && observed.rewind_safe === true) {
         let anchors = this.#safeRewindAnchors.get(this.sessionId);
         if (!anchors) this.#safeRewindAnchors.set(this.sessionId, anchors = new Set());
         anchors.add(msg.uuid);
@@ -1161,7 +1161,7 @@ export class ClaudeBridgeSession {
       let anchors = this.#safeRewindAnchors.get(summary.session_id);
       if (!anchors) this.#safeRewindAnchors.set(summary.session_id, anchors = new Set());
       for (const observed of summary.assistant_uuids) {
-        if (observed.tool_closed === true && typeof observed.uuid === 'string' && observed.uuid.length > 0) {
+        if (observed.rewind_safe === true && typeof observed.uuid === 'string' && observed.uuid.length > 0) {
           anchors.add(observed.uuid);
         }
       }
@@ -1285,7 +1285,6 @@ export class ClaudeBridgeSession {
       ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
       // Published intermediate checkpoints must remain executable after stripping too.
       ...(this.#safeRewindAnchors.get(params.session_id || this.sessionId) || []),
-      this.lastTurnSummary?.last_assistant_uuid,
       this.lastTurnSummary?.safe_rewind_anchor,
     ].filter(Boolean);
 

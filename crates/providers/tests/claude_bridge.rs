@@ -120,6 +120,7 @@ struct MockClaudeBridgeRunner {
     handler: HandlerFn,
     fail_spawn: Option<String>,
     killed: Arc<AtomicBool>,
+    stdout_control: Mutex<Option<std::sync::mpsc::Sender<Vec<u8>>>>,
 }
 
 impl MockClaudeBridgeRunner {
@@ -129,6 +130,7 @@ impl MockClaudeBridgeRunner {
             handler,
             fail_spawn: None,
             killed: Arc::new(AtomicBool::new(false)),
+            stdout_control: Mutex::new(None),
         }
     }
 
@@ -138,6 +140,7 @@ impl MockClaudeBridgeRunner {
             handler: Arc::new(|_, _| {}),
             fail_spawn: Some(msg.to_owned()),
             killed: Arc::new(AtomicBool::new(false)),
+            stdout_control: Mutex::new(None),
         }
     }
 }
@@ -158,6 +161,7 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
         }
         let (in_tx, mut in_rx) = mpsc::unbounded_channel::<String>();
         let (out_tx, out_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+        *self.stdout_control.lock().unwrap() = Some(out_tx.clone());
         let recorded = Arc::clone(&self.recorded_rpcs);
         let handler = Arc::clone(&self.handler);
         let killed = Arc::clone(&self.killed);
@@ -1496,4 +1500,254 @@ async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_an
         2
     );
     bridge.close_session("hard-cancel");
+}
+
+#[tokio::test]
+async fn dropped_startup_rpc_future_releases_channel_and_kills_accepted_query() {
+    let accepted = Arc::new(tokio::sync::Notify::new());
+    let signal = accepted.clone();
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+        if req["op"] == "initialize" {
+            regression_init(req, emit);
+        } else if req["op"] == "send_turn" && req["params"]["prompt"] == "lose response" {
+            // Accepted query has produced output, but its RPC response never arrives.
+            emit(json!({"type":"event","event":"stream_message","data":{
+                "type":"assistant","uuid":"orphan","message":{"content":[{"type":"text","text":"started"}]}
+            }}));
+            signal.notify_one();
+        } else {
+            regression_ack(req, emit);
+            if req["op"] == "send_turn" {
+                regression_complete(emit, "recovered");
+            }
+        }
+    })));
+    let mut cfg = regression_config();
+    cfg.rpc_timeout = std::time::Duration::from_secs(30);
+    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let token = Arc::new(Mutex::new(None));
+    let mut start = bridge.run_turn_with_options(
+        "drop-start",
+        "abandoned",
+        "haiku",
+        ".",
+        vec![],
+        "lose response",
+        regression_tool_options(token.clone()),
+        CancellationToken::new(),
+    );
+    tokio::select! {
+        biased;
+        _ = accepted.notified() => {},
+        result = &mut start => panic!("must still be awaiting RPC: {}", result.is_ok()),
+        _ = tokio::time::sleep(std::time::Duration::from_secs(2)) => panic!("send_turn not received"),
+    }
+    drop(start);
+    assert!(
+        runner.killed.load(Ordering::Acquire),
+        "drop must stop the accepted query"
+    );
+    assert!(token.lock().unwrap().as_ref().unwrap().is_cancelled());
+    assert!(!bridge.has_active_turn("drop-start"));
+    let recovered = tokio::time::timeout(
+        std::time::Duration::from_secs(2),
+        bridge.run_turn(
+            "drop-start",
+            "retry",
+            "haiku",
+            ".",
+            vec![],
+            "retry",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        ),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert!(regression_drain(recovered)
+        .await
+        .iter()
+        .any(|item| matches!(item, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert_eq!(
+        runner
+            .recorded_rpcs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["op"] == "initialize")
+            .count(),
+        2
+    );
+    bridge.close_session("drop-start");
+}
+
+#[tokio::test]
+async fn accepted_rewind_after_process_loss_is_rejected_without_send_turn() {
+    // Test both loss detected at the next start and prior background fault cleanup.
+    for background_cleanup in [false, true] {
+        let (release, wait) = std::sync::mpsc::channel();
+        let wait = Mutex::new(wait);
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            if req["op"] == "initialize" {
+                regression_init(req, emit);
+                return;
+            }
+            regression_ack(req, emit);
+            if req["op"] == "send_turn" {
+                if req["params"]["prompt"] == "fail after reservation" {
+                    wait.lock().unwrap().recv().unwrap();
+                    emit(json!({"type":"event","event":"error","data":{
+                        "fatal":true,"code":"SDK_BROKEN","message":"process no longer usable"
+                    }}));
+                } else {
+                    regression_complete(emit, "reserved-anchor");
+                }
+            }
+        })));
+        let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+        regression_drain(
+            bridge
+                .run_turn(
+                    "reserved",
+                    "seed",
+                    "haiku",
+                    ".",
+                    vec![],
+                    "seed",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let fault_stream = if background_cleanup {
+            Some(
+                bridge
+                    .run_turn(
+                        "reserved",
+                        "fault",
+                        "haiku",
+                        ".",
+                        vec![],
+                        "fail after reservation",
+                        None,
+                        ThinkingLevel::Low,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+        } else {
+            None
+        };
+        bridge
+            .prepare_rewind("reserved", Some("reserved-anchor"), "accepted summary")
+            .unwrap();
+        if let Some(stream) = fault_stream {
+            release.send(()).unwrap();
+            assert!(regression_drain(stream).await.iter().any(Result::is_err));
+        } else {
+            runner
+                .stdout_control
+                .lock()
+                .unwrap()
+                .as_ref()
+                .unwrap()
+                .send(Vec::new())
+                .unwrap();
+            tokio::time::timeout(std::time::Duration::from_secs(2), async {
+                while !bridge.session_observed_anchors("reserved").is_empty() {
+                    tokio::time::sleep(std::time::Duration::from_millis(1)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+        let before = runner.recorded_rpcs.lock().unwrap().len();
+        let result = bridge
+            .run_turn(
+                "reserved",
+                "must-reject",
+                "haiku",
+                ".",
+                vec![],
+                "next",
+                None,
+                ThinkingLevel::Low,
+                CancellationToken::new(),
+            )
+            .await;
+        match result {
+            Err(ProviderError::Protocol { message }) => {
+                assert!(message.contains("REWIND_WHITELIST_LOST"), "{message}")
+            }
+            _ => panic!("lost rewind must not silently become ordinary continuation"),
+        }
+        assert_eq!(
+            runner.recorded_rpcs.lock().unwrap().len(),
+            before,
+            "no RPC allowed for rejected turn"
+        );
+        // A separate explicit caller decision may continue without rewind afterwards.
+        regression_drain(
+            bridge
+                .run_turn(
+                    "reserved",
+                    "explicit",
+                    "haiku",
+                    ".",
+                    vec![],
+                    "continue normally",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        bridge.close_session("reserved");
+    }
+}
+
+#[test]
+fn split_thinking_entries_are_not_public_rewind_anchors() {
+    let mut parser = ClaudeStreamParser::new();
+    let items: Vec<_> = read_fixture("sanitized/12-tt-t1-tool.jsonl")
+        .lines()
+        .flat_map(|line| parser.feed_line(line))
+        .collect();
+    let anchors: Vec<_> = items
+        .iter()
+        .filter_map(|item| match item {
+            Ok(BackendEvent::CheckpointCaptured {
+                backend_checkpoint_ref,
+            }) => Some(backend_checkpoint_ref.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(
+        anchors,
+        vec![
+            "a4c863c7-1574-4b0a-a7ee-38653a2dc1a6",
+            "794f9bef-3486-4eed-be38-fc153b679671"
+        ]
+    );
+    assert_eq!(parser.observed_safe_anchors(), anchors);
+    for kind in ["thinking", "redacted_thinking"] {
+        let items = parser.feed_value(&json!({"type":"assistant","uuid":"pure-tail",
+            "message":{"content":[{"type":kind,"thinking":"hidden","data":"hidden"}]}}));
+        assert!(!items
+            .iter()
+            .any(|i| matches!(i, Ok(BackendEvent::CheckpointCaptured { .. }))));
+        assert_eq!(parser.last_assistant_uuid(), Some("pure-tail"));
+        assert_eq!(
+            parser.safe_rewind_anchor(),
+            Some("794f9bef-3486-4eed-be38-fc153b679671")
+        );
+    }
 }

@@ -192,13 +192,15 @@ export class TurnTracker {
       }
     }
 
-    // 仅当本条助手消息之后不存在未闭合 tool_use 时，才可作为安全闪回锚点
-    // Only assistant messages with zero open tool_use at their boundary qualify as safe_rewind_anchor
+    // Rewind anchors must be tool-closed AND survive thinking-tail stripping.
+    // Keep tool_closed as tool metadata; rewind_safe excludes pure thinking entries.
     const toolClosed = this.#openToolIds.size === 0;
+    const rewindSafe = toolClosed && kinds.some((kind) =>
+      typeof kind === 'string' && kind !== 'thinking' && kind !== 'redacted_thinking');
     if (ev.uuid) {
       this.lastAssistantUuid = ev.uuid;
-      this.assistantUuids.push({ uuid: ev.uuid, kinds, tool_closed: toolClosed });
-      if (toolClosed) {
+      this.assistantUuids.push({ uuid: ev.uuid, kinds, tool_closed: toolClosed, rewind_safe: rewindSafe });
+      if (rewindSafe) {
         this.safeRewindAnchor = ev.uuid;
       }
     }

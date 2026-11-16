@@ -195,7 +195,7 @@ test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
     sdkQuery: ({ prompt, options }) => {
       sdkCalls.push({ prompt, options });
       if (scenario === 1) {
-        // tool_use(A) -> tool_result -> 纯思考消息(B)：last_assistant_uuid 与 safe_rewind_anchor 都应是 B
+        // tool_use(A) -> tool_result -> pure thinking(B): B is last, but not a rewind anchor.
         return (async function* () {
           yield { type: 'system', subtype: 'init', session_id: 's-anchor-1' };
           yield {
@@ -238,7 +238,11 @@ test('rewind_anchor_tool_use_tool_result_pure_thinking_tail_and_unsafe_rejection
   const t1 = await session.sendTurn({ prompt: 'turn 1' });
   const s1 = await t1.completion;
   assert.equal(s1.last_assistant_uuid, 'B-pure-thinking');
-  assert.equal(s1.safe_rewind_anchor, 'B-pure-thinking');
+  assert.equal(s1.safe_rewind_anchor, null);
+  assert.equal(s1.assistant_uuids.find((u) => u.uuid === 'B-pure-thinking').tool_closed, true);
+  assert.equal(s1.assistant_uuids.find((u) => u.uuid === 'B-pure-thinking').rewind_safe, false);
+  await assert.rejects(() => session.sendTurn({ prompt: 'pure thinking is not a checkpoint',
+    session_id: s1.session_id, resume_session_at: 'B-pure-thinking' }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
 
   scenario = 2;
   const t2 = await session.sendTurn({ prompt: 'turn 2', session_id: 's-anchor-1' });

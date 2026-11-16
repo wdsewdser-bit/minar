@@ -946,7 +946,17 @@ impl ClaudeStreamParser {
                 if let Some(uuid) = v.get("uuid").and_then(Value::as_str) {
                     if !uuid.is_empty() {
                         self.last_assistant_uuid = Some(uuid.to_owned());
-                        if self.open_tool_ids.is_empty() {
+                        let survives_strip = message
+                            .get("content")
+                            .and_then(Value::as_array)
+                            .is_some_and(|content| {
+                                content.iter().any(|block| {
+                                    block.get("type").and_then(Value::as_str).is_some_and(|kind| {
+                                        !matches!(kind, "thinking" | "redacted_thinking")
+                                    })
+                                })
+                            });
+                        if self.open_tool_ids.is_empty() && survives_strip {
                             self.record_safe_anchor(uuid, out);
                         }
                     }
@@ -1451,6 +1461,26 @@ impl Drop for BridgeProcessClient {
     }
 }
 
+// Owns the installed channel until the background turn task takes over. Dropping
+// run_turn while send_turn is awaiting its response must also stop the query: the
+// request may already have been accepted, even though its acknowledgement is lost.
+struct StartingClaudeTurn {
+    client: Arc<BridgeProcessClient>,
+    channel_owner: u64,
+    tool_cancel: CancellationToken,
+    armed: bool,
+}
+
+impl Drop for StartingClaudeTurn {
+    fn drop(&mut self) {
+        if self.armed {
+            self.tool_cancel.cancel();
+            self.client.kill();
+            self.client.clear_turn_channel(self.channel_owner);
+        }
+    }
+}
+
 struct McpBundle {
     mcp_servers: Value,
     mcp_config_path: PathBuf,
@@ -1528,7 +1558,8 @@ impl ClaudeSessionEntry {
         // A new Node process has no whitelist: never advertise anchors from its predecessor.
         self.safe_rewind_anchors.clear();
         self.last_safe_rewind_anchor = None;
-        self.pending_rewind = None;
+        // Preserve an accepted reservation so the next request can explicitly reject
+        // it after whitelist loss, rather than silently falling back to send_turn.
         if let Some(proc_client) = self.process.take() {
             proc_client.kill();
         }
@@ -2176,7 +2207,13 @@ impl ClaudeBridge {
 
             let needs_spawn = guard.process.as_ref().is_none_or(|p| p.is_closed());
             if needs_spawn {
+                let lost_rewind = guard.pending_rewind.take().is_some();
                 guard.cleanup_process_and_files();
+                if lost_rewind {
+                    return Err(ProviderError::Protocol {
+                        message: "[REWIND_WHITELIST_LOST] scheduled rewind cannot execute after bridge process loss; caller must choose how to continue".to_owned(),
+                    });
+                }
             }
 
             let mcp_bundle = build_mcp_bundle(
@@ -2352,6 +2389,12 @@ impl ClaudeBridge {
                 }
             }
             let (channel_owner, mut frame_rx) = client.install_turn_channel()?;
+            let mut starting_turn = StartingClaudeTurn {
+                client: Arc::clone(&client),
+                channel_owner,
+                tool_cancel: turn_tool_cancel.clone(),
+                armed: true,
+            };
             if let Err(e) = client
                 .call_rpc(op_name, turn_params, config.rpc_timeout)
                 .await
@@ -2626,6 +2669,9 @@ impl ClaudeBridge {
                 done_notify.notify_one();
             });
 
+            // No await between spawn and disarm: ownership transfers atomically with
+            // respect to cancellation of this future by an outer tokio::select!.
+            starting_turn.armed = false;
             Ok(Box::pin(ChannelBackendStream { rx: ev_rx }) as BackendStream)
         })
     }

@@ -2,6 +2,8 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { ClaudeBridgeSession } from '../session.mjs';
 
 const events = fs.readFileSync(new URL('../fixtures/sanitized/12-tt-t1-tool.jsonl', import.meta.url), 'utf8')
@@ -29,7 +31,7 @@ test('intermediate_closed_anchor_is_executable_but_open_tool_and_new_process_are
     await session.initialize();
     const seed = await session.sendTurn({ prompt: 'seed' });
     const summary = await seed.completion;
-    const closed = summary.assistant_uuids.filter((u) => u.tool_closed);
+    const closed = summary.assistant_uuids.filter((u) => u.rewind_safe);
     const intermediate = closed.find((u) => u.uuid !== summary.safe_rewind_anchor);
     assert.ok(intermediate, 'fixture must have a non-final closed checkpoint');
     const open = summary.assistant_uuids.find((u) => !u.tool_closed);
@@ -77,36 +79,57 @@ test('assistant_without_uuid_does_not_fault_and_late_session_id_registers_all_cl
 });
 
 
-test('tail_strip_cannot_delete_published_intermediate_thinking_anchor', async () => {
-  const { stripTailFromEntries } = await import('../jsonl_strip.mjs');
-  const transcript = [
-    { type: 'user', uuid: 'user', message: { role: 'user', content: 'hello' } },
-    { type: 'assistant', uuid: 'early-thinking', parentUuid: 'user', message: { content: [{ type: 'thinking', thinking: 'thought' }] } },
-    { type: 'assistant', uuid: 'last-text', parentUuid: 'early-thinking', message: { content: [{ type: 'text', text: 'done' }] } },
-  ];
-  assert.ok(stripTailFromEntries(transcript).droppedUuids.has('early-thinking'), 'fixture exercises a deletable checkpoint');
-  let stripped;
+test('split_fixture_thinking_is_stripped_and_all_public_anchors_remain_executable', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'harness-w13b-split-'));
+  const file = path.join(dir, 'transcript.jsonl');
+  // The sanitized capture is stream-json rather than an on-disk transcript. Retain
+  // its actual per-message layout/UUIDs, adding the user boundary and parent chain.
+  const transcript = [{ type: 'user', uuid: 'initial-user', message: { role: 'user', content: 'run tool' } }];
+  for (const event of events.filter((e) => e.type === 'assistant' || e.type === 'user')) {
+    transcript.push({ ...event, parentUuid: transcript.at(-1).uuid });
+  }
+  fs.writeFileSync(file, transcript.map(JSON.stringify).join('\n') + '\n');
+  const calls = [];
+  const emitted = [];
   const session = new ClaudeBridgeSession({
     enableThinkingTailStrip: true,
+    emitEvent: (event) => emitted.push(event),
     selfCheckFn: async () => ({ sdk: { available: true, resume_session_at_supported: true },
       cli: { available: false }, rewind_available: true, preferred_transport: 'sdk', can_tail_strip_thinking: true, warnings: [] }),
-    sdkQuery: () => (async function* () {
-      yield { type: 'system', subtype: 'init', session_id: 'thinking-session' };
-      for (const entry of transcript) yield entry;
-      yield { type: 'result', session_id: 'thinking-session', is_error: false, result: 'done' };
-    })(),
-    stripTailFn: (_file, options) => (stripped = stripTailFromEntries(transcript, options)),
+    sdkQuery: ({ options }) => {
+      calls.push(options);
+      return (async function* () { for (const event of events) yield event; })();
+    },
   });
   try {
     await session.initialize();
-    await (await session.sendTurn({ prompt: 'seed' })).completion;
-    session.stripTail({ transcript_path: 'offline.jsonl' });
-    assert.ok(stripped.entries.some((e) => e.uuid === 'early-thinking'));
-    assert.ok(!stripped.droppedUuids.has('early-thinking'));
-    await assert.rejects(() => session.sendTurn({ prompt: 'bad', session_id: 'thinking-session',
-      resume_session_at: 'unknown' }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
-    await (await session.sendTurn({ prompt: 'rewind protected', session_id: 'thinking-session',
-      resume_session_at: 'early-thinking' })).completion;
-  } finally { await session.stop(); }
+    const summary = await (await session.sendTurn({ prompt: 'seed' })).completion;
+    const anchors = summary.assistant_uuids.filter((u) => u.rewind_safe).map((u) => u.uuid);
+    assert.deepEqual(anchors, ['a4c863c7-1574-4b0a-a7ee-38653a2dc1a6', '794f9bef-3486-4eed-be38-fc153b679671']);
+    const thinking = transcript.filter((e) => e.type === 'assistant' && e.message.content.every((c) =>
+      c.type === 'thinking' || c.type === 'redacted_thinking'));
+    assert.equal(thinking.length, 2, 'fixture must retain both separate thinking entries');
+    const result = session.stripTail({ transcript_path: file });
+    assert.equal(result.changed, true);
+    assert.equal(result.strippedBlocks, 2);
+    assert.equal(result.droppedEntries, 2);
+    const remaining = fs.readFileSync(file, 'utf8').trim().split(/\r?\n/).map(JSON.parse);
+    assert.ok(!remaining.some((e) => thinking.some((t) => t.uuid === e.uuid)));
+    for (const uuid of anchors) assert.ok(remaining.some((e) => e.uuid === uuid));
+    assert.ok(emitted.some((e) => e.event === 'tail_stripped' && e.data.strippedBlocks === 2));
+    for (const { uuid } of thinking) {
+      await assert.rejects(() => session.sendTurn({ prompt: 'thinking is not a checkpoint', session_id: summary.session_id,
+        resume_session_at: uuid }), (e) => e.code === 'UNSAFE_REWIND_ANCHOR');
+    }
+    assert.equal(calls.length, 1, 'unsafe thinking rewind must not start a query');
+    for (const uuid of anchors) {
+      await (await session.sendTurn({ prompt: 'rewind retained checkpoint', session_id: summary.session_id,
+        resume_session_at: uuid })).completion;
+      assert.equal(calls.at(-1).resumeSessionAt, uuid);
+    }
+  } finally {
+    await session.stop();
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
 });
 
