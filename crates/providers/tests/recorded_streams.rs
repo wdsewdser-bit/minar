@@ -228,6 +228,25 @@ fn sample_message(
     }
 }
 
+// 所有原生 API 都须保留系统折叠前缀 / Every native API must retain system squash prefixes.
+#[test]
+fn w17_system_squash_is_present_in_all_native_wire_prefixes() {
+    let marker="W17_NATIVE_SNAPSHOT_DIFF";
+    let mut request=base_prepared_request("openai","gpt-4o");
+    request.thinking=ThinkingLevel::Off;
+    let mut squash=request.messages[0].clone();
+    squash.role=Role::System;
+    squash.blocks=vec![Block::SystemSquash{summary:marker.into(),squashed_through_seq:42}];
+    request.messages.insert(0,squash);
+    let responses=ResponsesProvider::new(ResponsesConfig::default()).build_payload(&request).unwrap();
+    assert!(responses["instructions"].as_str().unwrap().contains(marker));
+    let chat=ChatCompletionsProvider::new(ChatCompletionsConfig::default()).build_payload(&request).unwrap();
+    assert!(chat["messages"].as_array().unwrap().iter().any(|m|m["role"]=="system" && m["content"].as_str().is_some_and(|t|t.contains(marker))));
+    request.provider_id=ProviderId::new("anthropic");request.model_id="claude-haiku-4-5".into();
+    let anthropic=AnthropicProvider::new(anthropic_test_config()).build_payload(&request).unwrap();
+    assert!(anthropic["system"].as_array().unwrap().iter().any(|b|b["text"].as_str().is_some_and(|t|t.contains(marker))));
+}
+
 fn base_prepared_request(provider: &str, model: &str) -> PreparedRequest {
     PreparedRequest {
         session_id: SessionId::new("sess_w07"),

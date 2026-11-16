@@ -230,12 +230,14 @@ pub fn build_responses_payload_with_options(
     payload.insert("max_output_tokens".to_owned(), json!(req.max_output_tokens));
     payload.insert("stream".to_owned(), json!(true));
 
-    let instructions: Vec<&str> = req
+    let mut instructions: Vec<&str> = req
         .system_layers
         .iter()
         .map(String::as_str)
         .filter(|s| !s.is_empty())
         .collect();
+    // 系统折叠消息必须进入原生请求前缀 / System squash messages belong in the native prefix.
+    instructions.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::SystemSquash{summary,..} => Some(summary.as_str()), Block::Text{text} => Some(text.as_str()), _ => None})));
     if !instructions.is_empty() {
         payload.insert("instructions".to_owned(), json!(instructions.join("\n\n")));
     }

@@ -303,7 +303,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                 let mut methods = vec!["event.subscribe","session.events","device.pair.create","device.list","device.revoke"];
                                 if server.runtime.is_some() {
                                     methods.extend_from_slice(&[
-                                        "session.create","session.list","session.get","session.update",
+                                        "session.create","session.list","session.get","session.update","session.revert","session.compact",
                                         "turn.send","turn.interrupt","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
                                         "provider.list","model.list",
@@ -434,6 +434,10 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
         },
         "session.get" => match &server.runtime {
             Some(rt) => rt.session_get(params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.revert" | "session.compact" => match &server.runtime {
+            Some(rt) => rt.session_context_mutate(device, known.as_str(), params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "session.update" => match &server.runtime {

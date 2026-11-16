@@ -20,6 +20,7 @@ import {
   reduceState,
   directorySessionIds,
   sessionDirectoryId,
+  backendNotices,
 } from "../src/stateCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 
@@ -800,6 +801,37 @@ test("15. concurrent clicks on once/always/reject for same permission send only 
   });
   await Promise.all([pOnce, pAlways, pReject]);
   client.disconnect();
+});
+
+test("W17 backend warnings and whitelist loss stay user-visible after reconnect", () => {
+  const events = [
+    makeEvent("1", "1", "provider.warning", { code: "AGY_HANDOFF_REBUILD", message: "AGY_HANDOFF_REBUILD: new conversation" }),
+    makeEvent("2", "2", "run.finished", { status: "failed", reason: "[REWIND_WHITELIST_LOST] explicit caller decision required" }),
+  ];
+  let online = createInitialState();
+  for (const event of events) online = reduceState(online, { type: "event.received", event });
+  const replay = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "w17", baseline: { subscriptionKey: "w17", cutGseq: "2", timeline: events, liveBlocks: [] } });
+  const notices = backendNotices(online.sessions["sess-1"].events);
+  assert.equal(notices.length, 2);
+  assert.match(notices[0], /AGY_HANDOFF_REBUILD/);
+  assert.match(notices[1], /REWIND_WHITELIST_LOST/);
+  assert.deepEqual(backendNotices(replay.sessions["sess-1"].events), notices);
+});
+
+test("W17 context activation yields identical online and reconnect message projections", () => {
+  const events = [
+    makeEvent("1","1","message.finalized",{message_id:"keep",role:"user",text:"preserved"}),
+    makeEvent("2","2","message.finalized",{message_id:"discard",role:"assistant",text:"discarded branch"}),
+    makeEvent("3","3","message.finalized",{message_id:"squash",role:"system",text:"snapshot diff"}),
+    makeEvent("4","4","context.activated",{reason:"rewind_squash",active_message_ids:["keep","squash"]}),
+    makeEvent("5","5","checkpoint.sealed",{checkpoint_id:"cp-w17"}),
+  ];
+  let online=createInitialState();
+  for(const event of events) online=reduceState(online,{type:"event.received",event});
+  const replay=reduceState(createInitialState(),{type:"baseline.commit",logEpoch:"w17",baseline:{subscriptionKey:"w17",cutGseq:"5",timeline:events,liveBlocks:[]}});
+  assert.deepEqual(online.sessions["sess-1"].messages,replay.sessions["sess-1"].messages);
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.message_id),["keep","squash"]);
+  assert.deepEqual(online.sessions["sess-1"].checkpoints,["cp-w17"]);
 });
 
 test("16. baseline.commit restores cacheTtlRemainingMs from usage.recorded", () => {

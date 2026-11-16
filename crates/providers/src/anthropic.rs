@@ -344,6 +344,9 @@ pub fn build_anthropic_payload_with_options(
         .map(|s| json!({ "type": "text", "text": s }))
         .collect();
 
+    // 原生系统折叠不能被消息角色过滤丢弃 / Preserve native system squashes before role filtering.
+    system_blocks.extend(req.messages.iter().filter(|m|m.role == Role::System).flat_map(|m|m.blocks.iter().filter_map(|b|match b {Block::Text{text} => Some(text),Block::SystemSquash{summary,..} => Some(summary),_ => None})).map(|text|json!({"type":"text","text":text})));
+
     // 工具定义 / Tool definitions.
     let mut tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)
         .into_iter()

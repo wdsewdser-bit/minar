@@ -480,6 +480,10 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let bad_rw = bridge.prepare_rewind("sess-1", Some("nonexistent-uuid"), "squash");
     assert!(bad_rw.is_err());
 
+    // 只读白名单预检不能预约闪回 / Read-only validation must not schedule a rewind.
+    assert!(bridge.validate_rewind("sess-1", "nonexistent-uuid").is_err());
+    assert_eq!(bridge.validate_rewind("sess-1", "uuid-turn-1").unwrap(), "uuid-turn-1");
+
     // Schedule valid RewindTo Turn 1 anchor via BackendControl
     let ack = bridge.command(BackendCommand::RewindTo {
         checkpoint_id: CheckpointId::new("cp-1"),

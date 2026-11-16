@@ -11,6 +11,7 @@ use std::collections::VecDeque;
 struct Model {
     requests: Mutex<Vec<PreparedRequest>>,
     scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
+    failure: Mutex<Option<ProviderError>>,
 }
 impl RequestProvider for Model {
     fn capabilities(&self) -> RequestCapabilities {
@@ -31,6 +32,9 @@ impl RequestProvider for Model {
         _: WireRequest,
         _: CancellationToken,
     ) -> ProviderFuture<std::result::Result<ProviderStream, ProviderError>> {
+        if let Some(error) = self.failure.lock().unwrap().take() {
+            return Box::pin(async move { Err(error) });
+        }
         let mut events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
         events.push(ModelEvent::Finished {
             finish_reason: "stop".into(),
@@ -111,18 +115,12 @@ impl Fixture {
         )
     }
     fn events(&self, sid: &str, kind: &str) -> Vec<Value> {
-        self.service
-            .store
-            .read_with(|c| {
-                let mut q = c.prepare(
-                    "SELECT payload_json FROM event WHERE stream_id=?1 AND type=?2 ORDER BY seq",
-                )?;
-                let rows = q.query_map((sid, kind), |r| r.get::<_, String>(0))?;
-                Ok(rows
-                    .map(|r| serde_json::from_str(&r.unwrap()).unwrap())
-                    .collect())
-            })
-            .unwrap()
+        let events:Vec<Value>=self.service.store.read_with(|c| {
+            let mut q=c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type=?2 ORDER BY seq")?;
+            let rows=q.query_map((sid,kind),|r|Ok((r.get::<_,String>(0)?,r.get::<_,u64>(1)?)))?;
+            Ok(rows.map(|r| {let (payload,seq)=r.unwrap();json!({"stream_id":sid,"type":kind,"seq":seq.to_string(),"data":serde_json::from_str::<Value>(&payload).unwrap()})}).collect())
+        }).unwrap();
+        events.into_iter().map(|mut event| {self.service.dispatcher.project_event(&mut event).unwrap();event["data"].take()}).collect()
     }
     fn seq(&self, sid: &str) -> String {
         self.service
@@ -140,7 +138,7 @@ impl Fixture {
     async fn finalized(&self, sid: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
-                if let Some(event) = self.events(sid, "message.finalized").last() {
+                if let Some(event) = self.events(sid, "message.finalized").iter().rev().find(|e|e["role"]=="assistant" && e["text"].as_str().is_some()) {
                     break event.clone();
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
@@ -1324,6 +1322,125 @@ async fn create_agy_session(f: &Fixture) -> String {
         .as_str()
         .unwrap()
         .to_owned()
+}
+
+// W17: 后端发件箱失败不确认；重启仍可重试 / Failed backend streams never acknowledge the durable outbox.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart() {
+    let f=Fixture::new(); let sid=f.create();
+    f.service.session_context_mutate(&f.admin,"session.compact",command("handoff",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"skeletal_handoff"}))).await.unwrap();
+    let (seq,spec)=pending_backend_context(&f.service.store,&sid,"claude").unwrap().unwrap();
+    assert_eq!(spec.reason,harness_types::events::ContextActivationReason::SkeletalHandoff);
+    let mut failed=AgyModelStreamAdapter {
+        inner:Box::pin(futures_util::stream::iter(vec![Err(ProviderError::Protocol{message:"injected failure".into()})])),
+        dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),run_id:"failed".into(),
+        expected_resume_ref:None,resume_ref_of:Arc::new(|_|None),
+        checkpoint_sink:Some(BackendCheckpointSink{store:f.service.store.clone(),session_id:sid.clone(),backend_kind:"claude".into()}),
+        persisted_ref:None,warned_divergence:false,pending_context_ack:Some(seq),
+    };
+    assert!(failed.next().await.unwrap().is_err());
+    let restarted=f.restart();
+    assert_eq!(pending_backend_context(&restarted.store,&sid,"claude").unwrap().unwrap().0,seq);
+    let mut succeeded=AgyModelStreamAdapter {
+        inner:Box::pin(futures_util::stream::iter(vec![Ok(BackendEvent::Model(ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}))])),
+        dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),run_id:"success".into(),
+        expected_resume_ref:None,resume_ref_of:Arc::new(|_|None),
+        checkpoint_sink:Some(BackendCheckpointSink{store:f.service.store.clone(),session_id:sid.clone(),backend_kind:"claude".into()}),
+        persisted_ref:None,warned_divergence:false,pending_context_ack:Some(seq),
+    };
+    assert!(succeeded.next().await.unwrap().is_ok());
+    assert!(pending_backend_context(&restarted.store,&sid,"claude").unwrap().is_none());
+    assert!(pending_backend_context(&restarted.store,&sid,"agy").unwrap().is_some());
+}
+
+// 不安全的订阅检查点必须在 RPC 变更之前拒绝 / Reject unsafe subscription checkpoints before RPC mutation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_unsafe_native_checkpoint_rpc_has_no_side_effects() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "checkpoint seed".into() }]);
+    f.service.turn_send(&f.admin, command("unsafe-seed", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]
+    }))).await.unwrap();
+    f.finalized(&sid).await;
+    let before = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(Default::default()));
+    let mut report = harness_providers::claude_bridge::ClaudeSelfCheckReport::degraded("fixture");
+    report.capabilities.rewind_available = true;
+    bridge.apply_self_check_report(report);
+    f.service.registry.set_claude_bridge(bridge);
+    f.service.registry.register(ProviderEntry {
+        id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://claude".into(),
+        models:vec!["one".into()],has_key:true,provider:None,
+    });
+    for (method, mode) in [("session.revert", "both"), ("session.compact", "rewind_squash")] {
+        let error = f.service.session_context_mutate(&f.admin, method, command(method, json!({
+            "session_id":sid,"expected_seq":before["view_revision"],
+            "target_checkpoint_id":before["active_checkpoint_id"],"mode":mode
+        }))).await.unwrap_err();
+        assert_eq!(error.code, -32019);
+        assert_eq!(error.message, "UNSAFE_REWIND_ANCHOR");
+        assert_eq!(f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap(), before);
+    }
+    assert!(f.service.validate_native_target(&sid, &ProviderId::new("test"), Some("unobserved-uuid")).is_err());
+}
+
+// 白名单丢失必须作为持久失败暴露，不能悄悄继续 / Whitelist loss must be a durable failure, never silent continuation.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_rewind_whitelist_loss_is_a_durable_user_visible_failure() {
+    let f = Fixture::new();
+    let sid = f.create();
+    *f.model.failure.lock().unwrap() = Some(ProviderError::Protocol {
+        message: "[REWIND_WHITELIST_LOST] scheduled rewind lost its live whitelist".into(),
+    });
+    f.service.turn_send(&f.admin, command("lost-whitelist", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue after rewind"}]
+    }))).await.unwrap();
+    let terminal = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Some(event) = f.events(&sid, "run.finished").first() { break event.clone(); }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    assert_eq!(terminal["status"], "failed");
+    assert!(terminal["reason"].as_str().unwrap().contains("REWIND_WHITELIST_LOST"));
+    let restarted = f.restart();
+    let reason: String = restarted.store.read_with(|c| Ok(c.query_row(
+        "SELECT json_extract(payload_json,'$.reason') FROM event WHERE stream_id=?1 AND type='run.finished'",
+        [&sid], |row| row.get(0),
+    )?)).unwrap();
+    assert!(reason.contains("REWIND_WHITELIST_LOST"));
+}
+
+// AGY 明确退化为抽骨换窗，新 conversation 必须携带前缀并告警。
+// AGY explicitly degrades to skeletal handoff, with a prefixed new conversation and warnings.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_agy_squash_degrades_to_warned_handoff_and_new_conversation() {
+    let f=Fixture::new();let mock=Arc::new(AgyMock::new());let initial=install_agy(&f.service.registry,mock.clone());
+    let agents=f._dir.path().join("agents-w17");
+    let mut config=initial.config().clone();config.agents_dir=Some(agents.clone());
+    let bridge=Arc::new(AgyBridge::with_runner(config,mock.clone()));f.service.registry.set_agy_bridge(bridge.clone());
+    let sid=create_agy_session(&f).await;
+    mock.push(vec![agy_init_line("conv-old"),agy_result_line("conv-old","W17_AGY_T1")],Duration::ZERO);
+    f.service.turn_send(&f.admin,command("agy-first",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"remember W17_AGY_T1"}]}))).await.unwrap();
+    f.finalized(&sid).await;
+    let tower=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    let result=f.service.session_context_mutate(&f.admin,"session.compact",command("agy-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":tower["active_checkpoint_id"],"mode":"rewind_squash"}))).await.unwrap();
+    assert_eq!(result["squash_outcome"]["outcome"],"degrade_to_handoff_only");
+    let after = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    assert_eq!(result["epoch_id"], after["tower_summary"]["epoch_id"]);
+    assert_ne!(result["epoch_id"], tower["tower_summary"]["epoch_id"]);
+    mock.push(vec![agy_init_line("conv-new"),agy_result_line("conv-new","remembered")],Duration::ZERO);
+    f.service.turn_send(&f.admin,command("agy-next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10),async {while f.events(&sid,"run.finished").len()<2 {tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+    assert!(!mock.last_argv().contains("--conversation conv-old"));
+    let agent=std::fs::read_to_string(agents.join(format!("harness-{sid}")).join("agent.md")).unwrap();
+    assert!(agent.contains("W17_AGY_T1"),"{agent}");
+    let warnings=f.events(&sid,"provider.warning");
+    assert!(warnings.iter().any(|w|w["code"]=="SQUASH_HANDOFF_ONLY"));
+    assert!(warnings.iter().any(|w|w["code"]=="AGY_HANDOFF_REBUILD"));
+    assert_eq!(load_backend_resume(&f.service.store,"agy",&sid).as_deref(),Some("conv-new"));
+    bridge.close_session(&sid);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

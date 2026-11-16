@@ -1813,6 +1813,15 @@ impl ClaudeBridge {
         anchor_uuid: Option<&str>,
         system_squash: &str,
     ) -> Result<String, ProviderError> {
+        self.rewind_inner(session_id, anchor_uuid, system_squash, true)
+    }
+
+    /// 只读检查闪回白名单，不预约副作用 / Validate a live anchor without scheduling side effects.
+    pub fn validate_rewind(&self, session_id: &str, anchor: &str) -> Result<String, ProviderError> {
+        self.rewind_inner(session_id, Some(anchor), "", false)
+    }
+
+    fn rewind_inner(&self, session_id: &str, anchor_uuid: Option<&str>, system_squash: &str, schedule: bool) -> Result<String, ProviderError> {
         let caps = self.capabilities();
         if !caps.rewind_available {
             let reason = self
@@ -1867,10 +1876,12 @@ impl ClaudeBridge {
         } else {
             Some(system_squash.to_owned())
         };
-        g.pending_rewind = Some(PendingRewind {
-            resume_session_at: target_uuid.clone(),
-            system_squash: squash,
-        });
+        if schedule {
+            g.pending_rewind = Some(PendingRewind {
+                resume_session_at: target_uuid.clone(),
+                system_squash: squash,
+            });
+        }
         Ok(target_uuid)
     }
 

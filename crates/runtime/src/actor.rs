@@ -89,6 +89,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 声明后端能力 / Return capability flags for this backend.
     fn capabilities(&self) -> RequestCapabilities;
 
+    /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
+    fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -593,6 +596,7 @@ enum ActorCommand {
     },
     Compact {
         request: ActorCompactRequest,
+        expected_seq: Option<u64>,
         reply: oneshot::Sender<Result<CompactOutcome, RuntimeError>>,
     },
     TogglePin {
@@ -983,10 +987,16 @@ impl SessionActorHandle {
         &self,
         request: ActorCompactRequest,
     ) -> Result<CompactOutcome, RuntimeError> {
+        self.compact_checked(request, None).await
+    }
+
+    /// Actor 串行门内检查版本 / Check the revision inside the actor serialization boundary.
+    pub async fn compact_checked(&self, request: ActorCompactRequest, expected_seq: Option<u64>) -> Result<CompactOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
             .send(ActorCommand::Compact {
                 request,
+                expected_seq,
                 reply: reply_tx,
             })
             .await
@@ -1313,7 +1323,7 @@ where
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
-                let caps = self.backend.capabilities();
+                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 if self.active_turn.is_some() {
                     match selector.duration {
                         // 排队中有待执行回合时，Turn 绑定到下一回合（队首）而非队尾，已有请求级越级则显式报冲突。
@@ -1467,8 +1477,8 @@ where
                 let _ = reply.send(res);
                 None
             }
-            ActorCommand::Compact { request, reply } => {
-                let res = self.handle_compact_command(request);
+            ActorCommand::Compact { request, expected_seq, reply } => {
+                let res = self.check_expected_seq(expected_seq).and_then(|()| self.handle_compact_command(request));
                 let _ = reply.send(res);
                 None
             }
@@ -1541,7 +1551,7 @@ where
                 user_steer_notes,
                 reply,
             } => {
-                let caps = self.backend.capabilities();
+                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 let is_first = self.completed_turns == 0;
                 if let Some(engine) = self.tower_engine.as_mut() {
                     let assembled = engine.assemble_request(
@@ -1603,7 +1613,7 @@ where
             return false;
         }
 
-        let caps = self.backend.capabilities();
+        let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
         let mut initial_events = Vec::new();
         let mut initial_overrides = Vec::new();
         let effective_selector = queued.request.override_selector.clone().or_else(|| {
@@ -1722,7 +1732,7 @@ where
 
     fn launch_next_step(&mut self, turn: &mut ActiveTurn) {
         if let Some(pending_once) = self.pending_once_override.take() {
-            let caps = self.backend.capabilities();
+            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
             match self
                 .tier_router
                 .apply_override(pending_once, &caps, self.estimated_window_tokens)
@@ -1750,7 +1760,7 @@ where
         turn.step_routing_mode = self.next_step_routing_mode;
         self.next_step_routing_mode = RoutingMode::InPlace;
         let step_num = turn.steps_executed + 1;
-        let caps = self.backend.capabilities();
+        let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
 
         // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
         if turn.steps_executed == 0 {
@@ -1989,7 +1999,7 @@ where
                             self.slump_guard
                                 .observe_failure(&self.features, active_tier, sig)
                         {
-                            let caps = self.backend.capabilities();
+                            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                             if let Some(ov) = self
                                 .tier_router
                                 .escalate_from_slump(&caps, self.estimated_window_tokens)
@@ -2172,7 +2182,7 @@ where
     fn apply_effort_tool_call(&mut self, turn: &mut ActiveTurn, input: &Value) -> (String, bool) {
         match parse_effort_selector(input) {
             Ok(selector) => {
-                let caps = self.backend.capabilities();
+                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 match self
                     .tier_router
                     .apply_override(selector, &caps, self.estimated_window_tokens)
@@ -2236,7 +2246,7 @@ where
         let squash_decision = if status == RunStatus::Succeeded {
             evaluate_idle_squash_policy(&IdleSquashContext {
                 features: self.features.clone(),
-                capabilities: self.backend.capabilities(),
+                capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                 has_tx_start_checkpoint: turn.request.has_tx_start_checkpoint,
                 applied_file_changes: turn.applied_file_changes,
                 explicit_squash_requested: turn.explicit_squash_requested,
@@ -2270,10 +2280,20 @@ where
 
         if status == RunStatus::Succeeded && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
+            // 最终助手消息与流式活块共享 ID / Final assistant and live block share an ID.
+            if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
+                message.id = MessageId::new(format!("msg_{}",turn.run_id.as_str()));
+            }
             let mut valid_seqs: BTreeSet<u64> =
                 self.window_messages.iter().map(|m| m.seq).collect();
-            for m in &turn_messages {
-                valid_seqs.insert(m.seq);
+            for m in &turn_messages { valid_seqs.insert(m.seq); }
+            if let Some(store) = &self.store {
+                let stored: Vec<u64> = store.read_with(|c| {
+                    let mut q = c.prepare("SELECT seq FROM event WHERE stream_id=?1")?;
+                    let rows=q.query_map([self.session_id.as_str()],|r|r.get(0))?;
+                    rows.collect::<Result<Vec<u64>, _>>().map_err(StoreError::from)
+                }).unwrap_or_default();
+                valid_seqs.extend(stored);
             }
             let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
             for msg in &mut turn_messages {
@@ -2282,7 +2302,12 @@ where
                     if let Block::Text { text } = blk {
                         let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
                         turn.rejections.extend(res.diagnostics);
-                        for tag in res.notes {
+                        for mut tag in res.notes {
+                            // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
+                            // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
+                            if !matches!(tag.kind.as_str(),"decision"|"progress"|"constraint"|"reasoning"|"pinned_slice") {tag.kind="progress".into();}
+                            if tag.status.as_deref()==Some("completed") {tag.status=Some("done".into());}
+                            else if tag.status.as_deref().is_some_and(|s|!matches!(s,"todo"|"active"|"done"|"blocked"|"revoked"|"unverified_evidence")) {tag.status=None;}
                             note_idx += 1;
                             msg.extracted_notes.push(tag.clone());
                             extracted_notes.push(LedgerNoteEntry {
@@ -2495,7 +2520,7 @@ where
                         .unwrap_or_else(|| self.window_messages.iter().map(|m| m.seq).max().unwrap_or(0));
                     let squash_input = RewindSquashInput {
                         features: self.features.clone(),
-                        capabilities: self.backend.capabilities(),
+                        capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                         tx_start_checkpoint_id: Some(tx_cp.checkpoint_id.clone()),
                         tx_start_through_seq: tx_cp.through_seq,
                         tx_start_native_ref: tx_cp.backend_checkpoint_ref.clone(),
@@ -2604,7 +2629,7 @@ where
                 let decision = engine.evaluate_handoff(
                     usage_tokens,
                     &self.features,
-                    &self.backend.capabilities(),
+                    &self.backend.capabilities_for(&self.tier_router.active().provider_id),
                     idle_secs,
                 );
                 let force_reason = match decision.action {
@@ -3005,6 +3030,14 @@ where
         })
     }
 
+    fn check_expected_seq(&self, expected: Option<u64>) -> Result<(), RuntimeError> {
+        if let (Some(expected_seq), Some(store)) = (expected, self.store.as_ref()) {
+            let actual_seq = store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1", [self.session_id.as_str()], |r| r.get::<_, u64>(0))?))?;
+            if actual_seq != expected_seq { return Err(RuntimeError::RevisionConflict { expected_seq, actual_seq }); }
+        }
+        Ok(())
+    }
+
     fn handle_compact_command(
         &mut self,
         request: ActorCompactRequest,
@@ -3112,7 +3145,7 @@ where
 
                 let squash_input = RewindSquashInput {
                     features: self.features.clone(),
-                    capabilities: self.backend.capabilities(),
+                    capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
                     tx_start_checkpoint_id: cp_id,
                     tx_start_through_seq: tx_through,
                     tx_start_native_ref: tx_ref,

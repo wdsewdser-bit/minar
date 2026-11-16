@@ -159,7 +159,7 @@ impl FakeRecordedProvider {
 
 impl RequestProvider for FakeRecordedProvider {
     fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities::default()
+        RequestCapabilities { rewind_available: true, squash_strategy: harness_types::SquashStrategy::NativeArrayRewind, ..RequestCapabilities::default() }
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
@@ -497,6 +497,8 @@ async fn run_full_chain_for_preset(
     for required in [
         "session.create",
         "session.list",
+        "session.revert",
+        "session.compact",
         "turn.send",
         "turn.interrupt",
         "permission.reply",
@@ -636,7 +638,7 @@ async fn run_full_chain_for_preset(
                             .as_str()
                             .map(str::to_owned);
                     }
-                    Some("message.finalized") => {
+                    Some("message.finalized") if item["params"]["data"]["role"] == "assistant" => {
                         finalized_text = item["params"]["data"]["text"]
                             .as_str()
                             .map(str::to_owned);
@@ -717,7 +719,7 @@ async fn run_full_chain_for_preset(
             .unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" {
+        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
             break;
         }
     }
@@ -869,7 +871,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             .unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" {
+        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
             break;
         }
     }
@@ -917,7 +919,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
             .unwrap();
         let Message::Text(t) = msg else { continue };
         let v: Value = serde_json::from_str(&t).unwrap();
-        if v["method"] == "event" && v["params"]["type"] == "message.finalized" {
+        if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
             break;
         }
     }
@@ -1044,7 +1046,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
                     });
                     ws.send(Message::Text(req.to_string().into())).await.unwrap();
                 }
-                let done = ev_type == "message.finalized";
+                let done = ev_type == "run.finished" || (ev_type == "message.finalized" && v["params"]["data"]["finish"] != "stop");
                 events.push(v);
                 if done {
                     break;
@@ -1163,7 +1165,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
         "expected preflight.checked on ultra_saver write"
     );
     assert!(!live.is_empty(), "expected live blocks in multi-step turn");
-    let fin_ev = events.last().unwrap();
+    let fin_ev = events.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
     let fin_msg_id = fin_ev["params"]["data"]["message_id"].as_str().unwrap();
     let mut prev_rev = 0u64;
     for lb in &live {
@@ -1318,7 +1320,7 @@ async fn w11_real_tool_execution_dual_presets_and_multistep_retirement() {
                 }
             });
             ws_vc.send(Message::Text(req.to_string().into())).await.unwrap();
-        } else if v["method"] == "event" && v["params"]["type"] == "message.finalized" {
+        } else if v["method"] == "event" && v["params"]["type"] == "message.finalized" && v["params"]["data"]["role"] == "assistant" {
             break;
         }
     }
@@ -1479,7 +1481,7 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
     .await;
     assert_eq!(stale_int["result"]["status"], json!("already_terminal"));
     let (ev_b, _) = collect_until_finalized(&mut ws, false).await;
-    let fin_b = ev_b.last().unwrap();
+    let fin_b = ev_b.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
     assert_eq!(fin_b["params"]["data"]["finish"], json!("stop"));
     assert_eq!(fin_b["params"]["data"]["text"], json!("runB-ok"));
 }
@@ -1670,7 +1672,8 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
         json!({"session_id": sid_a, "include": "tower"}),
     )
     .await;
-    assert_eq!(get_tower["error"]["code"], json!(-32007));
+    assert!(get_tower["error"].is_null());
+    assert!(get_tower["result"]["tower_summary"]["epoch_id"].is_string());
 
     let (upd_stale, _) = rpc_call(
         &mut ws,
@@ -1726,6 +1729,86 @@ async fn w11_session_update_get_tiers_isolation_and_workspace_validation() {
     )
     .await;
     assert_eq!(upd_ok["result"], upd_retry["result"]);
+}
+
+
+// W17: 完整 RPC -> runtime -> backend 契约；快照和断线投影一起验证。
+// W17: Exercise RPC -> runtime -> backend, including snapshots and reconnect projections.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_three_way_revert_squash_prefix_snapshots_and_reconnect() {
+    let harness = TestHarness::start(None).await;
+    let dir = tempfile::tempdir().unwrap();
+    let token = harness.pair_web("w17");
+    let (mut ws,sid) = init_and_sub(&harness,&token,"w17",dir.path().to_str().unwrap(),"ultra_saver").await;
+    let mut commands=0;
+    async fn turn(h:&TestHarness, ws:&mut WsConn,sid:&str,n:usize,write:Option<&str>) {
+        if let Some(value)=write {
+            h.provider.push_events_script(vec![ModelEvent::ToolCall {
+                call_id:CallId::new(format!("w17-{n}")),name:"run_code".into(),
+                input:json!({"code":format!("return await h.write('state.txt', '{}\\n', {{force:true}});",value),"rationale":"Write the requested snapshot for the rewind contract test"}),
+            },ModelEvent::Finished{finish_reason:"tool_calls".into(),native_finish_reason:None}],Duration::from_millis(5));
+        }
+        h.provider.push_text_script(&[&format!("done-{n}")]);
+        let (resp,_) = rpc_call(ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":format!("turn-{n}")}],"skip_prefetch":true,"command":cmd_envelope(&format!("w17-turn-{n}"))})).await;
+        assert!(resp["error"].is_null(),"{resp}");
+        collect_until_finalized(ws,true).await;
+    }
+    async fn tower(ws:&mut WsConn,sid:&str)->Value {
+        let (resp,_)=rpc_call(ws,"tower","session.get",json!({"session_id":sid,"include":"tower"})).await;
+        assert!(resp["error"].is_null(),"{resp}"); resp["result"].clone()
+    }
+    turn(&harness,&mut ws,&sid,1,Some("v1")).await;
+    let first=tower(&mut ws,&sid).await;
+    let cp=first["active_checkpoint_id"].clone();
+    turn(&harness,&mut ws,&sid,2,Some("v2")).await;
+    for mode in ["context_only","files_only","both"] {
+        commands+=1;
+        let before=tower(&mut ws,&sid).await;
+        let params=json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":cp,"mode":mode,"command":cmd_envelope(&format!("w17-revert-{commands}"))});
+        let (resp,_)=rpc_call(&mut ws,"revert","session.revert",params.clone()).await;
+        assert!(resp["error"].is_null(),"{resp}");
+        let (retry,_)=rpc_call(&mut ws,"retry","session.revert",params).await;
+        assert_eq!(resp["result"],retry["result"]);
+        let expected=if mode=="context_only" {"v2\n"}else{"v1\n"};
+        assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(),expected);
+        turn(&harness,&mut ws,&sid,2+commands,None).await;
+        let requests=harness.provider.take_requests();
+        let last=requests.last().unwrap();
+        let prefix=serde_json::to_string(&last.messages).unwrap();
+        assert!(prefix.contains("turn-1"));
+        if mode!="files_only" {assert!(!prefix.contains("turn-2"),"{prefix}");}
+    }
+    turn(&harness,&mut ws,&sid,6,Some("v4")).await;
+    let before=tower(&mut ws,&sid).await;
+    let (bad,_)=rpc_call(&mut ws,"bad","session.revert",json!({"session_id":sid,"expected_seq":before["view_revision"],"target_checkpoint_id":"missing","mode":"both","command":cmd_envelope("w17-missing")})).await;
+    assert_eq!(bad["error"]["code"],-32004);
+    let (stale,_)=rpc_call(&mut ws,"stale","session.compact",json!({"session_id":sid,"expected_seq":"0","mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-stale")})).await;
+    assert_eq!(stale["error"]["code"],-32005);
+    let (compact,_)=rpc_call(&mut ws,"compact","session.compact",json!({"session_id":sid,"expected_seq":before["view_revision"],"mode":"rewind_squash","target_checkpoint_id":cp,"command":cmd_envelope("w17-compact")})).await;
+    assert!(compact["error"].is_null(),"{compact}");
+    assert_eq!(compact["result"]["squash_outcome"]["outcome"],"executed");
+    assert_eq!(std::fs::read_to_string(dir.path().join("state.txt")).unwrap(),"v4\n");
+    turn(&harness,&mut ws,&sid,7,None).await;
+    let requests=harness.provider.take_requests();
+    let last=requests.last().unwrap();
+    let prefix=serde_json::to_string(&last.messages).unwrap();
+    assert!(prefix.contains("system_squash") && prefix.contains("state.txt") && prefix.contains("v4"),"{prefix}");
+    assert!(prefix.contains("Write the requested snapshot for the rewind contract test"),"{prefix}");
+    let online=tower(&mut ws,&sid).await;
+    drop(ws);
+    let mut ws=harness.connect_ws(&token).await;
+    rpc_call(&mut ws,"init","initialize",json!({"client":{"name":"w17","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"client_instance_id":"w17-reconnect"})).await;
+    let reconnected=tower(&mut ws,&sid).await;
+    assert_eq!(online,reconnected);
+    let (baseline,mut notes)=rpc_call(&mut ws,"sub","event.subscribe",json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await;
+    assert!(baseline["error"].is_null());
+    while !notes.iter().any(|n|n["method"]=="subscription.synced") {
+        let next=tokio::time::timeout(Duration::from_secs(4),ws.next()).await.unwrap().unwrap().unwrap();
+        if let Message::Text(t)=next { notes.push(serde_json::from_str(&t).unwrap()); }
+    }
+    let activations:Vec<_>=notes.iter().filter(|n|n["method"]=="subscription.snapshot").flat_map(|n|n["params"]["timeline"].as_array().unwrap().iter()).filter(|e|e["type"]=="context.activated").collect();
+    assert!(!activations.is_empty());
+    assert!(activations.iter().all(|e|e["data"]["active_message_ids"].is_array()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1788,7 +1871,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         assert!(unverified["params"]["data"]["evidence_seq"].is_null());
         assert_eq!(unverified["params"]["data"]["status"], json!("unverified_evidence"));
 
-        let fin = evs.last().unwrap();
+        let fin = evs.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
         assert_eq!(
             fin["params"]["data"]["note_diagnostics"].as_array().unwrap().len(),
             1
@@ -1846,7 +1929,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
     )
     .await;
     let (evs2, _) = collect_until_finalized(&mut ws2, false).await;
-    let fin2 = evs2.last().unwrap();
+    let fin2 = evs2.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
     let run2_id = fin2["params"]["run_id"].as_str().unwrap().to_owned();
     assert_ne!(run1_id, run2_id, "run_id must not be reused after restart");
     assert!(

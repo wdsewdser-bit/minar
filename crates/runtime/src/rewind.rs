@@ -1337,6 +1337,7 @@ pub fn execute_store_revert_with_hook(
     // 预检前置：先读取完整上下文与目标切点快照历史，确保切点/Blob 无误再动磁盘。
     let latest_ctx = reconstruct_session_context_up_to(store, &req.session_id, None, None)?;
     let prev_epoch_id = latest_ctx.tower_state.epoch_id.clone();
+    let restored_backend_ref = resolved.checkpoint_id.as_ref().and_then(|id| latest_ctx.checkpoints.iter().find(|c| &c.checkpoint_id == id)).and_then(|c| c.backend_checkpoint_ref.clone());
 
     let mut truncated_message_ids = Vec::new();
     let mut base_active_messages = latest_ctx.window_messages.clone();
@@ -1662,7 +1663,7 @@ pub fn execute_store_revert_with_hook(
                 let ctx_hash = spec_ref.blake3.clone();
                 next_seq += 1;
                 let cp_ev_id = next_uid("ev-ckpt-revert");
-                let backend_ref = resolved_cp.as_ref().map(|c| c.0.clone());
+                let backend_ref = restored_backend_ref;
                 let cp_ev = PersistentEvent::CheckpointSealed {
                     checkpoint_id: cp_id.clone(),
                     through_seq: next_seq,
@@ -1798,7 +1799,34 @@ pub fn execute_store_rewind_squash(
     store: &Store,
     req: &StoreRewindSquashRequest,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
-    let outcome = assemble_rewind_squash(&req.squash_input);
+    let mut input = req.squash_input.clone();
+    if input.rationales.is_empty() {
+        // 优先保留工具的思考结晶，兼容无工具的纯文本回合 / Prefer tool rationales; retain text-only turn compatibility.
+        input.rationales = input.window_messages.iter()
+            .filter(|m| m.seq > input.tx_start_through_seq && m.seq <= input.through_seq && m.role == Role::Assistant)
+            .flat_map(|m| m.blocks.iter().filter_map(|b| match b {
+                Block::ToolUse { rationale, input, .. } => rationale.as_deref()
+                    .or_else(|| input.get("rationale").and_then(Value::as_str)).map(str::to_owned),
+                Block::Text { text } => Some(text.clone()),
+                _ => None,
+            })).collect();
+    }
+    if input.file_diffs.is_empty() {
+        let (workspace,cut): (String,u64) = store.read_with(|c| Ok(c.query_row("SELECT workspace_id,COALESCE((SELECT file_change_cut FROM checkpoint WHERE id=?2 AND session_id=?1),0) FROM session WHERE id=?1",(req.session_id.as_str(),input.tx_start_checkpoint_id.as_ref().map(|c|c.as_str())),|r|Ok((r.get(0)?,r.get(1)?)))?))?;
+        for change in query_file_changes_after_cut(store,&WorkspaceId::new(workspace),&req.session_id,cut)?.into_iter().filter(|c|c.phase == "applied") {
+            let before=change.before_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
+            let after=change.after_blob_hash.as_ref().map(|h|store.get_blob(h)).transpose()?.flatten().unwrap_or_default();
+            let before=String::from_utf8_lossy(&before); let after=String::from_utf8_lossy(&after);
+            input.file_diffs.push(harness_context::SquashedFileDiff {
+                path: change.path_display, operation: change.operation,
+                pre_rev_short: change.before_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
+                post_rev_short: change.after_blake3.unwrap_or_else(||"absent".into()).chars().take(12).collect(),
+                lines_added: after.lines().count() as u32, lines_removed: before.lines().count() as u32,
+                unified_diff_excerpt: format!("--- snapshot before\n{}\n+++ snapshot after\n{}",before.chars().take(1000).collect::<String>(),after.chars().take(1000).collect::<String>()),
+            });
+        }
+    }
+    let outcome = assemble_rewind_squash(&input);
     let SquashOutcome::Executed {
         ref summary,
         ref rewound_messages,
@@ -1817,7 +1845,7 @@ pub fn execute_store_rewind_squash(
     let now_ms = now_unix_ms();
     let squash_msg_opt = rewound_messages
         .iter()
-        .find(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { .. })))
+        .find(|m| m.blocks.iter().any(|b| matches!(b, Block::SystemSquash { summary: candidate, .. } if candidate == summary)))
         .cloned();
 
     let mut working_state = req.tower_state.clone();
@@ -2737,6 +2765,13 @@ pub fn persist_turn_commit(
     let prior_messages = req.prior_window_messages.clone();
     let notes = req.extracted_notes.clone();
     let mut tower_state = req.tower_state.clone();
+    // 订阅桥接仅保存已观察的工具闭合锚点 / Only observed tool-closed subscription anchors are persisted.
+    let anchor_key = format!("backend_anchor:{}:{}", sid.as_str(), run_id.as_str());
+    let backend_ref: Option<String> = store.read_with(|c| {
+        let mut q = c.prepare("SELECT json_extract(value_json, '$.anchor') FROM meta WHERE key=?1")?;
+        let mut rows = q.query([anchor_key])?;
+        Ok(if let Some(row) = rows.next()? { row.get(0)? } else { None })
+    })?;
 
     let (final_seq, persisted_events, updated_messages, sealed_cp) =
         store.write_with(move |tx, tx_root_dir| {
@@ -2971,7 +3006,7 @@ pub fn persist_turn_commit(
                 checkpoint_id: cp_id.clone(),
                 through_seq: cp_through_seq,
                 context_hash: spec_ref.blake3.clone(),
-                backend_checkpoint_ref: None,
+                backend_checkpoint_ref: backend_ref.clone(),
                 file_change_cut: max_gseq.to_string(),
                 is_tx_start,
             };
@@ -3032,7 +3067,7 @@ pub fn persist_turn_commit(
                 file_change_cut: max_gseq,
                 is_tx_start,
                 context_hash: spec_ref.blake3,
-                backend_checkpoint_ref: None,
+                backend_checkpoint_ref: backend_ref,
                 has_applied_writes,
                 preflight_status,
             };

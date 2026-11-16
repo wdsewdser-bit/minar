@@ -26,6 +26,7 @@ import {
   missingSessionIds,
   directorySessionIds,
   sessionDirectoryId,
+  backendNotices,
 } from "./state.tsx";
 import type {
   AuthSessionInfo,
@@ -61,6 +62,7 @@ export function App() {
   const [targetCheckpointId, setTargetCheckpointId] = createSignal("cp-latest");
   const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
   const [showPinMobile, setShowPinMobile] = createSignal(false);
+  const [tower, setTower] = createSignal<{ sessionId: string; revision: string; text: string } | null>(null);
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
 
@@ -745,6 +747,9 @@ export function App() {
             </div>
 
             <div class="messages-scroll">
+              <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
+                <div class="notice-banner" role="alert">后端提示 / Backend: {message}</div>
+              }</For>
               <Show
                 when={
                   (activeSession()?.messages.length ?? 0) > 0 || liveBlockList().length > 0
@@ -828,6 +833,14 @@ export function App() {
               </button>
             </div>
             <div class="pin-list">
+              <button type="button" class="btn-secondary btn-sm" disabled={!activeSession()} onClick={() => void safeRpc(async () => {
+                const sessionId = activeSession()!.session_id;
+                const result = await client.call<{ tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
+                setTower({ sessionId, revision: result.view_revision, text: JSON.stringify(result.tower_summary, null, 2) });
+              })}>记忆塔 / Memory tower ↻</button>
+              <Show when={tower()?.sessionId === activeSession()?.session_id && tower()}>{(value) =>
+                <details open><summary>只读快照 / Read-only snapshot #{value().revision}</summary><pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{value().text}</pre></details>
+              }</Show>
               <div class="muted small pad-sm">
                 已钉住 / Pinned ({activeSession()?.pinnedItems.length ?? 0})
               </div>

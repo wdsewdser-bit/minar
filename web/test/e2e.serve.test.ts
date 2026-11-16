@@ -546,7 +546,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   await waitUntil(
     () =>
       sessionEvents.some(
-        (e) => e.type === "message.finalized" && e.data?.text === expectedTurn1,
+        (e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text) && e.data?.text === expectedTurn1,
       ),
     10_000,
     "turn 1 message.finalized",
@@ -556,7 +556,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
     liveBlocks.length >= 1,
     `expected at least 1 stream.snapshot live block, got ${liveBlocks.length}`,
   );
-  const finalized1 = sessionEvents.filter((e) => e.type === "message.finalized");
+  const finalized1 = sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text));
   assert.equal(finalized1.length, 1);
   assert.equal(finalized1[0].data.text, expectedTurn1);
 
@@ -587,7 +587,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   await waitUntil(
     () =>
       resumeSyncedCount >= 1 &&
-      sessionEvents.filter((e) => e.type === "message.finalized").length ===
+      sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length ===
         finalizedCountBeforeTurn2 + 1,
     10_000,
     "resume.synced and turn 2 message.finalized",
@@ -605,7 +605,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
     );
   }
 
-  const finalized2 = sessionEvents.filter((e) => e.type === "message.finalized");
+  const finalized2 = sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text));
   assert.equal(finalized2.length, 2, "expected turn 2 finalized exactly once");
   assert.equal(finalized2[1].data.text, expectedTurn2);
 });
@@ -795,7 +795,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 1,
+    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 1,
     15_000,
     "turn 1 message.finalized",
   );
@@ -816,7 +816,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const permission = sessionEvents.find((e) => e.type === "permission.requested")!;
   await client.mutate("permission.reply", { permission_id: permission.data.permission_id, decision: "reject" });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 2,
+    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 2,
     15_000,
     "turn 2 message.finalized",
   );
@@ -1023,7 +1023,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 1,
+    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 1,
     15_000,
     "turn 1 message.finalized",
   );
@@ -1046,7 +1046,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
     delivery: "queue",
   });
   await waitUntil(
-    () => sessionEvents.filter((e) => e.type === "message.finalized").length >= 2,
+    () => sessionEvents.filter((e) => e.type === "message.finalized" && e.data?.role === "assistant" && Boolean(e.data?.text)).length >= 2,
     15_000,
     "turn 2 message.finalized",
   );

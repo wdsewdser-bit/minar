@@ -157,6 +157,12 @@ impl Dispatcher {
         state.live.insert(block.message_id.clone(), Arc::new(block));
         Ok(())
     }
+    /// 清除已终结回合的活块 / Clear live blocks after a finalized turn.
+    pub fn clear_live(&self, session_id: &str) -> Result<()> {
+        self.state.lock().expect("dispatcher").live.retain(|_,b| b.session_id != session_id);
+        Ok(())
+    }
+
     pub fn commit<T>(&self, operation: impl FnOnce(&Store) -> Result<T>) -> Result<T> {
         let mut state = self.state.lock().expect("dispatcher");
         let result = operation(&self.store)?;
@@ -310,6 +316,48 @@ impl Dispatcher {
             subscription,
         })
     }
+    /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
+    pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
+            let kind = event["type"].as_str().unwrap_or("").to_owned();
+            if kind == "message.finalized" {
+                if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
+                    if let Some(bytes) = self.store.get_blob(hash)? {
+                        if let Ok(message) = serde_json::from_slice::<harness_types::Message>(&bytes) {
+                            let text = message.blocks.iter().filter_map(|b| match b { harness_types::Block::Text {text} => Some(text.as_str()), harness_types::Block::SystemSquash {summary,..} => Some(summary.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
+                            if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
+                                let sid=event["stream_id"].as_str().unwrap_or("");
+                                let through=event["seq"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
+                                let valid: std::collections::BTreeSet<u64> = self.store.read_with(|c| {
+                                    let mut q=c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND seq<=?2")?;
+                                    let rows=q.query_map((sid,through),|r|r.get(0))?;
+                                    rows.collect::<std::result::Result<_,_>>().map_err(harness_store::StoreError::from)
+                                })?;
+                                let parsed=harness_context::extract_notes_with_seqs(&text,&harness_types::HarnessFeatures::ultra_saver(),&valid);
+                                event["data"]["text"]=json!(parsed.cleaned_text);
+                                event["data"]["note_diagnostics"]=json!(parsed.diagnostics);
+                                let mut attrs=Vec::new();
+                                for note in parsed.notes {
+                                    if !matches!(note.kind.as_str(),"decision"|"progress"|"constraint"|"reasoning"|"pinned_slice") {attrs.push("INVALID_NOTE_KIND");}
+                                    if note.status.as_deref()==Some("completed") {attrs.push("NORMALIZED_NOTE_STATUS");}
+                                    else if note.status.as_deref().is_some_and(|s|!matches!(s,"todo"|"active"|"done"|"blocked"|"revoked"|"unverified_evidence")) {attrs.push("INVALID_NOTE_STATUS");}
+                                }
+                                event["data"]["note_attribute_diagnostics"]=json!(attrs);
+                            } else { event["data"]["text"] = json!(text); }
+                        }
+                    }
+                }
+            }
+            if kind == "context.activated" {
+                if let Some(hash) = event["data"]["context_spec_ref"]["blake3"].as_str() {
+                    if let Some(bytes) = self.store.get_blob(hash)? {
+                        let spec: harness_runtime::ContextSpecPayload = serde_json::from_slice(&bytes)?;
+                        event["data"]["active_message_ids"] = json!(spec.active_messages.iter().map(|m|m.id.as_str()).collect::<Vec<_>>());
+                    }
+                }
+            }
+        Ok(())
+    }
+
     fn page(&self, sub: &mut Subscription, pending: &mut Pending) -> Result<Vec<Value>> {
         if pending.events_done {
             return Ok(Vec::new());
@@ -354,7 +402,9 @@ impl Dispatcher {
         sub.metrics.rows_read += read;
         sub.metrics.decoded_bytes += decoded;
         sub.metrics.peak_page_bytes = sub.metrics.peak_page_bytes.max(decoded as usize);
-        let events = events.ok_or_else(budget)?;
+        let mut events = events.ok_or_else(budget)?;
+        for event in &mut events { self.project_event(event)?; }
+        if serde_json::to_vec(&events)?.len() > PAGE_BYTES - 1024 { return Err(budget()); }
         pending.after = last;
         pending.events_done = done;
         if done {

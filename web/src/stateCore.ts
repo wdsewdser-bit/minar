@@ -35,6 +35,18 @@ export function compareDecimal(a: string, b: string): number {
   return 0;
 }
 
+/** 后端告警和失败必须在线/重放一致可见 / Backend warnings and failures stay visible live and on replay. */
+export function backendNotices(events: DurableEvent[]): string[] {
+  return events.flatMap((event) => {
+    const data = event.data ?? {};
+    if (event.type === "provider.warning") return [String(data.message ?? data.code ?? "Provider warning")];
+    if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain")) {
+      return [String(data.reason ?? "Backend request failed")];
+    }
+    return [];
+  });
+}
+
 export function createEmptySession(sessionId: string, title?: string): SessionView {
   return {
     session_id: sessionId,
@@ -269,6 +281,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       next = {
         ...next,
         activeRunId: next.activeRunId === finishedRunId ? null : next.activeRunId,
+        liveBlocks: {},
+        messages: next.messages.filter((m) => m.finalized),
         active_tier:
           typeof d.reverted_to_baseline_tier === "string"
             ? (d.reverted_to_baseline_tier as Tier)
@@ -398,6 +412,14 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
               )
             : next.ledgerNotes,
       };
+      break;
+    }
+    // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
+    case "context.activated": {
+      if (Array.isArray(d.active_message_ids)) {
+        const ids = new Set(d.active_message_ids as string[]);
+        next = { ...next, messages: next.messages.filter((m) => ids.has(m.message_id)), liveBlocks: {} };
+      }
       break;
     }
     case "checkpoint.sealed": {
