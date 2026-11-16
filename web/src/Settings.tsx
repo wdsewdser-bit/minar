@@ -1,5 +1,7 @@
 import { For, Show, createSignal } from "solid-js";
 import { ModelChoice } from "./ModelChoice.tsx";
+import { DecisionSettings } from "./DecisionSettings.tsx";
+import type { DecisionSettings as DecisionConfig } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import {
@@ -23,6 +25,8 @@ import type {
 } from "./types.ts";
 
 export interface SettingsProps {
+  loadDecision?: () => Promise<DecisionConfig>;
+  saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
   providers: ProviderStatus[];
   onConfigure: () => void;
@@ -112,7 +116,8 @@ export function Settings(props: SettingsProps) {
         </Show>
       </div>
 
-      <Show when={feedback()}>
+      <Show when={props.loadDecision && props.saveDecision}><DecisionSettings load={props.loadDecision!} save={props.saveDecision!} /></Show>
+      <Show when={feedback() }>
         <div class="notice-banner" role="status">
           {feedback()}
         </div>

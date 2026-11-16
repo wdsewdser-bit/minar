@@ -62,7 +62,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
 
     let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
     let effective_config=config_path.clone().unwrap_or_else(||auth_dir.join("config.json"));
-    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(17);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
+    if !effective_config.is_file(){std::fs::create_dir_all(&auth_dir)?;let mut value=serde_json::to_value(&cfg)?;value["schema_version"]=serde_json::json!(20);std::fs::write(&effective_config,serde_json::to_string_pretty(&value)?)?;}
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.
     let lan_ips = resolve_lan_addresses(&cfg.lan, lan_enabled, &lan_overrides)?;
     for ip in &lan_ips {

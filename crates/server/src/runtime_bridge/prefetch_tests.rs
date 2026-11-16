@@ -12,6 +12,26 @@ async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  // No bridge is configured: a successful Skipped result proves the request did not reach CLI transport.
 }
 
+#[tokio::test]
+async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
+    use super::decision_settings_tests::{config,mock};
+    for mode in ["missing","invalid","timeout","exhausted","positive","pass"] {
+        let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+        let (url,hits,seen,task)=mock(if mode=="invalid"{401}else if mode=="exhausted"{429}else{200},if mode=="timeout"{800}else{0},if mode=="pass"{0.1}else{0.9}).await;
+        let mut cfg=config(url);if mode=="missing"{cfg.api_key_env="HARNESS_DECISION_MISSING_KEY_UNSET".into();}
+        f.service.registry.configure_decision(cfg);
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"needed"}]}"#.into()}]);
+        let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned()};
+        let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
+        if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),usize::from(mode!="missing"));
+        if mode=="positive"{assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(),4);}
+        let events=f.events(&sid,"decision.completed");assert_eq!(events.iter().filter(|e|e["phase"]=="completed").count(),1);
+        assert_eq!(events.last().unwrap()["fallback"],matches!(mode,"missing"|"invalid"|"timeout"|"exhausted"));
+        task.abort();let _=task.await;
+    }
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
     let f = Fixture::new();

@@ -7,6 +7,7 @@ pub mod replay;
 pub mod rpc;
 pub mod runtime_bridge;
 pub mod provider_catalog;
+mod decision_settings;
 use auth::{Allowlist, Auth};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},

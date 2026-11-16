@@ -209,6 +209,10 @@ pub enum RpcMethod {
     ProviderCheck,
     #[serde(rename = "provider.list")]
     ProviderList,
+    #[serde(rename = "decision.get")]
+    DecisionGet,
+    #[serde(rename = "decision.set")]
+    DecisionSet,
     #[serde(rename = "auth.login.start")]
     AuthLoginStart,
     #[serde(rename = "auth.login.submit")]
@@ -250,7 +254,7 @@ pub enum RpcMethod {
 }
 
 impl RpcMethod {
-    /// 全部 46 个方法列表 / Complete list of all 46 RPC methods.
+    /// 全部 RPC 方法列表 / Complete list of RPC methods.
     pub const ALL: &'static [RpcMethod] = &[
         Self::Initialize,
         Self::EventSubscribe,
@@ -279,6 +283,8 @@ impl RpcMethod {
         Self::ProviderSave,
         Self::ProviderCheck,
         Self::ProviderList,
+        Self::DecisionGet,
+        Self::DecisionSet,
         Self::AuthLoginStart,
         Self::AuthLoginSubmit,
         Self::AuthLoginCancel,
@@ -330,6 +336,8 @@ impl RpcMethod {
             Self::ProviderSave => "provider.save",
             Self::ProviderCheck => "provider.check",
             Self::ProviderList => "provider.list",
+            Self::DecisionGet => "decision.get",
+            Self::DecisionSet => "decision.set",
             Self::AuthLoginStart => "auth.login.start",
             Self::AuthLoginSubmit => "auth.login.submit",
             Self::AuthLoginCancel => "auth.login.cancel",

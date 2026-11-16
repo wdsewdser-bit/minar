@@ -832,15 +832,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .count(),
                             usize::from(enabled)
                         );
-                        assert_eq!(
-                            requests
-                                .last()
-                                .unwrap()
-                                .system_layers
-                                .join("\n")
-                                .contains("PREFETCH_SOURCE_SENTINEL"),
-                            enabled
-                        );
+                        let main=requests.last().unwrap();
+                        assert!(!main.system_layers.join("\n").contains("PREFETCH_SOURCE_SENTINEL"), "prefetch may not rewrite the system prefix");
+                        assert_eq!(main.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|matches!(b,harness_types::Block::PrefetchedContext{slices} if slices.iter().any(|s|s.verbatim_lines.contains("PREFETCH_SOURCE_SENTINEL"))))), enabled);
                         h.provider.prefetch_scripts.lock().unwrap().clear();
                     }
                     "enable_inline_notes" => {

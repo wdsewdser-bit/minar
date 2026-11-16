@@ -1,0 +1,40 @@
+import { For, Show, createSignal, onMount } from "solid-js";
+import { decisionNotice, decisionPatch, type DecisionSettings as Settings } from "./decisionCore.ts";
+export function DecisionSettings(props: { load: () => Promise<Settings>; save: (config: ReturnType<typeof decisionPatch>, key?: string) => Promise<Settings> }) {
+  const [settings, setSettings] = createSignal<Settings>();
+  const [key, setKey] = createSignal("");
+  const [busy, setBusy] = createSignal(false);
+  const [feedback, setFeedback] = createSignal("");
+  onMount(() => { void props.load().then(setSettings).catch(() => setFeedback("当前后端不支持决策设置")); });
+  const patch = (value: Partial<Settings>) => setSettings(s => s ? { ...s, ...value } : s);
+  const save = async () => {
+    const s = settings(); if (!s) return;
+    setBusy(true); setFeedback("");
+    const secret = key(); setKey("");
+    try { setSettings(await props.save(decisionPatch(s), secret || undefined)); setFeedback("已保存 / Saved"); }
+    catch { setFeedback("保存失败，请检查连接或改用环境变量引用"); }
+    finally { setBusy(false); }
+  };
+  return <section class="card" aria-label="决策 API">
+    <h3>决策 API / Shared decision backend</h3>
+    <p class="muted">可选共享后端，默认不使用。启用 Gemini 后，会把用户消息、账本与代码片段发送给 Google Gemini；请确认允许这些数据外发。</p>
+    <Show when={settings()}>{s => <>
+      <label>预取分流后端<select aria-label="预取分流后端" value={s().prefetch_backend} onChange={e => patch({ prefetch_backend: e.currentTarget.value as Settings["prefetch_backend"] })}>
+        <option value="low">low 档模型（默认）</option><option value="gemini">Gemini 决策 API</option>
+      </select></label>
+      <Show when={s().prefetch_backend === "gemini"}>
+        <p>密钥：{s().configured ? "已配置" : "未配置"}（不回显明文）</p>
+        <label>环境变量名<input aria-label="决策密钥环境变量" value={s().api_key_env} placeholder="GEMINI_API_KEY" onInput={e => patch({ api_key_env: e.currentTarget.value })} /></label>
+        <label>或设置多个新 key（每行一个，仅加密保存；保存后不回显）<textarea aria-label="决策 API 新密钥" style="-webkit-text-security: disc" autocomplete="off" value={key()} onInput={e => setKey(e.currentTarget.value)} /></label>
+        <For each={s().keys ?? []}>{k => <p>Key {k.index} · …{k.suffix} · {k.status}<Show when={k.cooldown_until_ms > Date.now()}> · 至 {new Date(k.cooldown_until_ms).toLocaleString()}</Show></p>}</For>
+        <p class="muted">按顺序读取 User 环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2、GEMINI_API_KEY_3…，遇到第一个缺失序号停止。每日限额在太平洋时间零点恢复。</p>
+        <label>预取阈值<input aria-label="预取阈值" type="number" min="0" max="1" step="0.05" value={s().prefetch_threshold} onInput={e => patch({ prefetch_threshold: Number(e.currentTarget.value) })} /></label>
+        <label>文件相关性阈值<input aria-label="文件相关性阈值" type="number" min="0" max="1" step="0.05" value={s().relevance_threshold} onInput={e => patch({ relevance_threshold: Number(e.currentTarget.value) })} /></label>
+        <Show when={decisionNotice(s())}><p role="status">{decisionNotice(s())}；自动回到 low 档模型或规则跳过，发送不受影响。</p></Show>
+      </Show>
+      <button type="button" aria-label="保存决策设置" disabled={busy()} onClick={() => void save()}>保存决策设置 / Save</button>
+      <button type="button" disabled={busy()} onClick={() => void props.load().then(setSettings)}>刷新配置状态</button>
+    </>}</Show>
+    <p role="status">{feedback()}</p>
+  </section>;
+}

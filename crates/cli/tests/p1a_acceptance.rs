@@ -1887,10 +1887,8 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             .into_iter()
             .find(|r| r.run_id.as_str() != "prefetch")
             .unwrap();
-        assert!(
-            main_req.system_layers.join("\n").contains("line1-ctx"),
-            "prefetched slice content should be injected into system_layers"
-        );
+        assert!(!main_req.system_layers.join("\n").contains("line1-ctx"), "prefetch must not mutate cached system layers");
+        assert!(main_req.messages.iter().rev().take(2).any(|m|m.blocks.iter().any(|b|matches!(b, harness_types::Block::PrefetchedContext{slices} if slices.iter().any(|s|s.verbatim_lines.contains("line1-ctx"))))), "prefetched source belongs at the current user tail");
         (sid, run1)
     };
 

@@ -733,6 +733,8 @@ export function App() {
             activePreset={state().activePreset}
             advertisedMethods={state().connection.advertisedMethods}
             unsupportedMethods={state().connection.unsupportedMethods}
+            loadDecision={() => client.call("decision.get", {})}
+            saveDecision={(config, api_key) => client.call("decision.set", { config, api_key })}
             onSaveTier={async (scope,binding)=>{await client.mutate("tier.set",buildTierSetParams(scope,binding));dispatch({type:"tiers.updated",tiers:state().tiers.map(t=>t.tier===binding.tier?binding:t)});}}
             onApplyPreset={async (preset, nextFeatures) => {
               dispatch({ type: "features.updated", features: nextFeatures, activePreset: preset });

@@ -112,6 +112,8 @@ pub struct AppConfig {
     /// AGY 模型容量覆盖 / AGY model context capacity overrides.
     #[serde(default)]
     pub agy_context_windows: std::collections::BTreeMap<String, u64>,
+    #[serde(default)]
+    pub decision_api: harness_providers::decision::DecisionConfig,
     pub providers: Vec<ProviderConfig>,
     pub tiers: TierConfigMap,
     #[serde(default)]
@@ -124,6 +126,7 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             agy_context_windows: std::collections::BTreeMap::new(),
+            decision_api: Default::default(),
             providers: serde_json::from_str(r#"[{"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]},{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["claude-fable-5-1","claude-opus-5-5","claude-haiku-5-5","claude-sonnet-5-5"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
             tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
@@ -202,7 +205,16 @@ impl AppConfig {
             value["schema_version"]=serde_json::json!(19);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
         }
-        Ok(serde_json::from_value(value)?)
+        if version<20 {
+            let backup=path.with_file_name("config.json.bak-decision-v20");
+            if !backup.exists(){std::fs::write(&backup,&text)?;}
+            if value["decision_api"].is_null(){value["decision_api"]=serde_json::to_value(harness_providers::decision::DecisionConfig::default())?;}
+            value["schema_version"]=serde_json::json!(20);
+            std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
+        }
+        let config:Self=serde_json::from_value(value)?;
+        if !config.decision_api.valid(){return Err("invalid decision API configuration".into());}
+        Ok(config)
     }
 
     pub fn to_tier_bindings(&self) -> Vec<TierBindingInfo> {
@@ -223,6 +235,7 @@ impl AppConfig {
     /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
     pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
+        registry.configure_decision(self.decision_api.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
             context_windows: self.agy_context_windows.clone(),
             agent_owner: data,

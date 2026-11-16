@@ -8,8 +8,8 @@ use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Erro
 pub struct Catalog {
     specs:Mutex<BTreeMap<String,ProviderConfig>>,
     states:Mutex<BTreeMap<String,Value>>,
-    path:Mutex<Option<PathBuf>>,
-    save_lock:Mutex<()>,
+    pub(crate) path:Mutex<Option<PathBuf>>,
+    pub(crate) save_lock:Mutex<()>,
     auth_failures:Mutex<BTreeMap<String,Value>>,
 }
 impl ProviderRegistry {

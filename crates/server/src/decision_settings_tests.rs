@@ -1,0 +1,108 @@
+use super::*;
+use super::w11_review_tests::Fixture;
+use harness_providers::decision::{DecisionBackend,DecisionConfig,DecisionResult};
+use std::sync::{Arc,Mutex,atomic::{AtomicUsize,Ordering}};
+use std::time::Duration;
+pub(super) async fn mock(code:u16,delay:u64,probability:f64)->(String,Arc<AtomicUsize>,Arc<Mutex<Value>>,tokio::task::JoinHandle<()>) {
+    let count=Arc::new(AtomicUsize::new(0));let seen=Arc::new(Mutex::new(Value::Null));
+    let (c,s)=(count.clone(),seen.clone());
+    let router=axum::Router::new().route("/v1beta/decisions",axum::routing::post(move |headers:axum::http::HeaderMap,axum::Json(body):axum::Json<Value>|{
+        let (c,s)=(c.clone(),s.clone());async move {
+            assert_eq!(headers["x-goog-api-key"],"decision-fixture-not-a-secret");
+            c.fetch_add(1,Ordering::SeqCst);*s.lock().unwrap()=body.clone();
+            tokio::time::sleep(Duration::from_millis(delay)).await;
+            let mut answers=serde_json::Map::new();
+            for (id,q) in body["questions"].as_object().unwrap(){answers.insert(id.clone(),match q["type"].as_str().unwrap(){
+                "noul"=>json!({"type":"noul","noul":probability}),
+                "choice"=>json!({"type":"choice","choice":"med"}),
+                "score"=>json!({"type":"score","score":if id=="file_1"{0.0}else{2.0}}),_=>panic!("unexpected question")});}
+            (axum::http::StatusCode::from_u16(code).unwrap(),axum::Json(json!({"answers":answers})))
+        }
+    }));
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
+    let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});(endpoint,count,seen,task)
+}
+pub(super) fn config(endpoint:String)->DecisionConfig {
+    let name="HARNESS_DECISION_FIXTURE_KEY";std::env::set_var(name,"decision-fixture-not-a-secret");
+    DecisionConfig{endpoint,api_key_env:name.into(),prefetch_backend:"gemini".into(),timeout_ms:500,..Default::default()}
+}
+#[tokio::test]
+async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
+    let (url,hits,seen,task)=mock(200,0,0.9).await;let backend=DecisionBackend::default();backend.configure(config(url));
+    assert_eq!(backend.yes_no("read source.rs".into(),"Need source?".into()).await,DecisionResult::Available(0.9));
+    assert_eq!(backend.choice("task".into(),"Choose tier".into(),[("low".into(),"simple".into()),("med".into(),"complex".into())].into()).await,DecisionResult::Available("med".into()));
+    assert_eq!(backend.score("task".into(),[("f".into(),"Relevance".into())].into()).await,DecisionResult::Available([("f".into(),1.0)].into()));
+    let before=hits.load(Ordering::SeqCst);
+    let result=backend.decide_turn("sid".into(),"read source".into(),[("file_0".into(),"source.rs".into())].into(),[("anchor_0".into(),"ledger".into())].into()).await;
+    let DecisionResult::Available(result)=result else {panic!("expected available");};
+    assert_eq!(hits.load(Ordering::SeqCst)-before,1);assert_eq!(result.prefetch_probability,0.9);assert_eq!(result.file_scores["file_0"],1.0);assert!(result.tier.is_none());assert!(result.notes.is_none());
+    let body=seen.lock().unwrap().clone();assert_eq!(body["model"],"gemini-decision-1");assert_eq!(body["questions"].as_object().unwrap().len(),3);
+    task.abort();let _=task.await;
+}
+#[tokio::test]
+async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
+    let backend=DecisionBackend::default();backend.configure(DecisionConfig{api_key_env:"HARNESS_DECISION_MISSING_KEY_UNSET".into(),..Default::default()});
+    assert!(matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("未配置")));
+    for (code,delay,reason) in [(401,0,"401"),(403,0,"403"),(200,800,"超时")] {
+        let (url,hits,_,task)=mock(code,delay,0.9).await;backend.configure(config(url));
+        let audits=Arc::new(Mutex::new(Vec::new()));let sink=audits.clone();backend.set_audit_sink(Arc::new(move|a|sink.lock().unwrap().push(a)));
+        assert!(matches!(backend.yes_no("read file".into(),"need?".into()).await,DecisionResult::Unavailable(r) if r.contains(reason)));
+        assert_eq!(hits.load(Ordering::SeqCst),1);let audits=audits.lock().unwrap();assert_eq!(audits.iter().filter(|a|a.phase=="completed").count(),1);assert!(audits.last().unwrap().fallback);
+        assert!(!serde_json::to_string(&audits[0]).unwrap().contains("decision-fixture-not-a-secret"));
+        assert!(backend.public_state()["reason"].as_str().unwrap().contains(reason));drop(audits);
+        task.abort();let _=task.await;
+    }
+}
+#[tokio::test]
+async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext() {
+    let f=Fixture::new();let path=f._dir.path().join("config.json");std::fs::write(&path,r#"{"schema_version":20,"custom":"keep"}"#).unwrap();
+    f.service.registry.configure_catalog(path.clone(),vec![]);
+    let mut guest=f.admin.clone();guest.scopes=vec![harness_types::DeviceScope::Read];
+    assert!(f.service.registry.decision_set(&guest,json!({"config":{"prefetch_backend":"gemini"}})).is_err());
+    let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"gemini","api_key_env":"HARNESS_DECISION_MISSING_KEY_UNSET","prefetch_threshold":0.7}})).unwrap();
+    assert_eq!(state["configured"],false);assert!(state["reason"].as_str().unwrap().contains("未配置"));
+    let saved:Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();assert_eq!(saved["custom"],"keep");assert_eq!(saved["decision_api"]["prefetch_threshold"],0.7);assert!(path.with_extension("json.bak-decision-settings").exists());
+    let restart=DecisionBackend::default();restart.configure(serde_json::from_value(saved["decision_api"].clone()).unwrap());assert_eq!(restart.public_state()["prefetch_backend"],"gemini");
+    #[cfg(windows)] {
+        let plaintext="local-fixture-key-for-encryption-test";
+        let state=f.service.registry.decision_set(&f.admin,json!({"config":{},"api_key":plaintext})).unwrap();
+        assert_eq!(state["configured"],true);assert!(!state.to_string().contains(plaintext));assert!(!std::fs::read_to_string(&path).unwrap().contains(plaintext));
+    }
+    let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"low"}})).unwrap();assert_eq!(state["prefetch_backend"],"low");
+}
+
+#[tokio::test]
+async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
+    use harness_providers::decision::next_pacific_midnight_ms;
+    for kind in ["PerDay","PerMinute","all"] {
+        let f=Fixture::new();let count=Arc::new(AtomicUsize::new(0));let captured=Arc::new(Mutex::new(Vec::<Value>::new()));
+        let (c,bodies)=(count.clone(),captured.clone());
+        let router=axum::Router::new().route("/v1beta/decisions",axum::routing::post(move|headers:axum::http::HeaderMap,axum::Json(body):axum::Json<Value>|{
+            let (c,bodies)=(c.clone(),bodies.clone());async move {
+                c.fetch_add(1,Ordering::SeqCst);bodies.lock().unwrap().push(body);
+                let first=headers["x-goog-api-key"]=="fixture-rotation-first-1111";
+                if first || kind=="all" {
+                    let quota=if kind=="PerMinute"{"GenerateRequestsPerMinute"}else{"GenerateRequestsPerDay"};
+                    (axum::http::StatusCode::TOO_MANY_REQUESTS,axum::Json(json!({"error":{"status":"RESOURCE_EXHAUSTED","details":[{"@type":"type.googleapis.com/google.rpc.QuotaFailure","violations":[{"quotaId":quota}]},{"@type":"type.googleapis.com/google.rpc.RetryInfo","retryDelay":"120s"}]}})))
+                } else {(axum::http::StatusCode::OK,axum::Json(json!({"answers":{"q":{"type":"noul","noul":0.8}}})))}
+            }
+        }));
+        let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
+        let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});
+        let prefix=format!("HARNESS_ROTATION_{kind}");std::env::set_var(&prefix,"fixture-rotation-first-1111");std::env::set_var(format!("{prefix}_2"),"fixture-rotation-second-2222");
+        let cfg=DecisionConfig{api_key_env:prefix,endpoint,..Default::default()};f.service.registry.configure_decision(cfg.clone());
+        let result=f.service.registry.decision.yes_no("read file".into(),"need?".into()).await;
+        if kind=="all"{assert!(matches!(result,DecisionResult::Unavailable(r) if r.contains("所有 key")));}else{assert_eq!(result,DecisionResult::Available(0.8));}
+        assert_eq!(count.load(Ordering::SeqCst),2);let bodies=captured.lock().unwrap();assert_eq!(bodies[0],bodies[1],"rotation must retry the identical batch");drop(bodies);
+        let state=f.service.registry.decision_get();let keys=state["keys"].as_array().unwrap();assert_eq!(keys.len(),2);assert_eq!(keys[0]["suffix"],"1111");
+        if kind=="PerMinute"{assert_eq!(keys[0]["status"],"冷却中");assert!(keys[0]["cooldown_until_ms"].as_i64().unwrap()>crate::auth::now_ms()+110000);}else{assert_eq!(keys[0]["status"],"今日已用完");assert_eq!(keys[0]["exhausted_until_ms"],next_pacific_midnight_ms(crate::auth::now_ms()));}
+        let raw=f.service.store.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key='decision_key_state'",[],|r|r.get::<_,String>(0))?)).unwrap();
+        assert!(!raw.contains("fixture-rotation"));
+        let restarted=ProviderRegistry::new(f.service.dispatcher.clone());restarted.configure_decision(cfg);restarted.set_store(f.service.store.clone());
+        assert_eq!(restarted.decision_get()["keys"],state["keys"]);
+        let events=f.events("global","decision.completed");assert!(events.iter().any(|e|e["key_index"]==2 && e["rotated"]==true));assert!(!serde_json::to_string(&events).unwrap().contains("fixture-rotation"));
+        if kind=="all"{let again=restarted.decision.yes_no("read".into(),"need?".into()).await;assert!(matches!(again,DecisionResult::Unavailable(_)));assert_eq!(count.load(Ordering::SeqCst),2);}
+        task.abort();let _=task.await;
+    }
+}
+
