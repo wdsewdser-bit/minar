@@ -18,6 +18,7 @@ import {
   createInitialState,
   missingSessionIds,
   reduceState,
+  directorySessionIds,
   sessionDirectoryId,
 } from "../src/stateCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
@@ -1001,4 +1002,17 @@ test("24. session directory events and reconnect reconciliation yield the missin
   assert.equal(sessionDirectoryId(globalOther), null);
   assert.deepEqual(missingSessionIds(["s-a", "s-b", "s-b", "global", ""], (id) => id === "s-a"), ["s-b"]);
   assert.deepEqual(missingSessionIds([], () => false), []);
+});
+
+test("25. directory events captured inside a baseline timeline still trigger discovery", () => {
+  // 列举后、baseline 切点前电脑新建会话 B：global session.listed(B) 落进 baseline / B created between list and cut.
+  const listed = makeEvent("20", "1", "session.listed", { session_id: "s-b", title: "desk" });
+  listed.stream_id = "global";
+  const dup = makeEvent("21", "2", "session.created", { session_id: "s-b" });
+  const tracked = makeEvent("22", "3", "session.listed", { session_id: "s-a" });
+  tracked.stream_id = "global";
+  const plain = makeEvent("23", "4", "message.started", { message_id: "m" });
+  plain.stream_id = "s-c";
+  const ids = directorySessionIds([listed, dup, tracked, plain], (id) => id === "s-a");
+  assert.deepEqual(ids, ["s-b"]);
 });

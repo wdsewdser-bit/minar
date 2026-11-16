@@ -24,6 +24,7 @@ import {
   createAppStore,
   isMethodUnsupported,
   missingSessionIds,
+  directorySessionIds,
   sessionDirectoryId,
 } from "./state.tsx";
 import type {
@@ -94,6 +95,11 @@ export function App() {
       switch (note.type) {
         case "baseline.commit":
           dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
+          {
+            // 切点前发布的目录事件只在 baseline 里出现一次 / Directory events before the cut appear only here.
+            const found = directorySessionIds(note.baseline.timeline, (id) => client.isSessionTracked(id));
+            if (found.length > 0) void safeRpc(() => client.addSessions(found));
+          }
           break;
         case "event": {
           dispatch({ type: "event.received", event: note.event });

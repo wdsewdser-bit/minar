@@ -74,6 +74,25 @@ export function sessionDirectoryId(event: DurableEvent): string | null {
   return event.stream_id && event.stream_id !== "global" ? event.stream_id : null;
 }
 
+/**
+ * 从一批事件里取出目录事件（session.listed / session.created）带出的、尚未订阅的会话 id，去重并保持顺序。
+ * baseline 的 timeline 也要走这里：目录事件若落在 baseline 切点之前，游标会越过它，不会在 tail 中再出现。
+ * Untracked session ids announced by directory events in a batch (deduped, in order). Baseline timelines must go
+ * through this too: a directory event captured by the baseline is skipped by the cursor and never re-sent in the tail.
+ */
+export function directorySessionIds(
+  events: DurableEvent[],
+  isTracked: (id: string) => boolean,
+): string[] {
+  const out: string[] = [];
+  for (const ev of events) {
+    if (ev.type !== "session.listed" && ev.type !== "session.created") continue;
+    const id = sessionDirectoryId(ev);
+    if (id && !isTracked(id) && !out.includes(id)) out.push(id);
+  }
+  return out;
+}
+
 /** session.list 里还没订阅的会话 id，保持服务端顺序 / Listed session ids that are not tracked yet, in server order. */
 export function missingSessionIds(
   listed: string[],
