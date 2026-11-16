@@ -8,16 +8,23 @@ pub fn local_url(port: u16, token: &str) -> io::Result<String> {
     }
     Ok(format!("http://127.0.0.1:{port}/#local={token}"))
 }
+/// 构造打开命令：程序与参数分开传，URL 是单个字面参数，不经过 shell。
+/// Windows 用 rundll32 url.dll,FileProtocolHandler 交给默认浏览器（explorer.exe 会把带片段的 URL 当路径打开文件管理器）。
+/// Builds the launcher: program and args separate, URL is one literal argument, no shell.
+/// On Windows, rundll32 url.dll,FileProtocolHandler hands http URLs (fragment included) to the default browser;
+/// explorer.exe opened File Explorer instead for URLs with a fragment.
+pub fn launcher(url: &str) -> (&'static str, Vec<String>) {
+    #[cfg(windows)]
+    return ("rundll32.exe", vec!["url.dll,FileProtocolHandler".to_owned(), url.to_owned()]);
+    #[cfg(target_os = "macos")]
+    return ("open", vec![url.to_owned()]);
+    #[cfg(not(any(windows, target_os = "macos")))]
+    return ("xdg-open", vec![url.to_owned()]);
+}
 pub fn open_local(port: u16, token: &str) -> io::Result<()> {
     let url = local_url(port, token)?;
-    // explorer 直接接收参数，不经过 cmd 解释 / Explorer receives a literal argument; no cmd interpolation.
-    #[cfg(windows)]
-    let mut command = Command::new("explorer.exe");
-    #[cfg(target_os = "macos")]
-    let mut command = Command::new("open");
-    #[cfg(not(any(windows, target_os = "macos")))]
-    let mut command = Command::new("xdg-open");
-    command.arg(url).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    let (program, args) = launcher(&url);
+    Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     Ok(())
 }
 #[cfg(test)]
@@ -31,5 +38,13 @@ mod tests {
             assert!(local_url(8787, &bad).is_err());
         }
         assert!(local_url(0, &token).is_err());
+    }
+    #[cfg(windows)]
+    #[test]
+    fn windows_launcher_uses_default_browser_handler_not_explorer() {
+        let url = local_url(8787, &"b".repeat(64)).unwrap();
+        let (program, args) = launcher(&url);
+        assert_eq!(program, "rundll32.exe");
+        assert_eq!(args, vec!["url.dll,FileProtocolHandler".to_owned(), url]);
     }
 }
