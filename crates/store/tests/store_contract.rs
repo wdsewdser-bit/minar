@@ -116,10 +116,11 @@ fn migration_idempotent_and_checksum_tamper_rejected() {
     let tmp2 = TempDir::new().expect("tempdir 2");
     let mut conn2 = Connection::open(tmp2.path().join("m2.sqlite")).expect("open m2");
     apply_migrations_with(&mut conn2, MIGRATIONS).expect("apply v1");
-    let altered = [Migration {
+    let mut altered = MIGRATIONS.to_vec();
+    altered[0] = Migration {
         version: 1,
         sql: "CREATE TABLE dummy(id TEXT PRIMARY KEY);",
-    }];
+    };
     let err2 = apply_migrations_with(&mut conn2, &altered).expect_err("altered sql must fail");
     assert!(matches!(
         err2,

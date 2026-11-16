@@ -1048,6 +1048,10 @@ impl PermissionManager {
         action: &str,
         resources: Value,
     ) -> Result<(String, oneshot::Receiver<PermissionDecisionKind>, tokio::time::Instant)> {
+        self.request_permission_details(session_id,call_id,action,resources,Value::Null)
+    }
+
+    pub fn request_permission_details(&self,session_id:&str,call_id:&str,action:&str,resources:Value,preview:Value)->Result<(String,oneshot::Receiver<PermissionDecisionKind>,tokio::time::Instant)>{
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = auth::now_ms();
@@ -1059,6 +1063,7 @@ impl PermissionManager {
             "call_id": call_id,
             "action": action,
             "resources": resources,
+            "preview": preview,
             "rule_matches": [],
             "expires_at_ms": expires_at_ms,
         });
@@ -1384,7 +1389,7 @@ impl RunCodeHost for SessionRunCodeHost {
                     .unwrap_or_else(|| json!([]));
                 let (perm_id, rx, deadline) = self
                     .permissions
-                    .request_permission(&self.session_id, &self.call_id, tool, resources)
+                    .request_permission_details(&self.session_id, &self.call_id, tool, resources,tool_permission_preview(&args))
                     .map_err(|_| {
                         ToolsError::PermissionDenied(
                             "PERMISSION_DENIED: failed to open permission request".to_owned(),
@@ -1459,6 +1464,11 @@ impl RunCodeHost for SessionRunCodeHost {
         }
         Ok(val)
     }
+}
+
+/// 有界批准预览，不要求用户盲批 / Bounded permission preview prevents blind approval.
+fn tool_permission_preview(input:&Value)->Value{
+    json!(input.get("content").or_else(||input.get("new_string")).or_else(||input.get("cmd")).or_else(||input.get("command")).and_then(Value::as_str).unwrap_or("").chars().take(600).collect::<String>())
 }
 
 /// 只采集已定义的修订/锚点拒绝与真实 Bash 非零退出，不把权限拒绝计作滑坡。/ Track defined revision/anchor rejections and real nonzero exits, never permission denial.
@@ -1957,7 +1967,7 @@ impl ToolRunner for SessionToolRunner {
                     .map(|v| json!([v]))
                     .unwrap_or_else(|| json!([]));
                 let Ok((perm_id, rx, deadline)) =
-                    permissions.request_permission(&session_id, call_id.as_str(), &name, resources)
+                    permissions.request_permission_details(&session_id, call_id.as_str(), &name, resources,tool_permission_preview(&input))
                 else {
                     return ToolExecResult {
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
@@ -2117,7 +2127,7 @@ impl ToolRunner for SessionToolRunner {
                         .rejection_code()
                         .map(|c| format!("{}: ", c.code_name()))
                         .unwrap_or_default();
-                    let msg = format!("{code_prefix}{err}");
+                    let msg = if matches!(err,ToolsError::Store(_)){eprintln!("tool storage diagnostic: {err:?}");"文件操作未完成：本地存储暂时出错，请重试；若仍失败请保留会话并查看服务诊断 / File operation incomplete: retry, or retain the session and inspect server diagnostics".to_owned()}else{format!("{code_prefix}{err}")};
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -3535,6 +3545,7 @@ impl RuntimeService {
             "device_id": dev_tx,
         }))?;
         let body_hash = content_ref.blake3.clone();
+        let accepted_message_id=harness_types::MessageId::new(&user_msg_id);
         let u_summary: String = user_text.chars().take(160).collect();
         let cmd_clone = cmd.clone();
 
@@ -3673,6 +3684,7 @@ impl RuntimeService {
                     }
                 }
                 let mut req = TurnRequest::new(user_text);
+                req.accepted_message_id=Some(accepted_message_id);
                 if let Some(sel) = override_sel {
                     req = req.with_override(sel);
                 }

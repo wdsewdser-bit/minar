@@ -128,6 +128,7 @@ export interface PendingPermission {
   call_id: string;
   action: string;
   resources: string[];
+  preview?: string;
   expires_at_ms: number;
 }
 
@@ -167,6 +168,7 @@ export interface QuotaBucketStatus {
 }
 
 export interface SessionView {
+  lastActivityAtMs?: number;
   session_id: string;
   title: string;
   baseline_tier: Tier;

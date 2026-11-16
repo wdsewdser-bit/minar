@@ -13,6 +13,9 @@ pub struct Migration {
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     sql: include_str!("../migrations/0001_init.sql"),
+}, Migration {
+    version: 2,
+    sql: include_str!("../migrations/0002_canonical_user_messages.sql"),
 }];
 
 pub fn sql_checksum(sql: &str) -> String {

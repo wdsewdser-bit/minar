@@ -1,0 +1,56 @@
+use harness_store::{apply_migrations, Store, StoreConfig};
+use harness_store::message_cleanup::cleanup_duplicate_user_messages;
+use rusqlite::Connection;
+use serde_json::json;
+
+fn seed(conn: &Connection, id: &str, seq: i64, role: &str, kind: &str, text: &str) {
+    let bytes = if kind=="input.enqueued" { text.as_bytes().to_vec() } else {
+        serde_json::to_vec(&json!({"id":id,"seq":seq,"role":role,"blocks":[{"type":"text","text":text}],"extracted_notes":[],"skeletal_summary":"","source":{"kind":"core_synthetic"},"is_pinned":false,"complete":true,"native_items":[]})).unwrap()
+    };
+    let hash = format!("blob-{id}");
+    conn.execute("INSERT INTO blob(hash,rev_short,byte_len,media_type,storage,inline_data,created_at_ms) VALUES (?1,?1,?2,'application/json','inline',?3,0)", (&hash,bytes.len() as i64,&bytes)).unwrap();
+    let event = format!("ev-{id}");
+    conn.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'s',?2,?3,1,0,?4)", (&event,seq,kind,json!({"message_id":id}).to_string())).unwrap();
+    conn.execute("INSERT INTO message(id,session_id,role,finalized_seq,body_hash,skeletal_summary,complete,source_event_id) VALUES (?1,'s',?2,?3,?4,'',1,?5)", (id,role,seq,&hash,&event)).unwrap();
+}
+
+#[test]
+fn r2_cleanup_only_adjacent_accepted_finalized_copies_and_is_idempotent() {
+    let dir=tempfile::tempdir().unwrap();
+    let mut c=Connection::open(dir.path().join("database.sqlite")).unwrap();
+    apply_migrations(&mut c).unwrap();
+    c.execute("INSERT INTO workspace VALUES ('w','w','w',0)",[]).unwrap();
+    c.execute("INSERT INTO stream VALUES ('s','session',10)",[]).unwrap();
+    c.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES ('s','w','test','p','m','{}','{}','{}','idle',0,0)",[]).unwrap();
+    seed(&c,"accepted",1,"user","input.enqueued","say hi");
+    seed(&c,"copy",2,"user","message.finalized","say hi");
+    seed(&c,"assistant",3,"assistant","message.finalized","hi");
+    // Legitimate repeated sends and nonmatching content must survive.
+    seed(&c,"send-again",4,"user","input.enqueued","say hi");
+    seed(&c,"send-again-2",5,"user","input.enqueued","say hi");
+    seed(&c,"different",6,"user","message.finalized","different");
+    assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),1);
+    assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),5);
+    assert_eq!(c.query_row("SELECT canonical_id FROM message_alias WHERE duplicate_id='copy'",[],|r|r.get::<_,String>(0)).unwrap(),"accepted");
+    let backup=Connection::open(dir.path().join("before-w16d-r2-message-cleanup.sqlite")).unwrap();
+    assert_eq!(backup.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),6);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    drop(c);
+    let store=Store::open(StoreConfig::new(dir.path())).unwrap();
+    assert_eq!(store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM message_alias",[],|r|r.get::<_,i64>(0))?)).unwrap(),1);
+}
+
+#[test]
+fn r2_cleanup_evidence_copy_twice() {
+    let Ok(root)=std::env::var("HARNESS_CLEANUP_EVIDENCE_COPY") else {return;};
+    assert!(root.replace('\\',"/").starts_with("D:/harness-tmp/w16d-r2-cleanup-"),"only explicit evidence copies may be repaired");
+    let root=std::path::Path::new(&root);
+    let mut c=Connection::open(root.join("database.sqlite")).unwrap();
+    apply_migrations(&mut c).unwrap();
+    let first=cleanup_duplicate_user_messages(&mut c,root).unwrap();
+    let second=cleanup_duplicate_user_messages(&mut c,root).unwrap();
+    assert_eq!(second,0);
+    assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
+    println!("cleanup first={first}, second={second}");
+}

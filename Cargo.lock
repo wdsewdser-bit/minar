@@ -552,6 +552,7 @@ name = "harness-tools"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "getrandom 0.2.17",
  "harness-store",
  "harness-types",
  "ignore",

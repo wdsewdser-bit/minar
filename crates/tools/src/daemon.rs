@@ -561,13 +561,13 @@ impl DaemonManagerShared {
         let device_id = match ctx.device_id.clone().or_else(|| crate::journal::input_device(store,ctx.session_id.as_str())) {
             Some(id) => id,
             None => {
-                let fallback = DeviceId::new(format!("tools-daemon-dev-{seq}"));
+                let fallback = DeviceId::new(crate::journal::persistent_id(&format!("tools-daemon-dev-{seq}"), seq));
                 if store
                     .register_device(
                         fallback.clone(),
                         "harness-tools",
                         "native",
-                        format!("tools-daemon-tok-{seq}"),
+                        crate::journal::persistent_id(&format!("tools-daemon-tok-{seq}"), seq),
                         &[DeviceScope::Exec],
                         now_ms,
                     )
@@ -602,20 +602,20 @@ impl DaemonManagerShared {
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(format!(
+                command_id: CommandId::new(crate::journal::persistent_id(&format!(
                     "cmd-daemon-{}-{seq}",
                     status.daemon_id.as_str()
-                )),
+                ),seq)),
                 method: "daemon.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(format!(
+                event_id: EventId::new(crate::journal::persistent_id(&format!(
                     "ev-daemon-{}-{seq}",
                     status.daemon_id.as_str()
-                )),
+                ),seq)),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "daemon.changed".to_owned(),
                 event_version: 1,

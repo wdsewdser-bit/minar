@@ -234,6 +234,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
   let next: SessionView = {
     ...session,
     events: insertSortedEvent(session.events, evt),
+    lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
     seenGseqs: { ...session.seenGseqs, [evt.gseq]: true },
     seenEventIds: { ...session.seenEventIds, [evt.event_id]: true },
     lastSeq:
@@ -263,7 +264,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
         thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
-        active_tier: (patch.active_tier as Tier) ?? next.active_tier,
+        active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
       break;
     }
@@ -276,6 +277,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       break;
     }
     case "input.enqueued": {
+      if(/^会话 \/ Session \d+$|^Session \d+$/.test(next.title) && !next.messages.some(m=>m.role==="user")){next={...next,title:String(d.text??"").trim().slice(0,36)||next.title};}
       const id=String(d.message_id ?? d.input_id ?? "");
       next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true})};
       break;
@@ -369,6 +371,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
               call_id: String(d.call_id ?? ""),
               action: String(d.action ?? "tool"),
               resources: Array.isArray(d.resources) ? (d.resources as string[]) : [],
+              preview: typeof d.preview==="string"?d.preview:undefined,
               expires_at_ms: Number(d.expires_at_ms ?? 0),
             },
           ],
@@ -537,9 +540,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
       const sessionIds = Object.keys(nextSessions);
       const activeSessionId =
-        state.activeSessionId && nextSessions[state.activeSessionId]
-          ? state.activeSessionId
-          : sessionIds[0] ?? state.activeSessionId;
+        state.activeSessionId ?? sessionIds[0] ?? null;
 
       return {
         ...state,
@@ -693,6 +694,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       return {
         ...state,
         activeSessionId: action.sessionId,
+        sessions:{...state.sessions,[action.sessionId]:state.sessions[action.sessionId]??createEmptySession(action.sessionId)},
       };
     }
 

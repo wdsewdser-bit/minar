@@ -249,7 +249,7 @@ impl JobRegistry {
     /// 注册一个新作业并分配唯一 JobId / Register a new running job and allocate a unique JobId.
     pub fn register_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
-        let job_id = JobId::new(format!("job-{}-{seq}", kind.as_str()));
+        let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}",kind.as_str()),seq));
         let now_ms = now_unix_ms();
         let record = JobRecord {
             job_id: job_id.clone(),
@@ -374,13 +374,13 @@ impl JobRegistry {
         let device_id = match ctx.device_id.clone().or_else(|| crate::journal::input_device(store,ctx.session_id.as_str())) {
             Some(id) => id,
             None => {
-                let fallback = DeviceId::new(format!("tools-job-dev-{seq}"));
+                let fallback = DeviceId::new(crate::journal::persistent_id(&format!("tools-job-dev-{seq}"), seq));
                 if store
                     .register_device(
                         fallback.clone(),
                         "harness-tools",
                         "native",
-                        format!("tools-job-tok-{seq}"),
+                        crate::journal::persistent_id(&format!("tools-job-tok-{seq}"), seq),
                         &[DeviceScope::Exec],
                         now_ms,
                     )
@@ -420,14 +420,14 @@ impl JobRegistry {
         let _ = store.append_event_idempotent(
             IdempotentCommand {
                 device_id,
-                command_id: CommandId::new(format!("cmd-job-{}-{seq}", record.job_id.as_str())),
+                command_id: CommandId::new(crate::journal::persistent_id(&format!("cmd-job-{}-{seq}", record.job_id.as_str()),seq)),
                 method: "job.changed".to_owned(),
                 params_hash,
                 expected_seq: None,
                 created_at_ms: now_ms,
             },
             AppendEventRequest {
-                event_id: EventId::new(format!("ev-job-{}-{seq}", record.job_id.as_str())),
+                event_id: EventId::new(crate::journal::persistent_id(&format!("ev-job-{}-{seq}", record.job_id.as_str()),seq)),
                 stream_id: StreamId::new(ctx.session_id.as_str()),
                 event_type: "job.changed".to_owned(),
                 event_version: 1,

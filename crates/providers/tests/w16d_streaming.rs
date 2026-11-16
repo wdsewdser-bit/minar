@@ -17,3 +17,24 @@ fn partial_text_arrives_before_completion_without_duplicate_final_text(){
  let next=parser.feed_value(&json!({"type":"event","event":"stream_message","data":{"type":"assistant","uuid":"next","message":{"content":[{"type":"text","text":"new message"}]}}}));
  assert!(next.iter().any(|e|matches!(e,Ok(BackendEvent::Model(ModelEvent::TextDelta{text})) if text=="new message")));
 }
+#[test]
+fn r2_compacted_snapshot_indices_and_replayed_native_message_do_not_duplicate_text(){
+ let mut p=ClaudeStreamParser::new();let mut text=String::new();
+ let frames=vec![
+ json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"native-1"}}}),
+ json!({"type":"stream_event","event":{"type":"content_block_delta","index":1,"delta":{"text":"hello"}}}),
+ json!({"type":"assistant","uuid":"snapshot-1","message":{"id":"native-1","content":[{"type":"text","text":"hello"}]}}),
+ json!({"type":"assistant","uuid":"snapshot-replay","message":{"id":"native-1","content":[{"type":"text","text":"hello"}]}}),
+ json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"native-2"}}}),
+ json!({"type":"assistant","uuid":"snapshot-2","message":{"id":"native-2","content":[{"type":"text","text":"hello"}]}})];
+ for f in frames{for e in p.feed_value(&f){if let Ok(BackendEvent::Model(ModelEvent::TextDelta{text:chunk}))=e{text.push_str(&chunk);}}}
+ assert_eq!(text,"hellohello","deduplicate snapshots, not legitimate repeated text in different messages");
+}
+#[test]
+fn r2_growing_and_delayed_snapshots_do_not_repeat_already_emitted_prefix(){
+ let mut parser=ClaudeStreamParser::new();let mut text=String::new();
+ for f in [json!({"type":"assistant","message":{"id":"one","content":[{"type":"text","text":"hello"}]}}),json!({"type":"assistant","message":{"id":"one","content":[{"type":"text","text":"hello world"}]}}),json!({"type":"stream_event","event":{"type":"message_start","message":{"id":"two"}}}),json!({"type":"assistant","message":{"id":"one","content":[{"type":"text","text":"hello world"}]}})]{
+ for item in parser.feed_value(&f){if let Ok(BackendEvent::Model(ModelEvent::TextDelta{text:chunk}))=item{text.push_str(&chunk);}}
+ }
+ assert_eq!(text,"hello world");
+}

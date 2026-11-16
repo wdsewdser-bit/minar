@@ -728,7 +728,7 @@ export async function pairConsume(
       throw new Error("主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone");
     }
     // 不回显服务器正文中的任何令牌 / Never echo arbitrary response bodies or tokens.
-    throw new Error(local ? "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key" : `配对失败 / Pair failed (${res.status})`);
+    throw new Error(local ? "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key" : res.status===401 ? "配对码无效、已使用或已过期，请在已登录电脑重新生成配对码后重试 / Pair code invalid, used or expired; generate a fresh code on the paired desktop" : `配对失败，请检查网络或服务地址后重试 / Pair failed; check connectivity and server address (${res.status})`);
   }
   return await res.json();
 }

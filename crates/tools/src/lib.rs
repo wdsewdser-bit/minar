@@ -68,7 +68,7 @@ pub enum ToolsError {
     #[error("{0}")]
     Rejection(#[from] RejectionError),
     /// 来自 harness-store 的存储层错误 / Persistence error from harness-store.
-    #[error("store error: {0}")]
+    #[error("文件操作未完成：本地存储暂时出错，请保留会话并重试；仍失败时查看服务诊断 / File operation incomplete: local storage failed; retain the session and retry, or inspect server diagnostics")]
     Store(#[from] StoreError),
     /// 本地文件系统 I/O 错误 / Local filesystem I/O error.
     #[error("io error: {0}")]

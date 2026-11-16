@@ -17,10 +17,8 @@ import {
 import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? (
-  process.platform === "win32"
-    ? "D:/harness-target/debug/harness.exe"
-    : "D:/harness-target/debug/harness");
+// 使用当前任务的构建目录，不误测正在使用的旧程序 / Respect the task build directory instead of testing a stale executable.
+const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? path.join(process.env.CARGO_TARGET_DIR ?? "D:/harness-target", "debug", process.platform === "win32" ? "harness.exe" : "harness");
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -354,6 +352,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
   const origin = `http://127.0.0.1:${port}`;
 
   const configJson = {
+    schema_version: 17,
     providers: [
       {
         id: "mock-openai",
@@ -701,6 +700,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   });
 
   const configJson = {
+    schema_version: 17,
     providers: [
       {
         id: "mock-openai",
@@ -929,6 +929,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   });
 
   const configJson = {
+    schema_version: 17,
     providers: [
       {
         id: "mock-openai",

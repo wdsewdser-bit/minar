@@ -8,11 +8,11 @@ use harness_types::WireRequest;
 use std::collections::VecDeque;
 
 #[derive(Default)]
-struct Model {
+pub(super) struct Model {
     requests: Mutex<Vec<PreparedRequest>>,
-    scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
+    pub(super) scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
     failure: Mutex<Option<ProviderError>>,
-    pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    pub(super) pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
     caps: Mutex<Option<RequestCapabilities>>,
 }
 impl RequestProvider for Model {
@@ -55,7 +55,7 @@ impl RequestProvider for Model {
 pub(super) struct Fixture {
     pub(super) _dir: tempfile::TempDir,
     pub(super) service: Arc<RuntimeService>,
-    model: Arc<Model>,
+    pub(super) model: Arc<Model>,
     pub(super) admin: Device,
 }
 impl Fixture {
@@ -110,7 +110,7 @@ impl Fixture {
             .unwrap()
             .to_owned()
     }
-    fn restart(&self) -> Arc<RuntimeService> {
+    pub(super) fn restart(&self) -> Arc<RuntimeService> {
         Arc::new(
             RuntimeService::new(
                 self.service.store.clone(),

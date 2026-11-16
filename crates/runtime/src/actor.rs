@@ -376,6 +376,9 @@ impl SessionActorConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub user_input: String,
+    /// 服务端已接受的用户消息 ID，定稿必须沿用 / Reuse the server-accepted user message ID at finalization.
+    #[serde(default)]
+    pub accepted_message_id: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_selector: Option<ModelSelector>,
     pub explicit_squash_requested: bool,
@@ -393,6 +396,7 @@ impl TurnRequest {
     pub fn new(user_input: impl Into<String>) -> Self {
         Self {
             user_input: user_input.into(),
+            accepted_message_id: None,
             override_selector: None,
             explicit_squash_requested: false,
             has_tx_start_checkpoint: true,
@@ -1239,6 +1243,7 @@ where
                 },
                 Some(mut turn) => {
                     tokio::select! {
+                        biased;
                         maybe_cmd = rx.recv() => {
                             self.active_turn = Some(turn);
                             match maybe_cmd {
@@ -1680,7 +1685,7 @@ where
             Vec::new()
         };
 
-        let user_msg = self.make_message(
+        let user_msg = self.make_message_with_id(
             Role::User,
             vec![Block::Text {
                 text: queued.request.user_input.clone(),
@@ -1688,8 +1693,8 @@ where
             Provenance::User {
                 device_id: DeviceId("local-device".to_string()),
             },
+            queued.request.accepted_message_id.clone(),
         );
-
         let cancel = CancellationToken::new();
         let explicit_squash = queued.request.explicit_squash_requested;
         let mut turn = ActiveTurn {
@@ -3424,10 +3429,14 @@ where
     }
 
     fn make_message(&mut self, role: Role, blocks: Vec<Block>, source: Provenance) -> Message {
+        self.make_message_with_id(role, blocks, source, None)
+    }
+
+    fn make_message_with_id(&mut self, role: Role, blocks: Vec<Block>, source: Provenance, accepted_id: Option<MessageId>) -> Message {
         let seq = self.next_msg_seq;
         self.next_msg_seq += 1;
         Message {
-            id: MessageId(next_uid("msg")),
+            id: accepted_id.unwrap_or_else(|| MessageId(next_uid("msg"))),
             seq,
             role,
             blocks,
@@ -3527,6 +3536,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     }
 
     let mut stream = tokio::select! {
+        biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
         res = backend.run_step(req, cancel.clone()) => res?,
     };
@@ -3538,6 +3548,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
 
     loop {
         let next_item = tokio::select! {
+            biased;
             _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
             item = poll_fn(|cx| stream.as_mut().poll_next(cx)) => item,
         };

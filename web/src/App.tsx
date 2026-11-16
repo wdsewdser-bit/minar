@@ -1,6 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Devices } from "./Devices.tsx";
 import { Settings } from "./Settings.tsx";
+import { AuthGeneration, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { explainError, type ProviderStatus } from "./providerCore.ts";
@@ -63,6 +64,10 @@ export function App() {
   const [pairCode, setPairCode] = createSignal("");
   const [pairError, setPairError] = createSignal("");
   const [pairBusy, setPairBusy] = createSignal(false);
+  const authGeneration=new AuthGeneration();
+  const [actionFeedback,setActionFeedback]=createSignal("");
+  const [stopping,setStopping]=createSignal(false);
+  const [updatingSession,setUpdatingSession]=createSignal(false);
   const ready = () => !!authSession() && state().connection.status === "connected";
   const [composerText, setComposerText] = createSignal("");
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
@@ -192,7 +197,7 @@ export function App() {
       }
       dispatch({
         type: "notice.push",
-        message: err instanceof Error ? err.message : String(err),
+        message: err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err),
       });
       return { ok: false };
     }
@@ -280,7 +285,9 @@ export function App() {
     });
 
     const restoreCookie = async (): Promise<boolean> => {
+      const version=authGeneration.current();
       const session = await fetchAuthSession();
+      if(!authGeneration.isCurrent(version))return !!authSession();
       setAuthSession(session);
       if (session && !client.isConnected) await connectAndBootstrap();
       return !!session;
@@ -291,8 +298,9 @@ export function App() {
     });
     const refreshAuth = async () => {
       try {
-        const hadSession = !!authSession();
+        const hadSession = !!authSession();const version=authGeneration.current();
         const session = await fetchAuthSession();
+        if(!authGeneration.isCurrent(version))return;
         setAuthSession(session);
         if (!session) client.disconnect();
         else if (!hadSession) await connectAndBootstrap();
@@ -347,11 +355,13 @@ export function App() {
 
   /** 消费一次性凭据；片段入口已在调用前清除秘密。/ Consume one-shot credentials; fragment ingress clears secrets before calling. */
   const pairWith = async (raw: string, local = false): Promise<boolean> => {
-    setPairBusy(true);
+    if(pairBusy())return false;
+    const version=authGeneration.begin();
+    setPairBusy(true);setActionFeedback("正在配对并连接 / Pairing and connecting…");
     setPairError("");
     const normalized = normalizePairCode(raw);
     const codeOrKey = normalized ?? raw.trim();
-    if (!codeOrKey) { setPairBusy(false); return false; }
+    if (!codeOrKey) {setPairError("请输入配对码 / Enter a pairing code");setPairBusy(false);return false;}
     try {
       const label = isLanEntry(window.location.hostname) ? "phone" : "web-client";
       await pairConsume(codeOrKey, label, "", local);
@@ -361,14 +371,17 @@ export function App() {
       if (window.location.hash.startsWith("#p=")) {
         window.history.replaceState(null, "", window.location.pathname);
       }
-      const session = await fetchAuthSession();
+      const session = requireCookie(await fetchAuthSession());
+      if(!authGeneration.isCurrent(version))return false;
+      authGeneration.begin(); // 登录提交也推进代际，淘汰配对期间的旧探测 / Committing login invalidates probes started during pairing.
       setAuthSession(session);
-      if (session) {
-        await connectAndBootstrap();
-      }
+      await connectAndBootstrap();
+      if(!client.isConnected)throw new Error("已配对，但连接未就绪，请检查连接提示后重试 / Paired, but connection is not ready");
+      setActionFeedback("配对成功，已连接 / Paired and connected");
       return true;
     } catch (err) {
       setPairError(err instanceof Error ? err.message : String(err));
+      setActionFeedback("配对失败，请查看上方原因后重试 / Pairing failed; review the reason and retry");
       return false;
     } finally { setPairBusy(false); }
   };
@@ -426,25 +439,16 @@ export function App() {
   };
 
   const handleStopRun = async () => {
-    const s = activeSession();
-    if (!s || !s.activeRunId) return;
-    await safeRpc(() =>
-      client.mutate(
-        "turn.interrupt",
-        {
-          session_id: s.session_id,
-          run_id: s.activeRunId,
-          reason: "user_stop",
-        },
-        { dedupeKey: `turn.interrupt:${s.session_id}:${s.activeRunId}` },
-      ),
-    );
+    const s=activeSession();if(!s?.activeRunId){setActionFeedback("回合已结束，当前没有可停止的任务 / Run already finished");return;}
+    if(stopping())return;setStopping(true);setActionFeedback("正在停止 / Stopping…");
+    try{const res=await safeRpc(()=>client.mutate<{status:string}>("turn.interrupt",{session_id:s.session_id,run_id:s.activeRunId,reason:"user_stop"}));
+    if(res.ok)setActionFeedback(res.value.status==="already_terminal"?"回合已在停止请求到达前结束 / Run finished before the stop request arrived":"已发送停止请求，正在收尾 / Stop requested; finalizing");}finally{setStopping(false);}
   };
 
   const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
     setSubmittingPermissions((prev) => ({ ...prev, [permissionId]: true }));
     try {
-      await safeRpc(() =>
+      const reply=await safeRpc(() =>
         client.mutate(
           "permission.reply",
           {
@@ -454,6 +458,7 @@ export function App() {
           { dedupeKey: `permission.reply:${permissionId}` },
         ),
       );
+      if(reply.ok)setActionFeedback("批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content");
     } finally {
       setSubmittingPermissions((prev) => {
         const next = { ...prev };
@@ -474,17 +479,14 @@ export function App() {
     dispatch({ type: "message.content.loaded", sessionId, messageId, text });
   });
 
+  const canRestoreFiles=()=> (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
   const handleRevert = async (mode: RevertMode) => {
-    const s = activeSession();
-    if (!s) return;
-    await safeRpc(() =>
-      client.mutate("session.revert", {
-        session_id: s.session_id,
-        expected_seq: s.lastSeq,
-        target_checkpoint_id: targetCheckpointId(),
-        mode,
-      }),
-    );
+    const s=activeSession();if(!s)return;
+    if(mode!=="context_only"&&!canRestoreFiles()){dispatch({type:"notice.push",message:"FILE_REVERT_EXEC_REQUIRED"});return;}
+    await confirmedRevert(mode,targetCheckpointId(),message=>window.confirm(message),async()=>{
+      const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,target_checkpoint_id:targetCheckpointId(),mode}));
+      if(res.ok)setActionFeedback("回退已完成 / Revert completed: "+mode+" · "+targetCheckpointId());
+    });
   };
 
   const handleTogglePin = async (
@@ -504,8 +506,9 @@ export function App() {
     );
   };
 
-  const handleCreateSession = async () => {
-    if(creating())return;setCreating(true);
+  const handleCreateSession = singleFlight(async () => {
+    setCreating(true);setActionFeedback("正在新建会话 / Creating session…");
+    try {
     const tier=state().tiers.find(t=>t.tier==="med" && tierReady(t.tier))?.tier ?? state().tiers.find(t=>tierReady(t.tier))?.tier ?? "low";
     const res = await safeRpc(() =>
       client.mutate<{ session_id?: string }>("session.create", {
@@ -519,14 +522,11 @@ export function App() {
       const sid = res.value.session_id;
       dispatch({type:"session.select",sessionId:sid});
       setView("chat");setShowSessionsMobile(false);
-      if (!client.getSubscribedSessions().includes(sid)) {
-        await safeRpc(() =>
-          client.subscribe([...client.getSubscribedSessions(), sid], true),
-        );
-      }
-    }
-    setCreating(false);
-  };
+      await safeRpc(()=>client.addSessions([sid]));
+      dispatch({type:"session.select",sessionId:sid});setActionFeedback("已创建并进入新会话 / New session created and selected");
+    }else setActionFeedback("新建失败，请查看错误提示并重试 / Creation failed; review the error and retry");
+    } finally {setCreating(false);}
+  });
 
   const currentTarget=():TierBindingTarget=>{
     const s=activeSession();const override=sessionChoices()[s?.session_id??""];
@@ -537,9 +537,9 @@ export function App() {
     return binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off"};
   };
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
-    const s=activeSession();if(!s)return;
-    const res=await safeRpc(()=>client.mutate("session.update",{session_id:s.session_id,expected_seq:s.lastSeq,patch}));
-    if(res.ok)setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});
+    const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
+    try {const res=await safeRpc(()=>client.mutate("session.update",{session_id:s.session_id,expected_seq:s.lastSeq,patch}));
+    if(res.ok){setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话模型设置已保存 / Session model selection saved");}}finally{setUpdatingSession(false);}
   };
   const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 
@@ -644,6 +644,8 @@ export function App() {
         </div>
       </Show>
 
+      <Show when={actionFeedback()}><div class="notice-banner" role="status">{actionFeedback()}</div></Show>
+      <Show when={pairError()}><div role="alert" class="pair-error">{pairError()}</div></Show>
       {/* Reconnect banner: the client auto-resumes from its cursor / 自动重连提示 */}
       <Show when={authSession() && state().connection.status !== "connected"}>
         <div class="reconnect-bar" role="status">
@@ -746,7 +748,7 @@ export function App() {
                   title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
                   onClick={handleCreateSession}
                 >
-                  + 新建 / New
+                  {creating()?"新建中 / Creating…":"+ 新建 / New"}
                 </button>
               </div>
             </div>
@@ -773,7 +775,7 @@ export function App() {
                   >
                     <div class="session-title">{sess.title}</div>
                     <div class="muted small">
-                      tier: {sess.active_tier} · seq: {sess.lastSeq}
+                      {sess.active_tier} · {sess.activeRunId?"运行中 / Running":"空闲 / Idle"} · {sess.lastActivityAtMs?new Date(sess.lastActivityAtMs).toLocaleString("zh-CN"):""}
                     </div>
                   </button>
                 )}
@@ -787,14 +789,15 @@ export function App() {
               <div>
                 <strong>{activeSession()?.title ?? "未选择会话 / No Session"}</strong>
                 <Show when={activeSession()}><div class="row-gap">
-                  <select aria-label="会话档位 / Session tier" disabled={!!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value,explicit_model:null,thinking:null})}>
+                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value,explicit_model:null,thinking:null})}>
                     <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
                   </select>
-                  <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={!!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
+                  <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
                   <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking}</span>
                 </div></Show>
               </div>
 
+              <Show when={!canRestoreFiles()}><span class="badge-warn">当前配对设备无文件恢复权限；仅上下文可用。文件恢复需电脑本机管理员登录 / File restore requires local administrator login</span></Show>
               {/* Three-way independent revert buttons */}
               <div class="revert-bar" aria-label="Three-way Revert / 三向独立回退">
                 <span class="muted small">回退 / Revert:</span>
@@ -829,7 +832,7 @@ export function App() {
             </div>
 
             <div class="messages-scroll">
-              <Show when={!state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
+              <Show when={ready() && !state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
               <Show when={waitingSince()}>{since=><div role="status">正在思考 · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
               <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
                 <div class="notice-banner" role="alert">{explainError(message)}<details><summary>原始信息 / Details</summary>{message}</details></div>
@@ -989,13 +992,14 @@ export function App() {
         <button
           type="button"
           class="btn-danger"
-          disabled={!activeSession()?.activeRunId || isUnsupported("turn.interrupt")}
+          disabled={stopping() || !activeSession()?.activeRunId || isUnsupported("turn.interrupt")}
           onClick={handleStopRun}
         >
-          ⏹ 停止 / Stop
+          {stopping()?"正在停止 / Stopping…":"⏹ 停止 / Stop"}
           <Show when={isUnsupported("turn.interrupt")}> (不可用)</Show>
         </button>
 
+        <Show when={activeSession() && !activeSession()?.activeRunId}><span class="muted small">当前没有运行中的回合 / No active run</span></Show>
         <Show
           when={(activeSession()?.pendingPermissions.length ?? 0) > 0}
           fallback={
@@ -1006,7 +1010,9 @@ export function App() {
             {(perm) => (
               <div class="approval-group">
                 <span class="small">
-                  批准 / Approve: <strong>{perm.action}</strong>
+                  批准 / Approve: <strong>{perm.action}</strong> · {perm.resources.join(", ")}
+                  <span class="muted small">请求 / Request: {perm.permission_id.slice(-8)}</span>
+                  <Show when={perm.preview}><pre>{perm.preview}</pre></Show>
                 </span>
                 <button
                   type="button"

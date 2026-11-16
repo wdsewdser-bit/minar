@@ -2866,7 +2866,8 @@ pub fn persist_turn_commit(
                     "INSERT OR IGNORE INTO message (
                         id, session_id, run_id, role, finalized_seq, body_hash,
                         skeletal_summary, is_pinned, complete, source_event_id
-                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
+                     ON CONFLICT(id) DO UPDATE SET finalized_seq=excluded.finalized_seq,body_hash=excluded.body_hash,skeletal_summary=excluded.skeletal_summary,complete=excluded.complete,source_event_id=excluded.source_event_id",
                     (
                         msg.id.as_str(),
                         sid.as_str(),
@@ -3134,6 +3135,7 @@ fn decode_message_from_blob(
     if content_ref.media_type == "application/json" {
         if let Ok(mut msg) = serde_json::from_slice::<Message>(&bytes) {
             msg.seq = seq;
+            msg.id = message_id.clone();
             return Ok(msg);
         }
         if let Ok(blocks) = serde_json::from_slice::<Vec<Block>>(&bytes) {
@@ -3510,6 +3512,19 @@ pub fn reconstruct_session_context_up_to(
         }
     }
 
+    // Context blobs stay immutable; normalize repaired IDs after replaying snapshots.
+    let aliases: std::collections::BTreeMap<String, String> = store.read_with(|c| {
+        let mut q = c.prepare("SELECT duplicate_id,canonical_id FROM message_alias WHERE session_id=?1")?;
+        let rows = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?,r.get(1)?)))?;
+        Ok(rows.collect::<Result<_,_>>()?)
+    })?;
+    for messages in [&mut window_messages, &mut tower_state.recent_skeletal_history] {
+        let mut seen = std::collections::BTreeSet::new();
+        for message in messages.iter_mut() {
+            if let Some(id) = aliases.get(message.id.as_str()) { message.id = MessageId::new(id); }
+        }
+        messages.retain(|message| seen.insert(message.id.clone()));
+    }
     Ok(ReconstructedSessionContext {
         session_id: session_id.clone(),
         last_seq,

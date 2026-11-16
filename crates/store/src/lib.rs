@@ -2,6 +2,7 @@
 
 pub mod blobs;
 pub mod migrate;
+pub mod message_cleanup;
 pub mod queries;
 pub mod writer;
 

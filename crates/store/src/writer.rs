@@ -382,6 +382,7 @@ impl Store {
              PRAGMA busy_timeout = 5000;",
         )?;
         apply_migrations(&mut write_conn)?;
+        crate::message_cleanup::cleanup_duplicate_user_messages(&mut write_conn, &config.root_dir)?;
 
         let read_pool = ReadPool::open(&db_path, READ_POOL_SIZE)?;
         let (tx, rx) = sync_channel::<StoreCommand>(config.queue_capacity);

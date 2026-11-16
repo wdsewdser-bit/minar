@@ -1998,6 +1998,7 @@ fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
         .write("src/unavail.rs", "pub fn x() {}\n", WriteOptions::default())
         .expect("write unavail.rs");
     let rep_unavail = gw_unavail.commit_batch().expect("commit unavailable");
+
     assert_ne!(
         rep_unavail.preflight.as_ref().expect("outcome").status,
         PreflightStatus::Failed
@@ -2409,4 +2410,92 @@ fn sync_file_tools_return_cancelled_early_when_token_already_cancelled() {
     }
 }
 
+
+
+// 两次真正的新进程复用同一 store，计数器归零也不能撞持久事件 ID。
+// Two fresh processes reuse one store; reset counters must not collide with durable event IDs.
+#[test]
+fn r2_write_child_process(){
+    let Ok(root)=std::env::var("HARNESS_R2_CHILD_ROOT") else{return;};
+    let store=Store::open(StoreConfig::new(Path::new(&root).join("store"))).unwrap();
+    let mut gateway=ToolGateway::new(Path::new(&root).join("workspace"),store,HarnessFeatures::vanilla_classic());
+    gateway.attach_session(harness_types::WorkspaceId::new(std::env::var("HARNESS_R2_WS").unwrap()),harness_types::SessionId::new(std::env::var("HARNESS_R2_SID").unwrap()));
+    let revision=fs::read(Path::new(&root).join("workspace/restart.txt")).ok().map(|bytes|compute_blake3(&bytes).0);
+    gateway.write("restart.txt",&std::env::var("HARNESS_R2_CONTENT").unwrap(),WriteOptions{expected_rev:revision,force:false}).unwrap();
+}
+#[test]
+fn r2_writes_survive_service_process_restart_without_event_id_conflict(){
+    let f=TestFixture::new();let store=f.open_store();let mut gateway=ToolGateway::new(f.workspace_root.clone(),store,HarnessFeatures::vanilla_classic());let(ws,sid)=gateway.bootstrap_session().unwrap();drop(gateway);
+    for content in ["first","second"] {
+        let result=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","r2_write_child_process","--nocapture"]).env("HARNESS_R2_CHILD_ROOT",f._tmp.path()).env("HARNESS_R2_WS",ws.as_str()).env("HARNESS_R2_SID",sid.as_str()).env("HARNESS_R2_CONTENT",content).output().unwrap();
+        assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
+    }
+    assert_eq!(f.read_disk("restart.txt"),b"second");let store=f.open_store();let rows:i64=store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM file_change",[],|r|r.get(0))?)).unwrap();assert_eq!(rows,2);
+}
+
+#[test]
+fn r2_tool_storage_errors_explain_next_step_without_raw_database_details(){
+    let error=ToolsError::Store(harness_store::StoreError::Io(std::io::Error::other("UNIQUE constraint failed: event.id")));
+    let shown=error.to_string();assert!(!shown.contains("UNIQUE"));assert!(!shown.contains("event.id"));assert!(shown.contains("重试"));assert!(format!("{error:?}").contains("UNIQUE"));
+}
+// Keep a test-side ledger even after SQL rows are truncated; MAX(live IDs) is not enough.
+#[test]
+fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
+    use std::collections::BTreeSet;
+    fn newly_persisted(store: &Store, after: i64) -> (i64, Vec<String>) {
+        store.read_with(|c| {
+            let high = c.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
+            let mut q = c.prepare("SELECT event_id FROM event WHERE gseq>?1 UNION ALL SELECT id FROM file_change WHERE prepared_gseq>?1")?;
+            let rows = q.query_map([after], |r| r.get::<_, String>(0))?.collect::<Result<Vec<_>, _>>()?;
+            Ok((high, rows))
+        }).unwrap()
+    }
+    let f = TestFixture::new();
+    let store = f.open_store();
+    let mut gateway = ToolGateway::new(f.workspace_root.clone(), store.clone(), HarnessFeatures::vanilla_classic());
+    let (ws, sid) = gateway.bootstrap_session().unwrap();
+    let (mut high, initial) = newly_persisted(&store, 0);
+    let mut history: BTreeSet<_> = initial.into_iter().collect();
+    drop(gateway);
+    store.shutdown().unwrap();
+    drop(store);
+    for round in 0..4 {
+        // A fresh process opens and closes the very same database on every allocation.
+        let output = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "r2_write_child_process", "--nocapture"])
+            .env("HARNESS_R2_CHILD_ROOT", f._tmp.path())
+            .env("HARNESS_R2_WS", ws.as_str()).env("HARNESS_R2_SID", sid.as_str())
+            .env("HARNESS_R2_CONTENT", format!("round {round}"))
+            .output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+        let store = f.open_store();
+        let (next, ids) = newly_persisted(&store, high);
+        assert_eq!(ids.len(), 3, "prepared event + applied event + change ID");
+        for id in ids { assert!(history.insert(id), "new ID must never have appeared in any historical round"); }
+        high = next;
+        if round == 1 {
+            let mut gateway = ToolGateway::new(f.workspace_root.clone(), store.clone(), HarnessFeatures::vanilla_classic());
+            gateway.attach_session(ws.clone(), sid.clone());
+            gateway.begin_batch(BatchOptions::default()).unwrap();
+            gateway.write("rolled-back.txt", "abandoned", WriteOptions::default()).unwrap();
+            assert!(gateway.rollback_batch().unwrap().all_restored);
+            assert!(!f.workspace_root.join("rolled-back.txt").exists());
+            let (next, ids) = newly_persisted(&store, high);
+            assert!(ids.len() >= 4, "rollback allocates its own persistent audit ID");
+            for id in ids { assert!(history.insert(id), "rollback must not reuse a historical ID"); }
+            high = next;
+            drop(gateway);
+            // Deliberately remove live file audit rows as a harsher event-truncation case;
+            // the in-memory test ledger retains every removed ID, like jobs/provider history.
+            store.write_with(|tx, _| {
+                tx.execute("DELETE FROM file_change", [])?;
+                tx.execute("DELETE FROM event_blob WHERE event_id IN (SELECT event_id FROM event WHERE type='file.change')", [])?;
+                tx.execute("DELETE FROM event WHERE type='file.change'", [])?;
+                Ok(())
+            }).unwrap();
+        }
+        store.shutdown().unwrap();
+    }
+    assert!(history.len() >= 17);
+}
 

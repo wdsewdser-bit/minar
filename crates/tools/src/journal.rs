@@ -30,6 +30,51 @@ pub(crate) fn input_device(store:&Store,session:&str)->Option<DeviceId>{
 }
 
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);
+/// Opaque typed prefix + RFC 9562 UUIDv7. Never derive identity from database rows,
+/// PID, or a counter that can reset after rollback/restart. Entropy failure is fatal.
+/// 不查询数据库最大值；时钟回拨仍单调，同毫秒内递增 74 位随机尾部。
+#[derive(Default)]
+struct UuidV7State {
+    millis: u64,
+    random: u128,
+    initialized: bool,
+}
+
+impl UuidV7State {
+    fn next(&mut self, observed_millis: u64) -> u128 {
+        const RANDOM_MASK: u128 = (1_u128 << 74) - 1;
+        if !self.initialized || observed_millis > self.millis {
+            let mut bytes = [0_u8; 16];
+            getrandom::getrandom(&mut bytes).expect("UUIDv7 requires OS entropy");
+            self.millis = observed_millis;
+            self.random = u128::from_be_bytes(bytes) & RANDOM_MASK;
+            self.initialized = true;
+        } else if self.random < RANDOM_MASK {
+            self.random += 1;
+        } else {
+            // Exhausting 2^74 values in one millisecond is unrealistic; do not wrap.
+            self.millis = self.millis.checked_add(1).expect("UUIDv7 timestamp exhausted");
+            self.random = 0;
+        }
+        assert!(self.millis < (1_u64 << 48), "UUIDv7 timestamp exceeds 48 bits");
+        ((self.millis as u128) << 80) | (7_u128 << 76)
+            | ((self.random >> 62) << 64) | (2_u128 << 62)
+            | (self.random & ((1_u128 << 62) - 1))
+    }
+}
+
+pub(crate) fn persistent_id(prefix: &str, _legacy_seq: u64) -> String {
+    static STATE: std::sync::Mutex<UuidV7State> = std::sync::Mutex::new(UuidV7State {
+        millis: 0, random: 0, initialized: false,
+    });
+    let millis = SystemTime::now().duration_since(UNIX_EPOCH)
+        .expect("UUIDv7 clock precedes Unix epoch").as_millis();
+    let id = STATE.lock().expect("UUIDv7 allocator poisoned")
+        .next(u64::try_from(millis).expect("UUIDv7 timestamp overflow"));
+    let hex = format!("{id:032x}");
+    format!("{prefix}-{}-{}-{}-{}-{}", &hex[..8], &hex[8..12],
+        &hex[12..16], &hex[16..20], &hex[20..])
+}
 
 /// 文件变更操作类型 / File change operation kind.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -184,9 +229,9 @@ impl ChangeJournal {
         workspace_root: &Path,
     ) -> Result<(WorkspaceId, SessionId), ToolsError> {
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let device_id = DeviceId::new(format!("tools-dev-{seq}"));
-        let workspace_id = WorkspaceId::new(format!("tools-ws-{seq}"));
-        let session_id = SessionId::new(format!("tools-sess-{seq}"));
+        let device_id = DeviceId::new(crate::journal::persistent_id(&format!("tools-dev-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let workspace_id = WorkspaceId::new(crate::journal::persistent_id(&format!("tools-ws-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
+        let session_id = SessionId::new(crate::journal::persistent_id(&format!("tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
         let now_ms = now_unix_ms();
 
         let root_display = workspace_root.to_string_lossy().replace('\\', "/");
@@ -200,7 +245,7 @@ impl ChangeJournal {
             device_id.clone(),
             "harness-tools",
             "native",
-            format!("tools-tok-{seq}"),
+            crate::journal::persistent_id(&format!("tools-tok-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)),
             &[DeviceScope::Read, DeviceScope::Send, DeviceScope::Exec],
             now_ms,
         )?;
@@ -217,7 +262,7 @@ impl ChangeJournal {
             policy_json: json!({}),
             settings_json: json!({}),
             created_at_ms: now_ms,
-            event_id: EventId::new(format!("ev-tools-sess-{seq}")),
+            event_id: EventId::new(crate::journal::persistent_id(&format!("ev-tools-sess-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
             command: None,
         })?;
 
@@ -256,7 +301,7 @@ impl ChangeJournal {
             None => None,
         };
         let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-        let change_id = ChangeId::new(format!("chg-{seq}"));
+        let change_id = ChangeId::new(crate::journal::persistent_id(&format!("chg-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
 
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
@@ -273,7 +318,7 @@ impl ChangeJournal {
                 after_bytes: None,
                 unified_diff: String::new(),
                 phase: ChangePhase::Prepared.as_str().to_owned(),
-                event_id: EventId::new(format!("ev-fc-prep-{ev_seq}")),
+                event_id: EventId::new(crate::journal::persistent_id(&format!("ev-fc-prep-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                 at_ms: now_unix_ms(),
             })?;
         }
@@ -325,7 +370,7 @@ impl ChangeJournal {
         if let Some(ctx) = &self.session_ctx {
             let entry = &self.entries[entry_idx];
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let event_id = EventId::new(format!("ev-fc-{ev_seq}"));
+            let event_id = EventId::new(crate::journal::persistent_id(&format!("ev-fc-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
             let now_ms = now_unix_ms();
             match self.store.complete_prepared_file_change(
                 CompletePreparedFileChangeRequest {
@@ -409,7 +454,7 @@ impl ChangeJournal {
 
         if let Some(ctx) = &self.session_ctx {
             let seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            let ev_id = EventId::new(format!("ev-fc-uncertain-{seq}"));
+            let ev_id = EventId::new(crate::journal::persistent_id(&format!("ev-fc-uncertain-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
             let now_ms = now_unix_ms();
             let transitioned = self
                 .store
@@ -469,14 +514,14 @@ impl ChangeJournal {
             let device_id = match ctx.device_id.clone().or_else(|| input_device(&self.store,ctx.session_id.as_str())) {
                 Some(id) => id,
                 None => {
-                    let fallback = DeviceId::new(format!("tools-preflight-dev-{seq}"));
+                    let fallback = DeviceId::new(crate::journal::persistent_id(&format!("tools-preflight-dev-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)));
                     if self
                         .store
                         .register_device(
                             fallback.clone(),
                             "harness-tools",
                             "native",
-                            format!("tools-pf-tok-{seq}"),
+                            crate::journal::persistent_id(&format!("tools-pf-tok-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed)),
                             &[DeviceScope::Send],
                             now_ms,
                         )
@@ -499,14 +544,14 @@ impl ChangeJournal {
             let _ = self.store.append_event_idempotent(
                 IdempotentCommand {
                     device_id,
-                    command_id: CommandId::new(format!("cmd-preflight-{batch_id}-{seq}")),
+                    command_id: CommandId::new(crate::journal::persistent_id(&format!("cmd-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     method: "file.preflight".to_owned(),
                     params_hash,
                     expected_seq: None,
                     created_at_ms: now_ms,
                 },
                 AppendEventRequest {
-                    event_id: EventId::new(format!("ev-preflight-{batch_id}-{seq}")),
+                    event_id: EventId::new(crate::journal::persistent_id(&format!("ev-preflight-{batch_id}-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     stream_id: StreamId::new(ctx.session_id.as_str()),
                     event_type: "file.preflight".to_owned(),
                     event_version: 1,
@@ -700,7 +745,7 @@ impl ChangeJournal {
                     after_bytes: restored_before_bytes,
                     unified_diff: String::new(),
                     phase: ChangePhase::Restored.as_str().to_owned(),
-                    event_id: EventId::new(format!("ev-fc-restore-{seq}")),
+                    event_id: EventId::new(crate::journal::persistent_id(&format!("ev-fc-restore-{seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                     at_ms: now_unix_ms(),
                 })?;
             }
@@ -719,4 +764,45 @@ fn now_unix_ms() -> i64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod uuidv7_tests {
+    use super::*;
+
+    #[test]
+    fn r2_uuidv7_same_millisecond_and_clock_rollback_are_monotonic() {
+        let mut state = UuidV7State::default();
+        let mut previous = state.next(1_800_000_000_000);
+        let mut history = std::collections::BTreeSet::from([previous]);
+        for millis in std::iter::repeat_n(1_800_000_000_000, 10_000)
+            .chain(std::iter::repeat_n(1_799_000_000_000, 10_000)) {
+            let id = state.next(millis);
+            assert!(id > previous);
+            assert!(history.insert(id), "new ID must never have appeared in history");
+            assert_eq!((id >> 76) & 0xf, 7);
+            assert_eq!((id >> 62) & 3, 2);
+            previous = id;
+        }
+    }
+
+    #[test]
+    fn r2_uuidv7_concurrent_allocations_never_reuse_any_historical_id() {
+        let mut history = std::collections::BTreeSet::new();
+        for _ in 0..2 {
+            let workers: Vec<_> = (0..8).map(|_| std::thread::spawn(|| {
+                (0..1_000).map(|_| persistent_id("same-prefix", 0)).collect::<Vec<_>>()
+            })).collect();
+            for worker in workers {
+                for id in worker.join().unwrap() {
+                    let uuid = &id["same-prefix-".len()..];
+                    assert_eq!(uuid.len(), 36);
+                    assert_eq!(&uuid[14..15], "7");
+                    assert!(matches!(&uuid[19..20], "8" | "9" | "a" | "b"));
+                    assert!(history.insert(id), "new ID must never have appeared in history");
+                }
+            }
+        }
+        assert_eq!(history.len(), 16_000);
+    }
 }

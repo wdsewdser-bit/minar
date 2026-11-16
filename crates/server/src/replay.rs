@@ -361,6 +361,14 @@ impl Dispatcher {
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
+            if let Some(id) = event["data"]["message_id"].as_str() {
+                let canonical: Option<String> = self.store.read_with(|c| {
+                    let mut q=c.prepare("SELECT canonical_id FROM message_alias WHERE duplicate_id=?1")?;
+                    let mut rows=q.query([id])?;
+                    Ok(if let Some(r)=rows.next()? {Some(r.get(0)?)} else {None})
+                })?;
+                if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
+            }
             if kind == "input.enqueued" {
                 if let Some(hash)=event["data"]["content_ref"]["blake3"].as_str(){if let Some(bytes)=self.store.get_blob(hash)?{if let Ok(text)=String::from_utf8(bytes){event["data"]["text"]=json!(text.chars().take(4000).collect::<String>());event["data"]["content_deferred"]=json!(text.chars().count()>4000);}}}
             }

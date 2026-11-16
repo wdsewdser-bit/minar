@@ -575,6 +575,9 @@ pub struct ClaudeStreamParser {
     open_tool_ids: HashSet<String>,
     last_assistant_uuid: Option<String>,
     partial_text_blocks: std::collections::HashSet<u64>,
+    stream_message_id: String,
+    streamed_text: HashMap<String, HashMap<u64,String>>,
+    snapshot_text: HashMap<(String,usize),String>,
     partial_thinking_blocks: std::collections::HashSet<u64>,
     safe_rewind_anchor: Option<String>,
     observed_safe_anchors: Vec<String>,
@@ -605,6 +608,9 @@ impl ClaudeStreamParser {
             open_tool_ids: HashSet::new(),
             last_assistant_uuid: None,
             partial_text_blocks: Default::default(),
+            stream_message_id: String::new(),
+            streamed_text: Default::default(),
+            snapshot_text: Default::default(),
             partial_thinking_blocks: Default::default(),
             safe_rewind_anchor: None,
             observed_safe_anchors: Vec::new(),
@@ -866,10 +872,10 @@ impl ClaudeStreamParser {
         match msg_type {
             "stream_event" => {
                 let event=&v["event"];
-                if event["type"]=="message_start" {self.partial_text_blocks.clear();self.partial_thinking_blocks.clear();}
+                if event["type"]=="message_start" {self.partial_text_blocks.clear();self.partial_thinking_blocks.clear();self.stream_message_id=event["message"]["id"].as_str().map(str::to_owned).unwrap_or_else(||format!("anonymous-{}",self.streamed_text.len()));}
                 if event["type"]=="content_block_delta" {
                     let index=event["index"].as_u64().unwrap_or(0);
-                    if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
+                    if let Some(text)=event["delta"]["text"].as_str(){self.partial_text_blocks.insert(index);self.streamed_text.entry(self.stream_message_id.clone()).or_default().entry(index).or_default().push_str(text);self.emitted_text_any=true;out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta{text:text.into()})));}
                     if let Some(text)=event["delta"]["thinking"].as_str(){self.partial_thinking_blocks.insert(index);out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text:text.into()})));}
                 }
             }
@@ -883,8 +889,17 @@ impl ClaudeStreamParser {
                         let btype = block.get("type").and_then(Value::as_str).unwrap_or("");
                         match btype {
                             "text" => {
-                                if self.partial_text_blocks.contains(&(index as u64)){continue;}
                                 if let Some(text) = block.get("text").and_then(Value::as_str) {
+                                    // SDK 快照可能压缩 thinking/tool 块后的索引；按原生消息身份和已发文本对齐。
+                                    // SDK snapshots can compact thinking/tool indices; reconcile by native message identity and emitted text.
+                                    let native_id=message["id"].as_str().or_else(||v["uuid"].as_str()).unwrap_or(&self.stream_message_id).to_owned();
+                                    let key=(native_id.clone(),index);
+                                    if self.snapshot_text.get(&key).is_some_and(|prior|prior==text){continue;}
+                                    let previous=self.snapshot_text.insert(key,text.to_owned());
+                                    if previous.as_deref().is_some_and(|prior|prior.starts_with(text)){continue;}
+                                    let streamed=self.streamed_text.get(&native_id).or_else(||if message["id"].is_null(){self.streamed_text.get(&self.stream_message_id)}else{None});
+                                    let emitted=streamed.into_iter().flat_map(|blocks|blocks.values()).map(String::as_str).chain(previous.as_deref()).filter(|prior|text.starts_with(*prior)).map(str::len).max().unwrap_or(0);
+                                    let text=&text[emitted..];
                                     if !text.is_empty() {
                                         self.emitted_text_any = true;
                                         out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
