@@ -28,6 +28,6 @@ import {formatCountdown,formatQuotaPool} from "../src/usageCore.ts";
 test("E3 unavailable quotas explain their cause and cache never presents unknown as 00:00",()=>{
  assert.match(formatCountdown(null),/暂不可用/);assert.equal(formatCountdown(0),"缓存已过期");assert.equal(formatCountdown(61000),"01:01");
  const qb={quota_bucket_id:"agy:gemini",provider_id:"agy",label:"AGY Gemini",windows:[],unavailable_reason:"额度查询超时"};
- assert.equal(formatQuotaPool(qb),"暂不可用：额度查询超时");
+ assert.equal(formatQuotaPool(qb),"额度暂不可用（不代表无法对话）：额度查询超时");
 });
 

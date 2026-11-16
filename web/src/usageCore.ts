@@ -10,7 +10,7 @@ export function formatCountdown(ms: number | null): string {
 
 export function formatQuotaPool(qb: QuotaBucketStatus): string {
   const first = qb.windows[0];
-  if (!first || first.used_percent === undefined) return "暂不可用："+(qb.unavailable_reason ?? "尚未取得额度数据");
+  if (!first || first.used_percent === undefined) return "额度暂不可用（不代表无法对话）："+(qb.unavailable_reason ?? "尚未取得额度数据");
   return `${Math.round(first.used_percent)}%`;
 }
 

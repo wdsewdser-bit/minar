@@ -15,4 +15,11 @@ export function syncSelection(select:{value:string;options:ArrayLike<{value:stri
 }
 /** 旧 Cookie 探测不得覆盖较新的登录结果 / Stale cookie probes must not overwrite a newer login attempt. */
 export class AuthGeneration {private version=0;begin(){return ++this.version;}current(){return this.version;}isCurrent(version:number){return version===this.version;}}
+/** Subscription delivery may lag a successful mutation acknowledgement. Never reuse an older CAS seq. */
+export class SessionRevisions {
+ private accepted=new Map<string,string>();
+ next(id:string, observed:string){const known=this.accepted.get(id)??"0";return BigInt(known)>BigInt(observed)?known:observed;}
+ acknowledge(id:string, seq:string){this.accepted.set(id,this.next(id,seq));}
+}
+export function permissionReplyFeedback(decision:string){return decision==="reject"?"拒绝已提交 / Rejection submitted":"批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content";}
 export function requireCookie<T>(session:T|null):T{if(!session)throw new Error("配对凭据已提交，但登录 Cookie 未生效。请确认使用同一地址并允许本站 Cookie，再重新配对 / Pairing submitted but login cookie is missing; use the same host, allow cookies and pair again");return session;}

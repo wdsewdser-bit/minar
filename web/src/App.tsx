@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import {formatCountdown,formatQuotaPool} from "./usageCore.ts";
 import { Devices } from "./Devices.tsx";
 import { Settings } from "./Settings.tsx";
-import { AuthGeneration, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
@@ -78,6 +78,7 @@ export function App() {
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
   const [creating,setCreating]=createSignal(false);
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
+  const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
   const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
   const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
@@ -483,7 +484,7 @@ export function App() {
           throw err;
         }),
       );
-      if(reply.ok && !expired)setActionFeedback("批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content");
+      if(reply.ok && !expired)setActionFeedback(permissionReplyFeedback(decision));
     } finally {
       setSubmittingPermissions((prev) => {
         const next = { ...prev };
@@ -564,8 +565,8 @@ export function App() {
   };
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
-    try {const res=await safeRpc(()=>client.mutate("session.update",{session_id:s.session_id,expected_seq:s.lastSeq,patch}));
-    if(res.ok){setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话模型设置已保存 / Session model selection saved");}}finally{setUpdatingSession(false);}
+    try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
+    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话模型设置已保存 / Session model selection saved");}}finally{setUpdatingSession(false);}
   };
   const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 

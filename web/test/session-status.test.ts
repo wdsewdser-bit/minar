@@ -1,0 +1,3 @@
+import test from "node:test";import assert from "node:assert/strict";import {SessionRevisions,permissionReplyFeedback} from "../src/interactionCore.ts";
+test("accepted setting revision precedes subscription replay without a false CAS conflict",()=>{const r=new SessionRevisions();assert.equal(r.next("a","1"),"1");r.acknowledge("a","2");assert.equal(r.next("a","1"),"2");r.acknowledge("a","3");assert.equal(r.next("a","2"),"3");assert.equal(r.next("a","9007199254740993"),"9007199254740993");assert.equal(r.next("b","1"),"1");});
+test("reject feedback never claims approval",()=>{assert.match(permissionReplyFeedback("reject"),/拒绝/);assert(!permissionReplyFeedback("reject").includes("批准"));assert.match(permissionReplyFeedback("once"),/批准/);});
