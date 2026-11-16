@@ -17,6 +17,18 @@ impl ProviderRegistry {
         *self.catalog.path.lock().unwrap()=Some(path);
         *self.catalog.specs.lock().unwrap()=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
     }
+    pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
+        if !kind.starts_with("claude") && kind!="agy" {return discovered.to_vec();}
+        let mut ids:std::collections::BTreeSet<String>=configured.iter().chain(discovered).cloned().collect();
+        if let Some(store)=self.store() {
+            if let Ok(saved)=store.read_with(|c|{
+                let mut q=c.prepare("SELECT model_id FROM session WHERE backend_id=?1 UNION SELECT substr(json_extract(settings_json,'$.explicit_model'),length(?1)+2) FROM session WHERE substr(json_extract(settings_json,'$.explicit_model'),1,length(?1)+1)=?1||'/' UNION SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
+                let rows=q.query_map([id],|r|r.get::<_,String>(0))?.collect::<std::result::Result<Vec<_>,_>>()?;Ok(rows)
+            }) {ids.extend(saved.into_iter().filter(|s|!s.is_empty()));}
+        }
+        ids.into_iter().collect()
+    }
+
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
@@ -29,7 +41,8 @@ impl ProviderRegistry {
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
-        entry.models=serde_json::from_value(state["models"].clone()).unwrap_or(p.models.clone());
+        let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
+        entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
         entry.has_key=state["key_set"]==true;
         if !p.kind.starts_with("claude") && p.kind!="agy" {entry.provider=assemble(&p);}
         self.register(entry);

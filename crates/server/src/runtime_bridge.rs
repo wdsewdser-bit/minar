@@ -426,7 +426,7 @@ impl ProviderRegistry {
     }
 
     pub fn available_models(&self) -> Vec<ModelPoolItem> {
-        let map = self.providers.lock().expect("providers");
+        let map = self.providers.lock().expect("providers").clone();
         let mut items = Vec::new();
         for entry in map.values() {
             let caps = if let Some(p) = entry.provider.as_ref() {
@@ -441,7 +441,8 @@ impl ProviderRegistry {
                 RequestCapabilities::default()
             };
             let models:std::collections::BTreeSet<String>=entry.models.iter().map(|m|if entry.kind=="agy" {m.rsplit_once('-').filter(|(_,s)|matches!(*s,"off"|"low"|"medium"|"high"|"xhigh")).map(|(b,_)|b).unwrap_or(m).to_owned()}else{m.clone()}).collect();
-            let models:std::collections::BTreeSet<String>=models.into_iter().chain(entry.models.iter().cloned()).collect();
+            let runtime_models=self.runtime_model_ids(&entry.id,&entry.kind,&entry.models,&entry.models);
+            let models:std::collections::BTreeSet<String>=models.into_iter().chain(runtime_models).collect();
             for m in &models {
                 items.push(ModelPoolItem {
                     provider_id: ProviderId::new(&entry.id),
@@ -4530,6 +4531,8 @@ mod revert_target_tests;
 mod policy_tests;
 #[cfg(test)]
 mod workbuddy_migration_tests;
+#[cfg(test)]
+mod model_pool_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {
