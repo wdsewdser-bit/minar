@@ -6,6 +6,7 @@ import { AuthGeneration, requireCookie, confirmedRevert, singleFlight } from "./
 import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
+import { Markdown } from "./Markdown.tsx";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
@@ -887,7 +888,7 @@ export function App() {
                       <Thinking reasoning={msg.reasoning} tokens={msg.rawThinkingTokens} backend={msg.backend} model={msg.actualModel} />
                       <Show when={msg.actualModel}><span class="muted small">实际模型：{msg.actualModel}</span></Show>
                       <Show when={modelMismatch(msg.selectedModel,msg.actualModel)}><strong role="alert" class="badge-warn">所选模型与实际模型不一致：{msg.selectedModel} → {msg.actualModel}</strong></Show>
-                      <pre class="msg-body">{msg.text}</pre>
+                      <div class="msg-body"><Markdown text={msg.text}/></div>
                       <Show when={msg.contentDeferred}>
                         <button type="button" class="btn-link small" onClick={() => void loadMessageContent(msg.session_id, msg.message_id)}>
                           加载完整正文 / Load full text
@@ -905,7 +906,7 @@ export function App() {
                         <span class="badge-live">LIVE rev {block.rev}</span>
                       </div>
                       <Show when={block.reasoning}><Thinking reasoning={block.reasoning} live /></Show>
-                      <pre class="msg-body">{block.text}</pre>
+                      <div class="msg-body"><Markdown text={block.text}/></div>
                     </article>
                   )}
                 </For>
