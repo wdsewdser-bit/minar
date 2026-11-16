@@ -1,0 +1,2 @@
+# 迁移 SQL 的校验和按 LF 计算，强制 LF 检出 / Migration SQL checksums are computed over LF; force LF checkout.
+*.sql text eol=lf

@@ -24,8 +24,11 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
     sql: include_str!("../migrations/0004_claude_model_ids.sql"),
 }];
 
+/// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
+/// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).
 pub fn sql_checksum(sql: &str) -> String {
-    blake3::hash(sql.as_bytes()).to_hex().to_string()
+    let normalized = sql.replace("\r\n", "\n");
+    blake3::hash(normalized.as_bytes()).to_hex().to_string()
 }
 
 pub fn apply_migrations(conn: &mut Connection) -> Result<(), StoreError> {
