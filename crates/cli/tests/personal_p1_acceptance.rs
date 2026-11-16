@@ -966,7 +966,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                         let requests = h.provider.take_requests();
                         assert_eq!(
                             requests.last().unwrap().model_id,
-                            if enabled { "model-a" } else { "model-low" }
+                            "model-low"
                         );
                         assert_eq!(
                             tool_outputs(requests.last().unwrap())
@@ -974,6 +974,8 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .contains("ANTI-SLUMP"),
                             enabled
                         );
+                        let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
+                        assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
                     }
                     "enable_rewind_squash" => {
                         behavior_turn(&h,&mut ws,&sid,"seed",vec![call("seed","run_code",json!({"code":"return await h.write('squash.txt','v1',{force:true});"}))],"seeded").await;
@@ -1076,7 +1078,7 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
             let requests = h.provider.take_requests();
             assert_eq!(
                 requests.last().unwrap().model_id,
-                if enabled { "model-a" } else { "model-low" }
+                "model-low"
             );
             assert_eq!(
                 tool_outputs(requests.last().unwrap())
@@ -1084,6 +1086,8 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
                     .contains("ANTI-SLUMP"),
                 enabled
             );
+            let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
+            assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
         }
     });
 }
@@ -1142,7 +1146,7 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
             let requests = h.provider.take_requests();
             assert_eq!(
                 requests.last().unwrap().model_id,
-                if enabled { "model-a" } else { "model-low" }
+                "model-low"
             );
             assert_eq!(
                 tool_outputs(requests.last().unwrap())
@@ -1150,6 +1154,8 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
                     .contains("ANTI-SLUMP"),
                 enabled
             );
+            let (_, next)=behavior_turn(&h,&mut ws,&sid,"borrow-next",vec![],"reviewed").await;
+            assert_eq!(next.last().unwrap().model_id,if enabled { "model-a" } else { "model-low" });
         }
     });
 }
