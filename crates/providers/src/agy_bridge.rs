@@ -42,6 +42,9 @@ pub struct AgyBridgeConfig {
     /// 探针最长运行时间与缓存冷却 / Probe deadline and cache cooldown.
     pub usage_timeout: Duration,
     pub usage_cache_ttl: Duration,
+    pub startup_timeout: Duration,
+    pub idle_timeout: Duration,
+    pub turn_timeout: Duration,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
     /// 归属数据目录；无归属标记的 agent 不参与启动清理。/ Data-directory owner; unmarked agents are never startup-cleaned.
@@ -63,6 +66,9 @@ impl Default for AgyBridgeConfig {
             context_windows: std::collections::BTreeMap::new(),
             usage_timeout: Duration::from_secs(20),
             usage_cache_ttl: Duration::from_secs(30),
+            startup_timeout: Duration::from_secs(20),
+            idle_timeout: Duration::from_secs(60),
+            turn_timeout: Duration::from_secs(600),
             agy_bin: None,
             agents_dir: default_agents_dir(),
             agent_owner: None,
@@ -1175,23 +1181,7 @@ pub struct SystemAgyCommandRunner;
 
 impl AgyCommandRunner for SystemAgyCommandRunner {
     fn version(&self, agy_bin: &Path) -> Result<String, ProviderError> {
-        let mut cmd = Command::new(agy_bin);
-        cmd.arg("--version");
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd.output().map_err(|e| ProviderError::Transport {
-            message: format!("failed to run agy --version: {e}"),
-            retryable: false,
-        })?;
-        let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
-        if text.is_empty() {
-            Ok(String::from_utf8_lossy(&out.stderr).trim().to_owned())
-        } else {
-            Ok(text)
-        }
+        run_usage_command(|| {let mut cmd=Command::new(agy_bin);cmd.arg("--version");cmd}, &CancellationToken::new(),Duration::from_secs(10))
     }
 
     fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError> {
@@ -1207,26 +1197,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
-        let mut cmd = Command::new(agy_bin);
-        cmd.args(["mcp", "add", HARNESS_MCP_SERVER_NAME, "node", script_path]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd.output().map_err(|e| ProviderError::Transport {
-            message: format!("failed to run agy mcp add: {e}"),
-            retryable: false,
-        })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            let stdout = String::from_utf8_lossy(&out.stdout);
-            return Err(ProviderError::Transport {
-                message: format!("agy mcp add failed: {} {}", err.trim(), stdout.trim()),
-                retryable: false,
-            });
-        }
-        Ok(())
+        run_usage_command(|| {let mut cmd=Command::new(agy_bin);cmd.args(["mcp","add",HARNESS_MCP_SERVER_NAME,"node",script_path]);cmd}, &CancellationToken::new(),Duration::from_secs(10)).map(|_|())
     }
 
     fn spawn_turn(
@@ -1711,10 +1682,8 @@ impl AgyBridge {
         let live_pids = Arc::clone(&self.live_pids);
         let usage_probe = Arc::clone(&self.usage_probe);
 
-        let agy_version = self
-            .record_version()
-            .unwrap_or_else(|_| "unknown".to_owned());
-        let mcp_reg_res = self.ensure_mcp_registered();
+        let agy_version = self.cached_version();
+        let mcp_checked = *self.mcp_checked.lock().expect("mcp_checked");
         let session_state = self.ensure_session_state(
             &session_id,
             &model_id,
@@ -1723,7 +1692,23 @@ impl AgyBridge {
         );
 
         Box::pin(async move {
-            mcp_reg_res?;
+            let setup_runner=Arc::clone(&runner);let setup_config=config.clone();
+            let setup=tokio::task::spawn_blocking(move || {
+                let bin=resolve_agy_bin(setup_config.agy_bin.as_deref());
+                let version=agy_version.map(Ok).unwrap_or_else(||setup_runner.version(&bin))?;
+                if setup_config.auto_register_mcp && !mcp_checked {
+                    if let (Some(cfg),Some(script))=(setup_config.mcp_config_path.as_deref(),setup_config.mcp_server_script.as_deref()) {
+                        ensure_harness_mcp_registered_with(cfg,script,|abs|setup_runner.mcp_add(&bin,abs))?;
+                    }
+                }
+                Ok::<_,ProviderError>(version)
+            });
+            let agy_version=tokio::select! {
+                _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
+                result=tokio::time::timeout(config.startup_timeout,setup)=>result
+                    .map_err(|_|ProviderError::Transport{message:"AGY_TIMEOUT: initialization deadline exceeded，可重试".into(),retryable:true})?
+                    .map_err(|e|ProviderError::Transport{message:e.to_string(),retryable:true})??,
+            };
             if model_id.trim().is_empty() {
                 return Err(ProviderError::Protocol {
                     message: "agy-bridge requires explicit model_id".to_owned(),
@@ -1749,12 +1734,12 @@ impl AgyBridge {
                 }
             }
 
-            let permit = concurrency
-                .acquire_owned()
-                .await
-                .map_err(|_| ProviderError::Protocol {
-                    message: "agy concurrency semaphore closed".to_owned(),
-                })?;
+            let permit = tokio::select! {
+                _=cancel.cancelled()=>return Err(ProviderError::Cancelled),
+                result=tokio::time::timeout(config.startup_timeout,concurrency.acquire_owned())=>result
+                    .map_err(|_|ProviderError::Transport{message:"AGY_TIMEOUT: concurrency wait deadline exceeded，可重试".into(),retryable:true})?
+                    .map_err(|_|ProviderError::Protocol{message:"agy concurrency semaphore closed".into()})?,
+            };
 
             let agent_name = agent_name_for_session(&session_id);
             if let Some(agents_dir) = config.agents_dir.as_deref() {
@@ -1819,6 +1804,7 @@ impl AgyBridge {
                 let _permit = permit;
                 let mut attempt = 0usize;
                 let mut current_conv = conv_id;
+                let turn_deadline=tokio::time::Instant::now()+config.turn_timeout;
 
                 loop {
                     let args = match build_turn_argv(
@@ -1834,12 +1820,20 @@ impl AgyBridge {
                         }
                     };
 
-                    let spawned = match runner.spawn_turn(&bin, &args, &cwd, &stdin_payload, &env_vars)
-                    {
-                        Ok(s) => s,
-                        Err(e) => {
-                            let _ = ev_tx.send(Err(e));
-                            break;
+                    let (spawn_tx,spawn_rx)=tokio::sync::oneshot::channel();
+                    let spawn_runner=Arc::clone(&runner);let spawn_bin=bin.clone();let spawn_cwd=cwd.clone();
+                    let spawn_payload=stdin_payload.clone();let spawn_env=env_vars.clone();
+                    tokio::task::spawn_blocking(move || {
+                        let result=spawn_runner.spawn_turn(&spawn_bin,&args,&spawn_cwd,&spawn_payload,&spawn_env);
+                        // A late child must not outlive the timed-out request that owned it.
+                        if let Err(Ok(child))=spawn_tx.send(result) {(child.kill_fn)(child.pid);}
+                    });
+                    let spawned=tokio::select! {
+                        _=cancel.cancelled()=>{let _=ev_tx.send(Err(ProviderError::Cancelled));break;},
+                        result=tokio::time::timeout(config.startup_timeout,spawn_rx)=>match result {
+                            Ok(Ok(Ok(child)))=>child,
+                            Ok(Ok(Err(error)))=>{let _=ev_tx.send(Err(error));break;},
+                            _=>{let _=ev_tx.send(Err(ProviderError::Transport{message:"AGY_TIMEOUT: spawn deadline exceeded，可重试".into(),retryable:true}));break;},
                         }
                     };
 
@@ -1873,12 +1867,21 @@ impl AgyBridge {
                     let mut exit_info: Option<(Option<i32>, String)> = None;
                     let mut pending_rate_limit: Option<String> = None;
                     let mut stdout_closed = false;
-
+                    let mut idle_deadline=tokio::time::Instant::now()+config.idle_timeout;
+                    let mut timed_out=false;
+                    let mut reap_deadline=None;
                     loop {
                         tokio::select! {
+                            _=tokio::time::sleep_until(turn_deadline.min(idle_deadline)), if !timed_out => {
+                                timed_out=true;we_killed=true;turn_tool_cancel.cancel();kill_fn(pid);
+                                reap_deadline=Some(tokio::time::Instant::now()+Duration::from_secs(2));
+                                let _=ev_tx.send(Err(ProviderError::Transport{message:"AGY_TIMEOUT: no output or turn deadline exceeded，回合失败，可重试".into(),retryable:true}));
+                            }
+                            _=async {if let Some(deadline)=reap_deadline {tokio::time::sleep_until(deadline).await;}}, if reap_deadline.is_some()=>break,
                             maybe_line = stdout_lines.recv(), if !stdout_closed => {
                                 match maybe_line {
                                     Some(line) => {
+                                        idle_deadline=tokio::time::Instant::now()+config.idle_timeout;
                                         let was_tool_active = parser.active_tool.is_some();
                                         let events = parser.feed_line(&line);
                                         if let Some(ref cid) = parser.conversation_id {
@@ -1964,6 +1967,7 @@ impl AgyBridge {
                         }
                     }
 
+                    if timed_out { live_pids.lock().expect("live_pids").remove(&pid); break; }
                     while let Ok(line) = stdout_lines.try_recv() {
                         let events = parser.feed_line(&line);
                         if let Some(ref cid) = parser.conversation_id {

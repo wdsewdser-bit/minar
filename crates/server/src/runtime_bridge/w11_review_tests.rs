@@ -1950,3 +1950,23 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
         assert!(mock.killed_count() > kills, "matching current run must still be killed");
     }
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch() {
+ let f=Fixture::new();let mock=Arc::new(AgyMock::new());
+ let bridge=Arc::new(AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,idle_timeout:Duration::from_millis(50),turn_timeout:Duration::from_secs(2),..Default::default()},mock.clone()));
+ f.service.registry.set_agy_bridge(bridge.clone());
+ f.service.registry.register(ProviderEntry{id:"agy".into(),kind:"agy".into(),base_url:"cli://fixture".into(),models:vec!["gemini-4-hydrogen-low".into()],has_key:true,provider:None});
+ let sid=f.create();
+ f.service.session_update(&f.admin,command("switch-agy-timeout",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"agy/gemini-4-hydrogen-low","thinking":"low"}}))).await.unwrap();
+ mock.push(vec![],Duration::from_secs(5));
+ f.service.turn_send(&f.admin,command("silent-agy",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").is_empty(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+ let finished=f.events(&sid,"run.finished");assert_eq!(finished[0]["status"],"failed");assert!(finished[0]["reason"].as_str().unwrap().contains("AGY_TIMEOUT"));
+ let state:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT state FROM session WHERE id=?1",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(state,"idle");
+ assert!(f.events(&sid,"provider.warning").iter().any(|w|w["code"]=="AGY_STARTING"));assert!(mock.killed_count()>0);
+ mock.push(vec![agy_init_line("retry-ok"),agy_result_line("retry-ok","retry succeeded")],Duration::ZERO);
+ f.service.turn_send(&f.admin,command("retry-agy",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"retry"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<2{tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+ assert_eq!(f.events(&sid,"run.finished")[1]["status"],"succeeded");bridge.shutdown(Duration::from_secs(1)).await;
+}

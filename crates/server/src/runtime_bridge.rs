@@ -816,6 +816,7 @@ impl RuntimeBackend for ProviderRegistry {
                         );
                     }
                 }
+                append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"}),None,auth::now_ms());
                 let stream = agy
                     .run_turn(
                         &session_id,
@@ -4367,6 +4368,11 @@ fn append_internal_event(
                      ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
                     (&evt_id, &sid, next_seq, &etype, at_ms, &rid, &payload_str),
                 )?;
+                if etype == "run.started" {
+                    tx.execute("UPDATE session SET state='running',updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+                } else if etype == "run.finished" {
+                    tx.execute("UPDATE session SET state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+                }
                 Ok(next_seq as u64)
             })
             .map_err(Error::from)

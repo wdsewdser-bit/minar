@@ -1329,3 +1329,28 @@ async fn shutdown_kills_live_child_processes() {
     assert!(bridge.live_child_pids().is_empty());
     assert!(!bridge.has_active_turn("ses-shutdown"));
 }
+
+#[tokio::test]
+async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
+ let tmp=TempDir::new("deadline");let runner=Arc::new(MockRunner::new());
+ runner.spawns.lock().unwrap().push_back(ScriptedSpawn{lines:vec![],delay_between_lines:Duration::ZERO,hold_open_after_lines:true,finish_tool_after:None,exit_code:Some(0),stderr:String::new()});
+ let bridge=AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,idle_timeout:Duration::from_millis(30),turn_timeout:Duration::from_secs(1),..Default::default()},runner.clone());
+ let mut stream=bridge.run_turn("deadline","run1","gemini-4-hydrogen-medium",tmp.path.to_string_lossy().as_ref(),vec![],"hello",None,CancellationToken::new()).await.unwrap();
+ let error=tokio::time::timeout(Duration::from_secs(2),std::future::poll_fn(|cx|stream.as_mut().poll_next(cx))).await.unwrap().unwrap().unwrap_err();assert!(error.to_string().contains("AGY_TIMEOUT"));
+ while std::future::poll_fn(|cx|stream.as_mut().poll_next(cx)).await.is_some() {}
+ assert!(runner.kill_count.load(Ordering::SeqCst)>0);assert!(!bridge.has_active_turn("deadline"));
+}
+
+#[tokio::test]
+async fn initialization_wait_is_bounded_without_blocking_tokio() {
+ struct SlowVersion;
+ impl AgyCommandRunner for SlowVersion {
+  fn version(&self,_:&Path)->Result<String,ProviderError>{std::thread::sleep(Duration::from_millis(120));Ok("slow".into())}
+  fn usage(&self,_:&Path)->Result<String,ProviderError>{unreachable!()}
+  fn mcp_add(&self,_:&Path,_:&str)->Result<(),ProviderError>{unreachable!()}
+  fn spawn_turn(&self,_:&Path,_:&[String],_:&Path,_:&str,_:&[(String,String)])->Result<SpawnedAgyTurn,ProviderError>{unreachable!()}
+ }
+ let bridge=AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,startup_timeout:Duration::from_millis(20),..Default::default()},Arc::new(SlowVersion));
+ let started=Instant::now();let result=bridge.run_turn("slow","r","gemini-4-hydrogen-medium",".",vec![],"hello",None,CancellationToken::new()).await;
+ assert!(result.err().unwrap().to_string().contains("initialization deadline"));assert!(started.elapsed()<Duration::from_millis(100));
+}
