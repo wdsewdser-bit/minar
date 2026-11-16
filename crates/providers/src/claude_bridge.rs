@@ -702,6 +702,9 @@ impl ClaudeStreamParser {
                         }));
                     }
                 }
+                "tail_stripped" | "tail_strip_cache_check" => {
+                    out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item:harness_types::NativeItem {backend:"claude-bridge".into(),kind:event_name.into(),payload:data.clone()} })));
+                }
                 "warning" => {
                     let code = data
                         .get("code")

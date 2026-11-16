@@ -355,6 +355,7 @@ test('jsonl_strip_post_strip_cache_miss_disables_tail_strip_and_warns', async (t
   const warnings = [];
   const session = new ClaudeBridgeSession({
     cwd: dir,
+    model: "haiku",
     transcriptPath: file,
     enableThinkingTailStrip: true,
     emitEvent: (ev) => {
@@ -404,6 +405,13 @@ test('jsonl_strip_post_strip_cache_miss_disables_tail_strip_and_warns', async (t
   assert.equal(direct.hit, true);
   assert.equal(direct.degrade, false);
   await session.stop();
+});
+
+for (const change of ['model','native_session','expired','prefix']) test('cache comparison excludes '+change,async(t)=>{
+ const dir=makeTempDir(t),file=path.join(dir,'compare.jsonl');writeJsonl(file,makeTwoTurnTranscript());let n=0;const warnings=[];
+ const session=new ClaudeBridgeSession({cwd:dir,model:'haiku',transcriptPath:file,enableThinkingTailStrip:true,selfCheckFn:OK_SELFCHECK,emitEvent:e=>{if(e.event==='warning')warnings.push(e);},sdkQuery:()=> (async function*(){n++;yield {type:'assistant',session_id:change==='native_session'&&n===2?'new':'same',uuid:'a'+n,message:{id:'m'+n,model:n===2&&change==='model'?'sonnet':'haiku',content:[{type:'text',text:'ok'}],usage:{cache_read_input_tokens:n===1?10000:0}}};yield {type:'result',session_id:change==='native_session'&&n===2?'new':'same',is_error:false,result:'ok'};})()});
+ await session.initialize();await (await session.sendTurn({prompt:'one'})).completion;session.stripTail();
+ const now=Date.now;try{if(change==='expired')Date.now=()=>now()+300000;const sum=await(await session.sendTurn({prompt:'two',...(change==='prefix'?{system_prompt:'new prefix'}:{})})).completion;assert.equal(sum.cache_check.comparable,false);assert.equal(sum.cache_check.degrade,false);assert.equal(session.capabilities.can_tail_strip_thinking,true);assert(!warnings.some(w=>w.data.code==='TAIL_STRIP_CACHE_MISS_DEGRADED'));}finally{Date.now=now;await session.stop();}
 });
 
 test('jsonl_strip_concurrent_lockfile_blocks_parallel_strip', (t) => {

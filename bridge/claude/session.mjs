@@ -715,6 +715,9 @@ export class ClaudeBridgeSession {
       resumeSessionAt,
     });
 
+    this.activeTurn.requestedModel = params.model ?? this.model;
+    this.activeTurn.startedAt = Date.now();
+    this.activeTurn.systemFingerprint = JSON.stringify(params.system_prompt ?? this.systemPrompt);
     this.transition(SessionState.REQUESTING, `send_turn:${turnId}`);
     this.emit('turn_started', {
       turn_id: turnId,
@@ -1080,6 +1083,7 @@ export class ClaudeBridgeSession {
 
     if (msg.type === 'assistant' && msg.message) {
       this.activeTurn?.recordAssistantMessage(msg);
+      if(this.activeTurn && msg.message.model && msg.message.model!=="<synthetic>")this.activeTurn.actualModel=msg.message.model;
       // Match Rust's public checkpoint stream, including intermediate tool-closed UUIDs.
       const observed = this.activeTurn?.assistantUuids.at(-1);
       if (this.sessionId && typeof msg.uuid === 'string' && msg.uuid.length > 0 &&
@@ -1136,17 +1140,16 @@ export class ClaudeBridgeSession {
     const turn = this.activeTurn;
     const usage = turn ? turn.summarizeUsage() : { perRequest: [], lastRequest: null, resultUsage: null };
     const nextCacheRead =
-      usage.lastRequest?.cache_read ?? usage.resultUsage?.cache_read ?? 0;
+      usage.perRequest?.[0]?.cache_read ?? usage.resultUsage?.cache_read ?? 0;
 
     let cacheCheck = null;
     if (this.#pendingStripCacheCheck) {
-      cacheCheck = verifyPostStripCacheHit({
-        prevCacheRead: this.#pendingStripCacheCheck.prevCacheRead,
-        prevCacheWrite: this.#pendingStripCacheCheck.prevCacheWrite,
-        nextCacheRead,
-        minCacheableTokens: this.capabilities.min_cacheable_prefix_tokens ?? 1024,
-        fixedDeltaTokens: CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens,
-      });
+      const baseline=this.#pendingStripCacheCheck;
+      const model=turn?.actualModel ?? turn?.requestedModel;
+      const incomparable=!model||!baseline.model ? "model identity missing" : model!==baseline.model ? "model changed" : this.sessionId!==baseline.sessionId ? "native session changed" : turn?.systemFingerprint!==baseline.systemFingerprint ? "system prefix changed" : !turn?.startedAt || turn.startedAt-baseline.atMs<0 || Date.now()-baseline.atMs>240000 ? "cache comparison window expired" : null;
+      cacheCheck = incomparable
+        ? {checked:false,comparable:false,degrade:false,reason:`不可比较 / Incomparable: ${incomparable}`,nextCacheRead,baseline:baseline.prevCacheRead}
+        : {...verifyPostStripCacheHit({prevCacheRead:baseline.prevCacheRead,prevCacheWrite:baseline.prevCacheWrite,nextCacheRead,minCacheableTokens:this.capabilities.min_cacheable_prefix_tokens??1024,fixedDeltaTokens:CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens}),comparable:true};
       this.#pendingStripCacheCheck = null;
       if (cacheCheck.degrade) {
         this.enableThinkingTailStrip = false;
@@ -1158,6 +1161,9 @@ export class ClaudeBridgeSession {
 
     const summary = {
       turn_id: turn?.turnId || null,
+      model: turn?.actualModel ?? turn?.requestedModel,
+      at_ms: Date.now(),
+      system_fingerprint: turn?.systemFingerprint,
       session_id: this.sessionId,
       is_error: Boolean(turn?.resultEvent?.is_error),
       result_text: turn?.resultEvent?.result ?? null,
@@ -1178,6 +1184,7 @@ export class ClaudeBridgeSession {
     }
     this.lastTurnSummary = summary;
     this.activeTurn = null;
+    if(cacheCheck)this.emit("tail_strip_cache_check",cacheCheck);
     this.emit('turn_completed', summary);
     return summary;
   }
@@ -1319,6 +1326,10 @@ export class ClaudeBridgeSession {
         const lastReq = this.lastTurnSummary?.usage?.lastRequest || this.lastTurnSummary?.usage?.resultUsage;
         if (lastReq) {
           this.#pendingStripCacheCheck = {
+            model: this.lastTurnSummary.model,
+            sessionId: this.lastTurnSummary.session_id,
+            atMs: this.lastTurnSummary.at_ms,
+            systemFingerprint: this.lastTurnSummary.system_fingerprint,
             prevCacheRead: lastReq.cache_read ?? 0,
             prevCacheWrite: lastReq.cache_write ?? 0,
           };
