@@ -3443,7 +3443,7 @@ impl RuntimeService {
                     }
                     if let Some(bt) = &t_upd_str {
                         tx.execute(
-                            "UPDATE session SET baseline_tier=?1, updated_at_ms=?2 WHERE id=?3",
+                            "UPDATE session SET baseline_tier=?1, active_tier=CASE WHEN state='idle' THEN ?1 ELSE active_tier END, updated_at_ms=?2 WHERE id=?3",
                             (bt, now, &sid),
                         )?;
                     }
@@ -4439,9 +4439,9 @@ fn append_internal_event(
                     (&evt_id, &sid, next_seq, &etype, at_ms, &rid, &payload_str),
                 )?;
                 if etype == "run.started" {
-                    tx.execute("UPDATE session SET state='running',updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+                    tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
                 } else if etype == "run.finished" {
-                    tx.execute("UPDATE session SET state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
+                    tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
                 }
                 Ok(next_seq as u64)
             })

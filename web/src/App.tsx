@@ -816,7 +816,7 @@ export function App() {
               <div>
                 <strong>{activeSession()?.title ?? "未选择会话 / No Session"}</strong>
                 <Show when={activeSession()}><div class="row-gap">
-                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value,explicit_model:null,thinking:null})}>
+                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value})}>
                     <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
                   </select>
                   <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>

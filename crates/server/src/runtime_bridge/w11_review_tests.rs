@@ -632,6 +632,17 @@ async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tier_update_preserves_explicit_model_and_synchronizes_idle_active_tier() {
+    let f=Fixture::new();let sid=f.create();
+    for (id,patch) in [("select",json!({"explicit_model":"test/two","thinking":"high"})),("tier",json!({"baseline_tier":"low"}))] {
+        f.service.session_update(&f.admin,command(id,json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":patch}))).await.unwrap();
+    }
+    let values:(String,String,String,String)=f.service.store.read_with(|c|Ok(c.query_row("SELECT baseline_tier,active_tier,model_id,settings_json FROM session WHERE id=?1",[&sid],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?)).unwrap();
+    assert_eq!((&values.0,&values.1,&values.2),(&"low".into(),&"low".into(),&"two".into()));
+    assert_eq!(serde_json::from_str::<Value>(&values.3).unwrap()["explicit_model"],"test/two");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn invalid_evidence_preserves_done_and_blocked_status() {
     let f=Fixture::new();let sid=f.create();
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"Answer<note kind="progress" status="done" evidence="change-42">written</note><note kind="progress" status="blocked" evidence="99999">blocked</note>"#.into()}]);
