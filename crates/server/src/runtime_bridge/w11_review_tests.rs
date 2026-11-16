@@ -1532,20 +1532,55 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
     }
 }
 
-#[test]
-fn backend_cancel_signals_require_matching_run_id() {
-    // 旧 run 的停止请求：活跃 run 不匹配，绝不发兜底强杀。
-    assert!(!should_signal_backend_cancel(false, false, Some("run-new"), "run-old"));
-    assert!(!should_signal_backend_cancel(false, true, Some("run-new"), "run-old"));
-    assert!(!should_signal_backend_cancel(false, false, None, "run-old"));
-    // 命中同一 run：仅在 actor 未能取消或已在取消中时兜底。
-    assert!(should_signal_backend_cancel(false, false, Some("run-1"), "run-1"));
-    assert!(should_signal_backend_cancel(false, true, Some("run-1"), "run-1"));
-    assert!(!should_signal_backend_cancel(true, false, Some("run-1"), "run-1"));
-    // steer：取消前后必须是同一个活跃回合。
-    assert!(!should_signal_backend_cancel_for_active_run(false, false, Some("run-1"), Some("run-2")));
-    assert!(!should_signal_backend_cancel_for_active_run(false, false, Some("run-1"), None));
-    assert!(should_signal_backend_cancel_for_active_run(false, false, Some("run-1"), Some("run-1")));
-    assert!(should_signal_backend_cancel_for_active_run(false, true, Some("run-1"), Some("run-1")));
-    assert!(!matched_active_run(None, None));
+// Both interrupt and steer use this exact await/fallback path. The controlled
+// cancel stub cannot return until A has exited and B's receiver is installed.
+#[tokio::test]
+async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
+    for (was_cancelling, actor_cancelled) in [(true, true), (true, false), (false, false)] {
+        let f = Fixture::new();
+        let mock = Arc::new(AgyMock::new());
+        let bridge = install_agy(&f.service.registry, mock.clone());
+        let sid = "handoff";
+        mock.push(vec![agy_init_line("conv-handoff")], Duration::from_secs(30));
+        mock.push(vec![agy_init_line("conv-handoff")], Duration::from_secs(30));
+        let mut a = bridge.run_turn(sid, "A", "gemini-4-hydrogen-low", ".",
+            vec![], "A", None, CancellationToken::new()).await.unwrap();
+        assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("A"));
+        let (entered_tx, entered_rx) = oneshot::channel();
+        let (resume_tx, resume_rx) = oneshot::channel();
+        let cancel_stub = async {
+            entered_tx.send(()).unwrap();
+            resume_rx.await.unwrap();
+            Ok::<_, Error>(actor_cancelled)
+        };
+        let request = cancel_with_agy_fallback(
+            Some(&bridge), sid, Some("A"), was_cancelling, cancel_stub);
+        let handoff = async {
+            entered_rx.await.unwrap();
+            assert!(bridge.signal_run_cancel(sid, "A"));
+            while a.next().await.is_some() {}
+            let b = bridge.run_turn(sid, "B", "gemini-4-hydrogen-low", ".",
+                vec![], "B", None, CancellationToken::new()).await.unwrap();
+            assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
+            let kills = mock.killed_count();
+            resume_tx.send(()).unwrap();
+            (b, kills)
+        };
+        let (result, (mut b, kills)) = tokio::time::timeout(
+            Duration::from_secs(5), async { tokio::join!(request, handoff) }
+        ).await.unwrap();
+        assert_eq!(result.unwrap(), (actor_cancelled, false), "stale request must enqueue no cancel to B");
+        // The send result above proves no cancel was enqueued, independently of
+        // when the consumer runs; also check its state and the process kill count.
+        assert!(!bridge.is_turn_cancelling(sid));
+        assert_eq!(mock.killed_count(), kills);
+        assert_eq!(bridge.active_turn_run_id(sid).as_deref(), Some("B"));
+        let current = cancel_with_agy_fallback(Some(&bridge), sid, Some("B"), false,
+            async { Ok::<_, Error>(false) }).await.unwrap();
+        assert_eq!(current, (false, true), "current run must receive a cancel");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while b.next().await.is_some() {}
+        }).await.unwrap();
+        assert!(mock.killed_count() > kills, "matching current run must still be killed");
+    }
 }

@@ -1391,6 +1391,23 @@ impl AgyBridge {
         }
     }
 
+    /// Atomically bind cancellation to the expected run, never a replacement turn.
+    pub fn signal_run_cancel(&self, session_id: &str, expected_run_id: &str) -> bool {
+        let tx = self
+            .active_turns
+            .lock()
+            .expect("active_turns")
+            .get(session_id)
+            .filter(|c| c.run_id == expected_run_id
+                && !c.finished.load(std::sync::atomic::Ordering::Acquire))
+            .map(|c| c.cancel_tx.clone());
+        if let Some(tx) = tx {
+            tx.send(()).is_ok()
+        } else {
+            false
+        }
+    }
+
     /// 当前活跃回合的 run_id（无活跃回合时返回 None）。
     /// Run id of the currently active turn for this session, if any.
     pub fn active_turn_run_id(&self, session_id: &str) -> Option<String> {

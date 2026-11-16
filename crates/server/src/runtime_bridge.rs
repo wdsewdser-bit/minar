@@ -3321,27 +3321,16 @@ impl RuntimeService {
                     .registry
                     .claude_bridge()
                     .and_then(|claude| claude.active_turn_run_id(&session_id));
-                let actor_cancelled = handle.cancel_active_turn().await.unwrap_or(false);
-                if let Some(agy) = self.registry.agy_bridge() {
-                    // 兜底强杀同样必须落在同一个回合上：取消前后活跃 run 必须一致，
-                    // 否则会误杀刚启动的新回合。
-                    // The fallback cancel must target the same run observed before cancellation.
-                    let agy_run_after = agy.active_turn_run_id(&session_id);
-                    if should_signal_backend_cancel_for_active_run(
-                        actor_cancelled,
-                        was_cancelling,
-                        agy_run_before.as_deref(),
-                        agy_run_after.as_deref(),
-                    ) {
-                        agy.signal_session_cancel(&session_id);
-                    }
-                }
-                if let Some(claude) = self.registry.claude_bridge() {
-                    let claude_run_after = claude.active_turn_run_id(&session_id);
-                    if !actor_cancelled
-                        && matched_active_run(claude_run_before.as_deref(), claude_run_after.as_deref())
+                let agy = self.registry.agy_bridge();
+                let (actor_cancelled, _) = cancel_with_agy_fallback(
+                    agy.as_deref(), &session_id, agy_run_before.as_deref(), was_cancelling,
+                    async { Ok::<_, Error>(handle.cancel_active_turn().await.unwrap_or(false)) },
+                ).await?;
+                if !actor_cancelled {
+                    if let (Some(claude), Some(run_id)) =
+                        (self.registry.claude_bridge(), claude_run_before.as_deref())
                     {
-                        claude.signal_session_cancel(&session_id);
+                        signal_claude_run_cancel(&claude, run_id).await;
                     }
                 }
             }
@@ -3655,37 +3644,15 @@ impl RuntimeService {
             .to_owned();
 
         let handle = self.ensure_session(&session_id)?;
-        let agy_run = self
-            .registry
-            .agy_bridge()
-            .and_then(|agy| agy.active_turn_run_id(&session_id));
-        let was_cancelling = self
-            .registry
-            .agy_bridge()
-            .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
-        let claude_run = self
-            .registry
-            .claude_bridge()
-            .and_then(|claude| claude.active_turn_run_id(&session_id));
-        let cancelled = handle
-            .cancel_run(RunId::new(&run_id))
-            .await
-            .map_err(|_| Error::internal())?;
-        if let Some(agy) = self.registry.agy_bridge() {
-            // 兜底强杀前必须核对 run_id：针对旧 run 的停止请求不得取消已经启动的新 run。
-            // The fallback kill must match the requested run id, never just "session is busy".
-            if should_signal_backend_cancel(
-                cancelled,
-                was_cancelling,
-                agy_run.as_deref(),
-                &run_id,
-            ) {
-                agy.signal_session_cancel(&session_id);
-            }
-        }
-        if let Some(claude) = self.registry.claude_bridge() {
-            if !cancelled && claude_run.as_deref() == Some(run_id.as_str()) {
-                claude.signal_session_cancel(&session_id);
+        let agy = self.registry.agy_bridge();
+        let was_cancelling = agy.as_ref().is_some_and(|agy| agy.is_turn_cancelling(&session_id));
+        let (cancelled, _) = cancel_with_agy_fallback(
+            agy.as_deref(), &session_id, Some(&run_id), was_cancelling,
+            async { handle.cancel_run(RunId::new(&run_id)).await.map_err(|_| Error::internal()) },
+        ).await?;
+        if !cancelled {
+            if let Some(claude) = self.registry.claude_bridge() {
+                signal_claude_run_cancel(&claude, &run_id).await;
             }
         }
         let op_id = format!("op_{}", auth::random_secret()?);
@@ -3810,31 +3777,35 @@ fn parse_session_selector(value: &Value, tier: Tier) -> Result<harness_types::Mo
         duration: harness_types::OverrideDuration::Pinned })
 }
 
-/// 兜底后端取消是否应发出：请求针对的 run 必须仍是该会话的活跃回合。
-/// Whether a fallback backend cancel may fire: the requested run must still be active.
-fn should_signal_backend_cancel(
-    actor_cancelled: bool,
+/// Await the actor, then atomically bind escalation to the original run's receiver.
+/// A snapshot, even after await, cannot authorize a session-level cancel.
+/// Returns (actor_cancelled, backend_signalled) so callers can observe escalation.
+async fn cancel_with_agy_fallback<E>(
+    agy: Option<&AgyBridge>,
+    session_id: &str,
+    expected_run_id: Option<&str>,
     was_cancelling: bool,
-    active_run_id: Option<&str>,
-    target_run_id: &str,
-) -> bool {
-    active_run_id == Some(target_run_id) && (was_cancelling || !actor_cancelled)
+    cancel: impl std::future::Future<Output = std::result::Result<bool, E>>,
+) -> std::result::Result<(bool, bool), E> {
+    let cancelled = cancel.await?;
+    let signalled = if was_cancelling || !cancelled {
+        match (agy, expected_run_id) {
+            (Some(agy), Some(run_id)) => agy.signal_run_cancel(session_id, run_id),
+            _ => false,
+        }
+    } else {
+        false
+    };
+    Ok((cancelled, signalled))
 }
 
-/// 取消前后仍是同一个活跃回合 / Same active run before and after (no explicit run id case).
-fn matched_active_run(before: Option<&str>, after: Option<&str>) -> bool {
-    matches!((before, after), (Some(b), Some(a)) if b == a)
-}
-
-/// steer 的兜底取消：只有同一回合仍活跃才允许二次信号，避免误杀新回合。
-/// Steer fallback cancel, bound to the run that was active before the actor cancel.
-fn should_signal_backend_cancel_for_active_run(
-    actor_cancelled: bool,
-    was_cancelling: bool,
-    run_before: Option<&str>,
-    run_after: Option<&str>,
-) -> bool {
-    matched_active_run(run_before, run_after) && (was_cancelling || !actor_cancelled)
+/// Claude already binds CancelStep's receiver to run_id under the active-turns lock.
+async fn signal_claude_run_cancel(claude: &ClaudeBridge, run_id: &str) {
+    use harness_providers::BackendControl;
+    let _ = claude.command(harness_types::BackendCommand::CancelStep {
+        run_id: RunId::new(run_id),
+        step_id: StepId::new(""),
+    }).await;
 }
 
 fn record_runtime_error(dispatcher: &Dispatcher, session_id: &str, run_id: Option<&str>, phase: &str, error: &str) {

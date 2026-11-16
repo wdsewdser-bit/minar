@@ -545,6 +545,39 @@ impl AgyCommandRunner for MockRunner {
 }
 
 #[tokio::test]
+async fn run_cancel_rejects_replaced_receiver_and_accepts_current_run() {
+    let tmp = TempDir::new("run-cancel");
+    let runner = Arc::new(MockRunner::new());
+    for _ in 0..2 {
+        runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+            lines: vec![], delay_between_lines: Duration::ZERO,
+            hold_open_after_lines: true, finish_tool_after: None,
+            exit_code: Some(0), stderr: String::new(),
+        });
+    }
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        auto_register_mcp: false, ..AgyBridgeConfig::default()
+    }, runner.clone());
+    let cwd = tmp.path.to_string_lossy();
+    let mut a = bridge.run_turn("s", "A", "gemini-4-hydrogen-low", cwd.as_ref(),
+        vec![], "A", None, CancellationToken::new()).await.unwrap();
+    assert!(!bridge.signal_run_cancel("other-session", "A"));
+    assert!(!bridge.signal_run_cancel("s", "wrong-run"));
+    assert!(bridge.signal_run_cancel("s", "A"));
+    while next_item(&mut a).await.is_some() {}
+    let mut b = bridge.run_turn("s", "B", "gemini-4-hydrogen-low", cwd.as_ref(),
+        vec![], "B", None, CancellationToken::new()).await.unwrap();
+    let kills = runner.kill_count.load(Ordering::SeqCst);
+    assert!(!bridge.signal_run_cancel("s", "A"));
+    assert!(!bridge.is_turn_cancelling("s"));
+    assert_eq!(runner.kill_count.load(Ordering::SeqCst), kills);
+    assert!(bridge.signal_run_cancel("s", "B"));
+    while next_item(&mut b).await.is_some() {}
+    assert!(runner.kill_count.load(Ordering::SeqCst) > kills);
+    assert!(!bridge.signal_run_cancel("s", "B"));
+}
+
+#[tokio::test]
 async fn steer_immediate_kill_during_generation_and_tool_grace_period_and_resume_prefix() {
     let tmp = TempDir::new("steer");
     let agents_dir = tmp.path.join("agents");
