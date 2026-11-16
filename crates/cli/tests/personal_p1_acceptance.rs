@@ -1089,6 +1089,140 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
 }
 
 #[test]
+fn anti_slump_two_failures_in_one_run_code_escalate() {
+    offline_test(|root| async move {
+        let h = TestHarness::start_at(&root, None).await;
+        for enabled in [false, true] {
+            let work = root.join(format!("compact-slump-{enabled}"));
+            std::fs::create_dir(&work).unwrap();
+            let token = h.pair_web(&format!("compact-slump-{enabled}"));
+            let (mut ws, sid) = init_and_sub(
+                &h,
+                &token,
+                &format!("compact-slump-{enabled}"),
+                work.to_str().unwrap(),
+                "vanilla_classic",
+            )
+            .await;
+            patch_features(
+                &mut ws,
+                &sid,
+                "compact-slump",
+                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled}),
+            )
+            .await;
+            let (current, _) = rpc_call(
+                &mut ws,
+                "get",
+                "session.get",
+                json!({"session_id":sid,"include":"summary"}),
+            )
+            .await;
+            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+            assert!(r["error"].is_null(), "{r}");
+            h.provider.take_requests();
+            h.provider.push_events_script(
+                vec![
+                    call(
+                        "compact-double-fail",
+                        "run_code",
+                        json!({"code":"await h.bash('node -e \"process.exit(7)\"'); return await h.bash('node -e \"process.exit(7)\"');"}),
+                    ),
+                    ModelEvent::Finished {
+                        finish_reason: "tool_calls".into(),
+                        native_finish_reason: None,
+                    },
+                ],
+                Duration::from_millis(1),
+            );
+            h.provider.push_text_script(&["recovered"]);
+            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+            assert!(r["error"].is_null(), "{r}");
+            collect_until_finalized(&mut ws, true).await;
+            let requests = h.provider.take_requests();
+            assert_eq!(
+                requests.last().unwrap().model_id,
+                if enabled { "model-a" } else { "model-low" }
+            );
+            assert_eq!(
+                tool_outputs(requests.last().unwrap())
+                    .join("\n")
+                    .contains("ANTI-SLUMP"),
+                enabled
+            );
+        }
+    });
+}
+
+#[test]
+fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
+    offline_test(|root| async move {
+        let h = TestHarness::start_at(&root, None).await;
+        for enabled in [false, true] {
+            let work = root.join(format!("compact-slump-{enabled}"));
+            std::fs::create_dir(&work).unwrap();
+            let token = h.pair_web(&format!("compact-slump-{enabled}"));
+            let (mut ws, sid) = init_and_sub(
+                &h,
+                &token,
+                &format!("compact-slump-{enabled}"),
+                work.to_str().unwrap(),
+                "vanilla_classic",
+            )
+            .await;
+            patch_features(
+                &mut ws,
+                &sid,
+                "compact-slump",
+                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled}),
+            )
+            .await;
+            let (current, _) = rpc_call(
+                &mut ws,
+                "get",
+                "session.get",
+                json!({"session_id":sid,"include":"summary"}),
+            )
+            .await;
+            let(r,_)=rpc_call(&mut ws,"low","session.update",json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low"))})).await;
+            assert!(r["error"].is_null(), "{r}");
+            h.provider.take_requests();
+            for n in 0..2 {
+                h.provider.push_events_script(
+                    vec![
+                        call(
+                            &format!("compact-fail-{n}"),
+                            "run_code",
+                            json!({"code": if n == 0 { "return await h.bash('node -e \"process.exit(7)\"');" } else { "await h.bash('node -e \"process.exit(0)\"'); return await h.bash('node -e \"process.exit(7)\"');" }}),
+                        ),
+                        ModelEvent::Finished {
+                            finish_reason: "tool_calls".into(),
+                            native_finish_reason: None,
+                        },
+                    ],
+                    Duration::from_millis(1),
+                );
+            }
+            h.provider.push_text_script(&["recovered"]);
+            let(r,_)=rpc_call(&mut ws,"send","turn.send",json!({"session_id":sid,"content":[{"type":"text","text":"two compact failures"}],"command":cmd_envelope(&format!("{sid}-failures"))})).await;
+            assert!(r["error"].is_null(), "{r}");
+            collect_until_finalized(&mut ws, true).await;
+            let requests = h.provider.take_requests();
+            assert_eq!(
+                requests.last().unwrap().model_id,
+                "model-low"
+            );
+            assert_eq!(
+                tool_outputs(requests.last().unwrap())
+                    .join("\n")
+                    .contains("ANTI-SLUMP"),
+                false
+            );
+        }
+    });
+}
+
+#[test]
 fn thinking_tail_strip_honors_session_feature_through_real_controller() {
     offline_test(|root| async move {
         use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};

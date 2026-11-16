@@ -289,6 +289,7 @@ mod tests {
                     tracked_op_succeeded: false,
                     preflight_status: None,
                     slump_signal: None,
+                    slump_outcomes: Vec::new(),
                 }
             })
         }

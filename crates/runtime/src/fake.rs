@@ -326,6 +326,7 @@ impl ToolRunner for FakeToolRunner {
                     squash_requested: false,
                     preflight_status: None,
                     slump_signal: None,
+                    slump_outcomes: Vec::new(),
                 };
             }
             match scripted {

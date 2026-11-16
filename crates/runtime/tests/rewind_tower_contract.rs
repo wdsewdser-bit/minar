@@ -1127,6 +1127,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
             tracked_op_succeeded: true,
             preflight_status: Some(PreflightCompileStatus::Failed),
             slump_signal: None,
+            slump_outcomes: Vec::new(),
         },
     ]));
 
@@ -2022,6 +2023,7 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
         tracked_op_succeeded: true,
         preflight_status: Some(PreflightCompileStatus::Failed),
         slump_signal: None,
+        slump_outcomes: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2702,6 +2704,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         tracked_op_succeeded: true,
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
+        slump_outcomes: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2784,6 +2787,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         tracked_op_succeeded: true,
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
+        slump_outcomes: Vec::new(),
     }]));
     let mem_sid = SessionId("sess-mem-revert-compact".to_string());
     let mem_cfg = SessionActorConfig::new(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))

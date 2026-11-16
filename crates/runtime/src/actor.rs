@@ -121,6 +121,9 @@ pub struct ToolExecResult {
     pub preflight_status: Option<PreflightCompileStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub slump_signal: Option<SlumpSignal>,
+    /// 有序内部结果：None 成功重置，Some 失败。/ Ordered inner outcomes: None resets on success, Some records failure.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub slump_outcomes: Vec<Option<SlumpSignal>>,
 }
 
 impl ToolExecResult {
@@ -134,6 +137,7 @@ impl ToolExecResult {
             tracked_op_succeeded: false,
             preflight_status: None,
             slump_signal: None,
+            slump_outcomes: Vec::new(),
         }
     }
 
@@ -2022,7 +2026,27 @@ where
                     }
 
                     let mut escalation_record = None;
-                    if let Some(sig) = res.slump_signal.take() {
+                    // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
+                    let outcomes = if res.slump_outcomes.is_empty() {
+                        if let Some(sig) = res.slump_signal.take() {
+                            vec![Some(sig)]
+                        } else if !res.is_error
+                            && (SlumpGuard::is_tracked_tool(&tc.name)
+                                || res.tracked_op_succeeded
+                                || res.applied_file_changes > 0)
+                        {
+                            vec![None]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        std::mem::take(&mut res.slump_outcomes)
+                    };
+                    for outcome in outcomes {
+                        let Some(sig) = outcome else {
+                            self.slump_guard.record_tracked_success();
+                            continue;
+                        };
                         let active_tier = self.tier_router.active().tier;
                         if let Some(esc) =
                             self.slump_guard
@@ -2041,15 +2065,6 @@ where
                             turn.rejections.push(esc.rejection.clone());
                             turn.slump_escalations.push(esc.clone());
                             escalation_record = Some(esc);
-                        }
-                    } else if !res.is_error {
-                        // TODO(W12): W12 工具层接入 `Compact2` 时在此消费内部 `h.edit`/`h.bash` 成功信号。
-                        // TODO(W12): W12 will populate `tracked_op_succeeded` from `Compact2`/`run_code`.
-                        if SlumpGuard::is_tracked_tool(&tc.name)
-                            || res.tracked_op_succeeded
-                            || res.applied_file_changes > 0
-                        {
-                            self.slump_guard.record_tracked_success();
                         }
                     }
 

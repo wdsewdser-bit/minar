@@ -1293,7 +1293,7 @@ struct SessionRunCodeHost {
     tokio_handle: tokio::runtime::Handle,
     async_cancel: CancellationToken,
     tracked_op_succeeded: bool,
-    slump_signal: Option<harness_runtime::SlumpSignal>,
+    slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
 }
 
 struct RpcCancelHookGuard {
@@ -1408,13 +1408,16 @@ impl RunCodeHost for SessionRunCodeHost {
             gw.call_tool_with_cancel(tool, args, cancel)
         };
         let signal = gateway_slump_signal(tool, result.as_ref());
-        if signal.is_some() { self.slump_signal=signal; self.tracked_op_succeeded=false; }
+        if let Some(signal) = signal {
+            self.slump_outcomes.push(Some(signal));
+            self.tracked_op_succeeded = false;
+        }
         let val=result?;
         if is_mutating_tool(tool) {
             let bash_aborted = matches!(tool, "bash" | "h.bash")
                 && val["status"] != "succeeded";
             if !bash_aborted && gateway_slump_signal(tool, Ok(&val)).is_none() {
-                self.slump_signal=None;
+                self.slump_outcomes.push(None);
                 self.tracked_op_succeeded = true;
             }
         }
@@ -1564,6 +1567,7 @@ impl ToolRunner for SessionToolRunner {
                     tracked_op_succeeded: false,
                     preflight_status: None,
                     slump_signal: None,
+                    slump_outcomes: Vec::new(),
                 };
             }
 
@@ -1594,6 +1598,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: false,
                         preflight_status: None,
                         slump_signal: None,
+                        slump_outcomes: Vec::new(),
                     };
                 };
                 let squash_transaction = input
@@ -1631,7 +1636,7 @@ impl ToolRunner for SessionToolRunner {
                         tokio_handle,
                         async_cancel,
                         tracked_op_succeeded: false,
-                        slump_signal: None,
+                        slump_outcomes: Vec::new(),
                     };
                     let exec_res = {
                         let mut runner = run_code_runner.lock().expect("run_code_runner");
@@ -1649,7 +1654,7 @@ impl ToolRunner for SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_signal))
+                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_outcomes))
                 });
 
                 let joined = tokio::select! {
@@ -1664,7 +1669,7 @@ impl ToolRunner for SessionToolRunner {
                 });
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_signal)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
                             let t2 = match pf.status {
@@ -1734,7 +1739,8 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: squash_transaction && report.squash_allowed,
                                     tracked_op_succeeded,
                                     preflight_status: pf_status,
-                                    slump_signal: slump_signal.clone(),
+                                    slump_signal: None,
+                                    slump_outcomes: slump_outcomes.clone(),
                                 }
                             }
                             Ok(outcome) => {
@@ -1772,7 +1778,8 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: false,
                                     tracked_op_succeeded: false,
                                     preflight_status: pf_status,
-                                    slump_signal: slump_signal.clone(),
+                                    slump_signal: None,
+                                    slump_outcomes: slump_outcomes.clone(),
                                 }
                             }
                             Err(err) => {
@@ -1802,7 +1809,8 @@ impl ToolRunner for SessionToolRunner {
                                     squash_requested: false,
                                     tracked_op_succeeded: false,
                                     preflight_status: pf_status,
-                                    slump_signal: slump_signal.clone(),
+                                    slump_signal: None,
+                                    slump_outcomes: slump_outcomes.clone(),
                                 }
                             }
                         }
@@ -1834,6 +1842,7 @@ impl ToolRunner for SessionToolRunner {
                             tracked_op_succeeded: false,
                             preflight_status: None,
                             slump_signal: None,
+                            slump_outcomes: Vec::new(),
                         }
                     }
                 };
@@ -1866,6 +1875,7 @@ impl ToolRunner for SessionToolRunner {
                     tracked_op_succeeded: false,
                     preflight_status: None,
                     slump_signal: None,
+                    slump_outcomes: Vec::new(),
                 };
             }
 
@@ -1900,6 +1910,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: false,
                         preflight_status: None,
                         slump_signal: None,
+                        slump_outcomes: Vec::new(),
                     };
                 }
 
@@ -1920,6 +1931,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: false,
                         preflight_status: None,
                         slump_signal: None,
+                        slump_outcomes: Vec::new(),
                     };
                 };
 
@@ -1934,6 +1946,7 @@ impl ToolRunner for SessionToolRunner {
                             tracked_op_succeeded: false,
                             preflight_status: None,
                             slump_signal: None,
+                            slump_outcomes: Vec::new(),
                         };
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -1968,6 +1981,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: false,
                         preflight_status: None,
                         slump_signal: None,
+                        slump_outcomes: Vec::new(),
                     };
                 }
             }
@@ -2059,6 +2073,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: is_mutating_tool(&name) && slump_signal.is_none() && (!matches!(name.as_str(),"bash"|"h.bash") || val["status"]=="succeeded"),
                         preflight_status: pf_status,
                         slump_signal,
+                        slump_outcomes: Vec::new(),
                     }
                 }
                 Err(err) => {
@@ -2090,6 +2105,7 @@ impl ToolRunner for SessionToolRunner {
                         tracked_op_succeeded: false,
                         preflight_status: None,
                         slump_signal: err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
+                        slump_outcomes: Vec::new(),
                     }
                 }
             }
