@@ -1070,6 +1070,14 @@ export class ClaudeBridgeSession {
 
     if (msg.type === 'assistant' && msg.message) {
       this.activeTurn?.recordAssistantMessage(msg);
+      // Match Rust's public checkpoint stream, including intermediate tool-closed UUIDs.
+      const observed = this.activeTurn?.assistantUuids.at(-1);
+      if (this.sessionId && typeof msg.uuid === 'string' && msg.uuid.length > 0 &&
+          observed?.uuid === msg.uuid && observed.tool_closed === true) {
+        let anchors = this.#safeRewindAnchors.get(this.sessionId);
+        if (!anchors) this.#safeRewindAnchors.set(this.sessionId, anchors = new Set());
+        anchors.add(msg.uuid);
+      }
       const content = Array.isArray(msg.message.content) ? msg.message.content : [];
       for (const block of content) {
         if (block?.type === 'tool_use') {
@@ -1149,11 +1157,14 @@ export class ClaudeBridgeSession {
       last_assistant_uuid: turn?.lastAssistantUuid || null,
       safe_rewind_anchor: turn?.safeRewindAnchor || null,
     };
-    if (summary.session_id && summary.safe_rewind_anchor &&
-        summary.assistant_uuids.some((u) => u.uuid === summary.safe_rewind_anchor && u.tool_closed === true)) {
+    if (summary.session_id) {
       let anchors = this.#safeRewindAnchors.get(summary.session_id);
       if (!anchors) this.#safeRewindAnchors.set(summary.session_id, anchors = new Set());
-      anchors.add(summary.safe_rewind_anchor);
+      for (const observed of summary.assistant_uuids) {
+        if (observed.tool_closed === true && typeof observed.uuid === 'string' && observed.uuid.length > 0) {
+          anchors.add(observed.uuid);
+        }
+      }
     }
     this.lastTurnSummary = summary;
     this.activeTurn = null;
@@ -1272,6 +1283,8 @@ export class ClaudeBridgeSession {
 
     const protectedUuids = [
       ...(Array.isArray(params.protected_uuids) ? params.protected_uuids : []),
+      // Published intermediate checkpoints must remain executable after stripping too.
+      ...(this.#safeRewindAnchors.get(params.session_id || this.sessionId) || []),
       this.lastTurnSummary?.last_assistant_uuid,
       this.lastTurnSummary?.safe_rewind_anchor,
     ].filter(Boolean);

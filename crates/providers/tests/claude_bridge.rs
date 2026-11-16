@@ -13,7 +13,7 @@ use harness_providers::claude_bridge::{
     compute_claude_project_slug, default_claude_bridge_script, normalize_claude_model,
     resolve_claude_transcript_path, resolve_node_bin, restore_mcp_tool_name,
     thinking_level_to_bridge_params, ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner,
-    ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge, SystemClaudeBridgeRunner,
+    ClaudeMcpSessionEnv, ClaudeStreamParser, ClaudeTurnOptions, SpawnedClaudeBridge, SystemClaudeBridgeRunner,
 };
 use harness_providers::{BackendControl, SessionBackendFactory};
 use harness_types::{
@@ -164,6 +164,7 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
 
         let out_tx_clone = out_tx.clone();
         let emit = move |v: Value| {
+            if v.is_null() { let _ = out_tx_clone.send(Vec::new()); return; }
             let mut s = serde_json::to_string(&v).unwrap();
             s.push('\n');
             let _ = out_tx_clone.send(s.into_bytes());
@@ -913,4 +914,586 @@ async fn restored_claude_session_id_is_used_on_first_turn_after_restart() {
         bridge.claude_session_id("sess-restart").as_deref(),
         Some("cs-restored-1")
     );
+}
+
+// W13b review regressions: all offline; null in the mock stream means stdout EOF.
+fn regression_init(req: &Value, emit: &dyn Fn(Value)) {
+    emit(
+        json!({"type":"response", "id":req["id"], "ok":true, "result": {
+            "state":"Idle", "preferred_transport":"sdk",
+            "selfcheck": { "sdk":{"available":true,"resume_session_at_supported":true},
+                "cli":{"available":false}, "rewind_available":true,
+                "preferred_transport":"sdk", "can_tail_strip_thinking":true, "warnings":[] }
+        }}),
+    );
+}
+
+fn regression_ack(req: &Value, emit: &dyn Fn(Value)) {
+    emit(json!({"type":"response","id":req["id"],"ok":true,"result":{"accepted":true}}));
+}
+
+fn regression_complete(emit: &dyn Fn(Value), anchor: &str) {
+    emit(json!({"type":"event","event":"stream_message","data": {
+        "type":"assistant","session_id":"cs-regression","uuid":anchor,
+        "message":{"content":[{"type":"text","text":"done"}]}
+    }}));
+    emit(json!({"type":"event","event":"turn_completed","data": {
+        "session_id":"cs-regression","safe_rewind_anchor":anchor,"is_error":false
+    }}));
+    emit(json!({"type":"event","event":"state_changed","data":{"to":"Idle"}}));
+}
+
+fn regression_config() -> ClaudeBridgeConfig {
+    ClaudeBridgeConfig {
+        bridge_script: Some(PathBuf::from("fake_main.mjs")),
+        rpc_timeout: std::time::Duration::from_millis(100),
+        shutdown_timeout: std::time::Duration::from_millis(10),
+        turn_timeout: std::time::Duration::from_secs(20),
+        auto_strip_tail_on_idle: false,
+        ..ClaudeBridgeConfig::default()
+    }
+}
+
+fn regression_tool_options(slot: Arc<Mutex<Option<CancellationToken>>>) -> ClaudeTurnOptions {
+    let mut options = ClaudeTurnOptions::default();
+    options.mcp_env = Some(ClaudeMcpSessionEnv {
+        endpoint: "http://127.0.0.1:1".to_owned(),
+        token: "offline".to_owned(),
+        on_turn_tool_cancel: Some(Arc::new(move |token| {
+            *slot.lock().unwrap() = Some(token);
+        })),
+    });
+    options
+}
+
+async fn regression_drain(
+    mut stream: harness_providers::BackendStream,
+) -> Vec<Result<BackendEvent, ProviderError>> {
+    tokio::time::timeout(std::time::Duration::from_secs(10), async move {
+        let mut items = Vec::new();
+        while let Some(item) = next_item(&mut stream).await {
+            items.push(item);
+        }
+        items
+    })
+    .await
+    .expect("turn must terminate")
+}
+
+#[tokio::test]
+async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
+    let killed = Arc::new(AtomicBool::new(false));
+    let check_killed = killed.clone();
+    let token_slot = Arc::new(Mutex::new(None::<CancellationToken>));
+    let check_token = token_slot.clone();
+    let mut mock = MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+        match req["op"].as_str().unwrap_or("") {
+            "initialize" => regression_init(req, emit),
+            "send_turn" => {
+                if req["params"]["prompt"] == "next" {
+                    assert!(
+                        check_killed.load(Ordering::Acquire),
+                        "old process must be killed before new send_turn"
+                    );
+                    assert!(check_token.lock().unwrap().as_ref().unwrap().is_cancelled());
+                }
+                regression_ack(req, emit);
+                if req["params"]["prompt"] == "next" {
+                    regression_complete(emit, "new-anchor");
+                }
+            }
+            // No interrupt response: the old turn remains in its control RPC beyond handoff timeout.
+            "interrupt" => {}
+            _ => regression_ack(req, emit),
+        }
+    }));
+    mock.killed = killed.clone();
+    let runner = Arc::new(mock);
+    let mut cfg = regression_config();
+    cfg.rpc_timeout = std::time::Duration::from_secs(6);
+    let bridge = ClaudeBridge::with_runner(cfg, runner.clone());
+    let old = bridge
+        .run_turn_with_options(
+            "handoff",
+            "old",
+            "haiku",
+            ".",
+            vec![],
+            "hang",
+            regression_tool_options(token_slot),
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    let new = bridge
+        .run_turn(
+            "handoff",
+            "new",
+            "haiku",
+            ".",
+            vec![],
+            "next",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    assert!(regression_drain(old).await.iter().any(Result::is_err));
+    assert!(regression_drain(new)
+        .await
+        .iter()
+        .any(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert_eq!(
+        runner
+            .recorded_rpcs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["op"] == "initialize")
+            .count(),
+        2
+    );
+    bridge.close_session("handoff");
+}
+
+#[tokio::test]
+async fn every_failed_turn_exit_cancels_host_tool_token() {
+    for mode in [
+        "eof",
+        "fault",
+        "fault_without_error",
+        "idle_without_result",
+        "rpc_rejected",
+        "timeout",
+    ] {
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            if req["op"] == "initialize" {
+                regression_init(req, emit);
+                return;
+            }
+            if req["op"] == "send_turn" {
+                if mode == "rpc_rejected" {
+                    emit(
+                        json!({"type":"response","id":req["id"],"ok":false,"error":{"code":"REJECTED","message":"not idle"}}),
+                    );
+                    return;
+                }
+                regression_ack(req, emit);
+                match mode {
+                    "eof" => emit(Value::Null),
+                    "fault" => {
+                        emit(
+                            json!({"type":"event","event":"state_changed","data":{"to":"Uncertain"}}),
+                        );
+                        emit(
+                            json!({"type":"event","event":"error","data":{"fatal":true,"code":"TOOL_STREAM_BROKEN","message":"tool in flight"}}),
+                        );
+                    }
+                    "fault_without_error" => {
+                        emit(json!({"type":"event","event":"state_changed","data":{"to":"Failed"}}))
+                    }
+                    "idle_without_result" => {
+                        emit(json!({"type":"event","event":"state_changed","data":{"to":"Idle"}}))
+                    }
+                    _ => {}
+                }
+            }
+        })));
+        let mut cfg = regression_config();
+        if mode == "timeout" {
+            cfg.turn_timeout = std::time::Duration::from_millis(30);
+        }
+        let bridge = ClaudeBridge::with_runner(cfg, runner);
+        let slot = Arc::new(Mutex::new(None));
+        let result = bridge
+            .run_turn_with_options(
+                format!("tools-{mode}"),
+                "run",
+                "haiku",
+                ".",
+                vec![],
+                "go",
+                regression_tool_options(slot.clone()),
+                CancellationToken::new(),
+            )
+            .await;
+        match result {
+            Ok(stream) => assert!(
+                regression_drain(stream).await.iter().any(Result::is_err),
+                "{mode}"
+            ),
+            Err(_) => assert_eq!(mode, "rpc_rejected"),
+        }
+        assert!(
+            slot.lock()
+                .unwrap()
+                .as_ref()
+                .expect("token installed before launch")
+                .is_cancelled(),
+            "{mode} left a host tool running"
+        );
+    }
+}
+
+#[tokio::test]
+async fn rewind_without_session_identity_or_with_duplicate_anchor_is_rejected() {
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        if req["op"] == "initialize" {
+            regression_init(req, emit);
+        } else {
+            regression_ack(req, emit);
+            if req["op"] == "send_turn" {
+                regression_complete(emit, "shared-anchor");
+            }
+        }
+    })));
+    let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+    for sid in ["A", "B"] {
+        regression_drain(
+            bridge
+                .run_turn(
+                    sid,
+                    sid,
+                    "haiku",
+                    ".",
+                    vec![],
+                    "seed",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    for reference in [None, Some("shared-anchor".to_owned())] {
+        let error = bridge
+            .command(BackendCommand::RewindTo {
+                checkpoint_id: CheckpointId::new("A-checkpoint"),
+                backend_checkpoint_ref: reference,
+                system_squash: "A PRIVATE SUMMARY".to_owned(),
+            })
+            .await
+            .unwrap_err();
+        assert!(error.to_string().contains("AMBIGUOUS_REWIND_TARGET"));
+    }
+    for sid in ["A", "B"] {
+        regression_drain(
+            bridge
+                .run_turn(
+                    sid,
+                    "after",
+                    "haiku",
+                    ".",
+                    vec![],
+                    "next",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+    }
+    assert!(!runner
+        .recorded_rpcs
+        .lock()
+        .unwrap()
+        .iter()
+        .any(|r| r["op"] == "rewind"
+            || r["params"]["prompt"]
+                .as_str()
+                .is_some_and(|p| p.contains("PRIVATE SUMMARY"))));
+    assert_eq!(
+        bridge
+            .prepare_rewind("A", Some("shared-anchor"), "explicit session")
+            .unwrap(),
+        "shared-anchor"
+    );
+    bridge.close_session("A");
+    bridge.close_session("B");
+}
+
+#[tokio::test]
+async fn terminal_fault_preserves_real_error_and_next_request_rebuilds_without_old_anchors() {
+    for fault in ["Failed", "Uncertain"] {
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            if req["op"] == "initialize" {
+                regression_init(req, emit);
+                return;
+            }
+            regression_ack(req, emit);
+            if req["op"] == "send_turn" {
+                if req["params"]["prompt"] == "fault" {
+                    emit(json!({"type":"event","event":"state_changed","data":{"to":fault}}));
+                    // Deliberately separate writes so draining only the already queued frames cannot pass.
+                    std::thread::sleep(std::time::Duration::from_millis(15));
+                    emit(json!({"type":"event","event":"error","data":{
+                        "fatal":true,"code":"SDK_SPECIFIC_ERROR","message":"actual SDK diagnostic"
+                    }}));
+                } else {
+                    regression_complete(emit, req["params"]["prompt"].as_str().unwrap());
+                }
+            }
+        })));
+        let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+        for prompt in ["seed", "fault"] {
+            let items = regression_drain(
+                bridge
+                    .run_turn(
+                        "fault-session",
+                        prompt,
+                        "haiku",
+                        ".",
+                        vec![],
+                        prompt,
+                        None,
+                        ThinkingLevel::Low,
+                        CancellationToken::new(),
+                    )
+                    .await
+                    .unwrap(),
+            )
+            .await;
+            if prompt == "fault" {
+                let errors: Vec<_> = items.iter().filter_map(|i| i.as_ref().err()).collect();
+                assert_eq!(errors.len(), 1, "{items:?}");
+                let error = errors[0].to_string();
+                assert!(
+                    error.contains("SDK_SPECIFIC_ERROR") && error.contains("actual SDK diagnostic"),
+                    "{error}"
+                );
+            }
+        }
+        assert!(runner.killed.load(Ordering::Acquire));
+        assert!(bridge.session_observed_anchors("fault-session").is_empty());
+        assert!(bridge
+            .prepare_rewind("fault-session", Some("seed"), "old")
+            .is_err());
+        regression_drain(
+            bridge
+                .run_turn(
+                    "fault-session",
+                    "new",
+                    "haiku",
+                    ".",
+                    vec![],
+                    "new-anchor",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(
+            runner
+                .recorded_rpcs
+                .lock()
+                .unwrap()
+                .iter()
+                .filter(|r| r["op"] == "initialize")
+                .count(),
+            2
+        );
+        assert_eq!(
+            bridge.session_observed_anchors("fault-session"),
+            vec!["new-anchor"]
+        );
+        assert!(bridge
+            .prepare_rewind("fault-session", Some("seed"), "stale")
+            .is_err());
+        bridge.close_session("fault-session");
+    }
+}
+
+#[tokio::test]
+async fn auto_strip_failure_diagnostics_and_success_event_precede_finished() {
+    for fails in [false, true] {
+        let tmp = TempDir::new(if fails {
+            "strip_failure"
+        } else {
+            "strip_success"
+        });
+        let root = tmp.path.join("config");
+        let dir = root
+            .join("projects")
+            .join(compute_claude_project_slug(&tmp.path));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("cs-regression.jsonl"), "{}\n").unwrap();
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(
+            move |req, emit| match req["op"].as_str().unwrap_or("") {
+                "initialize" => regression_init(req, emit),
+                "send_turn" => {
+                    regression_ack(req, emit);
+                    regression_complete(emit, "strip-anchor");
+                }
+                "strip_tail" => {
+                    if fails {
+                        emit(json!({"type":"event","event":"warning","data":{
+                            "code":"TAIL_STRIP_VERIFICATION_FAILED_RESTORED","message":"disk verification failed; restored backup"
+                        }}));
+                        emit(
+                            json!({"type":"response","id":req["id"],"ok":false,"error":{"code":"STRIP_VERIFY","message":"verify failed"}}),
+                        );
+                    } else {
+                        emit(
+                            json!({"type":"event","event":"tail_stripped","data":{"changed":true,"strippedBlocks":2,"droppedEntries":1}}),
+                        );
+                        regression_ack(req, emit);
+                    }
+                }
+                _ => regression_ack(req, emit),
+            },
+        )));
+        let mut cfg = regression_config();
+        cfg.auto_strip_tail_on_idle = true;
+        cfg.claude_config_dir = Some(root);
+        let bridge = ClaudeBridge::with_runner(cfg, runner);
+        let items = regression_drain(
+            bridge
+                .run_turn(
+                    "strip",
+                    "run",
+                    "haiku",
+                    tmp.path.to_string_lossy().into_owned(),
+                    vec![],
+                    "go",
+                    None,
+                    ThinkingLevel::Low,
+                    CancellationToken::new(),
+                )
+                .await
+                .unwrap(),
+        )
+        .await;
+        let diagnostic = items.iter().position(|i| if fails {
+            matches!(i, Ok(BackendEvent::Warning {message}) if message.contains("TAIL_STRIP_VERIFICATION_FAILED_RESTORED") && message.contains("restored backup"))
+        } else { matches!(i, Ok(BackendEvent::StateChanged {state}) if state == "tail_stripped:2:1") }).expect("strip event was lost");
+        let finished = items
+            .iter()
+            .position(|i| matches!(i, Ok(BackendEvent::Model(ModelEvent::Finished { .. }))))
+            .unwrap();
+        assert!(diagnostic < finished);
+        bridge.close_session("strip");
+    }
+}
+
+#[test]
+fn cache_miss_warning_and_summary_emit_exactly_one_warning_in_either_order() {
+    let warning = json!({"type":"event","event":"warning","data":{"code":"TAIL_STRIP_CACHE_MISS_DEGRADED","message":"cache dropped"}});
+    let summary = json!({"type":"event","event":"turn_completed","data":{"cache_check":{"degrade":true,"reason":"cache dropped"}}});
+    for values in [[&warning, &summary], [&summary, &warning]] {
+        let mut parser = ClaudeStreamParser::new();
+        let items: Vec<_> = values
+            .into_iter()
+            .flat_map(|v| parser.feed_value(v))
+            .collect();
+        assert_eq!(items.iter().filter(|i| matches!(i, Ok(BackendEvent::Warning {message}) if message.contains("TAIL_STRIP_CACHE_MISS_DEGRADED"))).count(), 1);
+        assert!(parser.is_tail_strip_degraded());
+        assert_eq!(parser.tail_strip_degrade_reason(), Some("cache dropped"));
+    }
+}
+
+#[tokio::test]
+async fn hard_cancel_discards_old_whitelist_and_rebuilt_process_rejects_stale_anchor() {
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        if req["op"] == "initialize" {
+            regression_init(req, emit);
+            return;
+        }
+        regression_ack(req, emit);
+        if req["op"] == "send_turn" {
+            if req["params"]["prompt"] == "hang" {
+                emit(json!({"type":"event","event":"stream_message","data":{
+                    "type":"assistant","session_id":"cs-regression","uuid":"middle-anchor",
+                    "message":{"content":[{"type":"text","text":"before tool"}]}
+                }}));
+                emit(json!({"type":"event","event":"stream_message","data":{
+                    "type":"assistant","uuid":"open-tool-anchor",
+                    "message":{"content":[{"type":"tool_use","id":"tu","name":"read","input":{}}]}
+                }}));
+            } else {
+                regression_complete(emit, "fresh-anchor");
+            }
+        }
+    })));
+    let bridge = ClaudeBridge::with_runner(regression_config(), runner.clone());
+    let mut stream = bridge
+        .run_turn(
+            "hard-cancel",
+            "old",
+            "haiku",
+            ".",
+            vec![],
+            "hang",
+            None,
+            ThinkingLevel::Low,
+            CancellationToken::new(),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(2), async {
+        while let Some(item) = next_item(&mut stream).await {
+            if matches!(item, Ok(BackendEvent::Model(ModelEvent::ToolCall { .. }))) {
+                break;
+            }
+        }
+    })
+    .await
+    .unwrap();
+    assert_eq!(
+        bridge.session_observed_anchors("hard-cancel"),
+        vec!["middle-anchor"]
+    );
+    assert!(bridge
+        .prepare_rewind("hard-cancel", Some("open-tool-anchor"), "bad")
+        .is_err());
+    assert!(bridge.signal_session_cancel("hard-cancel"));
+    assert!(bridge.signal_session_cancel("hard-cancel"));
+    assert!(regression_drain(stream)
+        .await
+        .iter()
+        .any(|i| matches!(i, Err(ProviderError::Cancelled))));
+    assert!(bridge.session_observed_anchors("hard-cancel").is_empty());
+    assert_eq!(bridge.session_safe_rewind_anchor("hard-cancel"), None);
+    regression_drain(
+        bridge
+            .run_turn(
+                "hard-cancel",
+                "new",
+                "haiku",
+                ".",
+                vec![],
+                "fresh",
+                None,
+                ThinkingLevel::Low,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(
+        bridge.session_observed_anchors("hard-cancel"),
+        vec!["fresh-anchor"]
+    );
+    assert!(bridge
+        .prepare_rewind("hard-cancel", Some("middle-anchor"), "stale")
+        .is_err());
+    assert_eq!(
+        runner
+            .recorded_rpcs
+            .lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r["op"] == "initialize")
+            .count(),
+        2
+    );
+    bridge.close_session("hard-cancel");
 }

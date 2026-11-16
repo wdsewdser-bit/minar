@@ -681,9 +681,15 @@ impl ClaudeStreamParser {
                     }
                 }
                 "warning" => {
-                    let code = data.get("code").and_then(Value::as_str).unwrap_or("WARNING");
+                    let code = data
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("WARNING");
                     let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
                     if code == "TAIL_STRIP_CACHE_MISS_DEGRADED" {
+                        if self.tail_strip_degraded {
+                            return out;
+                        }
                         self.tail_strip_degraded = true;
                         self.tail_strip_degrade_reason = Some(msg.to_owned());
                     }
@@ -700,7 +706,8 @@ impl ClaudeStreamParser {
                             self.claude_session_id = Some(sid.to_owned());
                         }
                     }
-                    if let Some(last_uuid) = data.get("last_assistant_uuid").and_then(Value::as_str) {
+                    if let Some(last_uuid) = data.get("last_assistant_uuid").and_then(Value::as_str)
+                    {
                         if !last_uuid.is_empty() {
                             self.last_assistant_uuid = Some(last_uuid.to_owned());
                         }
@@ -717,11 +724,13 @@ impl ClaudeStreamParser {
                                 .and_then(Value::as_str)
                                 .unwrap_or("post-strip cache_read degraded")
                                 .to_owned();
+                            if !self.tail_strip_degraded {
+                                out.push(Ok(BackendEvent::Warning {
+                                    message: format!("[TAIL_STRIP_CACHE_MISS_DEGRADED] {reason}"),
+                                }));
+                            }
                             self.tail_strip_degraded = true;
-                            self.tail_strip_degrade_reason = Some(reason.clone());
-                            out.push(Ok(BackendEvent::Warning {
-                                message: format!("[TAIL_STRIP_CACHE_MISS_DEGRADED] {reason}"),
-                            }));
+                            self.tail_strip_degrade_reason = Some(reason);
                         }
                     }
                     if !self.emitted_usage_any {
@@ -777,16 +786,28 @@ impl ClaudeStreamParser {
                 }
                 "tail_stripped" => {
                     if data.get("changed").and_then(Value::as_bool) == Some(true) {
-                        let stripped = data.get("strippedBlocks").and_then(Value::as_u64).unwrap_or(0);
-                        let dropped = data.get("droppedEntries").and_then(Value::as_u64).unwrap_or(0);
+                        let stripped = data
+                            .get("strippedBlocks")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
+                        let dropped = data
+                            .get("droppedEntries")
+                            .and_then(Value::as_u64)
+                            .unwrap_or(0);
                         out.push(Ok(BackendEvent::StateChanged {
                             state: format!("tail_stripped:{stripped}:{dropped}"),
                         }));
                     }
                 }
                 "error" => {
-                    let code = data.get("code").and_then(Value::as_str).unwrap_or("BRIDGE_ERROR");
-                    let msg = data.get("message").and_then(Value::as_str).unwrap_or("Bridge error");
+                    let code = data
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("BRIDGE_ERROR");
+                    let msg = data
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("Bridge error");
                     let fatal = data.get("fatal").and_then(Value::as_bool).unwrap_or(false);
                     if fatal {
                         out.push(Err(classify_claude_error(&format!("[{code}] {msg}"), true)));
@@ -1216,21 +1237,23 @@ enum BridgeOutputFrame {
 
 type RpcResult = std::result::Result<Value, ProviderError>;
 
+type TurnChannel = (u64, mpsc::UnboundedSender<BridgeOutputFrame>);
+
 struct BridgeProcessClient {
     stdin: Mutex<Box<dyn Write + Send>>,
     pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>>,
-    active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<BridgeOutputFrame>>>>,
+    active_turn_tx: Arc<Mutex<Option<TurnChannel>>>,
     kill_fn: Arc<dyn Fn() + Send + Sync>,
     closed: Arc<AtomicBool>,
     req_seq: AtomicU64,
+    terminated: AtomicBool,
 }
 
 impl BridgeProcessClient {
     fn start(spawned: SpawnedClaudeBridge) -> Arc<Self> {
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>> =
             Arc::new(Mutex::new(HashMap::new()));
-        let active_turn_tx: Arc<Mutex<Option<mpsc::UnboundedSender<BridgeOutputFrame>>>> =
-            Arc::new(Mutex::new(None));
+        let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(None));
         let closed = Arc::new(AtomicBool::new(false));
 
         let client = Arc::new(Self {
@@ -1240,6 +1263,7 @@ impl BridgeProcessClient {
             kill_fn: spawned.kill,
             closed: Arc::clone(&closed),
             req_seq: AtomicU64::new(1),
+            terminated: AtomicBool::new(false),
         });
 
         let stdout = spawned.stdout;
@@ -1264,7 +1288,8 @@ impl BridgeProcessClient {
                             if let Some(id) = val.get("id").and_then(Value::as_str) {
                                 let tx = pending_rpcs.lock().expect("pending_rpcs").remove(id);
                                 if let Some(tx) = tx {
-                                    let ok = val.get("ok").and_then(Value::as_bool).unwrap_or(false);
+                                    let ok =
+                                        val.get("ok").and_then(Value::as_bool).unwrap_or(false);
                                     if ok {
                                         let _ = tx.send(Ok(val
                                             .get("result")
@@ -1300,7 +1325,9 @@ impl BridgeProcessClient {
                                 }
                             }
                         } else if msg_type == "event" {
-                            if let Some(tx) = active_turn_tx.lock().expect("active_turn_tx").as_ref() {
+                            if let Some((_, tx)) =
+                                active_turn_tx.lock().expect("active_turn_tx").as_ref()
+                            {
                                 let _ = tx.send(BridgeOutputFrame::Event(val));
                             }
                         }
@@ -1312,11 +1339,7 @@ impl BridgeProcessClient {
                 }
             }
             closed.store(true, Ordering::Release);
-            let pending: Vec<_> = pending_rpcs
-                .lock()
-                .expect("pending_rpcs")
-                .drain()
-                .collect();
+            let pending: Vec<_> = pending_rpcs.lock().expect("pending_rpcs").drain().collect();
             for (_, tx) in pending {
                 let _ = tx.send(Err(ProviderError::Transport {
                     message: eof_detail
@@ -1325,7 +1348,7 @@ impl BridgeProcessClient {
                     retryable: true,
                 }));
             }
-            if let Some(tx) = active_turn_tx.lock().expect("active_turn_tx").take() {
+            if let Some((_, tx)) = active_turn_tx.lock().expect("active_turn_tx").take() {
                 let _ = tx.send(BridgeOutputFrame::StdoutClosed(eof_detail));
             }
         });
@@ -1337,14 +1360,26 @@ impl BridgeProcessClient {
         self.closed.load(Ordering::Acquire)
     }
 
-    fn install_turn_channel(&self) -> mpsc::UnboundedReceiver<BridgeOutputFrame> {
+    fn install_turn_channel(
+        &self,
+    ) -> Result<(u64, mpsc::UnboundedReceiver<BridgeOutputFrame>), ProviderError> {
+        let mut slot = self.active_turn_tx.lock().expect("active_turn_tx");
+        if slot.is_some() {
+            return Err(ProviderError::Protocol {
+                message: "claude-bridge still has an active turn channel".to_owned(),
+            });
+        }
+        let owner = self.req_seq.fetch_add(1, Ordering::Relaxed);
         let (tx, rx) = mpsc::unbounded_channel();
-        *self.active_turn_tx.lock().expect("active_turn_tx") = Some(tx);
-        rx
+        *slot = Some((owner, tx));
+        Ok((owner, rx))
     }
 
-    fn clear_turn_channel(&self) {
-        *self.active_turn_tx.lock().expect("active_turn_tx") = None;
+    fn clear_turn_channel(&self, owner: u64) {
+        let mut slot = self.active_turn_tx.lock().expect("active_turn_tx");
+        if slot.as_ref().is_some_and(|(id, _)| *id == owner) {
+            *slot = None;
+        }
     }
 
     async fn call_rpc(
@@ -1404,15 +1439,15 @@ impl BridgeProcessClient {
 
     fn kill(&self) {
         self.closed.store(true, Ordering::Release);
-        (self.kill_fn)();
+        if !self.terminated.swap(true, Ordering::AcqRel) {
+            (self.kill_fn)();
+        }
     }
 }
 
 impl Drop for BridgeProcessClient {
     fn drop(&mut self) {
-        if !self.closed.load(Ordering::Acquire) {
-            (self.kill_fn)();
-        }
+        self.kill();
     }
 }
 
@@ -1480,6 +1515,7 @@ struct ClaudeSessionEntry {
     last_safe_rewind_anchor: Option<String>,
     last_assistant_uuid: Option<String>,
     pending_rewind: Option<PendingRewind>,
+    start_gate: Arc<tokio::sync::Mutex<()>>,
     tail_strip_degraded: bool,
     pending_warnings: Vec<ClaudeSelfCheckWarning>,
     emitted_startup_warnings: bool,
@@ -1489,6 +1525,10 @@ struct ClaudeSessionEntry {
 
 impl ClaudeSessionEntry {
     fn cleanup_process_and_files(&mut self) {
+        // A new Node process has no whitelist: never advertise anchors from its predecessor.
+        self.safe_rewind_anchors.clear();
+        self.last_safe_rewind_anchor = None;
+        self.pending_rewind = None;
         if let Some(proc_client) = self.process.take() {
             proc_client.kill();
         }
@@ -1512,6 +1552,7 @@ struct ActiveClaudeTurnControl {
     done: Arc<Notify>,
     finished: Arc<AtomicBool>,
     process: Option<Arc<BridgeProcessClient>>,
+    tool_cancel: CancellationToken,
 }
 
 struct ChannelBackendStream {
@@ -1654,7 +1695,11 @@ impl ClaudeBridge {
             let map = self.sessions.lock().expect("sessions");
             map.get(session_id).cloned()?
         };
-        entry.try_lock().ok().and_then(|g| g.last_safe_rewind_anchor.clone())
+        entry
+            .try_lock()
+            .ok()
+            .filter(|g| g.process.as_ref().is_some_and(|p| !p.is_closed()))
+            .and_then(|g| g.last_safe_rewind_anchor.clone())
     }
 
     pub fn session_observed_anchors(&self, session_id: &str) -> Vec<String> {
@@ -1667,6 +1712,8 @@ impl ClaudeBridge {
         };
         entry
             .try_lock()
+            .ok()
+            .filter(|g| g.process.as_ref().is_some_and(|p| !p.is_closed()))
             .map(|g| g.safe_rewind_anchors.clone())
             .unwrap_or_default()
     }
@@ -1740,7 +1787,9 @@ impl ClaudeBridge {
             let reason = self
                 .cached_self_check()
                 .and_then(|r| r.error)
-                .unwrap_or_else(|| "rewind_available=false (degraded to window-handoff only)".to_owned());
+                .unwrap_or_else(|| {
+                    "rewind_available=false (degraded to window-handoff only)".to_owned()
+                });
             return Err(ProviderError::CapabilityUnsupported {
                 capability: format!("rewind_to: {reason}"),
             });
@@ -1753,8 +1802,15 @@ impl ClaudeBridge {
             message: format!("claude session not found for rewind: {session_id}"),
         })?;
         let mut g = entry.try_lock().map_err(|_| ProviderError::Protocol {
-            message: format!("claude session {session_id} is busy; cannot schedule rewind during active turn"),
+            message: format!(
+                "claude session {session_id} is busy; cannot schedule rewind during active turn"
+            ),
         })?;
+        if g.process.as_ref().is_none_or(|p| p.is_closed()) {
+            return Err(ProviderError::Protocol {
+                message: "UNSAFE_REWIND_ANCHOR: bridge whitelist is no longer live".to_owned(),
+            });
+        }
         let target_uuid = match anchor_uuid.filter(|s| !s.trim().is_empty()) {
             Some(u) => {
                 if !g.safe_rewind_anchors.iter().any(|a| a == u) {
@@ -1808,6 +1864,7 @@ impl ClaudeBridge {
                     last_safe_rewind_anchor: None,
                     last_assistant_uuid: None,
                     pending_rewind: None,
+                    start_gate: Arc::new(tokio::sync::Mutex::new(())),
                     tail_strip_degraded: false,
                     pending_warnings: Vec::new(),
                     emitted_startup_warnings: false,
@@ -2049,6 +2106,8 @@ impl ClaudeBridge {
         let capabilities_arc = Arc::clone(&self.capabilities);
 
         Box::pin(async move {
+            let start_gate = session_entry.lock().await.start_gate.clone();
+            let _start_guard = start_gate.lock().await;
             let prev_turn = {
                 active_turns
                     .lock()
@@ -2061,19 +2120,40 @@ impl ClaudeBridge {
                     if !prev.cancel_started.swap(true, Ordering::AcqRel) {
                         let _ = prev.cancel_tx.send(());
                     }
-                    tokio::select! {
-                        _ = prev.done.notified() => {}
-                        _ = tokio::time::sleep(config.shutdown_timeout + Duration::from_secs(2)) => {}
+                    if tokio::time::timeout(
+                        config.shutdown_timeout + Duration::from_secs(2),
+                        async {
+                            while !prev.finished.load(Ordering::Acquire) {
+                                prev.done.notified().await;
+                            }
+                        },
+                    )
+                    .await
+                    .is_err()
+                    {
+                        // Do not switch channels while the old query can still emit events.
+                        prev.tool_cancel.cancel();
+                        if let Some(process) = &prev.process {
+                            process.kill();
+                        }
+                        let _ = prev.cancel_tx.send(());
+                        tokio::time::timeout(config.rpc_timeout + config.shutdown_timeout + Duration::from_secs(2), async {
+                            while !prev.finished.load(Ordering::Acquire) { prev.done.notified().await; }
+                        }).await.map_err(|_| ProviderError::Transport {
+                            message: "old Claude turn did not finish cleanup after termination; refusing channel handoff".to_owned(),
+                            retryable: true,
+                        })?;
                     }
                 }
             }
 
-            let permit = concurrency
-                .acquire_owned()
-                .await
-                .map_err(|_| ProviderError::Protocol {
-                    message: "claude-bridge concurrency semaphore closed".to_owned(),
-                })?;
+            let permit =
+                concurrency
+                    .acquire_owned()
+                    .await
+                    .map_err(|_| ProviderError::Protocol {
+                        message: "claude-bridge concurrency semaphore closed".to_owned(),
+                    })?;
 
             let mut guard = session_entry.lock().await;
             guard.thinking = options.thinking;
@@ -2264,9 +2344,20 @@ impl ClaudeBridge {
                 "send_turn"
             };
 
-            let mut frame_rx = client.install_turn_channel();
-            if let Err(e) = client.call_rpc(op_name, turn_params, config.rpc_timeout).await {
-                client.clear_turn_channel();
+            let turn_tool_cancel = CancellationToken::new();
+            let turn_tool_guard = turn_tool_cancel.clone().drop_guard();
+            if let Some(ref mcp) = options.mcp_env {
+                if let Some(ref cb) = mcp.on_turn_tool_cancel {
+                    cb(turn_tool_cancel.clone());
+                }
+            }
+            let (channel_owner, mut frame_rx) = client.install_turn_channel()?;
+            if let Err(e) = client
+                .call_rpc(op_name, turn_params, config.rpc_timeout)
+                .await
+            {
+                client.clear_turn_channel(channel_owner);
+                guard.cleanup_process_and_files();
                 return Err(e);
             }
 
@@ -2287,13 +2378,6 @@ impl ClaudeBridge {
                 }));
             }
 
-            let turn_tool_cancel = CancellationToken::new();
-            if let Some(ref mcp) = options.mcp_env {
-                if let Some(ref cb) = mcp.on_turn_tool_cancel {
-                    cb(turn_tool_cancel.clone());
-                }
-            }
-
             let (cancel_tx, mut cancel_rx) = mpsc::unbounded_channel();
             let cancel_started_flag = Arc::new(AtomicBool::new(false));
             let done_notify = Arc::new(Notify::new());
@@ -2308,6 +2392,7 @@ impl ClaudeBridge {
                         done: Arc::clone(&done_notify),
                         finished: Arc::clone(&finished_flag),
                         process: Some(Arc::clone(&client)),
+                        tool_cancel: turn_tool_cancel.clone(),
                     },
                 );
             }
@@ -2319,10 +2404,13 @@ impl ClaudeBridge {
 
             tokio::spawn(async move {
                 let _permit = permit;
+                let _turn_tool_guard = turn_tool_guard;
+                let mut reached_idle = false;
+                let mut terminal_fault = false;
                 let mut parser = ClaudeStreamParser::new().with_defer_finished(true);
                 let mut was_cancelled = false;
                 let mut cancel_count = 0usize;
-                let turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
+                let mut turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
 
                 loop {
                     let frame = tokio::select! {
@@ -2331,6 +2419,7 @@ impl ClaudeBridge {
                             was_cancelled = true;
                             cancel_started_flag.store(true, Ordering::Release);
                             cancel_count += 1;
+                            turn_deadline = turn_deadline.min(tokio::time::Instant::now() + config.shutdown_timeout + Duration::from_secs(2));
                             let _ = client.call_rpc("interrupt", json!({ "reason": "cancellation_token" }), config.rpc_timeout).await;
                             continue;
                         }
@@ -2344,6 +2433,7 @@ impl ClaudeBridge {
                                 let _ = ev_tx.send(Err(ProviderError::Cancelled));
                                 break;
                             } else {
+                                turn_deadline = turn_deadline.min(tokio::time::Instant::now() + config.shutdown_timeout + Duration::from_secs(2));
                                 let _ = client.call_rpc("interrupt", json!({ "reason": "signal_cancel" }), config.rpc_timeout).await;
                                 continue;
                             }
@@ -2351,10 +2441,19 @@ impl ClaudeBridge {
                         _ = tokio::time::sleep_until(turn_deadline) => {
                             turn_tool_cancel.cancel();
                             client.kill();
-                            let _ = ev_tx.send(Err(ProviderError::Transport {
-                                message: format!("claude-bridge turn timed out after {:?}", config.turn_timeout),
-                                retryable: true,
-                            }));
+                            let error = if was_cancelled {
+                                ProviderError::Cancelled
+                            } else {
+                                ProviderError::Transport {
+                                    message: if terminal_fault {
+                                        "claude-bridge entered terminal fault state without a fatal error diagnostic".to_owned()
+                                    } else {
+                                        format!("claude-bridge turn timed out after {:?}", config.turn_timeout)
+                                    },
+                                    retryable: true,
+                                }
+                            };
+                            let _ = ev_tx.send(Err(error));
                             break;
                         }
                         maybe_frame = frame_rx.recv() => match maybe_frame {
@@ -2384,7 +2483,9 @@ impl ClaudeBridge {
                                     == Some("Idle");
                             let is_terminal_fault_transition = ev_name == "state_changed"
                                 && matches!(
-                                    val.get("data").and_then(|d| d.get("to")).and_then(Value::as_str),
+                                    val.get("data")
+                                        .and_then(|d| d.get("to"))
+                                        .and_then(Value::as_str),
                                     Some("Failed" | "Uncertain" | "Closed")
                                 );
 
@@ -2407,8 +2508,10 @@ impl ClaudeBridge {
                                 }
                                 if let Some(anchor) = parser.safe_rewind_anchor() {
                                     g.last_safe_rewind_anchor = Some(anchor.to_owned());
-                                    if !g.safe_rewind_anchors.iter().any(|a| a == anchor) {
-                                        g.safe_rewind_anchors.push(anchor.to_owned());
+                                }
+                                for anchor in parser.observed_safe_anchors() {
+                                    if !g.safe_rewind_anchors.contains(anchor) {
+                                        g.safe_rewind_anchors.push(anchor.clone());
                                     }
                                 }
                                 if parser.is_tail_strip_degraded() {
@@ -2426,7 +2529,8 @@ impl ClaudeBridge {
                                 break;
                             }
 
-                            if is_idle_transition {
+                            if is_idle_transition && !terminal_fault {
+                                reached_idle = true;
                                 let strip_degraded =
                                     current_tail_strip_degraded || parser.is_tail_strip_degraded();
                                 let live_can_strip = capabilities_bg
@@ -2465,11 +2569,21 @@ impl ClaudeBridge {
                                     }
                                 }
 
+                                // Node queues strip diagnostics before its RPC response. Deliver them before Finished.
+                                while let Ok(frame) = frame_rx.try_recv() {
+                                    if let BridgeOutputFrame::Event(value) = frame {
+                                        for item in parser.feed_value(&value) {
+                                            let _ = ev_tx.send(item);
+                                        }
+                                    }
+                                }
                                 if was_cancelled {
                                     let _ = ev_tx.send(Err(ProviderError::Cancelled));
                                 } else if let Some(fin_item) = parser.flush_on_idle() {
+                                    reached_idle = fin_item.is_ok();
                                     let _ = ev_tx.send(fin_item);
                                 } else if !parser.has_finished() {
+                                    reached_idle = false;
                                     // Idle without result/turn_completed must fail explicitly, never end as a silent empty turn.
                                     let _ = ev_tx.send(Err(ProviderError::Transport {
                                         message: "claude-bridge reached Idle without a result/turn_completed (refusing silent truncation)".to_owned(),
@@ -2480,24 +2594,25 @@ impl ClaudeBridge {
                             }
 
                             if is_terminal_fault_transition {
-                                if was_cancelled {
-                                    let _ = ev_tx.send(Err(ProviderError::Cancelled));
-                                } else {
-                                    for ev in parser.finish_on_eof(Some(
-                                        "claude-bridge entered terminal fault state",
-                                    )) {
-                                        let _ = ev_tx.send(ev);
-                                    }
-                                }
-                                break;
+                                // Fatal error follows state_changed. Consume it, but invalidate immediately.
+                                terminal_fault = true;
+                                client.closed.store(true, Ordering::Release);
+                                turn_deadline = turn_deadline
+                                    .min(tokio::time::Instant::now() + config.rpc_timeout);
                             }
                         }
                     }
                 }
 
-                client.clear_turn_channel();
-                finished_flag.store(true, Ordering::Release);
-                done_notify.notify_waiters();
+                turn_tool_cancel.cancel();
+                if !reached_idle || client.is_closed() {
+                    client.kill();
+                    let mut g = session_entry_bg.lock().await;
+                    if g.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, &client)) {
+                        g.cleanup_process_and_files();
+                    }
+                }
+                client.clear_turn_channel(channel_owner);
                 {
                     let mut turns = active_turns_bg.lock().expect("active_turns");
                     if turns
@@ -2507,6 +2622,8 @@ impl ClaudeBridge {
                         turns.remove(&session_id_bg);
                     }
                 }
+                finished_flag.store(true, Ordering::Release);
+                done_notify.notify_one();
             });
 
             Ok(Box::pin(ChannelBackendStream { rx: ev_rx }) as BackendStream)
@@ -2632,35 +2749,39 @@ impl BackendControl for ClaudeBridge {
                     });
                 }
 
-                let target_sid = {
-                    let map = self.sessions.lock().expect("sessions");
-                    if let Some(ref anchor) = backend_checkpoint_ref {
-                        map.iter()
-                            .find_map(|(sid, entry)| {
-                                entry
-                                    .try_lock()
-                                    .ok()
-                                    .filter(|g| g.safe_rewind_anchors.iter().any(|a| a == anchor))
-                                    .map(|_| sid.clone())
-                            })
-                    } else {
-                        map.iter().find_map(|(sid, entry)| {
-                            entry
-                                .try_lock()
-                                .ok()
-                                .filter(|g| g.last_safe_rewind_anchor.is_some())
-                                .map(|_| sid.clone())
+                // BackendControl has no caller session or checkpoint->session mapping. Never guess.
+                let Some(anchor) = backend_checkpoint_ref.as_deref() else {
+                    return Box::pin(async move {
+                        Err(ProviderError::Protocol {
+                        message: "AMBIGUOUS_REWIND_TARGET: checkpoint_id cannot identify a Claude session; provide backend_checkpoint_ref or call prepare_rewind(session_id, ...)".to_owned(),
+                    })
+                    });
+                };
+                let candidates: Option<Vec<String>> = self
+                    .sessions
+                    .lock()
+                    .expect("sessions")
+                    .iter()
+                    .map(|(sid, entry)| {
+                        entry.try_lock().ok().map(|g| {
+                            (g.process.as_ref().is_some_and(|p| !p.is_closed())
+                                && g.safe_rewind_anchors.iter().any(|a| a == anchor))
+                            .then(|| sid.clone())
+                        })
+                    })
+                    .collect::<Option<Vec<_>>>()
+                    .map(|items| items.into_iter().flatten().collect());
+                let sid = match candidates.as_deref() {
+                    Some([sid]) => sid.clone(),
+                    _ => {
+                        return Box::pin(async move {
+                            Err(ProviderError::Protocol {
+                        message: "AMBIGUOUS_REWIND_TARGET: cannot uniquely identify an idle Claude session for anchor".to_owned(),
+                    })
                         })
                     }
                 };
-                let Some(sid) = target_sid else {
-                    return Box::pin(async move {
-                        Err(ProviderError::Protocol {
-                            message: "UNSAFE_REWIND_ANCHOR: no matching claude session with observed anchor".to_owned(),
-                        })
-                    });
-                };
-                let res = self.prepare_rewind(&sid, backend_checkpoint_ref.as_deref(), &system_squash);
+                let res = self.prepare_rewind(&sid, Some(anchor), &system_squash);
                 Box::pin(async move {
                     let uuid = res?;
                     Ok(BackendAck {
@@ -2711,5 +2832,41 @@ impl BackendControl for ClaudeBridge {
                 })
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod review_tests {
+    use super::*;
+
+    #[test]
+    fn stale_turn_cannot_replace_or_clear_another_owners_channel() {
+        let client = BridgeProcessClient {
+            stdin: Mutex::new(Box::new(std::io::sink())),
+            pending_rpcs: Arc::new(Mutex::new(HashMap::new())),
+            active_turn_tx: Arc::new(Mutex::new(None)),
+            kill_fn: Arc::new(|| {}),
+            closed: Arc::new(AtomicBool::new(false)),
+            req_seq: AtomicU64::new(1),
+            terminated: AtomicBool::new(false),
+        };
+        let (old, _rx) = client.install_turn_channel().unwrap();
+        assert!(client.install_turn_channel().is_err());
+        client.clear_turn_channel(old);
+        let (new, mut rx) = client.install_turn_channel().unwrap();
+        client.clear_turn_channel(old);
+        assert!(client.install_turn_channel().is_err());
+        client
+            .active_turn_tx
+            .lock()
+            .unwrap()
+            .as_ref()
+            .unwrap()
+            .1
+            .send(BridgeOutputFrame::Event(json!({"event":"still_owned"})))
+            .unwrap();
+        assert!(matches!(rx.try_recv(), Ok(BridgeOutputFrame::Event(_))));
+        client.clear_turn_channel(new);
+        assert!(client.install_turn_channel().is_ok());
     }
 }
