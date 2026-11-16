@@ -327,6 +327,25 @@ fn effort_tool_schema() -> Value {
     })
 }
 
+/// Feature-aware schema: validation remains authoritative for non-whitespace length.
+pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
+    let mut surface = tool_surface(features.tool_surface_mode);
+    for tool in surface["tools"].as_array_mut().expect("tool list") {
+        if tool["name"] == "effort" { continue; }
+        let params = &mut tool["parameters"];
+        params["properties"]["rationale"] = json!({
+            "type": "string",
+            "description": "Explain the purpose and necessity. When rationale is enabled, at least 15 non-whitespace characters are required. If rejected before execution, repair only the rationale once; never replay an executed command."
+        });
+        if features.enable_rationale {
+            params["properties"]["rationale"]["minLength"] = json!(15);
+            if !params["required"].is_array() { params["required"] = json!([]); }
+            params["required"].as_array_mut().expect("required fields").push(json!("rationale"));
+        }
+    }
+    surface
+}
+
 /// 根据工具面模式生成顶层工具清单 Schema（SPEC 5.1）。
 /// Build the top-level tool surface schema for the selected ToolSurfaceMode (SPEC 5.1).
 pub fn tool_surface(mode: ToolSurfaceMode) -> Value {

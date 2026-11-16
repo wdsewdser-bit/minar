@@ -117,6 +117,19 @@ export const HARNESS_TOOLS = [
   },
 ];
 
+export function harnessToolsForEnv(env) {
+  const tools = structuredClone(HARNESS_TOOLS);
+  for (const tool of tools) {
+    const rationale = tool.inputSchema.properties.rationale;
+    rationale.description = 'Explain purpose and necessity. When rationale mode is enabled, at least 15 non-whitespace characters are required. Repair only once if rejected before execution; never replay an executed command.';
+    if (env.HARNESS_RATIONALE_REQUIRED === 'true') {
+      rationale.minLength = 15;
+      tool.inputSchema.required.push('rationale');
+    }
+  }
+  return tools;
+}
+
 export function hasHarnessEnv(env = process.env) {
   const endpoint = String(env.HARNESS_MCP_ENDPOINT ?? '').trim();
   const token = String(env.HARNESS_MCP_TOKEN ?? '').trim();
@@ -216,7 +229,7 @@ export function createMcpHandler(env = process.env) {
         jsonrpc: '2.0',
         id,
         result: {
-          tools: hasHarnessEnv(env) ? HARNESS_TOOLS : [],
+          tools: hasHarnessEnv(env) ? harnessToolsForEnv(env) : [],
         },
       };
     }

@@ -88,6 +88,7 @@ impl Default for ClaudeBridgeConfig {
 pub struct ClaudeMcpSessionEnv {
     pub endpoint: String,
     pub token: String,
+    pub rationale_required: bool,
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
 }
 
@@ -1560,6 +1561,7 @@ fn build_mcp_bundle(
             "env": {
                 "HARNESS_MCP_ENDPOINT": mcp.endpoint,
                 "HARNESS_MCP_TOKEN": mcp.token,
+                "HARNESS_RATIONALE_REQUIRED": mcp.rationale_required.to_string(),
             }
         }
     });

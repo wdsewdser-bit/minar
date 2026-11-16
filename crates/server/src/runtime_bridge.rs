@@ -667,6 +667,7 @@ impl RuntimeBackend for ProviderRegistry {
                 let mcp_env = ClaudeMcpSessionEnv {
                     endpoint,
                     token,
+                    rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
                     })),
@@ -799,6 +800,7 @@ impl RuntimeBackend for ProviderRegistry {
                 let mcp_env = AgyMcpSessionEnv {
                     endpoint,
                     token,
+                    rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
                     tool_cancel: None,
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
@@ -903,11 +905,6 @@ impl RuntimeBackend for ProviderRegistry {
                             .as_str()
                             .is_some_and(|n| n == "effort" || is_supported_gateway_tool(n))
                     });
-                    // effort 用自身的 reason 字段，执行端拒绝未知键，不注入 rationale。
-                    // effort carries its own `reason`; its parser rejects unknown keys, so skip rationale.
-                    for tool in tools.iter_mut().filter(|t| t["name"].as_str() != Some("effort")) {
-                        tool["parameters"]["properties"]["rationale"] = json!({"type": "string", "description": "Explain the judgment and next step (at least 15 non-whitespace characters when rationale is enabled)."});
-                    }
                 }
             }
             let wire = provider.prepare(request)?;
@@ -1318,6 +1315,7 @@ pub struct SessionToolRunner {
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
+    rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
 }
 
 impl SessionToolRunner {
@@ -1346,6 +1344,7 @@ impl SessionToolRunner {
             permissions,
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
+            rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
         }
     }
 }
@@ -1627,8 +1626,66 @@ fn format_run_code_failure_json(
     })
 }
 
+fn rationale_retry_result(retryable: bool) -> ToolExecResult {
+    ToolExecResult {
+        output: json!({
+            "code":"MISSING_RATIONALE", "executed":false, "retryable":retryable,
+            "message":if retryable {
+                "工具尚未执行；保留原参数，补充至少 15 个非空白字符、说明目的及必要性的 rationale 后重试；同一次调用仅可补参一次。"
+            } else {
+                "工具尚未执行；本次调用的 rationale 补参机会已用完，请停止重试并向用户说明。"
+            }
+        }).to_string(),
+        is_error:true, applied_file_changes:0, squash_requested:false,
+        tracked_op_succeeded:false, preflight_status:None, slump_signal:None, slump_outcomes:Vec::new(),
+    }
+}
+
 impl ToolRunner for SessionToolRunner {
-    fn execute(
+    fn on_turn_start(&self) {
+        self.rationale_repairs.lock().expect("rationale repairs").clear();
+    }
+    fn execute(&self, call_id:CallId, name:String, input:Value, cancel:CancellationToken) -> BoxFuture<ToolExecResult> {
+        let enabled = self.features.lock().expect("features").enable_rationale;
+        if !enabled { return self.execute_once(call_id, name, input, cancel); }
+        let mut arguments = input.clone();
+        if let Some(object) = arguments.as_object_mut() { object.remove("rationale"); }
+        // New transport call IDs still refer to the same logical argument repair.
+        let key = format!("{}:{}", name.trim_start_matches("h."), arguments);
+        let invalid = validate_rationale(input.get("rationale").and_then(Value::as_str), &self.features.lock().expect("features")).is_err();
+        let mut repairs = self.rationale_repairs.lock().expect("rationale repairs");
+        if let Some(state) = repairs.get_mut(&key) {
+            if let Some(result) = state {
+                let mut result = result.clone();
+                // Reused results must not account writes/slump/preflight effects twice.
+                result.applied_file_changes = 0;
+                result.squash_requested = false;
+                result.tracked_op_succeeded = false;
+                result.preflight_status = None;
+                result.slump_signal = None;
+                result.slump_outcomes.clear();
+                return Box::pin(async move { result });
+            }
+            // Reserve the one repair before awaiting. Concurrent/late repeats never execute twice.
+            *state = Some(rationale_retry_result(false));
+            drop(repairs);
+            if invalid { return Box::pin(async { rationale_retry_result(false) }); }
+            let future = self.execute_once(call_id, name, input, cancel);
+            let repairs = self.rationale_repairs.clone();
+            return Box::pin(async move {
+                let result = future.await;
+                repairs.lock().expect("rationale repairs").insert(key, Some(result.clone()));
+                result
+            });
+        }
+        if invalid { repairs.insert(key, None); }
+        drop(repairs);
+        self.execute_once(call_id, name, input, cancel)
+    }
+}
+
+impl SessionToolRunner {
+    fn execute_once(
         &self,
         call_id: CallId,
         name: String,
@@ -1671,8 +1728,8 @@ impl ToolRunner for SessionToolRunner {
 
             // 1. 校验 rationale（SPEC 1.8 MISSING_RATIONALE）
             // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
-            if let Err(rej) = validate_rationale(rationale_opt.as_deref(), &features) {
-                let msg = format!("{}: {}", rej.code.code_name(), rej.message);
+            if validate_rationale(rationale_opt.as_deref(), &features).is_err() {
+                let msg = rationale_retry_result(true).output;
                 append_observed_event(
                     &dispatcher,
                     &session_id,

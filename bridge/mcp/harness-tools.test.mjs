@@ -5,6 +5,19 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
+import { harnessToolsForEnv } from './harness-tools.mjs';
+
+test('rationale schema is required with minLength 15 only when enabled', () => {
+  for (const tool of harnessToolsForEnv({ HARNESS_RATIONALE_REQUIRED: 'true' })) {
+    assert.equal(tool.inputSchema.properties.rationale.minLength, 15);
+    assert.ok(tool.inputSchema.required.includes('rationale'));
+  }
+  for (const tool of harnessToolsForEnv({})) {
+    assert.ok(!tool.inputSchema.required.includes('rationale'));
+    assert.equal(tool.inputSchema.properties.rationale.minLength, undefined);
+  }
+});
+
 const SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'harness-tools.mjs');
 
 function startStdioClient(env = {}) {

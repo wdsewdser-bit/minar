@@ -918,6 +918,65 @@ async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rationale_repair_is_bounded_and_never_replays_executed_commands() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let runner = SessionToolRunner::new(sid.clone(), "isolated".into(), root.clone(),
+        f.service.store.clone(), Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+        Arc::new(Mutex::new("auto_approve".into())), f.service.dispatcher.clone(), f.service.permissions.clone());
+    let args = json!({"cmd":"echo repaired >> repair-count.txt"});
+    let bad = runner.execute(CallId::new("missing"), "bash".into(), args.clone(), CancellationToken::new()).await;
+    let output:Value = serde_json::from_str(&bad.output).unwrap();
+    assert!(bad.is_error); assert_eq!(output["retryable"], true); assert_eq!(output["executed"], false);
+    assert!(output["message"].as_str().unwrap().contains("至少 15"));
+    assert_eq!(bad.applied_file_changes, 0); assert!(bad.slump_signal.is_none()); assert!(bad.slump_outcomes.is_empty());
+    assert!(!root.join("repair-count.txt").exists());
+    assert!(f.events(&sid, "permission.requested").is_empty());
+    let mut fixed = args.clone(); fixed["rationale"] = json!("Append the requested marker once to verify parameter repair.");
+    let success = runner.execute(CallId::new("fixed"), "bash".into(), fixed.clone(), CancellationToken::new()).await;
+    assert!(!success.is_error, "{}", success.output);
+    let before = std::fs::read(root.join("repair-count.txt")).unwrap();
+    let repeated = runner.execute(CallId::new("new-transport-id"), "h.bash".into(), fixed, CancellationToken::new()).await;
+    assert_eq!(repeated.output, success.output);
+    assert_eq!(repeated.is_error, success.is_error);
+    assert_eq!(repeated.applied_file_changes, 0);
+    assert!(!repeated.tracked_op_succeeded);
+    assert!(repeated.slump_outcomes.is_empty());
+    assert_eq!(std::fs::read(root.join("repair-count.txt")).unwrap(), before, "already executed command must not be replayed");
+
+    let never = json!({"cmd":"echo unsafe >> never.txt"});
+    let first = runner.execute(CallId::new("bad1"), "bash".into(), never.clone(), CancellationToken::new()).await;
+    assert_eq!(serde_json::from_str::<Value>(&first.output).unwrap()["retryable"], true);
+    let mut short = never.clone(); short["rationale"] = json!("too short");
+    let second = runner.execute(CallId::new("bad2"), "bash".into(), short, CancellationToken::new()).await;
+    assert_eq!(serde_json::from_str::<Value>(&second.output).unwrap()["retryable"], false);
+    let mut late = never; late["rationale"] = json!("Even a late valid rationale cannot reopen the exhausted repair budget.");
+    let third = runner.execute(CallId::new("bad3"), "bash".into(), late, CancellationToken::new()).await;
+    assert_eq!(third, second); assert!(!root.join("never.txt").exists());
+    assert!(third.slump_signal.is_none()); assert!(third.slump_outcomes.is_empty());
+    runner.on_turn_start();
+    let again = runner.execute(CallId::new("next-turn"), "bash".into(), args, CancellationToken::new()).await;
+    assert_eq!(serde_json::from_str::<Value>(&again.output).unwrap()["retryable"], true);
+}
+
+#[test]
+fn rationale_schema_tracks_feature_in_both_tool_surfaces() {
+    for mut features in [HarnessFeatures::ultra_saver(), HarnessFeatures::balanced()] {
+        for enabled in [true, false] {
+            features.enable_rationale = enabled;
+            let schema = harness_types::features::tool_surface_for_features(&features);
+            for tool in schema["tools"].as_array().unwrap() {
+                let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
+                if tool["name"] == "effort" { assert!(!required.iter().any(|x| x == "rationale")); continue; }
+                assert_eq!(required.iter().any(|x| x == "rationale"), enabled);
+                assert_eq!(tool["parameters"]["properties"]["rationale"]["minLength"], if enabled {json!(15)} else {Value::Null});
+            }
+        }
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w12_run_code_permission_denied_and_cancel() {
     let f = Fixture::new();
     let sid = f.create();

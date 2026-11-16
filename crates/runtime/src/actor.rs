@@ -25,7 +25,7 @@ use harness_tools::ToolsError;
 use harness_types::events::{
     PinTargetKind, PrefetchedSlice, PreflightCompileStatus, RunStatus,
 };
-use harness_types::features::tool_surface;
+use harness_types::features::tool_surface_for_features;
 use harness_types::rpc::{CompactMode, RevertMode};
 use harness_types::{
     BlobRef, Block, CallId, CheckpointId, DeviceId, EphemeralNotification, EpochId,
@@ -159,6 +159,8 @@ impl ToolExecResult {
 
 /// 工具执行器抽象（无 `'a` 生命周期）/ Host tool runner trait (lifetime-free).
 pub trait ToolRunner: Send + Sync + 'static {
+    /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
+    fn on_turn_start(&self) {}
     fn execute(
         &self,
         call_id: CallId,
@@ -1689,6 +1691,7 @@ where
 
         let run_id = RunId(format!("{}-run-{}", self.session_id.0, self.next_run_seq));
         self.next_run_seq += 1;
+        self.tools.on_turn_start();
 
         let active = self.tier_router.active().clone();
         initial_events.push(PersistentEvent::RunStarted {
@@ -1924,7 +1927,7 @@ where
                 (
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
-                    tool_surface(self.features.tool_surface_mode),
+                    tool_surface_for_features(&self.features),
                 )
             };
 

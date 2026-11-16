@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 
 use harness_types::backend::{RequestCapabilities, SquashStrategy};
 use harness_types::events::{BlobRef, Block, Message, PrefetchedSlice, Provenance, Role};
-use harness_types::features::{tool_surface, ContextLimits, HarnessFeatures};
+use harness_types::features::{tool_surface_for_features, ContextLimits, HarnessFeatures};
 use harness_types::ids::MessageId;
 use harness_types::tiers::Tier;
 use serde::{Deserialize, Serialize};
@@ -151,7 +151,7 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
     );
     let tower_budget = TowerBudget::for_effective_limit(effective_limit);
 
-    let tools_schema = tool_surface(input.features.tool_surface_mode);
+    let tools_schema = tool_surface_for_features(&input.features);
 
     // -------------------------------------------------------------------------
     // Layer 1: 全局核提示词（工程纪律 + 工具面契约 + 按开关裁剪的 <note>/rationale 规范）
