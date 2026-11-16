@@ -12,7 +12,7 @@ pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Re
     let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if tx.query_row("SELECT 1 FROM meta WHERE key=?1", [MARKER], |_| Ok(())).optional()?.is_some() { return Ok(0); }
     let mut q = tx.prepare("WITH ordered AS (
-        SELECT m.id,m.session_id,m.role,m.body_hash,e.type,e.gseq,
+        SELECT m.id,m.session_id,m.role,m.body_hash,e.type,e.gseq,e.run_id,
         lag(m.id) OVER (PARTITION BY m.session_id ORDER BY m.finalized_seq,m.id) AS previous_id
         FROM message m JOIN event e ON e.event_id=m.source_event_id
         ) SELECT d.id,p.id,d.session_id,d.body_hash,p.body_hash
@@ -21,7 +21,14 @@ pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Re
         WHERE d.role='user' AND p.role='user' AND d.type='message.finalized'
         AND accepted.type='input.enqueued' AND accepted.gseq<d.gseq
         AND (json_extract(accepted.payload_json,'$.message_id') IS NULL
-          OR json_extract(accepted.payload_json,'$.message_id')=p.id)")?;
+          OR json_extract(accepted.payload_json,'$.message_id')=p.id)
+        AND EXISTS (SELECT 1 FROM event started WHERE started.stream_id=d.session_id
+          AND started.type='run.started' AND started.run_id=d.run_id
+          AND started.gseq>accepted.gseq AND started.gseq<d.gseq
+          AND NOT EXISTS (SELECT 1 FROM event other WHERE other.stream_id=d.session_id
+            AND other.type='input.enqueued' AND other.event_id<>accepted.event_id
+            AND other.gseq<d.gseq AND other.gseq>COALESCE((SELECT MAX(ended.gseq) FROM event ended
+              WHERE ended.stream_id=d.session_id AND ended.type='run.finished' AND ended.gseq<started.gseq),0)))")?;
     let candidates = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,String>(4)?)))?.collect::<Result<Vec<_>,_>>()?;
     drop(q);
     let mut removed = 0;

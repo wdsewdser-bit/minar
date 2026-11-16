@@ -23,12 +23,14 @@ fn r2_cleanup_only_adjacent_accepted_finalized_copies_and_is_idempotent() {
     c.execute("INSERT INTO stream VALUES ('s','session',10)",[]).unwrap();
     c.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES ('s','w','test','p','m','{}','{}','{}','idle',0,0)",[]).unwrap();
     seed(&c,"accepted",1,"user","input.enqueued","say hi");
-    seed(&c,"copy",2,"user","message.finalized","say hi");
-    seed(&c,"assistant",3,"assistant","message.finalized","hi");
+    c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('run-start','s',2,'run.started',1,0,'r','{}')",[]).unwrap();
+    seed(&c,"copy",3,"user","message.finalized","say hi");
+    c.execute("UPDATE event SET run_id='r' WHERE event_id='ev-copy'",[]).unwrap();
+    seed(&c,"assistant",4,"assistant","message.finalized","hi");
     // Legitimate repeated sends and nonmatching content must survive.
-    seed(&c,"send-again",4,"user","input.enqueued","say hi");
-    seed(&c,"send-again-2",5,"user","input.enqueued","say hi");
-    seed(&c,"different",6,"user","message.finalized","different");
+    seed(&c,"send-again",5,"user","input.enqueued","say hi");
+    seed(&c,"send-again-2",6,"user","input.enqueued","say hi");
+    seed(&c,"different",7,"user","message.finalized","different");
     assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),1);
     assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),5);
@@ -53,4 +55,17 @@ fn r2_cleanup_evidence_copy_twice() {
     assert_eq!(second,0);
     assert_eq!(c.query_row("SELECT COUNT(*) FROM pragma_foreign_key_check",[],|r|r.get::<_,i64>(0)).unwrap(),0);
     println!("cleanup first={first}, second={second}");
+}
+
+#[test]
+fn queued_identical_acceptance_cannot_steal_another_turns_finalization() {
+ let dir=tempfile::tempdir().unwrap();let mut c=Connection::open(dir.path().join("database.sqlite")).unwrap();apply_migrations(&mut c).unwrap();
+ c.execute("INSERT INTO workspace VALUES ('w','w','w',0)",[]).unwrap();c.execute("INSERT INTO stream VALUES ('s','session',10)",[]).unwrap();
+ c.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES ('s','w','test','p','m','{}','{}','{}','idle',0,0)",[]).unwrap();
+ seed(&c,"accept-A",1,"user","input.enqueued","same");
+ c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('start-A','s',2,'run.started',1,0,'run-A','{}')",[]).unwrap();
+ seed(&c,"accept-B",3,"user","input.enqueued","same");seed(&c,"final-A",4,"user","message.finalized","same");
+ c.execute("UPDATE event SET run_id='run-A' WHERE event_id='ev-final-A'",[]).unwrap();
+ assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);
+ assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),3);assert_eq!(c.query_row("SELECT COUNT(*) FROM message_alias",[],|r|r.get::<_,i64>(0)).unwrap(),0);
 }
