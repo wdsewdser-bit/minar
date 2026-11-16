@@ -1841,7 +1841,7 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             "turn.send",
             json!({
                 "session_id": sid,
-                "content": [{"type": "text", "text": "Inspect notes"}],
+                "content": [{"type": "text", "text": "Inspect notes.txt"}],
                 "delivery": "queue",
                 "command": cmd_envelope("cmd-p1"),
             }),

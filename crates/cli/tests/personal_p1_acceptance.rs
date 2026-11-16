@@ -816,7 +816,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                     "enable_prefetch" => {
                         h.provider.prefetch_scripts.lock().unwrap().push_back(RecordedScript{chunks:vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"slice.txt","start_line":1,"end_line":1,"reason":"test source"}]}"#.into()},ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}],delay_per_chunk:Duration::from_millis(1)});
                         let (events, requests) =
-                            behavior_turn(&h, &mut ws, &sid, "prefetch", vec![], "ok").await;
+                            behavior_turn(&h, &mut ws, &sid, "read slice.txt", vec![], "ok").await;
                         let prefetch = events
                             .iter()
                             .find(|e| e["params"]["type"] == "prefetch.completed")
