@@ -2412,3 +2412,19 @@ async fn websocket_revoke_of_root_administrator_is_refused_with_error_code() {
     assert_eq!(ok["result"]["revoked"], json!(true), "{ok}");
     running.stop().await;
 }
+
+// 回合 A 收尾只能清理 A 自己的活块，已自动启动的排队回合 B 的活块要保留（W17p2 r2 P2）。
+// Finalizing turn A clears only A's live block; the auto-started queued turn B keeps its snapshot.
+#[test]
+fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {
+    let f = Fixture::new();
+    for (mid, text) in [("m-a", "turn A partial"), ("m-b", "turn B partial")] {
+        f.server
+            .dispatcher
+            .set_live(LiveBlock { session_id: "s-a".into(), message_id: mid.into(), rev: "1".into(), text: text.into() })
+            .unwrap();
+    }
+    assert_eq!(f.server.dispatcher.live_message_ids("s-a"), vec!["m-a".to_owned(), "m-b".to_owned()]);
+    f.server.dispatcher.clear_live_message("s-a", "m-a").unwrap();
+    assert_eq!(f.server.dispatcher.live_message_ids("s-a"), vec!["m-b".to_owned()]);
+}

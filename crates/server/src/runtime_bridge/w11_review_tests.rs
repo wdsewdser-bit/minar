@@ -145,8 +145,12 @@ impl Fixture {
     async fn finalized(&self, sid: &str) -> Value {
         tokio::time::timeout(Duration::from_secs(10), async {
             loop {
+                // run.finished 是回合的最后一个事件（收尾屏障），等它到齐再返回，避免与后续断言竞争。
+                // run.finished is the last event of a turn (finalization fence); wait for it so later assertions do not race.
                 if let Some(event) = self.events(sid, "message.finalized").iter().rev().find(|e|e["role"]=="assistant" && e["text"].as_str().is_some()) {
-                    break event.clone();
+                    if self.events(sid, "run.finished").len() >= self.events(sid, "run.started").len() {
+                        break event.clone();
+                    }
                 }
                 tokio::time::sleep(Duration::from_millis(20)).await;
             }

@@ -157,10 +157,29 @@ impl Dispatcher {
         state.live.insert(block.message_id.clone(), Arc::new(block));
         Ok(())
     }
-    /// 清除已终结回合的活块 / Clear live blocks after a finalized turn.
-    pub fn clear_live(&self, session_id: &str) -> Result<()> {
-        self.state.lock().expect("dispatcher").live.retain(|_,b| b.session_id != session_id);
+    /// 只清除指定回合消息的活块；同一会话里已自动启动的下一排队回合的活块必须保留。
+    /// Clear only the given turn message's live block; a queued next turn of the same session may already be streaming.
+    pub fn clear_live_message(&self, session_id: &str, message_id: &str) -> Result<()> {
+        self.state
+            .lock()
+            .expect("dispatcher")
+            .live
+            .retain(|_, b| !(b.session_id == session_id && b.message_id == message_id));
         Ok(())
+    }
+    /// 某会话当前活块的消息 ID（诊断与测试用）/ Message ids of a session's live blocks (diagnostics and tests).
+    pub fn live_message_ids(&self, session_id: &str) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .state
+            .lock()
+            .expect("dispatcher")
+            .live
+            .values()
+            .filter(|b| b.session_id == session_id)
+            .map(|b| b.message_id.clone())
+            .collect();
+        ids.sort();
+        ids
     }
 
     pub fn commit<T>(&self, operation: impl FnOnce(&Store) -> Result<T>) -> Result<T> {

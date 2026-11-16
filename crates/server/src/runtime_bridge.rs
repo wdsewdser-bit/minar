@@ -3661,7 +3661,7 @@ impl RuntimeService {
                 // 成功回合由 runtime 唯一落盘；失败保留部分正文收尾。
                 // Runtime is the sole writer for successful turns; retain partial finalization on failure.
                 if outcome.status == RunStatus::Succeeded && outcome.events.iter().any(|e|matches!(e,PersistentEvent::MessageFinalized{role:Role::Assistant,..})) {
-                    let _ = dispatcher.clear_live(&sid);
+                    let _ = dispatcher.clear_live_message(&sid, &msg_id);
                     drop(pending);
                     persist_terminal(&dispatcher, &sid, &run_id_str, &outcome.events);
                     return;
@@ -3824,7 +3824,7 @@ impl RuntimeService {
                         eprintln!("failed to persist finalization failure: {fallback}");
                     }
                 }
-                let _ = dispatcher.clear_live(&error_sid);
+                let _ = dispatcher.clear_live_message(&error_sid, &error_message);
                 drop(pending);
                 persist_terminal(&dispatcher, &error_sid, &error_run, &outcome.events);
             });
