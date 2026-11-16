@@ -2965,7 +2965,8 @@ pub fn persist_turn_commit(
                 let ev = PersistentEvent::PreflightChecked {
                     call_id: CallId(next_uid("call-pf")),
                     workspace_id: WorkspaceId(workspace_id),
-                    tier1_syntax_passed: !matches!(pf_status, PreflightCompileStatus::Failed),
+                    // The turn aggregate only carries overall status; skipped is not evidence of a syntax check.
+                    tier1_syntax_passed: pf_status == PreflightCompileStatus::Passed,
                     tier2_compile_status: pf_status,
                     diagnostics_summary: None,
                     duration_ms: 0,

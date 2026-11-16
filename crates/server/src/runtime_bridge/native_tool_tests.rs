@@ -53,4 +53,5 @@ async fn native_write_sets_checkpoint_applied_writes() {
  f.finalized(&sid).await;
  let count:i64=f.service.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM checkpoint WHERE session_id=?1 AND has_applied_writes=1",[&sid],|r|r.get(0))?)).unwrap();
  assert_eq!(count,1);
+ for e in f.events(&sid,"preflight.checked") {assert_eq!(e["tier1_syntax_passed"],false);assert_eq!(e["tier2_compile_status"],"skipped");}
 }
