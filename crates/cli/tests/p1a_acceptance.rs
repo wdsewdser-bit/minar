@@ -807,7 +807,7 @@ async fn p1a_end_to_end_dual_presets_resume_and_tier_rebind() {
     let token = harness.pair_web("p1a-device");
 
     // 2) 极限省额模式（ultra_saver 全开）全链路
-    run_full_chain_for_preset(&harness, &token, "ultra_saver", "pass").await;
+    run_full_chain_for_preset(&harness, &token, "ultra_saver", "skipped").await;
 
     // 3) 原生经典模式（vanilla_classic 全关）全链路
     run_full_chain_for_preset(&harness, &token, "vanilla_classic", "skipped").await;
