@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { Devices } from "./Devices.tsx";
 import { Settings } from "./Settings.tsx";
 import {
   HarnessRpcClient,
@@ -9,6 +10,15 @@ import {
   logoutSession,
   pairConsume,
 } from "./rpc.tsx";
+import {
+  PHONE_PAIR_SCOPES,
+  formatPairCode,
+  isLanEntry,
+  normalizePairCode,
+  parsePairFragment,
+  type DeviceRow,
+  type PairInfo,
+} from "./pairingCore.ts";
 import { buildTierSetParams } from "./settingsCore.ts";
 import { createAppStore, isMethodUnsupported } from "./state.tsx";
 import type {
@@ -37,7 +47,7 @@ function formatQuotaPool(qb: QuotaBucketStatus): string {
 
 export function App() {
   const { state, dispatch } = createAppStore();
-  const [view, setView] = createSignal<"chat" | "settings">("chat");
+  const [view, setView] = createSignal<"chat" | "settings" | "devices">("chat");
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
   const [pairCode, setPairCode] = createSignal("");
   const [composerText, setComposerText] = createSignal("");
@@ -105,6 +115,15 @@ export function App() {
           });
           break;
         case "server.warning":
+          if (note.warning?.code === "SESSION_REVOKED") {
+            setAuthSession(null);
+            dispatch({
+              type: "notice.push",
+              message:
+                "设备已被撤销或已过期，请重新配对 / Device revoked or expired, please pair again",
+            });
+            break;
+          }
           dispatch({
             type: "notice.push",
             message: `Server warning: ${JSON.stringify(note.warning)}`,
@@ -200,11 +219,17 @@ export function App() {
       client.disconnect();
     });
 
+    // 扫码进来时地址栏片段里带一次性码 / A scanned link carries the one-shot code in the fragment.
+    const fragmentCode = parsePairFragment(window.location.hash);
+    if (fragmentCode) setPairCode(formatPairCode(fragmentCode));
+
     try {
       const session = await fetchAuthSession();
       setAuthSession(session);
       if (session) {
         await connectAndBootstrap();
+      } else if (fragmentCode) {
+        await pairWith(fragmentCode);
       }
     } catch {
       // Not authenticated yet or offline
@@ -225,6 +250,12 @@ export function App() {
 
   const sessionList = createMemo(() => Object.values(state().sessions));
 
+  /** 只有管理权限的设备才看得到配对页 / Only devices with manage may open the pairing page. */
+  const canManage = createMemo(() => {
+    const scopes = state().connection.device?.scopes ?? authSession()?.scopes ?? [];
+    return scopes.includes("manage");
+  });
+
   const liveBlockList = createMemo(() => {
     const s = activeSession();
     return s ? Object.values(s.liveBlocks) : [];
@@ -239,23 +270,53 @@ export function App() {
 
   const quotaOrder = ["agy:gemini", "agy:argon", "claude:weekly"];
 
-  const handlePair = async (e: Event) => {
-    e.preventDefault();
-    if (!pairCode().trim()) return;
+  /** 消费一次性配对码；成功后从地址栏抹掉片段，短期码不留在历史里。 */
+  /** Consume the one-shot code, then drop the URL fragment so it does not linger in history. */
+  const pairWith = async (raw: string): Promise<boolean> => {
+    const normalized = normalizePairCode(raw);
+    const codeOrKey = normalized ?? raw.trim();
+    if (!codeOrKey) return false;
     try {
-      await pairConsume(pairCode().trim(), "web-client");
+      const label = isLanEntry(window.location.hostname) ? "phone" : "web-client";
+      await pairConsume(codeOrKey, label);
       setPairCode("");
+      if (window.location.hash.startsWith("#p=")) {
+        window.history.replaceState(null, "", window.location.pathname);
+      }
       const session = await fetchAuthSession();
       setAuthSession(session);
       if (session) {
         await connectAndBootstrap();
       }
+      return true;
     } catch (err) {
       dispatch({
         type: "notice.push",
-        message: err instanceof Error ? err.message : String(err),
+        message: `配对失败 / Pair failed: ${err instanceof Error ? err.message : String(err)}`,
       });
+      return false;
     }
+  };
+
+  const handlePair = async (e: Event) => {
+    e.preventDefault();
+    await pairWith(pairCode());
+  };
+
+  const createPair = async (): Promise<PairInfo> =>
+    client.mutate<PairInfo>("device.pair.create", {
+      label: isLanEntry(window.location.hostname) ? "phone" : "desktop",
+      scopes: [...PHONE_PAIR_SCOPES],
+      ttl_seconds: 120,
+    });
+
+  const listDevices = async (): Promise<DeviceRow[]> => {
+    const res = await client.call<{ items?: DeviceRow[] }>("device.list", {});
+    return Array.isArray(res?.items) ? res.items : [];
+  };
+
+  const revokeDevice = async (deviceId: string): Promise<void> => {
+    await client.mutate("device.revoke", { device_id: deviceId });
   };
 
   const handleLogout = async () => {
@@ -426,12 +487,21 @@ export function App() {
           >
             📌 Pin
           </button>
+          <Show when={canManage()}>
+            <button
+              type="button"
+              class={view() === "devices" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
+              onClick={() => setView((v) => (v === "devices" ? "chat" : "devices"))}
+            >
+              📱 手机 / Phone
+            </button>
+          </Show>
           <button
             type="button"
             class={view() === "settings" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
-            onClick={() => setView((v) => (v === "chat" ? "settings" : "chat"))}
+            onClick={() => setView((v) => (v === "settings" ? "chat" : "settings"))}
           >
-            {view() === "chat" ? "设置 / Settings" : "返回对话 / Chat"}
+            {view() === "settings" ? "返回对话 / Chat" : "设置 / Settings"}
           </button>
           <Show when={authSession()}>
             <button type="button" class="btn-secondary btn-sm" onClick={handleLogout}>
@@ -461,13 +531,26 @@ export function App() {
         </div>
       </Show>
 
+      {/* Reconnect banner: the client auto-resumes from its cursor / 自动重连提示 */}
+      <Show when={authSession() && state().connection.status !== "connected"}>
+        <div class="reconnect-bar" role="status">
+          {state().connection.status === "connecting"
+            ? "正在连接 / Connecting..."
+            : "连接已断开，自动重连并按 seq 续传 / Disconnected, auto-reconnecting from cursor"}
+        </div>
+      </Show>
+
       {/* Pair / Auth Banner when disconnected */}
       <Show when={!authSession() && state().connection.status !== "connected"}>
         <form class="pair-bar" onSubmit={handlePair}>
           <span>未配对 / Unpaired:</span>
           <input
-            type="password"
-            placeholder="输入配对码或主密钥 / Pair code or key"
+            type="text"
+            inputmode="text"
+            autocapitalize="characters"
+            autocomplete="one-time-code"
+            spellcheck={false}
+            placeholder="配对码 XXXX-XXXX 或主密钥 / Pair code or key"
             value={pairCode()}
             onInput={(e) => setPairCode(e.currentTarget.value)}
           />
@@ -480,6 +563,17 @@ export function App() {
       <Show
         when={view() === "chat"}
         fallback={
+          <>
+            <Show when={view() === "devices"}>
+              <Devices
+                connected={state().connection.status === "connected"}
+                createPair={createPair}
+                listDevices={listDevices}
+                revokeDevice={revokeDevice}
+                onNotice={(message) => dispatch({ type: "notice.push", message })}
+              />
+            </Show>
+            <Show when={view() === "settings"}>
           <Settings
             tiers={state().tiers}
             availableModels={state().availableModels}
@@ -516,6 +610,8 @@ export function App() {
             }}
             onClose={() => setView("chat")}
           />
+            </Show>
+          </>
         }
       >
         <main class="workspace-grid">
@@ -523,15 +619,24 @@ export function App() {
           <aside class={showSessionsMobile() ? "sidebar open" : "sidebar"}>
             <div class="sidebar-header">
               <strong>会话 / Sessions</strong>
-              <button
-                type="button"
-                class="btn-secondary btn-sm"
-                disabled={isUnsupported("session.create")}
-                title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
-                onClick={handleCreateSession}
-              >
-                + 新建 / New
-              </button>
+              <div class="row-gap">
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm show-mobile"
+                  onClick={() => setShowSessionsMobile(false)}
+                >
+                  关闭 / Close
+                </button>
+                <button
+                  type="button"
+                  class="btn-secondary btn-sm"
+                  disabled={isUnsupported("session.create")}
+                  title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
+                  onClick={handleCreateSession}
+                >
+                  + 新建 / New
+                </button>
+              </div>
             </div>
             <Show when={isUnsupported("session.create")}>
               <div class="badge-warn">session.create 不可用 / Unavailable</div>
@@ -687,6 +792,13 @@ export function App() {
           <aside class={showPinMobile() ? "pin-panel open" : "pin-panel"}>
             <div class="sidebar-header">
               <strong>📌 活体账本 / Live Ledger</strong>
+              <button
+                type="button"
+                class="btn-secondary btn-sm show-mobile"
+                onClick={() => setShowPinMobile(false)}
+              >
+                关闭 / Close
+              </button>
             </div>
             <div class="pin-list">
               <div class="muted small pad-sm">

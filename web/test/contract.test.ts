@@ -850,3 +850,41 @@ test("20. burst of new sessions coalesces into one in-flight subscribe", async (
   const after = ws.sent.slice(1).map((s: string) => JSON.parse(s)).filter((m: any) => m.method === "event.subscribe");
   assert.equal(after.length, 1);
 });
+
+test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async () => {
+  MockWebSocket.instances = [];
+  const notifications: any[] = [];
+  const statuses: string[] = [];
+  const client = new HarnessRpcClient({
+    url: "ws://127.0.0.1:8787/rpc",
+    WebSocketImpl: MockWebSocket as any,
+    reconnectDelayMs: 5,
+    onNotification: (n) => notifications.push(n),
+    onStatusChange: (s) => statuses.push(s),
+  });
+  const connectP = client.connect();
+  const ws = MockWebSocket.instances[0];
+  ws.open();
+  const initReq = JSON.parse(ws.sent[0]);
+  ws.receiveJson({
+    jsonrpc: "2.0",
+    id: initReq.id,
+    result: {
+      server_instance_id: "srv-rev",
+      protocol: { major: 1, minor: 0 },
+      device: { id: "phone-1", scopes: ["read", "send", "approve"] },
+      limits: { max_frame_bytes: 1048576 },
+      capabilities: { methods: ["event.subscribe"], ephemeral_blocks_v1: true },
+      log_epoch: "epoch-rev",
+    },
+  });
+  await connectP;
+  ws.close(4401, "revoked");
+  await new Promise((resolve) => setTimeout(resolve, 40));
+  const warnings = notifications.filter((n) => n.type === "server.warning");
+  assert.equal(warnings.length, 1);
+  assert.equal(warnings[0].warning.code, "SESSION_REVOKED");
+  assert.equal(MockWebSocket.instances.length, 1, "revoked devices must not reconnect");
+  assert.ok(statuses.includes("disconnected"));
+  client.disconnect();
+});

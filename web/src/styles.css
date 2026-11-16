@@ -274,10 +274,104 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 .empty-state { text-align: center; padding: 32px 12px; }
 .show-mobile { display: none; }
 
+/* 断线重连提示 / reconnect banner */
+.reconnect-bar {
+  padding: 6px 12px;
+  font-size: 12px;
+  color: var(--warn);
+  background: rgba(229, 160, 0, 0.12);
+  border-bottom: 1px solid var(--border);
+}
+
+.pair-bar input { flex: 1 1 220px; min-width: 0; }
+
+/* 配对页：二维码必须是白底，暗色主题下也能扫 / QR must sit on white for scanners */
+.pair-grid { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
+.qr-box { background: #fff; padding: 8px; border-radius: 8px; line-height: 0; }
+.qr-box svg { display: block; width: min(240px, 60vw); height: auto; }
+.qr-fallback {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  text-align: center;
+  min-width: 180px;
+  min-height: 180px;
+  padding: 12px;
+  color: #444;
+}
+.pair-details { display: flex; flex-direction: column; gap: 6px; min-width: 180px; }
+.pair-code {
+  font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  font-size: 26px;
+  letter-spacing: 3px;
+  font-weight: 700;
+}
+.pair-url { word-break: break-all; }
+
+.device-list { display: flex; flex-direction: column; }
+.device-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 8px 4px;
+  border-bottom: 1px solid var(--border);
+}
+.device-row.revoked { opacity: 0.6; }
+.device-main { display: flex; flex-direction: column; gap: 3px; min-width: 0; }
+.device-main strong { overflow-wrap: anywhere; }
+
 @media (max-width: 720px) {
   .workspace-grid { grid-template-columns: 1fr; position: relative; }
   .sidebar, .pin-panel { display: none; position: absolute; inset: 0; z-index: 20; }
-  .sidebar.open, .pin-panel.open { display: flex; }
+  .sidebar.open, .pin-panel.open { display: flex; box-shadow: 0 0 0 100vmax rgba(0, 0, 0, 0.45); }
   .show-mobile { display: inline-flex; }
   .hide-mobile { display: none; }
+
+  .topbar { padding: 6px 8px; gap: 6px; }
+  .quota-strip {
+    flex-wrap: nowrap;
+    overflow-x: auto;
+    max-width: 100%;
+    padding-bottom: 2px;
+    -webkit-overflow-scrolling: touch;
+  }
+  .quota-chip { flex: 0 0 auto; }
+  .topbar-actions { width: 100%; justify-content: space-between; }
+
+  .chat-toolbar { padding: 6px 8px; }
+  .messages-scroll { padding: 8px; }
+  .msg-body { font-size: 13px; }
+
+  .composer { flex-wrap: wrap; padding: 6px 8px; gap: 6px; }
+  .composer select { flex: 0 0 auto; }
+  .composer input { flex: 1 1 100%; min-height: 38px; }
+  .composer .btn-primary { flex: 1 1 auto; min-height: 40px; }
+
+  .sticky-action-bar {
+    padding: 6px 8px calc(6px + env(safe-area-inset-bottom));
+    gap: 6px;
+  }
+  .sticky-action-bar .btn-danger { min-height: 40px; flex: 1 1 auto; }
+  .approval-group { width: 100%; }
+  .approval-group .btn-sm { min-height: 36px; }
+
+  .settings-panel { padding: 10px; }
+  .card { padding: 10px; }
+  .tier-grid { grid-template-columns: 1fr; }
+  .role-label { min-width: 60px; }
+
+  .pair-bar { padding: 8px; }
+  .pair-bar input { flex: 1 1 100%; min-height: 38px; }
+  .pair-code { font-size: 22px; letter-spacing: 2px; }
+  .qr-box svg { width: min(220px, 70vw); }
+  .device-row { align-items: stretch; flex-direction: column; }
+  .device-row .btn-danger { width: 100%; min-height: 36px; }
+}
+
+@media (max-width: 420px) {
+  .topbar-brand strong { font-size: 15px; }
+  .quota-chip { font-size: 11px; padding: 2px 6px; }
+  .revert-bar .btn-sm, .topbar-actions .btn-sm { padding: 4px 6px; }
+  .pair-code { font-size: 20px; }
 }

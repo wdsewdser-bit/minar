@@ -119,12 +119,16 @@ impl RpcService {
                     .get("ttl_seconds")
                     .and_then(Value::as_i64)
                     .ok_or_else(Error::invalid)?;
-                let (code, expires) =
-                    server
-                        .auth
-                        .create_pair_recorded(device, scopes, ttl, now, Some(record))?;
-                // 配对 URL 不携带秘密，避免浏览器历史与日志泄漏 / Pair URL excludes secrets to avoid history/log leakage.
-                json!({"code":code,"pair_url":"/","expires_at_ms":expires})
+                let (code, expires) = server
+                    .auth
+                    .create_pair_short_recorded(device, scopes, ttl, now, Some(record))?;
+                // 手输短码 8 位 40 bit，一次性且短期；URL 片段不进请求行与日志 / 8-char one-shot code; the URL fragment never reaches the request line or logs.
+                let fragment = format!("/#p={}", code.replace('-', ""));
+                let pair_url = match &server.lan_url {
+                    Some(base) => format!("{base}{fragment}"),
+                    None => fragment,
+                };
+                json!({"code":code,"pair_url":pair_url,"lan_url":server.lan_url,"expires_at_ms":expires})
             }
             "device.revoke" => {
                 let id = params

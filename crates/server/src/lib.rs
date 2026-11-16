@@ -1,12 +1,13 @@
-//! W06：仅回环监听的认证 RPC 服务 / W06: authenticated RPC service bound exclusively to loopback.
+//! W06/W16a：回环监听 + 可选局域网入口的认证 RPC 服务 / W06/W16a: authenticated RPC service on loopback plus an optional LAN ingress.
 pub mod agy_mcp;
 pub mod auth;
+pub mod lan;
 pub mod replay;
 pub mod rpc;
 pub mod runtime_bridge;
 use auth::{Allowlist, Auth, COOKIE_NAME};
 use axum::{
-    extract::{DefaultBodyLimit, Request, State},
+    extract::{DefaultBodyLimit, Extension, Request, State},
     http::{header, HeaderMap, StatusCode},
     middleware::{self, Next},
     response::{IntoResponse, Response},
@@ -75,6 +76,16 @@ impl IntoResponse for Error {
     }
 }
 
+/// 由局域网监听器插入的标记：真实入口，而非客户端可伪造的头 / Marker inserted by the LAN listener, never by a client header.
+#[derive(Clone, Copy)]
+struct LanIngress;
+
+/// 请求入口分类，随请求扩展传给处理器 / Ingress classification carried in request extensions.
+#[derive(Clone, Copy)]
+pub struct Ingress {
+    pub lan: bool,
+}
+
 #[derive(Clone)]
 pub struct Server {
     pub auth: Auth,
@@ -83,6 +94,7 @@ pub struct Server {
     pub rpc: Arc<rpc::RpcService>,
     pub runtime: Option<Arc<runtime_bridge::RuntimeService>>,
     pub web_dist: Option<PathBuf>,
+    pub lan_url: Option<String>,
 }
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
@@ -95,7 +107,13 @@ impl Server {
             allowlist,
             runtime: None,
             web_dist: None,
+            lan_url: None,
         })
+    }
+    /// 记录局域网入口基址，供配对二维码使用 / LAN base URL used by the pairing QR payload.
+    pub fn with_lan_url(mut self, lan_url: Option<String>) -> Self {
+        self.lan_url = lan_url;
+        self
     }
     /// 挂载已装配的运行时服务 / Attach wired runtime service.
     pub fn with_runtime(mut self, runtime: Arc<runtime_bridge::RuntimeService>) -> Self {
@@ -107,8 +125,16 @@ impl Server {
         self.web_dist = Some(web_dist);
         self
     }
+    /// 回环入口路由 / Loopback ingress router.
     pub fn router(self) -> Router {
-        Router::new()
+        self.router_with(false)
+    }
+    /// 局域网入口路由：标记真实远程入口，主密钥在此永不生效 / LAN ingress: marks a real remote ingress where the master key never works.
+    pub fn router_lan(self) -> Router {
+        self.router_with(true)
+    }
+    fn router_with(self, lan: bool) -> Router {
+        let router = Router::new()
             .route(
                 "/healthz",
                 get(|| async { Json(json!({"ok":true,"protocol_major":1})) }),
@@ -121,7 +147,13 @@ impl Server {
             .route("/auth/logout", post(logout))
             .layer(DefaultBodyLimit::max(1024 * 1024))
             .layer(middleware::from_fn_with_state(self.clone(), boundary))
-            .with_state(self)
+            .with_state(self);
+        if lan {
+            // 最外层插入入口标记 / Outermost layer so the boundary sees the marker.
+            router.layer(Extension(LanIngress))
+        } else {
+            router
+        }
     }
     /// 监听器由本方法创建，调用者不能传入公网 socket / The listener is created here; public sockets cannot be supplied.
     pub async fn serve(
@@ -129,16 +161,75 @@ impl Server {
         port: u16,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let listener = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-        axum::serve(listener, self.router())
-            .with_graceful_shutdown(shutdown)
-            .await
+        self.serve_on(port, Vec::new(), shutdown).await
+    }
+    /// 在回环之外额外监听局域网地址；局域网地址必须是私网 IPv4 / Additionally listen on explicit private LAN addresses.
+    pub async fn serve_lan(
+        self,
+        port: u16,
+        lan: Vec<std::net::SocketAddr>,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.serve_on(port, lan, shutdown).await
+    }
+    async fn serve_on(
+        self,
+        port: u16,
+        lan: Vec<std::net::SocketAddr>,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        let loopback = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
+        let mut listeners = vec![(loopback, false)];
+        for addr in lan {
+            if addr.ip().is_loopback() || !lan::is_private_lan_host(&addr.ip().to_string()) {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidInput,
+                    "LAN listener must be a private IPv4 address",
+                ));
+            }
+            listeners.push((tokio::net::TcpListener::bind(addr).await?, true));
+        }
+        let (stop, stop_rx) = tokio::sync::watch::channel(false);
+        let mut tasks = Vec::new();
+        for (listener, is_lan) in listeners {
+            let router = if is_lan {
+                self.clone().router_lan()
+            } else {
+                self.clone().router()
+            };
+            let mut stop_rx = stop_rx.clone();
+            tasks.push(tokio::spawn(async move {
+                axum::serve(listener, router)
+                    .with_graceful_shutdown(async move {
+                        let _ = stop_rx.wait_for(|stop| *stop).await;
+                    })
+                    .await
+            }));
+        }
+        shutdown.await;
+        let _ = stop.send(true);
+        let mut result = Ok(());
+        for task in tasks {
+            match task.await {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
+                    if result.is_ok() {
+                        result = Err(e);
+                    }
+                }
+                Err(_) => {}
+            }
+        }
+        result
     }
 }
-async fn boundary(State(server): State<Server>, request: Request, next: Next) -> Response {
+async fn boundary(State(server): State<Server>, mut request: Request, next: Next) -> Response {
     if let Err(e) = server.allowlist.check(request.headers()) {
         return e.into_response();
     }
+    // 入口分类来自监听器层，不来自任何客户端头 / Ingress class comes from the listener layer, never from headers.
+    let lan = request.extensions().get::<LanIngress>().is_some();
+    request.extensions_mut().insert(Ingress { lan });
     if request.uri().query().is_some() {
         return Error::invalid().into_response();
     }
@@ -224,16 +315,14 @@ struct Consume {
 }
 async fn consume(
     State(server): State<Server>,
+    ingress: Option<Extension<Ingress>>,
     headers: HeaderMap,
     Json(input): Json<Consume>,
 ) -> Result<Response> {
     let origin = server.allowlist.check(&headers)?;
-    let local = origin.as_deref().is_some_and(|o| {
-        o.starts_with("http://127.0.0.1:")
-            || o == "http://127.0.0.1"
-            || o.starts_with("http://localhost:")
-            || o == "http://localhost"
-    });
+    // 主密钥只在真实回环入口 + 回环 Origin 下生效；局域网入口一律先配对 / Master key only on a real loopback ingress with a loopback Origin.
+    let lan = ingress.map(|Extension(i)| i.lan).unwrap_or(false);
+    let local = !lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
     if input.client_kind == "web" && origin.is_none() {
         return Err(Error::forbidden());
     }

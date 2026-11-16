@@ -45,6 +45,67 @@ fn valid_secret(s: &str) -> bool {
         && s.bytes()
             .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
 }
+/// 短配对码字母表：去掉 0/1/I/L/O/U 等易混字符，32 个符号 / Easily confused glyphs removed.
+pub const PAIR_CODE_ALPHABET: &[u8; 32] = b"0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/// 手输短码：8 位、40 bit 熵、一次性、短期 / Typed short code: 8 chars, 40 bits, one-shot, short-lived.
+pub fn random_pair_code() -> Result<String> {
+    let mut raw = [0u8; 8];
+    getrandom::getrandom(&mut raw).map_err(|_| Error::internal())?;
+    Ok(raw
+        .iter()
+        .map(|b| PAIR_CODE_ALPHABET[(b & 31) as usize] as char)
+        .collect())
+}
+/// 规范化手输短码：忽略分隔符与大小写 / Normalize a typed short code, ignoring dashes and case.
+pub fn canonical_pair_code(input: &str) -> Option<String> {
+    let mut out = String::with_capacity(8);
+    for ch in input.chars() {
+        if ch == '-' || ch == ' ' {
+            continue;
+        }
+        if !ch.is_ascii() {
+            return None;
+        }
+        let up = ch.to_ascii_uppercase();
+        if !PAIR_CODE_ALPHABET.contains(&(up as u8)) {
+            return None;
+        }
+        out.push(up);
+    }
+    if out.len() == 8 {
+        Some(out)
+    } else {
+        None
+    }
+}
+/// 展示形式 XXXX-XXXX / Display form XXXX-XXXX.
+pub fn format_pair_code(code: &str) -> String {
+    match canonical_pair_code(code) {
+        Some(c) => format!("{}-{}", &c[..4], &c[4..]),
+        None => code.to_owned(),
+    }
+}
+/// 短码按规范化形式哈希，长短码共用 pair_code 表 / Short codes hash over their canonical form.
+fn pair_hash(code: &str) -> String {
+    canonical_pair_code(code).map_or_else(|| digest(PAIR_DOMAIN, code), |c| digest(PAIR_DOMAIN, &c))
+}
+/// 只认回环 Origin 的本机主密钥通道 / Master key channel is loopback-origin only.
+pub fn is_loopback_origin(origin: &str) -> bool {
+    let Some(rest) = origin
+        .strip_prefix("http://")
+        .or_else(|| origin.strip_prefix("https://"))
+    else {
+        return false;
+    };
+    // 去掉端口，方括号形式保留 IPv6 / Strip the port, keeping bracketed IPv6 intact.
+    let host = if let Some(tail) = rest.strip_prefix('[') {
+        tail.split(']').next().map(|h| format!("[{h}]"))
+    } else {
+        Some(rest.split(':').next().unwrap_or(rest).to_owned())
+    };
+    host.as_deref()
+        .is_some_and(|h| matches!(h, "127.0.0.1" | "localhost" | "[::1]"))
+}
 
 /// 不信任转发头；远程入口必须显式登记 HTTPS Origin / Never trust forwarded headers; remote origins must use HTTPS.
 #[derive(Clone)]
@@ -66,9 +127,11 @@ impl Allowlist {
             let scheme = u.scheme_str().ok_or_else(Error::invalid)?;
             let a = u.authority().ok_or_else(Error::invalid)?;
             let local = matches!(a.host(), "127.0.0.1" | "localhost" | "[::1]");
+            // 明文 http 仅限回环与 RFC1918 局域网地址；公网仍强制 https / Cleartext http is loopback or RFC1918 LAN only.
+            let lan = crate::lan::is_private_lan_host(a.host());
             if a.as_str().contains('@')
                 || o != &format!("{scheme}://{a}")
-                || (scheme != "https" && !(scheme == "http" && local))
+                || (scheme != "https" && !(scheme == "http" && (local || lan)))
             {
                 return Err(Error::invalid());
             }
@@ -342,12 +405,46 @@ impl Auth {
     ) -> Result<(String, i64)> {
         self.create_pair_recorded(actor, scopes, ttl, at, None)
     }
+    /// 手输短码配对（手机输入或扫码）/ Short typed code pairing for phones.
+    pub fn create_pair_short(
+        &self,
+        actor: &Device,
+        scopes: Vec<DeviceScope>,
+        ttl: i64,
+        at: i64,
+    ) -> Result<(String, i64)> {
+        let code = format_pair_code(&random_pair_code()?);
+        self.create_pair_code_recorded(actor, scopes, ttl, at, code, None)
+    }
     pub(crate) fn create_pair_recorded(
         &self,
         actor: &Device,
         scopes: Vec<DeviceScope>,
         ttl: i64,
         at: i64,
+        command: Option<RecordedCommand>,
+    ) -> Result<(String, i64)> {
+        let code = random_secret()?;
+        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
+    }
+    pub(crate) fn create_pair_short_recorded(
+        &self,
+        actor: &Device,
+        scopes: Vec<DeviceScope>,
+        ttl: i64,
+        at: i64,
+        command: Option<RecordedCommand>,
+    ) -> Result<(String, i64)> {
+        let code = format_pair_code(&random_pair_code()?);
+        self.create_pair_code_recorded(actor, scopes, ttl, at, code, command)
+    }
+    fn create_pair_code_recorded(
+        &self,
+        actor: &Device,
+        scopes: Vec<DeviceScope>,
+        ttl: i64,
+        at: i64,
+        code: String,
         command: Option<RecordedCommand>,
     ) -> Result<(String, i64)> {
         actor.require(DeviceScope::Manage)?;
@@ -358,8 +455,7 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
-        let code = random_secret()?;
-        let hash = digest(PAIR_DOMAIN, &code);
+        let hash = pair_hash(&code);
         let actor = actor.clone();
         let expires = at.checked_add(ttl * 1000).ok_or_else(Error::invalid)?;
         let created=self.store.write_with(move |tx,_| {
@@ -374,22 +470,24 @@ impl Auth {
         }
         Ok((code, expires))
     }
+    /// `loopback` 必须来自真实回环链路，不能只看可伪造的 Origin 头 / `loopback` must come from the real ingress, never a client header.
     pub fn consume(
         &self,
         secret: &str,
         label: &str,
         kind: &str,
-        local_origin: bool,
+        loopback: bool,
         at: i64,
     ) -> Result<(PairGrant, String)> {
-        if !valid_secret(secret)
+        let short = canonical_pair_code(secret).is_some();
+        if !(short || valid_secret(secret))
             || label.trim().is_empty()
             || label.len() > 256
             || !matches!(kind, "web" | "native")
         {
             return Err(Error::invalid());
         }
-        let code_hash = digest(PAIR_DOMAIN, secret);
+        let code_hash = pair_hash(secret);
         let master_hash = digest(TOKEN_DOMAIN, secret);
         let token = random_secret()?;
         let token_hash = digest(TOKEN_DOMAIN, &token);
@@ -408,7 +506,8 @@ impl Auth {
             let is_pair=scopes.is_some();
             let scopes=match scopes {Some(s)=>s,None=> {
                 let valid: bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id='local-admin' AND token_hash=?1 AND revoked_at_ms IS NULL)",[master_hash],|r|r.get(0))?;
-                if !local_origin || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
+                // 主密钥只在真实回环链路上生效；局域网请求即使伪造回环 Origin 也拿不到管理员 / Master key only on a real loopback ingress.
+                if short || !loopback || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
             }};
             tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
             if is_pair {tx.execute("UPDATE pair_code SET consumed_at_ms=?2,consumed_by_device_id=?3 WHERE code_hash=?1",(code_hash,at,&id2))?;}

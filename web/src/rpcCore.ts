@@ -287,7 +287,14 @@ export class HarnessRpcClient {
           settled = true;
           reject(new Error(`WebSocket closed before initialize (${ev?.code ?? 1006})`));
         }
-        if (!this.manualClose && ev?.code !== 4401) {
+        // 4401 = 设备被撤销 / Token 过期：不重连，并通知界面回到配对态。
+        // 4401 means revoked or expired: never reconnect, and tell the UI to return to pairing.
+        if (ev?.code === 4401) {
+          this.opts.onNotification?.({
+            type: "server.warning",
+            warning: { code: "SESSION_REVOKED" },
+          });
+        } else if (!this.manualClose) {
           this.scheduleReconnect();
         }
       };

@@ -1,0 +1,222 @@
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { qrSvg } from "./qr.ts";
+import {
+  PHONE_PAIR_SCOPES,
+  absolutePairUrl,
+  describeScopes,
+  formatCountdown,
+  formatPairCode,
+  isRevoked,
+  pairRemainingMs,
+  type DeviceRow,
+  type PairInfo,
+} from "./pairingCore.ts";
+
+export interface DevicesProps {
+  connected: boolean;
+  createPair: () => Promise<PairInfo>;
+  listDevices: () => Promise<DeviceRow[]>;
+  revokeDevice: (deviceId: string) => Promise<void>;
+  onNotice: (message: string) => void;
+}
+
+function errorText(err: unknown): string {
+  return err instanceof Error ? err.message : String(err);
+}
+
+function formatTime(ms: number | null | undefined): string {
+  if (!ms) return "—";
+  return new Date(ms).toLocaleString();
+}
+
+/** 电脑端配对与设备管理页：一次性短码 + 二维码 + 撤销 / Desktop pairing and device management. */
+export function Devices(props: DevicesProps) {
+  const [pair, setPair] = createSignal<PairInfo | null>(null);
+  const [devices, setDevices] = createSignal<DeviceRow[]>([]);
+  const [busy, setBusy] = createSignal<string | null>(null);
+  const [nowMs, setNowMs] = createSignal(Date.now());
+
+  const remaining = createMemo(() => pairRemainingMs(pair()?.expires_at_ms ?? null, nowMs()));
+  const expired = createMemo(() => pair() !== null && remaining() <= 0);
+  const qrMarkup = createMemo(() => {
+    const info = pair();
+    if (!info) return "";
+    const url = absolutePairUrl(info.pair_url, window.location.origin);
+    try {
+      return qrSvg(url, {
+        scale: 5,
+        margin: 4,
+        label: "手机配对二维码 / phone pairing QR",
+      });
+    } catch {
+      // 载荷过长等情况下退回手输短码 / Fall back to the typed code when the payload cannot be encoded.
+      return "";
+    }
+  });
+
+  async function refresh() {
+    if (!props.connected) return;
+    try {
+      setDevices(await props.listDevices());
+    } catch (err) {
+      props.onNotice(errorText(err));
+    }
+  }
+
+  onMount(() => {
+    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    onCleanup(() => clearInterval(timer));
+  });
+
+  // 连接建立后自动拉一次设备列表 / Load the device list once the socket is up.
+  createEffect(() => {
+    if (props.connected) void refresh();
+  });
+
+  async function handleCreate() {
+    setBusy("pair");
+    try {
+      const info = await props.createPair();
+      setPair(info);
+      setNowMs(Date.now());
+    } catch (err) {
+      props.onNotice(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  async function handleRevoke(id: string) {
+    setBusy(id);
+    try {
+      await props.revokeDevice(id);
+      await refresh();
+    } catch (err) {
+      props.onNotice(errorText(err));
+    } finally {
+      setBusy(null);
+    }
+  }
+
+  return (
+    <main class="settings-panel device-panel">
+      <div class="panel-header">
+        <h2>📱 手机配对 / Phone pairing</h2>
+        <span class="muted small">
+          {props.connected ? "已连接 / Connected" : "未连接 / Offline"}
+        </span>
+      </div>
+
+      <section class="card">
+        <div class="card-header">
+          <strong>一次性配对码 / One-shot code</strong>
+          <button
+            type="button"
+            class="btn-primary btn-sm"
+            disabled={!props.connected || busy() === "pair"}
+            onClick={handleCreate}
+          >
+            {busy() === "pair" ? "生成中 / Generating..." : "生成配对码 / Create code"}
+          </button>
+        </div>
+        <p class="muted small">
+          手机与电脑连同一个局域网；扫二维码或手输 8 位短码，码两分钟内有效且只能用一次。
+          Phone and PC on the same LAN: scan the QR or type the 8-char code. It expires in minutes and
+          works once.
+        </p>
+        <Show
+          when={pair()}
+          fallback={<div class="muted small pad-sm">还没有生成配对码 / No pairing code yet</div>}
+        >
+          {(info) => (
+            <div class="pair-grid">
+              <Show
+                when={qrMarkup()}
+                fallback={
+                  <div class="qr-box qr-fallback muted small">
+                    二维码不可用，请手输短码 / QR unavailable, type the code
+                  </div>
+                }
+              >
+                <div class="qr-box" innerHTML={qrMarkup()} />
+              </Show>
+              <div class="pair-details">
+                <div class="pair-code" aria-label="pair code">
+                  {formatPairCode(info().code)}
+                </div>
+                <div class="muted small">
+                  权限 / Scopes: {describeScopes([...PHONE_PAIR_SCOPES])}
+                </div>
+                <Show
+                  when={!expired()}
+                  fallback={<div class="badge-warn">已过期，请重新生成 / Expired</div>}
+                >
+                  <div class="muted small">
+                    剩余 / Remaining: {formatCountdown(remaining())}
+                  </div>
+                </Show>
+                <div class="muted small pair-url">
+                  {absolutePairUrl(info().pair_url, window.location.origin)}
+                </div>
+                <Show
+                  when={info().lan_url}
+                  fallback={
+                    <div class="badge-warn">
+                      局域网入口未开启（手机只能访问 127.0.0.1）/ LAN entry is off
+                    </div>
+                  }
+                >
+                  <div class="muted small">局域网 / LAN: {info().lan_url}</div>
+                </Show>
+              </div>
+            </div>
+          )}
+        </Show>
+      </section>
+
+      <section class="card">
+        <div class="card-header">
+          <strong>已配对设备 / Paired devices</strong>
+          <button
+            type="button"
+            class="btn-secondary btn-sm"
+            disabled={!props.connected}
+            onClick={() => void refresh()}
+          >
+            刷新 / Refresh
+          </button>
+        </div>
+        <div class="device-list">
+          <For
+            each={devices()}
+            fallback={<div class="muted small pad-sm">暂无设备 / No devices</div>}
+          >
+            {(device) => (
+              <div class={isRevoked(device) ? "device-row revoked" : "device-row"}>
+                <div class="device-main">
+                  <strong>{device.label}</strong>
+                  <span class="muted small"> {device.id.slice(0, 8)}</span>
+                  <div class="muted small">
+                    权限 / Scopes: {describeScopes(device.scopes)} · 创建 / Created:{" "}
+                    {formatTime(device.created_at_ms)}
+                  </div>
+                  <Show when={isRevoked(device)}>
+                    <span class="badge-warn">已撤销 / Revoked</span>
+                  </Show>
+                </div>
+                <button
+                  type="button"
+                  class="btn-danger btn-sm"
+                  disabled={isRevoked(device) || busy() === device.id}
+                  onClick={() => void handleRevoke(device.id)}
+                >
+                  撤销 / Revoke
+                </button>
+              </div>
+            )}
+          </For>
+        </div>
+      </section>
+    </main>
+  );
+}
