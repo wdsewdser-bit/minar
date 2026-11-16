@@ -13,7 +13,7 @@ use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 pub const FAST_PASS_BUDGET: Duration = Duration::from_millis(300);
-pub const HARD_TIMEOUT: Duration = Duration::from_secs(4);
+pub const HARD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SLICES: usize = 16;
 const MAX_LINES: usize = 200;
 const MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
@@ -64,8 +64,8 @@ pub enum PrefetchDecision {
     Prefetch { slices: Vec<SliceCoordinate> },
 }
 
-/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms，CLI 冷启动也受总计 4s 上限约束。
-/// Futures must yield cooperatively and be cancellation safe; CLI startup never extends the 4s total deadline.
+/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms，CLI 冷启动也受总计 10s 上限约束。
+/// Futures must yield cooperatively and be cancellation safe; CLI startup never extends the 10s total deadline.
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
     /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.

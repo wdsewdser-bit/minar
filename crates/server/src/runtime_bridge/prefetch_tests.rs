@@ -13,7 +13,7 @@ async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
-async fn cli_classifier_exceeding_four_seconds_is_skipped_and_turn_can_continue() {
+async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
     let f = Fixture::new();
     let sid = f.create();
     let script = f._dir.path().join("slow-classifier.mjs");
@@ -30,7 +30,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
  setTimeout(()=>{{
   emit({{type:'event',event:'stream_message',data:{{type:'assistant',session_id:'slow',uuid:'a',message:{{content:[{{type:'text',text:'{{"action":"pass"}}'}}]}}}}}});
   emit({{type:'event',event:'turn_completed',data:{{session_id:'slow',is_error:false}}}});
- }},5500);
+ }},11500);
 }});
 "#, serde_json::to_string(&marker).unwrap())).unwrap();
     let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
@@ -47,8 +47,8 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
         PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
     ).await;
     assert!(marker.exists(), "real CLI transport must have received the classifier request");
-    assert!(start.elapsed() >= Duration::from_secs(4));
-    assert!(start.elapsed() < Duration::from_millis(5500), "must not await the late CLI reply");
+    assert!(start.elapsed() >= Duration::from_secs(10));
+    assert!(start.elapsed() < Duration::from_millis(11500), "must not await the late CLI reply");
     assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded")));
     let mut main_blocks = vec![Block::Text { text:"continue main turn".into() }];
     out.append_to(&mut main_blocks);

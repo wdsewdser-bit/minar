@@ -217,7 +217,7 @@ async fn pass_returns_immediately_not_after_fast_budget() {
     ));
 }
 #[tokio::test(start_paused = true)]
-async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
+async fn timeout_drops_model_and_turn_continues_at_ten_seconds() {
     let dir = TempDir::new().unwrap();
     let mut f = Fake::new(slices(vec![coord("source.rs", 1, 2)]));
     f.delay = Duration::from_millis(200);
@@ -238,17 +238,17 @@ async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
         out.event,
         PersistentEvent::PrefetchCompleted {
             action: PrefetchAction::Skipped,
-            duration_ms: 4000,
+            duration_ms: 10000,
             ..
         }
     ));
 }
 #[tokio::test(start_paused = true)]
-async fn excessive_cli_budget_cannot_extend_the_four_second_total_deadline() {
+async fn excessive_cli_budget_cannot_extend_the_ten_second_total_deadline() {
     let dir = TempDir::new().unwrap();
     let mut fake = Fake::new(PrefetchDecision::Pass);
     fake.decision_budget = Duration::from_secs(20);
-    fake.delay = Duration::from_secs(5);
+    fake.delay = Duration::from_secs(11);
     let fake = Arc::new(fake);
     let start = tokio::time::Instant::now();
     let out = run(fake.clone(), input(&dir)).await;
@@ -256,7 +256,7 @@ async fn excessive_cli_budget_cannot_extend_the_four_second_total_deadline() {
     assert_eq!(out.action, PrefetchAction::Skipped);
     assert!(fake.dropped.load(Ordering::SeqCst));
     assert!(matches!(out.event, PersistentEvent::PrefetchCompleted {
-        action: PrefetchAction::Skipped, duration_ms: 4000,
+        action: PrefetchAction::Skipped, duration_ms: 10000,
         reason: Some(ref reason), ..
     } if reason.contains("deadline exceeded")));
     let mut blocks = vec![Block::Text { text: "main turn continues".into() }];
