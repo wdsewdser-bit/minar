@@ -823,7 +823,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             .unwrap();
                         assert_eq!(
                             prefetch["params"]["data"]["action"],
-                            if enabled { "prefetch" } else { "disabled" }
+                            if enabled { "prefetch" } else { "skipped" }
                         );
                         assert_eq!(
                             requests
