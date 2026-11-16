@@ -22,6 +22,39 @@ use serde_json::json;
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn model_capacity_table_overrides_and_unknown_fallback() {
+    use harness_providers::agy_bridge::{model_context_window, conversation_data_bytes};
+    for model in ["gemini-4-carbon-high", "gemini-4-argon-medium", "gemini-4-hydrogen-high"] {
+        assert_eq!(model_context_window(model),512_000);
+    }
+    for model in ["gemini-4-hydrogen-medium", "unknown", "gemini-4-hydrogen-high-unknown"] {
+        assert_eq!(model_context_window(model),256_000);
+    }
+    let mut cfg=AgyBridgeConfig::default();
+    cfg.context_windows.insert("custom".into(),384_000);
+    cfg.context_windows.insert("zero".into(),0);
+    let bridge=AgyBridge::new(cfg);
+    assert_eq!(bridge.context_window("custom"),384_000);
+    assert_eq!(bridge.context_window("zero"),256_000);
+    let dir=TempDir::new("capacity-table");
+    std::fs::create_dir(dir.path.join("nested")).unwrap();
+    std::fs::write(dir.path.join("nested/data"),b"hello").unwrap();
+    assert_eq!(conversation_data_bytes(&dir.path),5);
+    assert_eq!(conversation_data_bytes(&dir.path.join("missing")),0);
+    let brain=dir.path.join("brain");
+    std::fs::create_dir_all(brain.join("conv")).unwrap();
+    std::fs::create_dir_all(dir.path.join("conversations")).unwrap();
+    std::fs::write(brain.join("conv/log"), b"12345").unwrap();
+    std::fs::write(dir.path.join("conversations/conv.db"), b"1234567890").unwrap();
+    let local=AgyBridge::new(AgyBridgeConfig {brain_dir:Some(brain),..Default::default()});
+    assert!(local.restore_conversation("test","conv"));
+    assert_eq!(local.session_data_bytes("test"),15);
+    assert_eq!(local.session_data_bytes("missing"),0);
+    assert!(local.restore_conversation("unsafe","../elsewhere"));
+    assert_eq!(local.session_data_bytes("unsafe"),0);
+}
+
 struct TempDir {
     path: PathBuf,
 }

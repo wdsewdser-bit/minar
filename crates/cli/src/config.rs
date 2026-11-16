@@ -118,6 +118,9 @@ pub fn resolve_lan_addresses(
 /// CLI serve 完整配置 / Complete configuration for harness serve.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct AppConfig {
+    /// AGY 模型容量覆盖 / AGY model context capacity overrides.
+    #[serde(default)]
+    pub agy_context_windows: std::collections::BTreeMap<String, u64>,
     pub providers: Vec<ProviderConfig>,
     pub tiers: TierConfigMap,
     #[serde(default)]
@@ -129,6 +132,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            agy_context_windows: std::collections::BTreeMap::new(),
             providers: vec![
                 ProviderConfig {
                     id: "anthropic".to_owned(),
@@ -153,7 +157,7 @@ impl Default for AppConfig {
                     kind: "deepseek".to_owned(),
                     base_url: "https://api.deepseek.com".to_owned(),
                     api_key_env: "DEEPSEEK_API_KEY".to_owned(),
-                    models: vec!["deepseek-chat".to_owned(), "deepseek-reasoner".to_owned()],
+                    models: vec!["ds4.1-flash".to_owned(), "deepseek-chat".to_owned(), "deepseek-reasoner".to_owned()],
                 },
                 ProviderConfig {
                     id: "claude-bridge".to_owned(),
@@ -180,7 +184,7 @@ impl Default for AppConfig {
                         "gemini-4-hydrogen-medium".to_owned(),
                         "gemini-4-hydrogen-high".to_owned(),
                         "gemini-4-helium-high".to_owned(),
-                        "argon-4-high".to_owned(),
+                        "gemini-4-argon-medium".to_owned(),
                     ],
                 },
             ],
@@ -188,31 +192,39 @@ impl Default for AppConfig {
                 low: TierBindingConfig {
                     primary: TierBindingTargetConfig {
                         provider_id: "deepseek".to_owned(),
-                        model_id: "deepseek-chat".to_owned(),
+                        model_id: "ds4.1-flash".to_owned(),
                         default_thinking: ThinkingLevel::Off,
                     },
                     fallback: None,
                 },
                 med: TierBindingConfig {
                     primary: TierBindingTargetConfig {
-                        provider_id: "anthropic".to_owned(),
-                        model_id: "claude-sonnet-4-5".to_owned(),
+                        provider_id: "claude-bridge".to_owned(),
+                        model_id: "claude-sonnet-5-5".to_owned(),
                         default_thinking: ThinkingLevel::Medium,
                     },
-                    fallback: None,
+                    fallback: Some(TierBindingTargetConfig {
+                        provider_id: "agy".to_owned(),
+                        model_id: "gemini-4-hydrogen-high".to_owned(),
+                        default_thinking: ThinkingLevel::Medium,
+                    }),
                 },
                 high: TierBindingConfig {
                     primary: TierBindingTargetConfig {
-                        provider_id: "anthropic".to_owned(),
-                        model_id: "claude-opus-4-5".to_owned(),
+                        provider_id: "claude-bridge".to_owned(),
+                        model_id: "claude-opus-5-5".to_owned(),
                         default_thinking: ThinkingLevel::High,
                     },
-                    fallback: None,
+                    fallback: Some(TierBindingTargetConfig {
+                        provider_id: "agy".to_owned(),
+                        model_id: "gemini-4-argon-medium".to_owned(),
+                        default_thinking: ThinkingLevel::High,
+                    }),
                 },
                 xhigh: TierBindingConfig {
                     primary: TierBindingTargetConfig {
-                        provider_id: "openai".to_owned(),
-                        model_id: "gpt-5".to_owned(),
+                        provider_id: "claude-bridge".to_owned(),
+                        model_id: "claude-opus-5-5".to_owned(),
                         default_thinking: ThinkingLevel::XHigh,
                     },
                     fallback: None,
@@ -253,7 +265,10 @@ impl AppConfig {
     /// Build ProviderRegistry by reading API keys from env vars; missing keys do not panic.
     pub fn build_registry(&self, dispatcher: Dispatcher) -> Arc<ProviderRegistry> {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
-        let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig::default()));
+        let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
+            context_windows: self.agy_context_windows.clone(),
+            ..AgyBridgeConfig::default()
+        }));
         registry.set_agy_bridge(agy_bridge);
         let claude_bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig::default()));
         registry.set_claude_bridge(claude_bridge);
@@ -339,6 +354,32 @@ fn to_binding(tier: Tier, cfg: &TierBindingConfig) -> TierBindingInfo {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn defaults_use_registered_personal_backends_and_saved_models_survive() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.tiers.low.primary.model_id, "ds4.1-flash");
+        assert_eq!(cfg.tiers.med.primary.provider_id, "claude-bridge");
+        assert_eq!(cfg.tiers.high.primary.model_id, "claude-opus-5-5");
+        assert_eq!(cfg.tiers.xhigh.primary.default_thinking, ThinkingLevel::XHigh);
+        for binding in cfg.to_tier_bindings() {
+            for target in std::iter::once(binding.primary).chain(binding.fallback) {
+                let provider = cfg.providers.iter().find(|p| p.id == target.provider_id.as_str()).unwrap();
+                assert!(provider.models.contains(&target.model_id));
+                assert_ne!(provider.id, "openai");
+            }
+        }
+        let mut saved = serde_json::to_value(&cfg).unwrap();
+        saved["tiers"]["med"]["primary"]["model_id"] = serde_json::json!("claude-sonnet-4-5");
+        saved.as_object_mut().unwrap().remove("agy_context_windows");
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        std::fs::write(&path, saved.to_string()).unwrap();
+        let loaded = AppConfig::load(Some(&path), dir.path()).unwrap();
+        assert_eq!(loaded.tiers.med.primary.model_id, "claude-sonnet-4-5");
+        std::fs::write(&path, "not-json").unwrap();
+        assert!(AppConfig::load(Some(&path), dir.path()).is_err());
+    }
 
     #[test]
     fn lan_is_off_by_default() {

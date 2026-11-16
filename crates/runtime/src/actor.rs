@@ -92,6 +92,11 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
     fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
 
+    /// 模型特定容量，None 保留原策略 / Model-specific capacity; None preserves the existing policy.
+    fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
+    /// 后端本地会话文件量 / Backend-local conversation data size.
+    fn session_data_bytes(&self, _session: &SessionId) -> u64 { 0 }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -1759,15 +1764,21 @@ where
         // TODO(W08): W08 will isolate shadow-consult requests from full main messages and inject summaries.
         turn.step_routing_mode = self.next_step_routing_mode;
         self.next_step_routing_mode = RoutingMode::InPlace;
+        let target = self.tier_router.active();
+        let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
+        let native_bytes = self.backend.session_data_bytes(&self.session_id);
+        let serialized_bytes = if window.is_some() { serde_json::to_vec(&self.window_messages).map(|v| v.len() as u64).unwrap_or(u64::MAX) } else { 0 };
+        if let Some(engine) = self.tower_engine.as_mut() {
+            engine.update_model_context(window, native_bytes.max(serialized_bytes));
+        }
         let step_num = turn.steps_executed + 1;
         let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
 
         // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
         if turn.steps_executed == 0 {
-            if let (Some(engine_ref), Some(last_ms)) =
-                (self.tower_engine.as_ref(), self.last_cache_activity_ms)
-            {
-                let idle_secs = ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64;
+            if let Some(engine_ref) = self.tower_engine.as_ref() {
+                let idle_secs = self.last_cache_activity_ms
+                    .map(|last_ms| ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64).unwrap_or(0);
                 let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let decision = engine_ref.evaluate_handoff(
                     usage_tokens,
@@ -2621,6 +2632,14 @@ where
                 squash_outcome = Some(SquashOutcome::Rejected(rej.clone()));
             }
 
+            let target = &effective_target;
+            let window = self.backend.context_window_for(&target.provider_id, &target.model_id);
+            let native_bytes = self.backend.session_data_bytes(&self.session_id);
+            let serialized_bytes = if window.is_some() { serde_json::to_vec(&self.window_messages).map(|v| v.len() as u64).unwrap_or(u64::MAX) } else { 0 };
+            if let Some(engine) = self.tower_engine.as_mut() {
+                engine.update_model_context(window, native_bytes.max(serialized_bytes));
+            }
+
             if let Some(engine) = self.tower_engine.as_ref() {
                 let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let idle_secs = self
@@ -2629,7 +2648,7 @@ where
                 let decision = engine.evaluate_handoff(
                     usage_tokens,
                     &self.features,
-                    &self.backend.capabilities_for(&self.tier_router.active().provider_id),
+                    &self.backend.capabilities_for(&effective_target.provider_id),
                     idle_secs,
                 );
                 let force_reason = match decision.action {

@@ -1,6 +1,7 @@
 //! W06/W16a：回环监听 + 可选局域网入口的认证 RPC 服务 / W06/W16a: authenticated RPC service on loopback plus an optional LAN ingress.
 pub mod agy_mcp;
 pub mod auth;
+mod usage;
 pub mod lan;
 pub mod replay;
 pub mod rpc;
@@ -229,7 +230,7 @@ impl Server {
 }
 async fn boundary(State(server): State<Server>, mut request: Request, next: Next) -> Response {
     if let Err(e) = server.allowlist.check(request.headers()) {
-        return e.into_response();
+        return auth::rejection_response(request.method(), request.uri().path(), request.headers(), e);
     }
     // 入口分类来自监听器层，不来自任何客户端头 / Ingress class comes from the listener layer, never from headers.
     let lan = request.extensions().get::<LanIngress>().is_some();

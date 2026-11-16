@@ -1263,6 +1263,26 @@ fn register_mcp(registry: &ProviderRegistry, sid: &str) {
         .register_session(sid, PathBuf::from("."), Arc::new(NoopTools));
 }
 
+#[tokio::test]
+async fn agy_images_are_skipped_with_replayable_warning() {
+    let f=Fixture::new();
+    let mock=Arc::new(AgyMock::new());
+    mock.push(vec![agy_init_line("image-conv"),agy_result_line("image-conv","ok")],Duration::ZERO);
+    install_agy(&f.service.registry,Arc::clone(&mock));
+    let sid=create_agy_session(&f).await;
+    register_mcp(&f.service.registry,&sid);
+    let mut message=user_message("describe");
+    message.blocks.push(Block::Image {blob:harness_types::BlobRef::from_bytes(b"secret-image","image/png"),alt_text:None});
+    let request=PreparedRequest {session_id:SessionId::new(&sid),run_id:RunId::new("image-run"),step_id:StepId::new("image-step"),provider_id:ProviderId::new("agy"),model_id:"gemini-4-hydrogen-low".into(),tier:Tier::Med,thinking:ThinkingLevel::Medium,quota_bucket_id:QuotaBucketId::new("agy:gemini"),system_layers:vec![],messages:vec![message],tools_schema:json!([]),max_output_tokens:256};
+    let mut stream=f.service.registry.run_step(request,CancellationToken::new()).await.unwrap();
+    while let Some(event)=stream.next().await { event.unwrap(); }
+    assert!(f.events(&sid,"provider.warning").iter().any(|e|e["code"]=="AGY_IMAGES_SKIPPED"));
+    let stdin=mock.stdin.lock().unwrap().join("\n");
+    assert!(stdin.contains("describe"));
+    assert!(!stdin.contains("image/png"));
+    assert!(!stdin.contains("secret-image"));
+}
+
 fn user_message(text: &str) -> Message {
     Message {
         id: harness_types::ids::MessageId::new("m-user"),

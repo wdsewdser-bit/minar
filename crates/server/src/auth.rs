@@ -12,6 +12,21 @@ use std::{
 };
 use tokio::sync::watch;
 
+/// 只为网页导航协商 HTML，API 永远返回 JSON / HTML only for page navigation; APIs remain JSON.
+pub(crate) fn rejection_response(method: &axum::http::Method, path: &str, headers: &HeaderMap, error: Error) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    let navigation = method == axum::http::Method::GET
+        && !matches!(path, "/rpc" | "/healthz") && !path.starts_with("/auth/")
+        && headers.get("accept").and_then(|h| h.to_str().ok())
+            .is_some_and(|s| s.split(',').any(|v| v.trim().split(';').next() == Some("text/html")));
+    if navigation {
+        return (axum::http::StatusCode::FORBIDDEN,
+            [("cache-control", "no-store"), ("x-content-type-options", "nosniff"), ("content-security-policy", "default-src 'none'; frame-ancestors 'none'")],
+            axum::response::Html(r#"<!doctype html><html lang="zh-CN"><meta charset="utf-8"><title>Harness — Access denied</title><h1>访问被拒绝 / Access denied</h1><p>Host 或 Origin 不在允许列表中。请使用启动日志中的本机地址及正确端口。 / Host or Origin is not allowed. Use the local address and exact port shown in the server log.</p></html>"#)).into_response();
+    }
+    error.into_response()
+}
+
 pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
 const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
@@ -116,6 +131,14 @@ pub struct Allowlist {
     origins: Vec<String>,
 }
 impl Allowlist {
+    /// 默认回环别名，精确保留端口 / Default loopback aliases with exact ports.
+    pub fn add_loopback(port: u16, hosts: &mut Vec<String>, origins: &mut Vec<String>) {
+        for host in ["127.0.0.1", "localhost", "[::1]"] {
+            hosts.push(format!("{host}:{port}"));
+            origins.push(format!("http://{host}:{port}"));
+        }
+    }
+
     pub fn new(hosts: Vec<String>, origins: Vec<String>) -> Result<Self> {
         if hosts.is_empty()
             || hosts

@@ -37,6 +37,8 @@ const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 /// AGY 桥接配置 / Configuration for `AgyBridge`.
 #[derive(Clone, Debug)]
 pub struct AgyBridgeConfig {
+    /// 按真实模型 ID 覆盖容量 / Override context capacity by exact model ID.
+    pub context_windows: std::collections::BTreeMap<String, u64>,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
     pub brain_dir: Option<PathBuf>,
@@ -53,6 +55,7 @@ pub struct AgyBridgeConfig {
 impl Default for AgyBridgeConfig {
     fn default() -> Self {
         Self {
+            context_windows: std::collections::BTreeMap::new(),
             agy_bin: None,
             agents_dir: default_agents_dir(),
             brain_dir: default_brain_dir(),
@@ -66,6 +69,33 @@ impl Default for AgyBridgeConfig {
             extra_allow_rules: Vec::new(),
         }
     }
+}
+
+/// 已知模型容量表；未知模型保守为 256k / Known model capacities; unknown models conservatively use 256k.
+pub fn model_context_window(model: &str) -> u64 {
+    match model {
+        "gemini-4-carbon-high" | "gemini-4-argon-medium" | "gemini-4-hydrogen-high" => 512_000,
+        _ => 256_000,
+    }
+}
+
+/// 20 MiB 交接线为 25 MiB 硬上限保留 20% / 20 MiB handoff leaves 20% before the 25 MiB hard cap.
+pub fn conversation_data_bytes(root: &Path) -> u64 {
+    let mut pending = vec![root.to_path_buf()];
+    let mut bytes = 0u64;
+    let mut visited = 0usize;
+    while let Some(path) = pending.pop() {
+        visited += 1;
+        if visited > 4096 { return 20 * 1024 * 1024; }
+        let Ok(meta) = std::fs::symlink_metadata(&path) else { continue; };
+        if meta.file_type().is_symlink() { continue; }
+        if meta.is_file() { bytes = bytes.saturating_add(meta.len()); }
+        else if let Ok(entries) = std::fs::read_dir(path) {
+            for entry in entries.flatten() { pending.push(entry.path()); }
+        }
+        if bytes >= 20 * 1024 * 1024 { break; }
+    }
+    bytes
 }
 
 /// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token passed to `agy`.
@@ -1339,6 +1369,28 @@ impl AgyBridge {
                 })??;
             parse_agy_usage_json(&raw)
         })
+    }
+
+    /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
+    pub fn context_window(&self, model: &str) -> u64 {
+        self.config.context_windows.get(model).copied().filter(|n| *n > 0)
+            .unwrap_or_else(|| model_context_window(model))
+    }
+
+    /// 只读累计本地会话文件大小，不跟随链接 / Sum local conversation files read-only, without following links.
+    pub fn session_data_bytes(&self, session_id: &str) -> u64 {
+        let Some(id) = self.session_conversation_id(session_id) else { return 0; };
+        if id.contains(['/', '\\']) || id == ".." { return 0; }
+        self.config.brain_dir.as_ref().map(|root| {
+            let mut bytes = conversation_data_bytes(&root.join(&id));
+            // AGY 1.5.9 的原生会话在 conversations/*.db，日志在 brain / Native sessions live in conversations/*.db; logs live in brain.
+            if let Some(base) = root.parent() {
+                for suffix in [".db", ".db-wal", ".db-shm"] {
+                    bytes = bytes.saturating_add(std::fs::metadata(base.join("conversations").join(format!("{id}{suffix}"))).map(|m| m.len()).unwrap_or(0));
+                }
+            }
+            bytes
+        }).unwrap_or(0)
     }
 
     pub fn session_conversation_id(&self, session_id: &str) -> Option<String> {

@@ -445,7 +445,7 @@ impl ProviderRegistry {
                     alias: format!("{}/{}", entry.id, m),
                     default_thinking: ThinkingLevel::Medium,
                     supports_vision: caps.supports_vision,
-                    context_window: 128_000,
+                    context_window: if entry.kind == "agy" { self.agy_bridge().map(|b| b.context_window(m)).unwrap_or_else(|| harness_providers::agy_bridge::model_context_window(m)) } else { 128_000 },
                     max_output_tokens: 8_192,
                 });
             }
@@ -502,6 +502,13 @@ fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
 impl RuntimeBackend for SessionBackend {
+    fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
+        self.registry.get_provider(provider.as_str()).filter(|e| e.kind == "agy")?;
+        self.registry.agy_bridge().map(|b| b.context_window(model))
+    }
+    fn session_data_bytes(&self, session: &SessionId) -> u64 {
+        self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)
+    }
     fn capabilities_for(&self, provider_id: &ProviderId) -> RequestCapabilities {
         match self.registry.get_provider(provider_id.as_str()) {
             Some(e) if e.kind.starts_with("claude") => self.registry.claude_bridge().map(|b|b.capabilities()).unwrap_or_else(RequestCapabilities::claude_subscription),
@@ -702,6 +709,10 @@ impl RuntimeBackend for ProviderRegistry {
                 return Ok(wrapped);
             }
             if entry.kind == "agy" {
+                if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
+                    append_observed_event(&dispatcher, &session_id, "provider.warning", Some(&run_id_ev),
+                        json!({"code":"AGY_IMAGES_SKIPPED", "message":"AGY 图片已跳过以保护本地会话上限 / Images skipped to protect AGY local data limit"}), None, auth::now_ms());
+                }
                 let agy = agy_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "agy_bridge".to_owned(),
                 })?;

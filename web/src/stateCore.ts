@@ -672,7 +672,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             [action.method]: true,
           },
         },
-        notices: state.notices.includes(notice) ? state.notices : [...state.notices, notice],
+        notices: action.method === "usage.get" || state.notices.includes(notice) ? state.notices : [...state.notices, notice],
       };
     }
 

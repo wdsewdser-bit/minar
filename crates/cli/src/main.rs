@@ -54,8 +54,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
     if port == 0 {
         return Err("serve requires a nonzero port".into());
     }
-    hosts.push(format!("127.0.0.1:{port}"));
-    origins.push(format!("http://127.0.0.1:{port}"));
+    Allowlist::add_loopback(port, &mut hosts, &mut origins);
 
     let cfg = AppConfig::load(config_path.as_deref(), &auth_dir)?;
     // 局域网地址必须显式登记进精确 Host/Origin 白名单 / LAN addresses join the exact Host/Origin allowlist.

@@ -45,7 +45,7 @@ export function Settings(props: SettingsProps) {
     isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
 
   const providers = () => {
-    const set = new Set<string>(["agy", "claude", "deepseek", "openai"]);
+    const set = new Set<string>(["agy", "claude-bridge", "deepseek", "anthropic", "openai"]);
     for (const m of props.availableModels) set.add(m.provider_id);
     for (const t of props.tiers) {
       set.add(t.primary.provider_id);
@@ -74,7 +74,7 @@ export function Settings(props: SettingsProps) {
         ? { ...current.primary }
         : current.fallback
           ? { ...current.fallback }
-          : { provider_id: "agy", model_id: "4h", default_thinking: "medium" };
+          : { provider_id: "agy", model_id: "gemini-4-hydrogen-high", default_thinking: "medium" };
 
     const updatedTarget: TierBindingTarget = {
       ...baseTarget,
@@ -189,7 +189,7 @@ export function Settings(props: SettingsProps) {
               const binding = () =>
                 props.tiers.find((t) => t.tier === tierName) ?? {
                   tier: tierName,
-                  primary: { provider_id: "agy", model_id: "4h", default_thinking: "medium" as ThinkingLevel },
+                  primary: { provider_id: "agy", model_id: "gemini-4-hydrogen-high", default_thinking: "medium" as ThinkingLevel },
                   fallback: null,
                 };
               return (

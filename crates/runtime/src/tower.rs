@@ -177,19 +177,37 @@ pub struct SkeletalHandoffResult {
 #[derive(Clone, Debug)]
 pub struct TowerEngine {
     config: ContextAssemblyConfig,
+    base_config: ContextAssemblyConfig,
+    local_data_bytes: u64,
     state: TowerStateSnapshot,
 }
 
 impl TowerEngine {
     pub fn new(config: ContextAssemblyConfig) -> Self {
         Self {
+            base_config: config.clone(),
             config,
+            local_data_bytes: 0,
             state: TowerStateSnapshot::default(),
         }
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
-        Self { config, state }
+        Self { base_config: config.clone(), config, local_data_bytes: 0, state }
+    }
+
+    /// 每次路由后更新容量，离开 AGY 时恢复原配置 / Refresh after routing; restore base policy when leaving AGY.
+    pub fn update_model_context(&mut self, window: Option<u64>, local_data_bytes: u64) {
+        self.config = self.base_config.clone();
+        self.local_data_bytes = 0;
+        if let Some(window) = window.filter(|n| *n > 0) {
+            self.config.model_window = window;
+            self.config.limits.limit_tokens = window;
+            self.config.limits.thresholds.hint = 0.50;
+            self.config.limits.thresholds.urge = 0.65;
+            self.config.limits.thresholds.force = 0.75;
+            self.local_data_bytes = local_data_bytes;
+        }
     }
 
     pub fn config(&self) -> &ContextAssemblyConfig {
@@ -285,7 +303,7 @@ impl TowerEngine {
         capabilities: &RequestCapabilities,
         last_cache_write_elapsed_secs: Option<u64>,
     ) -> HandoffDecision {
-        evaluate_handoff(
+        let mut decision = evaluate_handoff(
             &self.config.limits,
             capabilities,
             features,
@@ -293,7 +311,12 @@ impl TowerEngine {
             self.config.max_output_reserve,
             current_usage_tokens,
             last_cache_write_elapsed_secs.unwrap_or(0),
-        )
+        );
+        // 字节限制独立于 token 比例；到达 80% 时在安全边界交接 / Byte cap is independent: hand off at 80% on a safe boundary.
+        if features.enable_skeletal_handoff && self.local_data_bytes >= 20 * 1024 * 1024 {
+            decision.action = harness_context::HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold };
+        }
+        decision
     }
 
     /// 执行 15k 抽骨换窗：压缩被逐出的历史为章节卡、将 Pin 消息固化进永驻区、推进纪元并锁定新 Layer 3。

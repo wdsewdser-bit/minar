@@ -306,7 +306,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.revert","session.compact",
                                         "turn.send","turn.interrupt","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","model.list",
+                                        "provider.list","model.list","usage.get",
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -470,6 +470,10 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
         },
         "features.set" => match &server.runtime {
             Some(rt) => rt.features_set(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "usage.get" => match &server.runtime {
+            Some(rt) => Ok(crate::usage::get(&rt.registry).await),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "provider.list" => match &server.runtime {

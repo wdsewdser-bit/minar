@@ -48,7 +48,7 @@ function formatCountdown(ms: number | null): string {
 
 function formatQuotaPool(qb: QuotaBucketStatus): string {
   const first = qb.windows[0];
-  if (!first || first.used_percent === undefined) return "--%";
+  if (!first || first.used_percent === undefined) return "--";
   return `${Math.round(first.used_percent)}%`;
 }
 
@@ -490,7 +490,7 @@ export function App() {
               return (
                 <div class="quota-chip">
                   <span class="quota-label">{qb()?.label ?? bucketId}</span>
-                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "--%"}</strong>
+                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "--"}</strong>
                 </div>
               );
             }}

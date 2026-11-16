@@ -112,91 +112,106 @@ export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high",
 
 export const DEFAULT_TIERS: TierBindingInfo[] = [
   {
-    tier: "low",
-    primary: { provider_id: "claude", model_id: "haiku", default_thinking: "off" },
-    fallback: { provider_id: "agy", model_id: "4h", default_thinking: "off" },
+    "tier": "low",
+    "primary": {
+      "provider_id": "deepseek",
+      "model_id": "ds4.1-flash",
+      "default_thinking": "off"
+    },
+    "fallback": null
   },
   {
-    tier: "med",
-    primary: { provider_id: "agy", model_id: "4h", default_thinking: "medium" },
-    fallback: { provider_id: "claude", model_id: "sonnet", default_thinking: "medium" },
+    "tier": "med",
+    "primary": {
+      "provider_id": "claude-bridge",
+      "model_id": "claude-sonnet-5-5",
+      "default_thinking": "medium"
+    },
+    "fallback": {
+      "provider_id": "agy",
+      "model_id": "gemini-4-hydrogen-high",
+      "default_thinking": "medium"
+    }
   },
   {
-    tier: "high",
-    primary: { provider_id: "claude", model_id: "opus", default_thinking: "high" },
-    fallback: { provider_id: "agy", model_id: "4a", default_thinking: "high" },
+    "tier": "high",
+    "primary": {
+      "provider_id": "claude-bridge",
+      "model_id": "claude-opus-5-5",
+      "default_thinking": "high"
+    },
+    "fallback": {
+      "provider_id": "agy",
+      "model_id": "gemini-4-argon-medium",
+      "default_thinking": "high"
+    }
   },
   {
-    tier: "xhigh",
-    primary: { provider_id: "claude", model_id: "fable", default_thinking: "xhigh" },
-    fallback: { provider_id: "agy", model_id: "4c", default_thinking: "xhigh" },
-  },
+    "tier": "xhigh",
+    "primary": {
+      "provider_id": "claude-bridge",
+      "model_id": "claude-opus-5-5",
+      "default_thinking": "xhigh"
+    },
+    "fallback": null
+  }
 ];
 
 export const DEFAULT_MODEL_POOL: ModelPoolItem[] = [
   {
-    provider_id: "agy",
-    model_id: "4h",
-    alias: "agy/4h",
-    default_thinking: "medium",
-    supports_vision: true,
-    context_window: 256000,
-    max_output_tokens: 16384,
+    "provider_id": "deepseek",
+    "model_id": "ds4.1-flash",
+    "alias": "deepseek/ds4.1-flash",
+    "default_thinking": "off",
+    "context_window": 128000,
+    "supports_vision": false,
+    "max_output_tokens": 16384
   },
   {
-    provider_id: "agy",
-    model_id: "4a",
-    alias: "agy/4a",
-    default_thinking: "high",
-    supports_vision: true,
-    context_window: 256000,
-    max_output_tokens: 16384,
+    "provider_id": "claude-bridge",
+    "model_id": "claude-sonnet-5-5",
+    "alias": "claude-bridge/claude-sonnet-5-5",
+    "default_thinking": "medium",
+    "context_window": 200000,
+    "supports_vision": true,
+    "max_output_tokens": 16384
   },
   {
-    provider_id: "agy",
-    model_id: "4c",
-    alias: "agy/4c",
-    default_thinking: "xhigh",
-    supports_vision: true,
-    context_window: 256000,
-    max_output_tokens: 32768,
+    "provider_id": "claude-bridge",
+    "model_id": "claude-opus-5-5",
+    "alias": "claude-bridge/claude-opus-5-5",
+    "default_thinking": "high",
+    "context_window": 200000,
+    "supports_vision": true,
+    "max_output_tokens": 16384
   },
   {
-    provider_id: "claude",
-    model_id: "haiku",
-    alias: "claude/haiku",
-    default_thinking: "off",
-    supports_vision: true,
-    context_window: 200000,
-    max_output_tokens: 8192,
+    "provider_id": "agy",
+    "model_id": "gemini-4-hydrogen-high",
+    "alias": "agy/gemini-4-hydrogen-high",
+    "default_thinking": "high",
+    "context_window": 512000,
+    "supports_vision": false,
+    "max_output_tokens": 16384
   },
   {
-    provider_id: "claude",
-    model_id: "sonnet",
-    alias: "claude/sonnet",
-    default_thinking: "medium",
-    supports_vision: true,
-    context_window: 200000,
-    max_output_tokens: 16384,
+    "provider_id": "agy",
+    "model_id": "gemini-4-hydrogen-medium",
+    "alias": "agy/gemini-4-hydrogen-medium",
+    "default_thinking": "medium",
+    "context_window": 256000,
+    "supports_vision": false,
+    "max_output_tokens": 16384
   },
   {
-    provider_id: "claude",
-    model_id: "opus",
-    alias: "claude/opus",
-    default_thinking: "high",
-    supports_vision: true,
-    context_window: 200000,
-    max_output_tokens: 32768,
-  },
-  {
-    provider_id: "claude",
-    model_id: "fable",
-    alias: "claude/fable",
-    default_thinking: "xhigh",
-    supports_vision: true,
-    context_window: 200000,
-    max_output_tokens: 32768,
-  },
+    "provider_id": "agy",
+    "model_id": "gemini-4-argon-medium",
+    "alias": "agy/gemini-4-argon-medium",
+    "default_thinking": "high",
+    "context_window": 512000,
+    "supports_vision": false,
+    "max_output_tokens": 16384
+  }
 ];
 
 export function applyPreset(preset: FeaturePreset): HarnessFeatures {
