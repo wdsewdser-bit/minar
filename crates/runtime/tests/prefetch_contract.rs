@@ -167,7 +167,7 @@ async fn disabled_is_zero_latency_without_model_or_route() {
     let out = service
         .run(&HarnessFeatures::vanilla_classic(), &router(), i)
         .await;
-    assert_eq!(out.action, PrefetchAction::Disabled);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), Duration::ZERO);
     assert!(model.prompts.lock().unwrap().is_empty());
     assert_eq!(events.0.lock().unwrap().len(), 1);
@@ -186,7 +186,7 @@ async fn skip_prefetch_also_bypasses() {
     let mut i = input(&dir);
     i.skip_prefetch = true;
     let f = Arc::new(Fake::new(PrefetchDecision::Pass));
-    assert_eq!(run(f.clone(), i).await.action, PrefetchAction::Disabled);
+    assert_eq!(run(f.clone(), i).await.action, PrefetchAction::Skipped);
     assert!(f.prompts.lock().unwrap().is_empty());
 }
 #[tokio::test(start_paused = true)]
@@ -220,7 +220,7 @@ async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
     let f = Arc::new(f);
     let start = tokio::time::Instant::now();
     let out = run(f.clone(), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Timeout);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), HARD_TIMEOUT);
     assert!(f.dropped.load(Ordering::SeqCst));
     assert!(f.generation_dropped.load(Ordering::SeqCst));
@@ -232,7 +232,7 @@ async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
     assert!(matches!(
         out.event,
         PersistentEvent::PrefetchCompleted {
-            action: PrefetchAction::Timeout,
+            action: PrefetchAction::Skipped,
             duration_ms: 4000,
             ..
         }
@@ -246,7 +246,7 @@ async fn late_pass_is_cancelled_at_300ms() {
     let f = Arc::new(f);
     let start = tokio::time::Instant::now();
     let out = run(f.clone(), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
     assert!(f.dropped.load(Ordering::SeqCst));
     assert!(!f.generation_dropped.load(Ordering::SeqCst));
@@ -259,7 +259,7 @@ async fn no_action_before_deadline_passes_without_generating_slices() {
     let f = Arc::new(f);
     let start = tokio::time::Instant::now();
     let out = run(f.clone(), input(&dir)).await;
-    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
     assert!(f.dropped.load(Ordering::SeqCst));
     assert!(!f.generation_dropped.load(Ordering::SeqCst));
@@ -410,7 +410,7 @@ async fn model_errors_fail_open_and_emit_once() {
     let out = SmartSlicePrefetcher::new(Arc::new(f), events.clone())
         .run(&HarnessFeatures::ultra_saver(), &router(), input(&dir))
         .await;
-    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert_eq!(events.0.lock().unwrap().len(), 1);
     assert!(!out.diagnostics.join("").contains("secret"));
 }
@@ -572,7 +572,7 @@ async fn missing_low_binding_does_not_fallback_to_main() {
     let out = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
         .run(&HarnessFeatures::ultra_saver(), &router, input(&dir))
         .await;
-    assert_eq!(out.action, PrefetchAction::Pass);
+    assert_eq!(out.action, PrefetchAction::Skipped);
     assert!(f.prompts.lock().unwrap().is_empty());
     assert!(!out.diagnostics.is_empty());
 }

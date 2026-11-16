@@ -63,10 +63,12 @@ pub enum PrefetchDecision {
     Prefetch { slices: Vec<SliceCoordinate> },
 }
 
-/// Future 必须协作让出执行且取消安全；判定运行时截止 300ms，坐标生成共享 4s 总预算。
-/// Futures must yield cooperatively and be cancellation safe; decisions have a 300ms deadline and generation shares the 4s total budget.
+/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms/4s，CLI 可声明有界冷启动预算。
+/// Futures must yield cooperatively and be cancellation safe; native defaults are 300ms/4s, CLI may declare a bounded startup budget.
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
+    /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.
+    fn decision_budget(&self, _target: &ResolvedModelTarget) -> Duration { FAST_PASS_BUDGET }
     /// 明确要求预取后才生成坐标；默认兼容已在判定中提供坐标的模型。
     /// Generate coordinates only after opting in; default supports coordinates supplied with the decision.
     fn generate_slices(
@@ -133,10 +135,10 @@ impl SmartSlicePrefetcher {
         if !features.enable_prefetch || input.skip_prefetch {
             return self.complete(
                 input.input_id,
-                PrefetchAction::Disabled,
+                PrefetchAction::Skipped,
                 vec![],
                 None,
-                vec![],
+                vec![if input.skip_prefetch { "explicit skip_prefetch" } else { "prefetch disabled" }.into()],
                 None,
                 0,
             );
@@ -146,7 +148,7 @@ impl SmartSlicePrefetcher {
             Err(e) => {
                 return self.complete(
                     input.input_id,
-                    PrefetchAction::Pass,
+                    PrefetchAction::Skipped,
                     vec![],
                     None,
                     vec![e],
@@ -155,6 +157,8 @@ impl SmartSlicePrefetcher {
                 )
             }
         };
+        let decision_budget = self.model.decision_budget(&target);
+        let hard_budget = HARD_TIMEOUT.max(decision_budget + Duration::from_secs(1));
         let model_id = Some(target.model_id.clone());
         let id = input.input_id.clone();
         let work = async {
@@ -196,21 +200,16 @@ impl SmartSlicePrefetcher {
                     .map(|s| bounded(s, &mut remaining))
                     .collect(),
             };
-            // SPEC 974 的明确取舍：300ms 无明确预取动作即取消判定、直通。
-            // SPEC 974 interpretation: no explicit opt-in within 300ms cancels the decision and passes through.
+            // Classifier startup must fit its declared budget and the total hard deadline.
             let decision = match tokio::time::timeout_at(
-                start + FAST_PASS_BUDGET,
+                start + decision_budget,
                 self.model.decide(prompt.clone()),
             )
             .await
             {
                 Ok(decision) => decision,
                 Err(_) => {
-                    return Ok((
-                        vec![],
-                        None,
-                        vec!["prefetch decision deadline exceeded; passing through".into()],
-                    ))
+                    return Err("prefetch decision deadline exceeded; continuing turn".into())
                 }
             };
             let mut diagnostics = vec![];
@@ -221,10 +220,7 @@ impl SmartSlicePrefetcher {
                     .generate_slices(prompt, slices)
                     .await
                     .map_err(|_| "prefetch slice generation failed; continuing turn".to_owned())?,
-                Err(_) => {
-                    diagnostics.push("prefetch model failed; continuing turn".into());
-                    vec![]
-                }
+                Err(_) => return Err("prefetch classifier request or response failed; continuing turn".into()),
             };
             let mut vision = None;
             if !input.main_supports_vision && !input.screenshots.is_empty() {
@@ -259,14 +255,14 @@ impl SmartSlicePrefetcher {
             Ok::<_, String>((slices, vision, diagnostics))
         };
         let (action, slices, vision, diagnostics) =
-            match tokio::time::timeout_at(start + HARD_TIMEOUT, work).await {
+            match tokio::time::timeout_at(start + hard_budget, work).await {
                 Err(_) => (
-                    PrefetchAction::Timeout,
+                    PrefetchAction::Skipped,
                     vec![],
                     None,
                     vec!["prefetch deadline exceeded; continuing turn".into()],
                 ),
-                Ok(Err(e)) => (PrefetchAction::Pass, vec![], None, vec![e]),
+                Ok(Err(e)) => (PrefetchAction::Skipped, vec![], None, vec![e]),
                 Ok(Ok((s, v, d))) => (
                     if s.is_empty() {
                         PrefetchAction::Pass
@@ -302,6 +298,7 @@ impl SmartSlicePrefetcher {
         let event = PersistentEvent::PrefetchCompleted {
             input_id,
             action,
+            reason: if diagnostics.is_empty() { None } else { Some(diagnostics.join("; ")) },
             slices: slices
                 .iter()
                 .map(|s| PrefetchSliceRef {

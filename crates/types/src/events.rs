@@ -236,6 +236,7 @@ pub enum ContextActivationReason {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PrefetchAction {
+    Skipped,
     Pass,
     Prefetch,
     Timeout,
@@ -417,6 +418,8 @@ pub enum PersistentEvent {
     PrefetchCompleted {
         input_id: InputId,
         action: PrefetchAction,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        reason: Option<String>,
         slices: Vec<PrefetchSliceRef>,
         duration_ms: u64,
         tier: Tier,

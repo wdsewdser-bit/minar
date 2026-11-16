@@ -907,25 +907,42 @@ fn with_request_backend(stream:ModelStream,identity:Value)->ModelStream {
 struct ProviderPrefetchModel {
     registry: Arc<ProviderRegistry>,
     session_id: String,
+    workspace_root: PathBuf,
+}
+
+// Owns only a disposable classifier session, never the main conversation.
+struct PrefetchBridgeGuard {
+    registry: Arc<ProviderRegistry>,
+    session_id: String,
+    cancel: CancellationToken,
+}
+impl Drop for PrefetchBridgeGuard {
+    fn drop(&mut self) {
+        self.cancel.cancel();
+        if let Some(b) = self.registry.claude_bridge() { b.close_session(&self.session_id); }
+        if let Some(b) = self.registry.agy_bridge() { b.close_session(&self.session_id); }
+    }
 }
 
 impl PrefetchModel for ProviderPrefetchModel {
+    fn decision_budget(&self, target: &harness_runtime::ResolvedModelTarget) -> Duration {
+        if self.registry.get_provider(target.provider_id.as_str()).is_some_and(|p| p.provider.is_some()) {
+            harness_runtime::prefetch::FAST_PASS_BUDGET
+        } else { Duration::from_secs(20) }
+    }
     fn decide(
         &self,
         prompt: PrefetchPrompt,
     ) -> harness_runtime::prefetch::PrefetchFuture<std::result::Result<PrefetchDecision, String>> {
         let registry = Arc::clone(&self.registry);
-        let session_id = self.session_id.clone();
+        let session_id = format!("{}-prefetch-{}", self.session_id, auth::random_secret().expect("classifier session entropy"));
+        let workspace_root = self.workspace_root.clone();
         Box::pin(async move {
             if prompt.hot_files.is_empty() && prompt.ledger_and_notes.trim().is_empty() {
                 return Ok(PrefetchDecision::Pass);
             }
-            let Some(entry) = registry.get_provider(prompt.target.provider_id.as_str()) else {
-                return Ok(PrefetchDecision::Pass);
-            };
-            let Some(provider) = entry.provider else {
-                return Ok(PrefetchDecision::Pass);
-            };
+            let entry = registry.get_provider(prompt.target.provider_id.as_str())
+                .ok_or_else(|| format!("low provider {} is not registered", prompt.target.provider_id))?;
             let files_desc = prompt
                 .hot_files
                 .iter()
@@ -950,7 +967,7 @@ impl PrefetchModel for ProviderPrefetchModel {
                     id: harness_types::ids::MessageId::new("prefetch-u1"),
                     seq: 0,
                     role: Role::User,
-                    blocks: vec![Block::Text { text: user_msg }],
+                    blocks: vec![Block::Text { text: user_msg.clone() }],
                     extracted_notes: Vec::new(),
                     skeletal_summary: String::new(),
                     canonical_bytes_ref: None,
@@ -964,18 +981,35 @@ impl PrefetchModel for ProviderPrefetchModel {
                 tools_schema: json!([]),
                 max_output_tokens: 256,
             };
-            let wire = provider.prepare(req).map_err(|e| e.to_string())?;
-            let mut stream = provider
-                .start(wire, CancellationToken::new())
-                .await
-                .map_err(|e| e.to_string())?;
+            let guard = PrefetchBridgeGuard { registry: Arc::clone(&registry), session_id: session_id.clone(), cancel: CancellationToken::new() };
+            let mut stream: ModelStream = if let Some(provider) = entry.provider {
+                let wire = provider.prepare(req).map_err(|e| e.to_string())?;
+                provider.start(wire, guard.cancel.clone()).await.map_err(|e|e.to_string())?
+            } else {
+                let system = vec!["Readonly prefetch classifier. Never call tools. Return only the requested JSON, no Markdown.".into()];
+                let stream = if matches!(entry.kind.as_str(), "claude" | "claude-bridge") {
+                    registry.claude_bridge().ok_or("Claude bridge unavailable")?
+                        .run_turn(&session_id, &session_id, &req.model_id, workspace_root.to_string_lossy().into_owned(), system, user_msg, None, ThinkingLevel::Off, guard.cancel.clone()).await
+                } else if entry.kind == "agy" {
+                    registry.agy_bridge().ok_or("AGY bridge unavailable")?
+                        .run_turn(&session_id, &session_id, harness_providers::catalog::agy_model(&req.model_id, ThinkingLevel::Off), workspace_root.to_string_lossy().into_owned(), system, user_msg, None, guard.cancel.clone()).await
+                } else { return Err(format!("low provider kind {} has no classifier transport", entry.kind)); }
+                .map_err(|e|e.to_string())?;
+                Box::pin(stream.filter_map(|event| futures_util::future::ready(match event {
+                    Ok(BackendEvent::Model(event)) => Some(Ok(event)),
+                    Err(error) => Some(Err(error)),
+                    _ => None,
+                })))
+            };
             let mut acc = String::new();
             while let Some(ev) = stream.next().await {
-                if let Ok(ModelEvent::TextDelta { text }) = ev {
-                    acc.push_str(&text);
+                match ev.map_err(|e|e.to_string())? {
+                    ModelEvent::TextDelta { text } => acc.push_str(&text),
+                    _ => {}
                 }
             }
             if let Ok(v) = serde_json::from_str::<Value>(acc.trim()) {
+                if v.get("action").and_then(Value::as_str) == Some("pass") { return Ok(PrefetchDecision::Pass); }
                 if v.get("action").and_then(Value::as_str) == Some("prefetch") {
                     if let Some(arr) = v.get("slices").and_then(Value::as_array) {
                         let slices: Vec<SliceCoordinate> = arr
@@ -988,7 +1022,7 @@ impl PrefetchModel for ProviderPrefetchModel {
                     }
                 }
             }
-            Ok(PrefetchDecision::Pass)
+            Err("classifier returned invalid or empty decision JSON".into())
         })
     }
 }
@@ -3691,6 +3725,7 @@ impl RuntimeService {
                     Arc::new(ProviderPrefetchModel {
                         registry: Arc::clone(&registry),
                         session_id: sid.clone(),
+                        workspace_root: workspace_root.clone(),
                     }),
                     Arc::new(NoopPrefetchEvents),
                 );
@@ -4539,6 +4574,8 @@ mod policy_tests;
 mod workbuddy_migration_tests;
 #[cfg(test)]
 mod model_pool_tests;
+#[cfg(test)]
+mod prefetch_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

@@ -1,0 +1,32 @@
+use super::*;
+use super::w11_review_tests::Fixture;
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
+    let f=Fixture::new();let sid=f.create();
+    let script=f._dir.path().join("classifier.mjs");
+    std::fs::write(&script,r#"
+import readline from 'node:readline';const emit=x=>console.log(JSON.stringify(x));
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const r=JSON.parse(line),p=r.params??{};
+ if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;}
+ emit({type:'response',id:r.id,ok:true,result:{accepted:true}});if(r.op!=='send_turn')return;
+ if(p.mcp_servers||p.model!=='one'||p.max_thinking_tokens!==0)throw Error('classifier transport/model/tools mismatch');
+ const text='{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"needed"}]}';
+ emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'classifier-only',uuid:'anchor',message:{content:[{type:'text',text}]}}});
+ emit({type:'event',event:'stream_message',data:{type:'result',is_error:false,result:text}});
+ emit({type:'event',event:'turn_completed',data:{session_id:'classifier-only',is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge=Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig{bridge_script:Some(script),auto_strip_tail_on_idle:false,..Default::default()}));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
+    let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+    let target=router.active().clone();
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned()};
+    let decision=tokio::time::timeout(Duration::from_secs(5),model.decide(PrefetchPrompt{target,ledger_and_notes:"task active".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],user_text:"inspect source".into()})).await.unwrap().unwrap();
+    assert!(matches!(decision,PrefetchDecision::Prefetch{slices} if slices[0].path=="source.rs"));
+    assert!(bridge.claude_session_id(&sid).is_none(),"classifier must not mutate the main native session");
+    assert!(f.events(&sid,"message.finalized").is_empty());
+    bridge.shutdown(Duration::from_millis(100)).await;
+}
