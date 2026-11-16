@@ -183,6 +183,7 @@ export type StateAction =
     }
   | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
   | { type: "event.received"; event: DurableEvent }
+  | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string }
   | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
@@ -331,6 +332,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           session_id: next.session_id,
           role: live?.role ?? role,
           text,
+          contentDeferred: d.content_deferred === true,
           finalized: true,
           gseq: evt.gseq,
           seq: evt.seq,
@@ -417,8 +419,20 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
     case "context.activated": {
       if (Array.isArray(d.active_message_ids)) {
-        const ids = new Set(d.active_message_ids as string[]);
-        next = { ...next, messages: next.messages.filter((m) => ids.has(m.message_id)), liveBlocks: {} };
+        // 历史定稿事件是保留索引；回退可重新激活已折叠消息 / Retained finalizations index messages that a revert may reactivate.
+        const index = new Map(next.messages.map((message) => [message.message_id, message]));
+        for (const event of next.events) {
+          if (event.type !== "message.finalized") continue;
+          const data = event.data;
+          const id = String(data.message_id ?? "");
+          index.set(id, { message_id: id, session_id: next.session_id, role: String(data.role ?? "assistant"),
+            text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
+            seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
+            extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
+        }
+        next = { ...next, messages: (d.active_message_ids as string[]).flatMap((id) => {
+          const message = index.get(id); return message ? [message] : [];
+        }), liveBlocks: {} };
       }
       break;
     }
@@ -529,6 +543,16 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       };
     }
 
+    case "message.content.loaded": {
+      const session = state.sessions[action.sessionId];
+      if (!session) return state;
+      const updated = { ...session,
+        messages: session.messages.map((m) => m.message_id === action.messageId ? { ...m, text: action.text, contentDeferred: false } : m),
+        events: session.events.map((event) => event.type === "message.finalized" && event.data.message_id === action.messageId
+          ? { ...event, data: { ...event.data, text: action.text, content_deferred: false } } : event),
+      };
+      return { ...state, sessions: { ...state.sessions, [action.sessionId]: updated } };
+    }
     case "event.received": {
       const evt = action.event;
       let nextState = state;

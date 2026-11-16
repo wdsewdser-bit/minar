@@ -413,6 +413,17 @@ export function App() {
     }
   };
 
+  // 按需逐块加载大正文，避免超出帧预算 / Load large bodies on demand in frame-bounded chunks.
+  const loadMessageContent = async (sessionId: string, messageId: string) => safeRpc(async () => {
+    let offset: number | null = 0;
+    let text = "";
+    while (offset !== null) {
+      const chunk: { text: string; next_offset: number | null } = await client.call("message.content", { session_id: sessionId, message_id: messageId, offset });
+      text += chunk.text; offset = chunk.next_offset;
+    }
+    dispatch({ type: "message.content.loaded", sessionId, messageId, text });
+  });
+
   const handleRevert = async (mode: RevertMode) => {
     const s = activeSession();
     if (!s) return;
@@ -776,6 +787,11 @@ export function App() {
                         </button>
                       </div>
                       <pre class="msg-body">{msg.text}</pre>
+                      <Show when={msg.contentDeferred}>
+                        <button type="button" class="btn-link small" onClick={() => void loadMessageContent(msg.session_id, msg.message_id)}>
+                          加载完整正文 / Load full text
+                        </button>
+                      </Show>
                     </article>
                   )}
                 </For>

@@ -316,6 +316,29 @@ impl Dispatcher {
             subscription,
         })
     }
+    /// UTF-8 字符分页正文读取；帧大小独立于原始正文大小 / Character-paged reads keep frames bounded independently of body size.
+    pub fn message_content(&self, params: Value) -> Result<Value> {
+        let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
+        let id = params["message_id"].as_str().ok_or_else(Error::invalid)?;
+        let offset = params.get("offset").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(0);
+        let limit = params.get("limit").map(|v| v.as_u64().ok_or_else(Error::invalid)).transpose()?.unwrap_or(32768).clamp(1, 32768);
+        let raw: Option<(String,u64)> = self.store.read_with(|c| {
+            let mut q = c.prepare("SELECT payload_json,seq FROM event WHERE stream_id=?1 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+            let mut rows = q.query((sid,id))?;
+            Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?)) } else { None })
+        })?;
+        let (raw,seq) = raw.ok_or_else(Error::not_found)?;
+        let data: Value = serde_json::from_str(&raw)?;
+        let mut event = json!({"type":"message.finalized","stream_id":sid,"seq":seq.to_string(),"data":data});
+        self.project_event(&mut event)?;
+        let text = event["data"]["text"].as_str().ok_or_else(Error::not_found)?;
+        let total = text.chars().count() as u64;
+        if offset > total { return Err(Error::invalid()); }
+        let chunk: String = text.chars().skip(offset as usize).take(limit as usize).collect();
+        let end = offset + chunk.chars().count() as u64;
+        Ok(json!({"text":chunk,"next_offset":if end<total {Some(end)} else {None}}))
+    }
+
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
@@ -343,6 +366,8 @@ impl Dispatcher {
                                 }
                                 event["data"]["note_attribute_diagnostics"]=json!(attrs);
                             } else { event["data"]["text"] = json!(text); }
+                        } else if let Ok(text) = String::from_utf8(bytes) {
+                            event["data"]["text"] = json!(text);
                         }
                     }
                 }
@@ -382,8 +407,8 @@ impl Dispatcher {
                 SELECT gseq FROM event INDEXED BY event_stream_gseq
                 WHERE stream_id IN (SELECT value FROM json_each(?1)) AND gseq>?2 AND gseq<=?3 AND (?4 OR type<>'device.changed')
                 ORDER BY gseq LIMIT ?5)
-                SELECT e.gseq,CASE WHEN length(CAST(e.payload_json AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
-                THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.payload_json)) END
+                SELECT e.gseq,CASE WHEN length(CAST((CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END) AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
+                THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END)) END
                 FROM selected JOIN event e ON e.gseq=selected.gseq ORDER BY e.gseq")?;
             let mut rows=q.query((streams,after,h,manage,PAGE_ROWS as u64,ROW_BYTES as u64))?;
             let mut out=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;
@@ -401,13 +426,31 @@ impl Dispatcher {
         }
         sub.metrics.rows_read += read;
         sub.metrics.decoded_bytes += decoded;
-        sub.metrics.peak_page_bytes = sub.metrics.peak_page_bytes.max(decoded as usize);
-        let mut events = events.ok_or_else(budget)?;
-        for event in &mut events { self.project_event(event)?; }
-        if serde_json::to_vec(&events)?.len() > PAGE_BYTES - 1024 { return Err(budget()); }
-        pending.after = last;
-        pending.events_done = done;
-        if done {
+        let candidates = events.ok_or_else(budget)?;
+        let candidate_count = candidates.len();
+        let mut events = Vec::new();
+        let mut projected_bytes = 2;
+        let mut delivered = after;
+        for mut event in candidates {
+            self.project_event(&mut event)?;
+            // 大正文通过有界分块 RPC 按需读取，引用仍保留 / Defer oversized text to bounded content chunks, retaining its blob reference.
+            if serde_json::to_vec(&event)?.len() > PAGE_BYTES - 2048
+                && event["type"] == "message.finalized" && event["data"]["content_ref"].is_object() {
+                let preview: String = event["data"]["text"].as_str().unwrap_or("").chars().take(1024).collect();
+                event["data"]["text"] = json!(preview);
+                event["data"]["content_deferred"] = json!(true);
+            }
+            let size = serde_json::to_vec(&event)?.len() + 1;
+            if size > PAGE_BYTES - 1024 { return Err(budget()); }
+            if projected_bytes + size > PAGE_BYTES - 1024 { break; }
+            projected_bytes += size;
+            delivered = event["gseq"].as_str().ok_or_else(Error::internal)?.parse().map_err(|_| Error::internal())?;
+            events.push(event);
+        }
+        sub.metrics.peak_page_bytes = sub.metrics.peak_page_bytes.max(projected_bytes);
+        pending.after = if events.len() == candidate_count { last } else { delivered };
+        pending.events_done = done && events.len() == candidate_count;
+        if pending.events_done {
             pending.after = h;
         }
         Ok(events)

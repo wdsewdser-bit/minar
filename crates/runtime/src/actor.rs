@@ -92,6 +92,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 路由后按目标供应商查询能力 / Resolve capabilities for the routed provider.
     fn capabilities_for(&self, _provider_id: &ProviderId) -> RequestCapabilities { self.capabilities() }
 
+    /// 提交前验证原生锚点；纯数组后端无需外部预检 / Validate native anchors before commit; array backends need none.
+    fn validate_rewind_target(&self, _session: &SessionId, _provider: &ProviderId, _anchor: &str) -> Result<(), RuntimeError> { Ok(()) }
+
     /// 模型特定容量，None 保留原策略 / Model-specific capacity; None preserves the existing policy.
     fn context_window_for(&self, _provider: &ProviderId, _model: &str) -> Option<u64> { None }
     /// 后端本地会话文件量 / Backend-local conversation data size.
@@ -3076,28 +3079,16 @@ where
 
         match request.mode {
             CompactMode::RewindSquash => {
-                let basis_cp = match request.target_checkpoint_id {
-                    Some(id) => Some(
-                        self.checkpoints
-                            .iter()
-                            .find(|c| c.checkpoint_id == id)
-                            .cloned()
-                            .ok_or_else(|| {
-                                RuntimeError::NotFound(format!("checkpoint: {}", id.0))
-                            })?,
-                    ),
-                    None => self.tx_start_checkpoint.clone().or_else(|| {
-                        self.checkpoints
-                            .iter()
-                            .rev()
-                            .find(|c| {
-                                c.checkpoint_id.0.starts_with("ckpt-squash")
-                                    || c.checkpoint_id.0.starts_with("ckpt-handoff")
-                                    || c.checkpoint_id.0.starts_with("ckpt-revert")
-                            })
-                            .cloned()
-                    }),
-                };
+                let basis_cp = crate::rewind::resolve_squash_checkpoint(
+                    &self.checkpoints, self.tx_start_checkpoint.as_ref().map(|cp| &cp.checkpoint_id),
+                    request.target_checkpoint_id.as_ref(),
+                )?;
+                let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+                if caps.rewind_available && caps.squash_strategy == harness_types::SquashStrategy::ResumeSessionAt {
+                    let anchor = basis_cp.as_ref().and_then(|cp| cp.backend_checkpoint_ref.as_deref())
+                        .ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR: no deliverable native checkpoint".into()))?;
+                    self.backend.validate_rewind_target(&self.session_id, &self.tier_router.active().provider_id, anchor)?;
+                }
                 let through_seq = self
                     .window_messages
                     .iter()

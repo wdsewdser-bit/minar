@@ -106,6 +106,8 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  /** 正文可通过有界 RPC 加载 / Full text can be loaded with bounded RPC chunks. */
+  contentDeferred?: boolean;
   message_id: string;
   session_id: string;
   role: string;

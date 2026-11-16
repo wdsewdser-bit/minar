@@ -1046,7 +1046,8 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
                     });
                     ws.send(Message::Text(req.to_string().into())).await.unwrap();
                 }
-                let done = ev_type == "run.finished" || (ev_type == "message.finalized" && v["params"]["data"]["finish"] != "stop");
+                // 用户/工具消息不是回合终态，失败正文也须等待收尾屏障 / User/tool messages are not terminal; failed text also waits for finalization.
+                let done = ev_type == "run.finished";
                 events.push(v);
                 if done {
                     break;

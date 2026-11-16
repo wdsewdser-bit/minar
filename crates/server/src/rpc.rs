@@ -300,7 +300,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                         match serde_json::from_value::<InitializeParams>(params.clone()) {
                             Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
                                 initialized=true;
-                                let mut methods = vec!["event.subscribe","session.events","device.pair.create","device.list","device.revoke"];
+                                let mut methods = vec!["event.subscribe","session.events","message.content","device.pair.create","device.list","device.revoke"];
                                 if server.runtime.is_some() {
                                     methods.extend_from_slice(&[
                                         "session.create","session.list","session.get","session.update","session.revert","session.compact",
@@ -362,6 +362,7 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
             let items=server.auth.store.read_with(|c|{let mut q=c.prepare("SELECT id,label,scopes_json,created_at_ms,last_seen_at_ms,revoked_at_ms FROM device ORDER BY id")?;let mut rows=q.query([])?;let mut out=Vec::new();while let Some(r)=rows.next()? {out.push(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,"created_at_ms":r.get::<_,i64>(3)?,"last_seen_ms":r.get::<_,Option<i64>>(4)?,"revoked_at_ms":r.get::<_,Option<i64>>(5)?}));}Ok(out)})?;
             Ok(json!({"items":items}))
         }
+        "message.content" => server.dispatcher.message_content(params),
         "session.events" => {
             let session = params
                 .get("session_id")

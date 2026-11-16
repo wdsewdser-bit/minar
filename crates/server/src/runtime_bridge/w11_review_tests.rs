@@ -12,10 +12,12 @@ struct Model {
     requests: Mutex<Vec<PreparedRequest>>,
     scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
     failure: Mutex<Option<ProviderError>>,
+    pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
+    caps: Mutex<Option<RequestCapabilities>>,
 }
 impl RequestProvider for Model {
     fn capabilities(&self) -> RequestCapabilities {
-        RequestCapabilities::default()
+        self.caps.lock().unwrap().clone().unwrap_or_default()
     }
     fn prepare(&self, request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
         self.requests.lock().unwrap().push(request.clone());
@@ -40,8 +42,13 @@ impl RequestProvider for Model {
             finish_reason: "stop".into(),
             native_finish_reason: None,
         });
+        let gate = self.pause_after_first.lock().unwrap().take();
         Box::pin(async move {
-            Ok(Box::pin(futures_util::stream::iter(events.into_iter().map(Ok))) as ProviderStream)
+            let stream = futures_util::stream::unfold((events.into_iter(), gate, false), |(mut events, gate, yielded)| async move {
+                if yielded { if let Some(gate) = &gate { gate.notified().await; } }
+                events.next().map(|event| (Ok(event), (events, gate, true)))
+            });
+            Ok(Box::pin(stream) as ProviderStream)
         })
     }
 }
@@ -1344,6 +1351,42 @@ async fn create_agy_session(f: &Fixture) -> String {
         .to_owned()
 }
 
+// 取消后立即回退：终态前正文和笔记已完成 / Finalize partial text and notes before an immediate post-cancel revert.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_r1_cancel_then_immediate_revert_waits_for_partial_finalization() {
+    let f = Fixture::new(); let sid = f.create();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "seed".into() }]);
+    f.service.turn_send(&f.admin, command("cancel-seed", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async { while f.events(&sid,"run.finished").is_empty() { tokio::task::yield_now().await; } }).await.unwrap();
+    let cp = f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
+    let partial = r#"discard partial <note kind="progress" status="active">discard note</note>"#;
+    *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text:partial.into() }]);
+    f.service.turn_send(&f.admin, command("cancel-partial", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"discard branch"}]}))).await.unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(10), async { loop {
+        let live = f.service.registry.run_live_states.lock().unwrap().iter().find_map(|(run, st)| {
+            if st.lock().unwrap().text.contains("discard partial") { Some(run.clone()) } else { None }
+        });
+        if let Some(run) = live { break run; } tokio::task::yield_now().await;
+    }}).await.unwrap();
+    f.service.turn_interrupt(&f.admin,command("cancel-now",json!({"session_id":sid,"run_id":run}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async { while f.events(&sid,"run.finished").len()<2 { tokio::task::yield_now().await; } }).await.unwrap();
+    f.service.session_context_mutate(&f.admin,"session.revert",command("cancel-revert",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
+    let before = f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap();
+    assert!(!before["messages"].to_string().contains("discard"));
+    let ordering: Vec<String> = f.service.store.read_with(|c| {
+        let mut q = c.prepare("SELECT type FROM event WHERE stream_id=?1 AND run_id=?2 ORDER BY seq")?;
+        let rows = q.query_map((&sid,&run),|r|r.get(0))?; Ok(rows.collect::<std::result::Result<_,_>>()?)
+    }).unwrap();
+    assert!(ordering.contains(&"message.finalized".to_owned()));
+    assert!(ordering.contains(&"note.recorded".to_owned()));
+    assert_eq!(ordering.last().unwrap(),"run.finished");
+    let actor = f.service.ensure_session(&sid).unwrap().context_snapshot().await.unwrap();
+    let replay = reconstruct_session_context_from_events(&f.service.store,&SessionId::new(&sid)).unwrap();
+    assert_eq!(serde_json::to_value(actor.window_messages).unwrap(),serde_json::to_value(replay.window_messages).unwrap());
+    assert_eq!(f.restart().session_get(json!({"session_id":sid,"include":"timeline"})).unwrap(),before);
+}
+
 // W17: 后端发件箱失败不确认；重启仍可重试 / Failed backend streams never acknowledge the durable outbox.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart() {
@@ -1371,6 +1414,28 @@ async fn w17_backend_context_outbox_ack_only_after_finished_and_survives_restart
     assert!(succeeded.next().await.unwrap().is_ok());
     assert!(pending_backend_context(&restarted.store,&sid,"claude").unwrap().is_none());
     assert!(pending_backend_context(&restarted.store,&sid,"agy").unwrap().is_some());
+}
+
+// RPC 省略目标时也必须解析最近 squash，并在提交前拒绝不可交付锚点 / Validate the fallback squash boundary before an implicit RPC commit.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w17_r1_rpc_implicit_squash_checks_fallback_native_deliverability() {
+    let f=Fixture::new();let sid=f.create();
+    *f.model.caps.lock().unwrap()=Some(RequestCapabilities::native_api(200_000));
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"seed".into()}]);
+    f.service.turn_send(&f.admin,command("implicit-seed",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10),async{while f.events(&sid,"run.finished").is_empty(){tokio::task::yield_now().await;}}).await.unwrap();
+    let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
+    f.service.session_context_mutate(&f.admin,"session.compact",command("first-squash",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"rewind_squash","target_checkpoint_id":cp}))).await.unwrap();
+    // 以无活进程白名单的 Claude 供应商复现不可交付状态 / Install a Claude provider with no live whitelist to reproduce undeliverability.
+    let bridge=Arc::new(harness_providers::ClaudeBridge::new(Default::default()));
+    let mut report=harness_providers::claude_bridge::ClaudeSelfCheckReport::degraded("fixture");report.capabilities.rewind_available=true;
+    bridge.apply_self_check_report(report);f.service.registry.set_claude_bridge(bridge);
+    f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://claude".into(),models:vec!["one".into()],has_key:true,provider:None});
+    let before=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap();
+    assert!(before["active_checkpoint_id"].as_str().unwrap().starts_with("ckpt-squash"));
+    let error=f.service.session_context_mutate(&f.admin,"session.compact",command("implicit-second",json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"rewind_squash"}))).await.unwrap_err();
+    assert_eq!(error.code,-32019);assert_eq!(error.message,"UNSAFE_REWIND_ANCHOR");
+    assert_eq!(f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap(),before);
 }
 
 // 不安全的订阅检查点必须在 RPC 变更之前拒绝 / Reject unsafe subscription checkpoints before RPC mutation.

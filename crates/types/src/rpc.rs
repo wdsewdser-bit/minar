@@ -166,6 +166,9 @@ pub enum RpcMethod {
     SessionGet,
     #[serde(rename = "session.events")]
     SessionEvents,
+    /// 大正文分块只读读取 / Read large message bodies in bounded chunks.
+    #[serde(rename = "message.content")]
+    MessageContent,
     #[serde(rename = "session.update")]
     SessionUpdate,
     #[serde(rename = "session.revert")]
@@ -243,7 +246,7 @@ pub enum RpcMethod {
 }
 
 impl RpcMethod {
-    /// 全部 43 个方法列表 / Complete list of all 43 RPC methods.
+    /// 全部 44 个方法列表 / Complete list of all 44 RPC methods.
     pub const ALL: &'static [RpcMethod] = &[
         Self::Initialize,
         Self::EventSubscribe,
@@ -251,6 +254,7 @@ impl RpcMethod {
         Self::SessionCreate,
         Self::SessionGet,
         Self::SessionEvents,
+        Self::MessageContent,
         Self::SessionUpdate,
         Self::SessionRevert,
         Self::SessionCompact,
@@ -299,6 +303,7 @@ impl RpcMethod {
             Self::SessionCreate => "session.create",
             Self::SessionGet => "session.get",
             Self::SessionEvents => "session.events",
+            Self::MessageContent => "message.content",
             Self::SessionUpdate => "session.update",
             Self::SessionRevert => "session.revert",
             Self::SessionCompact => "session.compact",

@@ -251,8 +251,20 @@ pub struct CheckpointEntry {
     pub preflight_status: Option<PreflightCompileStatus>,
 }
 
-/// 在线与事件重放共用的检查点索引/active/tx_start 更新逻辑（保证列表和活跃状态一致）。
-/// Shared checkpoint index / active / tx_start update logic used identically by live actor and event replay.
+/// RPC 与 Actor 使用相同的显式/隐式折叠边界 / RPC and actor share explicit/implicit squash boundary selection.
+pub fn resolve_squash_checkpoint(
+    checkpoints: &[CheckpointEntry], tx_start: Option<&CheckpointId>, target: Option<&CheckpointId>,
+) -> Result<Option<CheckpointEntry>, RuntimeError> {
+    if let Some(id) = target {
+        return checkpoints.iter().find(|cp| &cp.checkpoint_id == id).cloned().map(Some)
+            .ok_or_else(|| RuntimeError::NotFound(format!("checkpoint: {}", id.0)));
+    }
+    Ok(tx_start.and_then(|id| checkpoints.iter().find(|cp| &cp.checkpoint_id == id)).cloned()
+        .or_else(|| checkpoints.iter().rev().find(|cp| ["ckpt-squash", "ckpt-handoff", "ckpt-revert"].iter()
+            .any(|prefix| cp.checkpoint_id.0.starts_with(prefix))).cloned()))
+}
+
+/// 在线与事件重放共用的检查点索引更新 / Shared checkpoint index updates for live actors and replay.
 pub fn apply_checkpoint_sealed(
     checkpoints: &mut Vec<CheckpointEntry>,
     active_checkpoint: &mut Option<CheckpointEntry>,
@@ -1318,6 +1330,18 @@ pub fn execute_store_revert_with_hook(
 
     // 预检前置：加载并校验全部快照 Blob 与磁盘只读哈希，任一缺失或损坏则零盘改动失败。
     let prepared_files = if do_files {
+        let unreachable: bool = store.read_with(|c| Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
+             WHERE fc.workspace_id=?1 AND fc.phase='restored' AND fc.completed_gseq>?2
+             AND (source.stream_id=?3 OR source.stream_id='global')
+             AND EXISTS(SELECT 1 FROM event applied WHERE applied.gseq<=?2 AND applied.type='file.change'
+                 AND json_extract(applied.payload_json,'$.change_id')=fc.id
+                 AND json_extract(applied.payload_json,'$.phase')='applied'))",
+            (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
+        )?))?;
+        if unreachable {
+            return Err(RuntimeError::InvalidArgument("UNREACHABLE_FILE_CHECKPOINT: target includes already restored writes".into()));
+        }
         let ws_root = req.workspace_root.as_deref().ok_or_else(|| {
             RuntimeError::InvalidArgument(
                 "workspace_root is required for files_only or both revert".to_string(),

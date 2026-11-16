@@ -818,6 +818,32 @@ test("W17 backend warnings and whitelist loss stay user-visible after reconnect"
   assert.deepEqual(backendNotices(replay.sessions["sess-1"].events), notices);
 });
 
+test("W17 r1 squash then revert restores retained messages online and on reconnect", () => {
+  const events = [
+    makeEvent("1","1","message.finalized",{message_id:"u1",role:"user",text:"original question"}),
+    makeEvent("2","2","message.finalized",{message_id:"a1",role:"assistant",text:"original answer"}),
+    makeEvent("3","3","message.finalized",{message_id:"summary",role:"system",text:"squashed"}),
+    makeEvent("4","4","context.activated",{active_message_ids:["summary"]}),
+    makeEvent("5","5","context.activated",{active_message_ids:["u1","a1"]}),
+  ];
+  let online=createInitialState();
+  for (const event of events.slice(0,4)) online=reduceState(online,{type:"event.received",event});
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.message_id),["summary"]);
+  online=reduceState(online,{type:"event.received",event:events[4]});
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.text),["original question","original answer"]);
+  const replay=reduceState(createInitialState(),{type:"baseline.commit",logEpoch:"r1",baseline:{subscriptionKey:"r1",cutGseq:"5",timeline:events,liveBlocks:[]}});
+  assert.deepEqual(replay.sessions["sess-1"].messages,online.sessions["sess-1"].messages);
+});
+
+test("W17 r1 deferred content hydration survives squash and reactivation", () => {
+  let state=reduceState(createInitialState(),{type:"event.received",event:makeEvent("1","1","message.finalized",{message_id:"large",role:"user",text:"preview",content_deferred:true})});
+  assert.equal(state.sessions["sess-1"].messages[0].contentDeferred,true);
+  state=reduceState(state,{type:"message.content.loaded",sessionId:"sess-1",messageId:"large",text:"complete body"});
+  for(const event of [makeEvent("2","2","context.activated",{active_message_ids:[]}),makeEvent("3","3","context.activated",{active_message_ids:["large"]})]) state=reduceState(state,{type:"event.received",event});
+  assert.equal(state.sessions["sess-1"].messages[0].text,"complete body");
+  assert.equal(state.sessions["sess-1"].messages[0].contentDeferred,false);
+});
+
 test("W17 context activation yields identical online and reconnect message projections", () => {
   const events = [
     makeEvent("1","1","message.finalized",{message_id:"keep",role:"user",text:"preserved"}),

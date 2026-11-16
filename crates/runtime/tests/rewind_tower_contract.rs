@@ -32,6 +32,62 @@ use serde_json::{json, Value};
 use tempfile::TempDir;
 use tokio_util::sync::CancellationToken;
 
+// cpA -> cpB -> both(cpA) -> both(cpB) 必须在副作用前拒绝 / Reject an undone forward file branch before any side effects.
+#[tokio::test]
+async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() {
+    let tmp=TempDir::new().unwrap(); let root=tmp.path().join("workspace"); fs::create_dir_all(&root).unwrap();
+    let sid=SessionId::new("r1-files");let wid=WorkspaceId::new("r1-files-ws");
+    let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
+    let backend=Arc::new(RecordingBackend::new(RequestCapabilities::native_api(200_000),vec![]));
+    let cfg=SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
+    let handle=SessionActorHandle::spawn(cfg,backend,Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    fs::write(root.join("state.txt"),b"A").unwrap();
+    handle.submit_turn(TurnRequest::new("state A")).await.unwrap();
+    let cp_a=handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    record_disk_and_store_write(&store,&wid,&sid,&root,"state.txt","replace",Some(b"A"),Some(b"B"),1,true);
+    handle.submit_turn(TurnRequest::new("state B")).await.unwrap();
+    let cp_b=handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+    handle.revert(ActorRevertRequest {target:RevertTarget::Checkpoint(cp_a),mode:RevertMode::Both,context_revert_mode:ContextRevertMode::Truncate,expected_seq:None,operation_id:None}).await.unwrap();
+    assert_eq!(fs::read(root.join("state.txt")).unwrap(),b"A");
+    let before=handle.context_snapshot().await.unwrap(); let seq=reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq;
+    for mode in [RevertMode::Both,RevertMode::FilesOnly] {
+        let error=handle.revert(ActorRevertRequest {target:RevertTarget::Checkpoint(cp_b.clone()),mode,context_revert_mode:ContextRevertMode::Truncate,expected_seq:None,operation_id:None}).await.unwrap_err();
+        assert!(error.to_string().contains("UNREACHABLE_FILE_CHECKPOINT"),"{error}");
+        assert_eq!(fs::read(root.join("state.txt")).unwrap(),b"A");
+        assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(&before).unwrap());
+        assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
+    }
+}
+
+// 连续两次省略目标的 Claude 折叠：第二次不可交付则不提交 / A second implicit Claude squash must reject an undeliverable boundary before commit.
+#[tokio::test]
+async fn w17_r1_consecutive_implicit_claude_squash_rejects_before_activation() {
+    let tmp=TempDir::new().unwrap();let root=tmp.path().join("workspace");fs::create_dir_all(&root).unwrap();
+    let sid=SessionId::new("r1-native");let wid=WorkspaceId::new("r1-native-ws");let store=init_store_and_session(tmp.path(),&root,&sid,&wid);
+    let mut caps=RequestCapabilities::claude_subscription();caps.rewind_available=true;
+    let backend=Arc::new(RecordingBackend::new(caps,vec![]));
+    let config=|| SessionActorConfig::new(sid.clone(),HarnessFeatures::default(),test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid.clone(),root.clone()).with_context_config(test_context_config(200_000,ContextLimits::default()));
+    let key=format!("backend_anchor:{}:{}-run-1",sid.as_str(),sid.as_str());
+    store.write_with(move |tx,_| {tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)",(key,json!({"anchor":"native-safe"}).to_string()))?;Ok(())}).unwrap();
+    let handle=SessionActorHandle::spawn(config(),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("native seed")).await.unwrap();handle.shutdown().await.unwrap();
+    let mut state=reconstruct_session_context_from_events(&store,&sid).unwrap();
+    let cp=state.active_checkpoint_id.clone().unwrap();state.tx_start_checkpoint_id=Some(cp.clone());
+    state.checkpoints.iter_mut().find(|c|c.checkpoint_id==cp).unwrap().is_tx_start=true;
+    let handle=SessionActorHandle::spawn(config().with_reconstructed_context(state),backend.clone(),Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("native delta")).await.unwrap();
+    let first=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap();
+    assert!(matches!(first.squash_outcome,Some(SquashOutcome::Executed{..})));
+    let before=handle.context_snapshot().await.unwrap();let seq=reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq;
+    let error=handle.compact(ActorCompactRequest{mode:CompactMode::RewindSquash,target_checkpoint_id:None,explicit_squash_requested:true}).await.unwrap_err();
+    assert!(error.to_string().contains("UNSAFE_REWIND_ANCHOR"),"{error}");
+    assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
+    assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(before).unwrap());
+    handle.submit_turn(TurnRequest::new("still usable after rejection")).await.unwrap();
+}
+
 fn single_chunk_stream(events: Vec<ModelEvent>) -> ModelStream {
     struct VecStream {
         items: VecDeque<ModelEvent>,

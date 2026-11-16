@@ -453,14 +453,14 @@ impl ProviderRegistry {
         items
     }
 
-    pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool)> {
+    pub fn take_message_id(&self, run_id: &str) -> Option<(String, bool, String)> {
         self.run_live_states
             .lock()
             .expect("run_live")
             .remove(run_id)
             .map(|st| {
                 let g = st.lock().expect("live_state");
-                (g.message_id.clone(), g.run_started_emitted)
+                (g.message_id.clone(), g.run_started_emitted, g.text.clone())
             })
     }
 }
@@ -502,6 +502,11 @@ fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
 impl RuntimeBackend for SessionBackend {
+    fn validate_rewind_target(&self, session: &SessionId, _provider: &ProviderId, anchor: &str) -> std::result::Result<(), RuntimeError> {
+        self.registry.claude_bridge().ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR".into()))?
+            .validate_rewind(session.as_str(), anchor).map(|_| ())
+            .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))
+    }
     fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
         self.registry.get_provider(provider.as_str()).filter(|e| e.kind == "agy")?;
         self.registry.agy_bridge().map(|b| b.context_window(model))
@@ -2778,8 +2783,11 @@ impl RuntimeService {
         } else {
             let mode: harness_types::rpc::CompactMode = serde_json::from_value(params["mode"].clone())?;
             if mode == harness_types::rpc::CompactMode::RewindSquash {
-                let basis = cp.or_else(|| context.tx_start_checkpoint_id.as_ref().and_then(|id| context.checkpoints.iter().find(|c| &c.checkpoint_id == id)));
-                if let Some(basis) = basis { self.validate_native_target(sid, &snapshot.active.provider_id, basis.backend_checkpoint_ref.as_deref())?; }
+                let basis = harness_runtime::rewind::resolve_squash_checkpoint(
+                    &context.checkpoints, context.tx_start_checkpoint_id.as_ref(),
+                    target.map(harness_types::CheckpointId::new).as_ref(),
+                ).map_err(runtime_rpc_error)?;
+                self.validate_native_target(sid, &snapshot.active.provider_id, basis.as_ref().and_then(|cp| cp.backend_checkpoint_ref.as_deref()))?;
             }
             let out = handle.compact_checked(ActorCompactRequest {
                 mode, target_checkpoint_id: target.map(harness_types::CheckpointId::new), explicit_squash_requested: true,
@@ -3601,8 +3609,8 @@ impl RuntimeService {
                         return;
                     }
                 };
-                drop(pending);
-                let outcome = match reply_rx.await {
+                // 保留可回退屏障直到正文、笔记和终态全部落盘 / Keep the revert barrier through all finalization writes.
+                let mut outcome = match reply_rx.await {
                     Ok(Ok(o)) => o,
                     Ok(Err(err)) => {
                         append_observed_event(
@@ -3634,12 +3642,14 @@ impl RuntimeService {
                     append_observed_event(&dispatcher,&sid,"provider.warning",None,json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),None,auth::now_ms());
                 }
                 let run_id_str = outcome.run_id.as_str().to_owned();
-                let (msg_id, already_started) = registry
+                let (msg_id, already_started, partial_text) = registry
                     .take_message_id(&run_id_str)
-                    .unwrap_or_else(|| (format!("msg_{run_id_str}"), false));
+                    .unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
+                // 取消/失败不能丢失已经展示的流式正文 / Preserve text already displayed before cancellation or failure.
+                if outcome.status != RunStatus::Succeeded && !partial_text.is_empty() { outcome.assistant_text = partial_text; }
 
                 for ev in &outcome.events {
-                    if matches!(ev, PersistentEvent::MessageFinalized { .. } | PersistentEvent::NoteRecorded { .. } | PersistentEvent::CheckpointSealed { .. } | PersistentEvent::ContextActivated { .. }) { continue; }
+                    if matches!(ev, PersistentEvent::MessageFinalized { .. } | PersistentEvent::NoteRecorded { .. } | PersistentEvent::CheckpointSealed { .. } | PersistentEvent::ContextActivated { .. } | PersistentEvent::RunFinished { .. }) { continue; }
                     if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
                         continue;
                     }
@@ -3652,6 +3662,8 @@ impl RuntimeService {
                 // Runtime is the sole writer for successful turns; retain partial finalization on failure.
                 if outcome.status == RunStatus::Succeeded && outcome.events.iter().any(|e|matches!(e,PersistentEvent::MessageFinalized{role:Role::Assistant,..})) {
                     let _ = dispatcher.clear_live(&sid);
+                    drop(pending);
+                    persist_terminal(&dispatcher, &sid, &run_id_str, &outcome.events);
                     return;
                 }
                 // 3. 正文 <note> 提取、evidence_seq 校验、ledger_note 持久化与消息定稿
@@ -3812,6 +3824,9 @@ impl RuntimeService {
                         eprintln!("failed to persist finalization failure: {fallback}");
                     }
                 }
+                let _ = dispatcher.clear_live(&error_sid);
+                drop(pending);
+                persist_terminal(&dispatcher, &error_sid, &error_run, &outcome.events);
             });
         }
 
@@ -4106,6 +4121,8 @@ fn runtime_rpc_error(e: RuntimeError) -> Error {
         RuntimeError::NotFound(_) => Error::not_found(),
         RuntimeError::RevisionConflict { .. } => Error::rpc(-32005, "REVISION_CONFLICT"),
         RuntimeError::SessionBusy => Error::rpc(-32006, "SESSION_BUSY"),
+        RuntimeError::InvalidArgument(message) if message.starts_with("UNSAFE_REWIND_ANCHOR") => Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"),
+        RuntimeError::InvalidArgument(message) if message.starts_with("UNREACHABLE_FILE_CHECKPOINT") => Error::rpc(-32019, "UNREACHABLE_FILE_CHECKPOINT"),
         RuntimeError::InvalidArgument(_) => Error::invalid(),
         RuntimeError::Rejected(_) => Error::rpc(-32019, "VALIDATION_FAILED"),
         _ => Error::internal(),
@@ -4193,6 +4210,15 @@ fn append_internal_event(
             })
             .map_err(Error::from)
     })
+}
+
+/// 终态通知是收尾屏障的最后一步 / Terminal notification is the final step of the persistence barrier.
+fn persist_terminal(dispatcher: &Dispatcher, sid: &str, run: &str, events: &[PersistentEvent]) {
+    for event in events.iter().filter(|e| matches!(e, PersistentEvent::RunFinished { .. })) {
+        if let Err(error) = commit_persistent_event(dispatcher, sid, Some(run), event) {
+            record_runtime_error(dispatcher, sid, Some(run), "run.terminal", &error.to_string());
+        }
+    }
 }
 
 fn commit_persistent_event(
