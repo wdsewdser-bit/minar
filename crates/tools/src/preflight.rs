@@ -713,7 +713,8 @@ impl PreflightChecker for SyntaxPreflightChecker {
         _touched_files: &[TouchedFile],
         _timeout: Duration,
     ) -> TierCheckResult {
-        TierCheckResult::Passed
+        // No compiler/type-check command is configured in the default syntax checker.
+        TierCheckResult::Skipped
     }
 }
 
@@ -1048,6 +1049,9 @@ pub fn run_preflight_gate_with_timeouts(
             PreflightStatus::Passed
         };
 
+    if overall == PreflightStatus::Skipped {
+        diagnostics.push(PreflightDiagnostic { tier: 0, path: None, line: None, message: "PRECHECK_SKIPPED: syntax/compiler check unavailable, unsupported, or timed out; not a successful validation".into() });
+    }
     PreflightOutcome {
         status: overall,
         tier1_status,
@@ -1169,6 +1173,9 @@ pub fn run_preflight_gate_arc(
             PreflightStatus::Passed
         };
 
+    if overall == PreflightStatus::Skipped {
+        diagnostics.push(PreflightDiagnostic { tier: 0, path: None, line: None, message: "PRECHECK_SKIPPED: syntax/compiler check unavailable, unsupported, or timed out; not a successful validation".into() });
+    }
     PreflightOutcome {
         status: overall,
         tier1_status,

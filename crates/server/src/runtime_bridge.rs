@@ -1764,7 +1764,7 @@ impl ToolRunner for SessionToolRunner {
                     Ok((exec_res, report, tracked_op_succeeded, slump_outcomes)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
-                            let t2 = match pf.status {
+                            let t2 = match pf.tier2_status {
                                 PreflightStatus::Passed => "passed",
                                 PreflightStatus::Failed => "failed",
                                 PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
@@ -1777,7 +1777,7 @@ impl ToolRunner for SessionToolRunner {
                                 json!({
                                     "call_id": call_id.as_str(),
                                     "workspace_id": workspace_id,
-                                    "tier1_syntax_passed": pf.status == PreflightStatus::Passed,
+                                    "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
                                     "tier2_compile_status": t2,
                                     "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
                                     "duration_ms": pf.elapsed_ms,
@@ -2124,7 +2124,7 @@ impl ToolRunner for SessionToolRunner {
                 Ok((val, applied_changes, preflight)) => {
                     let pf_status = preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                     if let Some(pf) = &preflight {
-                        let t2 = match pf.status {
+                        let t2 = match pf.tier2_status {
                             PreflightStatus::Passed => "passed",
                             PreflightStatus::Failed => "failed",
                             PreflightStatus::Skipped | PreflightStatus::NotRun => "skipped",
@@ -2137,7 +2137,7 @@ impl ToolRunner for SessionToolRunner {
                             json!({
                                 "call_id": call_id.as_str(),
                                 "workspace_id": workspace_id,
-                                "tier1_syntax_passed": pf.status == PreflightStatus::Passed,
+                                "tier1_syntax_passed": pf.tier1_status == PreflightStatus::Passed,
                                 "tier2_compile_status": t2,
                                 "diagnostics_summary": pf.diagnostics.first().map(|d| d.message.clone()),
                                 "duration_ms": pf.elapsed_ms,

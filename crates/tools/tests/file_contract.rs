@@ -1929,6 +1929,17 @@ fn round3_preflight_rust_2024_gen_syntax_not_failed() {
 }
 
 #[test]
+fn unsupported_python_is_skipped_with_reason_not_tier2_success() {
+    let fx=TestFixture::new();
+    let mut gw=ToolGateway::new(&fx.workspace_root,fx.open_store(),HarnessFeatures::ultra_saver());
+    gw.begin_batch(BatchOptions::with_two_tier()).unwrap();
+    gw.write("broken.py","def f()\n    pass\n",WriteOptions::default()).unwrap();
+    let report=gw.commit_batch().unwrap();let pf=report.preflight.unwrap();
+    assert_eq!(pf.status,PreflightStatus::Skipped);assert_eq!(pf.tier1_status,PreflightStatus::Skipped);assert_eq!(pf.tier2_status,PreflightStatus::Skipped);
+    assert!(pf.diagnostics.iter().any(|d|d.message.contains("PRECHECK_SKIPPED")));
+}
+
+#[test]
 fn round3_preflight_missing_rustfmt_component_or_unavailable_returns_skipped() {
     assert_eq!(
         classify_rustfmt_output(
