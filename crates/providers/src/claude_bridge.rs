@@ -477,6 +477,12 @@ pub fn parse_selfcheck_from_init_result(
         None
     };
 
+    if available && !rewind_available && !warnings.iter().any(|w|w.code=="REWIND_UNAVAILABLE_DEGRADED") {
+        warnings.push(ClaudeSelfCheckWarning { code:"REWIND_UNAVAILABLE_DEGRADED".into(), message:"Claude 闪回自检未通过：自动闪回折叠不可用，已降级为仅换窗；仍可正常对话 / Rewind self-check failed; handoff only, chat remains available".into(), details:json!({"rewind_available":false}) });
+    }
+    if available && enable_thinking_tail_strip && !cap_tail_strip && !warnings.iter().any(|w|w.code=="TAIL_STRIP_UNAVAILABLE_DEGRADED") {
+        warnings.push(ClaudeSelfCheckWarning { code:"TAIL_STRIP_UNAVAILABLE_DEGRADED".into(), message:"Claude 思考尾部剥离自检未通过：已保留原转写，不会声称剥离成功 / Tail-strip self-check failed; transcript retained".into(), details:json!({"can_tail_strip_thinking":false}) });
+    }
     let mut caps = RequestCapabilities::claude_subscription();
     caps.squash_strategy = SquashStrategy::ResumeSessionAt;
     caps.rewind_available = rewind_available;

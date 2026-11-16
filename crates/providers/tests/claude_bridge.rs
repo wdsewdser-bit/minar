@@ -24,6 +24,14 @@ use serde_json::{json, Value};
 use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
+#[test]
+fn selfcheck_false_without_upstream_warnings_still_explains_degradation() {
+    let report=harness_providers::claude_bridge::parse_selfcheck_from_init_result(&json!({"selfcheck":{"sdk":{"available":true,"resume_session_at_supported":false},"cli":{"available":false},"preferred_transport":"sdk","rewind_available":false,"can_tail_strip_thinking":false,"warnings":[]}}),true);
+    assert!(report.available);assert!(!report.rewind_available);
+    assert!(report.warnings.iter().any(|w|w.code=="REWIND_UNAVAILABLE_DEGRADED"&&w.message.contains("仍可正常对话")));
+    assert!(report.warnings.iter().any(|w|w.code=="TAIL_STRIP_UNAVAILABLE_DEGRADED"));
+}
+
 struct TempDir {
     path: PathBuf,
 }
