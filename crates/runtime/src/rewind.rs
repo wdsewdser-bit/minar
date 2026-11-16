@@ -1585,6 +1585,8 @@ pub fn execute_store_revert_with_hook(
             let mut sealed_cp_out: Option<CheckpointEntry> = None;
 
             if commit_context {
+                // is_squashed also archives context discarded by explicit revert, including text-only turns.
+                // It is not an assertion that automatic write-triggered Rewind-Squash ran.
                 tx.execute(
                     "UPDATE message SET is_squashed = 1 WHERE session_id = ?1 AND finalized_seq > ?2",
                     (sid.as_str(), through_seq as i64),

@@ -2121,9 +2121,14 @@ where
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        let previous_escalations = turn.slump_escalations.len();
         for (_, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+            turn.applied_file_changes += res.applied_file_changes;
+            turn.explicit_squash_requested |= res.squash_requested;
+            if let Some(status) = res.preflight_status { turn.preflight_status = Some(status); }
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
+        let native_escalated = turn.slump_escalations.len() > previous_escalations;
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
                 turn.reasoning_text.push('\n');
@@ -2163,6 +2168,14 @@ where
                 );
                 assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
+            }
+            if native_escalated && turn.steps_executed < self.max_steps_per_turn {
+                let header = turn.slump_escalations.last().expect("native escalation").header.clone();
+                let message = self.make_message(Role::User, vec![Block::Text { text: format!("{header}\nReview the failed tools and continue the original task; do not repeat already completed writes.") }], Provenance::CoreSynthetic);
+                turn.messages.push(message);
+                self.launch_next_step(&mut turn);
+                self.active_turn = Some(turn);
+                return;
             }
             self.finish_turn(turn, RunStatus::Succeeded, None);
             return;

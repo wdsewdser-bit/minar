@@ -160,6 +160,11 @@ impl AgyMcpServer {
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
+    #[cfg(test)]
+    pub(crate) fn record_completed_for_test(&self, sid: &str, id: CallId, name: String, result: ToolExecResult) {
+        self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id,name,result));
+    }
+
     pub fn take_completed(&self, session_id: &str) -> Vec<(CallId, String, ToolExecResult)> {
         self.inner.sessions.lock().expect("mcp_sessions").get(session_id)
             .map(|r| std::mem::take(&mut *r.completed.lock().expect("completed tools")))

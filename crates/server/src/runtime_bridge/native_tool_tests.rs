@@ -13,7 +13,8 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;}
  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});if(r.op!=='send_turn')return;
  const env=Object.values(p.mcp_servers)[0].env;
- for(let n=0;n<2;n++) {
+ globalThis.round=(globalThis.round??0)+1;
+ for(let n=0;n<(globalThis.round===1?2:0);n++) {
  const res=await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},body:JSON.stringify({call_id:'native-'+n,tool:'bash',arguments:{cmd:'exit 3',rationale:'Run explicitly requested failure probe'}})});
  if(!(await res.json()).output.includes('3'))throw Error('failure did not execute');
  }
@@ -31,4 +32,18 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  let overrides=f.events(&sid,"effort.changed");
  assert!(overrides.iter().any(|e|e.to_string().contains("SLUMP_GUARD_ESCALATED")),"missing native slump escalation: {overrides:?}");
  bridge.shutdown(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn native_write_sets_checkpoint_applied_writes() {
+ let f=Fixture::new();let sid=f.create();
+ let runner=f.service.sessions.lock().unwrap()[&sid].tool_runner.clone();
+ f.service.registry.agy_mcp.register_session(&sid,f._dir.path().to_owned(),runner);
+ let result=harness_runtime::actor::ToolExecResult {applied_file_changes:1,preflight_status:Some(PreflightCompileStatus::Skipped),..harness_runtime::actor::ToolExecResult::ok_readonly("written")};
+ f.service.registry.agy_mcp.record_completed_for_test(&sid,CallId::new("write"),"write".into(),result);
+ f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"written".into()}]);
+ f.service.turn_send(&f.admin,command("written",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"record native write"}]}))).await.unwrap();
+ f.finalized(&sid).await;
+ let count:i64=f.service.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM checkpoint WHERE session_id=?1 AND has_applied_writes=1",[&sid],|r|r.get(0))?)).unwrap();
+ assert_eq!(count,1);
 }
