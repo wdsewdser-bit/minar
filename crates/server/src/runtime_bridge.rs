@@ -516,6 +516,9 @@ impl RuntimeBackend for SessionBackend {
         self.registry.get_provider(provider.as_str()).filter(|e| e.kind == "agy")?;
         self.registry.agy_bridge().map(|b| b.context_window(model))
     }
+    fn take_completed_tools(&self, session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
+        self.registry.agy_mcp.take_completed(session.as_str())
+    }
     fn session_data_bytes(&self, session: &SessionId) -> u64 {
         self.registry.agy_bridge().map(|b| b.session_data_bytes(session.as_str())).unwrap_or(0)
     }
@@ -4576,6 +4579,8 @@ mod workbuddy_migration_tests;
 mod model_pool_tests;
 #[cfg(test)]
 mod prefetch_tests;
+#[cfg(test)]
+mod native_tool_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

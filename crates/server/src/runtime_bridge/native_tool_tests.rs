@@ -1,0 +1,34 @@
+use super::*;
+use super::w11_review_tests::{Fixture,command};
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn native_mcp_two_exit3_failures_escalate_without_reexecution() {
+ let f=Fixture::new();
+ let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+ let script=f._dir.path().join("native-tools.mjs");
+ std::fs::write(&script,r#"
+import readline from 'node:readline';const emit=x=>console.log(JSON.stringify(x));
+readline.createInterface({input:process.stdin}).on('line',async line=>{
+ const r=JSON.parse(line),p=r.params??{};
+ if(r.op==='initialize'){emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;}
+ emit({type:'response',id:r.id,ok:true,result:{accepted:true}});if(r.op!=='send_turn')return;
+ const env=Object.values(p.mcp_servers)[0].env;
+ for(let n=0;n<2;n++) {
+ const res=await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},body:JSON.stringify({call_id:'native-'+n,tool:'bash',arguments:{cmd:'exit 3',rationale:'Run explicitly requested failure probe'}})});
+ if(!(await res.json()).output.includes('3'))throw Error('failure did not execute');
+ }
+ const data={type:'assistant',session_id:'native-tools',uuid:'anchor',message:{content:[{type:'text',text:'two failures completed'}]}};
+ emit({type:'event',event:'stream_message',data});emit({type:'event',event:'stream_message',data:{type:'result',is_error:false,result:'two failures completed'}});
+ emit({type:'event',event:'turn_completed',data:{session_id:'native-tools',is_error:false}});emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+ let bridge=Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig{bridge_script:Some(script),auto_strip_tail_on_idle:false,..Default::default()}));
+ bridge.startup_self_check().await;f.service.registry.set_claude_bridge(bridge.clone());
+ f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
+ f.service.turn_send(&f.admin,command("failures",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"two failure probes"}]}))).await.unwrap();
+ f.finalized(&sid).await;
+ assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2,"native tools must execute exactly once");
+ let overrides=f.events(&sid,"effort.changed");
+ assert!(overrides.iter().any(|e|e.to_string().contains("SLUMP_GUARD_ESCALATED")),"missing native slump escalation: {overrides:?}");
+ bridge.shutdown(Duration::from_millis(100)).await;
+}

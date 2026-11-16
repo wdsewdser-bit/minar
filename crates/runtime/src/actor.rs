@@ -100,6 +100,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 后端本地会话文件量 / Backend-local conversation data size.
     fn session_data_bytes(&self, _session: &SessionId) -> u64 { 0 }
 
+    /// Results already executed inside a CLI turn; consuming these must never execute them again.
+    fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -2031,48 +2034,7 @@ where
                         turn.preflight_status = Some(pf);
                     }
 
-                    let mut escalation_record = None;
-                    // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
-                    let outcomes = if res.slump_outcomes.is_empty() {
-                        if let Some(sig) = res.slump_signal.take() {
-                            vec![Some(sig)]
-                        } else if !res.is_error
-                            && (SlumpGuard::is_tracked_tool(&tc.name)
-                                || res.tracked_op_succeeded
-                                || res.applied_file_changes > 0)
-                        {
-                            vec![None]
-                        } else {
-                            Vec::new()
-                        }
-                    } else {
-                        std::mem::take(&mut res.slump_outcomes)
-                    };
-                    for outcome in outcomes {
-                        let Some(sig) = outcome else {
-                            self.slump_guard.record_tracked_success();
-                            continue;
-                        };
-                        let active_tier = self.tier_router.active().tier;
-                        if let Some(esc) =
-                            self.slump_guard
-                                .observe_failure(&self.features, active_tier, sig)
-                        {
-                            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                            if let Some(ov) = self
-                                .tier_router
-                                .escalate_from_slump(&caps, self.estimated_window_tokens)
-                            {
-                                self.next_step_routing_mode = ov.routing_mode;
-                                turn.events.push(ov.event.clone());
-                                turn.override_outcomes.push(ov);
-                            }
-                            res.output = SlumpGuard::inject_header(&esc.header, &res.output);
-                            turn.rejections.push(esc.rejection.clone());
-                            turn.slump_escalations.push(esc.clone());
-                            escalation_record = Some(esc);
-                        }
-                    }
+                    let escalation_record = self.observe_tool_slump(&mut turn, &tc.name, &mut res);
 
                     turn.tool_outputs.push(ToolOutputRecord {
                         call_id: tc.call_id.clone(),
@@ -2112,7 +2074,56 @@ where
         }
     }
 
+    fn observe_tool_slump(&mut self, turn: &mut ActiveTurn, name: &str, res: &mut ToolExecResult) -> Option<SlumpEscalation> {
+                    let mut escalation_record = None;
+                    // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
+                    let outcomes = if res.slump_outcomes.is_empty() {
+                        if let Some(sig) = res.slump_signal.take() {
+                            vec![Some(sig)]
+                        } else if !res.is_error
+                            && (SlumpGuard::is_tracked_tool(name)
+                                || res.tracked_op_succeeded
+                                || res.applied_file_changes > 0)
+                        {
+                            vec![None]
+                        } else {
+                            Vec::new()
+                        }
+                    } else {
+                        std::mem::take(&mut res.slump_outcomes)
+                    };
+                    for outcome in outcomes {
+                        let Some(sig) = outcome else {
+                            self.slump_guard.record_tracked_success();
+                            continue;
+                        };
+                        let active_tier = self.tier_router.active().tier;
+                        if let Some(esc) =
+                            self.slump_guard
+                                .observe_failure(&self.features, active_tier, sig)
+                        {
+                            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
+                            if let Some(ov) = self
+                                .tier_router
+                                .escalate_from_slump(&caps, self.estimated_window_tokens)
+                            {
+                                self.next_step_routing_mode = ov.routing_mode;
+                                turn.events.push(ov.event.clone());
+                                turn.override_outcomes.push(ov);
+                            }
+                            res.output = SlumpGuard::inject_header(&esc.header, &res.output);
+                            turn.rejections.push(esc.rejection.clone());
+                            turn.slump_escalations.push(esc.clone());
+                            escalation_record = Some(esc);
+                        }
+                    }
+        escalation_record
+    }
+
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        for (_, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+            self.observe_tool_slump(&mut turn, &name, &mut res);
+        }
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
                 turn.reasoning_text.push('\n');

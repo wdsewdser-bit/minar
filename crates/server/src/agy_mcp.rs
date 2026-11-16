@@ -10,7 +10,7 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::post;
 use axum::{Json, Router};
-use harness_runtime::actor::ToolRunner;
+use harness_runtime::actor::{ToolRunner, ToolExecResult};
 use harness_types::CallId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,6 +26,7 @@ struct SessionMcpRegistration {
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
+    completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
 }
 
 struct AgyMcpInner {
@@ -125,6 +126,7 @@ impl AgyMcpServer {
                 workspace_root,
                 tool_runner,
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
+                completed: Default::default(),
             },
         );
         token
@@ -158,10 +160,17 @@ impl AgyMcpServer {
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
+    pub fn take_completed(&self, session_id: &str) -> Vec<(CallId, String, ToolExecResult)> {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session_id)
+            .map(|r| std::mem::take(&mut *r.completed.lock().expect("completed tools")))
+            .unwrap_or_default()
+    }
+
     /// 更新当前活跃回合的 `tool_cancel`（使 tools 在 Steer 宽限期内不提前被取消）。
     pub fn set_turn_cancel(&self, session_id: &str, cancel: CancellationToken) {
-        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        if let Some(reg) = sessions.get(session_id) {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(reg) = sessions.get_mut(session_id) {
+            reg.completed = Default::default();
             *reg.turn_cancel.lock().expect("turn_cancel") = cancel;
         }
     }
@@ -252,8 +261,9 @@ async fn handle_mcp_tool(
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
     let exec_res = reg
         .tool_runner
-        .execute(call_id, req.tool, args, cancel)
+        .execute(call_id.clone(), req.tool.clone(), args, cancel)
         .await;
+    reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
 
     (
         StatusCode::OK,
