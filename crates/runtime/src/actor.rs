@@ -1859,7 +1859,7 @@ where
             }
         }
 
-        let (system_layers, req_messages, tools_schema) =
+        let (mut system_layers, req_messages, tools_schema) =
             if let Some(engine) = self.tower_engine.as_mut() {
                 let mut combined_window = self.window_messages.clone();
                 combined_window.extend(turn.messages.clone());
@@ -1888,6 +1888,9 @@ where
                 )
             };
 
+        if let Some(prompt)=self.tower_engine.as_mut().and_then(|e|e.state_mut().handoff_advice_prompt.take()) {
+            system_layers.push(prompt);
+        }
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
@@ -2725,6 +2728,9 @@ where
             }
         }
 
+        if let (Some(engine),Some(decision))=(self.tower_engine.as_mut(),handoff_decision.as_ref()) {
+            if let Some(event)=engine.advise_handoff(decision) {turn.events.push(event);}
+        }
         self.hot_cache_preserved = hot_cache_preserved;
 
         let is_empty_response = status == RunStatus::Succeeded
@@ -2822,6 +2828,8 @@ where
             .as_ref()
             .map(|e| e.state().clone())
             .unwrap_or_else(|| TowerStateSnapshot {
+                handoff_advice_level: 0,
+                handoff_advice_prompt: None,
                 epoch_no: 1,
                 epoch_id: EpochId("epoch-1".to_string()),
                 sealed_layer3_text: None,

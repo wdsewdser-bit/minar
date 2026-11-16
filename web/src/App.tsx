@@ -54,6 +54,7 @@ function formatQuotaPool(qb: QuotaBucketStatus): string {
 
 export function App() {
   const { state, dispatch } = createAppStore();
+  const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
   const [view, setView] = createSignal<"chat" | "settings" | "devices">("chat");
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
   const [pairCode, setPairCode] = createSignal("");
@@ -223,7 +224,9 @@ export function App() {
         const usageRes = await client.call<{
           quota_buckets?: QuotaBucketStatus[];
           cache_ttl_remaining_ms?: number | null;
+          refreshing?: boolean;
         }>("usage.get", {});
+        if (usageRes?.refreshing) setUsageRefreshPending(true);
         if (usageRes) {
           dispatch({
             type: "usage.updated",
@@ -242,7 +245,19 @@ export function App() {
   }
 
   onMount(async () => {
-    const timer = setInterval(() => setNowMs(Date.now()), 1000);
+    let usageBusy = false;
+    const timer = setInterval(() => {
+      setNowMs(Date.now());
+      if (usageRefreshPending() && !usageBusy) {
+        usageBusy = true;
+        // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
+        void client.call<{ quota_buckets?: QuotaBucketStatus[]; refreshing?: boolean }>("usage.get", {})
+          .then((res) => {
+            dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, observedAtMs: Date.now() });
+            setUsageRefreshPending(!!res.refreshing);
+          }).catch(() => setUsageRefreshPending(false)).finally(() => { usageBusy = false; });
+      }
+    }, 1000);
     onCleanup(() => {
       clearInterval(timer);
       client.disconnect();

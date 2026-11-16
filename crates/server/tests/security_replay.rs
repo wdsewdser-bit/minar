@@ -1182,6 +1182,74 @@ fn live_revision_boundaries_and_private_management_events() {
     assert_eq!(b.acceptance["cut_gseq"], "2");
 }
 
+// 慢探针只占后台工作者，不占 WS select 循环 / A slow probe occupies a worker, never the WS select loop.
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
+    use harness_providers::agy_bridge::{AgyBridge,AgyBridgeConfig,AgyCommandRunner,SpawnedAgyTurn};
+    use harness_server::runtime_bridge::{ProviderRegistry,ProviderEntry,RuntimeService};
+    use harness_types::{ProviderError,ProviderId,Tier,ThinkingLevel,TierBindingInfo,TierBindingTarget};
+    use std::{path::Path,sync::atomic::{AtomicUsize,Ordering}};
+    use tokio_util::sync::CancellationToken;
+    struct Slow(AtomicUsize);
+    impl AgyCommandRunner for Slow {
+        fn version(&self,_:&Path)->Result<String,ProviderError>{Ok("fake".into())}
+        fn usage(&self,_:&Path)->Result<String,ProviderError>{unreachable!()}
+        fn usage_controlled(&self,_:&Path,cancel:&CancellationToken,_:Duration)->Result<String,ProviderError>{
+            self.0.fetch_add(1,Ordering::SeqCst);
+            while !cancel.is_cancelled(){std::thread::sleep(Duration::from_millis(5));}
+            Err(ProviderError::Cancelled)
+        }
+        fn mcp_add(&self,_:&Path,_:&str)->Result<(),ProviderError>{Ok(())}
+        fn spawn_turn(&self,_:&Path,_:&[String],_:&Path,_:&str,_:&[(String,String)])->Result<SpawnedAgyTurn,ProviderError>{unreachable!()}
+    }
+    struct NeverModel(Arc<std::sync::atomic::AtomicBool>);
+    impl harness_providers::RequestProvider for NeverModel {
+        fn capabilities(&self)->harness_types::RequestCapabilities {harness_types::RequestCapabilities::native_api(300)}
+        fn prepare(&self,r:harness_types::PreparedRequest)->Result<harness_types::WireRequest,ProviderError> {
+            Ok(harness_types::WireRequest {request_key:r.run_id.to_string(),provider_id:r.provider_id,model_id:r.model_id,wire_hash:"test".into(),payload:json!({})})
+        }
+        fn start(&self,_:harness_types::WireRequest,_:CancellationToken)->harness_providers::BoxFuture<Result<harness_providers::ModelStream,ProviderError>> {
+            self.0.store(true,Ordering::SeqCst);
+            Box::pin(async {Ok(Box::pin(futures_util::stream::pending()) as harness_providers::ModelStream)})
+        }
+    }
+    let mut f=Fixture::new();
+    let runner=Arc::new(Slow(AtomicUsize::new(0)));
+    let registry=Arc::new(ProviderRegistry::new(f.server.dispatcher.clone()));
+    registry.set_agy_bridge(Arc::new(AgyBridge::with_runner(AgyBridgeConfig {agents_dir:None,auto_register_mcp:false,..Default::default()},runner.clone())));
+    registry.register(ProviderEntry{id:"agy".into(),kind:"agy".into(),base_url:"cli://agy".into(),models:vec!["gemini-4-hydrogen-high".into()],has_key:true,provider:None});
+    let model_started=Arc::new(std::sync::atomic::AtomicBool::new(false));
+    registry.register(ProviderEntry{id:"test".into(),kind:"anthropic".into(),base_url:"".into(),models:vec!["one".into()],has_key:true,provider:Some(Arc::new(NeverModel(model_started.clone())))});
+    let runtime=Arc::new(RuntimeService::new(f.server.auth.store.clone(),f.server.dispatcher.clone(),registry,vec![TierBindingInfo{tier:Tier::Med,primary:TierBindingTarget {provider_id:ProviderId::new("test"),model_id:"one".into(),default_thinking:ThinkingLevel::Medium},fallback:None}]).unwrap());
+    let sid=runtime.session_create(&f.admin,json!({"workspace_id":"usage-test","command":{"id":"usage-create","created_at_ms":auth::now_ms()}})).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let accepted=runtime.turn_send(&f.admin,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"run until interrupted"}],"command":{"id":"usage-running","created_at_ms":auth::now_ms()}})).await.unwrap();
+    assert_eq!(accepted["status"],"queued");
+    tokio::time::timeout(Duration::from_secs(3),async {while !model_started.load(Ordering::SeqCst){tokio::task::yield_now().await;}}).await.unwrap();
+    let run_id=f.server.auth.store.list_events(&sid,0,1000).unwrap().into_iter().find(|e|e.event_type=="run.started").unwrap().payload_json["run_id"].as_str().unwrap().to_owned();
+    f.server=f.server.clone().with_runtime(runtime.clone());
+    let running=Running::start(&f).await;
+    let mut ws=running.connect(Some(&f.token),None,true).await.unwrap();initialize(&mut ws).await;
+    call(&mut ws,"sub","event.subscribe",json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await;
+    loop {if recv(&mut ws).await["method"]=="subscription.synced" {break;}}
+    // 1 发 usage.get；2 在探针未完成时必须收到快照 / Request usage; receive snapshot while probe still hangs.
+    let res=tokio::time::timeout(Duration::from_secs(1),call(&mut ws,"usage","usage.get",json!({}))).await.unwrap();
+    assert_eq!(res["result"]["refreshing"],true);assert_eq!(res["result"]["stale"],true);
+    tokio::time::timeout(Duration::from_secs(2),async {while runner.0.load(Ordering::SeqCst)==0{tokio::task::yield_now().await;}}).await.unwrap();
+    // 3 推事件并发送中断；4 两者在同一连接都立刻可见 / Publish an event and interrupt; both arrive on the same socket promptly.
+    f.append(&sid,"provider.warning",json!({"message":"usage concurrent event"}));
+    ws.send(Message::text(json!({"jsonrpc":"2.0","id":"interrupt","method":"turn.interrupt","params":{"session_id":sid,"run_id":run_id,"command":{"id":"usage-interrupt","created_at_ms":auth::now_ms()}}}).to_string())).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(2),async {
+        let mut event=false;let mut interrupted=false;
+        while !event || !interrupted {let frame=recv(&mut ws).await;
+            if frame["params"]["type"]=="provider.warning" {event=true;}
+            if frame["id"]=="interrupt" {assert_eq!(frame["result"]["status"],"requested","{frame}");interrupted=true;}
+        }
+    }).await.unwrap();
+    assert_eq!(runner.0.load(Ordering::SeqCst),1);
+    runtime.shutdown_backends(Duration::from_secs(1)).await;
+    drop(ws);running.stop().await;
+}
+
 type Ws = WebSocketStream<MaybeTlsStream<tokio::net::TcpStream>>;
 struct Running {
     url: String,

@@ -1,0 +1,148 @@
+//! 单实例额度探针与缓存 / Single-flight quota probe and cache.
+use crate::{
+    agy_bridge::{parse_agy_usage_json, AgyCommandRunner, AgyQuotaSnapshot},
+    BoxFuture,
+};
+use harness_types::ProviderError;
+use std::{
+    path::PathBuf,
+    sync::{Arc, Mutex},
+    time::{Duration, Instant},
+};
+use tokio::sync::watch;
+use tokio_util::sync::CancellationToken;
+
+type ProbeResult = Result<AgyQuotaSnapshot, ProviderError>;
+struct State {
+    result: Option<ProbeResult>,
+    last_good: Option<AgyQuotaSnapshot>,
+    observed_at_ms: Option<i64>,
+    attempted: Option<Instant>,
+    active: Option<watch::Receiver<Option<ProbeResult>>>,
+    stopped: bool,
+}
+
+/// 缓存状态由 RPC 立即读取，失败也有冷却时间 / RPC reads immediately; failures also have a cooldown.
+pub struct UsageSnapshot {
+    pub snapshot: Option<AgyQuotaSnapshot>,
+    pub stale: bool,
+    pub refreshing: bool,
+    pub observed_at_ms: Option<i64>,
+}
+
+pub(crate) struct UsageProbe {
+    state: Mutex<State>,
+    cancel: CancellationToken,
+    timeout: Duration,
+    ttl: Duration,
+    bin: PathBuf,
+    runner: Arc<dyn AgyCommandRunner>,
+}
+impl UsageProbe {
+    pub(crate) fn new(
+        bin: PathBuf,
+        runner: Arc<dyn AgyCommandRunner>,
+        timeout: Duration,
+        ttl: Duration,
+    ) -> Arc<Self> {
+        Arc::new(Self {
+            state: Mutex::new(State {
+                result: None,
+                last_good: None,
+                observed_at_ms: None,
+                attempted: None,
+                active: None,
+                stopped: false,
+            }),
+            cancel: CancellationToken::new(),
+            timeout,
+            ttl,
+            bin,
+            runner,
+        })
+    }
+    fn request(self: &Arc<Self>) -> watch::Receiver<Option<ProbeResult>> {
+        let mut state = self.state.lock().expect("usage_state");
+        if let Some(rx) = &state.active {
+            return rx.clone();
+        }
+        if state.stopped {
+            return watch::channel(Some(Err(ProviderError::Cancelled))).1;
+        }
+        if state.attempted.is_some_and(|t| t.elapsed() < self.ttl) {
+            return watch::channel(state.result.clone()).1;
+        }
+        let (tx, rx) = watch::channel(None);
+        state.active = Some(rx.clone());
+        let this = Arc::clone(self);
+        // 子进程的截止时间和取消由阻塞工作者执行，不靠丢弃 future / Worker enforces cancellation and deadline, not a dropped future.
+        tokio::task::spawn_blocking(move || {
+            let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                this.runner
+                    .usage_controlled(&this.bin, &this.cancel, this.timeout)
+                    .and_then(|raw| parse_agy_usage_json(&raw))
+            }))
+            .unwrap_or_else(|_| {
+                Err(ProviderError::Transport {
+                    message: "usage worker panicked".into(),
+                    retryable: true,
+                })
+            });
+            let mut state = this.state.lock().expect("usage_state");
+            if let Ok(snapshot) = &result {
+                state.last_good = Some(snapshot.clone());
+                state.observed_at_ms = Some(
+                    std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_millis() as i64,
+                );
+            }
+            state.result = Some(result.clone());
+            state.attempted = Some(Instant::now());
+            state.active = None;
+            let _ = tx.send(Some(result));
+        });
+        rx
+    }
+    pub(crate) fn query(self: &Arc<Self>) -> BoxFuture<ProbeResult> {
+        let this = Arc::clone(self);
+        Box::pin(async move {
+            let mut rx = this.request();
+            loop {
+                if let Some(result) = rx.borrow().clone() {
+                    return result;
+                }
+                if rx.changed().await.is_err() {
+                    return Err(ProviderError::Cancelled);
+                }
+            }
+        })
+    }
+    pub(crate) fn snapshot(self: &Arc<Self>) -> UsageSnapshot {
+        let _ = self.request();
+        let state = self.state.lock().expect("usage_state");
+        UsageSnapshot {
+            snapshot: state.last_good.clone(),
+            observed_at_ms: state.observed_at_ms,
+            stale: state.result.as_ref().is_none_or(|r| r.is_err())
+                || state.attempted.is_none_or(|t| t.elapsed() >= self.ttl),
+            refreshing: state.active.is_some(),
+        }
+    }
+    pub(crate) async fn shutdown(&self) {
+        let active = {
+            let mut state = self.state.lock().expect("usage_state");
+            state.stopped = true;
+            self.cancel.cancel();
+            state.active.clone()
+        };
+        if let Some(mut rx) = active {
+            while rx.borrow().is_none() {
+                if rx.changed().await.is_err() {
+                    break;
+                }
+            }
+        }
+    }
+}

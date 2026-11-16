@@ -3,15 +3,19 @@ use crate::runtime_bridge::ProviderRegistry;
 use harness_providers::agy_bridge::AgyQuotaSnapshot;
 use serde_json::{json, Value};
 
-pub async fn get(registry: &ProviderRegistry) -> Value {
-    let snapshot = match registry.agy_bridge() {
-        Some(bridge) => match tokio::time::timeout(std::time::Duration::from_secs(20), bridge.query_usage()).await {
-            Ok(Ok(snapshot)) => Some(snapshot),
-            _ => None,
-        },
-        None => None,
-    };
-    report(snapshot.as_ref())
+pub fn get(registry: &ProviderRegistry) -> Value {
+    let cache = registry.agy_bridge().map(|bridge| bridge.cached_usage());
+    let mut result = report(cache.as_ref().and_then(|c| c.snapshot.as_ref()));
+    if let Some(at) = cache.as_ref().and_then(|c| c.observed_at_ms) {
+        for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
+            for window in bucket["windows"].as_array_mut().into_iter().flatten() {
+                window["observed_at_ms"] = json!(at);
+            }
+        }
+    }
+    result["stale"] = json!(cache.as_ref().is_none_or(|c| c.stale));
+    result["refreshing"] = json!(cache.as_ref().is_some_and(|c| c.refreshing));
+    result
 }
 
 fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
@@ -29,7 +33,7 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     // 订阅没有可靠配额来源；空窗口明确表示未知 / No reliable subscription quota source: empty windows mean unknown.
     buckets.push(json!({"quota_bucket_id":"claude:weekly", "provider_id":"claude-bridge", "label":"Claude", "windows":[]}));
     json!({"reported":{}, "estimated":{}, "saved_by_squash":0, "saved_by_prefetch":0,
-        "quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none(), "claude":true}})
+        "quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none_or(|s| s.gemini.five_hour.is_none() && s.gemini.weekly.is_none() || s.argon.five_hour.is_none() && s.argon.weekly.is_none()), "claude":true}})
 }
 
 #[cfg(test)]
@@ -38,15 +42,35 @@ mod tests {
     #[tokio::test]
     async fn usage_missing_cli_is_unknown_without_error() {
         use std::sync::Arc;
-        let dir=tempfile::tempdir().unwrap();
-        let store=harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
-        let registry=ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
-        registry.set_agy_bridge(Arc::new(harness_providers::AgyBridge::new(harness_providers::AgyBridgeConfig {
-            agy_bin:Some(dir.path().join("missing-agy.exe")), ..Default::default()
-        })));
-        let r=get(&registry).await;
-        assert_eq!(r["unknown_fields"]["agy"],true);
+        let dir = tempfile::tempdir().unwrap();
+        let store =
+            harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let registry = ProviderRegistry::new(crate::replay::Dispatcher::new(store).unwrap());
+        registry.set_agy_bridge(Arc::new(harness_providers::AgyBridge::new(
+            harness_providers::AgyBridgeConfig {
+                agy_bin: Some(dir.path().join("missing-agy.exe")),
+                ..Default::default()
+            },
+        )));
+        let r = get(&registry);
+        assert_eq!(r["unknown_fields"]["agy"], true);
         assert!(r.get("error").is_none());
+        let bridge = registry.agy_bridge().unwrap();
+        assert!(bridge.query_usage().await.is_err());
+        let completed = get(&registry);
+        assert_eq!(completed["refreshing"], false);
+        assert_eq!(completed["stale"], true);
+        bridge.shutdown(std::time::Duration::from_secs(1)).await;
+    }
+    #[test]
+    fn malformed_window_is_unknown_and_other_bucket_survives() {
+        let raw = json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":null}]},{"name":"Argon Models","buckets":[{"id":"argon-weekly","window":"weekly","remaining_fraction":0.75}]}]}}});
+        let snapshot =
+            harness_providers::agy_bridge::parse_agy_usage_json(&raw.to_string()).unwrap();
+        let r = report(Some(&snapshot));
+        assert_eq!(r["quota_buckets"][0]["windows"], json!([]));
+        assert_eq!(r["quota_buckets"][1]["windows"][0]["used_percent"], 25.0);
+        assert_eq!(r["unknown_fields"]["agy"], true);
     }
     #[test]
     fn usage_unknown_is_not_an_rpc_error() {
@@ -60,12 +84,25 @@ mod tests {
     fn usage_maps_both_buckets_and_keeps_claude_unknown() {
         use harness_providers::agy_bridge::{AgyBucketQuota, QuotaWindow};
         use harness_types::QuotaBucketId;
-        let bucket = |id: &str, remaining| AgyBucketQuota { bucket_id: QuotaBucketId::new(id), five_hour: None,
-            weekly: Some(QuotaWindow {id:id.into(), name:id.into(), window:"weekly".into(), remaining_fraction:remaining, reset_time:"2030-01-01T00:00:00Z".into()}) };
-        let s = AgyQuotaSnapshot { gemini:bucket("agy:gemini",0.75), argon:bucket("agy:argon",0.5),raw_groups:Value::Null };
+        let bucket = |id: &str, remaining| AgyBucketQuota {
+            bucket_id: QuotaBucketId::new(id),
+            five_hour: None,
+            weekly: Some(QuotaWindow {
+                id: id.into(),
+                name: id.into(),
+                window: "weekly".into(),
+                remaining_fraction: remaining,
+                reset_time: "2030-01-01T00:00:00Z".into(),
+            }),
+        };
+        let s = AgyQuotaSnapshot {
+            gemini: bucket("agy:gemini", 0.75),
+            argon: bucket("agy:argon", 0.5),
+            raw_groups: Value::Null,
+        };
         let r = report(Some(&s));
-        assert_eq!(r["quota_buckets"][0]["windows"][0]["used_percent"],25.0);
-        assert_eq!(r["quota_buckets"][1]["windows"][0]["used_percent"],50.0);
-        assert_eq!(r["quota_buckets"][2]["windows"],json!([]));
+        assert_eq!(r["quota_buckets"][0]["windows"][0]["used_percent"], 25.0);
+        assert_eq!(r["quota_buckets"][1]["windows"][0]["used_percent"], 50.0);
+        assert_eq!(r["quota_buckets"][2]["windows"], json!([]));
     }
 }

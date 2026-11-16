@@ -39,6 +39,9 @@ const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 pub struct AgyBridgeConfig {
     /// 按真实模型 ID 覆盖容量 / Override context capacity by exact model ID.
     pub context_windows: std::collections::BTreeMap<String, u64>,
+    /// 探针最长运行时间与缓存冷却 / Probe deadline and cache cooldown.
+    pub usage_timeout: Duration,
+    pub usage_cache_ttl: Duration,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
     pub brain_dir: Option<PathBuf>,
@@ -56,6 +59,8 @@ impl Default for AgyBridgeConfig {
     fn default() -> Self {
         Self {
             context_windows: std::collections::BTreeMap::new(),
+            usage_timeout: Duration::from_secs(20),
+            usage_cache_ttl: Duration::from_secs(30),
             agy_bin: None,
             agents_dir: default_agents_dir(),
             brain_dir: default_brain_dir(),
@@ -527,6 +532,8 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         weekly: None,
     };
 
+    let mut unknown_gemini=false;
+    let mut unknown_argon=false;
     for group in groups {
         let gname = group.get("name").and_then(Value::as_str).unwrap_or("");
         let Some(buckets) = group.get("buckets").and_then(Value::as_array) else {
@@ -536,10 +543,13 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
             let id = b.get("id").and_then(Value::as_str).unwrap_or("").to_owned();
             let name = b.get("name").and_then(Value::as_str).unwrap_or("").to_owned();
             let window = b.get("window").and_then(Value::as_str).unwrap_or("").to_owned();
-            let remaining_fraction = b
-                .get("remaining_fraction")
-                .and_then(Value::as_f64)
-                .unwrap_or(0.0);
+            // 同桶字段漂移时保守标整桶未知，不拿另一个窗口冒充 / Mark the bucket unknown on schema drift, never substitute a different window.
+            let Some(remaining_fraction) = b.get("remaining_fraction").and_then(Value::as_f64)
+                .filter(|n| n.is_finite() && (0.0..=1.0).contains(n)) else {
+                    if gname.to_ascii_lowercase().contains("argon") || id.contains("argon") {unknown_argon=true;}
+                    else if gname.to_ascii_lowercase().contains("gemini") || id.contains("gemini") {unknown_gemini=true;}
+                    continue;
+                };
             let reset_time = b
                 .get("reset_time")
                 .and_then(Value::as_str)
@@ -572,6 +582,8 @@ pub fn parse_agy_usage_json(raw: &str) -> Result<AgyQuotaSnapshot, ProviderError
         }
     }
 
+    if unknown_gemini {gemini.five_hour=None;gemini.weekly=None;}
+    if unknown_argon {argon.five_hour=None;argon.weekly=None;}
     Ok(AgyQuotaSnapshot {
         gemini,
         argon,
@@ -1063,6 +1075,11 @@ pub fn kill_process_tree(pid: u32) {
 pub trait AgyCommandRunner: Send + Sync + 'static {
     fn version(&self, agy_bin: &Path) -> Result<String, ProviderError>;
     fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError>;
+    /// 测试 runner 可复用即时结果；真实进程必须尊重取消与截止时间 / Test runners may return immediately; real processes enforce cancellation/deadline.
+    fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, _timeout: Duration) -> Result<String, ProviderError> {
+        if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+        self.usage(agy_bin)
+    }
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError>;
     fn spawn_turn(
         &self,
@@ -1080,6 +1097,65 @@ pub struct SpawnedAgyTurn {
     pub stderr_handle: std::thread::JoinHandle<String>,
     pub wait_handle: std::thread::JoinHandle<Option<i32>>,
     pub kill_fn: Box<dyn Fn(u32) + Send + Sync>,
+}
+
+/// 拥有 Child 直到 wait 回收；取消后先杀树再回收输出 / Own Child until reaped; kill tree before joining pipe readers.
+pub fn run_usage_command(build: impl Fn() -> Command, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+    if cancel.is_cancelled() { return Err(ProviderError::Cancelled); }
+    let command=|| {
+        let mut cmd=build();cmd.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+        #[cfg(unix)]
+        { use std::os::unix::process::CommandExt; cmd.process_group(0); }
+        cmd
+    };
+    // 独立 Job 保证父进程先退出时也能回收持有管道的后代 / A dedicated job also kills descendants after the root exits.
+    #[cfg(windows)]
+    let job=harness_tools::JobObject::new().map_err(|e|ProviderError::Transport {message:format!("usage job unavailable: {e}"),retryable:true})?;
+    #[cfg(windows)]
+    let spawned=harness_tools::spawn_in_job(&mut command(),&job);
+    #[cfg(not(windows))]
+    let spawned=crate::process_job::spawn_child(command);
+    let mut child=spawned.map_err(|e|ProviderError::Transport {message:format!("failed to spawn usage: {e}"),retryable:true})?;
+    let pid=child.id();
+    let stdout=child.stdout.take(); let stderr=child.stderr.take();
+    let read_pipe=|pipe: Option<std::process::ChildStdout>| {
+        let mut bytes=Vec::new(); if let Some(mut pipe)=pipe {let _=pipe.read_to_end(&mut bytes);} bytes
+    };
+    let out=std::thread::spawn(move ||read_pipe(stdout));
+    let err=std::thread::spawn(move || {let mut bytes=Vec::new(); if let Some(mut pipe)=stderr {let _=pipe.read_to_end(&mut bytes);} bytes});
+    let deadline=std::time::Instant::now()+timeout;
+    let mut failure=None;
+    let terminate=|| {
+        #[cfg(windows)]
+        if job.terminate(1).is_ok() {return;}
+        // Unix 也按独立进程组终止，覆盖父进程先退出的情形 / Kill the Unix process group even when its root has exited.
+        #[cfg(unix)]
+        { let _=Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+        kill_process_tree(pid);
+    };
+    let status=loop {
+        if cancel.is_cancelled() || std::time::Instant::now()>=deadline {
+            failure=Some(if cancel.is_cancelled() {ProviderError::Cancelled} else {ProviderError::Transport {message:"agy usage deadline exceeded".into(),retryable:true}});
+            terminate(); let _=child.kill(); break child.wait().ok();
+        }
+        match child.try_wait() {
+            Ok(Some(status)) if out.is_finished() && err.is_finished() => break Some(status),
+            Ok(_) => {},
+            Err(e) => {failure=Some(ProviderError::Transport {message:e.to_string(),retryable:true});terminate();let _=child.kill();break child.wait().ok();}
+        }
+        std::thread::sleep(Duration::from_millis(10));
+    };
+    let stdout=out.join().unwrap_or_default(); let stderr=err.join().unwrap_or_default();
+    // 正常退出也清理后台后代，并等待 Job 清空 / Successful roots must also leave no background descendants.
+    #[cfg(windows)]
+    {
+        let _=job.terminate(1);
+        let reap_deadline=std::time::Instant::now()+Duration::from_secs(2);
+        while job.active_process_count().unwrap_or(0)>0 && std::time::Instant::now()<reap_deadline {std::thread::sleep(Duration::from_millis(5));}
+    }
+    if let Some(error)=failure {return Err(error);}
+    if !status.is_some_and(|s|s.success()) {return Err(ProviderError::Transport {message:format!("agy usage failed: {}",String::from_utf8_lossy(&stderr)),retryable:true});}
+    Ok(String::from_utf8_lossy(&stdout).into_owned())
 }
 
 pub struct SystemAgyCommandRunner;
@@ -1106,25 +1182,15 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError> {
-        let mut cmd = Command::new(agy_bin);
-        cmd.args(["--print=/usage", "--output-format", "json"]);
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            cmd.creation_flags(0x0800_0000);
-        }
-        let out = cmd.output().map_err(|e| ProviderError::Transport {
-            message: format!("failed to run agy /usage: {e}"),
-            retryable: true,
-        })?;
-        if !out.status.success() {
-            let err = String::from_utf8_lossy(&out.stderr);
-            return Err(ProviderError::Transport {
-                message: format!("agy /usage exited {}: {}", out.status, err.trim()),
-                retryable: true,
-            });
-        }
-        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+        self.usage_controlled(agy_bin, &CancellationToken::new(), Duration::from_secs(20))
+    }
+
+    fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
+        run_usage_command(|| {
+            let mut cmd=Command::new(agy_bin);
+            cmd.args(["--print=/usage", "--output-format", "json"]);
+            cmd
+        }, cancel, timeout)
     }
 
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
@@ -1271,6 +1337,7 @@ impl Stream for ChannelBackendStream {
 pub struct AgyBridge {
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
+    usage_probe: Arc<crate::agy_usage::UsageProbe>,
     agy_version: Mutex<Option<String>>,
     mcp_checked: Mutex<bool>,
     concurrency: Arc<Semaphore>,
@@ -1288,9 +1355,11 @@ impl AgyBridge {
 
     pub fn with_runner(config: AgyBridgeConfig, runner: Arc<dyn AgyCommandRunner>) -> Self {
         let permits = config.max_concurrent_turns.max(1);
+        let usage_probe=crate::agy_usage::UsageProbe::new(resolve_agy_bin(config.agy_bin.as_deref()), Arc::clone(&runner),config.usage_timeout,config.usage_cache_ttl);
         Self {
             config,
             runner,
+            usage_probe,
             agy_version: Mutex::new(None),
             mcp_checked: Mutex::new(false),
             concurrency: Arc::new(Semaphore::new(permits)),
@@ -1358,17 +1427,12 @@ impl AgyBridge {
 
     /// 查询 `agy --print=/usage --output-format json` 并解析双桶配额。
     pub fn query_usage(&self) -> BoxFuture<Result<AgyQuotaSnapshot, ProviderError>> {
-        let runner = Arc::clone(&self.runner);
-        let bin = resolve_agy_bin(self.config.agy_bin.as_deref());
-        Box::pin(async move {
-            let raw = tokio::task::spawn_blocking(move || runner.usage(&bin))
-                .await
-                .map_err(|e| ProviderError::Transport {
-                    message: format!("usage task panicked: {e}"),
-                    retryable: true,
-                })??;
-            parse_agy_usage_json(&raw)
-        })
+        self.usage_probe.query()
+    }
+
+    /// 只读缓存并触发单个后台刷新，不等待 CLI / Read cache and trigger one background refresh without awaiting CLI.
+    pub fn cached_usage(&self) -> crate::agy_usage::UsageSnapshot {
+        self.usage_probe.snapshot()
     }
 
     /// 模型容量不能从 usage 猜测 / Do not infer model capacity from token usage.
@@ -1521,6 +1585,7 @@ impl AgyBridge {
     /// 服务退出时关闭全部 AGY 回合与子进程：先取消，等待（有超时），再强杀残留进程树。
     /// Close every AGY turn and child process on service exit, bounded by `timeout`.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
+        self.usage_probe.shutdown().await;
         let ctrls: Vec<ActiveTurnControl> = {
             let turns = self.active_turns.lock().expect("active_turns");
             turns.values().cloned().collect()
@@ -1628,6 +1693,7 @@ impl AgyBridge {
         let concurrency = Arc::clone(&self.concurrency);
         let active_turns = Arc::clone(&self.active_turns);
         let live_pids = Arc::clone(&self.live_pids);
+        let usage_probe = Arc::clone(&self.usage_probe);
 
         let agy_version = self
             .record_version()
@@ -1916,13 +1982,7 @@ impl AgyBridge {
 
                     if let Some(rl_msg) = pending_rate_limit {
                         let bucket_id = bucket_for_model(&model_id);
-                        let bin_usage = bin.clone();
-                        let runner_usage = Arc::clone(&runner);
-                        let snap = tokio::task::spawn_blocking(move || runner_usage.usage(&bin_usage))
-                            .await
-                            .ok()
-                            .and_then(Result::ok)
-                            .and_then(|raw| parse_agy_usage_json(&raw).ok());
+                        let snap = usage_probe.query().await.ok();
 
                         let (exhausted, reset_time) = match &snap {
                             Some(s) => {

@@ -3245,6 +3245,8 @@ pub fn reconstruct_session_context_up_to(
             }
         }
         last_seq = last_seq.max(rec.seq);
+        // 桥接的 run.started 可为精简载荷；先消费单次提示，不依赖完整枚举解码 / Bridge run.started can be minimal; consume advice before typed decoding.
+        if rec.event_type=="run.started" {tower_state.handoff_advice_prompt=None;}
         let Ok(ev) = serde_json::from_value::<PersistentEvent>(json!({
             "type": rec.event_type,
             "data": rec.payload_json,
@@ -3359,6 +3361,12 @@ pub fn reconstruct_session_context_up_to(
                     pinned,
                 );
                 tower_state = engine.state().clone();
+            }
+            PersistentEvent::ContextHandoffAdvised {epoch_id,level,message,..} => {
+                if tower_state.epoch_id==epoch_id {
+                    tower_state.handoff_advice_level=tower_state.handoff_advice_level.max(if level=="urge" {2} else {1});
+                    tower_state.handoff_advice_prompt=Some(message);
+                }
             }
             PersistentEvent::ChapterSealed { card_ref, .. } => {
                 if let Some(bytes) = store.get_blob(&card_ref.blake3)? {

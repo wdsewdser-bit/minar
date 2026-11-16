@@ -159,6 +159,38 @@ impl Fixture {
         .unwrap()
     }
 }
+#[tokio::test]
+async fn handoff_advice_is_durable_once_per_level_and_prompts_next_request() {
+    use harness_types::TokenUsage;
+    let f=Fixture::new();let sid=f.create();
+    // 1 首次越过 Hint；2 同级不重复；3 Urge；4 下一请求有系统提示；5 重启不重复 / Hint, repeat, Urge, next-request prompt, restart dedupe.
+    for (i,tokens) in [90_000,90_000,130_000,130_000].into_iter().enumerate() {
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"checkpoint".into()},ModelEvent::Usage {usage:TokenUsage{input_tokens:tokens,..Default::default()}}]);
+        f.service.turn_send(&f.admin,command(&format!("advice-{i}"),json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
+        f.finalized(&sid).await;
+        tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<i+1 {tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
+        let advice=f.events(&sid,"context.handoff_advised");
+        assert_eq!(advice.len(),if i<2 {1}else{2});
+    }
+    let events=f.events(&sid,"context.handoff_advised");
+    assert_eq!(events[0]["level"],"hint");assert_eq!(events[1]["level"],"urge");
+    assert!(events[1]["current_usage_tokens"].as_u64().unwrap()>events[0]["current_usage_tokens"].as_u64().unwrap());
+    let requests=f.model.requests.lock().unwrap().clone();
+    assert!(requests[1].system_layers.iter().any(|s|s.contains("Context hint:")));
+    assert!(!requests[2].system_layers.iter().any(|s|s.contains("Context hint:")));
+    assert!(requests[3].system_layers.iter().any(|s|s.contains("Context urge:")));
+    let restart=f.restart();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"after restart".into()},ModelEvent::Usage{usage:TokenUsage{input_tokens:130_000,..Default::default()}}]);
+    restart.turn_send(&f.admin,command("advice-restart",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
+    f.finalized(&sid).await;
+    tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<5 {tokio::time::sleep(Duration::from_millis(5)).await;}}).await.unwrap();
+    assert_eq!(f.events(&sid,"context.handoff_advised").len(),2);
+    assert!(!f.model.requests.lock().unwrap().last().unwrap().system_layers.iter().any(|s|s.contains("Context urge:")));
+    // 会话事件 API 与重放使用相同持久事件，不依赖临时 notice / Same durable events feed session replay, not ephemeral notices.
+    let all=f.service.store.list_events(&sid,0,1000).unwrap();
+    assert_eq!(all.iter().filter(|e|e.event_type=="context.handoff_advised").count(),2);
+}
+
 fn command(id: &str, mut value: Value) -> Value {
     value["command"] = json!({"id": id, "created_at_ms": auth::now_ms()});
     value

@@ -39,6 +39,7 @@ export function compareDecimal(a: string, b: string): number {
 export function backendNotices(events: DurableEvent[]): string[] {
   return events.flatMap((event) => {
     const data = event.data ?? {};
+    if (event.type === "context.handoff_advised") return [String(data.message ?? `Context handoff: ${data.level}`)];
     if (event.type === "provider.warning") return [String(data.message ?? data.code ?? "Provider warning")];
     if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain")) {
       return [String(data.reason ?? "Backend request failed")];

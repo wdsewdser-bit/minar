@@ -120,6 +120,11 @@ impl ContextAssemblyConfig {
 pub struct TowerStateSnapshot {
     pub epoch_no: u64,
     pub epoch_id: EpochId,
+    /// 当前窗口已提示级别与下一请求提示 / Advised level and next-request hint for this window.
+    #[serde(default)]
+    pub handoff_advice_level: u8,
+    #[serde(default)]
+    pub handoff_advice_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub sealed_layer3_text: Option<String>,
     #[serde(default)]
@@ -143,6 +148,8 @@ pub struct TowerStateSnapshot {
 impl Default for TowerStateSnapshot {
     fn default() -> Self {
         Self {
+            handoff_advice_level: 0,
+            handoff_advice_prompt: None,
             epoch_no: 1,
             epoch_id: EpochId("epoch-1".to_string()),
             sealed_layer3_text: None,
@@ -208,6 +215,19 @@ impl TowerEngine {
             self.config.limits.thresholds.force = 0.75;
             self.local_data_bytes = local_data_bytes;
         }
+    }
+
+    /// 级别单调升级，不因用量抖动重复提示 / Monotonic level prevents repeated advice on usage jitter.
+    pub fn advise_handoff(&mut self, decision: &HandoffDecision) -> Option<harness_types::PersistentEvent> {
+        let (rank,level,message)=match decision.action {
+            harness_context::HandoffAction::Hint => (1,"hint","上下文已到提示线，可以在自然断点换窗。 / Context hint: consider handoff at a natural breakpoint."),
+            harness_context::HandoffAction::Urge => (2,"urge","上下文已到催促线，请收尾当前步骤、整理账本，并在下一个断点准备交接。 / Context urge: wrap up, update the ledger, and prepare handoff at the next breakpoint."),
+            _ => return None,
+        };
+        if self.state.handoff_advice_level>=rank {return None;}
+        self.state.handoff_advice_level=rank;
+        self.state.handoff_advice_prompt=Some(message.into());
+        Some(harness_types::PersistentEvent::ContextHandoffAdvised {epoch_id:self.state.epoch_id.clone(),level:level.into(),current_usage_tokens:decision.current_usage_tokens,effective_limit:decision.effective_limit,message:message.into()})
     }
 
     pub fn config(&self) -> &ContextAssemblyConfig {
@@ -448,6 +468,8 @@ impl TowerEngine {
         let new_epoch_id = EpochId(format!("epoch-{}", new_epoch_no));
         self.state.epoch_no = new_epoch_no;
         self.state.epoch_id = new_epoch_id.clone();
+        self.state.handoff_advice_level=0;
+        self.state.handoff_advice_prompt=None;
         self.state.sealed_layer3_text = if final_tower.rendered_text.is_empty() {
             None
         } else {

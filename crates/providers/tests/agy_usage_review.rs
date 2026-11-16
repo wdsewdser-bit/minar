@@ -1,0 +1,303 @@
+//! 按触发顺序验证探针生命周期 / Probe lifecycle regressions in trigger order.
+use harness_providers::agy_bridge::{
+    parse_agy_usage_json, run_usage_command, AgyBridge, AgyBridgeConfig, AgyCommandRunner,
+    SpawnedAgyTurn,
+};
+use harness_types::ProviderError;
+use std::{
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+struct Dir(PathBuf);
+impl Dir {
+    fn new() -> Self {
+        let p = std::env::temp_dir().join(format!(
+            "agy-usage-review-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&p).unwrap();
+        Self(p)
+    }
+}
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+struct Hanging {
+    script: PathBuf,
+    marker: PathBuf,
+    calls: AtomicUsize,
+}
+impl AgyCommandRunner for Hanging {
+    fn version(&self, _: &Path) -> Result<String, ProviderError> {
+        Ok("fake".into())
+    }
+    fn usage(&self, _: &Path) -> Result<String, ProviderError> {
+        unreachable!()
+    }
+    fn usage_controlled(
+        &self,
+        _: &Path,
+        cancel: &CancellationToken,
+        timeout: Duration,
+    ) -> Result<String, ProviderError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        run_usage_command(
+            || {
+                let mut c = std::process::Command::new("node");
+                c.arg(&self.script).arg(&self.marker);
+                c
+            },
+            cancel,
+            timeout,
+        )
+    }
+    fn mcp_add(&self, _: &Path, _: &str) -> Result<(), ProviderError> {
+        Ok(())
+    }
+    fn spawn_turn(
+        &self,
+        _: &Path,
+        _: &[String],
+        _: &Path,
+        _: &str,
+        _: &[(String, String)],
+    ) -> Result<SpawnedAgyTurn, ProviderError> {
+        unreachable!()
+    }
+}
+async fn started(marker: &Path) -> Vec<u32> {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if let Ok(s) = std::fs::read_to_string(marker) {
+                if let Ok(pids) = serde_json::from_str(&s) {
+                    return pids;
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap()
+}
+async fn assert_reaped(pids: &[u32]) {
+    // Job 计数和 PID 查询的退出通知可相差几个调度片；有界等待内核信号 / Job accounting and PID exit notification can differ by a scheduling slice.
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while pids.iter().any(|pid| harness_tools::is_process_alive(*pid)) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("usage child survived cleanup");
+    assert!(pids
+        .iter()
+        .all(|pid| !harness_tools::is_process_alive(*pid)));
+}
+
+async fn lifecycle(shutdown: bool) {
+    let dir = Dir::new();
+    let script = dir.0.join("fake-agy.mjs");
+    let marker = dir.0.join("pids.json");
+    // 父子均永不退出，模拟挂死 AGY 和它的子进程 / Both processes hang forever, simulating AGY and its child.
+    std::fs::write(&script,"import fs from 'node:fs'; import {spawn} from 'node:child_process'; const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([process.pid,c.pid]));setInterval(()=>{},1000);").unwrap();
+    let runner = Arc::new(Hanging {
+        script,
+        marker: marker.clone(),
+        calls: AtomicUsize::new(0),
+    });
+    let bridge = Arc::new(AgyBridge::with_runner(
+        AgyBridgeConfig {
+            usage_timeout: if shutdown {
+                Duration::from_secs(60)
+            } else {
+                Duration::from_secs(2)
+            },
+            ..Default::default()
+        },
+        runner.clone(),
+    ));
+    // 1 查询启动后台探针；2 并发网页/调用共享同一个探针 / Start probe, then concurrent callers share it.
+    assert!(bridge.cached_usage().refreshing);
+    let pids = started(&marker).await;
+    assert!(pids.iter().all(|p| harness_tools::is_process_alive(*p)));
+    for _ in 0..20 {
+        assert!(bridge.cached_usage().refreshing);
+    }
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    let waiting = {
+        let bridge = bridge.clone();
+        tokio::spawn(async move { bridge.query_usage().await })
+    };
+    waiting.abort();
+    let _ = waiting.await;
+    // 3 超时或 shutdown；4 完成返回前，父子已经终止且 Child 已 wait / Deadline or shutdown; all children reaped before completion.
+    if shutdown {
+        tokio::time::timeout(
+            Duration::from_secs(10),
+            bridge.shutdown(Duration::from_secs(1)),
+        )
+        .await
+        .unwrap();
+    }
+    let result = tokio::time::timeout(Duration::from_secs(10), bridge.query_usage())
+        .await
+        .unwrap();
+    assert!(result.is_err());
+    assert_reaped(&pids).await;
+    for _ in 0..20 {
+        assert!(!bridge.cached_usage().refreshing);
+    }
+    assert_eq!(runner.calls.load(Ordering::SeqCst), 1);
+    bridge.shutdown(Duration::from_secs(1)).await;
+}
+#[tokio::test]
+async fn hanging_usage_deadline_kills_and_reaps_tree_single_flight() {
+    lifecycle(false).await;
+}
+#[tokio::test]
+async fn hanging_usage_shutdown_kills_and_reaps_tree() {
+    lifecycle(true).await;
+}
+#[tokio::test]
+async fn orphaned_child_cannot_outlive_usage_completion() {
+    let dir = Dir::new();
+    let script = dir.0.join("fake-agy.mjs");
+    let marker = dir.0.join("child.json");
+    std::fs::write(&script,"import fs from 'node:fs';import {spawn} from 'node:child_process';const c=spawn(process.execPath,['-e','setInterval(()=>{},1000)'],{stdio:'inherit'});fs.writeFileSync(process.argv[2],JSON.stringify([c.pid]));process.exit(0);").unwrap();
+    let path = script.clone();
+    let output = marker.clone();
+    let worker = tokio::task::spawn_blocking(move || {
+        run_usage_command(
+            || {
+                let mut c = std::process::Command::new("node");
+                c.arg(&path).arg(&output);
+                c
+            },
+            &CancellationToken::new(),
+            Duration::from_secs(2),
+        )
+    });
+    let child = started(&marker).await;
+    let result = tokio::time::timeout(Duration::from_secs(10), worker)
+        .await
+        .unwrap()
+        .unwrap();
+    if let Ok(raw) = result {
+        assert!(parse_agy_usage_json(&raw).is_err());
+    }
+    assert_reaped(&child).await;
+}
+
+#[tokio::test]
+async fn cache_returns_immediately_preserves_snapshot_and_cools_down_failures() {
+    struct Sequence(AtomicUsize);
+    impl AgyCommandRunner for Sequence {
+        fn version(&self, _: &Path) -> Result<String, ProviderError> {
+            Ok("fake".into())
+        }
+        fn usage(&self, _: &Path) -> Result<String, ProviderError> {
+            let n = self.0.fetch_add(1, Ordering::SeqCst);
+            if n > 0 {
+                return Err(ProviderError::Cancelled);
+            }
+            Ok(serde_json::json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0.75}]}]}}}).to_string())
+        }
+        fn mcp_add(&self, _: &Path, _: &str) -> Result<(), ProviderError> {
+            Ok(())
+        }
+        fn spawn_turn(
+            &self,
+            _: &Path,
+            _: &[String],
+            _: &Path,
+            _: &str,
+            _: &[(String, String)],
+        ) -> Result<SpawnedAgyTurn, ProviderError> {
+            unreachable!()
+        }
+    }
+    let runner = Arc::new(Sequence(AtomicUsize::new(0)));
+    let bridge = AgyBridge::with_runner(
+        AgyBridgeConfig {
+            usage_cache_ttl: Duration::from_millis(100),
+            ..Default::default()
+        },
+        runner.clone(),
+    );
+    // 1 未查询为空且立即返回；2 完成后缓存真实值 / Empty immediate snapshot, then successful cache.
+    let first = bridge.cached_usage();
+    assert!(first.stale);
+    bridge.query_usage().await.unwrap();
+    let good = bridge.cached_usage();
+    assert!(!good.stale);
+    assert!(!good.refreshing);
+    assert!(good.observed_at_ms.is_some());
+    assert_eq!(
+        good.snapshot
+            .as_ref()
+            .unwrap()
+            .gemini
+            .five_hour
+            .as_ref()
+            .unwrap()
+            .remaining_fraction,
+        0.75
+    );
+    for _ in 0..20 {
+        bridge.cached_usage();
+    }
+    assert_eq!(runner.0.load(Ordering::SeqCst), 1);
+    // 3 过期触发刷新失败；4 保留旧值并标 stale，不连续拉起失败探针 / Expired refresh fails; preserve old value, mark stale and cool down.
+    tokio::time::sleep(Duration::from_millis(120)).await;
+    assert!(bridge.query_usage().await.is_err());
+    let stale = bridge.cached_usage();
+    assert!(stale.stale);
+    assert!(!stale.refreshing);
+    assert_eq!(stale.observed_at_ms, good.observed_at_ms);
+    assert_eq!(stale.snapshot, good.snapshot);
+    for _ in 0..20 {
+        bridge.cached_usage();
+    }
+    assert_eq!(runner.0.load(Ordering::SeqCst), 2);
+    bridge.shutdown(Duration::from_secs(1)).await;
+}
+
+#[test]
+fn invalid_remaining_fraction_is_unknown_not_exhausted() {
+    use serde_json::{json, Value};
+    // 1 结构有效；2 某个桶字段漂移；3 另一个桶仍可读 / Valid envelope, one malformed bucket, other bucket remains readable.
+    for invalid in [
+        None,
+        Some(Value::Null),
+        Some(json!("0.5")),
+        Some(json!(false)),
+        Some(json!(-0.1)),
+        Some(json!(1.1)),
+    ] {
+        let mut b = json!({"id":"gemini-5h","name":"Five Hour","window":"5h"});
+        if let Some(v) = invalid {
+            b["remaining_fraction"] = v;
+        }
+        let raw = json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[b,{"id":"gemini-weekly","window":"weekly","remaining_fraction":0.5}]},{"name":"Argon Models","buckets":[{"id":"argon-weekly","window":"weekly","remaining_fraction":0.5}]}]}}});
+        let snapshot = parse_agy_usage_json(&raw.to_string()).unwrap();
+        assert!(snapshot.gemini.five_hour.is_none());
+        assert!(snapshot.gemini.weekly.is_none());
+        assert!(!snapshot.gemini.is_exhausted());
+        assert_eq!(snapshot.argon.weekly.unwrap().remaining_fraction, 0.5);
+    }
+    let zero = json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":0}]}]}}});
+    assert!(parse_agy_usage_json(&zero.to_string())
+        .unwrap()
+        .gemini
+        .is_exhausted());
+}

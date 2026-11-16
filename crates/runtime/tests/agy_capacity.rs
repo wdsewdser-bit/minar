@@ -22,6 +22,24 @@ fn agy_handoff_uses_model_capacity_and_leaves_headroom() {
     assert_eq!(engine.config().model_window,200_000);
 }
 
+#[test]
+fn handoff_advice_jitter_disable_and_new_epoch_reset() {
+    let mut engine=TowerEngine::new(ContextAssemblyConfig::default());
+    let caps=RequestCapabilities::agy_cli();let mut features=HarnessFeatures::default();
+    engine.update_model_context(Some(256_000),0);
+    for (tokens,expected) in [(110_000,Some("hint")),(110_000,None),(1,None),(110_000,None),(145_000,Some("urge")),(145_000,None)] {
+        let decision=engine.evaluate_handoff(tokens,&features,&caps,None);
+        let event=engine.advise_handoff(&decision);
+        if let Some(level)=expected {assert!(matches!(event,Some(harness_types::PersistentEvent::ContextHandoffAdvised{level:l,..}) if l==level));}
+        else {assert!(event.is_none());}
+    }
+    engine.execute_handoff(&features,&[],harness_context::HandoffReason::ForceThreshold);
+    assert_eq!(engine.state().handoff_advice_level,0);assert!(engine.state().handoff_advice_prompt.is_none());
+    let hint=engine.evaluate_handoff(110_000,&features,&caps,None);assert!(engine.advise_handoff(&hint).is_some());
+    features.enable_skeletal_handoff=false;
+    let disabled=engine.evaluate_handoff(145_000,&features,&caps,None);assert!(engine.advise_handoff(&disabled).is_none());
+}
+
 #[tokio::test]
 async fn actor_refreshes_context_from_the_routed_model() {
     use std::sync::Arc;

@@ -385,6 +385,15 @@ pub enum PersistentEvent {
         reason: String,
         auto_reverted: bool,
     },
+    /// 每个窗口每级只发一次的交接建议 / Once-per-level, per-window handoff advice.
+    #[serde(rename = "context.handoff_advised")]
+    ContextHandoffAdvised {
+        epoch_id: EpochId,
+        level: String,
+        current_usage_tokens: u64,
+        effective_limit: u64,
+        message: String,
+    },
     #[serde(rename = "context.activated")]
     ContextActivated {
         epoch_id: EpochId,
