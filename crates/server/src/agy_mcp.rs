@@ -257,7 +257,12 @@ async fn handle_mcp_tool(
     }
 
     let seq = inner.call_seq.fetch_add(1, Ordering::Relaxed);
-    let call_id = CallId::new(req.call_id.unwrap_or_else(|| format!("mcp_{seq}")));
+    // JSON-RPC ids (often "2") are local to each short-lived MCP process, not persistent call identities.
+    let nonce = match auth::random_secret() {
+        Ok(nonce) => nonce,
+        Err(_) => return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({"ok":false,"is_error":true,"output":"Could not allocate unique tool call identity"}))),
+    };
+    let call_id = CallId::new(format!("mcp_{nonce}_{}", req.call_id.unwrap_or_else(|| seq.to_string())));
     let args = if req.arguments.is_null() {
         json!({})
     } else {
@@ -347,5 +352,9 @@ mod tests {
         let body: Value = serde_json::from_str(body2.trim()).unwrap();
         assert_eq!(body["ok"], true);
         assert!(body["output"].as_str().unwrap().contains("Cargo.toml"));
+        let (_, a)=raw_post(addr,&tok,r#"{"tool":"read","call_id":"2","arguments":{"path":"a"}}"#).await;
+        let (_, b)=raw_post(addr,&tok,r#"{"tool":"read","call_id":"2","arguments":{"path":"b"}}"#).await;
+        let parse=|s:&str| {let v:Value=serde_json::from_str(s.trim()).unwrap();serde_json::from_str::<Value>(v["output"].as_str().unwrap()).unwrap()["call_id"].clone()};
+        assert_ne!(parse(&a),parse(&b),"MCP-local request ids must not merge persistent cards across turns");
     }
 }
