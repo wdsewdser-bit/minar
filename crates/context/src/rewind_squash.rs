@@ -543,11 +543,11 @@ fn format_system_squash_summary(
         .filter(|r| !r.is_empty())
         .collect();
     let rationale_text = if norm_rationales.is_empty() {
-        "无额外思考结晶".to_string()
+        "无额外操作说明".to_string()
     } else {
         norm_rationales.join("；")
     };
-    lines.push(format!("- 思考结晶 (Rationale): {}", rationale_text));
+    lines.push(format!("- 操作说明 (Rationale): {}", rationale_text));
 
     let preflight_tag = if preflight_skipped_timeout {
         "preflight_status = skipped (不支持、未配置或超时；未完成校验)"

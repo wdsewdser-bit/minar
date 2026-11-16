@@ -118,6 +118,8 @@ impl ContextAssemblyConfig {
 /// 抽骨记忆塔与纪元运行时快照 / Runtime snapshot of the 15k skeletal tower and active epoch.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TowerStateSnapshot {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub legacy_prompt_prefix: Option<(u64, Vec<String>, serde_json::Value)>,
     pub epoch_no: u64,
     pub epoch_id: EpochId,
     /// 当前窗口已提示级别与下一请求提示 / Advised level and next-request hint for this window.
@@ -148,6 +150,7 @@ pub struct TowerStateSnapshot {
 impl Default for TowerStateSnapshot {
     fn default() -> Self {
         Self {
+            legacy_prompt_prefix: None,
             handoff_advice_level: 0,
             handoff_advice_prompt: None,
             epoch_no: 1,
@@ -252,6 +255,18 @@ impl TowerEngine {
         TowerBudget::for_effective_limit(effective_limit)
     }
 
+    /// Upgrade compatibility: old epochs reuse their actual persisted prefix, never reconstructed literals.
+    pub fn retain_legacy_prompt_from_canonical(&mut self,bytes:&[u8]) {
+        if self.state.legacy_prompt_prefix.is_some(){return;}
+        let Ok(value)=serde_json::from_slice::<serde_json::Value>(bytes) else{return;};
+        if value["epoch_no"].as_u64()!=Some(self.state.epoch_no){return;}
+        let Ok(layers)=serde_json::from_value::<Vec<String>>(value["system_layers"].clone()) else{return;};
+        // Only freeze upgraded prefixes containing the prior contract. Fresh epochs use current text.
+        if layers.iter().any(|s|s.contains("已排除死胡同")||s.contains("decision|progress|constraint|reasoning")) {
+            self.state.legacy_prompt_prefix=Some((self.state.epoch_no,layers,value["tools_schema"].clone()));
+        }
+    }
+
     /// 在请求组装时按 15k 预算锁定 Layer 3 并生成四层三明治（同 epoch 内前缀字节严格一致）。
     /// Assemble 4-layer sandwich request with epoch-locked 15k Layer 3 and byte-stable prefix.
     pub fn assemble_request(
@@ -308,7 +323,11 @@ impl TowerEngine {
             image_ttl_turns: self.config.image_ttl_turns,
         };
 
-        let assembled = assemble_sandwich(&input);
+        let mut assembled = assemble_sandwich(&input);
+        if let Some((epoch,layers,schema))=&self.state.legacy_prompt_prefix {
+            if *epoch==self.state.epoch_no {harness_context::sandwich::retain_epoch_prefix(&mut assembled,layers.clone(),schema.clone());}
+            else {self.state.legacy_prompt_prefix=None;}
+        }
         self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
         self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
         assembled

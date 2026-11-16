@@ -298,7 +298,7 @@ impl ContextLimits {
 fn effort_tool_schema() -> Value {
     json!({
         "name": "effort",
-        "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+        "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
         "parameters": {
             "type": "object",
             "properties": {
@@ -335,7 +335,7 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
         let params = &mut tool["parameters"];
         params["properties"]["rationale"] = json!({
             "type": "string",
-            "description": "Explain the purpose and necessity. When rationale is enabled, at least 15 non-whitespace characters are required. If rejected before execution, repair only the rationale once; never replay an executed command."
+            "description": "Operation note: why execute this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled. If rejected before execution, repair only this field once; never replay an executed command."
         });
         if features.enable_rationale {
             params["properties"]["rationale"]["minLength"] = json!(15);
@@ -365,7 +365,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                             },
                             "rationale": {
                                 "type": "string",
-                                "description": "50-150 char reasoning summary (core judgment, ruled-out dead ends, next step). Required when enable_rationale is true."
+                                "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."
                             },
                             "squash_transaction": {
                                 "type": "boolean",

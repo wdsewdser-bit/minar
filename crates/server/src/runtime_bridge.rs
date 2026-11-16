@@ -721,7 +721,7 @@ impl RuntimeBackend for ProviderRegistry {
                     claude.close_session(&session_id);
                     reset=true;
                     let public_context=request.messages.iter().map(|m|format!("{:?}: {}",m.role,message_text(m))).collect::<Vec<_>>().join("\n");
-                    request.system_layers.push(format!("Accepted public conversation (model switch; no prior reasoning/signatures):\n{public_context}"));
+                    request.system_layers.push(format!("Accepted public conversation for the selected model:\n{public_context}"));
                     append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":"切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only"}),None,auth::now_ms());
                 }
                 if let Some(store)=&resume_store {

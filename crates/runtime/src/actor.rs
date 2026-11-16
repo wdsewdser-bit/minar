@@ -1904,6 +1904,11 @@ where
 
         let (system_layers, mut req_messages, tools_schema) =
             if let Some(engine) = self.tower_engine.as_mut() {
+                if engine.state().legacy_prompt_prefix.is_none() {
+                    if let (Some(store),Some(hash))=(&self.store,&engine.state().last_canonical_blake3) {
+                        if let Ok(Some(bytes))=store.get_blob(hash){engine.retain_legacy_prompt_from_canonical(&bytes);}
+                    }
+                }
                 let mut combined_window = self.window_messages.clone();
                 combined_window.extend(turn.messages.clone());
                 let assembled = engine.assemble_request(
@@ -2936,6 +2941,7 @@ where
             .as_ref()
             .map(|e| e.state().clone())
             .unwrap_or_else(|| TowerStateSnapshot {
+                legacy_prompt_prefix: None,
                 handoff_advice_level: 0,
                 handoff_advice_prompt: None,
                 epoch_no: 1,

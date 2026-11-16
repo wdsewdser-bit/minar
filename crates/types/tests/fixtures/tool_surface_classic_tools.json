@@ -117,7 +117,7 @@
     },
     {
       "name": "effort",
-      "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+      "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
       "parameters": {
         "type": "object",
         "properties": {

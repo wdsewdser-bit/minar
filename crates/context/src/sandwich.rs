@@ -141,6 +141,15 @@ struct CanonicalPrefix<'a> {
     tools_schema: &'a Value,
 }
 
+/// Preserve a previously sent prefix verbatim while rebuilding only the active tail.
+pub fn retain_epoch_prefix(assembled:&mut AssembledContext,system_layers:Vec<String>,tools_schema:Value) {
+    assembled.system_layers=system_layers;assembled.tools_schema=tools_schema;
+    assembled.canonical_bytes=serde_json::to_vec(&CanonicalEnvelope{epoch_no:assembled.epoch_no,system_layers:&assembled.system_layers,tools_schema:&assembled.tools_schema,messages:&assembled.messages}).expect("canonical envelope");
+    assembled.canonical_blob=BlobRef::from_bytes(&assembled.canonical_bytes,"application/json");
+    let prefix=serde_json::to_vec(&CanonicalPrefix{epoch_no:assembled.epoch_no,system_layers:&assembled.system_layers,tools_schema:&assembled.tools_schema}).expect("canonical prefix");
+    assembled.prefix_blob=BlobRef::from_bytes(&prefix,"application/json");
+}
+
 /// 四层三明治确定性拼装纯函数（SPEC 4.1 & DESIGN 5.3）。
 /// Pure deterministic 4-layer sandwich assembly function (SPEC 4.1 & DESIGN 5.3).
 pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
@@ -269,12 +278,12 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     // 按 HarnessFeatures 开关注入或裁剪 <note> 与 rationale 规范 / Conditional specs per feature flags.
     if input.features.enable_inline_notes {
         sections.push(
-            "[INLINE_NOTES_SPEC] 可在非代码正文末尾附带 <note kind=\"decision|progress|constraint|reasoning\" task=\"...\" status=\"todo|active|done|blocked\" evidence=\"<seq>\">...</note> 记录阶段结论与证据序号。".to_string()
+            "[INLINE_NOTES_SPEC] 可在非代码正文末尾附带 <note kind=\"decision|progress|constraint\" task=\"...\" status=\"todo|active|done|blocked\" evidence=\"<seq>\">...</note> 记录阶段结论与证据序号。".to_string()
         );
     }
     if input.features.enable_rationale {
         sections.push(
-            "[RATIONALE_SPEC] 调用 run_code 时必填 rationale（>=15 有效字符，50~150 字为佳）：说明核心判断、已排除死胡同与下一步计划。".to_string()
+            "[RATIONALE_SPEC] 调用 run_code 时必填 rationale（至少15个非空白字符）：操作说明，写清为什么执行这一步、已排除的方案和预期结果；参数被拒绝且工具尚未执行时只允许补充一次，不要重放已执行命令。".to_string()
         );
     }
 

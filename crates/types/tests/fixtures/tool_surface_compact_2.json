@@ -13,7 +13,7 @@
           },
           "rationale": {
             "type": "string",
-            "description": "50-150 char reasoning summary (core judgment, ruled-out dead ends, next step). Required when enable_rationale is true."
+            "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."
           },
           "squash_transaction": {
             "type": "boolean",
@@ -26,7 +26,7 @@
     },
     {
       "name": "effort",
-      "description": "Adjust model tier, explicit model alias, or thinking intensity for the next request, current turn, or pinned baseline.",
+      "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
       "parameters": {
         "type": "object",
         "properties": {
