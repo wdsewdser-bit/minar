@@ -667,7 +667,7 @@ impl RuntimeBackend for ProviderRegistry {
                     .messages
                     .iter()
                     .rev()
-                    .find(|m| m.role == Role::User)
+                    .find(|m| m.role == Role::User || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:")))
                     .map(|m| {
                         m.blocks
                             .iter()
@@ -782,7 +782,7 @@ impl RuntimeBackend for ProviderRegistry {
                     .messages
                     .iter()
                     .rev()
-                    .find(|m| m.role == Role::User)
+                    .find(|m| m.role == Role::User || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:")))
                     .map(|m| {
                         m.blocks
                             .iter()

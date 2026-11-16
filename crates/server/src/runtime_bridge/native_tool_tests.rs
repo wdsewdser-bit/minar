@@ -14,6 +14,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});if(r.op!=='send_turn')return;
  const env=Object.values(p.mcp_servers)[0].env;
  globalThis.round=(globalThis.round??0)+1;
+ if(globalThis.round>1&&!p.prompt.startsWith('[ANTI-SLUMP:'))throw Error('native follow-up must receive the escalation, not replay original user request');
  for(let n=0;n<(globalThis.round===1?2:0);n++) {
  const res=await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},body:JSON.stringify({call_id:'native-'+n,tool:'bash',arguments:{cmd:'exit 3',rationale:'Run explicitly requested failure probe'}})});
  if(!(await res.json()).output.includes('3'))throw Error('failure did not execute');
