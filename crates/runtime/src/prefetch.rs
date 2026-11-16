@@ -59,6 +59,7 @@ pub struct SliceCoordinate {
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrefetchDecision {
+    Skipped { reason: String },
     Pass,
     Prefetch { slices: Vec<SliceCoordinate> },
 }
@@ -214,6 +215,7 @@ impl SmartSlicePrefetcher {
             };
             let mut diagnostics = vec![];
             let coords = match decision {
+                Ok(PrefetchDecision::Skipped { reason }) => return Err(reason),
                 Ok(PrefetchDecision::Pass) => vec![],
                 Ok(PrefetchDecision::Prefetch { slices }) => self
                     .model

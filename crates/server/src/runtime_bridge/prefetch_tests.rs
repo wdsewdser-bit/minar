@@ -1,6 +1,17 @@
 use super::*;
 use super::w11_review_tests::Fixture;
 
+#[tokio::test]
+async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
+ let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+ let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned()};
+ for query in ["hello","谢谢，晚安","Run python tests and report results","Create hello.py containing print(1)"] {
+  let result=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"existing notes".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["previous".into()],user_text:query.into()}).await.unwrap();
+  assert!(matches!(result,PrefetchDecision::Skipped{reason} if reason.starts_with("rule:")));
+ }
+ // No bridge is configured: a successful Skipped result proves the request did not reach CLI transport.
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
     let f=Fixture::new();let sid=f.create();

@@ -953,6 +953,17 @@ impl Drop for PrefetchBridgeGuard {
     }
 }
 
+fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static str> {
+    if prompt.hot_files.is_empty() { return Some("rule:no_source_workset (first turn or no tracked source files)"); }
+    let query=prompt.user_text.to_lowercase();
+    let needs_read=["read","inspect","locate","debug","why","bug","review","explain","where","源码","读取","定位","分析","为什么","排查","修复","哪","检查","错"].iter().any(|word|query.contains(word));
+    let execution_only=["run ","execute ","use bash","运行","执行","write ","create ","写入","创建"].iter().any(|word|query.trim_start().starts_with(word));
+    if execution_only && !needs_read { return Some("rule:execution_or_write_only; source lookup not requested"); }
+    let source_hint=needs_read || ["code","file","function","代码","文件","函数","仓库",".rs",".js",".ts",".py",".json",".toml",".md"].iter().any(|word|query.contains(word)) || prompt.hot_files.iter().any(|file|query.contains(&file.path.to_lowercase()));
+    if !source_hint { return Some("rule:non_source_request; no source/file intent"); }
+    None
+}
+
 impl PrefetchModel for ProviderPrefetchModel {
     fn decision_budget(&self, target: &harness_runtime::ResolvedModelTarget) -> Duration {
         if self.registry.get_provider(target.provider_id.as_str()).is_some_and(|p| p.provider.is_some()) {
@@ -967,8 +978,8 @@ impl PrefetchModel for ProviderPrefetchModel {
         let session_id = format!("{}-prefetch-{}", self.session_id, auth::random_secret().expect("classifier session entropy"));
         let workspace_root = self.workspace_root.clone();
         Box::pin(async move {
-            if prompt.hot_files.is_empty() && prompt.ledger_and_notes.trim().is_empty() {
-                return Ok(PrefetchDecision::Pass);
+            if let Some(reason) = prefetch_skip_reason(&prompt) {
+                return Ok(PrefetchDecision::Skipped { reason: reason.into() });
             }
             let entry = registry.get_provider(prompt.target.provider_id.as_str())
                 .ok_or_else(|| format!("low provider {} is not registered", prompt.target.provider_id))?;
