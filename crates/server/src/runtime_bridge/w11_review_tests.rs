@@ -1972,3 +1972,19 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
  let thinking:i64=f.service.store.read_with(|c|Ok(c.query_row("SELECT MAX(raw_thinking_tokens) FROM message WHERE session_id=?1 AND role='assistant'",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(thinking,1);
  bridge.shutdown(Duration::from_secs(1)).await;
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
+ let f=Fixture::new();let mock=Arc::new(AgyMock::new());install_agy(&f.service.registry,mock.clone());
+ let sid=f.create();
+ f.service.registry.configure_catalog(f._dir.path().join("config.json"),vec![harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"anthropic".into(),base_url:"http://127.0.0.1:1".into(),api_key_env:"PATH".into(),models:vec!["one".into()]}]);
+ f.service.registry.set_test_availability("test",false);f.service.registry.set_test_availability("agy",true);
+ f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
+ f.service.store.write_with(|tx,_|{tx.execute("UPDATE tier_binding SET fallback_provider_id='agy',fallback_model_id='gemini-4-hydrogen-low',fallback_thinking='low'",[])?;Ok(())}).unwrap();
+ mock.push(vec![agy_init_line("cache-agy"),agy_result_line("cache-agy","fallback answer")],Duration::ZERO);
+ f.service.turn_send(&f.admin,command("cache-fallback",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"answer"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").is_empty(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+ assert_eq!(f.events(&sid,"run.finished")[0]["status"],"succeeded","{:?}",f.events(&sid,"run.finished"));
+ let raw:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("cache_activity:{sid}")],|r|r.get(0))?)).unwrap();let record:Value=serde_json::from_str(&raw).unwrap();assert_eq!(record["provider_id"],"agy");assert_eq!(record["expires_at_ms"].as_i64().unwrap()-record["at_ms"].as_i64().unwrap(),300_000);
+ let ttl=f.service.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].as_i64().unwrap();assert!(ttl>290_000&&ttl<=300_000,"{ttl}");let restored=f.restart();assert_eq!(restored.usage_get(json!({"session_id":sid})).unwrap()["cache_backend"],"agy");
+}

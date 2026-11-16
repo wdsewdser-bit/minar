@@ -596,6 +596,8 @@ impl RuntimeBackend for ProviderRegistry {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
+            let cache_ttl_secs=entry.provider.as_ref().map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300});
+            let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs});
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
             if let Some(reason)=fallback_reason {append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id),json!({"code":"PROVIDER_FALLBACK","message":reason}),None,auth::now_ms());}
@@ -749,7 +751,7 @@ impl RuntimeBackend for ProviderRegistry {
                     step_id,
                     live_state,
                 });
-                return Ok(wrapped);
+                return Ok(with_request_backend(wrapped,cache_identity));
             }
             if entry.kind == "agy" {
                 request.model_id=harness_providers::catalog::agy_model(&request.model_id,request.thinking);
@@ -858,7 +860,7 @@ impl RuntimeBackend for ProviderRegistry {
                     step_id,
                     live_state,
                 });
-                return Ok(wrapped);
+                return Ok(with_request_backend(wrapped,cache_identity));
             }
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("API key missing for provider {}", entry.id),
@@ -890,12 +892,17 @@ impl RuntimeBackend for ProviderRegistry {
                 step_id,
                 live_state,
             });
-            Ok(wrapped)
+            Ok(with_request_backend(wrapped,cache_identity))
         })
     }
 }
 
 /// 真实预取决策模型适配器：调用 low 档位 RequestProvider 并解析 JSON 切片决策。
+fn with_request_backend(stream:ModelStream,identity:Value)->ModelStream {
+    let item=harness_types::NativeItem{backend:identity["kind"].as_str().unwrap_or("").into(),kind:"request_backend".into(),payload:identity};
+    Box::pin(futures_util::stream::once(async move {Ok(ModelEvent::NativeItemCaptured{item})}).chain(stream))
+}
+
 /// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
 struct ProviderPrefetchModel {
     registry: Arc<ProviderRegistry>,
@@ -4098,10 +4105,9 @@ impl RuntimeService {
         result["cache_ttl_remaining_ms"]=Value::Null;
         if let Some(sid)=params["session_id"].as_str() {
             let context=harness_runtime::reconstruct_session_context_from_events(&self.store,&SessionId::new(sid)).map_err(runtime_rpc_error)?;
-            let provider:String=self.store.read_with(|c|Ok(c.query_row("SELECT backend_id FROM session WHERE id=?1",[sid],|r|r.get(0))?))?;
-            let ttl=self.registry.get_provider(&provider).map(|entry|entry.provider.map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300})).unwrap_or(300);
-            if let Some(at)=context.last_cache_activity_ms {
-                result["cache_ttl_remaining_ms"]=json!((at.saturating_add((ttl*1000) as i64)-auth::now_ms()).max(0));
+            let record:Option<String>=self.store.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("cache_activity:{sid}")])?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})})?;
+            if let Some(record)=record.and_then(|r|serde_json::from_str::<Value>(&r).ok()).filter(|r|r["at_ms"].as_i64()==context.last_cache_activity_ms && context.last_cache_activity_ms.is_some()) {
+                if let Some(expires)=record["expires_at_ms"].as_i64() {result["cache_ttl_remaining_ms"]=json!((expires-auth::now_ms()).max(0));result["cache_backend"]=record["provider_id"].clone();}
             }
         }
         Ok(result)

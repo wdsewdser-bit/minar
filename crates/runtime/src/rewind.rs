@@ -2818,6 +2818,11 @@ pub fn persist_turn_commit(
             drop(s_rows);
             drop(s_stmt);
 
+            if let (Some(at),Some(identity))=(last_cache_activity_ms,messages.iter().rev().flat_map(|m|m.native_items.iter().rev()).find(|i|i.kind=="request_backend")) {
+                let ttl=identity.payload["ttl_secs"].as_u64().unwrap_or(0).saturating_mul(1000).min(i64::MAX as u64) as i64;
+                let record=json!({"provider_id":identity.payload["provider_id"],"kind":identity.payload["kind"],"at_ms":at,"expires_at_ms":at.saturating_add(ttl)});
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("cache_activity:{}",sid.as_str()),record.to_string()))?;
+            }
             let mut events_out = Vec::new();
             let mut max_gseq: u64 = tx.query_row(
                 "SELECT COALESCE(MAX(gseq), 0) FROM event",
