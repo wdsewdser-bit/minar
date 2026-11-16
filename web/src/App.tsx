@@ -7,6 +7,7 @@ import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { Markdown } from "./Markdown.tsx";
+import { ToolActivity } from "./ToolActivity.tsx";
 import { followTimeline } from "./followScroll.ts";
 import {buildWarning,webCommit} from "./buildVersion.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
@@ -879,6 +880,7 @@ export function App() {
                   </div>
                 }
               >
+                <ToolActivity events={activeSession()?.events ?? []}/>
                 <For each={activeSession()?.messages ?? []}>
                   {(msg) => (
                     <article class={`msg-card role-${msg.role} ${msg.status === "failed" || msg.status === "uncertain" ? "turn-failed" : ""}`}>
