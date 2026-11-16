@@ -18,7 +18,9 @@ use std::{
 
 use futures_util::{Stream, StreamExt};
 use harness_context::{extract_notes_with_seqs, validate_rationale};
-use harness_providers::{AgyBridge, AgyMcpSessionEnv, BackendStream, RequestProvider};
+use harness_providers::{
+    AgyBridge, AgyMcpSessionEnv, BackendStream, ClaudeBridge, ClaudeMcpSessionEnv, RequestProvider,
+};
 use harness_runtime::{
     actor::{
         BoxFuture, ModelStream, RuntimeBackend, SessionActorConfig, SessionActorHandle,
@@ -208,6 +210,7 @@ pub struct ProviderRegistry {
     dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
+    claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
 }
 
@@ -218,6 +221,7 @@ impl ProviderRegistry {
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
             agy_bridge: Mutex::new(None),
+            claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
         }
     }
@@ -228,6 +232,14 @@ impl ProviderRegistry {
 
     pub fn agy_bridge(&self) -> Option<Arc<AgyBridge>> {
         self.agy_bridge.lock().expect("agy_bridge").clone()
+    }
+
+    pub fn set_claude_bridge(&self, bridge: Arc<ClaudeBridge>) {
+        *self.claude_bridge.lock().expect("claude_bridge") = Some(bridge);
+    }
+
+    pub fn claude_bridge(&self) -> Option<Arc<ClaudeBridge>> {
+        self.claude_bridge.lock().expect("claude_bridge").clone()
     }
 
     pub fn agy_mcp(&self) -> Arc<crate::agy_mcp::AgyMcpServer> {
@@ -258,6 +270,10 @@ impl ProviderRegistry {
         for entry in map.values() {
             let caps = if let Some(p) = entry.provider.as_ref() {
                 p.capabilities()
+            } else if entry.kind == "claude-bridge" || entry.kind == "claude" {
+                self.claude_bridge()
+                    .map(|cb| cb.capabilities())
+                    .unwrap_or_else(RequestCapabilities::claude_subscription)
             } else if entry.kind == "agy" {
                 RequestCapabilities::agy_cli()
             } else {
@@ -293,9 +309,21 @@ impl ProviderRegistry {
 impl RuntimeBackend for ProviderRegistry {
     fn capabilities(&self) -> RequestCapabilities {
         let map = self.providers.lock().expect("providers");
-        map.values()
-            .find_map(|e| e.provider.as_ref().map(|p| p.capabilities()))
-            .unwrap_or_default()
+        if let Some(caps) = map.values().find_map(|e| e.provider.as_ref().map(|p| p.capabilities())) {
+            return caps;
+        }
+        for e in map.values() {
+            if e.kind == "claude-bridge" || e.kind == "claude" {
+                return self
+                    .claude_bridge()
+                    .map(|cb| cb.capabilities())
+                    .unwrap_or_else(RequestCapabilities::claude_subscription);
+            }
+            if e.kind == "agy" {
+                return RequestCapabilities::agy_cli();
+            }
+        }
+        RequestCapabilities::default()
     }
 
     fn run_step(
@@ -307,6 +335,7 @@ impl RuntimeBackend for ProviderRegistry {
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
         let agy_bridge = self.agy_bridge();
+        let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
 
         Box::pin(async move {
@@ -356,6 +385,66 @@ impl RuntimeBackend for ProviderRegistry {
                     None,
                     auth::now_ms(),
                 );
+            }
+            if entry.kind == "claude-bridge" || entry.kind == "claude" {
+                let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
+                    capability: "claude_bridge".to_owned(),
+                })?;
+                let (endpoint, token, ws_root) = agy_mcp
+                    .session_env(&session_id)
+                    .map_err(|message| ProviderError::Protocol { message })?;
+                let agy_mcp_cb = Arc::clone(&agy_mcp);
+                let sid_cb = session_id.clone();
+                let mcp_env = ClaudeMcpSessionEnv {
+                    endpoint,
+                    token,
+                    on_turn_tool_cancel: Some(Arc::new(move |tc| {
+                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                    })),
+                };
+                let user_prompt = request
+                    .messages
+                    .iter()
+                    .rev()
+                    .find(|m| m.role == Role::User)
+                    .map(|m| {
+                        m.blocks
+                            .iter()
+                            .filter_map(|b| match b {
+                                Block::Text { text } => Some(text.as_str()),
+                                _ => None,
+                            })
+                            .collect::<Vec<_>>()
+                            .join("\n")
+                    })
+                    .unwrap_or_default();
+                let stream = claude
+                    .run_turn(
+                        &session_id,
+                        &run_id_ev,
+                        &request.model_id,
+                        ws_root.to_string_lossy().into_owned(),
+                        request.system_layers,
+                        &user_prompt,
+                        Some(mcp_env),
+                        request.thinking,
+                        cancel,
+                    )
+                    .await?;
+                let inner: ModelStream = Box::pin(AgyModelStreamAdapter {
+                    inner: stream,
+                    dispatcher: dispatcher.clone(),
+                    session_id: session_id.clone(),
+                    run_id: run_id_ev,
+                });
+                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
+                    inner,
+                    dispatcher,
+                    session_id,
+                    step_id,
+                    live_state,
+                });
+                return Ok(wrapped);
             }
             if entry.kind == "agy" {
                 let agy = agy_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -2848,6 +2937,9 @@ impl RuntimeService {
             if let Some(agy) = self.registry.agy_bridge() {
                 agy.close_session(&session_id);
             }
+            if let Some(claude) = self.registry.claude_bridge() {
+                claude.close_session(&session_id);
+            }
         }
 
         Ok(out)
@@ -2981,6 +3073,11 @@ impl RuntimeService {
                 if let Some(agy) = self.registry.agy_bridge() {
                     if was_cancelling || (!actor_cancelled && agy.has_active_turn(&session_id)) {
                         agy.signal_session_cancel(&session_id);
+                    }
+                }
+                if let Some(claude) = self.registry.claude_bridge() {
+                    if !actor_cancelled && claude.has_active_turn(&session_id) {
+                        claude.signal_session_cancel(&session_id);
                     }
                 }
             }
@@ -3305,6 +3402,11 @@ impl RuntimeService {
         if let Some(agy) = self.registry.agy_bridge() {
             if was_cancelling || (!cancelled && agy.has_active_turn(&session_id)) {
                 agy.signal_session_cancel(&session_id);
+            }
+        }
+        if let Some(claude) = self.registry.claude_bridge() {
+            if !cancelled && claude.has_active_turn(&session_id) {
+                claude.signal_session_cancel(&session_id);
             }
         }
         let op_id = format!("op_{}", auth::random_secret()?);

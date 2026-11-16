@@ -2,6 +2,7 @@
 //! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
 pub mod agy_bridge;
+pub mod claude_bridge;
 pub mod anthropic;
 pub mod capabilities;
 pub mod chat_completions;
@@ -29,6 +30,13 @@ pub use agy_bridge::{
     AgyQuotaSnapshot, AgyStreamParser, QuotaWindow, SpawnedAgyTurn,
     DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD, HARNESS_MCP_SERVER_NAME,
     HARNESS_MCP_TOOLS,
+};
+pub use claude_bridge::{
+    ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeMcpSessionEnv,
+    ClaudeSelfCheckReport, ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult,
+    ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
+    CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,
+    DEFAULT_CLAUDE_MAX_CONCURRENT_TURNS,
 };
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
