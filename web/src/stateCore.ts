@@ -349,6 +349,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           role: live?.role ?? role,
           text,
           reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
+          rawThinkingTokens: typeof d.raw_thinking_tokens === "number" ? d.raw_thinking_tokens : undefined,
+          backend: typeof d.backend === "string" ? d.backend : undefined,
           actualModel: typeof d.actual_model === "string" ? d.actual_model : undefined,
           selectedModel: typeof d.selected_model === "string" ? d.selected_model : undefined,
           contentDeferred: d.content_deferred === true,

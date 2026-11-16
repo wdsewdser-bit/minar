@@ -2857,6 +2857,8 @@ impl RuntimeService {
                 "message_id": m.id, "role": m.role, "seq": m.seq.to_string(), "text": message_text(m), "complete": m.complete,
                 "actual_model":m.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()),
                 "selected_model":match &m.source {Provenance::Model{model_id,..}=>Some(model_id.as_str()),_=>None},
+                "backend":m.native_items.iter().find(|i|i.kind=="token_usage").map(|i|i.backend.as_str()),
+                "raw_thinking_tokens":m.native_items.iter().rev().find(|i|i.kind=="token_usage").and_then(|i|i.payload["reasoning_tokens"].as_u64()),
                 "reasoning":m.blocks.iter().filter_map(|b|if let Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n")
             })).collect::<Vec<_>>());
         }
@@ -4504,6 +4506,8 @@ mod w11_review_tests;
 mod w16d_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod thinking_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

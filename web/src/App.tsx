@@ -5,6 +5,7 @@ import { Settings } from "./Settings.tsx";
 import { AuthGeneration, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { Providers } from "./Providers.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
+import { Thinking } from "./Thinking.tsx";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
@@ -875,9 +876,8 @@ export function App() {
                           📌 Pin
                         </button>
                       </div>
-                      <Show when={msg.reasoning}><details><summary>思考过程 / Thinking</summary><pre>{msg.reasoning}</pre></details></Show>
+                      <Thinking reasoning={msg.reasoning} tokens={msg.rawThinkingTokens} backend={msg.backend} model={msg.actualModel} />
                       <Show when={msg.actualModel}><span class="muted small">实际模型：{msg.actualModel}</span></Show>
-                      <Show when={msg.actualModel?.startsWith("claude-") && !msg.reasoning}><span class="muted small">此回合供应商未返回思考正文 / No thinking text was returned for this turn</span></Show>
                       <Show when={modelMismatch(msg.selectedModel,msg.actualModel)}><strong role="alert" class="badge-warn">所选模型与实际模型不一致：{msg.selectedModel} → {msg.actualModel}</strong></Show>
                       <pre class="msg-body">{msg.text}</pre>
                       <Show when={msg.contentDeferred}>
@@ -896,7 +896,7 @@ export function App() {
                         <strong>{block.role ?? "assistant"}</strong>
                         <span class="badge-live">LIVE rev {block.rev}</span>
                       </div>
-                      <Show when={block.reasoning}><details open><summary>思考过程 / Thinking</summary><pre>{block.reasoning}</pre></details></Show>
+                      <Show when={block.reasoning}><Thinking reasoning={block.reasoning} live /></Show>
                       <pre class="msg-body">{block.text}</pre>
                     </article>
                   )}

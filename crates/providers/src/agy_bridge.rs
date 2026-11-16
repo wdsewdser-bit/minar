@@ -757,6 +757,14 @@ impl AgyStreamParser {
         }
     }
 
+    pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent,ProviderError>> {
+        match (self.brain_dir.as_deref(),self.conversation_id.as_deref()) {
+            (Some(root),Some(cid))=>read_new_thinking_from_transcript(root,cid,&mut self.seen_thinking_steps).into_iter()
+                .map(|text|Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text}))).collect(),
+            _=>Vec::new(),
+        }
+    }
+
     fn append_raw_sample(&mut self, line: &str) {
         if self.raw_sample.len() >= SCHEMA_DRIFT_SAMPLE_MAX_BYTES {
             return;
@@ -850,19 +858,7 @@ impl AgyStreamParser {
                             out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta { text: delta })));
                         }
                         if state == "DONE" {
-                            if let (Some(bdir), Some(cid)) =
-                                (self.brain_dir.as_deref(), self.conversation_id.as_deref())
-                            {
-                                for t in read_new_thinking_from_transcript(
-                                    bdir,
-                                    cid,
-                                    &mut self.seen_thinking_steps,
-                                ) {
-                                    out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta {
-                                        text: t,
-                                    })));
-                                }
-                            }
+                            out.extend(self.poll_thinking());
                             // 逐步 usage 仅用于实时显示；回合汇总在 `result` 处发出。
                             if let Some(u) = su.get("usage") {
                                 out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
@@ -996,6 +992,7 @@ impl AgyStreamParser {
                         usage: self.map_usage(u),
                     })));
                 }
+                out.extend(self.poll_thinking());
                 out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
                     finish_reason: "stop".to_owned(),
                     native_finish_reason: Some("SUCCESS".to_owned()),
@@ -1820,6 +1817,10 @@ impl AgyBridge {
                         }
                     };
 
+                    let mut parser = AgyStreamParser::new(model_id.clone(),agy_version.clone(),config.brain_dir.clone());
+                    parser.conversation_id=current_conv.clone();
+                    // Resumed transcripts contain earlier turns: never replay their thinking as new output.
+                    let _=parser.poll_thinking();
                     let (spawn_tx,spawn_rx)=tokio::sync::oneshot::channel();
                     let spawn_runner=Arc::clone(&runner);let spawn_bin=bin.clone();let spawn_cwd=cwd.clone();
                     let spawn_payload=stdin_payload.clone();let spawn_env=env_vars.clone();
@@ -1854,13 +1855,6 @@ impl AgyBridge {
                         let _ = exit_tx.send((code, stderr));
                     });
 
-                    let mut parser = AgyStreamParser::new(
-                        model_id.clone(),
-                        agy_version.clone(),
-                        config.brain_dir.clone(),
-                    );
-                    parser.conversation_id = current_conv.clone();
-
                     let mut we_killed = false;
                     let mut grace_deadline: Option<Pin<Box<tokio::time::Sleep>>> = None;
                     let mut cancel_signal_count = 0usize;
@@ -1870,8 +1864,12 @@ impl AgyBridge {
                     let mut idle_deadline=tokio::time::Instant::now()+config.idle_timeout;
                     let mut timed_out=false;
                     let mut reap_deadline=None;
+                    let mut thinking_poll=tokio::time::interval(Duration::from_millis(250));
                     loop {
                         tokio::select! {
+                            _=thinking_poll.tick(), if !timed_out => {
+                                for item in parser.poll_thinking() {let _=ev_tx.send(item);}
+                            }
                             _=tokio::time::sleep_until(turn_deadline.min(idle_deadline)), if !timed_out => {
                                 timed_out=true;we_killed=true;turn_tool_cancel.cancel();kill_fn(pid);
                                 reap_deadline=Some(tokio::time::Instant::now()+Duration::from_secs(2));

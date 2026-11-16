@@ -1968,5 +1968,7 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
  mock.push(vec![agy_init_line("retry-ok"),agy_result_line("retry-ok","retry succeeded")],Duration::ZERO);
  f.service.turn_send(&f.admin,command("retry-agy",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"retry"}]}))).await.unwrap();
  tokio::time::timeout(Duration::from_secs(5),async {while f.events(&sid,"run.finished").len()<2{tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
- assert_eq!(f.events(&sid,"run.finished")[1]["status"],"succeeded");bridge.shutdown(Duration::from_secs(1)).await;
+ assert_eq!(f.events(&sid,"run.finished")[1]["status"],"succeeded");
+ let thinking:i64=f.service.store.read_with(|c|Ok(c.query_row("SELECT MAX(raw_thinking_tokens) FROM message WHERE session_id=?1 AND role='assistant'",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(thinking,1);
+ bridge.shutdown(Duration::from_secs(1)).await;
 }

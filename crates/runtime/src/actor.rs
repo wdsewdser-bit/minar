@@ -3538,6 +3538,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
         return Err(ProviderError::Cancelled);
     }
 
+    let usage_backend = req.provider_id.as_str().to_owned();
     let mut stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
@@ -3602,6 +3603,9 @@ async fn execute_backend_step<B: RuntimeBackend>(
         }
     }
 
+    if let Some(usage) = &last_usage {
+        native_items.push(harness_types::NativeItem { backend:usage_backend, kind:"token_usage".into(), payload:serde_json::json!(usage) });
+    }
     Ok(StepModelOutput {
         native_items,
         text,

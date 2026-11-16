@@ -2865,9 +2865,9 @@ pub fn persist_turn_commit(
                 tx.execute(
                     "INSERT OR IGNORE INTO message (
                         id, session_id, run_id, role, finalized_seq, body_hash,
-                        skeletal_summary, is_pinned, complete, source_event_id
-                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9)
-                     ON CONFLICT(id) DO UPDATE SET finalized_seq=excluded.finalized_seq,body_hash=excluded.body_hash,skeletal_summary=excluded.skeletal_summary,complete=excluded.complete,source_event_id=excluded.source_event_id",
+                        skeletal_summary, is_pinned, complete, source_event_id, raw_thinking_tokens
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET finalized_seq=excluded.finalized_seq,body_hash=excluded.body_hash,skeletal_summary=excluded.skeletal_summary,complete=excluded.complete,source_event_id=excluded.source_event_id,raw_thinking_tokens=excluded.raw_thinking_tokens",
                     (
                         msg.id.as_str(),
                         sid.as_str(),
@@ -2878,6 +2878,8 @@ pub fn persist_turn_commit(
                         i64::from(msg.is_pinned),
                         i64::from(msg.complete),
                         ev_id.as_str(),
+                        msg.native_items.iter().rev().find(|i|i.kind=="token_usage")
+                            .and_then(|i|i.payload["reasoning_tokens"].as_u64()).unwrap_or(0).min(i64::MAX as u64) as i64,
                     ),
                 )?;
                 events_out.push((next_seq, ev));

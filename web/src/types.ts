@@ -108,6 +108,8 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  rawThinkingTokens?: number;
+  backend?: string;
   reasoning?: string;
   actualModel?: string;
   selectedModel?: string;

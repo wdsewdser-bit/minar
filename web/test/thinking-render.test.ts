@@ -1,0 +1,24 @@
+import test,{after} from "node:test";
+import assert from "node:assert/strict";
+import {createServer} from "vite";
+import solid from "vite-plugin-solid";
+import {renderToString} from "solid-js/web";
+import {createInitialState,reduceState} from "../src/stateCore.ts";
+const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});
+after(()=>vite.close());
+const {Thinking}=await vite.ssrLoadModule("/src/Thinking.tsx");
+test("real Thinking component renders public summaries safely, live-open and finalized collapsible",()=>{
+ const html=renderToString(()=>Thinking({reasoning:"public <script> summary",live:true}));
+ assert.match(html,/<details[^>]*open/);assert.match(html,/思考过程/);assert.match(html,/&lt;script/);assert(!html.includes("<script>"));
+ const finished=renderToString(()=>Thinking({reasoning:"public summary"}));assert.match(finished,/<details[^>]*>/);assert(!/<details[^>]*open/.test(finished));
+});
+test("real Thinking fallback renders counts without inventing text, and recognizes aliases/backend",()=>{
+ assert.match(renderToString(()=>Thinking({tokens:37,model:"haiku"})).replace(/<!--.*?-->/g,""),/已思考 37 tokens/);
+ for(const props of [{model:"haiku"},{model:"sonnet"},{model:"opus"},{model:"claude-haiku-5-5"},{backend:"claude-bridge"}])assert.match(renderToString(()=>Thinking(props)),/未返回思考正文/);
+ assert(!renderToString(()=>Thinking({model:"custom-other"})).includes("未返回思考"));
+});
+test("count and backend survive real message-finalized event reduction",()=>{
+ const event={event_id:"e",stream_id:"s",seq:"1",gseq:"1",type:"message.finalized",event_version:1,at_ms:1,data:{message_id:"m",role:"assistant",text:"answer",raw_thinking_tokens:37,backend:"claude-bridge"}};
+ const state=reduceState(createInitialState(),{type:"event.received",event});
+ assert.equal(state.sessions.s.messages[0].rawThinkingTokens,37);assert.equal(state.sessions.s.messages[0].backend,"claude-bridge");
+});

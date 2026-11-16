@@ -216,6 +216,9 @@ export function buildSdkOptions(overrides = {}) {
   if (systemPrompt !== undefined && systemPrompt !== null) opts.systemPrompt = systemPrompt;
   if (effort !== undefined && effort !== null) opts.effort = effort;
   if (maxThinkingTokens !== undefined && maxThinkingTokens !== null) opts.maxThinkingTokens = maxThinkingTokens;
+  // Non-interactive CC defaults to omitted: request public summaries, not hidden reasoning.
+  // extraArgs preserves the existing adaptive/budget semantics of maxThinkingTokens.
+  if (maxThinkingTokens !== 0) opts.extraArgs['thinking-display'] = 'summarized';
   if (resume) opts.resume = resume;
   if (resumeSessionAt) opts.resumeSessionAt = resumeSessionAt;
   if (resumeDropsTurn !== undefined && resumeDropsTurn !== null) opts.resumeDropsTurn = resumeDropsTurn;
@@ -282,6 +285,7 @@ export function buildCliArgs(overrides = {}) {
   if (model) args.push('--model', model);
   if (systemPrompt) args.push('--system-prompt', systemPrompt);
   if (effort !== undefined && effort !== null) args.push('--effort', String(effort));
+  if (maxThinkingTokens !== 0) args.push('--thinking-display', 'summarized');
   if (maxThinkingTokens !== undefined && maxThinkingTokens !== null) {
     const num = Number(maxThinkingTokens);
     if (!Number.isInteger(num) || num < 0) {

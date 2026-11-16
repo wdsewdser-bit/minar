@@ -1354,3 +1354,12 @@ async fn initialization_wait_is_bounded_without_blocking_tokio() {
  let started=Instant::now();let result=bridge.run_turn("slow","r","gemini-4-hydrogen-medium",".",vec![],"hello",None,CancellationToken::new()).await;
  assert!(result.err().unwrap().to_string().contains("initialization deadline"));assert!(started.elapsed()<Duration::from_millis(100));
 }
+
+#[test]
+fn thinking_transcript_poll_is_visible_before_done_and_not_replayed() {
+ let root=TempDir::new("thinking-poll");let logs=root.path.join("conversation/.system_generated/logs");std::fs::create_dir_all(&logs).unwrap();
+ let mut parser=AgyStreamParser::new("gemini-4-hydrogen-high","1.5.9",Some(root.path.clone()));
+ parser.feed_line(r#"{"event":"init","conversation_id":"conversation"}"#);
+ std::fs::write(logs.join("transcript_full.jsonl"),r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"public thought","content":"answer"}"#).unwrap();
+ let events=parser.poll_thinking();assert!(events.iter().any(|e|matches!(e,Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text})) if text=="public thought")));assert!(!parser.saw_result);assert!(parser.poll_thinking().is_empty());
+}

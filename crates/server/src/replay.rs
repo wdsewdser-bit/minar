@@ -386,6 +386,10 @@ impl Dispatcher {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {
                         if let Ok(message) = serde_json::from_slice::<harness_types::Message>(&bytes) {
+                            if let Some(usage)=message.native_items.iter().rev().find(|i|i.kind=="token_usage") {
+                                event["data"]["raw_thinking_tokens"]=usage.payload["reasoning_tokens"].clone();
+                                event["data"]["backend"]=json!(usage.backend);
+                            }
                             event["data"]["reasoning"] = json!(message.blocks.iter().filter_map(|b|if let harness_types::Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n"));
                             if let harness_types::Provenance::Model{model_id,..}=&message.source {event["data"]["selected_model"]=json!(model_id);}
                             if let Some(model)=message.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()) {event["data"]["actual_model"]=json!(model);}
