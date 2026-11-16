@@ -1870,7 +1870,8 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
             .find(|n| n["params"]["data"]["content"] == json!("Invalid seq"))
             .unwrap();
         assert!(unverified["params"]["data"]["evidence_seq"].is_null());
-        assert_eq!(unverified["params"]["data"]["status"], json!("unverified_evidence"));
+        assert_eq!(unverified["params"]["data"]["status"], json!("active"));
+        assert_eq!(unverified["params"]["data"]["evidence_status"], json!("unverified_evidence"));
 
         let fin = evs.iter().rev().find(|e|e["params"]["type"] == "message.finalized" && e["params"]["data"]["role"] == "assistant").unwrap();
         assert_eq!(
