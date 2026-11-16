@@ -25,6 +25,7 @@ pub fn cleanup_duplicate_user_messages(conn: &mut Connection, root: &Path) -> Re
         AND EXISTS (SELECT 1 FROM event started WHERE started.stream_id=d.session_id
           AND started.type='run.started' AND started.run_id=d.run_id
           AND started.gseq>accepted.gseq AND started.gseq<d.gseq
+          AND accepted.gseq>COALESCE((SELECT MAX(ended.gseq) FROM event ended WHERE ended.stream_id=d.session_id AND ended.type='run.finished' AND ended.gseq<started.gseq),0)
           AND NOT EXISTS (SELECT 1 FROM event other WHERE other.stream_id=d.session_id
             AND other.type='input.enqueued' AND other.event_id<>accepted.event_id
             AND other.gseq<d.gseq AND other.gseq>COALESCE((SELECT MAX(ended.gseq) FROM event ended

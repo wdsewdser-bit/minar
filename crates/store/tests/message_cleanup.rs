@@ -69,3 +69,14 @@ fn queued_identical_acceptance_cannot_steal_another_turns_finalization() {
  assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);
  assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),3);assert_eq!(c.query_row("SELECT COUNT(*) FROM message_alias",[],|r|r.get::<_,i64>(0)).unwrap(),0);
 }
+
+#[test]
+fn inputs_queued_before_the_previous_run_finished_are_ambiguous_even_after_it_finishes() {
+ let dir=tempfile::tempdir().unwrap();let mut c=Connection::open(dir.path().join("database.sqlite")).unwrap();apply_migrations(&mut c).unwrap();
+ c.execute("INSERT INTO workspace VALUES ('w','w','w',0)",[]).unwrap();c.execute("INSERT INTO stream VALUES ('s','session',10)",[]).unwrap();c.execute("INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms) VALUES ('s','w','test','p','m','{}','{}','{}','idle',0,0)",[]).unwrap();
+ seed(&c,"queued-A",1,"user","input.enqueued","same");seed(&c,"queued-B",2,"user","input.enqueued","same");
+ c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('previous-finished','s',3,'run.finished',1,0,'previous','{}')",[]).unwrap();
+ c.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('current-started','s',4,'run.started',1,0,'current','{}')",[]).unwrap();
+ seed(&c,"final-A",5,"user","message.finalized","same");c.execute("UPDATE event SET run_id='current' WHERE event_id='ev-final-A'",[]).unwrap();
+ assert_eq!(cleanup_duplicate_user_messages(&mut c,dir.path()).unwrap(),0);assert_eq!(c.query_row("SELECT COUNT(*) FROM message",[],|r|r.get::<_,i64>(0)).unwrap(),3);
+}
