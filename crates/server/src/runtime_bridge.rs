@@ -968,7 +968,7 @@ impl PrefetchModel for ProviderPrefetchModel {
     fn decision_budget(&self, target: &harness_runtime::ResolvedModelTarget) -> Duration {
         if self.registry.get_provider(target.provider_id.as_str()).is_some_and(|p| p.provider.is_some()) {
             harness_runtime::prefetch::FAST_PASS_BUDGET
-        } else { Duration::from_secs(20) }
+        } else { harness_runtime::prefetch::HARD_TIMEOUT }
     }
     fn decide(
         &self,

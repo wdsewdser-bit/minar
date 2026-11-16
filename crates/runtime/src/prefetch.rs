@@ -64,8 +64,8 @@ pub enum PrefetchDecision {
     Prefetch { slices: Vec<SliceCoordinate> },
 }
 
-/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms/4s，CLI 可声明有界冷启动预算。
-/// Futures must yield cooperatively and be cancellation safe; native defaults are 300ms/4s, CLI may declare a bounded startup budget.
+/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms，CLI 冷启动也受总计 4s 上限约束。
+/// Futures must yield cooperatively and be cancellation safe; CLI startup never extends the 4s total deadline.
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
     /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.
@@ -158,8 +158,7 @@ impl SmartSlicePrefetcher {
                 )
             }
         };
-        let decision_budget = self.model.decision_budget(&target);
-        let hard_budget = HARD_TIMEOUT.max(decision_budget + Duration::from_secs(1));
+        let decision_budget = self.model.decision_budget(&target).min(HARD_TIMEOUT);
         let model_id = Some(target.model_id.clone());
         let id = input.input_id.clone();
         let work = async {
@@ -257,7 +256,7 @@ impl SmartSlicePrefetcher {
             Ok::<_, String>((slices, vision, diagnostics))
         };
         let (action, slices, vision, diagnostics) =
-            match tokio::time::timeout_at(start + hard_budget, work).await {
+            match tokio::time::timeout_at(start + HARD_TIMEOUT, work).await {
                 Err(_) => (
                     PrefetchAction::Skipped,
                     vec![],

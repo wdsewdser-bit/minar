@@ -13,6 +13,52 @@ async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn cli_classifier_exceeding_four_seconds_is_skipped_and_turn_can_continue() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let script = f._dir.path().join("slow-classifier.mjs");
+    let marker = f._dir.path().join("classifier-started");
+    std::fs::write(&script, format!(r#"
+import readline from 'node:readline';import fs from 'node:fs';
+const emit=x=>console.log(JSON.stringify(x));
+readline.createInterface({{input:process.stdin}}).on('line',line=>{{
+ const r=JSON.parse(line);
+ if(r.op==='initialize'){{emit({{type:'response',id:r.id,ok:true,result:{{state:'Idle',selfcheck:{{sdk:{{available:true,resume_session_at_supported:true}},cli:{{available:false}},preferred_transport:'sdk',warnings:[]}}}}}});return;}}
+ emit({{type:'response',id:r.id,ok:true,result:{{accepted:true}}}});
+ if(r.op!=='send_turn')return;
+ fs.writeFileSync({},'called');
+ setTimeout(()=>{{
+  emit({{type:'event',event:'stream_message',data:{{type:'assistant',session_id:'slow',uuid:'a',message:{{content:[{{type:'text',text:'{{"action":"pass"}}'}}]}}}}}});
+  emit({{type:'event',event:'turn_completed',data:{{session_id:'slow',is_error:false}}}});
+ }},5500);
+}});
+"#, serde_json::to_string(&marker).unwrap())).unwrap();
+    let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry { id:"test".into(), kind:"claude-bridge".into(), base_url:"cli://fixture".into(), models:vec!["one".into()], has_key:true, provider:None });
+    let router = TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+    let model = Arc::new(ProviderPrefetchModel { registry:f.service.registry.clone(), session_id:sid.clone(), workspace_root:f._dir.path().to_owned() });
+    assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
+    let start = tokio::time::Instant::now();
+    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).run(
+        &HarnessFeatures::ultra_saver(), &router,
+        PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
+    ).await;
+    assert!(marker.exists(), "real CLI transport must have received the classifier request");
+    assert!(start.elapsed() >= Duration::from_secs(4));
+    assert!(start.elapsed() < Duration::from_millis(5500), "must not await the late CLI reply");
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { action:harness_types::events::PrefetchAction::Skipped, reason:Some(ref reason), .. } if reason.contains("deadline exceeded")));
+    let mut main_blocks = vec![Block::Text { text:"continue main turn".into() }];
+    out.append_to(&mut main_blocks);
+    assert_eq!(main_blocks.len(), 1);
+    assert!(bridge.claude_session_id(&sid).is_none());
+    assert!(f.events(&sid,"message.finalized").is_empty());
+    bridge.shutdown(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
     let f=Fixture::new();let sid=f.create();
     let script=f._dir.path().join("classifier.mjs");

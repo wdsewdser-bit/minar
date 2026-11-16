@@ -23,6 +23,7 @@ impl PrefetchEvents for Events {
 struct Fake {
     delay: Duration,
     generation_delay: Duration,
+    decision_budget: Duration,
     generation_dropped: Arc<AtomicBool>,
     decision: Result<PrefetchDecision, String>,
     prompts: Mutex<Vec<PrefetchPrompt>>,
@@ -43,6 +44,7 @@ impl Fake {
         Self {
             delay: Duration::ZERO,
             generation_delay: Duration::ZERO,
+            decision_budget: FAST_PASS_BUDGET,
             generation_dropped: Arc::new(AtomicBool::new(false)),
             decision: Ok(decision),
             prompts: Mutex::new(vec![]),
@@ -54,6 +56,9 @@ impl Fake {
     }
 }
 impl PrefetchModel for Fake {
+    fn decision_budget(&self, _: &harness_runtime::ResolvedModelTarget) -> Duration {
+        self.decision_budget
+    }
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>> {
         self.prompts.lock().unwrap().push(prompt);
         let (d, result, changed, flag) = (
@@ -238,6 +243,27 @@ async fn timeout_drops_model_and_turn_continues_at_four_seconds() {
         }
     ));
 }
+#[tokio::test(start_paused = true)]
+async fn excessive_cli_budget_cannot_extend_the_four_second_total_deadline() {
+    let dir = TempDir::new().unwrap();
+    let mut fake = Fake::new(PrefetchDecision::Pass);
+    fake.decision_budget = Duration::from_secs(20);
+    fake.delay = Duration::from_secs(5);
+    let fake = Arc::new(fake);
+    let start = tokio::time::Instant::now();
+    let out = run(fake.clone(), input(&dir)).await;
+    assert_eq!(start.elapsed(), HARD_TIMEOUT);
+    assert_eq!(out.action, PrefetchAction::Skipped);
+    assert!(fake.dropped.load(Ordering::SeqCst));
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted {
+        action: PrefetchAction::Skipped, duration_ms: 4000,
+        reason: Some(ref reason), ..
+    } if reason.contains("deadline exceeded")));
+    let mut blocks = vec![Block::Text { text: "main turn continues".into() }];
+    out.append_to(&mut blocks);
+    assert_eq!(blocks.len(), 1);
+}
+
 #[tokio::test(start_paused = true)]
 async fn late_pass_is_cancelled_at_300ms() {
     let dir = TempDir::new().unwrap();
