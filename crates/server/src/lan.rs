@@ -145,6 +145,22 @@ mod tests {
     }
 
     #[test]
+    fn detection_priority_prefers_192_168_then_10_then_172_16() {
+        assert!(rank(Ipv4Addr::new(192, 168, 1, 6)) < rank(Ipv4Addr::new(10, 0, 0, 5)));
+        assert!(rank(Ipv4Addr::new(10, 0, 0, 5)) < rank(Ipv4Addr::new(172, 16, 5, 4)));
+        assert_eq!(rank(Ipv4Addr::new(8, 8, 8, 8)), None);
+        assert_eq!(rank(Ipv4Addr::new(127, 0, 0, 1)), None);
+    }
+
+    #[test]
+    fn detected_addresses_keep_detection_priority() {
+        let ips = local_ipv4_addresses();
+        let mut expected = ips.clone();
+        expected.sort_by_key(|ip| (rank(*ip).unwrap_or(9), *ip));
+        assert_eq!(expected, ips, "detection order must follow rank, not a plain sort");
+    }
+
+    #[test]
     fn detected_addresses_are_private_and_deduplicated() {
         let ips = local_ipv4_addresses();
         let mut sorted = ips.clone();

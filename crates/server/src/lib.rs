@@ -45,6 +45,10 @@ impl Error {
     pub fn not_found() -> Self {
         Self::rpc(-32004, "NOT_FOUND")
     }
+    /// 根管理员设备（auth.key）受保护 / The root administrator device bound to auth.key is protected.
+    pub fn protected() -> Self {
+        Self::rpc(-32014, "LOCAL_ADMIN_PROTECTED")
+    }
 }
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {

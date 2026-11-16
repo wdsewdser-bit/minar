@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { qrSvg } from "./qr.ts";
 import {
   PHONE_PAIR_SCOPES,
+  ROOT_DEVICE_ID,
   absolutePairUrl,
   describeScopes,
   formatCountdown,
@@ -204,14 +205,20 @@ export function Devices(props: DevicesProps) {
                     <span class="badge-warn">已撤销 / Revoked</span>
                   </Show>
                 </div>
-                <button
-                  type="button"
-                  class="btn-danger btn-sm"
-                  disabled={isRevoked(device) || busy() === device.id}
-                  onClick={() => void handleRevoke(device.id)}
+                {/* auth.key 对应的根设备不能被撤销 / The root device bound to auth.key cannot be revoked. */}
+                <Show
+                  when={device.id !== ROOT_DEVICE_ID}
+                  fallback={<span class="badge-warn">根设备 / Root</span>}
                 >
-                  撤销 / Revoke
-                </button>
+                  <button
+                    type="button"
+                    class="btn-danger btn-sm"
+                    disabled={isRevoked(device) || busy() === device.id}
+                    onClick={() => void handleRevoke(device.id)}
+                  >
+                    撤销 / Revoke
+                  </button>
+                </Show>
               </div>
             )}
           </For>

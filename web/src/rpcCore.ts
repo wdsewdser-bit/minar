@@ -1,3 +1,4 @@
+import { randomUuid } from "./uuid.ts";
 import type {
   AuthSessionInfo,
   Cursor,
@@ -175,6 +176,28 @@ export interface RpcClientOptions {
   onInitialized?: (init: InitializeResult) => void;
   onNotification?: (note: RpcNotification) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
+  /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
+  authProbe?: () => Promise<AuthProbeResult>;
+}
+
+export type AuthProbeResult = "valid" | "invalid" | "unknown";
+
+/** 请求一次 /auth/session：401/403 说明设备已被撤销或过期，其它失败按网络问题处理。
+ *  Ask /auth/session once: 401/403 means the device was revoked or expired, anything else is a network problem. */
+export async function probeAuthSession(baseUrl = ""): Promise<AuthProbeResult> {
+  if (typeof fetch !== "function") return "unknown";
+  try {
+    const res = await fetch(`${baseUrl}/auth/session`, {
+      method: "GET",
+      credentials: "same-origin",
+      cache: "no-store",
+    });
+    if (res.status === 401 || res.status === 403) return "invalid";
+    if (res.ok) return "valid";
+    return "unknown";
+  } catch {
+    return "unknown";
+  }
 }
 
 interface PendingRequest {
@@ -190,6 +213,8 @@ export class HarnessRpcClient {
   private readonly baseReconnectMs: number;
   private readonly maxReconnectMs: number;
   private readonly opts: RpcClientOptions;
+  private readonly authProbe: () => Promise<AuthProbeResult>;
+  private sessionProbe: Promise<void> | null = null;
 
   private ws: WsLike | null = null;
   private reqSeq = 0;
@@ -213,9 +238,10 @@ export class HarnessRpcClient {
     this.opts = opts;
     this.url = opts.url;
     this.WsImpl = opts.WebSocketImpl ?? (globalThis.WebSocket as unknown as WsConstructor);
-    this.clientInstanceId = opts.clientInstanceId ?? crypto.randomUUID();
+    this.clientInstanceId = opts.clientInstanceId ?? randomUuid();
     this.baseReconnectMs = opts.reconnectDelayMs ?? 1000;
     this.maxReconnectMs = opts.maxReconnectDelayMs ?? 15000;
+    this.authProbe = opts.authProbe ?? (() => probeAuthSession());
   }
 
   get isConnected(): boolean {
@@ -232,10 +258,14 @@ export class HarnessRpcClient {
 
     return new Promise<InitializeResult>((resolve, reject) => {
       let settled = false;
+      // 握手是否真的打开过：没打开就 close 通常是升级阶段被 401 拒绝
+      // Whether the socket ever opened: a close before open is usually an upgrade-stage 401.
+      let opened = false;
       const ws = new this.WsImpl(this.url, [RPC_SUBPROTOCOL]);
       this.ws = ws;
 
       const onOpen = () => {
+        opened = true;
         this.call<InitializeResult>("initialize", {
           client: { name: "web", version: "0.2.4" },
           protocol: { major: 1, min_minor: 0, max_minor: 0 },
@@ -290,12 +320,15 @@ export class HarnessRpcClient {
         // 4401 = 设备被撤销 / Token 过期：不重连，并通知界面回到配对态。
         // 4401 means revoked or expired: never reconnect, and tell the UI to return to pairing.
         if (ev?.code === 4401) {
-          this.opts.onNotification?.({
-            type: "server.warning",
-            warning: { code: "SESSION_REVOKED" },
-          });
+          this.emitSessionRevoked();
         } else if (!this.manualClose) {
-          this.scheduleReconnect();
+          // 浏览器不暴露握手阶段的 HTTP 状态：没打开就失败时探一次 /auth/session
+          // Browsers hide the upgrade status: probe /auth/session when the socket never opened.
+          if (!opened) {
+            this.probeAndMaybeReconnect();
+          } else {
+            this.scheduleReconnect();
+          }
         }
       };
 
@@ -324,6 +357,32 @@ export class HarnessRpcClient {
     }
     this.initResult = null;
     this.opts.onStatusChange?.("disconnected");
+  }
+
+  private emitSessionRevoked(): void {
+    this.opts.onNotification?.({
+      type: "server.warning",
+      warning: { code: "SESSION_REVOKED" },
+    });
+  }
+
+  /** 握手失败后探测会话：401/403 停重连回配对，网络错误继续退避。
+   *  Probe the session after a failed handshake: 401/403 stops retries, network errors keep backing off. */
+  private probeAndMaybeReconnect(): void {
+    if (this.sessionProbe || this.manualClose) return;
+    this.sessionProbe = this.authProbe()
+      .catch((): AuthProbeResult => "unknown")
+      .then((state) => {
+        this.sessionProbe = null;
+        if (this.manualClose) return;
+        if (state === "invalid") {
+          this.manualClose = true;
+          this.initResult = null;
+          this.emitSessionRevoked();
+          return;
+        }
+        this.scheduleReconnect();
+      });
   }
 
   private scheduleReconnect(): void {
@@ -476,7 +535,7 @@ export class HarnessRpcClient {
     if (existing) {
       return existing as Promise<T>;
     }
-    const commandId = options?.commandId ?? crypto.randomUUID();
+    const commandId = options?.commandId ?? randomUuid();
     const params = {
       ...businessParams,
       command: {

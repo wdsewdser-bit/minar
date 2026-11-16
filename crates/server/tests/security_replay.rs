@@ -2233,3 +2233,117 @@ fn exact_row_limit_with_later_unrelated_event_still_marks_final_baseline_chunk_c
     assert_eq!(terminal[1]["method"], "subscription.synced");
     assert_eq!(terminal[1]["params"]["gseq"], "33");
 }
+
+#[test]
+fn session_directory_event_is_mirrored_to_global_exactly_once() {
+    let f = Fixture::new();
+    let baseline = f
+        .server
+        .dispatcher
+        .begin(
+            &f.admin,
+            Subscribe {
+                session_ids: vec![],
+                include_global: true,
+                mode: "baseline".into(),
+                cursor: None,
+            },
+        )
+        .unwrap();
+    let mut sub = baseline.subscription;
+    assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
+    // 同一会话重复发布只留一条 / Repeated publishes for one session collapse into one event.
+    f.server
+        .dispatcher
+        .publish_session_listed("ses_new", "desktop session", 1000)
+        .unwrap();
+    f.server
+        .dispatcher
+        .publish_session_listed("ses_new", "desktop session again", 1001)
+        .unwrap();
+    let updates = f.server.dispatcher.poll(&mut sub).unwrap();
+    let listed: Vec<_> = updates
+        .iter()
+        .filter(|m| m["method"] == "event" && m["params"]["type"] == "session.listed")
+        .collect();
+    assert_eq!(listed.len(), 1, "{updates:?}");
+    assert_eq!(listed[0]["params"]["stream_id"], "global");
+    assert_eq!(listed[0]["params"]["data"]["session_id"], "ses_new");
+    assert_eq!(listed[0]["params"]["data"]["title"], "desktop session");
+    assert!(f.server.dispatcher.poll(&mut sub).unwrap().is_empty());
+
+    // 不含 global 的会话订阅看不到目录事件 / A session-only subscription never receives it.
+    let only_session = f
+        .server
+        .dispatcher
+        .begin(&f.admin, f.request("baseline", None))
+        .unwrap();
+    assert!(only_session
+        .notifications
+        .iter()
+        .all(|m| m["params"]["type"] != "session.listed"));
+    // 非法 id 直接拒绝 / Invalid ids are rejected.
+    assert_eq!(
+        err_code(f.server.dispatcher.publish_session_listed("global", "x", 1000)),
+        -32602
+    );
+    assert_eq!(
+        err_code(f.server.dispatcher.publish_session_listed("", "x", 1000)),
+        -32602
+    );
+}
+
+#[test]
+fn root_administrator_device_cannot_be_revoked() {
+    let f = Fixture::new();
+    let err = f
+        .server
+        .auth
+        .revoke(&f.admin, auth::LOCAL_ADMIN_ID, 1000)
+        .unwrap_err();
+    assert_eq!(err.code, -32014);
+    assert_eq!(err.message, "LOCAL_ADMIN_PROTECTED");
+    // 根密钥仍然有效 / The root key still works.
+    assert!(f.server.auth.by_token(&f.token, 1000).is_ok());
+    // 普通设备照常可撤销 / Ordinary devices are still revocable.
+    let (child, child_token) = f.child(vec![DeviceScope::Read]);
+    f.server.auth.revoke(&f.admin, &child.id, 1000).unwrap();
+    assert!(f.server.auth.by_token(&child_token, 1000).is_err());
+}
+
+#[tokio::test]
+async fn websocket_revoke_of_root_administrator_is_refused_with_error_code() {
+    let f = Fixture::new();
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let res = call(
+        &mut ws,
+        "revoke-root",
+        "device.revoke",
+        json!({
+            "device_id": auth::LOCAL_ADMIN_ID,
+            "command": {"id":"cmd-root","created_at_ms": auth::now_ms()}
+        }),
+    )
+    .await;
+    assert_eq!(res["error"]["code"], json!(-32014), "{res}");
+    assert_eq!(
+        res["error"]["data"]["code_name"],
+        json!("LOCAL_ADMIN_PROTECTED")
+    );
+    // 普通设备仍然可以撤销 / Ordinary devices remain revocable.
+    let (child, _) = f.child(vec![DeviceScope::Read]);
+    let ok = call(
+        &mut ws,
+        "revoke-child",
+        "device.revoke",
+        json!({
+            "device_id": child.id,
+            "command": {"id":"cmd-child","created_at_ms": auth::now_ms()}
+        }),
+    )
+    .await;
+    assert_eq!(ok["result"]["revoked"], json!(true), "{ok}");
+    running.stop().await;
+}

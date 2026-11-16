@@ -163,6 +163,38 @@ impl Dispatcher {
         self.cut(&mut state)?;
         Ok(result)
     }
+    /// 会话目录变更：在新会话自己的 stream 之外，再往 global 里放一条 session.listed，
+    /// 让订阅了 global 的其他设备（手机）知道要补订阅这个会话。同一会话只写一次。
+    /// Session directory event: besides the session's own stream, mirror a session.listed into
+    /// global so other devices (phones) subscribed to global learn about the new session. Idempotent.
+    pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
+        if session_id.is_empty() || session_id == "global" {
+            return Err(Error::invalid());
+        }
+        let id = session_id.to_owned();
+        let title: String = title.chars().take(200).collect();
+        let event_id = random_secret()?;
+        self.store.write_with(move |tx, _| {
+            let exists: bool = tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')=?1)",
+                [&id],
+                |r| r.get(0),
+            )?;
+            if !exists {
+                tx.execute("UPDATE stream SET last_seq=last_seq+1 WHERE id='global'", [])?;
+                let seq: i64 =
+                    tx.query_row("SELECT last_seq FROM stream WHERE id='global'", [], |r| {
+                        r.get(0)
+                    })?;
+                tx.execute(
+                    "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'global',?2,'session.listed',1,?3,?4)",
+                    (&event_id, seq, at_ms, json!({"session_id": id, "title": title}).to_string()),
+                )?;
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
     fn cut(&self, state: &mut State) -> Result<(u64, u64)> {
         let active: Vec<_> = state
             .live

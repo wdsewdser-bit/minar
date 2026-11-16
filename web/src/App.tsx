@@ -20,7 +20,12 @@ import {
   type PairInfo,
 } from "./pairingCore.ts";
 import { buildTierSetParams } from "./settingsCore.ts";
-import { createAppStore, isMethodUnsupported } from "./state.tsx";
+import {
+  createAppStore,
+  isMethodUnsupported,
+  missingSessionIds,
+  sessionDirectoryId,
+} from "./state.tsx";
 import type {
   AuthSessionInfo,
   FeaturePreset,
@@ -63,10 +68,18 @@ export function App() {
     return `${proto}//${window.location.host}/rpc`;
   };
 
+  // 首次连接不放“重连后对账”，只有真正的重连才补会话 / Only a real reconnect triggers a directory reconcile.
+  let connectedBefore = false;
+
   const client = new HarnessRpcClient({
     url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
     onStatusChange: (status, detail) => {
       dispatch({ type: "connection.status", status, error: detail ?? null });
+      if (status === "connected") {
+        // 重连成功后再对一次目录，补上离线期间新建的会话 / Re-list after a reconnect to catch sessions created offline.
+        if (connectedBefore) void refreshSessionDirectory();
+        connectedBefore = true;
+      }
     },
     onInitialized: (init) => {
       dispatch({
@@ -84,15 +97,9 @@ export function App() {
           break;
         case "event": {
           dispatch({ type: "event.received", event: note.event });
-          const newSid =
-            note.event.type === "session.created"
-              ? String(note.event.data?.session_id ?? note.event.stream_id ?? "")
-              : note.event.stream_id;
-          if (
-            newSid &&
-            newSid !== "global" &&
-            !client.isSessionTracked(newSid)
-          ) {
+          // session.listed（global）与 session.created 都能带出新会话 id / Both directory events yield a new id.
+          const newSid = sessionDirectoryId(note.event);
+          if (newSid && !client.isSessionTracked(newSid)) {
             void safeRpc(() => client.addSessions([newSid]));
           }
           break;
@@ -135,6 +142,20 @@ export function App() {
       dispatch({ type: "capability.unsupported", method });
     },
   });
+
+  /** 重连成功后对一次会话目录，补上离线期间新建的会话 / Reconcile the directory after a reconnect. */
+  async function refreshSessionDirectory(): Promise<void> {
+    const res = await safeRpc(() =>
+      client.call<{ items?: Array<{ session_id: string }> }>("session.list", {}),
+    );
+    if (!res.ok) return;
+    const items = Array.isArray(res.value?.items) ? res.value.items : [];
+    const listed = items.map((item) => String(item?.session_id ?? ""));
+    const missing = missingSessionIds(listed, (id) => client.isSessionTracked(id));
+    if (missing.length > 0) {
+      await safeRpc(() => client.addSessions(missing));
+    }
+  }
 
   async function safeRpc<T>(
     fn: () => Promise<T>,

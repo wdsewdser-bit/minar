@@ -14,6 +14,8 @@ use tokio::sync::watch;
 
 pub const TOKEN_DOMAIN: &[u8] = b"harness.device-token.v1\0";
 const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
+/// auth.key 对应的根设备 id / Root device id bound to auth.key.
+pub const LOCAL_ADMIN_ID: &str = "local-admin";
 pub const COOKIE_NAME: &str = "harness_session";
 pub const ALL_SCOPES: [DeviceScope; 5] = [
     DeviceScope::Read,
@@ -250,6 +252,15 @@ macro_rules! record_command {
         if let Some(c)=$command {$tx.execute("INSERT INTO command_dedupe(device_id,command_id,method,params_hash,accepted_result_json,accepted_gseq,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",(c.device_id,c.id,c.method,c.hash,$result,$gseq,c.at))?;}
     };
 }
+/// 根设备不可被普通撤销；轮换 auth.key 属于手工运维 / The root device cannot be revoked; rotating auth.key is manual.
+fn reject_root_revoke(id: &str) -> Result<()> {
+    if id == LOCAL_ADMIN_ID {
+        Err(Error::protected())
+    } else {
+        Ok(())
+    }
+}
+
 #[derive(Clone)]
 pub struct Auth {
     pub store: Store,
@@ -355,9 +366,11 @@ impl Auth {
     ) -> Result<()> {
         actor.require(DeviceScope::Manage)?;
         self.current(actor, at)?;
+        reject_root_revoke(id)?;
         self.revoke_inner(id, at, Some(actor.clone()), command)
     }
     pub fn revoke_session(&self, id: &str, at: i64) -> Result<()> {
+        reject_root_revoke(id)?;
         self.revoke_inner(id, at, None, None)
     }
     fn revoke_inner(

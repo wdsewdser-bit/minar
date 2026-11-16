@@ -410,7 +410,22 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
             )
         }
         "session.create" => match &server.runtime {
-            Some(rt) => rt.session_create(device, params),
+            Some(rt) => {
+                let title = params
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .unwrap_or("New Session")
+                    .to_owned();
+                let result = rt.session_create(device, params)?;
+                if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
+                    // 目录事件写失败不影响建会话；重连后的 session.list 仍能补齐
+                    // A failed directory event never fails the create; reconnect reconciliation still covers it.
+                    let _ = server
+                        .dispatcher
+                        .publish_session_listed(sid, &title, auth::now_ms());
+                }
+                Ok(result)
+            }
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "session.list" => match &server.runtime {

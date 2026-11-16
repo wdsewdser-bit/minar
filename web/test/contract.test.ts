@@ -5,14 +5,21 @@ import {
   HarnessRpcClient,
   RPC_SUBPROTOCOL,
   RpcError,
+  probeAuthSession,
 } from "../src/rpcCore.ts";
+import { randomUuid } from "../src/uuid.ts";
 import {
   applyPreset,
   buildTierSetParams,
   detectPreset,
   updateTierBinding,
 } from "../src/settingsCore.ts";
-import { createInitialState, reduceState } from "../src/stateCore.ts";
+import {
+  createInitialState,
+  missingSessionIds,
+  reduceState,
+  sessionDirectoryId,
+} from "../src/stateCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 
 class MockWebSocket {
@@ -887,4 +894,111 @@ test("21. 4401 revocation never reconnects and surfaces SESSION_REVOKED", async 
   assert.equal(MockWebSocket.instances.length, 1, "revoked devices must not reconnect");
   assert.ok(statuses.includes("disconnected"));
   client.disconnect();
+});
+
+test("22. plain-http LAN without crypto.randomUUID still constructs, sends and approves", async () => {
+  const cryptoObj = globalThis.crypto as any;
+  const hadOwn = Object.prototype.hasOwnProperty.call(cryptoObj, "randomUUID");
+  const previous = cryptoObj.randomUUID;
+  Object.defineProperty(cryptoObj, "randomUUID", { value: undefined, configurable: true, writable: true });
+  try {
+    assert.equal(typeof cryptoObj.randomUUID, "undefined");
+    const uuidRe = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/;
+    assert.match(randomUuid(), uuidRe);
+    assert.notEqual(randomUuid(), randomUuid());
+
+    const { client, ws } = await connectedClient();
+    const initReq = JSON.parse(ws.sent[0]);
+    assert.match(initReq.params.client_instance_id, uuidRe);
+
+    const sendPromise = client.mutate("turn.send", {
+      session_id: "s-1",
+      expected_seq: "0",
+      content: [{ type: "text", text: "hi" }],
+      delivery: "queue",
+    });
+    const sendReq = JSON.parse(ws.sent[ws.sent.length - 1]);
+    assert.match(sendReq.params.command.id, uuidRe);
+    ws.receiveJson({ jsonrpc: "2.0", id: sendReq.id, result: { accepted: true } });
+    assert.deepEqual(await sendPromise, { accepted: true });
+
+    const approvePromise = client.mutate("permission.reply", { permission_id: "perm-1", decision: "once" });
+    const approveReq = JSON.parse(ws.sent[ws.sent.length - 1]);
+    assert.match(approveReq.params.command.id, uuidRe);
+    assert.notEqual(approveReq.params.command.id, sendReq.params.command.id);
+    ws.receiveJson({ jsonrpc: "2.0", id: approveReq.id, result: { ok: true } });
+    assert.deepEqual(await approvePromise, { ok: true });
+    client.disconnect();
+  } finally {
+    if (hadOwn) Object.defineProperty(cryptoObj, "randomUUID", { value: previous, configurable: true, writable: true });
+    else delete cryptoObj.randomUUID;
+  }
+});
+
+test("23. handshake failure probes /auth/session and stops after 401 but retries on network errors", async () => {
+  const realFetch = globalThis.fetch;
+  try {
+    globalThis.fetch = (async () => new Response("{}", { status: 401 })) as any;
+    assert.equal(await probeAuthSession(), "invalid");
+    globalThis.fetch = (async () => new Response("{}", { status: 403 })) as any;
+    assert.equal(await probeAuthSession(), "invalid");
+    globalThis.fetch = (async () => new Response("{}", { status: 500 })) as any;
+    assert.equal(await probeAuthSession(), "unknown");
+    globalThis.fetch = (async () => { throw new Error("offline"); }) as any;
+    assert.equal(await probeAuthSession(), "unknown");
+
+    // 401：握手没打开就失败 → 停止重连并回到配对态 / 401 on the upgrade: stop retrying.
+    globalThis.fetch = (async () => new Response("{}", { status: 401 })) as any;
+    const notifications: any[] = [];
+    MockWebSocket.instances = [];
+    const client = new HarnessRpcClient({
+      url: "ws://127.0.0.1:8787/rpc",
+      WebSocketImpl: MockWebSocket as any,
+      reconnectDelayMs: 5,
+      onNotification: (n) => notifications.push(n),
+    });
+    const failed = client.connect().catch(() => null);
+    const ws = MockWebSocket.instances[0];
+    ws.close(1006, "handshake rejected");
+    await failed;
+    await new Promise((resolve) => setTimeout(resolve, 40));
+    assert.equal(MockWebSocket.instances.length, 1, "revoked session must not retry");
+    const warnings = notifications.filter((n) => n.type === "server.warning");
+    assert.equal(warnings.length, 1);
+    assert.equal(warnings[0].warning.code, "SESSION_REVOKED");
+    client.disconnect();
+
+    // 网络错误：照常退避重试 / Network errors keep backing off.
+    globalThis.fetch = (async () => { throw new Error("offline"); }) as any;
+    MockWebSocket.instances = [];
+    const retrying = new HarnessRpcClient({
+      url: "ws://127.0.0.1:8787/rpc",
+      WebSocketImpl: MockWebSocket as any,
+      reconnectDelayMs: 5,
+    });
+    const failedAgain = retrying.connect().catch(() => null);
+    MockWebSocket.instances[0].close(1006, "offline");
+    await failedAgain;
+    await new Promise((resolve) => setTimeout(resolve, 60));
+    assert.ok(MockWebSocket.instances.length >= 2, "network errors must keep retrying");
+    retrying.disconnect();
+  } finally {
+    globalThis.fetch = realFetch;
+  }
+});
+
+test("24. session directory events and reconnect reconciliation yield the missing ids", () => {
+  const listed = makeEvent("9", "1", "session.listed", { session_id: "s-new", title: "desk" });
+  listed.stream_id = "global";
+  assert.equal(sessionDirectoryId(listed), "s-new");
+  const created = makeEvent("10", "1", "session.created", { session_id: "s-new" });
+  assert.equal(sessionDirectoryId(created), "s-new");
+  const other = makeEvent("11", "2", "message.started", { message_id: "m" });
+  other.stream_id = "s-a";
+  assert.equal(sessionDirectoryId(other), "s-a");
+  const globalOther = makeEvent("12", "3", "device.changed", { device_id: "d" });
+  globalOther.stream_id = "global";
+  assert.equal(sessionDirectoryId(globalOther), null);
+  assert.deepEqual(missingSessionIds(["s-a", "s-b", "s-b", "global", ""], (id) => id === "s-a"), ["s-b"]);
+  assert.deepEqual(missingSessionIds([], () => false), []);
 });

@@ -55,6 +55,40 @@ export function createEmptySession(sessionId: string, title?: string): SessionVi
   };
 }
 
+/**
+ * 目录事件 → 需要补订阅的会话 id。
+ * session.created 只落在会话自己的 stream；服务端也会在 global 写一条 session.listed，
+ * 让其他设备（手机）知道有新会话。
+ * Directory event to a session id: session.created only lands on the session stream, while the
+ * server also writes session.listed on the global stream so other devices learn about it.
+ */
+export function sessionDirectoryId(event: DurableEvent): string | null {
+  const fromData = typeof event.data?.session_id === "string" ? event.data.session_id : "";
+  if (event.type === "session.listed") {
+    return fromData && fromData !== "global" ? fromData : null;
+  }
+  if (event.type === "session.created") {
+    const id = fromData || event.stream_id;
+    return id && id !== "global" ? id : null;
+  }
+  return event.stream_id && event.stream_id !== "global" ? event.stream_id : null;
+}
+
+/** session.list 里还没订阅的会话 id，保持服务端顺序 / Listed session ids that are not tracked yet, in server order. */
+export function missingSessionIds(
+  listed: string[],
+  isTracked: (id: string) => boolean,
+): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const id of listed) {
+    if (!id || id === "global" || seen.has(id) || isTracked(id)) continue;
+    seen.add(id);
+    out.push(id);
+  }
+  return out;
+}
+
 export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
   return {
     "agy:gemini": {

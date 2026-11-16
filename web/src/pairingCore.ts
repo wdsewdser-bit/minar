@@ -6,6 +6,8 @@
  */
 
 export const PAIR_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
+/** 与 auth.key 对应的根设备 id；服务端拒绝撤销它 / Root device bound to auth.key; the server refuses to revoke it. */
+export const ROOT_DEVICE_ID = "local-admin";
 export const PAIR_CODE_LENGTH = 8;
 
 /** 手机默认拿到的权限：读、发、审批；不含管理与执行。/ Phone defaults: read, send, approve; never manage or exec. */
