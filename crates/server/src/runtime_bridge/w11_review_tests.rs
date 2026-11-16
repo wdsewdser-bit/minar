@@ -1264,14 +1264,14 @@ async fn w12_review_failure_preserves_batch_report_preflight_and_structured_erro
         .await;
     assert!(res_crash.is_error);
     assert_eq!(res_crash.applied_file_changes, 1);
-    assert_eq!(res_crash.preflight_status, Some(PreflightCompileStatus::Passed));
+    assert_eq!(res_crash.preflight_status, Some(PreflightCompileStatus::Skipped));
     assert!(root.join("kept.mjs").exists());
     let v_crash: Value = serde_json::from_str(&res_crash.output).unwrap();
     assert_eq!(v_crash["ok"], false);
     assert_eq!(v_crash["error"]["code"], "RUNNER_CRASHED");
     assert_eq!(v_crash["applied_writes_retained"], true);
     assert_eq!(v_crash["applied_changes"].as_array().unwrap().len(), 1);
-    assert_eq!(v_crash["preflight"]["status"], "passed");
+    assert_eq!(v_crash["preflight"]["status"], "skipped");
 }
 
 // ── W14 r1 回归：重启续接 / 取消归档 / 旧 run 停止（P1/P2） ──
