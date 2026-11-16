@@ -1435,6 +1435,13 @@ pub fn execute_store_revert_with_hook(
         rebuilt_tower_state = tower_engine.state().clone();
     }
 
+    let context_changed = do_context && latest_ctx.window_messages.iter().map(|m|&m.id).collect::<Vec<_>>()
+        != base_active_messages.iter().map(|m|&m.id).collect::<Vec<_>>();
+    let files_changed = prepared_files.as_ref().is_some_and(|(prepared,conflicts)|!prepared.is_empty()||!conflicts.is_empty());
+    if !context_changed && !files_changed {
+        return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
+    }
+
     // 全部只读预检已通过，现在才执行 CAS 磁盘恢复与删除复核。
     let (planned_restores, file_report) = match prepared_files {
         Some((prepared, initial_conflicts)) => {

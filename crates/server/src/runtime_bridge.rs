@@ -2883,12 +2883,24 @@ impl RuntimeService {
         let op = format!("op-{}", cmd.command_id.as_str());
         let mut result;
         if method == "session.revert" {
-            let cp = cp.ok_or_else(Error::invalid)?;
+            let revert_target = if let Some(cp)=cp { RevertTarget::Checkpoint(cp.checkpoint_id.clone()) } else {
+                // Default means undo the latest active user turn, not the latest (post-turn) checkpoint.
+                let before=params.get("before_message_id").and_then(Value::as_str);
+                let message=match before {
+                    Some(id)=>context.window_messages.iter().find(|m|m.id.as_str()==id && m.role==Role::User),
+                    None=>context.window_messages.iter().rev().find(|m|m.role==Role::User),
+                }.ok_or_else(||Error::rpc(-32019,"NOTHING_TO_REVERT"))?;
+                let accepted:Option<u64>=self.store.read_with(|c|{
+                    let mut q=c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1")?;
+                    let mut rows=q.query((sid,message.id.as_str()))?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})
+                })?;
+                RevertTarget::Seq(accepted.unwrap_or(message.seq).saturating_sub(1))
+            };
             let mode: harness_types::rpc::RevertMode = serde_json::from_value(params["mode"].clone())?;
             if mode != harness_types::rpc::RevertMode::ContextOnly { device.require(harness_types::DeviceScope::Exec)?; }
-            if mode != harness_types::rpc::RevertMode::FilesOnly { self.validate_native_target(sid, &snapshot.active.provider_id, cp.backend_checkpoint_ref.as_deref())?; }
+            if mode != harness_types::rpc::RevertMode::FilesOnly { if let Some(cp)=cp { self.validate_native_target(sid, &snapshot.active.provider_id, cp.backend_checkpoint_ref.as_deref())?; } }
             let out = handle.revert(ActorRevertRequest {
-                target: RevertTarget::Checkpoint(cp.checkpoint_id.clone()), mode,
+                target: revert_target, mode,
                 context_revert_mode: ContextRevertMode::Truncate,
                 expected_seq: Some(expected), operation_id: Some(harness_types::OperationId::new(&op)),
             }).await.map_err(runtime_rpc_error)?;
@@ -4285,6 +4297,7 @@ fn runtime_rpc_error(e: RuntimeError) -> Error {
         RuntimeError::NotFound(_) => Error::not_found(),
         RuntimeError::RevisionConflict { .. } => Error::rpc(-32005, "REVISION_CONFLICT"),
         RuntimeError::SessionBusy => Error::rpc(-32006, "SESSION_BUSY"),
+        RuntimeError::InvalidArgument(message) if message.starts_with("NOTHING_TO_REVERT") => Error::rpc(-32019, "NOTHING_TO_REVERT"),
         RuntimeError::InvalidArgument(message) if message.starts_with("UNSAFE_REWIND_ANCHOR") => Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"),
         RuntimeError::InvalidArgument(message) if message.starts_with("UNREACHABLE_FILE_CHECKPOINT") => Error::rpc(-32019, "UNREACHABLE_FILE_CHECKPOINT"),
         RuntimeError::InvalidArgument(_) => Error::invalid(),
@@ -4508,6 +4521,8 @@ mod w16d_tests;
 mod recovery_tests;
 #[cfg(test)]
 mod thinking_tests;
+#[cfg(test)]
+mod revert_target_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

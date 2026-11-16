@@ -38,6 +38,7 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus): TierB
 }
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
 export function explainError(raw: string): string {
+  if (/NOTHING_TO_REVERT/.test(raw)) return "没有可回退的内容 / Nothing to revert.";
   if (/AGY_TIMEOUT/.test(raw)) return "AGY 响应超时，回合已失败，可以重试 / AGY timed out; the run failed and can be retried.";
   if (/^AGY 回合已提交/.test(raw)) return raw;
   if (/FILE_REVERT_EXEC_REQUIRED|session\.revert.*FORBIDDEN/.test(raw)) return "当前设备没有文件恢复（exec）权限。请在电脑本机通过管理员登录链接或主密钥登录后再回退文件；普通配对码不授予此权限 / File restore requires exec; use local administrator login, not a phone pairing code.";

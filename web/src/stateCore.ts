@@ -447,7 +447,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           if (event.type !== "message.finalized") continue;
           const data = event.data;
           const id = String(data.message_id ?? "");
-          index.set(id, { message_id: id, session_id: next.session_id, role: String(data.role ?? "assistant"),
+          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, role: String(data.role ?? "assistant"),
             text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
             seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });

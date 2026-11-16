@@ -60,7 +60,7 @@ export function App() {
   const ready = () => !!authSession() && state().connection.status === "connected";
   const [composerText, setComposerText] = createSignal("");
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
-  const [targetCheckpointId, setTargetCheckpointId] = createSignal("cp-latest");
+  const [targetCheckpointId, setTargetCheckpointId] = createSignal("");
   const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
   const [showPinMobile, setShowPinMobile] = createSignal(false);
   const [tower, setTower] = createSignal<{ sessionId: string; revision: string; text: string } | null>(null);
@@ -320,11 +320,12 @@ export function App() {
     } catch { /* 尚未认证或离线 / Not authenticated yet or offline. */ }
   });
 
+  let revertSignature = "";
   createEffect(() => {
     const s = activeSession();
-    if (s && s.checkpoints.length > 0) {
-      setTargetCheckpointId(s.checkpoints[s.checkpoints.length - 1]);
-    }
+    const users = s?.messages.filter(m=>m.role==="user") ?? [];
+    const signature=(s?.session_id??"")+":"+users.map(m=>m.message_id).join(",");
+    if(signature!==revertSignature){revertSignature=signature;setTargetCheckpointId(users.at(-1)?.message_id??"");}
   });
 
   const activeSession = createMemo(() => {
@@ -495,8 +496,9 @@ export function App() {
   const handleRevert = async (mode: RevertMode) => {
     const s=activeSession();if(!s)return;
     if(mode!=="context_only"&&!canRestoreFiles()){dispatch({type:"notice.push",message:"FILE_REVERT_EXEC_REQUIRED"});return;}
-    await confirmedRevert(mode,targetCheckpointId(),message=>window.confirm(message),async()=>{
-      const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,target_checkpoint_id:targetCheckpointId(),mode}));
+    if(!targetCheckpointId()){setActionFeedback("没有可回退的内容");return;}
+    await confirmedRevert(mode,"撤销所选轮及之后的回合 / Before selected turn",message=>window.confirm(message),async()=>{
+      const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:targetCheckpointId()||undefined,mode}));
       if(res.ok)setActionFeedback("回退已完成 / Revert completed: "+mode+" · "+targetCheckpointId());
     });
   };
@@ -813,10 +815,13 @@ export function App() {
               {/* Three-way independent revert buttons */}
               <div class="revert-bar" aria-label="Three-way Revert / 三向独立回退">
                 <span class="muted small">回退 / Revert:</span>
+                 <select aria-label="回退目标 / Revert target" value={targetCheckpointId()} onChange={e=>setTargetCheckpointId(e.currentTarget.value)} disabled={!!activeSession()?.activeRunId || !targetCheckpointId()}>
+                   <For each={activeSession()?.messages.filter(m=>m.role==="user")??[]}>{(m,i)=><option value={m.message_id}>第 {i()+1} 轮之前 · {m.text.slice(0,22)}</option>}</For>
+                 </select>
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
-                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
                   onClick={() => handleRevert("context_only")}
                 >
                   仅上下文 / Context Only
@@ -824,7 +829,7 @@ export function App() {
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
-                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
                   onClick={() => handleRevert("files_only")}
                 >
                   仅文件 / Files Only
@@ -832,7 +837,7 @@ export function App() {
                 <button
                   type="button"
                   class="btn-secondary btn-sm"
-                  disabled={!activeSession() || isUnsupported("session.revert")}
+                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
                   onClick={() => handleRevert("both")}
                 >
                   双回退 / Both

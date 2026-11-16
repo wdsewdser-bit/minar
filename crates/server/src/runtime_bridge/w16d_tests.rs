@@ -30,17 +30,19 @@ if(r.op==='send_turn'||r.op==='rewind'){
     f.service.turn_send(&f.admin,super::w11_review_tests::command("seed-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"seed context"}]}))).await.unwrap();
     f.finalized(&sid).await;
     let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();
+    f.service.turn_send(&f.admin,super::w11_review_tests::command("extra-before-real-revert",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"discard this extra turn"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<2{tokio::task::yield_now().await;}}).await.unwrap();
     f.service.session_context_mutate(&f.admin,"session.revert",super::w11_review_tests::command("rewind-w16d",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
     f.service.turn_send(&f.admin,super::w11_review_tests::command("hang-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"HANG_W16D"}]}))).await.unwrap();
     tokio::time::timeout(Duration::from_secs(5),async{while bridge.active_turn_run_id(&sid).is_none(){tokio::task::yield_now().await;}}).await.unwrap();
     let run=bridge.active_turn_run_id(&sid).unwrap();
     f.service.turn_interrupt(&f.admin,super::w11_review_tests::command("stop-w16d",json!({"session_id":sid,"run_id":run,"reason":"user_stop"}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<2{tokio::task::yield_now().await;}}).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<3{tokio::task::yield_now().await;}}).await.unwrap();
     // 停止后模拟桥接进程回收，保留未 ACK 的已接受激活 / Reap bridge after stop; retain the unacknowledged accepted activation.
     bridge.close_session(&sid);
     assert!(pending_backend_context(&f.service.store,&sid,"claude-bridge").unwrap().is_some());
     f.service.turn_send(&f.admin,super::w11_review_tests::command("resume-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"continue"}]}))).await.unwrap();
-    tokio::time::timeout(Duration::from_secs(8),async{while f.events(&sid,"run.finished").len()<3{tokio::task::yield_now().await;}}).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(8),async{while f.events(&sid,"run.finished").len()<4{tokio::task::yield_now().await;}}).await.unwrap();
     assert_eq!(f.events(&sid,"run.finished").last().unwrap()["status"],"succeeded");
     assert!(f.events(&sid,"provider.warning").iter().any(|v|v["code"]=="REWIND_RECOVERED"));
     assert!(!f.events(&sid,"provider.warning").iter().any(|v|v["message"].as_str().is_some_and(|m|m.contains("此前对话历史对该后端不可见"))));
