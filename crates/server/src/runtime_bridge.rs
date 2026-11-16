@@ -1982,7 +1982,7 @@ impl ToolRunner for SessionToolRunner {
 
                 let decision = tokio::select! {
                     _ = cancel.cancelled() => {
-                        permissions.resolve_timeout(&perm_id);
+                        permissions.resolve_cancelled(&perm_id);
                         return ToolExecResult {
                             output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
                             is_error: true,
@@ -2199,6 +2199,8 @@ pub struct RuntimeService {
     pending_submissions: Arc<Mutex<HashMap<String,usize>>>,
 }
 
+mod recovery;
+
 impl RuntimeService {
     pub fn new(
         store: Store,
@@ -2224,6 +2226,7 @@ impl RuntimeService {
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
         };
         svc.seed_tiers_if_empty()?;
+        svc.recover_interrupted(None)?;
         Ok(svc)
     }
 
@@ -3963,17 +3966,41 @@ impl RuntimeService {
             .ok_or_else(Error::invalid)?
             .to_owned();
 
-        let handle = self.ensure_session(&session_id)?;
+        // Stopping a historical run must not instantiate its backend/model: that
+        // configuration may no longer exist, and its process-local actor is gone.
+        let _update_guard = self.update_gate.lock().await;
+        let exists: bool = self.store.read_with(|c| Ok(c.query_row(
+            "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",[&session_id],|r|r.get(0))?))?;
+        if !exists { return Err(Error::not_found()); }
+        let live = self.sessions.lock().expect("sessions").get(&session_id).map(|s|s.handle.clone());
         let agy = self.registry.agy_bridge();
         let was_cancelling = agy.as_ref().is_some_and(|agy| agy.is_turn_cancelling(&session_id));
         let (cancelled, _) = cancel_with_agy_fallback(
             agy.as_deref(), &session_id, Some(&run_id), was_cancelling,
-            async { handle.cancel_run(RunId::new(&run_id)).await.map_err(|_| Error::internal()) },
+            async {
+                match &live {
+                    Some(handle) => handle.cancel_run(RunId::new(&run_id)).await.map_err(|_| Error::internal()),
+                    None => Ok(false),
+                }
+            },
         ).await?;
+        if cancelled {
+            let ids:Vec<String>=self.permissions.entries.lock().expect("permissions").iter()
+                .filter(|(_,p)|p.session_id==session_id && p.resolved_decision.is_none()).map(|(id,_)|id.clone()).collect();
+            for id in ids { self.permissions.resolve_cancelled(&id); }
+        }
         if !cancelled {
             if let Some(claude) = self.registry.claude_bridge() {
                 signal_claude_run_cancel(&claude, &run_id).await;
             }
+        }
+        if !cancelled {
+            let idle = match &live {
+                None => true,
+                Some(handle) => matches!(handle.snapshot().await.map_err(|_|Error::internal())?.state, harness_runtime::actor::SessionActorState::Idle),
+            };
+            let pending = self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0);
+            if idle && pending == 0 { self.recover_interrupted(Some(&session_id))?; }
         }
         let op_id = format!("op_{}", auth::random_secret()?);
         let status = if cancelled {
@@ -4469,6 +4496,8 @@ mod review_feature_signal_tests {
 mod w11_review_tests;
 #[cfg(test)]
 mod w16d_tests;
+#[cfg(test)]
+mod recovery_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

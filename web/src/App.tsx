@@ -448,6 +448,7 @@ export function App() {
   };
 
   const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
+    let expired = false;
     setSubmittingPermissions((prev) => ({ ...prev, [permissionId]: true }));
     try {
       const reply=await safeRpc(() =>
@@ -458,9 +459,17 @@ export function App() {
             decision,
           },
           { dedupeKey: `permission.reply:${permissionId}` },
-        ),
+        ).catch(err => {
+          if (err instanceof RpcError && err.codeName === "NOT_FOUND") {
+            expired = true;
+            dispatch({type:"permission.expired",permissionId});
+            setActionFeedback("这个审批已失效");
+            return;
+          }
+          throw err;
+        }),
       );
-      if(reply.ok)setActionFeedback("批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content");
+      if(reply.ok && !expired)setActionFeedback("批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content");
     } finally {
       setSubmittingPermissions((prev) => {
         const next = { ...prev };

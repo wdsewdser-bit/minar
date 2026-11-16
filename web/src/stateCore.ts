@@ -41,7 +41,7 @@ export function backendNotices(events: DurableEvent[]): string[] {
     const data = event.data ?? {};
     if (event.type === "context.handoff_advised") return [String(data.message ?? `Context handoff: ${data.level}`)];
     if (event.type === "provider.warning") return [String(data.message ?? data.code ?? "Provider warning")];
-    if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain")) {
+    if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
       return [String(data.reason ?? "Backend request failed")];
     }
     return [];
@@ -206,6 +206,7 @@ export type StateAction =
       cacheTtlRemainingMs?: number | null;
       observedAtMs?: number;
     }
+  | { type: "permission.expired"; permissionId: string }
   | { type: "notice.push"; message: string }
   | { type: "notice.clear"; index: number };
 
@@ -756,6 +757,11 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       };
     }
 
+    case "permission.expired": {
+      return { ...state, sessions: Object.fromEntries(Object.entries(state.sessions).map(([id,s]) =>
+        [id,{...s,pendingPermissions:s.pendingPermissions.filter(p=>p.permission_id!==action.permissionId)}])),
+        notices: [...state.notices,"这个审批已失效"] };
+    }
     case "notice.push": {
       return {
         ...state,
