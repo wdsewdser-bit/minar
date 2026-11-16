@@ -285,6 +285,14 @@ button:disabled { opacity: 0.45; cursor: not-allowed; }
 
 .pair-bar input { flex: 1 1 220px; min-width: 0; }
 
+/* 配对与断线状态醒目展示 / Prominent pairing and offline state. */
+.auth-controls { display: contents; }
+.pair-bar { border: 2px solid var(--warn); padding: 18px; gap: 12px; font-size: 16px; flex-wrap: wrap; }
+.pair-error { width: 100%; color: var(--warn); font-weight: bold; }
+.device-panel .pair-code { font-size: clamp(32px, 7vw, 48px); letter-spacing: 4px; }
+.device-panel .qr-box svg { width: min(300px, 76vw); }
+button:disabled { cursor: not-allowed; opacity: 0.5; }
+
 /* 配对页：二维码必须是白底，暗色主题下也能扫 / QR must sit on white for scanners */
 .pair-grid { display: flex; flex-wrap: wrap; gap: 12px; align-items: flex-start; }
 .qr-box { background: #fff; padding: 8px; border-radius: 8px; line-height: 0; }

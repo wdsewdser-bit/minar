@@ -11,7 +11,7 @@ use harness_server::{
 };
 use harness_store::{Store, StoreConfig};
 
-const USAGE: &str = "usage: harness serve [--port N] [--data-dir PATH] [--auth-dir PATH] [--config PATH] [--web-dist PATH] [--host HOST:PORT] [--origin SCHEME://HOST:PORT] [--lan] [--lan-address IPV4]";
+const USAGE: &str = "usage: harness serve [--port N] [--data-dir PATH] [--auth-dir PATH] [--config PATH] [--web-dist PATH] [--host HOST:PORT] [--origin SCHEME://HOST:PORT] [--lan] [--lan-address IPV4] [--save-lan] [--no-open]";
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
@@ -31,6 +31,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut hosts = Vec::new();
     let mut origins = Vec::new();
     let mut lan_enabled = false;
+    let mut no_open = false;
+    let mut save_lan = false;
     let mut lan_overrides: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
         // 布尔开关不带值 / Boolean switches take no value.
@@ -38,6 +40,8 @@ async fn main() -> Result<(), Box<dyn Error>> {
             lan_enabled = true;
             continue;
         }
+        if arg == "--no-open" { no_open = true; continue; }
+        if arg == "--save-lan" { save_lan = true; continue; }
         let value = args.next().ok_or("missing option value")?;
         match arg.as_str() {
             "--port" => port = value.parse()?,
@@ -62,6 +66,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     for ip in &lan_ips {
         hosts.push(lan::host_for(*ip, port));
         origins.push(lan::origin_for(*ip, port));
+    }
+    if save_lan {
+        AppConfig::save_lan(config_path.as_deref().unwrap_or(&auth_dir.join("config.json")), &lan_ips)?;
     }
     let lan_url = lan_ips.first().map(|ip| lan::base_url(*ip, port));
 
@@ -119,21 +126,23 @@ async fn main() -> Result<(), Box<dyn Error>> {
     server
         .auth
         .bootstrap(&load_or_create_key(&auth_dir)?, now_ms())?;
-    eprintln!("Harness listening on 127.0.0.1:{port}");
-    if let Some(url) = &lan_url {
-        // 全部入口都列出来，二维码用第一项 / List every entry; the QR payload uses the first one.
-        let entries: Vec<String> = lan_ips.iter().map(|ip| lan::base_url(*ip, port)).collect();
-        eprintln!(
-            "Harness LAN entries: {} (paired devices only; pairing code required)",
-            entries.join(", ")
-        );
-        eprintln!("Harness LAN pairing entry (QR payload base): {url}");
-    }
+    let auth = server.auth.clone();
+    let ready = move || {
+        eprintln!("Harness listening on 127.0.0.1:{port}");
+        if !no_open {
+            let opened = auth.issue_local_login(now_ms()).and_then(|token| {
+                harness_cli::browser::open_local(port, &token).map_err(|_| harness_server::Error::internal())
+            });
+            // 不打印 URL、令牌或底层错误 / Never print the URL, token or underlying errors.
+            eprintln!("{}", if opened.is_ok() { "Default browser launch command executed / 已执行默认浏览器打开命令" } else { "Browser launch failed; use local master-key login / 浏览器打开失败，请在电脑使用主密钥登录" });
+        }
+    };
     let sockets: Vec<SocketAddr> = lan_ips.iter().map(|ip| lan::socket_for(*ip, port)).collect();
     let serve_result = server
-        .serve_lan(
+        .serve_lan_ready(
             port,
             sockets,
+            ready,
             async {
                 let _ = tokio::signal::ctrl_c().await;
             },

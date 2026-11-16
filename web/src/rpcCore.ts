@@ -693,19 +693,25 @@ export async function pairConsume(
   codeOrToken: string,
   label = "web",
   baseUrl = "",
+  local = false,
 ): Promise<{ device_id: string; scopes: string[]; expires_at_ms?: number | null }> {
-  const res = await fetch(`${baseUrl}/auth/pair/consume`, {
+  const res = await fetch(`${baseUrl}/auth/${local ? "local" : "pair"}/consume`, {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({
+    body: JSON.stringify(local ? { token: codeOrToken } : {
       code_or_token: codeOrToken,
       label,
       client_kind: "web",
     }),
   });
   if (!res.ok) {
-    throw new Error(`/auth/pair/consume failed: ${res.status}`);
+    const body = await res.json().catch(() => null);
+    if (body?.error?.message === "MASTER_KEY_LOOPBACK_ONLY") {
+      throw new Error("主密钥只能在电脑本机使用，手机请扫电脑上的配对二维码 / Master key is local-only; scan the PC pairing QR on your phone");
+    }
+    // 不回显服务器正文中的任何令牌 / Never echo arbitrary response bodies or tokens.
+    throw new Error(local ? "本机登录链接已过期或已使用，请重启服务或用主密钥登录 / Local link expired or used; restart or use the master key" : `配对失败 / Pair failed (${res.status})`);
   }
   return await res.json();
 }

@@ -12,6 +12,27 @@ pub fn is_private_lan_host(host: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// 网卡未就绪不影响回环入口，重试可随服务停止取消 / Retry unavailable interfaces without blocking loopback; cancellation follows shutdown.
+pub async fn bind_when_available(addr: SocketAddr, stop: &mut tokio::sync::watch::Receiver<bool>) -> Option<tokio::net::TcpListener> {
+    retry_bind(stop, std::time::Duration::from_secs(10), || tokio::net::TcpListener::bind(addr), || {
+        eprintln!("LAN pending / 等待网卡: {addr}; retry in 10s / 10 秒后重试");
+    }).await
+}
+async fn retry_bind<F, Fut>(stop: &mut tokio::sync::watch::Receiver<bool>, interval: std::time::Duration, mut bind: F, mut pending: impl FnMut()) -> Option<tokio::net::TcpListener>
+where F: FnMut() -> Fut, Fut: std::future::Future<Output = std::io::Result<tokio::net::TcpListener>> {
+    loop {
+        if *stop.borrow() { return None; }
+        match bind().await {
+            Ok(listener) => return Some(listener),
+            Err(_) => pending(),
+        }
+        tokio::select! {
+            _ = stop.wait_for(|stop| *stop) => return None,
+            _ = tokio::time::sleep(interval) => {},
+        }
+    }
+}
+
 /// 排序权重：192.168/16 最像家用网段 / Home routers most often hand out 192.168/16.
 fn rank(ip: Ipv4Addr) -> Option<u8> {
     if !ip.is_private() || ip.is_loopback() || ip.is_link_local() || ip.is_unspecified() {
@@ -124,6 +145,24 @@ fn platform_addresses() -> Vec<Ipv4Addr> {
 mod tests {
     use super::*;
 
+    #[tokio::test]
+    async fn unavailable_address_retries_then_binds_and_can_be_cancelled() {
+        let (_stop, mut rx) = tokio::sync::watch::channel(false);
+        let mut attempts = 0;
+        let listener = retry_bind(&mut rx, std::time::Duration::from_millis(1), || {
+            attempts += 1;
+            let first = attempts == 1;
+            async move {
+                if first { Err(std::io::Error::from(std::io::ErrorKind::AddrNotAvailable)) }
+                else { tokio::net::TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await }
+            }
+        }, || {}).await.unwrap();
+        assert_eq!(attempts, 2);
+        assert!(listener.local_addr().unwrap().ip().is_loopback());
+        let (stop, mut rx) = tokio::sync::watch::channel(false);
+        stop.send(true).unwrap();
+        assert!(bind_when_available("10.255.255.254:8787".parse().unwrap(), &mut rx).await.is_none());
+    }
     #[test]
     fn private_predicate_excludes_public_and_benchmark_ranges() {
         assert!(is_private_lan_host("192.168.1.6"));

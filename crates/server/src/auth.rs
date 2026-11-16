@@ -32,6 +32,9 @@ const PAIR_DOMAIN: &[u8] = b"harness.pair-code.v1\0";
 /// auth.key 对应的根设备 id / Root device id bound to auth.key.
 pub const LOCAL_ADMIN_ID: &str = "local-admin";
 pub const COOKIE_NAME: &str = "harness_session";
+/// 浏览器凭据滑动保留 400 天 / Sliding browser credential lifetime: 400 days.
+pub const COOKIE_MAX_AGE: i64 = 400 * 24 * 60 * 60;
+pub const COOKIE_RENEW_MS: i64 = 24 * 60 * 60 * 1000;
 pub const ALL_SCOPES: [DeviceScope; 5] = [
     DeviceScope::Read,
     DeviceScope::Send,
@@ -288,13 +291,57 @@ fn reject_root_revoke(id: &str) -> Result<()> {
 pub struct Auth {
     pub store: Store,
     connections: Arc<Mutex<HashMap<String, watch::Sender<bool>>>>,
+    local_login: Arc<Mutex<Option<(String, i64)>>>,
 }
 impl Auth {
     pub fn new(store: Store) -> Self {
         Self {
             store,
             connections: Arc::default(),
+            local_login: Arc::default(),
         }
+    }
+    /// 根身份只用于服务端生成配对码 / Root identity only for server-generated pairing grants.
+    pub fn local_admin(&self) -> Result<Device> {
+        let (id, label, scopes, auth_revision, created_at_ms, expires_at_ms, revoked_at_ms) =
+            self.store.read_with(|c| Ok(c.query_row(
+                "SELECT id,label,scopes_json,auth_revision,created_at_ms,expires_at_ms,revoked_at_ms FROM device WHERE id='local-admin'",
+                [], |r| Ok((r.get(0)?, r.get(1)?, r.get::<_, String>(2)?, r.get(3)?, r.get(4)?, r.get(5)?, r.get(6)?)),
+            )?))?;
+        Ok(Device {
+            id, label, scopes: serde_json::from_str(&scopes)?, auth_revision,
+            created_at_ms, expires_at_ms, revoked_at_ms,
+        })
+    }
+    /// 只在内存保存域分离哈希；重新签发会替换旧链接 / Memory-only domain-separated hash; reissue replaces the old link.
+    pub fn issue_local_login(&self, at: i64) -> Result<String> {
+        let token = random_secret()?;
+        let expires = at.checked_add(60_000).ok_or_else(Error::invalid)?;
+        *self.local_login.lock().map_err(|_| Error::internal())? = Some((digest(b"harness.local-login.v1\0", &token), expires));
+        Ok(token)
+    }
+    /// 入口由监听器决定，拒绝远程请求时不消费令牌 / Listener decides ingress; remote rejection does not burn the token.
+    pub fn consume_local_login(&self, token: &str, loopback: bool, at: i64) -> Result<(PairGrant, String)> {
+        if !loopback || !valid_secret(token) { return Err(Error::unauthenticated()); }
+        {
+            let mut pending = self.local_login.lock().map_err(|_| Error::internal())?;
+            let valid = pending.as_ref().is_some_and(|(hash, expires)| at < *expires && *hash == digest(b"harness.local-login.v1\0", token));
+            if !valid { return Err(Error::unauthenticated()); }
+            *pending = None;
+        }
+        let actor = self.local_admin()?;
+        let (code, _) = self.create_pair(&actor, ALL_SCOPES.to_vec(), 1, at)?;
+        self.consume(&code, "Local browser", "web", true, at)
+    }
+    /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
+    pub fn renew_cookie(&self, headers: &HeaderMap, at: i64) -> Result<Option<String>> {
+        let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
+        let device = self.cookie_session(headers, at)?;
+        let changed = self.store.write_with(move |tx, _| Ok(tx.execute(
+            "UPDATE device SET last_seen_at_ms=?2 WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2) AND (last_seen_at_ms IS NULL OR last_seen_at_ms<=?3)",
+            (&device.id, at, at - COOKIE_RENEW_MS),
+        )?))?;
+        Ok((changed > 0).then_some(token))
     }
     pub fn bootstrap(&self, secret: &str, at: i64) -> Result<()> {
         if !valid_secret(secret) {
@@ -523,6 +570,9 @@ impl Auth {
         {
             return Err(Error::invalid());
         }
+        if !loopback && !short && self.by_token(secret, at).is_ok_and(|d| d.id == LOCAL_ADMIN_ID) {
+            return Err(Error::rpc(-32001, "MASTER_KEY_LOOPBACK_ONLY"));
+        }
         let code_hash = pair_hash(secret);
         let master_hash = digest(TOKEN_DOMAIN, secret);
         let token = random_secret()?;
@@ -545,7 +595,7 @@ impl Auth {
                 // 主密钥只在真实回环链路上生效；局域网请求即使伪造回环 Origin 也拿不到管理员 / Master key only on a real loopback ingress.
                 if short || !loopback || !valid {return Ok(None);} serde_json::to_string(&ALL_SCOPES)?
             }};
-            tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
+            tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms,last_seen_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?6)",(&id2,label,kind,token_hash,&scopes,at))?;
             if is_pair {tx.execute("UPDATE pair_code SET consumed_at_ms=?2,consumed_by_device_id=?3 WHERE code_hash=?1",(code_hash,at,&id2))?;}
             let scopes:Vec<DeviceScope>=serde_json::from_str(&scopes)?;
             device_event!(tx,event_id,&id2,"paired",&scopes,at);

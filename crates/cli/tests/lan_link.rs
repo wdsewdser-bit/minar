@@ -259,6 +259,105 @@ async fn wait_listening(ip: Ipv4Addr, port: u16, child: &mut Child) {
     }
 }
 
+/// 独立端口，不触碰用户默认服务 / Isolated port; never touches the user's default service.
+#[ignore = "W16c 真实 WG 手机链路 / real WG phone chain"]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn w16c_cookie_saved_address_browser_and_missing_interface() {
+    let ip: Ipv4Addr = "10.0.0.2".parse().unwrap();
+    let port = 18788;
+    let dir = tempfile::tempdir().unwrap();
+    let auth_dir = dir.path().join("auth");
+    let data_dir = dir.path().join("data");
+    std::fs::create_dir_all(&auth_dir).unwrap();
+    let mut cfg = harness_cli::config::AppConfig::default();
+    cfg.providers.clear();
+    cfg.web_dist = Some(web_dist());
+    std::fs::write(auth_dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
+    let spawn = |extra: &[&str], log_name: &str| {
+        let log = std::fs::File::create(dir.path().join(log_name)).unwrap();
+        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        command.args(["serve", "--port", &port.to_string(), "--auth-dir"]).arg(&auth_dir)
+            .arg("--data-dir").arg(&data_dir).args(extra).stdout(Stdio::null()).stderr(Stdio::from(log));
+        ChildGuard(command.spawn().unwrap())
+    };
+    let mut child = spawn(&["--no-open", "--lan-address", "10.0.0.2", "--save-lan"], "phone.log");
+    wait_listening(ip, port, &mut child.0).await;
+    let saved = harness_cli::config::AppConfig::load(None, &auth_dir).unwrap();
+    assert_eq!(saved.lan.addresses, vec!["10.0.0.2"]);
+    assert!(saved.lan.enabled);
+    let host = format!("{ip}:{port}");
+    let origin = format!("http://{host}");
+    let master = std::fs::read_to_string(auth_dir.join("auth.key")).unwrap();
+    let log = std::fs::read_to_string(dir.path().join("phone.log")).unwrap();
+    assert!(log.contains("Harness LAN entry / 手机入口: http://10.0.0.2:18788"));
+    let code = log.lines().find_map(|line| line.split_once("/#p=").map(|(_, code)| code.trim())).expect("startup pairing link printed");
+    assert!(!log.contains("#local="));
+    let (status, _, body) = http((ip, port), "POST", "/auth/pair/consume", host.clone(), Some(origin.clone()), None,
+        json!({"code_or_token":master,"label":"phone","client_kind":"web"}).to_string()).await;
+    assert_eq!(status, 401);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap()["error"]["message"], "MASTER_KEY_LOOPBACK_ONLY");
+    let (status, headers, body) = http((ip, port), "POST", "/auth/pair/consume", host.clone(), Some(origin.clone()), None,
+        json!({"code_or_token":code,"label":"w16c-phone","client_kind":"web"}).to_string()).await;
+    assert_eq!(status, 200);
+    let raw_cookie = headers.iter().find(|(k, _)| k == "set-cookie").unwrap().1.clone();
+    assert!(raw_cookie.contains("Max-Age=34560000"));
+    assert!(raw_cookie.contains("HttpOnly; SameSite=Strict"));
+    let cookie = raw_cookie.split(';').next().unwrap().strip_prefix("harness_session=").unwrap().to_owned();
+    let device_id = serde_json::from_str::<Value>(&body).unwrap()["device_id"].as_str().unwrap().to_owned();
+    for _ in 0..2 {
+        let (status, _, _) = http((ip, port), "GET", "/auth/session", host.clone(), Some(origin.clone()), Some(cookie.clone()), String::new()).await;
+        assert_eq!(status, 200);
+    }
+    let mut phone = connect(ip, port, Some(&origin), Some(&cookie), None).await.unwrap();
+    assert!(initialize(&mut phone, "w16c-phone").await.get("result").is_some());
+    phone.close(None).await.unwrap();
+    drop(phone);
+    let mut fresh_phone = connect(ip, port, Some(&origin), Some(&cookie), None).await.unwrap();
+    assert!(initialize(&mut fresh_phone, "w16c-phone-reopened").await.get("result").is_some());
+    let mut admin = connect(Ipv4Addr::LOCALHOST, port, None, None, Some(&master)).await.unwrap();
+    assert!(initialize(&mut admin, "w16c-desktop").await.get("result").is_some());
+    let result = call_expect(&mut admin, "revoke", "device.revoke", json!({"device_id":device_id,"command":command("w16c-revoke")})).await;
+    assert!(result.get("result").is_some());
+    let (status, _, _) = http((ip, port), "GET", "/auth/session", host.clone(), Some(origin.clone()), Some(cookie.clone()), String::new()).await;
+    assert_eq!(status, 401);
+    assert!(matches!(connect(ip, port, Some(&origin), Some(&cookie), None).await, Err(tungstenite::Error::Http(response)) if response.status().as_u16() == 401));
+    drop(fresh_phone);
+    drop(admin);
+    drop(child);
+    eprintln!("[W16c] real CLI 10.0.0.2:18788: startup pairing link printed; master key 401 MASTER_KEY_LOOPBACK_ONLY; phone POST 200; HttpOnly SameSite=Strict Max-Age=34560000; two fresh HTTP + reopened WS authenticated; revoke -> HTTP/WS 401");
+    // 不再带 LAN 参数，验证保存地址；真实执行默认浏览器命令 / No LAN arguments: reuse the saved address and execute the browser launcher.
+    let mut child = spawn(&[], "browser.log");
+    wait_listening(ip, port, &mut child.0).await;
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        let log = std::fs::read_to_string(dir.path().join("browser.log")).unwrap();
+        if log.contains("Default browser launch command executed") {
+            assert!(!log.contains("#local="));
+            break;
+        }
+        assert!(Instant::now() < deadline, "browser command not executed");
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    drop(child);
+    eprintln!("[W16c] real CLI without LAN override reloaded 10.0.0.2; default browser launch command executed; no login fragment in logs");
+    let mut child = spawn(&["--no-open", "--lan-address", "10.255.255.254"], "pending.log");
+    wait_listening(Ipv4Addr::LOCALHOST, port, &mut child.0).await;
+    let deadline = Instant::now() + Duration::from_secs(14);
+    loop {
+        let log = std::fs::read_to_string(dir.path().join("pending.log")).unwrap();
+        if log.matches("LAN pending").count() >= 2 { break; }
+        assert!(Instant::now() < deadline, "LAN retry not observed");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    let (status, _, _) = http((Ipv4Addr::LOCALHOST, port), "GET", "/healthz", format!("127.0.0.1:{port}"), None, None, String::new()).await;
+    assert_eq!(status, 200);
+    drop(child);
+    let path = dir.path().to_owned();
+    dir.close().unwrap();
+    assert!(!path.exists());
+    eprintln!("[W16c] missing 10.255.255.254: two bind attempts at 10s interval; loopback still 200; all owned CLI services stopped and temporary data removed");
+}
+
 #[ignore = "真实局域网链路：启动 harness serve --lan 并走本机局域网 IP / real LAN chain"]
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn lan_pair_resume_and_revoke_over_the_real_binary() {
@@ -272,7 +371,7 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     let origin = format!("http://{lan_ip}:{port}");
     let mut child = ChildGuard(
         Command::new(env!("CARGO_BIN_EXE_harness"))
-            .args(["serve", "--port", &port.to_string()])
+            .args(["serve", "--no-open", "--port", &port.to_string()])
             .arg("--auth-dir")
             .arg(&auth_dir)
             .arg("--data-dir")

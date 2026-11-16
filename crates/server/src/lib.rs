@@ -148,6 +148,7 @@ impl Server {
             .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
             .route("/auth/pair/consume", post(consume))
+            .route("/auth/local/consume", post(consume_local))
             .route("/auth/session", get(session))
             .route("/auth/logout", post(logout))
             .layer(DefaultBodyLimit::max(1024 * 1024))
@@ -166,7 +167,7 @@ impl Server {
         port: u16,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.serve_on(port, Vec::new(), shutdown).await
+        self.serve_on(port, Vec::new(), || {}, shutdown).await
     }
     /// 在回环之外额外监听局域网地址；局域网地址必须是私网 IPv4 / Additionally listen on explicit private LAN addresses.
     pub async fn serve_lan(
@@ -175,35 +176,53 @@ impl Server {
         lan: Vec<std::net::SocketAddr>,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        self.serve_on(port, lan, shutdown).await
+        self.serve_on(port, lan, || {}, shutdown).await
+    }
+    /// 回环绑定成功后才启动浏览器 / Open the browser only after loopback has bound.
+    pub async fn serve_lan_ready(
+        self, port: u16, lan: Vec<std::net::SocketAddr>, ready: impl FnOnce() + Send + 'static,
+        shutdown: impl std::future::Future<Output = ()> + Send + 'static,
+    ) -> std::io::Result<()> {
+        self.serve_on(port, lan, ready, shutdown).await
     }
     async fn serve_on(
         self,
         port: u16,
         lan: Vec<std::net::SocketAddr>,
+        ready: impl FnOnce() + Send + 'static,
         shutdown: impl std::future::Future<Output = ()> + Send + 'static,
     ) -> std::io::Result<()> {
-        let loopback = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
-        let mut listeners = vec![(loopback, false)];
-        for addr in lan {
+        for addr in &lan {
             if addr.ip().is_loopback() || !lan::is_private_lan_host(&addr.ip().to_string()) {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidInput,
                     "LAN listener must be a private IPv4 address",
                 ));
             }
-            listeners.push((tokio::net::TcpListener::bind(addr).await?, true));
         }
+        let loopback = tokio::net::TcpListener::bind((std::net::Ipv4Addr::LOCALHOST, port)).await?;
         let (stop, stop_rx) = tokio::sync::watch::channel(false);
         let mut tasks = Vec::new();
-        for (listener, is_lan) in listeners {
-            let router = if is_lan {
-                self.clone().router_lan()
-            } else {
-                self.clone().router()
-            };
+        let router = self.clone().router();
+        let mut local_stop = stop_rx.clone();
+        tasks.push(tokio::spawn(async move {
+            axum::serve(loopback, router).with_graceful_shutdown(async move {
+                let _ = local_stop.wait_for(|stop| *stop).await;
+            }).await
+        }));
+        for addr in lan {
+            let server = self.clone();
             let mut stop_rx = stop_rx.clone();
             tasks.push(tokio::spawn(async move {
+                let Some(listener) = lan::bind_when_available(addr, &mut stop_rx).await else { return Ok(()); };
+                let base = format!("http://{addr}");
+                eprintln!("Harness LAN entry / 手机入口: {base}");
+                if let Ok(actor) = server.auth.local_admin() {
+                    if let Ok((code, _)) = server.auth.create_pair_short(&actor, vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve], 120, auth::now_ms()) {
+                        eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
+                    }
+                }
+                let router = server.router_lan();
                 axum::serve(listener, router)
                     .with_graceful_shutdown(async move {
                         let _ = stop_rx.wait_for(|stop| *stop).await;
@@ -211,6 +230,7 @@ impl Server {
                     .await
             }));
         }
+        ready();
         shutdown.await;
         let _ = stop.send(true);
         let mut result = Ok(());
@@ -238,7 +258,17 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     if request.uri().query().is_some() {
         return Error::invalid().into_response();
     }
+    let renew_headers = matches!(request.uri().path(), "/auth/session" | "/rpc").then(|| request.headers().clone());
     let mut response = next.run(request).await;
+    if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
+        if let Some(headers) = renew_headers {
+            if let Ok(Some(token)) = server.auth.renew_cookie(&headers, auth::now_ms()) {
+                if let Ok(value) = session_cookie(&token, headers.get("origin").or_else(|| headers.get("referer")).and_then(|o| o.to_str().ok()).is_some_and(|o| o.starts_with("https://"))) {
+                    response.headers_mut().insert(header::SET_COOKIE, value);
+                }
+            }
+        }
+    }
     response.headers_mut().insert(
         header::CACHE_CONTROL,
         header::HeaderValue::from_static("no-store"),
@@ -311,6 +341,29 @@ async fn static_asset(
     )
         .into_response()
 }
+fn session_cookie(token: &str, secure: bool) -> Result<header::HeaderValue> {
+    let secure = if secure { "; Secure" } else { "" };
+    format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
+        .parse().map_err(|_| Error::internal())
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalConsume { token: String }
+async fn consume_local(
+    State(server): State<Server>,
+    Extension(ingress): Extension<Ingress>,
+    headers: HeaderMap,
+    input: std::result::Result<Json<LocalConsume>, axum::extract::rejection::JsonRejection>,
+) -> Result<Response> {
+    // JSON 拒绝信息也不反射客户端秘密 / Even JSON rejection errors must not reflect client secrets.
+    let Json(input) = input.map_err(|_| Error::invalid())?;
+    let origin = server.allowlist.check(&headers)?;
+    let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
+    let (grant, token) = server.auth.consume_local_login(&input.token, local, auth::now_ms())?;
+    let mut response = Json(grant).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, origin.is_some_and(|o| o.starts_with("https://")))?);
+    Ok(response)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Consume {
@@ -349,17 +402,7 @@ async fn consume(
     let mut response;
     if let Some(o) = origin {
         response = Json(grant).into_response();
-        let secure = if o.starts_with("https://") {
-            "; Secure"
-        } else {
-            ""
-        };
-        response.headers_mut().insert(
-            header::SET_COOKIE,
-            format!("{COOKIE_NAME}={token}; Path=/; HttpOnly; SameSite=Strict{secure}")
-                .parse()
-                .map_err(|_| Error::internal())?,
-        );
+        response.headers_mut().insert(header::SET_COOKIE, session_cookie(&token, o.starts_with("https://"))?);
     } else {
         grant.token = Some(token);
         response = Json(grant).into_response();

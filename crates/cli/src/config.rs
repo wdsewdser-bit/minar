@@ -237,6 +237,17 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 显式保存监听地址，保留其他配置与未知字段 / Explicitly save listeners, preserving other and unknown fields.
+    pub fn save_lan(path: &Path, addresses: &[Ipv4Addr]) -> Result<(), Box<dyn std::error::Error>> {
+        let mut value = if path.is_file() { serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path)?)? }
+            else { serde_json::to_value(Self::default())? };
+        if !value.is_object() { return Err("config must be an object".into()); }
+        value["lan"] = serde_json::json!({"enabled": !addresses.is_empty(), "addresses": addresses.iter().map(ToString::to_string).collect::<Vec<_>>()});
+        if let Some(parent) = path.parent() { std::fs::create_dir_all(parent)?; }
+        std::fs::write(path, serde_json::to_string_pretty(&value)?)?;
+        Ok(())
+    }
+
     /// 从 JSON 文件读取配置；若未指定且默认路径不存在则返回内置默认配置。
     /// Load JSON config from path; returns default config when default file is absent.
     pub fn load(explicit_path: Option<&Path>, auth_dir: &Path) -> Result<Self, Box<dyn std::error::Error>> {
@@ -387,6 +398,23 @@ mod tests {
         assert!(AppConfig::load(Some(&path), dir.path()).is_err());
     }
 
+    #[test]
+    fn saved_lan_round_trips_without_losing_other_config() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut value = serde_json::to_value(AppConfig::default()).unwrap();
+        value["future_field"] = serde_json::json!({"keep":true});
+        std::fs::write(&path, serde_json::to_string(&value).unwrap()).unwrap();
+        AppConfig::save_lan(&path, &["10.0.0.2".parse().unwrap()]).unwrap();
+        let loaded = AppConfig::load(Some(&path), dir.path()).unwrap();
+        assert_eq!(resolve_lan_addresses(&loaded.lan, false, &[]).unwrap(), vec!["10.0.0.2".parse::<Ipv4Addr>().unwrap()]);
+        let saved: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(saved["future_field"], value["future_field"]);
+        assert_eq!(saved["providers"], value["providers"]);
+        std::fs::write(&path, "invalid JSON").unwrap();
+        assert!(AppConfig::save_lan(&path, &[]).is_err());
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "invalid JSON");
+    }
     #[test]
     fn lan_is_off_by_default() {
         let cfg = LanConfig::default();

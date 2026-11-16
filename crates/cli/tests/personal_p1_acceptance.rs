@@ -1783,6 +1783,7 @@ async fn live_backend(kind: &str, model: &str) {
         Command::new(env!("CARGO_BIN_EXE_harness"))
             .args([
                 "serve",
+                "--no-open",
                 "--port",
                 &port.to_string(),
                 "--lan-address",

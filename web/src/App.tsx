@@ -12,10 +12,9 @@ import {
 } from "./rpc.tsx";
 import {
   PHONE_PAIR_SCOPES,
-  formatPairCode,
   isLanEntry,
   normalizePairCode,
-  parsePairFragment,
+  watchLoginFragments,
   type DeviceRow,
   type PairInfo,
 } from "./pairingCore.ts";
@@ -58,6 +57,9 @@ export function App() {
   const [view, setView] = createSignal<"chat" | "settings" | "devices">("chat");
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
   const [pairCode, setPairCode] = createSignal("");
+  const [pairError, setPairError] = createSignal("");
+  const [pairBusy, setPairBusy] = createSignal(false);
+  const ready = () => !!authSession() && state().connection.status === "connected";
   const [composerText, setComposerText] = createSignal("");
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
   const [targetCheckpointId, setTargetCheckpointId] = createSignal("cp-latest");
@@ -263,21 +265,28 @@ export function App() {
       client.disconnect();
     });
 
-    // 扫码进来时地址栏片段里带一次性码 / A scanned link carries the one-shot code in the fragment.
-    const fragmentCode = parsePairFragment(window.location.hash);
-    if (fragmentCode) setPairCode(formatPairCode(fragmentCode));
-
+    const fragments = watchLoginFragments(window, pairWith);
+    const refreshAuth = async () => {
+      if (!authSession()) return;
+      try {
+        const session = await fetchAuthSession();
+        setAuthSession(session);
+        if (!session) client.disconnect();
+      } catch { /* 离线保留重连机会 / Keep reconnect possible while offline. */ }
+    };
+    const authTimer = setInterval(() => void refreshAuth(), 12 * 60 * 60 * 1000);
+    const visible = () => { if (document.visibilityState === "visible") void refreshAuth(); };
+    document.addEventListener("visibilitychange", visible);
+    onCleanup(() => {
+      fragments.dispose(); clearInterval(authTimer);
+      document.removeEventListener("visibilitychange", visible);
+    });
+    if (await fragments.initial) return;
     try {
       const session = await fetchAuthSession();
       setAuthSession(session);
-      if (session) {
-        await connectAndBootstrap();
-      } else if (fragmentCode) {
-        await pairWith(fragmentCode);
-      }
-    } catch {
-      // Not authenticated yet or offline
-    }
+      if (session) await connectAndBootstrap();
+    } catch { /* 尚未认证或离线 / Not authenticated yet or offline. */ }
   });
 
   createEffect(() => {
@@ -314,15 +323,18 @@ export function App() {
 
   const quotaOrder = ["agy:gemini", "agy:argon", "claude:weekly"];
 
-  /** 消费一次性配对码；成功后从地址栏抹掉片段，短期码不留在历史里。 */
-  /** Consume the one-shot code, then drop the URL fragment so it does not linger in history. */
-  const pairWith = async (raw: string): Promise<boolean> => {
+  /** 消费一次性凭据；片段入口已在调用前清除秘密。/ Consume one-shot credentials; fragment ingress clears secrets before calling. */
+  const pairWith = async (raw: string, local = false): Promise<boolean> => {
+    setPairBusy(true);
+    setPairError("");
     const normalized = normalizePairCode(raw);
     const codeOrKey = normalized ?? raw.trim();
-    if (!codeOrKey) return false;
+    if (!codeOrKey) { setPairBusy(false); return false; }
     try {
       const label = isLanEntry(window.location.hostname) ? "phone" : "web-client";
-      await pairConsume(codeOrKey, label);
+      await pairConsume(codeOrKey, label, "", local);
+      client.disconnect();
+      if (local) setView("devices");
       setPairCode("");
       if (window.location.hash.startsWith("#p=")) {
         window.history.replaceState(null, "", window.location.pathname);
@@ -334,12 +346,9 @@ export function App() {
       }
       return true;
     } catch (err) {
-      dispatch({
-        type: "notice.push",
-        message: `配对失败 / Pair failed: ${err instanceof Error ? err.message : String(err)}`,
-      });
+      setPairError(err instanceof Error ? err.message : String(err));
       return false;
-    }
+    } finally { setPairBusy(false); }
   };
 
   const handlePair = async (e: Event) => {
@@ -528,6 +537,7 @@ export function App() {
         </div>
 
         <div class="topbar-actions">
+          <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""}>
           <button
             type="button"
             class="btn-secondary btn-sm show-mobile"
@@ -548,7 +558,7 @@ export function App() {
               class={view() === "devices" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
               onClick={() => setView((v) => (v === "devices" ? "chat" : "devices"))}
             >
-              📱 手机 / Phone
+              📱 手机配对 / Pair phone
             </button>
           </Show>
           <button
@@ -558,8 +568,9 @@ export function App() {
           >
             {view() === "settings" ? "返回对话 / Chat" : "设置 / Settings"}
           </button>
+          </fieldset>
           <Show when={authSession()}>
-            <button type="button" class="btn-secondary btn-sm" onClick={handleLogout}>
+            <button type="button" class="btn-secondary btn-sm" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""} onClick={handleLogout}>
               注销 / Logout
             </button>
           </Show>
@@ -598,7 +609,9 @@ export function App() {
       {/* Pair / Auth Banner when disconnected */}
       <Show when={!authSession() && state().connection.status !== "connected"}>
         <form class="pair-bar" onSubmit={handlePair}>
-          <span>未配对 / Unpaired:</span>
+          <strong>先配对 / Pair first</strong>
+          <span>手机请扫电脑“手机配对”页上的二维码，配对一次即可。/ Scan the PC pairing QR once.</span>
+          <Show when={pairError()}><span role="alert" class="pair-error">{pairError()}</span></Show>
           <input
             type="text"
             inputmode="text"
@@ -609,12 +622,14 @@ export function App() {
             value={pairCode()}
             onInput={(e) => setPairCode(e.currentTarget.value)}
           />
-          <button type="submit" class="btn-primary btn-sm">
+          <button type="submit" class="btn-primary btn-sm" disabled={pairBusy()}>
             配对连接 / Pair & Connect
           </button>
         </form>
       </Show>
 
+      <Show when={!ready()}><div class="badge-warn" role="status">先配对；已配对请等待重新连接 / Pair first, or wait for reconnection</div></Show>
+      <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""}>
       <Show
         when={view() === "chat"}
         fallback={
@@ -986,6 +1001,7 @@ export function App() {
           </For>
         </Show>
       </footer>
+      </fieldset>
     </div>
   );
 }

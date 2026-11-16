@@ -17,10 +17,10 @@ import {
 import type { DurableEvent, LiveBlock } from "../src/types.ts";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const HARNESS_BIN =
+const HARNESS_BIN = process.env.HARNESS_TEST_BIN ?? (
   process.platform === "win32"
     ? "D:/harness-target/debug/harness.exe"
-    : "D:/harness-target/debug/harness";
+    : "D:/harness-target/debug/harness");
 
 function getFreePort(): Promise<number> {
   return new Promise((resolve, reject) => {
@@ -401,6 +401,7 @@ test("W11 e2e: harness serve + mock provider SSE + rpcCore streaming & resume", 
     HARNESS_BIN,
     [
       "serve",
+      "--no-open",
       "--port",
       String(port),
       "--data-dir",
@@ -721,7 +722,7 @@ test("W11 e2e: real tool execution and permission/sandbox gate via harness serve
   const stderrBuf: string[] = [];
   const child = spawn(
     HARNESS_BIN,
-    ["serve", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
+    ["serve", "--no-open", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },
@@ -949,7 +950,7 @@ test("W12 e2e: persistent run_code h.read and vm.createContext isolation via har
   const stderrBuf: string[] = [];
   const child = spawn(
     HARNESS_BIN,
-    ["serve", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
+    ["serve", "--no-open", "--port", String(port), "--data-dir", dataDir, "--auth-dir", authDir, "--config", configPath],
     {
       cwd: path.resolve(__dirname, "../.."),
       env: { ...process.env, HARNESS_E2E_MOCK_KEY: "e2e-mock-secret" },

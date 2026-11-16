@@ -1,4 +1,4 @@
-import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount, untrack } from "solid-js";
 import { qrSvg } from "./qr.ts";
 import {
   PHONE_PAIR_SCOPES,
@@ -71,10 +71,14 @@ export function Devices(props: DevicesProps) {
 
   // 连接建立后自动拉一次设备列表 / Load the device list once the socket is up.
   createEffect(() => {
-    if (props.connected) void refresh();
+    if (props.connected) {
+      void untrack(refresh);
+      if (!untrack(pair)) void untrack(handleCreate);
+    }
   });
 
   async function handleCreate() {
+    if (!props.connected || busy()) return;
     setBusy("pair");
     try {
       const info = await props.createPair();
@@ -121,9 +125,8 @@ export function Devices(props: DevicesProps) {
           </button>
         </div>
         <p class="muted small">
-          手机与电脑连同一个局域网；扫二维码或手输 8 位短码，码两分钟内有效且只能用一次。
-          Phone and PC on the same LAN: scan the QR or type the 8-char code. It expires in minutes and
-          works once.
+          手机能访问电脑入口即可（同一局域网或已有 VPN）；扫码自动配对，8 位码两分钟内有效且只能用一次。
+          Use the same LAN or your existing VPN. Scanning pairs automatically; the 8-char code expires in two minutes and works once.
         </p>
         <Show
           when={pair()}
@@ -213,7 +216,7 @@ export function Devices(props: DevicesProps) {
                   <button
                     type="button"
                     class="btn-danger btn-sm"
-                    disabled={isRevoked(device) || busy() === device.id}
+                    disabled={!props.connected || isRevoked(device) || busy() === device.id}
                     onClick={() => void handleRevoke(device.id)}
                   >
                     撤销 / Revoke

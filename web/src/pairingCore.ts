@@ -39,7 +39,9 @@ export function parsePairFragment(value: string): string | null {
     const [rawKey, rawValue] = part.split("=");
     if (!rawValue) continue;
     if (rawKey === "p" || rawKey === "pair" || rawKey === "code") {
-      const code = normalizePairCode(decodeURIComponent(rawValue));
+      let decoded: string;
+      try { decoded = decodeURIComponent(rawValue); } catch { continue; }
+      const code = normalizePairCode(decoded);
       if (code) return code;
     }
   }
@@ -94,6 +96,27 @@ export function describeScopes(scopes: string[]): string {
     exec: "执行",
   };
   return scopes.map((scope) => names[scope] ?? scope).join("·") || "—";
+}
+
+/** 启动与 hashchange 共用；兑换前清片段，队列避免并发消费 / Shared startup/hashchange path; clear before exchange and serialize consumption. */
+export function watchLoginFragments(
+  target: Pick<Window, "location" | "history" | "addEventListener" | "removeEventListener">,
+  consume: (secret: string, local: boolean) => Promise<unknown>,
+): { initial: Promise<boolean>; dispose: () => void } {
+  let pending = Promise.resolve();
+  const handle = (): Promise<boolean> => {
+    const hash = target.location.hash;
+    const local = /^#local=([a-f0-9]{64})$/.exec(hash)?.[1];
+    const pair = parsePairFragment(hash);
+    if (!local && !pair) return Promise.resolve(false);
+    target.history.replaceState(null, "", target.location.pathname + target.location.search);
+    const next = pending.then(() => consume(local ?? pair!, !!local));
+    pending = next.then(() => {}, () => {});
+    return next.then(() => true, () => true);
+  };
+  const changed = () => { void handle(); };
+  target.addEventListener("hashchange", changed);
+  return { initial: handle(), dispose: () => target.removeEventListener("hashchange", changed) };
 }
 
 /** 手机入口是否走局域网（非回环）/ Whether the phone entry is on the LAN rather than loopback. */

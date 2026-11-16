@@ -206,6 +206,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     let log = std::fs::File::create(&log_path).unwrap();
     let mut serve = Command::new(env!("CARGO_BIN_EXE_harness"))
         .arg("serve")
+        .arg("--no-open")
         .args(["--port", &port.to_string()])
         .arg("--auth-dir")
         .arg(&auth_dir)
