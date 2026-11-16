@@ -56,7 +56,7 @@ test("countdown and entry helpers", () => {
   assert.equal(isLanEntry("192.168.1.6"), true);
   assert.equal(isLanEntry("localhost"), false);
   assert.equal(isLanEntry("127.0.0.1"), false);
-  assert.equal(describeScopes([...PHONE_PAIR_SCOPES]), "读·发·批");
+  assert.equal(describeScopes([...PHONE_PAIR_SCOPES]), "读·发·批·执行");
   assert.equal(isRevoked({ id: "d", label: "l", scopes: [], created_at_ms: 0, revoked_at_ms: 5 }), true);
   assert.equal(isRevoked({ id: "d", label: "l", scopes: [], created_at_ms: 0, revoked_at_ms: null }), false);
 });

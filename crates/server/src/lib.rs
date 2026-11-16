@@ -229,7 +229,7 @@ impl Server {
                 let base = format!("http://{}", listener.local_addr()?);
                 eprintln!("Harness LAN entry / 手机入口: {base}");
                 if let Ok(actor) = server.auth.local_admin() {
-                    if let Ok((code, _)) = server.auth.create_pair_short(&actor, vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve], 120, auth::now_ms()) {
+                    if let Ok((code, _)) = server.auth.create_pair_short(&actor, vec![harness_types::DeviceScope::Read, harness_types::DeviceScope::Send, harness_types::DeviceScope::Approve, harness_types::DeviceScope::Exec], 120, auth::now_ms()) {
                         eprintln!("Phone pairing / 手机配对 (120s, one use): {base}/#p={code}");
                     }
                 }

@@ -16,6 +16,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 2,
     sql: include_str!("../migrations/0002_canonical_user_messages.sql"),
+}, Migration {
+    version: 3,
+    sql: include_str!("../migrations/0003_single_user_exec.sql"),
 }];
 
 pub fn sql_checksum(sql: &str) -> String {

@@ -10,8 +10,8 @@ export const PAIR_CODE_ALPHABET = "0123456789ABCDEFGHJKMNPQRSTVWXYZ";
 export const ROOT_DEVICE_ID = "local-admin";
 export const PAIR_CODE_LENGTH = 8;
 
-/** 手机默认拿到的权限：读、发、审批；不含管理与执行。/ Phone defaults: read, send, approve; never manage or exec. */
-export const PHONE_PAIR_SCOPES: Array<"read" | "send" | "approve"> = ["read", "send", "approve"];
+/** 单用户自己的设备可执行文件操作，但不自动授予管理权限。/ Personal devices may execute, without granting Manage. */
+export const PHONE_PAIR_SCOPES: Array<"read" | "send" | "approve" | "exec"> = ["read", "send", "approve", "exec"];
 
 export function normalizePairCode(input: string): string | null {
   let out = "";
