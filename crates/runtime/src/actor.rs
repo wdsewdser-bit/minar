@@ -103,6 +103,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Results already executed inside a CLI turn; consuming these must never execute them again.
     fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
 
+    /// Persist routing changes before the next complete turn starts executing.
+    fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent]) -> Result<(), RuntimeError> { Ok(()) }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -779,6 +782,7 @@ impl SessionActorHandle {
             )
         };
 
+        let pending_slump: bool = config.store.as_ref().map(|store| store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [format!("pending_slump:{}", config.session_id.as_str())], |r|r.get(0))?))).transpose()?.unwrap_or(false);
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -818,6 +822,7 @@ impl SessionActorHandle {
             startup_warnings_emitted: false,
             next_step_routing_mode: RoutingMode::InPlace,
             pending_once_override: None,
+            pending_slump,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self {
@@ -1183,6 +1188,8 @@ struct ActiveTurn {
     rejections: Vec<RejectionError>,
     tool_outputs: Vec<ToolOutputRecord>,
     events: Vec<PersistentEvent>,
+    slump_borrowed: bool,
+    slump_fallback_used: bool,
 }
 
 struct SessionActor<B, T> {
@@ -1224,6 +1231,7 @@ struct SessionActor<B, T> {
     startup_warnings_emitted: bool,
     next_step_routing_mode: RoutingMode,
     pending_once_override: Option<ModelSelector>,
+    pending_slump: bool,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -1644,6 +1652,19 @@ where
                 None
             }
         });
+        let mut slump_borrowed = false;
+        if self.pending_slump {
+            self.set_pending_slump(false);
+            if effective_selector.is_none() && self.features.enable_anti_slump && self.tier_router.active_override_duration().is_none() {
+                if let Some(outcome) = self.tier_router.escalate_from_slump(&caps, self.estimated_window_tokens) {
+                    // Apply before RunStarted and keep one model for the complete borrowed turn.
+                    self.next_step_routing_mode = RoutingMode::InPlace;
+                    initial_events.push(outcome.event.clone());
+                    initial_overrides.push(outcome);
+                    slump_borrowed = true;
+                }
+            }
+        }
         if let Some(selector) = effective_selector {
             match self
                 .tier_router
@@ -1735,8 +1756,14 @@ where
             rejections: Vec::new(),
             tool_outputs: Vec::new(),
             events: initial_events,
+            slump_borrowed,
+            slump_fallback_used: false,
         };
 
+        if let Err(error) = self.backend.on_turn_start(&self.session_id, &turn.run_id, &turn.events) {
+            self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+            return true;
+        }
         self.launch_next_step(&mut turn);
         self.state = SessionActorState::Running;
         self.active_turn = Some(turn);
@@ -1953,6 +1980,27 @@ where
                     }
                     Err(err) => {
                         let msg = err.to_string();
+                        let completed = self.backend.take_completed_tools(&self.session_id);
+                        let safe_to_retry = completed.is_empty() && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
+                        for (_,name,mut result) in completed {
+                            turn.applied_file_changes += result.applied_file_changes;
+                            if let Some(status) = result.preflight_status { turn.preflight_status = Some(status); }
+                            self.observe_tool_slump(&mut turn,&name,&mut result);
+                        }
+                        if turn.slump_borrowed {
+                            turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_FALLBACK".into(), message:format!("中档借调失败，已恢复原档{}；原因：{msg}", if safe_to_retry { "并继续本次请求" } else { "；已有工具执行，不自动重放，请继续对话" }) });
+                            if safe_to_retry && !turn.slump_fallback_used {
+                                turn.slump_fallback_used = true;
+                                let revert = self.tier_router.on_turn_finished();
+                                if let Some(event) = revert.event { turn.events.push(event); }
+                                turn.reverted_in_turn = true;
+                                turn.reverted_tier_name = Some(format!("{:?}",revert.to.tier).to_lowercase());
+                                self.next_step_routing_mode = RoutingMode::InPlace;
+                                self.launch_next_step(&mut turn);
+                                self.active_turn = Some(turn);
+                                return;
+                            }
+                        }
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
@@ -2074,6 +2122,19 @@ where
         }
     }
 
+    fn set_pending_slump(&mut self, pending: bool) {
+        self.pending_slump = pending;
+        if let Some(store) = &self.store {
+            let key = format!("pending_slump:{}", self.session_id.as_str());
+            let result = store.write_with(move |tx,_| {
+                if pending { tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES (?1,'true')",[key])?; }
+                else { tx.execute("DELETE FROM meta WHERE key=?1",[key])?; }
+                Ok(())
+            });
+            if let Err(error) = result { eprintln!("persist pending slump failed: {error}"); }
+        }
+    }
+
     fn observe_tool_slump(&mut self, turn: &mut ActiveTurn, name: &str, res: &mut ToolExecResult) -> Option<SlumpEscalation> {
                     let mut escalation_record = None;
                     // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
@@ -2102,14 +2163,9 @@ where
                             self.slump_guard
                                 .observe_failure(&self.features, active_tier, sig)
                         {
-                            let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
-                            if let Some(ov) = self
-                                .tier_router
-                                .escalate_from_slump(&caps, self.estimated_window_tokens)
-                            {
-                                self.next_step_routing_mode = ov.routing_mode;
-                                turn.events.push(ov.event.clone());
-                                turn.override_outcomes.push(ov);
+                            if !self.pending_slump {
+                                self.set_pending_slump(true);
+                                turn.events.push(PersistentEvent::ProviderWarning { code:"SLUMP_GUARD_QUEUED".into(), message:"连续工具失败：已安排下一完整回合使用 med，本回合保持原模型 / Consecutive failures; med scheduled for the next complete turn".into() });
                             }
                             res.output = SlumpGuard::inject_header(&esc.header, &res.output);
                             turn.rejections.push(esc.rejection.clone());
@@ -2121,14 +2177,12 @@ where
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
-        let previous_escalations = turn.slump_escalations.len();
         for (_, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
             if let Some(status) = res.preflight_status { turn.preflight_status = Some(status); }
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
-        let native_escalated = turn.slump_escalations.len() > previous_escalations;
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
                 turn.reasoning_text.push('\n');
@@ -2168,14 +2222,6 @@ where
                 );
                 assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
-            }
-            if native_escalated && turn.steps_executed < self.max_steps_per_turn {
-                let header = turn.slump_escalations.last().expect("native escalation").header.clone();
-                let message = self.make_message(Role::System, vec![Block::Text { text: format!("{header}\nReview the failed tools and continue the original task; do not repeat already completed writes.") }], Provenance::CoreSynthetic);
-                turn.messages.push(message);
-                self.launch_next_step(&mut turn);
-                self.active_turn = Some(turn);
-                return;
             }
             self.finish_turn(turn, RunStatus::Succeeded, None);
             return;

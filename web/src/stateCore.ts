@@ -17,6 +17,11 @@ import type {
   TimelineMessage,
 } from "./types.ts";
 
+function markRunResult(messages:TimelineMessage[], runId:string|undefined, status:string, reason?:string):TimelineMessage[] {
+  const hasReply=messages.some(m=>m.run_id===runId&&m.role==="assistant"&&m.text.trim().length>0);
+  return messages.map(m=>m.run_id!==runId?m:{...m,status:m.role==="user"&&hasReply?undefined:status==="failed"&&hasReply?"partial":status,failureReason:reason});
+}
+
 export function isMethodUnsupported(
   advertisedMethods: string[],
   unsupportedMethods: Record<string, boolean>,
@@ -316,7 +321,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         ...next,
         activeRunId: next.activeRunId === finishedRunId ? null : next.activeRunId,
         liveBlocks: {},
-        messages: next.messages.filter((m) => m.finalized).map(m=>m.run_id===finishedRunId ? {...m,status:String(d.status),failureReason:typeof d.reason==="string"?d.reason:undefined}:m),
+        messages: markRunResult(next.messages.filter((m) => m.finalized),finishedRunId,String(d.status),typeof d.reason==="string"?d.reason:undefined),
         active_tier:
           typeof d.reverted_to_baseline_tier === "string"
             ? (d.reverted_to_baseline_tier as Tier)
@@ -383,6 +388,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
             : undefined,
         }),
       };
+      const terminal=next.events.find(e=>e.type==="run.finished"&&e.run_id===evt.run_id);
+      if(terminal)next={...next,messages:markRunResult(next.messages,evt.run_id,String(terminal.data.status),terminal.data.reason as string|undefined)};
       break;
     }
     case "permission.requested": {

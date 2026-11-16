@@ -18,7 +18,7 @@ use serde_json::json;
 
 /// 触发防滑坡提档时注入工具返回头的标准提示文本（SPEC 1.8）。
 /// Standard injection header prepended to tool output on anti-slump escalation (SPEC 1.8).
-pub const SLUMP_HEADER: &str = "[ANTI-SLUMP: 已自动提档至 med，请先阅读报错再操作]";
+pub const SLUMP_HEADER: &str = "[ANTI-SLUMP: 已安排下一完整回合使用 med，本回合不切换模型]";
 
 /// 默认连续失败提档阈值 / Default consecutive failure threshold before escalating to med.
 pub const DEFAULT_SLUMP_THRESHOLD: u32 = 2;

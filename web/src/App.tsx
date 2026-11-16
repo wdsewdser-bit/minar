@@ -886,6 +886,7 @@ export function App() {
                   {(msg) => (
                     <article class={`msg-card role-${msg.role} ${msg.status === "failed" || msg.status === "uncertain" ? "turn-failed" : ""}`}>
                       <Show when={msg.status === "failed" || msg.status === "uncertain"}><div role="alert">发送失败 / Failed: {explainError(msg.failureReason ?? "")}<details><summary>原因 / Reason</summary>{msg.failureReason}</details></div></Show>
+                      <Show when={msg.status === "partial"}><div role="alert">已收到回复，但后续步骤失败 / Reply received; a later step failed: {explainError(msg.failureReason ?? "")}</div></Show>
                       <Show when={msg.status === "interrupted" || msg.status === "cancelled"}><div>已中断 / Interrupted</div></Show>
                       <div class="msg-meta">
                         <strong>{msg.role}</strong>

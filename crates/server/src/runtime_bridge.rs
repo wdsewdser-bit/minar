@@ -507,6 +507,14 @@ fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
 impl RuntimeBackend for SessionBackend {
+    fn on_turn_start(&self, session: &SessionId, run: &RunId, events: &[PersistentEvent]) -> std::result::Result<(),RuntimeError> {
+        for event in events {
+            if matches!(event,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED") {
+                commit_persistent_event(&self.registry.dispatcher,session.as_str(),Some(run.as_str()),event).map_err(|e|RuntimeError::Store(e.to_string()))?;
+            }
+        }
+        Ok(())
+    }
     fn validate_rewind_target(&self, session: &SessionId, _provider: &ProviderId, anchor: &str) -> std::result::Result<(), RuntimeError> {
         self.registry.claude_bridge().ok_or_else(|| RuntimeError::InvalidArgument("UNSAFE_REWIND_ANCHOR".into()))?
             .validate_rewind(session.as_str(), anchor).map(|_| ())
@@ -704,6 +712,24 @@ impl RuntimeBackend for ProviderRegistry {
                         request.system_layers.push(spec.active_messages.iter().map(message_text).collect::<Vec<_>>().join("\n"));
                         append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"BACKEND_CONTEXT_RESET","message":"闪回不可用或抽骨换窗：新建 Claude 会话并带上下文前缀 / New Claude conversation with context prefix"}),None,auth::now_ms());
                     }
+                }
+                // A native resume carries the previous model's thinking/signatures. Never reuse it across models.
+                let model_key = format!("claude_native_model:{session_id}");
+                let previous_model = resume_store.as_ref().and_then(|store|store.read_with(|c|{
+                    let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
+                    let mut rows=q.query([&model_key])?;
+                    Ok(if let Some(row)=rows.next()? { serde_json::from_str::<String>(&row.get::<_,String>(0)?).ok() } else { None })
+                }).ok().flatten()).or_else(||request.messages.iter().rev().find_map(|m|match &m.source {Provenance::Model{provider_id,model_id,..} if provider_id==&request.provider_id => Some(model_id.clone()),_=>None}));
+                if previous_model.as_deref().is_some_and(|old|old!=request.model_id) {
+                    claude.close_session(&session_id);
+                    reset=true;
+                    let public_context=request.messages.iter().map(|m|format!("{:?}: {}",m.role,message_text(m))).collect::<Vec<_>>().join("\n");
+                    request.system_layers.push(format!("Accepted public conversation (model switch; no prior reasoning/signatures):\n{public_context}"));
+                    append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"MODEL_SWITCH_CONTEXT_REBUILT","message":"切换模型：已使用公开正文重建独立原生会话，不转交前一模型的 thinking / Model switched with public text only"}),None,auth::now_ms());
+                }
+                if let Some(store)=&resume_store {
+                    let model=json!(request.model_id).to_string();
+                    store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
                 if let Some(store) = resume_store.as_ref() {
@@ -3834,6 +3860,7 @@ impl RuntimeService {
                 if outcome.status != RunStatus::Succeeded && !partial_text.is_empty() { outcome.assistant_text = partial_text; }
 
                 for ev in &outcome.events {
+                    if matches!(ev,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED") { continue; } // Already persisted before RunStarted.
                     if matches!(ev, PersistentEvent::MessageFinalized { .. } | PersistentEvent::NoteRecorded { .. } | PersistentEvent::CheckpointSealed { .. } | PersistentEvent::ContextActivated { .. } | PersistentEvent::RunFinished { .. }) { continue; }
                     if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
                         continue;

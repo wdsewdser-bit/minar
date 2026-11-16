@@ -358,6 +358,8 @@ pub struct QuotaWindow {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
 pub enum PersistentEvent {
+    #[serde(rename = "provider.warning")]
+    ProviderWarning { code: String, message: String },
     #[serde(rename = "session.created")]
     SessionCreated {
         session_id: SessionId,

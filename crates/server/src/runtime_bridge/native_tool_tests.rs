@@ -14,7 +14,7 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  emit({type:'response',id:r.id,ok:true,result:{accepted:true}});if(r.op!=='send_turn')return;
  const env=Object.values(p.mcp_servers)[0].env;
  globalThis.round=(globalThis.round??0)+1;
- if(globalThis.round>1&&!p.prompt.startsWith('[ANTI-SLUMP:'))throw Error('native follow-up must receive the escalation, not replay original user request');
+ if(globalThis.round>1&&p.prompt==='two failure probes')throw Error('must not replay original request');
  for(let n=0;n<(globalThis.round===1?2:0);n++) {
  const res=await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',headers:{'Content-Type':'application/json','X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},body:JSON.stringify({call_id:'native-'+n,tool:'bash',arguments:{cmd:'exit 3',rationale:'Run explicitly requested failure probe'}})});
  if(!(await res.json()).output.includes('3'))throw Error('failure did not execute');
@@ -29,9 +29,15 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
  f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
  f.service.turn_send(&f.admin,command("failures",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"two failure probes"}]}))).await.unwrap();
  f.finalized(&sid).await;
- assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2,"native tools must execute exactly once");
- let overrides=f.events(&sid,"effort.changed");
- assert!(overrides.iter().any(|e|e.to_string().contains("SLUMP_GUARD_ESCALATED")),"missing native slump escalation: {overrides:?}");
+ assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2,"native tools must execute exactly once; terminal={:?}",f.events(&sid,"run.finished"));
+ assert!(!f.events(&sid,"effort.changed").iter().any(|e|e["reason"]=="SLUMP_GUARD_ESCALATED"));
+ assert!(f.events(&sid,"provider.warning").iter().any(|e|e["code"]=="SLUMP_GUARD_QUEUED"));
+ f.service.turn_send(&f.admin,command("next",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Review the two intentional failures, no tools."}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(10),async{while f.events(&sid,"run.finished").len()<2{tokio::time::sleep(Duration::from_millis(20)).await;}}).await.unwrap();
+ let started=f.events(&sid,"run.started");assert_eq!(started[0]["tier"],"low");assert_eq!(started[1]["tier"],"med");
+ assert_eq!(f.events(&sid,"tool.state").iter().filter(|e|e["state"]!="running").count(),2);
+ let order:Vec<String>=f.service.store.read_with(|c|{let mut q=c.prepare("SELECT type FROM event WHERE stream_id=?1 AND (type='effort.changed' OR type='run.started') ORDER BY gseq")?;let rows=q.query_map([&sid],|r|r.get(0))?;Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)}).unwrap();
+ assert_eq!(order,vec!["run.started","effort.changed","run.started","effort.changed"]);
  bridge.shutdown(Duration::from_millis(100)).await;
 }
 

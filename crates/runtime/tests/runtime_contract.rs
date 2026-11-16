@@ -625,12 +625,12 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     assert_eq!(reqs.len(), 3);
     assert_eq!(reqs[0].tier, Tier::Low);
     assert_eq!(reqs[1].tier, Tier::Low);
-    assert_eq!(reqs[2].tier, Tier::Med);
-    assert_eq!(reqs[2].model_id, "4h");
-    assert!(outcome.reverted_to_baseline);
+    assert_eq!(reqs[2].tier, Tier::Low);
+    assert_eq!(reqs[2].model_id, "gemini-flash");
+    assert!(!outcome.reverted_to_baseline);
     assert_eq!(outcome.baseline_target.tier, Tier::Low);
     assert_eq!(outcome.post_turn_target.tier, Tier::Low);
-    assert!(outcome.events.iter().any(|ev| matches!(
+    assert!(!outcome.events.iter().any(|ev| matches!(
         ev,
         PersistentEvent::RunFinished {
             reverted_to_baseline_tier: Some(t),
@@ -638,6 +638,12 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
         } if t == "low"
     )));
 
+    backend.push_scripts([FakeStepScript::text("next complete med turn")]);
+    let next=actor.submit_turn(TurnRequest::new("review failure")).await.unwrap();
+    assert_eq!(next.effective_target.tier,Tier::Med);
+    assert!(next.reverted_to_baseline);
+    let reqs=backend.recorded_requests();assert_eq!(reqs[3].tier,Tier::Med);
+    assert!(matches!(next.events.iter().find(|e|matches!(e,PersistentEvent::RunStarted{..})).unwrap(),PersistentEvent::RunStarted{tier:Tier::Med,..}));
     actor.shutdown().await.expect("shutdown");
 }
 
@@ -930,45 +936,15 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
         tools,
     );
 
-    let out1 = actor
-        .submit_turn(TurnRequest::new("turn 1"))
-        .await
-        .expect("turn 1");
-    assert_eq!(out1.slump_escalations.len(), 1);
-    assert_eq!(out1.effective_target.tier, Tier::Med);
-    assert!(out1.reverted_to_baseline);
-    assert_eq!(out1.baseline_target.tier, Tier::Low);
-    assert_eq!(out1.post_turn_target.tier, Tier::Low);
-    assert!(out1.events.iter().any(|ev| matches!(
-        ev,
-        PersistentEvent::RunFinished {
-            reverted_to_baseline_tier: Some(t),
-            ..
-        } if t == "low"
-    )));
-
-    let mid_snap = actor.snapshot().await.expect("snap after turn 1");
-    assert_eq!(mid_snap.baseline.tier, Tier::Low);
-    assert_eq!(mid_snap.active.tier, Tier::Low);
-
-    let out2 = actor
-        .submit_turn(TurnRequest::new("turn 2"))
-        .await
-        .expect("turn 2");
-    assert_eq!(out2.slump_escalations.len(), 1);
-    assert_eq!(out2.effective_target.tier, Tier::Med);
-    assert!(out2.reverted_to_baseline);
-    assert_eq!(out2.baseline_target.tier, Tier::Low);
-    assert_eq!(out2.post_turn_target.tier, Tier::Low);
-
-    let reqs = backend.recorded_requests();
-    assert_eq!(reqs.len(), 6);
-    assert_eq!(reqs[0].tier, Tier::Low);
-    assert_eq!(reqs[2].tier, Tier::Med);
-    assert_eq!(reqs[3].tier, Tier::Low);
-    assert_eq!(reqs[5].tier, Tier::Med);
-
-    actor.shutdown().await.expect("shutdown");
+    let out1=actor.submit_turn(TurnRequest::new("turn 1")).await.unwrap();
+    assert_eq!(out1.slump_escalations.len(),1);assert_eq!(out1.effective_target.tier,Tier::Low);assert!(!out1.reverted_to_baseline);
+    let mid=actor.snapshot().await.unwrap();assert_eq!(mid.active.tier,Tier::Low);
+    let out2=actor.submit_turn(TurnRequest::new("turn 2")).await.unwrap();
+    assert!(out2.slump_escalations.is_empty());assert_eq!(out2.effective_target.tier,Tier::Med);assert!(out2.reverted_to_baseline);
+    let reqs=backend.recorded_requests();assert!(reqs[..3].iter().all(|r|r.tier==Tier::Low));assert!(reqs[3..].iter().all(|r|r.tier==Tier::Med));
+    backend.push_scripts([FakeStepScript::text("back to low")]);
+    let out3=actor.submit_turn(TurnRequest::new("turn 3")).await.unwrap();assert_eq!(out3.effective_target.tier,Tier::Low);
+    actor.shutdown().await.unwrap();
 }
 
 #[tokio::test]
@@ -1018,7 +994,8 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
         .expect("turn a");
     assert_eq!(out_a.slump_escalations.len(), 1);
     assert!(out_a.tool_outputs[2].output.starts_with(SLUMP_HEADER));
-    assert_eq!(backend_a.recorded_requests()[3].tier, Tier::Med);
+    assert_eq!(backend_a.recorded_requests()[3].tier, Tier::Low);
+    let borrowed=actor_a.submit_turn(TurnRequest::new("review next turn")).await.unwrap();assert_eq!(borrowed.effective_target.tier,Tier::Med);
     actor_a.shutdown().await.expect("shutdown a");
 
     // 场景 B：失败 edit -> 成功 edit -> 失败 edit => 不触发熔断提档。
@@ -2373,15 +2350,15 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
         assert_eq!(mid.baseline.tier, Tier::High);
         assert_eq!(
             mid.active.tier,
-            Tier::Med,
-            "active slump override must remain Med until Idle"
+            Tier::High,
+            "queued slump must not override an explicit baseline change"
         );
 
         gate_release.notify_one();
         let outcome = t.await.expect("join").expect("turn ok");
         assert_eq!(outcome.baseline_target.tier, Tier::High);
         assert_eq!(outcome.post_turn_target.tier, Tier::High);
-        assert!(outcome.reverted_to_baseline);
+        assert!(!outcome.reverted_to_baseline);
     }
 
     // 场景 B：active == baseline 时（baseline 更新为与 slump active 一致的 Med）不产生假 Med->Med EffortChanged
@@ -3017,9 +2994,11 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         .await
         .expect("ok");
     assert_eq!(outcome_shadow.slump_escalations.len(), 1);
-    assert_eq!(outcome_shadow.override_outcomes.len(), 1);
+    assert!(outcome_shadow.override_outcomes.is_empty());
+    let borrowed=handle_shadow.submit_turn(TurnRequest::new("next complete turn")).await.unwrap();
+    assert_eq!(borrowed.effective_target.tier,Tier::Med);
     assert_eq!(
-        outcome_shadow.override_outcomes[0].routing_mode,
+        borrowed.override_outcomes[0].routing_mode,
         RoutingMode::ShadowConsultAndInject
     );
 }
