@@ -57,5 +57,7 @@ export function explainError(raw: string): string {
   if (/CAPABILITY_UNSUPPORTED|METHOD_NOT_FOUND/.test(raw)) return "此操作暂不可用，请重新检测供应商并检查设置 / Recheck provider capabilities and settings.";
   if (/WebSocket|connect|transport|timeout|网络/i.test(raw)) return "连接中断或超时，请检查网络和供应商状态后重试 / Check connectivity and retry.";
   if (/中断|cancel|interrupt|user_stop/i.test(raw)) return "已中断 / Interrupted";
-  return "后端提示：请检查供应商状态；必要时重试 / Check provider status and retry if needed.";
+  const first = raw.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";
+  if (!first) return "后端提示：请检查供应商状态；必要时重试 / Check provider status and retry if needed.";
+  return first.length > 200 ? first.slice(0, 200) + "…" : first;
 }

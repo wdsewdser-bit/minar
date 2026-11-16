@@ -35,17 +35,35 @@ export function compareDecimal(a: string, b: string): number {
   return 0;
 }
 
-/** 后端告警和失败必须在线/重放一致可见 / Backend warnings and failures stay visible live and on replay. */
+/** 正常流程的进度提示，不算告警 / Normal-flow progress codes; not warnings. */
+export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_REBUILD", "AGY_STARTING"]);
+
+/** 后端告警和失败必须在线/重放一致可见；正常流程提示不进告警条 / Real warnings and failures stay visible live and on replay; normal-flow info is excluded. */
 export function backendNotices(events: DurableEvent[]): string[] {
   return events.flatMap((event) => {
     const data = event.data ?? {};
     if (event.type === "context.handoff_advised") return [String(data.message ?? `Context handoff: ${data.level}`)];
-    if (event.type === "provider.warning") return [String(data.message ?? data.code ?? "Provider warning")];
+    if (event.type === "provider.warning") {
+      if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return [];
+      return [String(data.message ?? data.code ?? "Provider warning")];
+    }
     if (event.type === "run.finished" && (data.status === "failed" || data.status === "uncertain" || data.reason === "宿主重启中断，可重试")) {
       return [String(data.reason ?? "Backend request failed")];
     }
     return [];
   });
+}
+
+/** 活动回合的阶段说明，并入“正在思考”状态行；回合结束即消失 / Phase label for the active run, shown in the thinking status line and gone when the run ends. */
+export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null): string | null {
+  if (!activeRunId) return null;
+  let label: string | null = null;
+  for (const event of events) {
+    if (event.run_id !== activeRunId) continue;
+    if (event.type === "provider.warning" && event.data?.code === "AGY_STARTING") label = "AGY 启动中 / AGY starting";
+    if ((event.type === "message.started" || event.type === "message.finalized") && String(event.data?.role ?? "assistant") !== "user") label = null;
+  }
+  return label;
 }
 
 export function createEmptySession(sessionId: string, title?: string): SessionView {

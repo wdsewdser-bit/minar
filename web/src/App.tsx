@@ -36,6 +36,7 @@ import {
   directorySessionIds,
   sessionDirectoryId,
   backendNotices,
+  runPhaseLabel,
 } from "./state.tsx";
 import type {
   AuthSessionInfo,
@@ -864,7 +865,7 @@ export function App() {
 
             <div class="messages-scroll" ref={timelineContainer}><div class="timeline-content" ref={attachTimeline}>
               <Show when={ready() && !state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
-              <Show when={waitingSince()}>{since=><div role="status">正在思考 · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
+              <Show when={waitingSince()}>{since=><div role="status">正在思考{(()=>{const p=liveBlockList().length>0?null:runPhaseLabel(activeSession()?.events??[],activeSession()?.activeRunId??null);return p?` · ${p}`:"";})()} · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
               <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
                 <div class="notice-banner" role="alert">{explainError(message)}<details><summary>原始信息 / Details</summary>{message}</details></div>
               }</For>

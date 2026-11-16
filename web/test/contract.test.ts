@@ -805,7 +805,7 @@ test("15. concurrent clicks on once/always/reject for same permission send only 
 
 test("W17 backend warnings and whitelist loss stay user-visible after reconnect", () => {
   const events = [
-    makeEvent("1", "1", "provider.warning", { code: "AGY_HANDOFF_REBUILD", message: "AGY_HANDOFF_REBUILD: new conversation" }),
+    makeEvent("1", "1", "provider.warning", { code: "AGY_QUOTA_LOW", message: "AGY_QUOTA_LOW: quota nearly exhausted" }),
     makeEvent("2", "2", "run.finished", { status: "failed", reason: "[REWIND_WHITELIST_LOST] explicit caller decision required" }),
   ];
   let online = createInitialState();
@@ -813,7 +813,7 @@ test("W17 backend warnings and whitelist loss stay user-visible after reconnect"
   const replay = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "w17", baseline: { subscriptionKey: "w17", cutGseq: "2", timeline: events, liveBlocks: [] } });
   const notices = backendNotices(online.sessions["sess-1"].events);
   assert.equal(notices.length, 2);
-  assert.match(notices[0], /AGY_HANDOFF_REBUILD/);
+  assert.match(notices[0], /AGY_QUOTA_LOW/);
   assert.match(notices[1], /REWIND_WHITELIST_LOST/);
   assert.deepEqual(backendNotices(replay.sessions["sess-1"].events), notices);
 });
