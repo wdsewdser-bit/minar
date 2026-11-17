@@ -1,0 +1,2 @@
+import test from 'node:test';import assert from 'node:assert/strict';import {cacheKeepaliveText} from '../src/cacheKeepaliveCore.ts';
+test('cache keeper status shows fixed count next schedule and reason',()=>{assert.match(cacheKeepaliveText({count:2,max_idle_keepalives:3,next_at_ms:1700000000000,ttl_secs:300,ttl_source:'model'}),new RegExp("已保活 2/3 次.*保活中，下次.*模型覆盖"));assert.match(cacheKeepaliveText({count:3,max_idle_keepalives:3,reason:'idle_limit'}),/已停止：已达次数上限/);assert.match(cacheKeepaliveText({count:4,max_idle_keepalives:3,background_active:true}),/后台任务期间不限次数/);});

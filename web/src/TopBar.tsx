@@ -1,3 +1,4 @@
+import { cacheKeepaliveText } from "./cacheKeepaliveCore.ts";
 import { For, Show, type JSX } from "solid-js";
 import { formatCountdown, formatQuotaPool } from "./usageCore.ts";
 import type { QuotaBucketStatus } from "./types.ts";
@@ -18,6 +19,7 @@ export interface QuotaProps {
   order: string[];
   buckets: Record<string, QuotaBucketStatus>;
   cacheMs: number | null;
+  cacheKeepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;
   connection: string;
   deviceId?: string;
 }
@@ -48,6 +50,7 @@ export function QuotaDetails(props: QuotaProps) {
       </For>
       <div class="pop-h">缓存</div>
       <div class="kv"><span>提示缓存剩余</span><b class="mono">{formatCountdown(props.cacheMs)}</b></div>
+      <div class="kv"><span>{cacheKeepaliveText(props.cacheKeepalive)}</span></div>
       <div class="pop-h">连接</div>
       <div class="kv">
         <span>服务端</span>

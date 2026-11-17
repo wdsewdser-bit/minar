@@ -65,6 +65,7 @@ import type {
 export function App() {
   const { state, dispatch } = createAppStore();
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
+  const [cacheKeepalive,setCacheKeepalive]=createSignal<import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null>(null);
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
   const [settingsDirty, setSettingsDirty] = createSignal(false);
@@ -322,10 +323,12 @@ export function App() {
         const usageRes = await client.call<{
           quota_buckets?: QuotaBucketStatus[];
           cache_ttl_remaining_ms?: number | null;
+          cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus;
           refreshing?: boolean;
         }>("usage.get", {session_id:state().activeSessionId??undefined});
         if (usageRes?.refreshing) setUsageRefreshPending(true);
         if (usageRes) {
+          setCacheKeepalive(usageRes.cache_keepalive??null);
           dispatch({
             type: "usage.updated",
             quotaBuckets: usageRes.quota_buckets,
@@ -350,8 +353,9 @@ export function App() {
       if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
         usageBusy = true;lastUsagePoll=Date.now();
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
-        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; refreshing?: boolean }>("usage.get", {session_id:state().activeSessionId??undefined})
+        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean }>("usage.get", {session_id:state().activeSessionId??undefined})
           .then((res) => {
+            setCacheKeepalive(res.cache_keepalive??null);
             dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, cacheTtlRemainingMs:res.cache_ttl_remaining_ms??null, observedAtMs: Date.now() });
             setUsageRefreshPending(!!res.refreshing);
           }).catch(() => setUsageRefreshPending(false)).finally(() => { usageBusy = false; });
@@ -428,7 +432,7 @@ export function App() {
   });
 
   let usageSessionId:string|null|undefined;
-  createEffect(()=>{const id=state().activeSessionId;if(id!==usageSessionId){usageSessionId=id;setUsageRefreshPending(true);dispatch({type:"usage.updated",cacheTtlRemainingMs:null,observedAtMs:Date.now()});}});
+  createEffect(()=>{const id=state().activeSessionId;if(id!==usageSessionId){usageSessionId=id;setCacheKeepalive(null);setUsageRefreshPending(true);dispatch({type:"usage.updated",cacheTtlRemainingMs:null,observedAtMs:Date.now()});}});
   const remainingCacheMs = createMemo(() => {
     const base = state().cacheTtlRemainingMs;
     const obs = state().cacheTtlObservedAtMs;
@@ -955,6 +959,7 @@ export function App() {
     order: quotaOrder,
     buckets: state().quotaBuckets,
     cacheMs: remainingCacheMs(),
+    cacheKeepalive:cacheKeepalive(),
     connection: state().connection.status,
     deviceId: state().connection.device?.id,
   });
@@ -1133,6 +1138,8 @@ export function App() {
                 activePreset={state().activePreset}
                 advertisedMethods={state().connection.advertisedMethods}
                 unsupportedMethods={state().connection.unsupportedMethods}
+                loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
+                saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
                 loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
                 saveDecision={async (config, api_key) => { const s = await client.call<DecisionSettings>("decision.set", { config, api_key }); setAutoConfig(s); return s; }}
                 onSaveTier={async (scope, binding) => { await client.mutate("tier.set", buildTierSetParams(scope, binding)); dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}

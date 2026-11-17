@@ -1,6 +1,8 @@
 import { For, Show, createEffect, createMemo, createSignal, onMount, type JSX } from "solid-js";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
+import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
+import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { ProvidersSection, EMPTY_PROVIDER_DRAFT } from "./Providers.tsx";
 import { Devices, type DevicesProps } from "./Devices.tsx";
 import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisionCore.ts";
@@ -55,6 +57,8 @@ const FLAG_DESC: Record<string, string> = {
 };
 
 export interface SettingsProps {
+  loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
+  saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
   loadDecision?: () => Promise<DecisionConfig>;
@@ -267,6 +271,7 @@ export function Settings(props: SettingsProps) {
       <div class="settings-body">
         <div class="settings-scroll">
           <div class="settings-inner">
+            <Show when={props.section === "features" && props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
             {props.runStrip}
             <h2>{sectionTitle()}</h2>
 
