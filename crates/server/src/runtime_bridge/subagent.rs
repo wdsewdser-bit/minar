@@ -274,6 +274,7 @@ impl SessionToolRunner {
         } else {
             format!("{brief_base}{extra_anchors}")
         };
+        #[allow(unused_mut)]
         let mut timeout_ms = input["timeout_ms"].as_u64().unwrap_or(60_000).clamp(100, 120_000);
         #[cfg(test)]
         if let Some(ov) = *self.subagent_timeout_override_ms.lock().expect("timeout override") {
