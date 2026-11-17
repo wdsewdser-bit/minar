@@ -315,6 +315,24 @@ fn golden_sandwich_features_and_byte_determinism() {
         assert_eq!(out1.canonical_bytes, out2.canonical_bytes, "case={}", case.name);
         assert_eq!(out1.canonical_blob, out2.canonical_blob, "case={}", case.name);
         assert_eq!(out1.prefix_blob, out2.prefix_blob, "case={}", case.name);
+        for clause in ["PREFETCH_CONTRACT", "不是上一轮", "Harness 从磁盘读取", "无需再 read/grep 重读核对", "未完成 / 无法判断", "只是线索", "不是事实", "与 (a) 的原文矛盾时，须自行调查"] {
+            assert!(out1.system_layers[0].contains(clause), "missing static prefetch contract: {clause}");
+        }
+        // Counterexample: a cited but invented child diagnosis is not disk evidence.
+        let mut wrong = input.clone();
+        let mut counterexample = wrong.window_messages[0].clone();
+        counterexample.blocks = vec![Block::HarnessNote { source:"harness_runtime".into(), text:"子代理推断 src/jobs/worker.py:252 已捕获 RuntimeError，无需处理（与磁盘原文 raise RuntimeError 相矛盾）".into() }];
+        wrong.window_messages.push(counterexample);
+        let wrong_out = assemble_sandwich(&wrong);
+        assert_eq!(out1.system_layers[0], wrong_out.system_layers[0]);
+        assert!(wrong_out.system_layers[0].contains("仅有 文件:行号 的子代理文字不等于 Harness 原文窗口"));
+        assert!(wrong_out.system_layers[0].contains("与 (a) 的原文矛盾时，须自行调查，不可直接把推断当事实"));
+        assert!(!wrong_out.system_layers[0].contains("带 文件:行号 的证据可以直接引用"));
+        let mut next = input.clone();
+        next.features.enable_prefetch = !next.features.enable_prefetch;
+        next.prefetched_slices.clear();
+        next.window_messages.clear();
+        assert_eq!(out1.system_layers[0], assemble_sandwich(&next).system_layers[0], "prefetch state must not churn stable system prefix");
 
         assert_eq!(out1.system_layers.len(), case.expected_system_layer_count, "case={}", case.name);
         for needle in &case.expected_layer1_contains {

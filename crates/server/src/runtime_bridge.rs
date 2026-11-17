@@ -971,6 +971,42 @@ fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static str> {
     None
 }
 
+// Decode nested run_code JSON output before matching Python traceback frames.
+fn prefetch_stack_seeds(outputs: &[String], candidates: &[String]) -> Vec<harness_runtime::prefetch::SliceCoordinate> {
+    fn texts(value: &Value, out: &mut Vec<String>) {
+        match value {
+            Value::String(s) => { out.push(s.clone()); if let Ok(v) = serde_json::from_str::<Value>(s) { texts(&v, out); } },
+            Value::Array(a) => for v in a { texts(v, out); },
+            Value::Object(o) => for v in o.values() { texts(v, out); },
+            _ => {}
+        }
+    }
+    let mut coords = Vec::new();
+    let mut seen = BTreeSet::new();
+    for output in outputs.iter().rev() {
+        let mut decoded = vec![output.clone()];
+        // Event excerpts carry a header before the JSON result.
+        let json = output.find('{').and_then(|i| serde_json::from_str::<Value>(&output[i..]).ok());
+        if let Some(v) = json { texts(&v, &mut decoded); }
+        for text in decoded {
+            for line in text.lines().rev() {
+                let Some(frame) = line.trim().strip_prefix("File \"") else { continue; };
+                let Some((path, rest)) = frame.split_once("\", line ") else { continue; };
+                let Some(n) = rest.split(',').next().and_then(|s| s.parse::<u32>().ok()).filter(|n| *n > 0 && *n <= 1_000_000) else { continue; };
+                let normalized = path.replace('\\', "/").to_ascii_lowercase();
+                for candidate in candidates {
+                    let key = candidate.replace('\\', "/").to_ascii_lowercase();
+                    if (normalized == key || normalized.ends_with(&format!("/{key}"))) && seen.insert((candidate.clone(), n)) {
+                        coords.push(harness_runtime::prefetch::SliceCoordinate { path: candidate.clone(), start_line: n.saturating_sub(12).max(1), end_line: n.saturating_add(12), reason: "recent traceback frame".into() });
+                    }
+                }
+            }
+        }
+    }
+    coords.truncate(8);
+    coords
+}
+
 fn build_prefetch_agent_brief(
     prompt: &PrefetchPrompt,
     ranked_files: &[(f64, String)],
@@ -1109,9 +1145,15 @@ Hot files:
             return self.run_local_locate(&prompt, candidates);
         }
         let locate_start = std::time::Instant::now();
-        let (seed_slices, diagnostics) = harness_runtime::prefetch_locate::locate_in_workspace(
+        let (mut seed_slices, diagnostics) = harness_runtime::prefetch_locate::locate_in_workspace(
             &self.workspace_root, &candidates, &prompt.user_text, &prompt.ledger_and_notes,
         );
+        let stack_seeds = prefetch_stack_seeds(&prompt.recent_tool_outputs, &candidates);
+        if !stack_seeds.is_empty() {
+            let stack_paths: BTreeSet<_> = stack_seeds.iter().map(|s| s.path.clone()).collect();
+            seed_slices.retain(|s| !stack_paths.contains(&s.path));
+            seed_slices.splice(0..0, stack_seeds);
+        }
         {
             let mut t = self.timings.lock().expect("timings");
             t.locate_ms = locate_start.elapsed().as_millis() as u64;
@@ -1155,6 +1197,7 @@ Hot files:
                 json!({
                     "brief": brief,
                     "trigger_reason": "决策 API 判定需要预取，派发只读调查子代理",
+                    "trigger": "prefetch",
                     "tier": "low",
                     "allow_write": false,
                     "automatic": true,
@@ -5499,6 +5542,30 @@ async fn collect_prefetch_bounded(
     })).await.ok().and_then(|r| r.ok()).unwrap_or_default()
 }
 
+// Keep both the command header and trailing exception when run_code wraps long output.
+fn prefetch_output_excerpt(output: &str) -> String {
+    // Flatten structured run_code results before bounding; truncating serialized JSON
+    // first would leave escaped traceback lines that cannot be parsed as frames.
+    fn flatten(value: &Value, parts: &mut Vec<String>, depth: usize) {
+        if depth > 6 || parts.len() >= 64 { return; }
+        match value {
+            Value::String(s) => {
+                if let Ok(nested) = serde_json::from_str::<Value>(s) { flatten(&nested, parts, depth + 1); }
+                else { parts.push(s.clone()); }
+            }
+            Value::Array(a) => for v in a { flatten(v, parts, depth + 1); },
+            Value::Object(o) => for v in o.values() { flatten(v, parts, depth + 1); },
+            _ => {}
+        }
+    }
+    let mut parts = Vec::new();
+    if let Ok(value) = serde_json::from_str::<Value>(output) { flatten(&value, &mut parts, 0); }
+    let decoded = if parts.is_empty() { output.to_owned() } else { parts.join("\n") };
+    let chars: Vec<char> = decoded.chars().collect();
+    if chars.len() <= 8000 { return decoded; }
+    format!("{}\n[... bounded output ...]\n{}", chars[..2000].iter().collect::<String>(), chars[chars.len()-6000..].iter().collect::<String>())
+}
+
 fn collect_prefetch_context(
     store: &Store,
     session_id: &str,
@@ -5533,14 +5600,8 @@ fn collect_prefetch_context(
             while let Some(r) = fr.next()? {
                 files.push(r.get::<_, String>(0)?);
             }
-            let mut fcq = c.prepare(
-                "SELECT DISTINCT path_display FROM file_change WHERE session_id=?1 ORDER BY id DESC LIMIT 32",
-            )?;
-            if let Ok(mut fcr) = fcq.query([&sid]) {
-                while let Some(r) = fcr.next()? {
-                    files.push(r.get::<_, String>(0)?);
-                }
-            }
+            // file_change is workspace-scoped, not session-scoped. The session workset
+            // and touched-file snapshot above are the authoritative session candidates.
             let mut eq = c.prepare(
                 "SELECT seq, type, payload_json FROM event WHERE stream_id=?1 AND type IN ('tool.state', 'error.recorded', 'run.failed') ORDER BY seq DESC LIMIT 16",
             )?;
@@ -5558,7 +5619,7 @@ fn collect_prefetch_context(
                     let state = payload["state"].as_str().unwrap_or("");
                     let err = payload["error"].as_str().or_else(|| payload["message_key"].as_str()).unwrap_or("");
                     let out = payload["output"].as_str().unwrap_or("");
-                    let excerpt: String = out.chars().take(1200).collect();
+                    let excerpt = prefetch_output_excerpt(out);
                     let line = if err.is_empty() {
                         format!("[seq {seq} {tool} {state}]\n{excerpt}")
                     } else {
@@ -5574,8 +5635,9 @@ fn collect_prefetch_context(
     let recent_turns: Vec<String> = hashes
         .into_iter()
         .filter_map(|h| store.get_blob(&h).ok().flatten())
-        .filter_map(|b| String::from_utf8(b).ok())
-        .collect();
+        .filter_map(|b| serde_json::from_slice::<Message>(&b).ok())
+        .map(|m| format!("{:?}: {}", m.role, message_text(&m)))
+        .collect::<Vec<_>>().into_iter().rev().collect();
     let db_ms = db_start.elapsed().as_millis() as u64;
 
     let fs_start = std::time::Instant::now();

@@ -101,6 +101,9 @@ test('readonly and disable-subagent env flags filter MCP tool list', () => {
   assert.deepEqual(ro, ['read', 'glob', 'grep']);
   const roLogs = harnessToolsForEnv({ HARNESS_READONLY: 'true', HARNESS_SESSION_LOGS: 'true' }).map((t) => t.name);
   assert.deepEqual(roLogs, ['read', 'glob', 'grep', 'session_logs']);
+  const withRationale = harnessToolsForEnv({ HARNESS_READONLY: 'true', HARNESS_SESSION_LOGS: 'true', HARNESS_RATIONALE_REQUIRED: 'true' });
+  assert.deepEqual(withRationale.map(t => t.name), ['read', 'glob', 'grep', 'session_logs']);
+  for (const t of withRationale) assert(t.inputSchema.required.includes('rationale'));
   const noSub = harnessToolsForEnv({ HARNESS_DISABLE_SUBAGENT: 'true' }).map((t) => t.name);
   assert.deepEqual(noSub, ['read', 'write', 'edit', 'glob', 'grep', 'bash']);
 });

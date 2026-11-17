@@ -342,6 +342,8 @@ pub fn extract_cited_slices_from_conclusion(
             continue;
         }
         let rest_after_start = &after_trimmed[start_digits.len()..];
+        // Seed-window echoes (path:1..80) are not verified path:line citations.
+        if rest_after_start.starts_with('.') { continue; }
         let mut end_line = start_line;
         if let Some(after_dash) = rest_after_start
             .strip_prefix('-')

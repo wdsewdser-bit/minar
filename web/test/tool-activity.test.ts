@@ -41,3 +41,4 @@ test("subagent.completed event updates card state and separates trigger from con
   const conclusionIdx=html.indexOf("subagent-conclusion");
   assert.ok(triggerIdx>=0&&conclusionIdx>triggerIdx);
 });
+test("prefetch uses its own trigger label",()=>{const html=renderToString(()=>ToolActivity({events:[{type:"subagent.started",data:{call_id:"prefetch",automatic:true,trigger:"prefetch",trigger_reason:"decision API"}}]}));assert.match(html,/预取调查/);assert(!html.includes("防滑坡"));});

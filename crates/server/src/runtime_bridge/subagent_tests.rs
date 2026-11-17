@@ -578,6 +578,13 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     if (env.HARNESS_READONLY !== 'true' || env.HARNESS_DISABLE_SUBAGENT !== 'true') {
       throw new Error('child MCP env missing readonly/disable_subagent');
     }
+    // Exercise actual stdio discovery, not only a forged direct HTTP tool call.
+    const {spawnSync} = await import('node:child_process');
+    const server = p.mcp_servers.harness;
+    const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env,HARNESS_RATIONALE_REQUIRED:'true'}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
+    if(discovery.status !== 0) throw Error(discovery.stderr);
+    const listed = JSON.parse(discovery.stdout.trim()).result?.tools;
+    if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(['glob','grep','read','session_logs'])) throw Error('child tool table missing: '+discovery.stdout);
     const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },

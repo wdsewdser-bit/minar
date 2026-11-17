@@ -1,5 +1,34 @@
 use super::*;
 use super::w11_review_tests::Fixture;
+
+#[tokio::test(flavor="multi_thread", worker_threads=2)]
+async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies() {
+    let f = Fixture::new(); let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src/jobs")).unwrap();
+    std::fs::write(root.join("src/jobs/worker.py"), (1..=260).map(|i| format!("# line {i}\n")).collect::<String>()).unwrap();
+    let msg = Message { id: harness_types::MessageId::new("prior"), seq: 1, role: Role::User, blocks: vec![Block::Text{text:"先运行 python src/jobs/worker.py".into()}], extracted_notes: vec![], skeletal_summary:String::new(), canonical_bytes_ref:None, source:Provenance::CoreSynthetic, is_pinned:false, complete:true, native_items:vec![] };
+    let blob = f.service.store.put_blob(&serde_json::to_vec(&msg).unwrap(), "application/json").unwrap();
+    let insert_sid = sid.clone();
+    f.service.store.write_with(move |tx,_| { tx.execute("INSERT INTO message(id,session_id,role,finalized_seq,body_hash,skeletal_summary,complete,source_event_id) SELECT 'prior',?1,'user',seq,?2,'',1,event_id FROM event WHERE stream_id=?1 ORDER BY seq LIMIT 1", (&insert_sid,&blob.blake3))?; Ok(()) }).unwrap();
+    let traceback = "Traceback (most recent call last):\n  File \"D:\\harness-accept-8787\\src\\jobs\\worker.py\", line 252, in dispatch\n    raise RuntimeError('quota exceeded')\nRuntimeError: quota exceeded: total=12 limit=2";
+    for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
+        append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
+    }
+    let (files,_,turns,outputs,_,_) = collect_prefetch_context(&f.service.store,&sid,&root,&[]);
+    assert!(!files.is_empty()); assert!(turns.join(" ").contains("先运行 python"));
+    assert!(!turns.join(" ").contains("blocks"), "must decode Message JSON");
+    assert_eq!(outputs.len(),1); assert!(outputs[0].contains("Traceback"));
+    let coords = prefetch_stack_seeds(&outputs, &["src/jobs/worker.py".into()]);
+    assert_eq!(coords.len(),1); assert!(coords[0].start_line <= 252 && coords[0].end_line >= 252); assert!(coords[0].start_line > 200);
+    assert!(crate::prefetch_outcome::extract_cited_slices_from_conclusion("无法判断；线索窗口 src/jobs/worker.py:1..80",&root,&["src/jobs/worker.py".into()]).is_empty());
+    let long = format!("{}{}", "filler".repeat(3000), traceback);
+    assert!(prefetch_output_excerpt(&long).contains("line 252"));
+    let wrapped = json!({"results":[{"stdout":"filler".repeat(3000),"stderr":traceback}]}).to_string();
+    let wrapped_excerpt = prefetch_output_excerpt(&wrapped);
+    assert!(!prefetch_stack_seeds(&[wrapped_excerpt], &["src/jobs/worker.py".into()]).is_empty());
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_rules_only_reject_empty_workset_never_keywords() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();

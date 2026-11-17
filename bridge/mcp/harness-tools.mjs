@@ -170,6 +170,7 @@ export function harnessToolsForEnv(env) {
     rationale.description = env.HARNESS_RATIONALE_STYLE === 'legacy' ? 'Operation note: why execute this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled. Repair only once if rejected before execution; never replay an executed command.' : 'Purpose of this operation.';
     if (env.HARNESS_RATIONALE_REQUIRED === 'true') {
       rationale.minLength = 15;
+      tool.inputSchema.required ??= [];
       tool.inputSchema.required.push('rationale');
     }
   }

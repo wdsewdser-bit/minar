@@ -250,6 +250,8 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
 fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     let mut sections = Vec::new();
     sections.push("[Layer 1: 全局核提示词]".to_string());
+    // Unconditional static contract: feature toggles never churn this prefix in a session.
+    sections.push("[PREFETCH_CONTRACT] Harness 可能在用户消息之后、你作答之前，由只读子代理提前调查，并以 <harness_note source=\"harness_runtime\"> 注入本轮。它是针对当前这条用户消息的调查结果，不是上一轮的内容。请区分两类内容：(a) 标为 Harness 从磁盘读取、带行号的原文窗口，是当前文件内容，可以直接引用，无需再 read/grep 重读核对；(b) 子代理写的结论或推断只是线索，可以采纳，但不是事实。结论与当前问题不符、自称‘未完成 / 无法判断’，或与 (a) 的原文矛盾时，须自行调查，不可直接把推断当事实。仅有 文件:行号 的子代理文字不等于 Harness 原文窗口。此说明不表示每轮一定预取。".to_string());
     let core = normalize_newlines(input.core_discipline.trim());
     if !core.is_empty() {
         sections.push(core);

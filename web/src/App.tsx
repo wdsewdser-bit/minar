@@ -8,6 +8,7 @@ import { ModelChoice } from "./ModelChoice.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { Markdown } from "./Markdown.tsx";
 import { ToolActivity } from "./ToolActivity.tsx";
+import { toolEventsForMessage } from "./toolTimeline.ts";
 import { followTimeline } from "./followScroll.ts";
 import {buildWarning,webCommit} from "./buildVersion.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
@@ -1151,9 +1152,8 @@ export function App() {
                   </div>
                 }
               >
-                <ToolActivity events={activeSession()?.events ?? []}/>
                 <For each={activeSession()?.messages ?? []}>
-                  {(msg) => (
+                  {(msg) => (<>
                     <article class={`msg-card role-${msg.role} ${msg.status === "failed" || msg.status === "uncertain" ? "turn-failed" : ""}`}>
                       <Show when={msg.status === "failed" || msg.status === "uncertain"}><div role="alert">发送失败 / Failed: {explainError(msg.failureReason ?? "")}<details><summary>原因 / Reason</summary>{msg.failureReason}</details></div></Show>
                       <Show when={msg.status === "partial"}><div role="alert">已收到回复，但后续步骤失败 / Reply received; a later step failed: {explainError(msg.failureReason ?? "")}</div></Show>
@@ -1180,7 +1180,8 @@ export function App() {
                         </button>
                       </Show>
                     </article>
-                  )}
+                    <Show when={msg.role==="user"}><ToolActivity events={toolEventsForMessage(activeSession()?.events??[],msg.message_id)}/></Show>
+                  </>)}
                 </For>
 
                 <For each={liveBlockList()}>

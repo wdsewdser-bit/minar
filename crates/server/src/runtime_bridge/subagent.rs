@@ -536,6 +536,7 @@ impl SessionToolRunner {
             timeout_ms = ov.clamp(100, 120_000);
         }
         let automatic = input["automatic"].as_bool() == Some(true);
+        let trigger = input["trigger"].as_str().unwrap_or(if automatic { "anti_slump" } else { "manual" });
         let readonly = automatic || input["allow_write"].as_bool() == Some(false);
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
         let trigger_reason = input
@@ -566,6 +567,7 @@ impl SessionToolRunner {
                 "tier": tier,
                 "readonly": readonly,
                 "automatic": automatic,
+                "trigger": trigger,
                 "brief": bounded(&full_brief, 12000),
             }),
             None,
@@ -669,6 +671,7 @@ impl SessionToolRunner {
                         "child_id": child_id,
                         "readonly": readonly,
                         "automatic": automatic,
+                        "trigger": trigger,
                         "trigger_reason": trigger_reason,
                     }),
                     None,
@@ -764,6 +767,7 @@ impl SessionToolRunner {
                 "model": resolved_model,
                 "readonly": readonly,
                 "automatic": automatic,
+                "trigger": trigger,
                 "trigger_reason": trigger_reason,
                 "duration_ms": duration_ms,
                 "summary": summary,
@@ -790,6 +794,7 @@ impl SessionToolRunner {
                 "model": resolved_model,
                 "readonly": readonly,
                 "automatic": automatic,
+                "trigger": trigger,
                 "trigger_reason": trigger_reason,
                 "duration_ms": duration_ms,
                 "summary": summary,

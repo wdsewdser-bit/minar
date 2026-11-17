@@ -27,7 +27,7 @@ function subagentSummary(tool:Record<string,unknown>):string {
   const parts=["subagent"];
   if(typeof tool.tier==="string")parts.push(tool.tier);
   if(typeof tool.model==="string"&&tool.model.length>0)parts.push(tool.model);
-  if(tool.automatic===true)parts.push("防滑坡");
+  if(tool.automatic===true)parts.push(tool.trigger==="prefetch"||String(tool.trigger_reason??"").includes("预取")?"预取调查":"防滑坡");
   return `${parts.join(" · ")} · ${String(tool.state??"running")}`;
 }
 
