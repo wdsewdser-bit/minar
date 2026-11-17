@@ -13,6 +13,7 @@ import type {
   SessionDirectoryItem,
   SessionView,
   StreamDelta,
+  WorkspaceInfo,
   Tier,
   TierBindingInfo,
   TimelineMessage,
@@ -159,6 +160,50 @@ export function partitionSessions(sessions: Record<string, SessionView>): {
   };
 }
 
+export function shortWorkspaceLabel(pathOrId: string): string {
+  const trimmed = pathOrId.trim().replace(/[\\/]+$/, "");
+  if (!trimmed || trimmed === "default") return "default";
+  const parts = trimmed.split(/[\\/]/).filter(Boolean);
+  return parts.at(-1) ?? trimmed;
+}
+
+export function buildCreateSessionParams(opts: {
+  mode: "existing" | "custom";
+  selectedWorkspaceId: string;
+  customWorkspacePath: string;
+  title: string;
+  defaultTitle: string;
+  baselineTier: Tier;
+}): { ok: true; params: Record<string, unknown> } | { ok: false; error: string } {
+  const title = opts.title.trim() || opts.defaultTitle;
+  if (opts.mode === "custom") {
+    const custom = opts.customWorkspacePath.trim();
+    if (!custom) {
+      return { ok: false, error: "请输入工作目录路径" };
+    }
+    return {
+      ok: true,
+      params: {
+        workspace_id: custom,
+        workspace_path: custom,
+        title,
+        baseline_tier: opts.baselineTier,
+        policy_id: "default",
+      },
+    };
+  }
+  const wsId = opts.selectedWorkspaceId.trim() || "default";
+  return {
+    ok: true,
+    params: {
+      workspace_id: wsId,
+      title,
+      baseline_tier: opts.baselineTier,
+      policy_id: "default",
+    },
+  };
+}
+
 /** session.list 里还没订阅的会话 id，保持服务端顺序 / Listed session ids that are not tracked yet, in server order. */
 export function missingSessionIds(
   listed: string[],
@@ -210,6 +255,7 @@ export function createInitialState(): AppState {
     },
     cursor: null,
     sessions: {},
+    workspaces: [{ workspace_id: "default", path_display: "default" }],
     activeSessionId: null,
     quotaBuckets: createDefaultQuotaBuckets(),
     cacheTtlRemainingMs: null,
@@ -242,7 +288,7 @@ export type StateAction =
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string }
-  | { type: "session.directory_synced"; items: SessionDirectoryItem[] }
+  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
@@ -307,6 +353,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     case "session.created": {
       next = {
         ...next,
+        workspaceId: typeof d.workspace_id === "string" && d.workspace_id ? d.workspace_id : next.workspaceId,
+        workspacePath: typeof d.workspace_path === "string" && d.workspace_path ? d.workspace_path : next.workspacePath,
         title: typeof d.title === "string" && d.title ? d.title : next.title,
         baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
@@ -818,6 +866,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             : prev.lastSeq;
         nextSessions[sid] = {
           ...prev,
+          workspaceId: item.workspace_id ?? prev.workspaceId,
+          workspacePath: item.workspace_path ?? prev.workspacePath,
           title: item.title ?? prev.title,
           baseline_tier: item.baseline_tier ?? prev.baseline_tier,
           active_tier: item.active_tier ?? prev.active_tier,
@@ -841,9 +891,14 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           : null;
       const activeSessionId =
         keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
+      const nextWorkspaces =
+        Array.isArray(action.workspaces) && action.workspaces.length > 0
+          ? action.workspaces
+          : state.workspaces;
       return {
         ...state,
         sessions: nextSessions,
+        workspaces: nextWorkspaces,
         activeSessionId,
       };
     }

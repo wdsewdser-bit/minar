@@ -31,12 +31,14 @@ import {
 } from "./pairingCore.ts";
 import { buildTierSetParams } from "./settingsCore.ts";
 import {
+  buildCreateSessionParams,
   createAppStore,
   isMethodUnsupported,
   missingSessionIds,
   directorySessionIds,
   partitionSessions,
   sessionDirectoryId,
+  shortWorkspaceLabel,
   backendNotices,
   runPhaseLabel,
 } from "./state.tsx";
@@ -50,6 +52,7 @@ import type {
   SessionDirectoryItem,
   SessionView,
   TierBindingInfo,
+  WorkspaceInfo,
 } from "./types.ts";
 
 
@@ -80,6 +83,12 @@ export function App() {
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
   const [creating,setCreating]=createSignal(false);
+  const [createModalOpen, setCreateModalOpen] = createSignal(false);
+  const [createTitle, setCreateTitle] = createSignal("");
+  const [createWsMode, setCreateWsMode] = createSignal<"existing" | "custom">("existing");
+  const [createWsSelected, setCreateWsSelected] = createSignal("default");
+  const [createWsCustom, setCreateWsCustom] = createSignal("");
+  const [createError, setCreateError] = createSignal("");
   const [sessionTab, setSessionTab] = createSignal<"active" | "archived">("active");
   const [archivingId, setArchivingId] = createSignal<string | null>(null);
   const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
@@ -183,15 +192,16 @@ export function App() {
     },
   });
 
-  /** 重连成功后对一次会话目录，补上离线期间新建的会话并同步归档/排序状态 / Reconcile the directory after a reconnect. */
+  /** 重连成功后对一次会话目录，补上离线期间新建的会话并同步归档/排序状态与工作区列表 / Reconcile directory and workspaces. */
   async function refreshSessionDirectory(): Promise<void> {
     const res = await safeRpc(() =>
-      client.call<{ items?: SessionDirectoryItem[] }>("session.list", {}),
+      client.call<{ items?: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }>("session.list", {}),
     );
     if (!res.ok) return;
     const items = Array.isArray(res.value?.items) ? res.value.items : [];
-    if (items.length > 0) {
-      dispatch({ type: "session.directory_synced", items });
+    const workspaces = Array.isArray(res.value?.workspaces) ? res.value.workspaces : undefined;
+    if (items.length > 0 || (workspaces && workspaces.length > 0)) {
+      dispatch({ type: "session.directory_synced", items, workspaces });
     }
     const listed = items.map((item) => String(item?.session_id ?? ""));
     const missing = missingSessionIds(listed, (id) => client.isSessionTracked(id));
@@ -222,10 +232,12 @@ export function App() {
     try {
       await client.connect();
       let listedItems: SessionDirectoryItem[] = [];
+      let listedWorkspaces: WorkspaceInfo[] | undefined;
       let listSupported = true;
       try {
-        const listed = await client.call<{ items?: SessionDirectoryItem[] }>("session.list", {});
+        const listed = await client.call<{ items?: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }>("session.list", {});
         listedItems = Array.isArray(listed?.items) ? listed.items : [];
+        listedWorkspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : undefined;
       } catch (err) {
         if (err instanceof RpcError && err.isCapabilityUnsupported) {
           listSupported = false;
@@ -236,8 +248,10 @@ export function App() {
           });
         }
       }
+      if (listedItems.length > 0 || (listedWorkspaces && listedWorkspaces.length > 0)) {
+        dispatch({ type: "session.directory_synced", items: listedItems, workspaces: listedWorkspaces });
+      }
       if (listedItems.length > 0) {
-        dispatch({ type: "session.directory_synced", items: listedItems });
         const ids = listedItems.map((i) => i.session_id).filter(Boolean);
         await client.subscribe(ids, true);
       } else {
@@ -250,7 +264,7 @@ export function App() {
       }
       await safeRpc(refreshProviders);
       if (listSupported && listedItems.length === 0 && state().tiers.some((t) => tierReady(t.tier))) {
-        await handleCreateSession();
+        await createDefaultSession();
       }
       // 检测可选业务方法 / Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
       await safeRpc(async () => {
@@ -476,7 +490,7 @@ export function App() {
     e.preventDefault();
     const s = activeSession();
     if (!composerText().trim()) return;
-    if(!s){await handleCreateSession();return;}
+    if(!s){await createDefaultSession();return;}
     const sid = s.session_id;
     if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){setView("providers");return;}
     setActionFeedback("");
@@ -574,28 +588,95 @@ export function App() {
     );
   };
 
-  const handleCreateSession = singleFlight(async () => {
-    setCreating(true);setActionFeedback("正在新建会话 / Creating session…");
+  const defaultBaselineTier = (): Tier =>
+    state().tiers.find((t) => t.tier === "med" && tierReady(t.tier))?.tier ??
+    state().tiers.find((t) => tierReady(t.tier))?.tier ??
+    "low";
+
+  const createDefaultSession = singleFlight(async () => {
+    setCreating(true);
+    setActionFeedback("正在新建会话…");
     try {
-    const tier=state().tiers.find(t=>t.tier==="med" && tierReady(t.tier))?.tier ?? state().tiers.find(t=>tierReady(t.tier))?.tier ?? "low";
-    const res = await safeRpc(() =>
-      client.mutate<{ session_id?: string }>("session.create", {
-        workspace_id: "default",
-        title: `会话 ${Object.keys(state().sessions).length + 1}`,
-        baseline_tier: tier,
-        policy_id: "default",
-      }),
-    );
-    if (res.ok && res.value?.session_id) {
-      const sid = res.value.session_id;
-      setSessionTab("active");
-      dispatch({type:"session.select",sessionId:sid});
-      setView("chat");setShowSessionsMobile(false);
-      await safeRpc(()=>client.addSessions([sid]));
-      dispatch({type:"session.select",sessionId:sid});setActionFeedback("已创建并进入新会话");
-    }else setActionFeedback("新建失败，请查看错误提示并重试");
-    } finally {setCreating(false);}
+      const res = await safeRpc(() =>
+        client.mutate<{ session_id?: string }>("session.create", {
+          workspace_id: "default",
+          title: `会话 ${Object.keys(state().sessions).length + 1}`,
+          baseline_tier: defaultBaselineTier(),
+          policy_id: "default",
+        }),
+      );
+      if (res.ok && res.value?.session_id) {
+        const sid = res.value.session_id;
+        setSessionTab("active");
+        dispatch({ type: "session.select", sessionId: sid });
+        setView("chat");
+        setShowSessionsMobile(false);
+        await safeRpc(() => client.addSessions([sid]));
+        dispatch({ type: "session.select", sessionId: sid });
+        await refreshSessionDirectory();
+        setActionFeedback("已创建并进入新会话");
+      } else {
+        setActionFeedback("新建失败，请查看错误提示并重试");
+      }
+    } finally {
+      setCreating(false);
+    }
   });
+
+  const openCreateModal = () => {
+    setCreateTitle("");
+    setCreateError("");
+    const currentWs = activeSession()?.workspaceId;
+    const known = state().workspaces;
+    setCreateWsMode("existing");
+    setCreateWsSelected(
+      currentWs && known.some((w) => w.workspace_id === currentWs)
+        ? currentWs
+        : known[0]?.workspace_id ?? "default",
+    );
+    setCreateWsCustom("");
+    setCreateModalOpen(true);
+    void refreshSessionDirectory();
+  };
+
+  const handleConfirmCreateSession = async (e: Event) => {
+    e.preventDefault();
+    if (creating()) return;
+    const built = buildCreateSessionParams({
+      mode: createWsMode(),
+      selectedWorkspaceId: createWsSelected(),
+      customWorkspacePath: createWsCustom(),
+      title: createTitle(),
+      defaultTitle: `会话 ${Object.keys(state().sessions).length + 1}`,
+      baselineTier: defaultBaselineTier(),
+    });
+    if (!built.ok) {
+      setCreateError(built.error);
+      return;
+    }
+    setCreating(true);
+    setCreateError("");
+    try {
+      const created = await client.mutate<{ session_id?: string }>("session.create", built.params);
+      if (created?.session_id) {
+        const sid = created.session_id;
+        setCreateModalOpen(false);
+        setSessionTab("active");
+        dispatch({ type: "session.select", sessionId: sid });
+        setView("chat");
+        setShowSessionsMobile(false);
+        await safeRpc(() => client.addSessions([sid]));
+        dispatch({ type: "session.select", sessionId: sid });
+        await refreshSessionDirectory();
+        setActionFeedback("已创建并进入新会话");
+      }
+    } catch (err) {
+      const raw = err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
+      setCreateError(explainError(raw));
+    } finally {
+      setCreating(false);
+    }
+  };
 
   const handleArchiveToggle = async (sess: SessionView, archive: boolean) => {
     if (archivingId()) return;
@@ -894,7 +975,7 @@ export function App() {
                   class="btn-secondary btn-sm"
                   disabled={creating() || isUnsupported("session.create")}
                   title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
-                  onClick={handleCreateSession}
+                  onClick={openCreateModal}
                 >
                   {creating() ? "新建中…" : "+ 新建"}
                 </button>
@@ -955,6 +1036,9 @@ export function App() {
                       <div class="session-title">{sess.title}</div>
                       <div class="muted small">
                         {sess.active_tier} · {sess.activeRunId ? "运行中" : "空闲"}
+                        {sess.workspaceId && sess.workspaceId !== "default"
+                          ? ` · 目录:${shortWorkspaceLabel(sess.workspacePath ?? sess.workspaceId)}`
+                          : ""}
                         {sess.lastActivityAtMs ? ` · ${new Date(sess.lastActivityAtMs).toLocaleString("zh-CN")}` : ""}
                       </div>
                     </button>
@@ -1003,7 +1087,7 @@ export function App() {
                   <label>权限模式 / Permissions <select aria-label="权限模式 / Permissions" disabled={updatingSession()} value={activeSession()?.policyId??"default"} onChange={e=>void changeSession({policy_id:e.currentTarget.value})}>
                     <option value="default">每次询问 / Ask every time</option><option value="auto_edits">自动允许编辑 / Allow edits</option><option value="auto_approve">全部允许 / Allow all</option>
                   </select></label>
-                  <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking}</span>
+                  <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking} · 工作区 {activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? "default"}</span>
                 </div></Show>
               </div>
 
@@ -1272,6 +1356,113 @@ export function App() {
         </Show>
       </footer>
       </fieldset>
+      <Show when={createModalOpen()}>
+        <div
+          class="modal-backdrop"
+          role="presentation"
+          onClick={() => {
+            if (!creating()) setCreateModalOpen(false);
+          }}
+        >
+          <form
+            class="modal-card"
+            role="dialog"
+            aria-modal="true"
+            aria-labelledby="create-session-title"
+            onClick={(e) => e.stopPropagation()}
+            onSubmit={(e) => void handleConfirmCreateSession(e)}
+          >
+            <h3 id="create-session-title">新建会话</h3>
+            <label class="modal-field">
+              <span class="small">会话标题（可选）</span>
+              <input
+                type="text"
+                placeholder="留空将使用默认标题"
+                value={createTitle()}
+                onInput={(e) => setCreateTitle(e.currentTarget.value)}
+              />
+            </label>
+            <div class="modal-field">
+              <span class="small">工作目录</span>
+              <div class="ws-mode-tabs" role="radiogroup" aria-label="工作目录选择方式">
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={createWsMode() === "existing"}
+                  class={createWsMode() === "existing" ? "session-tab active" : "session-tab"}
+                  onClick={() => {
+                    setCreateWsMode("existing");
+                    setCreateError("");
+                  }}
+                >
+                  已有工作区
+                </button>
+                <button
+                  type="button"
+                  role="radio"
+                  aria-checked={createWsMode() === "custom"}
+                  class={createWsMode() === "custom" ? "session-tab active" : "session-tab"}
+                  onClick={() => {
+                    setCreateWsMode("custom");
+                    setCreateError("");
+                  }}
+                >
+                  手动输入路径
+                </button>
+              </div>
+              <Show
+                when={createWsMode() === "existing"}
+                fallback={
+                  <div class="modal-field">
+                    <input
+                      type="text"
+                      aria-label="手动输入工作目录路径"
+                      placeholder="例如 D:\Projects\my-repo"
+                      value={createWsCustom()}
+                      onInput={(e) => setCreateWsCustom(e.currentTarget.value)}
+                    />
+                    <span class="muted small">提交后由服务端校验该目录是否存在</span>
+                  </div>
+                }
+              >
+                <select
+                  aria-label="选择已有工作区"
+                  value={createWsSelected()}
+                  onChange={(e) => setCreateWsSelected(e.currentTarget.value)}
+                >
+                  <For each={state().workspaces}>
+                    {(ws) => (
+                      <option value={ws.workspace_id}>
+                        {ws.workspace_id === "default"
+                          ? `default（默认工作区）`
+                          : ws.path_display}
+                      </option>
+                    )}
+                  </For>
+                </select>
+              </Show>
+            </div>
+            <Show when={createError()}>
+              <div class="badge-warn" role="alert">
+                {createError()}
+              </div>
+            </Show>
+            <div class="modal-actions">
+              <button
+                type="button"
+                class="btn-secondary"
+                disabled={creating()}
+                onClick={() => setCreateModalOpen(false)}
+              >
+                取消
+              </button>
+              <button type="submit" class="btn-primary" disabled={creating()}>
+                {creating() ? "创建中…" : "确认创建"}
+              </button>
+            </div>
+          </form>
+        </div>
+      </Show>
       <Show when={deleteTarget()}>
         {(target) => (
           <div

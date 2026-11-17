@@ -190,3 +190,86 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   assert.deepEqual(listed, ["s-live"]);
   assert.match(explainError("SESSION_BUSY"), /先停止/);
 });
+
+import { buildCreateSessionParams, shortWorkspaceLabel } from "../src/stateCore.ts";
+
+test("buildCreateSessionParams supports existing workspace selection and manual path validation", () => {
+  const existing = buildCreateSessionParams({
+    mode: "existing",
+    selectedWorkspaceId: "default",
+    customWorkspacePath: "",
+    title: "",
+    defaultTitle: "会话 1",
+    baselineTier: "med",
+  });
+  assert.equal(existing.ok, true);
+  if (existing.ok) {
+    assert.equal(existing.params.workspace_id, "default");
+    assert.equal(existing.params.workspace_path, undefined);
+    assert.equal(existing.params.title, "会话 1");
+  }
+
+  const emptyCustom = buildCreateSessionParams({
+    mode: "custom",
+    selectedWorkspaceId: "default",
+    customWorkspacePath: "   ",
+    title: "My Repo",
+    defaultTitle: "会话 2",
+    baselineTier: "med",
+  });
+  assert.equal(emptyCustom.ok, false);
+
+  const validCustom = buildCreateSessionParams({
+    mode: "custom",
+    selectedWorkspaceId: "default",
+    customWorkspacePath: " D:/Projects/repo ",
+    title: "My Repo",
+    defaultTitle: "会话 2",
+    baselineTier: "low",
+  });
+  assert.equal(validCustom.ok, true);
+  if (validCustom.ok) {
+    assert.equal(validCustom.params.workspace_id, "D:/Projects/repo");
+    assert.equal(validCustom.params.workspace_path, "D:/Projects/repo");
+    assert.equal(validCustom.params.title, "My Repo");
+  }
+
+  assert.equal(shortWorkspaceLabel("D:\\Projects\\my-app\\"), "my-app");
+  assert.equal(shortWorkspaceLabel("default"), "default");
+  assert.match(explainError("session.create: WORKSPACE_PATH_INVALID"), /工作目录不存在/);
+});
+
+test("session.directory_synced and session.created store workspaces and session workspace paths", () => {
+  let state = createInitialState();
+  state = reduceState(state, {
+    type: "session.directory_synced",
+    items: [
+      {
+        session_id: "s1",
+        workspace_id: "D:/Projects/repo",
+        workspace_path: "D:/Projects/repo",
+        title: "Repo",
+        seq: "1",
+        last_active_at_ms: 1000,
+      },
+    ],
+    workspaces: [
+      { workspace_id: "default", path_display: "default" },
+      { workspace_id: "D:/Projects/repo", path_display: "D:/Projects/repo" },
+    ],
+  });
+  assert.equal(state.workspaces.length, 2);
+  assert.equal(state.sessions.s1.workspacePath, "D:/Projects/repo");
+
+  state = reduceState(state, {
+    type: "event.received",
+    event: makeEvt(2, "s2", "session.created", 2000, {
+      session_id: "s2",
+      workspace_id: "D:/Other",
+      workspace_path: "D:/Other",
+      title: "Other",
+    }),
+  });
+  assert.equal(state.sessions.s2.workspaceId, "D:/Other");
+  assert.equal(state.sessions.s2.workspacePath, "D:/Other");
+});

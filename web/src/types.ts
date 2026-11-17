@@ -178,9 +178,16 @@ export interface QuotaBucketStatus {
   unknown_fields?: Record<string, unknown>;
 }
 
+export interface WorkspaceInfo {
+  workspace_id: string;
+  path_display: string;
+  created_at_ms?: number;
+}
+
 export interface SessionDirectoryItem {
   session_id: string;
   workspace_id?: string;
+  workspace_path?: string;
   title?: string;
   baseline_tier?: Tier;
   active_tier?: Tier;
@@ -195,6 +202,8 @@ export interface SessionDirectoryItem {
 
 export interface SessionView {
   policyId?: string;
+  workspaceId?: string;
+  workspacePath?: string;
   archived?: boolean;
   lastActivityAtMs?: number;
   lastEventGseq?: string;
@@ -232,6 +241,7 @@ export interface AppState {
   connection: ConnectionState;
   cursor: Cursor | null;
   sessions: Record<string, SessionView>;
+  workspaces: WorkspaceInfo[];
   activeSessionId: string | null;
   quotaBuckets: Record<string, QuotaBucketStatus>;
   cacheTtlRemainingMs: number | null;

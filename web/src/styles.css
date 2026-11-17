@@ -211,6 +211,20 @@ body { margin: 0; background: var(--bg); color: var(--text); }
 }
 .modal-card h3 { margin: 0; font-size: 16px; }
 .modal-card p { margin: 0; overflow-wrap: anywhere; }
+.modal-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.modal-field input, .modal-field select {
+  width: 100%;
+  min-width: 0;
+}
+.ws-mode-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px;
+}
 .modal-actions {
   display: flex;
   justify-content: flex-end;
@@ -458,6 +472,7 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
   .session-tab { min-height: 36px; font-size: 13px; }
   .session-item { padding: 10px 12px; gap: 8px; }
   .btn-xs { min-height: 32px; padding: 4px 12px; font-size: 12px; }
+  .modal-field input, .modal-field select { min-height: 38px; }
   .modal-actions button { min-height: 38px; flex: 1 1 0; }
   .pair-code { font-size: 22px; letter-spacing: 2px; }
   .qr-box svg { width: min(220px, 70vw); }

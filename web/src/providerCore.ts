@@ -48,6 +48,7 @@ export function explainError(raw: string): string {
   if (/^AGY 回合已提交/.test(raw)) return raw;
   if (/FILE_REVERT_EXEC_REQUIRED|session\.revert.*FORBIDDEN/.test(raw)) return "当前设备没有文件恢复（exec）权限。请在电脑本机通过管理员登录链接或主密钥登录后再回退文件；普通配对码不授予此权限 / File restore requires exec; use local administrator login, not a phone pairing code.";
   if (/FORBIDDEN/.test(raw)) return "当前设备没有执行此操作所需的权限，请使用有相应权限的电脑本机管理员登录 / This device lacks permission; use an authorized local administrator login.";
+  if (/WORKSPACE_PATH_INVALID/.test(raw)) return "工作目录不存在或不是有效文件夹，请检查路径后重试";
   if (/SESSION_BUSY|\bBUSY\b/.test(raw)) return "会话仍在运行或收尾，请先停止并等待完成后重试 / Stop the run and wait for finalization before retrying.";
   if (/REVISION_CONFLICT/.test(raw)) return "会话刚有更新，请等待同步后重试；不要重复发送 / Session changed; wait for synchronization and retry.";
   if (/密钥无效或过期/.test(raw)) return raw;
