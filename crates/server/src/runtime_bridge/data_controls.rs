@@ -1,0 +1,61 @@
+//! Shared CLI/web model visibility and explicit provider tombstones.
+use super::*;
+impl ProviderRegistry {
+    pub(crate) fn provider_deleted(&self, id: &str) -> bool {
+        self.store().and_then(|s|s.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",[format!("provider_deleted:{id}")],|r|r.get::<_,bool>(0))?)).ok()).unwrap_or(false)
+    }
+    pub(crate) fn model_enabled(&self, provider: &str, model: &str) -> bool {
+        self.store().and_then(|s|s.read_with(|c| Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("model_enabled:{provider}/{model}")],|r|r.get::<_,String>(0)).ok())).ok().flatten()).as_deref()!=Some("false")
+    }
+    pub fn available_models(&self) -> Vec<ModelPoolItem> {
+        self.all_available_models().into_iter().filter(|m| !self.provider_deleted(m.provider_id.as_str()) && self.model_enabled(m.provider_id.as_str(),&m.model_id)).collect()
+    }
+    pub(crate) fn selection_status(&self, provider: &str) -> &'static str {
+        if self.provider_deleted(provider) { "provider_deleted" } else { "valid" }
+    }
+}
+impl RuntimeService {
+    pub async fn model_set_enabled(&self, device:&Device, params:Value)->Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let _guard=self.update_gate.lock().await;
+        let provider=params["provider_id"].as_str().ok_or_else(Error::invalid)?;
+        let model=params["model_id"].as_str().ok_or_else(Error::invalid)?;
+        let enabled=params["enabled"].as_bool().ok_or_else(Error::invalid)?;
+        if !self.registry.all_available_models().iter().any(|m|m.provider_id.as_str()==provider && m.model_id==model) {return Err(Error::not_found());}
+        let bound=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM tier_binding WHERE (primary_provider_id=?1 AND primary_model_id=?2) OR (fallback_provider_id=?1 AND fallback_model_id=?2))",(provider,model),|r|r.get::<_,bool>(0))?))?;
+        if !enabled && bound {return Err(Error::rpc(-32019,"MODEL_TIER_BOUND"));}
+        let key=format!("model_enabled:{provider}/{model}");
+        self.store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,enabled.to_string()))?;Ok(())})?;
+        self.refresh_catalog_sessions().await?;
+        Ok(json!({"provider_id":provider,"model_id":model,"enabled":enabled}))
+    }
+    pub async fn provider_delete(&self, device:&Device, params:Value)->Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let _guard=self.update_gate.lock().await;
+        let id=params["provider_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
+        // Running/pending actors are checked under the same gate as turn.send, even for force.
+        let handles:Vec<_>=self.sessions.lock().unwrap().values().map(|s|s.handle.clone()).collect();
+        for handle in handles {let snap=handle.snapshot().await.map_err(runtime_rpc_error)?; if snap.state!=harness_runtime::SessionActorState::Idle || snap.pending_turns>0 {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}}
+        if self.pending_submissions.lock().unwrap().values().any(|n|*n>0) {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}
+        if self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE state='running')",[],|r|r.get::<_,bool>(0))?))? {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}
+        let refs=self.store.read_with(|c|{
+            let mut out=Vec::new();
+            let mut q=c.prepare("SELECT scope,owner_id,tier,primary_provider_id,fallback_provider_id FROM tier_binding WHERE primary_provider_id=?1 OR fallback_provider_id=?1 ORDER BY scope,owner_id,tier")?;
+            for r in q.query_map([&id],|r|Ok(json!({"kind":"tier","scope":r.get::<_,String>(0)?,"owner_id":r.get::<_,String>(1)?,"tier":r.get::<_,String>(2)?,"primary":r.get::<_,String>(3)?==id,"fallback":r.get::<_,Option<String>>(4)?.as_deref()==Some(id.as_str())})))? {out.push(r?);}
+            let mut q=c.prepare("SELECT id,title FROM session WHERE state<>'deleted' AND (backend_id=?1 OR substr(json_extract(settings_json,'$.explicit_model'),1,length(?1)+1)=?1||'/') ORDER BY id")?;
+            for r in q.query_map([&id],|r|Ok(json!({"kind":"session","session_id":r.get::<_,String>(0)?,"title":r.get::<_,String>(1)?})))? {out.push(r?);}
+            Ok(out)
+        })?;
+        if !refs.is_empty() && params["force"].as_bool()!=Some(true) {return Ok(json!({"deleted":false,"confirmation_required":true,"references":refs}));}
+        self.registry.delete_catalog_provider(&id)?;
+        // Do not refresh/re-resolve actors here: their dangling selection must remain visible.
+        Ok(json!({"deleted":true,"confirmation_required":false,"references":refs,"selection_status":"provider_deleted"}))
+    }
+    pub(crate) async fn validate_selected_provider(&self, handle:&harness_runtime::actor::SessionActorHandle, sid:&str, tier:Option<Tier>, model:Option<&str>)->Result<()> {
+        let mut provider=handle.snapshot().await.map_err(runtime_rpc_error)?.active.provider_id.to_string();
+        if let Some(tier)=tier {if let Some(b)=self.load_tier_config(sid,tier,None)?.tier_bindings.iter().find(|b|b.tier==tier){provider=b.primary.provider_id.to_string();}}
+        if let Some((p,_))=model.and_then(|m|m.split_once('/')) {provider=p.into();}
+        if self.registry.provider_deleted(&provider) {return Err(Error::rpc(-32019,"PROVIDER_DELETED_RESELECT"));}
+        Ok(())
+    }
+}

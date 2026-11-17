@@ -118,13 +118,13 @@ impl DecisionConfig {
         for encrypted in &self.api_keys_encrypted {if let Ok(key)=protect_key(encrypted,false){if !key.trim().is_empty(){keys.push(key.trim().to_owned());}}}
         let prefix=if self.api_key_env.is_empty(){"GEMINI_API_KEY"}else{&self.api_key_env};
         #[cfg(windows)] {
-            let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};$v=[Environment]::GetEnvironmentVariable($n,'User');if([string]::IsNullOrWhiteSpace($v)){{break}};$a+=,$v}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
+            let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};$v=[Environment]::GetEnvironmentVariable($n,'User');if([string]::IsNullOrWhiteSpace($v)){{continue}};$a+=,$v}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
             if let Ok(out)=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){
                 if out.status.success(){if let Ok(found)=serde_json::from_slice::<Vec<String>>(&out.stdout){keys.extend(found);}}
             }
         }
         // Process fallback supports non-Windows deployments and inherited test credentials.
-        if keys.is_empty(){for i in 1..=32 {let name=if i==1{prefix.to_owned()}else{format!("{prefix}_{i}")};match std::env::var(name).ok().filter(|v|!v.trim().is_empty()){Some(key)=>keys.push(key),None=>break}}}
+        if keys.is_empty(){for i in 1..=32 {let name=if i==1{prefix.to_owned()}else{format!("{prefix}_{i}")};match std::env::var(name).ok().filter(|v|!v.trim().is_empty()){Some(key)=>keys.push(key),None=>continue}}}
         let mut seen=std::collections::BTreeSet::new();keys.retain(|key|seen.insert(blake3::hash(key.as_bytes()).to_hex().to_string()));keys
     }
 }
@@ -258,7 +258,9 @@ impl DecisionBackend {
         let states=self.states.lock().expect("key states");
         let key_status:Vec<_>=keys.iter().enumerate().map(|(i,key)|{let fingerprint=blake3::hash(key.as_bytes()).to_hex().to_string();let state=states.get(&fingerprint).cloned().unwrap_or_default();
             json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
-        json!({"api_key_env":config.api_key_env,"prefetch_backend":config.prefetch_backend,
+        let saved_keys:Vec<_>=config.api_keys_encrypted.iter().map(|cipher|json!({"key_id":format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex()),"source":"saved","suffix":protect_key(cipher,false).ok().map(|s|s.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>())})).collect();
+        let environment_keys:Vec<_>=crate::catalog::user_key_names(&config.api_key_env).into_iter().map(|name|json!({"key_id":format!("env:{name}"),"source":"environment","name":name})).collect();
+        json!({"saved_keys":saved_keys,"environment_keys":environment_keys,"api_key_env":config.api_key_env,"prefetch_backend":config.prefetch_backend,
             "prefetch_threshold":config.prefetch_threshold,"relevance_threshold":config.relevance_threshold,
             "max_files":config.max_files,"timeout_ms":config.timeout_ms,"prefetch_mode":config.prefetch_mode,"prefetch_subagent_timeout_ms":config.prefetch_subagent_timeout_ms,"prefetch_locate":config.prefetch_locate,"prefetch_next":config.prefetch_next,"auto_tier":config.auto_tier,"auto_tier_mode":config.auto_tier_mode,"auto_tier_shadow":config.auto_tier_shadow,"tier_upgrade_threshold":config.tier_upgrade_threshold,"tier_downgrade_threshold":config.tier_downgrade_threshold,"tier_slump_protection_turns":config.tier_slump_protection_turns,"tier_downgrade_confirmations":config.tier_downgrade_confirmations,"early_stop":config.early_stop,"early_stop_threshold":config.early_stop_threshold,"early_stop_timeout_ms":config.early_stop_timeout_ms,"prefetch_cost_gate":config.prefetch_cost_gate,"prefetch_prices":config.prefetch_prices,"configured":configured,"keys":key_status,
             "reason":self.reason.lock().expect("decision status").clone().or_else(||(!configured).then(||"未配置 key / 决策 API 未配置".into()))})

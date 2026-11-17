@@ -22,7 +22,16 @@ export interface HarnessFeatures {
   tool_surface_mode: ToolSurfaceMode;
 }
 
+export type SelectionStatus = "valid" | "provider_deleted";
+export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
+export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
+export interface ContextUsage {context_tokens:number;context_window:number|null;used_percent:number|null;source:"reported_canonical"|"local_estimated";provider_id:string;model_id:string;observed_at_ms:number}
+export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
+export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
+export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
+export interface UsageResult {quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export interface TierBindingTarget {
+  selection_status?: SelectionStatus;
   provider_id: string;
   model_id: string;
   default_thinking: ThinkingLevel;
@@ -35,6 +44,7 @@ export interface TierBindingInfo {
 }
 
 export interface ModelPoolItem {
+  enabled?: boolean;
   provider_id: string;
   model_id: string;
   alias: string;
@@ -110,6 +120,9 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  thinkingStatus?: ThinkingStatus;
+  parts?: MessagePart[];
+  orderSource?: "durable_parts" | "legacy_aggregated";
   attachments?: import("./attachmentsCore.ts").UploadedAttachment[];
   attachmentDelivery?: string;
   rawThinkingTokens?: number;
@@ -172,6 +185,11 @@ export interface QuotaWindow {
 }
 
 export interface QuotaBucketStatus {
+  provider_class?: ProviderClass;
+  stale?: boolean;
+  observed_at_ms?: number | null;
+  five_hour?: {used_percent:number|null;reset_at_ms:number|null;observed_at_ms:number|null};
+  weekly?: {used_percent:number|null;reset_at_ms:number|null;observed_at_ms:number|null};
   unavailable_reason?: string;
   quota_bucket_id: string;
   provider_id: string;
@@ -208,6 +226,9 @@ export interface SessionDirectoryItem {
 
 export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
 export interface SessionView {
+  contextUsage?: ContextUsage;
+  selectionStatus?: SelectionStatus;
+  providerClass?: ProviderClass;
   auto_tier_selection?:AutoTierSelection;
   policyId?: string;
   workspaceId?: string;
