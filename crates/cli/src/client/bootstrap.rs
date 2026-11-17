@@ -6,9 +6,11 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
-// Explicitly preserve all three flags: never allocate a console for background serve.
+// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP：给 serve 一个隐藏控制台，子进程继承它而不各自弹窗。
+// DETACHED_PROCESS 会让 CREATE_NO_WINDOW 失效，serve 的控制台子进程（git、agy 等）就会新开可见窗口。
+// Hidden console for serve so console children inherit it; DETACHED_PROCESS would void CREATE_NO_WINDOW.
 #[cfg(windows)]
-const BACKGROUND_CREATION_FLAGS: u32 = 0x08000000 | 0x00000008 | 0x00000200;
+const BACKGROUND_CREATION_FLAGS: u32 = 0x08000000 | 0x00000200;
 struct Lock(std::path::PathBuf);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -64,7 +66,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
+                // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (no DETACHED_PROCESS).
                 command.creation_flags(BACKGROUND_CREATION_FLAGS);
             }
             #[cfg(unix)]
@@ -148,9 +150,11 @@ mod tests {
         };
         assert_eq!(
             BACKGROUND_CREATION_FLAGS,
-            CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
         );
         assert_eq!(BACKGROUND_CREATION_FLAGS & CREATE_NEW_CONSOLE, 0);
+        // DETACHED_PROCESS 会让 CREATE_NO_WINDOW 失效 / DETACHED_PROCESS voids CREATE_NO_WINDOW.
+        assert_eq!(BACKGROUND_CREATION_FLAGS & DETACHED_PROCESS, 0);
     }
     #[test]
     fn local_hosts_only() {
