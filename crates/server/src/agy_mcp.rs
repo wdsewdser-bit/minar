@@ -18,13 +18,15 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 
-const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash"];
+const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent"];
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
     token: String,
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
+    readonly: bool,
+    disable_subagent: bool,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
 }
@@ -127,6 +129,8 @@ impl AgyMcpServer {
                 token: token.clone(),
                 workspace_root,
                 tool_runner,
+                readonly: false,
+                disable_subagent: false,
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 completed: Default::default(),
             },
@@ -147,6 +151,18 @@ impl AgyMcpServer {
     }
 
     /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
+    pub fn set_readonly(&self, session_id: &str, readonly: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.readonly = readonly;
+        }
+    }
+
+    pub fn set_disable_subagent(&self, session_id: &str, disable: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.disable_subagent = disable;
+        }
+    }
+
     pub fn unregister_session(&self, session_id: &str) {
         let removed = self
             .inner
@@ -259,7 +275,10 @@ async fn handle_mcp_tool(
         }
     };
 
-    if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) {
+    if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
+        || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob"))
+        || (reg.disable_subagent && req.tool == "subagent")
+    {
         return (
             StatusCode::BAD_REQUEST,
             Json(json!({

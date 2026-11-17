@@ -109,7 +109,8 @@
             "type": "array",
             "items": { "type": "string" }
           },
-          "allow_write": { "type": "boolean" }
+          "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000 },
+          "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
         },
         "required": ["brief"],
         "additionalProperties": false

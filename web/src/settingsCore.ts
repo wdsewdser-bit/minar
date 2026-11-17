@@ -18,6 +18,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     enable_skeletal_handoff: true,
     enable_inline_notes: true,
     enable_anti_slump: true,
+    anti_slump_mode: "subagent",
     enable_bash_compress: true,
     tool_surface_mode: "compact_2",
   },
@@ -30,6 +31,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     enable_skeletal_handoff: true,
     enable_inline_notes: true,
     enable_anti_slump: true,
+    anti_slump_mode: "subagent",
     enable_bash_compress: true,
     tool_surface_mode: "classic_tools",
   },
@@ -42,6 +44,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     enable_skeletal_handoff: false,
     enable_inline_notes: false,
     enable_anti_slump: false,
+    anti_slump_mode: "subagent",
     enable_bash_compress: false,
     tool_surface_mode: "classic_tools",
   },
@@ -79,7 +82,7 @@ export const PRESET_META: PresetMeta[] = [
   },
 ];
 
-export type BooleanFeatureKey = Exclude<keyof HarnessFeatures, "tool_surface_mode">;
+export type BooleanFeatureKey = Exclude<keyof HarnessFeatures, "tool_surface_mode" | "anti_slump_mode">;
 
 export interface FeatureFlagMeta {
   key: BooleanFeatureKey;
@@ -95,7 +98,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "enable_silent_preflight", zh: "批次双层静默预检", en: "Batch Silent Preflight" },
   { key: "enable_skeletal_handoff", zh: "15k 抽骨换窗与章节塔", en: "15k Skeletal Handoff & Tower" },
   { key: "enable_inline_notes", zh: "正文 <note> 流式顺手记", en: "Inline <note> Extraction" },
-  { key: "enable_anti_slump", zh: "low 档防滑坡自动提档", en: "Anti-Slump Auto Escalation" },
+  { key: "enable_anti_slump", zh: "low 档防滑坡保护", en: "Anti-Slump Guard" },
   { key: "enable_bash_compress", zh: "bash exit 0 日志静默折叠", en: "Bash Exit-0 Log Compression" },
 ];
 

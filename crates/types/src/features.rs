@@ -28,6 +28,10 @@ pub enum FeaturePreset {
     VanillaClassic,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum AntiSlumpMode { #[default] Subagent, Borrow }
+
 /// 全功能模块化开关（支持预设一键切换或独立开关）/ Modular feature flags.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessFeatures {
@@ -47,6 +51,8 @@ pub struct HarnessFeatures {
     pub enable_inline_notes: bool,
     /// low 档连续报错自动提档熔断 / Anti-slump auto-escalation from low to med.
     pub enable_anti_slump: bool,
+    #[serde(default)]
+    pub anti_slump_mode: AntiSlumpMode,
     /// bash exit 0 日志静默折叠 / Silent folding of clean bash exit-0 output.
     pub enable_bash_compress: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
@@ -65,6 +71,7 @@ impl HarnessFeatures {
             enable_skeletal_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
+            anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
@@ -81,6 +88,7 @@ impl HarnessFeatures {
             enable_skeletal_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
+            anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
@@ -97,6 +105,7 @@ impl HarnessFeatures {
             enable_skeletal_handoff: false,
             enable_inline_notes: false,
             enable_anti_slump: false,
+            anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
@@ -150,6 +159,7 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_anti_slump {
             self.enable_anti_slump = v;
         }
+        if let Some(v) = patch.anti_slump_mode { self.anti_slump_mode=v; }
         if let Some(v) = patch.enable_bash_compress {
             self.enable_bash_compress = v;
         }
@@ -184,6 +194,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_inline_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_anti_slump: Option<bool>,
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub anti_slump_mode: Option<AntiSlumpMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_bash_compress: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -490,7 +502,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                                 "type": "array",
                                 "items": { "type": "string" }
                             },
-                            "allow_write": { "type": "boolean" }
+                            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000 },
+                            "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
                         },
                         "required": ["brief"],
                         "additionalProperties": false

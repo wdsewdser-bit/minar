@@ -683,6 +683,7 @@ impl RuntimeBackend for ProviderRegistry {
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
                     })),
+                    ..Default::default()
                 };
                 let mut user_prompt = native_user_prompt(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
@@ -880,13 +881,13 @@ impl RuntimeBackend for ProviderRegistry {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
             // W12: compact_2 (ultra_saver) exposes run_code + effort per SPEC 5.1;
-            // classic_tools filters out unwired classic tools (subagent/history) and injects rationale.
+            // classic_tools filters out unwired classic tools (history) and injects rationale.
             if request.tools_schema["mode"].as_str() == Some("classic_tools") {
                 if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
                     tools.retain(|t| {
                         t["name"]
                             .as_str()
-                            .is_some_and(|n| n == "effort" || is_supported_gateway_tool(n))
+                            .is_some_and(|n| n == "effort" || n == "subagent" || is_supported_gateway_tool(n))
                     });
                 }
             }
@@ -1321,6 +1322,7 @@ impl PermissionManager {
 
 /// 真实会话工具执行器：接入 ToolGateway、rationale 校验、权限门禁与静默预检。
 /// Real per-session ToolRunner backed by ToolGateway, rationale check, permission gate, and preflight.
+#[derive(Clone)]
 pub struct SessionToolRunner {
     session_id: String,
     workspace_id: String,
@@ -1331,6 +1333,10 @@ pub struct SessionToolRunner {
     gateway: Arc<Mutex<ToolGateway>>,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
+    subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
+    workspace_root: PathBuf,
+    store: Store,
+    slump_context: Arc<Mutex<subagent::SlumpContext>>,
 }
 
 impl SessionToolRunner {
@@ -1345,7 +1351,7 @@ impl SessionToolRunner {
         permissions: Arc<PermissionManager>,
     ) -> Self {
         let initial_features = features.lock().expect("features").clone();
-        let mut gateway = ToolGateway::new(workspace_root, store, initial_features);
+        let mut gateway = ToolGateway::new(workspace_root.clone(), store.clone(), initial_features);
         gateway.attach_session(
             WorkspaceId::new(&workspace_id),
             SessionId::new(&session_id),
@@ -1360,6 +1366,8 @@ impl SessionToolRunner {
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
+            subagent_registry: None, workspace_root, store,
+            slump_context: Default::default(),
         }
     }
 }
@@ -1659,10 +1667,19 @@ fn rationale_retry_result(retryable: bool) -> ToolExecResult {
 impl ToolRunner for SessionToolRunner {
     fn on_turn_start(&self) {
         self.rationale_repairs.lock().expect("rationale repairs").clear();
+        self.slump_context.lock().expect("slump context").consulted=false;
+    }
+    fn on_turn_context(&self, user_input: String, tier: Tier) {
+        let mut context = self.slump_context.lock().expect("slump context");
+        context.user_input = user_input;
+        context.tier = tier;
+        if tier != Tier::Low {
+            context.failures.clear();
+        }
     }
     fn execute(&self, call_id:CallId, name:String, input:Value, cancel:CancellationToken) -> BoxFuture<ToolExecResult> {
         let enabled = self.features.lock().expect("features").enable_rationale;
-        if !enabled { return self.execute_once(call_id, name, input, cancel); }
+        if !enabled { return self.execute_observed(call_id, name, input, cancel); }
         let mut arguments = input.clone();
         if let Some(object) = arguments.as_object_mut() { object.remove("rationale"); }
         // New transport call IDs still refer to the same logical argument repair.
@@ -1685,7 +1702,7 @@ impl ToolRunner for SessionToolRunner {
             *state = Some(rationale_retry_result(false));
             drop(repairs);
             if invalid { return Box::pin(async { rationale_retry_result(false) }); }
-            let future = self.execute_once(call_id, name, input, cancel);
+            let future = self.execute_observed(call_id, name, input, cancel);
             let repairs = self.rationale_repairs.clone();
             return Box::pin(async move {
                 let result = future.await;
@@ -1695,7 +1712,7 @@ impl ToolRunner for SessionToolRunner {
         }
         if invalid { repairs.insert(key, None); }
         drop(repairs);
-        self.execute_once(call_id, name, input, cancel)
+        self.execute_observed(call_id, name, input, cancel)
     }
 }
 
@@ -1715,6 +1732,7 @@ impl SessionToolRunner {
         let permissions = Arc::clone(&self.permissions);
         let gateway = Arc::clone(&self.gateway);
         let run_code_runner = Arc::clone(&self.run_code_runner);
+        let self_subagent = self.clone();
 
         Box::pin(async move {
             let features = features_lock.lock().expect("features").clone();
@@ -1725,25 +1743,28 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            append_observed_event(
-                &dispatcher,
-                &session_id,
-                "tool.state",
-                None,
-                json!({
-                    "call_id": call_id.as_str(),
-                    "state": "running",
-                    "name": name,
-                    "rationale": rationale_opt,
-                    "effect_class": effect_class,
-                }),
-                None,
-                auth::now_ms(),
-            );
+            let rationale_valid = validate_rationale(rationale_opt.as_deref(), &features).is_ok();
+            if name != "subagent" || !rationale_valid {
+                append_observed_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "running",
+                        "name": name,
+                        "rationale": rationale_opt,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+            }
 
             // 1. 校验 rationale（SPEC 1.8 MISSING_RATIONALE）
             // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
-            if validate_rationale(rationale_opt.as_deref(), &features).is_err() {
+            if !rationale_valid {
                 let msg = rationale_retry_result(true).output;
                 append_observed_event(
                     &dispatcher,
@@ -1770,6 +1791,10 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                 };
+            }
+
+            if name == "subagent" {
+                return self_subagent.execute_subagent(call_id, input, cancel).await;
             }
 
             // 2. W12 常驻 Node run_code 执行器（独立 vm.createContext + h.* 回调网关与权限门禁）
@@ -2743,7 +2768,7 @@ impl RuntimeService {
 
         let features_arc = Arc::new(Mutex::new(features));
         let policy_arc = Arc::new(Mutex::new(policy_id));
-        let tool_runner = Arc::new(SessionToolRunner::new(
+        let mut tool_runner_impl = SessionToolRunner::new(
             session_id.to_owned(),
             workspace_id.clone(),
             workspace_root.clone(),
@@ -2752,7 +2777,9 @@ impl RuntimeService {
             Arc::clone(&policy_arc),
             self.dispatcher.clone(),
             Arc::clone(&self.permissions),
-        ));
+        );
+        tool_runner_impl.subagent_registry=Some(Arc::downgrade(&self.registry));
+        let tool_runner=Arc::new(tool_runner_impl);
 
         let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
         self.registry.agy_mcp().register_session(
@@ -4695,6 +4722,8 @@ mod review_feature_signal_tests {
 }
 #[cfg(test)]
 mod w11_review_tests;
+#[path="runtime_bridge/subagent.rs"]
+mod subagent;
 #[cfg(test)]
 #[path="decision_settings_tests.rs"]
 mod decision_settings_tests;

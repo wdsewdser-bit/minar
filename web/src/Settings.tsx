@@ -219,6 +219,20 @@ export function Settings(props: SettingsProps) {
 
           <div class="flag-item">
             <span>
+              <strong>防滑坡模式 / Anti-Slump Mode:</strong>
+            </span>
+            <select
+              disabled={featuresUnavailable()}
+              value={props.features.anti_slump_mode ?? "subagent"}
+              onChange={(e) => handleFlagToggle("anti_slump_mode", e.currentTarget.value)}
+            >
+              <option value="subagent">subagent (派发 med 子代理，不换主模型)</option>
+              <option value="borrow">borrow (旧版：下一回合临时升 med 档)</option>
+            </select>
+          </div>
+
+          <div class="flag-item">
+            <span>
               <strong>工具面模式 / Tool Surface Mode:</strong>
             </span>
             <select

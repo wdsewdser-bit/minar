@@ -84,12 +84,14 @@ impl Default for ClaudeBridgeConfig {
 }
 
 /// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token.
-#[derive(Clone)]
+#[derive(Clone, Default)]
 pub struct ClaudeMcpSessionEnv {
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
     pub rationale_schema_legacy: bool,
+    pub readonly: bool,
+    pub disable_subagent: bool,
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
 }
 
@@ -1564,6 +1566,8 @@ fn build_mcp_bundle(
                 "HARNESS_MCP_TOKEN": mcp.token,
                 "HARNESS_RATIONALE_REQUIRED": mcp.rationale_required.to_string(),
                 "HARNESS_RATIONALE_STYLE": if mcp.rationale_schema_legacy { "legacy" } else { "operation" },
+                "HARNESS_READONLY": mcp.readonly.to_string(),
+                "HARNESS_DISABLE_SUBAGENT": mcp.disable_subagent.to_string(),
             }
         }
     });

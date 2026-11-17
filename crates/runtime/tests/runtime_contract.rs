@@ -596,7 +596,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
 
     let actor = spawn_actor(
         Tier::Low,
-        HarnessFeatures::ultra_saver(),
+        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
         Arc::clone(&backend),
         tools,
     );
@@ -931,7 +931,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
 
     let actor = spawn_actor(
         Tier::Low,
-        HarnessFeatures::ultra_saver(),
+        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
         Arc::clone(&backend),
         tools,
     );
@@ -984,7 +984,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
 
     let actor_a = spawn_actor(
         Tier::Low,
-        HarnessFeatures::ultra_saver(),
+        HarnessFeatures { anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow, ..HarnessFeatures::ultra_saver() },
         Arc::clone(&backend_a),
         tools_a,
     );
@@ -2702,6 +2702,7 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
 
     let features = HarnessFeatures {
         enable_anti_slump: true,
+        anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
         tool_surface_mode: harness_types::ToolSurfaceMode::Compact2,
         ..Default::default()
     };
@@ -2982,6 +2983,7 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         SessionId("sess-slump-shadow".into()),
         HarnessFeatures {
             enable_anti_slump: true,
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Borrow,
             ..Default::default()
         },
         test_router_config(Tier::Low),

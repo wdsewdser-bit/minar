@@ -3,6 +3,7 @@ export type DeviceScope = "read" | "send" | "approve" | "manage" | "exec";
 export type Tier = "low" | "med" | "high" | "xhigh";
 export type ThinkingLevel = "off" | "low" | "medium" | "high" | "xhigh";
 export type ToolSurfaceMode = "compact_2" | "classic_tools";
+export type AntiSlumpMode = "subagent" | "borrow";
 export type FeaturePreset = "ultra_saver" | "balanced" | "vanilla_classic";
 export type RevertMode = "context_only" | "files_only" | "both";
 export type PermissionDecision = "once" | "always" | "reject";
@@ -16,6 +17,7 @@ export interface HarnessFeatures {
   enable_skeletal_handoff: boolean;
   enable_inline_notes: boolean;
   enable_anti_slump: boolean;
+  anti_slump_mode: AntiSlumpMode;
   enable_bash_compress: boolean;
   tool_surface_mode: ToolSurfaceMode;
 }

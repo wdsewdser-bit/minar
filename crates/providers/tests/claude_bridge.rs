@@ -980,6 +980,7 @@ fn regression_tool_options(slot: Arc<Mutex<Option<CancellationToken>>>) -> Claud
         on_turn_tool_cancel: Some(Arc::new(move |token| {
             *slot.lock().unwrap() = Some(token);
         })),
+        ..Default::default()
     });
     options
 }

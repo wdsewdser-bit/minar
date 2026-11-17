@@ -117,8 +117,36 @@ export const HARNESS_TOOLS = [
   },
 ];
 
+HARNESS_TOOLS.push({
+  name: 'subagent',
+  description: 'Run a stateless self-contained TaskBrief with the selected tier (default med). Parent permissions apply; returns findings without changing the main model.',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      brief: { type: 'string' },
+      preset: { type: 'string' },
+      tier: { type: 'string', enum: ['low', 'med', 'high', 'xhigh'] },
+      model: { type: 'string' },
+      thinking: { type: 'string', enum: ['off', 'low', 'medium', 'high', 'xhigh'] },
+      files: { type: 'array', items: { type: 'string' } },
+      timeout_ms: { type: 'integer', minimum: 100, maximum: 120000 },
+      allow_write: { type: 'boolean' },
+      rationale: { type: 'string', description: 'Purpose of this operation.' },
+    },
+    required: ['brief'],
+    additionalProperties: false,
+  },
+});
+
+const READONLY_TOOLS = new Set(['read', 'grep', 'glob']);
+
 export function harnessToolsForEnv(env) {
-  const tools = structuredClone(HARNESS_TOOLS);
+  let tools = structuredClone(HARNESS_TOOLS);
+  if (env.HARNESS_READONLY === 'true') {
+    tools = tools.filter((t) => READONLY_TOOLS.has(t.name));
+  } else if (env.HARNESS_DISABLE_SUBAGENT === 'true') {
+    tools = tools.filter((t) => t.name !== 'subagent');
+  }
   for (const tool of tools) {
     const rationale = tool.inputSchema.properties.rationale;
     rationale.description = env.HARNESS_RATIONALE_STYLE === 'legacy' ? 'Operation note: why execute this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled. Repair only once if rejected before execution; never replay an executed command.' : 'Purpose of this operation.';

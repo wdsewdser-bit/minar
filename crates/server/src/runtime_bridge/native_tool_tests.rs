@@ -4,7 +4,7 @@ use super::w11_review_tests::{Fixture,command};
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn native_mcp_two_exit3_failures_escalate_without_reexecution() {
  let f=Fixture::new();
- let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+ let sid=f.service.session_create(&f.admin,command("low",json!({"workspace_id":"isolated","baseline_tier":"low","policy_id":"auto_approve","features_override":{"anti_slump_mode":"borrow"}}))).unwrap()["session_id"].as_str().unwrap().to_owned();
  let script=f._dir.path().join("native-tools.mjs");
  std::fs::write(&script,r#"
 import readline from 'node:readline';const emit=x=>console.log(JSON.stringify(x));

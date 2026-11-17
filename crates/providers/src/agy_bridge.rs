@@ -30,7 +30,7 @@ pub const DEFAULT_TOOL_GRACE_PERIOD: Duration = Duration::from_secs(10);
 /// 暴露给 agy 的 harness MCP 服务器名 / Registered MCP server name for harness.
 pub const HARNESS_MCP_SERVER_NAME: &str = "harness";
 /// 经 MCP 暴露并逐项在 --settings 中放行的经典工具名 / Classic tools exposed via harness MCP.
-pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash"];
+pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent"];
 /// 退出码 0 缺失结构时附带的原始输出最大样本字节数 / Max raw stdout sample bytes for SCHEMA_DRIFT.
 const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 

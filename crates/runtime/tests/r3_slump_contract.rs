@@ -8,7 +8,7 @@ impl RuntimeBackend for Backend {
  fn take_completed_tools(&self,_:&SessionId)->Vec<(CallId,String,ToolExecResult)>{std::mem::take(&mut*self.results.lock().unwrap())}
  fn run_step(&self,r:PreparedRequest,c:CancellationToken)->BoxFuture<Result<ModelStream,ProviderError>>{self.fake.run_step(r,c)}
 }
-fn cfg()->SessionActorConfig {SessionActorConfig::new(SessionId::new("r3"),HarnessFeatures::ultra_saver(),TierRouterConfig {session_id:SessionId::new("r3"),baseline_tier:Tier::Low,tier_bindings:[(Tier::Low,"low"),(Tier::Med,"med")].into_iter().map(|(tier,model)|TierBindingInfo{tier,primary:TierBindingTarget{provider_id:ProviderId::new("test"),model_id:model.into(),default_thinking:ThinkingLevel::Off},fallback:None}).collect(),enabled_pool:vec![]})}
+fn cfg()->SessionActorConfig {let mut f=HarnessFeatures::ultra_saver();f.anti_slump_mode=harness_types::features::AntiSlumpMode::Borrow;SessionActorConfig::new(SessionId::new("r3"),f,TierRouterConfig {session_id:SessionId::new("r3"),baseline_tier:Tier::Low,tier_bindings:[(Tier::Low,"low"),(Tier::Med,"med")].into_iter().map(|(tier,model)|TierBindingInfo{tier,primary:TierBindingTarget{provider_id:ProviderId::new("test"),model_id:model.into(),default_thinking:ThinkingLevel::Off},fallback:None}).collect(),enabled_pool:vec![]})}
 #[tokio::test]
 async fn native_escalation_waits_for_next_turn_and_failed_borrow_falls_back_once(){
  let b=Arc::new(Backend{fake:FakeBackend::default(),results:Mutex::new(vec![])});

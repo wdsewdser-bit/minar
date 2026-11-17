@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            10,
+            11,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -772,6 +772,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                     } else {
                         "classic_tools"
                     });
+                } else if key == "anti_slump_mode" {
+                    patch["enable_anti_slump"] = json!(true);
+                    patch[key] = json!(if enabled { "subagent" } else { "borrow" });
                 } else {
                     patch[key] = json!(enabled);
                 }
@@ -797,7 +800,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             let expected: BTreeSet<_> = if enabled {
                                 vec!["effort", "run_code"]
                             } else {
-                                vec!["bash", "edit", "effort", "grep", "read", "write"]
+                                vec!["bash", "edit", "effort", "grep", "read", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();
@@ -926,7 +929,36 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             "the final output line must survive folding"
                         );
                     }
+                    "anti_slump_mode" => {
+                        let (current, _) = rpc_call(&mut ws, "get", "session.get", json!({"session_id":sid,"include":"summary"})).await;
+                        let (r, _) = rpc_call(&mut ws, "low", "session.update", json!({"session_id":sid,"expected_seq":current["result"]["view_revision"],"patch":{"baseline_tier":"low"},"command":cmd_envelope(&format!("{sid}-low-mode"))})).await;
+                        assert!(r["error"].is_null(), "{r}");
+                        h.provider.take_requests();
+                        for n in 0..2 {
+                            h.provider.push_events_script(vec![call(&format!("mode-fail-{n}"), "bash", json!({"cmd":"node -e \"process.exit(7)\""})), ModelEvent::Finished { finish_reason: "tool_calls".into(), native_finish_reason: None }], Duration::from_millis(1));
+                        }
+                        if enabled {
+                            h.provider.push_text_script(&["subagent advice: check exit code"]);
+                        }
+                        h.provider.push_text_script(&["main-after-slump"]);
+                        let (r, _) = rpc_call(&mut ws, "send", "turn.send", json!({"session_id":sid,"content":[{"type":"text","text":"trigger slump mode"}],"command":cmd_envelope(&format!("{sid}-mode-fail"))})).await;
+                        assert!(r["error"].is_null(), "{r}");
+                        collect_until_finalized(&mut ws, true).await;
+                        let reqs = h.provider.take_requests();
+                        if enabled {
+                            assert!(reqs.iter().any(|req| req.tier == Tier::Med && req.model_id == "model-a" && req.run_id.as_str().contains("subagent")), "subagent must use med tier");
+                            let main_last = reqs.iter().filter(|req| !req.run_id.as_str().contains("subagent")).last().unwrap();
+                            assert_eq!(main_last.model_id, "model-low");
+                            assert!(tool_outputs(main_last).join("\n").contains("ANTI-SLUMP SUBAGENT"));
+                        } else {
+                            assert!(reqs.iter().all(|req| req.model_id == "model-low"));
+                            assert!(tool_outputs(reqs.last().unwrap()).join("\n").contains("ANTI-SLUMP"));
+                        }
+                        let (_, next) = behavior_turn(&h, &mut ws, &sid, "mode-next", vec![], "done").await;
+                        assert_eq!(next.last().unwrap().model_id, if enabled { "model-low" } else { "model-a" });
+                    }
                     "enable_anti_slump" => {
+                        patch_features(&mut ws, &sid, "anti-borrow", json!({"enable_anti_slump":enabled,"anti_slump_mode":"borrow"})).await;
                         let (current, _) = rpc_call(
                             &mut ws,
                             "get",
@@ -1036,7 +1068,7 @@ fn anti_slump_tracks_compact_gateway_failures_on_and_off() {
                 &mut ws,
                 &sid,
                 "compact-slump",
-                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled}),
+                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
             let (current, _) = rpc_call(
@@ -1106,7 +1138,7 @@ fn anti_slump_two_failures_in_one_run_code_escalate() {
                 &mut ws,
                 &sid,
                 "compact-slump",
-                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled}),
+                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
             let (current, _) = rpc_call(
@@ -1174,7 +1206,7 @@ fn anti_slump_success_then_failure_in_next_run_code_resets_streak() {
                 &mut ws,
                 &sid,
                 "compact-slump",
-                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled}),
+                json!({"tool_surface_mode":"compact_2","enable_anti_slump":enabled,"anti_slump_mode":"borrow"}),
             )
             .await;
             let (current, _) = rpc_call(

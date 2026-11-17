@@ -384,6 +384,7 @@ test("5. settings tier rebinding and one-click switch to Vanilla Classic mode (a
   assert.equal(vanilla.enable_skeletal_handoff, false);
   assert.equal(vanilla.enable_inline_notes, false);
   assert.equal(vanilla.enable_anti_slump, false);
+  assert.equal(vanilla.anti_slump_mode, "subagent");
   assert.equal(vanilla.enable_bash_compress, false);
   assert.equal(vanilla.tool_surface_mode, "classic_tools");
 

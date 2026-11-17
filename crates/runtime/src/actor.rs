@@ -161,6 +161,7 @@ impl ToolExecResult {
 pub trait ToolRunner: Send + Sync + 'static {
     /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
     fn on_turn_start(&self) {}
+    fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     fn execute(
         &self,
         call_id: CallId,
@@ -1437,8 +1438,11 @@ where
                 None
             }
             ActorCommand::UpdateFeatures { features, reply } => {
-                if !features.enable_anti_slump {
+                if !features.enable_anti_slump
+                    || features.anti_slump_mode == harness_types::features::AntiSlumpMode::Subagent
+                {
                     self.slump_guard.reset();
+                    self.set_pending_slump(false);
                 }
                 self.features = features;
                 let _ = reply.send(Ok(()));
@@ -1657,7 +1661,7 @@ where
         let mut slump_borrowed = false;
         if self.pending_slump {
             self.set_pending_slump(false);
-            if effective_selector.is_none() && self.features.enable_anti_slump && self.tier_router.active_override_duration().is_none() {
+            if effective_selector.is_none() && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
                 if let Some(outcome) = self.tier_router.escalate_from_slump(&caps, self.estimated_window_tokens) {
                     // Apply before RunStarted and keep one model for the complete borrowed turn.
                     self.next_step_routing_mode = RoutingMode::InPlace;
@@ -1692,6 +1696,7 @@ where
         let run_id = RunId(format!("{}-run-{}", self.session_id.0, self.next_run_seq));
         self.next_run_seq += 1;
         self.tools.on_turn_start();
+        self.tools.on_turn_context(queued.request.user_input.clone(), self.tier_router.active().tier);
 
         let active = self.tier_router.active().clone();
         initial_events.push(PersistentEvent::RunStarted {
@@ -2144,6 +2149,7 @@ where
     }
 
     fn observe_tool_slump(&mut self, turn: &mut ActiveTurn, name: &str, res: &mut ToolExecResult) -> Option<SlumpEscalation> {
+        if self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Subagent { return None; }
                     let mut escalation_record = None;
                     // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
                     let outcomes = if res.slump_outcomes.is_empty() {
@@ -2321,6 +2327,10 @@ where
                         self.next_step_routing_mode = outcome.routing_mode;
                         if outcome.previous != outcome.active {
                             turn.events.push(outcome.event.clone());
+                            self.tools.on_turn_context(
+                                turn.request.user_input.clone(),
+                                outcome.active.tier,
+                            );
                         }
                         let msg = json!({
                             "ok": true,

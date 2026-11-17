@@ -96,7 +96,14 @@ test('initialize & tools/list returns empty when env vars are absent', async () 
   }
 });
 
-test('tools/list exposes 6 classic tools when env vars are set and tools/call forwards to loopback', async () => {
+test('readonly and disable-subagent env flags filter MCP tool list', () => {
+  const ro = harnessToolsForEnv({ HARNESS_READONLY: 'true' }).map((t) => t.name);
+  assert.deepEqual(ro, ['read', 'glob', 'grep']);
+  const noSub = harnessToolsForEnv({ HARNESS_DISABLE_SUBAGENT: 'true' }).map((t) => t.name);
+  assert.deepEqual(noSub, ['read', 'write', 'edit', 'glob', 'grep', 'bash']);
+});
+
+test('tools/list exposes 7 classic tools when env vars are set and tools/call forwards to loopback', async () => {
   const received = [];
   let releasePending = null;
   const server = http.createServer(async (req, res) => {
@@ -141,7 +148,7 @@ test('tools/list exposes 6 classic tools when env vars are set and tools/call fo
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['read', 'write', 'edit', 'glob', 'grep', 'bash']);
+    assert.deepEqual(names, ['read', 'write', 'edit', 'glob', 'grep', 'bash', 'subagent']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);
