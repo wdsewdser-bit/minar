@@ -1,0 +1,309 @@
+#requires -Version 5.1
+<# Unattended Windows deployment. Never deletes releases/backups or restores data automatically. #>
+[CmdletBinding()]
+param(
+    [Parameter(Mandatory=$true, Position=0)][ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$Commit,
+    [ValidateRange(1,65535)][int]$Port = 8787,
+    [switch]$DryRun,
+    [switch]$Rollback,
+    [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
+    [string]$ReleaseRoot = 'D:\harness-releases',
+    [ValidateRange(1,10000)][int]$Keep = 5,
+    [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
+    [string[]]$LanAddress = @('10.0.0.2')
+)
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+$env:GIT_TERMINAL_PROMPT = '0'
+$env:npm_config_yes = 'true'
+$env:npm_config_audit = 'false'
+$env:npm_config_fund = 'false'
+$Repo = Split-Path $PSScriptRoot -Parent
+$HarnessHome = [IO.Path]::GetFullPath($HarnessHome)
+$ReleaseRoot = [IO.Path]::GetFullPath($ReleaseRoot)
+$Stamp = Get-Date -Format 'yyyyMMddTHHmmssfff'
+$RunId = "$Stamp-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
+$Utf8 = New-Object Text.UTF8Encoding($false)
+$Backup = $null
+$NewProcess = $null
+$Stopped = $false
+$Previous = $null
+$Target = $null
+$Locks = @()
+$StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
+$HistoryPath = Join-Path $HarnessHome 'deploy-history.jsonl'
+
+function Log([string]$Message) { Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Message" }
+function Native([string]$Program, [string[]]$Arguments) {
+    & $Program @Arguments | Out-Host
+    if ($LASTEXITCODE -ne 0) { throw "$Program failed (exit $LASTEXITCODE): $($Arguments -join ' ')" }
+}
+function GitValue([string[]]$Arguments) {
+    $value = & git -C $Repo @Arguments
+    if ($LASTEXITCODE -ne 0) { throw "git failed: $($Arguments -join ' ')" }
+    return ($value -join "`n").Trim()
+}
+function JsonWrite([string]$Path, $Value) {
+    $tmp = "$Path.$RunId.tmp"
+    [IO.File]::WriteAllText($tmp, ($Value | ConvertTo-Json -Depth 12), $Utf8)
+    # Same-volume atomic replacement; readers never see a half-written state file.
+    if (Test-Path -LiteralPath $Path) { [IO.File]::Replace($tmp, $Path, "$Path.$RunId.$([Guid]::NewGuid().ToString('N')).previous") }
+    else { [IO.File]::Move($tmp, $Path) }
+}
+function WriteHistory([string]$Result, [string]$Reason = '') {
+    $row = [ordered]@{time=[DateTime]::UtcNow.ToString('o'); commit=$Commit; port=$Port;
+        release=$(if ($Target) {$Target.release} else {$null}); backup=$Backup;
+        result=$Result; reason=$Reason; rollback=[bool]$Rollback; run_id=$RunId}
+    [IO.File]::AppendAllText($HistoryPath, (($row | ConvertTo-Json -Compress -Depth 8) + [Environment]::NewLine), $Utf8)
+    Log "$Result $Reason"
+}
+function LockFile([string]$Path) {
+    try { return [IO.File]::Open($Path, 'OpenOrCreate', 'ReadWrite', 'None') }
+    catch { throw "Deployment lock is held (or inaccessible): $Path" }
+}
+function QuoteArg([string]$Value) {
+    if ($Value.Contains('"') -or $Value.Contains([char]10)) { throw 'Quotes/newlines are not supported in paths/arguments' }
+    # All paths passed here point to files/directories without trailing backslashes.
+    return '"' + $Value.TrimEnd('\') + '"'
+}
+function Listeners {
+    # Do not suppress access/provider errors: a failed inspection must never mean 'port free'.
+    return @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $Port)
+}
+function CheckBridge([string]$Directory) {
+    foreach ($f in @('bridge/claude/main.mjs','bridge/claude/models.mjs','bridge/mcp/harness-tools.mjs','runners/run-code/runner.mjs','bridge/claude/node_modules')) {
+        if (!(Test-Path -LiteralPath (Join-Path $Directory $f))) { throw "Bridge/runtime file missing: $Directory/$f" }
+    }
+    Push-Location (Join-Path $Directory 'bridge/claude')
+    try {
+        Native 'node' @('-e', "const s=require('@anthropic-ai/claude-agent-sdk'); if(typeof s.query!=='function')throw Error('SDK query missing'); console.log('bridge SDK require OK')")
+    } finally { Pop-Location }
+}
+function BuildRelease([string]$Hash) {
+    $dir = Join-Path $ReleaseRoot $Hash.Substring(0,12)
+    $manifest = Join-Path $dir 'deploy-release.json'
+    if (Test-Path -LiteralPath $dir) {
+        if (!(Test-Path -LiteralPath $manifest)) { throw "Incomplete release retained at $dir; inspect it and use a different ReleaseRoot (nothing is deleted automatically)" }
+        $meta = Get-Content -Raw -LiteralPath $manifest | ConvertFrom-Json
+        if ($meta.commit -ne $Hash) { throw "Release hash collision: $dir" }
+        Log "Reuse immutable release $dir"
+    } else {
+        Log "Build $Hash while old service stays up"
+        Native 'git' @('-C',$Repo,'worktree','add','--detach',$dir,$Hash)
+        Push-Location $dir
+        $oldTarget = $env:CARGO_TARGET_DIR
+        try {
+            Native 'npm.cmd' @('--prefix','web','ci','--no-audit','--no-fund')
+            Native 'npm.cmd' @('--prefix','bridge/claude','ci','--no-audit','--no-fund')
+            Native 'npm.cmd' @('--prefix','web','run','build')
+            # One serialized build cache; never launch its executable (Windows locks running EXEs).
+            $env:CARGO_TARGET_DIR = Join-Path $ReleaseRoot '.cargo-target'
+            Native 'cargo' @('build','--locked','--release','-p','harness-cli')
+            Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
+            CheckBridge $dir
+            if (!(Test-Path -LiteralPath (Join-Path $dir 'web/dist/index.html'))) { throw 'Missing built web UI' }
+            JsonWrite $manifest ([ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir})
+        } finally { $env:CARGO_TARGET_DIR = $oldTarget; Pop-Location }
+    }
+    foreach ($required in @('harness.exe','web/dist/index.html')) {
+        if (!(Test-Path -LiteralPath (Join-Path $dir $required))) { throw "Release artifact missing: $dir/$required" }
+    }
+    CheckBridge $dir
+    $args = @('serve','--port',"$Port",'--data-dir',(QuoteArg (Join-Path $HarnessHome 'data')),
+        # CLI loads/creates config.json under --auth-dir; explicit --config requires an existing file.
+        '--auth-dir',(QuoteArg $HarnessHome),
+        '--web-dist',(QuoteArg (Join-Path $dir 'web/dist')),'--no-open')
+    foreach ($ip in $LanAddress) { if ($ip -ne 'none') { $args += @('--lan-address',(QuoteArg $ip)) } }
+    return [pscustomobject]@{commit=$Hash; release=$dir; exe=(Join-Path $dir 'harness.exe'); arguments=($args -join ' '); working_dir=$dir}
+}
+function OptionValue([string]$Command, [string]$Name) {
+    $m = [regex]::Match($Command, '(?:^|\s)' + [regex]::Escape($Name) + '\s+(?:"([^"]*)"|(\S+))')
+    if (!$m.Success) { return $null }
+    if ($m.Groups[1].Success) { return $m.Groups[1].Value }; return $m.Groups[2].Value
+}
+function InspectCurrent($State) {
+    $ids = @(Listeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($ids.Count -eq 0) { return $null }
+    if ($ids.Count -ne 1) { throw "Port $Port has multiple owners; refusing to stop anything" }
+    $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($ids[0])"
+    if (!$proc -or $proc.Name -ne 'harness.exe' -or !$proc.ExecutablePath -or !$proc.CommandLine) { throw "Port $Port is not an inspectable harness.exe" }
+    $start = (Get-Process -Id $proc.ProcessId).StartTime.ToUniversalTime().Ticks
+    if ($State) {
+        if ($proc.ExecutablePath -ine $State.current.exe) { throw 'Listener does not match deploy state; refusing to stop it' }
+        return [pscustomobject]@{id=$proc.ProcessId; ticks=$start; descriptor=$State.current}
+    }
+    # Bootstrap the manual deployment only if its explicit/default data paths match this home.
+    $cmd = $proc.CommandLine
+    $m = [regex]::Match($cmd, '^\s*(?:"[^"]+"|\S+)\s+(serve(?:\s.*)?)$')
+    if (!$m.Success) { throw 'Cannot safely adopt existing harness command line' }
+    $raw = $m.Groups[1].Value
+    $effectivePort = OptionValue $raw '--port'
+    if (!$effectivePort) { $effectivePort = '8787' }
+    if ([int]$effectivePort -ne $Port) { throw 'Existing process port does not match' }
+    $defaultHome = Join-Path $env:USERPROFILE '.harness'
+    foreach ($pair in @(@('--auth-dir',$HarnessHome,$defaultHome), @('--data-dir',(Join-Path $HarnessHome 'data'),(Join-Path $defaultHome 'data')), @('--config',(Join-Path $HarnessHome 'config.json'),(Join-Path $defaultHome 'config.json')))) {
+        $value = OptionValue $raw $pair[0]
+        if (!$value) { $value = $pair[2] }
+        if ([IO.Path]::GetFullPath($value) -ine [IO.Path]::GetFullPath($pair[1])) { throw "Unmanaged process uses another $($pair[0]); refusing adoption" }
+    }
+    $web = OptionValue $raw '--web-dist'
+    if (!$web -or ![IO.Path]::IsPathRooted($web)) { throw 'Adopting manual deployment requires absolute --web-dist' }
+    $dir = Split-Path (Split-Path $web -Parent) -Parent
+    CheckBridge $dir
+    $legacyCommit = & git -C $dir rev-parse HEAD
+    if ($LASTEXITCODE -ne 0) { throw 'Cannot identify previous manual deployment commit' }
+    if ($raw -notmatch '(?:^|\s)--no-open(?:\s|$)') { $raw += ' --no-open' }
+    $desc = [pscustomobject]@{commit="$legacyCommit"; release=$dir; exe=$proc.ExecutablePath; arguments=$raw; working_dir=$dir}
+    Log "Adopt existing PID $($proc.ProcessId) at $dir as rollback target"
+    return [pscustomobject]@{id=$proc.ProcessId; ticks=$start; descriptor=$desc}
+}
+function CopySnapshot([string]$Destination) {
+    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
+    foreach ($name in @('data','config.json','auth.key')) {
+        $src = Join-Path $HarnessHome $name
+        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $Destination $name) -Recurse -Force }
+    }
+}
+function StopOwned($Owner) {
+    if (!$Owner) { return }
+    $p = Get-Process -Id $Owner.id -ErrorAction SilentlyContinue
+    if (!$p) { return }
+    if ($p.StartTime.ToUniversalTime().Ticks -ne $Owner.ticks) { throw 'PID reused; refusing to terminate it' }
+    Log "Stop verified harness PID $($Owner.id), port $Port (including its child processes)"
+    Native 'taskkill.exe' @('/PID',"$($Owner.id)",'/T','/F')
+    $until = [DateTime]::UtcNow.AddSeconds(15)
+    while (@(Listeners).Count -gt 0) {
+        if ([DateTime]::UtcNow -gt $until) { throw "Port $Port did not become free" }
+        Start-Sleep -Milliseconds 200
+    }
+}
+function StartRelease($Desc) {
+    if (@(Listeners).Count -gt 0) { throw "Port $Port became occupied; refusing to start" }
+    CheckBridge $Desc.working_dir
+    $logBase = Join-Path $HarnessHome "logs/$Port-$($Desc.commit.Substring(0,[Math]::Min(12,$Desc.commit.Length)))-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
+    $p = Start-Process -FilePath $Desc.exe -ArgumentList $Desc.arguments -WorkingDirectory $Desc.working_dir -WindowStyle Hidden -RedirectStandardOutput "$logBase.out" -RedirectStandardError "$logBase.err" -PassThru
+    Log "Started PID $($p.Id); logs: $logBase.out / .err"
+    return [pscustomobject]@{id=$p.Id; ticks=$p.StartTime.ToUniversalTime().Ticks; process=$p; stdout="$logBase.out"; stderr="$logBase.err"}
+}
+function Smoke($Running, $Desc) {
+    $until = [DateTime]::UtcNow.AddSeconds($SmokeTimeoutSeconds)
+    $ready = $false
+    do {
+        $Running.process.Refresh()
+        if ($Running.process.HasExited) { throw "New process exited ($($Running.process.ExitCode)); see $($Running.stderr)" }
+        try {
+            $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2
+            if ($r.StatusCode -eq 200) { $ready = $true; break }
+        } catch { }
+        Start-Sleep -Milliseconds 400
+    } while ([DateTime]::UtcNow -lt $until)
+    if (!$ready) { throw "HTTP 200 timeout; see $($Running.stderr)" }
+    Start-Sleep -Seconds 2
+    $Running.process.Refresh()
+    if ($Running.process.HasExited) { throw 'Process exited after readiness' }
+    $owners = @(Listeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    if ($owners.Count -ne 1 -or $owners[0] -ne $Running.id) { throw 'HTTP response is not from the new process' }
+    foreach ($file in @($Running.stdout,$Running.stderr)) {
+        if (Test-Path -LiteralPath $file) {
+            $bad = Select-String -LiteralPath $file -Pattern '(?i)\bpanic(?:ked)?\b|\bERROR\b|SDK_UNAVAILABLE_OR_NO_REWIND|claude-bridge unavailable/degraded' | Select-Object -First 1
+            if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
+        }
+    }
+    CheckBridge $Desc.working_dir
+    Log "Smoke passed: HTTP 200, correct PID, clean startup logs, bridge SDK require"
+}
+function Retention {
+    foreach ($kind in @('backups','releases')) {
+        $items = if ($kind -eq 'backups') { @(Get-ChildItem -LiteralPath $HarnessHome -Directory -Filter 'backup-pre-*' | Sort-Object Name -Descending) }
+            else { @(Get-ChildItem -LiteralPath $ReleaseRoot -Directory | Where-Object Name -match '^[a-f0-9]{12}$' | Sort-Object CreationTimeUtc -Descending) }
+        Log "Retention: keep newest $Keep $kind; older entries listed only (never deleted):"
+        $items | Select-Object -Skip $Keep | ForEach-Object { Log "  $($_.FullName)" }
+    }
+}
+
+try {
+    $Hash = GitValue @('rev-parse','--verify',"$Commit^{commit}")
+    $Commit = $Hash
+    $state = $null
+    if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
+    if ($Rollback) {
+        if (!$state -or !$state.previous) { throw "No previous release recorded for $HarnessHome port $Port" }
+        # Mandatory commit is a safety guard: rollback must name the expected previous commit.
+        if ($state.previous.commit -ne $Hash) { throw "Rollback target mismatch: previous commit is $($state.previous.commit)" }
+        $Target = $state.previous
+    }
+    if ($DryRun) {
+        Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
+        Log "Commit=$Hash; port=$Port; home=$HarnessHome; release root=$ReleaseRoot"
+        Log "Plan: build/reuse release -> bridge check -> pre-stop backup -> verify/stop port owner -> static backup -> start hidden (--no-open) -> HTTP/log/bridge smoke -> commit state"
+        Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; delete nothing."
+        if ($Rollback) { Log "Rollback target=$($Target.release)" }
+        exit 0
+    }
+    New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
+    # Serialize across ports in the same home and across homes sharing build/release storage.
+    $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
+    $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
+    # Re-read state only after locking (the pre-lock value is for dry-run planning only).
+    $state = $null
+    if (Test-Path -LiteralPath $StatePath) { $state = Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json }
+    if ($Rollback) {
+        if (!$state -or !$state.previous -or $state.previous.commit -ne $Hash) { throw 'Rollback state changed while waiting for lock' }
+        $Target = $state.previous
+        CheckBridge $Target.working_dir
+    } else {
+        $Target = [pscustomobject]@{release=(Join-Path $ReleaseRoot $Hash.Substring(0,12))}
+        $Target = BuildRelease $Hash
+    }
+    $owner = InspectCurrent $state
+    if ($owner) { $Previous = $owner.descriptor }
+    elseif ($state) {
+        $Previous = $state.current
+        # Restarting a stopped current release must preserve the real previous slot.
+        if ($state.current.commit -eq $Target.commit -and $state.current.exe -ieq $Target.exe) { $Previous = $state.previous }
+    }
+    if ($Previous -and $Previous.commit -eq $Target.commit -and $Previous.exe -ieq $Target.exe) { throw 'Already current; refusing a redundant restart' }
+    if ($Previous) {
+        if (!(Test-Path -LiteralPath $Previous.exe)) { throw 'Previous executable missing: cannot guarantee rollback' }
+        CheckBridge $Previous.working_dir
+    }
+    $Backup = Join-Path $HarnessHome "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
+    Log "Pre-stop backup: $Backup/pre-stop (live copy, not a consistent DB snapshot)"
+    CopySnapshot (Join-Path $Backup 'pre-stop')
+    JsonWrite (Join-Path $Backup 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
+    # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
+    $Stopped = $true
+    StopOwned $owner
+    CopySnapshot (Join-Path $Backup 'stopped')
+    Log "Quiescent data/config/auth backup complete: $Backup/stopped"
+    $NewProcess = StartRelease $Target
+    Smoke $NewProcess $Target
+    JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
+    WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
+    try { Retention } catch { Log "Retention listing failed (service is healthy): $_" }
+} catch {
+    $reason = $_.Exception.Message
+    Log "FAILED: $reason"
+    if (!$DryRun -and (Test-Path -LiteralPath $HarnessHome)) {
+        try { WriteHistory 'failed' $reason } catch { Log "WriteHistory write failed: $_" }
+    }
+    if ($Stopped) {
+        try {
+            if ($NewProcess) { StopOwned $NewProcess }
+            if ($Previous) {
+                Log "Automatic rollback: $($Previous.release); reason: $reason"
+                $restored = StartRelease $Previous
+                Smoke $restored $Previous
+                # Preserve the old previous slot; failed target never becomes a valid rollback target.
+                $oldPrevious = $null
+                if ($state) { $oldPrevious = $state.previous }
+                JsonWrite $StatePath ([ordered]@{current=$Previous; previous=$oldPrevious; process_id=$restored.id; changed_at=[DateTime]::UtcNow.ToString('o')})
+                WriteHistory 'auto-rollback-ok' $reason
+            } else { WriteHistory 'no-previous-release' 'First deployment failed; no prior executable to restart' }
+        } catch {
+            Log "AUTOMATIC ROLLBACK FAILED: $_"
+            try { WriteHistory 'auto-rollback-failed' "$reason; recovery: $_" } catch { Log "WriteHistory write failed: $_" }
+        }
+    }
+    exit 1
+} finally { foreach ($handle in $Locks) { $handle.Dispose() } }
