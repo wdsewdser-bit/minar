@@ -4986,7 +4986,7 @@ impl RuntimeService {
                         append_observed_event(&dispatcher,&sid,"prefetch.timeout",None,json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),None,auth::now_ms());
                     }
                 }
-                let mut req = TurnRequest::new(user_text);
+                let mut req = TurnRequest::new(user_text).with_input_id(inp_id.clone());
                 if auto_mode.is_some() {
                     let result=timings.lock().expect("timings").turn_decision.clone();
                     let (direction,confidence,reason)=match result {

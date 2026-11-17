@@ -125,6 +125,38 @@ fn spawn_actor<T: harness_runtime::ToolRunner>(
 }
 
 #[tokio::test]
+async fn accepted_input_id_is_preserved_and_legacy_requests_still_work() {
+    let backend = Arc::new(FakeBackend::default());
+    backend.push_scripts([
+        FakeStepScript::text("first"),
+        FakeStepScript::text("second"),
+        FakeStepScript::text("legacy"),
+    ]);
+    let actor = spawn_actor(Tier::Med, HarnessFeatures::vanilla_classic(), backend, Arc::new(FakeToolRunner::new()));
+    let mut ids = Vec::new();
+    for request in [
+        TurnRequest::new("one").with_input_id("inp_cli_first"),
+        TurnRequest::new("two").with_input_id("inp_cli_second"),
+        TurnRequest::new("legacy"),
+    ] {
+        let outcome = actor.submit_turn(request).await.unwrap();
+        assert_eq!(outcome.status, RunStatus::Succeeded);
+        let input_ids = outcome.events.iter().find_map(|event| match event {
+            PersistentEvent::RunStarted { input_ids, .. } => Some(input_ids.clone()),
+            _ => None,
+        }).unwrap();
+        assert_eq!(input_ids.len(), 1);
+        ids.push(input_ids[0].as_str().to_owned());
+    }
+    assert_eq!(&ids[..2], &["inp_cli_first", "inp_cli_second"]);
+    assert!(ids[2].starts_with("input-"));
+    let mut old = serde_json::to_value(TurnRequest::new("legacy serialized request")).unwrap();
+    old.as_object_mut().unwrap().remove("input_id");
+    assert_eq!(serde_json::from_value::<TurnRequest>(old).unwrap().input_id, None);
+    actor.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn turn_override_fable_medium_reverts_on_success() {
     let backend = Arc::new(FakeBackend::default());
     let tools = Arc::new(FakeToolRunner::new());
