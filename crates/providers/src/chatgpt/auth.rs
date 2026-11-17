@@ -51,8 +51,8 @@ pub enum AuthError {
     #[error("OAuth returned invalid or expired credentials")]
     InvalidTokens,
 }
-/// identity 必须由授权传输验证，不能来自未验证 JWT 的解码结果。
-/// Identity must be verified by the OAuth transport, never decoded from an unverified JWT.
+/// Identity is routing metadata bound to issuer-delivered/imported credentials.
+/// Decoding JWT claims is not signature verification; the upstream validates bearer tokens.
 #[derive(Clone, Serialize, Deserialize)]
 pub struct TokenSet {
     pub issuer: String,
@@ -66,8 +66,8 @@ impl fmt::Debug for TokenSet {
         f.write_str("TokenSet([REDACTED])")
     }
 }
-/// 不提供真实登录传输；永久 OAuth 错误须映射 Permanent，错误不得含秘密。
-/// No real login transport is bundled; map permanent OAuth errors to Permanent and never include secrets.
+/// OAuth transport abstraction; native.rs implements the audited direct HTTPS flow.
+/// Permanent OAuth failures map to Permanent; errors must never contain secrets.
 /// 只有明确未消耗轮换令牌的故障才能报 Temporary，结果不明须报 RefreshUncertain。
 /// Use Temporary only when rotation is known not to have occurred; otherwise return RefreshUncertain.
 pub trait OAuthTransport: Send + Sync + 'static {
@@ -143,6 +143,15 @@ impl AuthManager {
         state.terminal = None;
         state.transient = None;
         Ok(())
+    }
+    pub fn account_id(&self) -> &str {
+        &self.account
+    }
+    pub async fn invalidate(&self) {
+        let mut state = self.state.lock().await;
+        state.authorization_epoch += 1;
+        state.cached = None;
+        state.terminal = Some(AuthError::LoginRequired);
     }
     pub async fn access_token(&self, now_secs: u64) -> Result<String, AuthError> {
         self.access_credential(now_secs).await.map(|c| c.token)

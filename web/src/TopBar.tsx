@@ -1,5 +1,5 @@
 import { For, Show, type JSX } from "solid-js";
-import { formatCountdown, formatQuotaPool } from "./usageCore.ts";
+import { formatCountdown, formatQuotaPool, quotaWindowLabel } from "./usageCore.ts";
 import type { QuotaBucketStatus } from "./types.ts";
 import { worstQuotaPercent } from "./uiCore.ts";
 import { Icon, Popover } from "./ui.tsx";
@@ -30,19 +30,21 @@ export function QuotaDetails(props: QuotaProps) {
       <For each={props.order}>
         {(id) => {
           const qb = () => props.buckets[id];
-          const used = () => qb()?.windows[0]?.used_percent;
-          const reset = () => qb()?.windows[0]?.reset_at_ms;
           return (
-            <div class="kv">
-              <span>{qb()?.label ?? id}</span>
-              <span class="kv-v">
-                <Show when={typeof used() === "number"} fallback={<small class="muted">{qb() ? formatQuotaPool(qb()!) : "暂不可用：尚未取得额度数据"}</small>}>
-                  <span class="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, used()!))}%` }} /></span>
-                  <b>{formatQuotaPool(qb()!)}</b>
-                </Show>
-                <Show when={reset()}><small class="muted">{new Date(reset()!).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 重置</small></Show>
-              </span>
-            </div>
+            <Show when={qb()?.windows.length} fallback={<div class="kv"><span>{qb()?.label ?? id}</span><small class="muted">{qb() ? formatQuotaPool(qb()!) : "暂不可用：尚未取得额度数据"}</small></div>}>
+              <For each={qb()?.windows ?? []}>{(window) => (
+                <div class="kv">
+                  <span>{qb()?.label ?? id} · {quotaWindowLabel(window)}</span>
+                  <span class="kv-v">
+                    <Show when={typeof window.used_percent === "number" && Number.isFinite(window.used_percent)} fallback={<small class="muted">已用额度未知</small>}>
+                      <span class="meter" aria-hidden="true"><i style={{ width: `${Math.min(100, Math.max(0, window.used_percent!))}%` }} /></span>
+                      <b>{Math.round(window.used_percent!)}%</b>
+                    </Show>
+                    <Show when={window.reset_at_ms != null}><small class="muted">{new Date(window.reset_at_ms!).toLocaleString("zh-CN", { month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit" })} 重置</small></Show>
+                  </span>
+                </div>
+              )}</For>
+            </Show>
           );
         }}
       </For>

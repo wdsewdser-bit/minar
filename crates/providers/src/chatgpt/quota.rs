@@ -1,0 +1,145 @@
+//! Codex dynamic rate-limit windows. Missing data stays unknown, never zero.
+use reqwest::header::HeaderMap;
+use serde::{Deserialize, Serialize};
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct QuotaSnapshot {
+    pub windows: Vec<QuotaWindow>,
+    pub observed_at_ms: Option<i64>,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct QuotaWindow {
+    pub id: String,
+    pub limit_id: String,
+    pub window_kind: String,
+    pub source: String,
+    pub used_percent: f64,
+    pub reset_at_ms: Option<i64>,
+    pub window_minutes: u64,
+    pub observed_at_ms: i64,
+}
+impl QuotaSnapshot {
+    fn window(
+        &mut self,
+        limit: &str,
+        kind: &str,
+        minutes: u64,
+        used: f64,
+        reset: Option<i64>,
+        source: &str,
+        now: i64,
+    ) {
+        if minutes == 0 || !used.is_finite() || !(0.0..=100.0).contains(&used) {
+            return;
+        }
+        let normalized = limit.replace('_', "-");
+        let limit = normalized.as_str();
+        let label = match minutes {
+            300 => "5h".into(),
+            10080 => "weekly".into(),
+            _ => format!("{minutes}m"),
+        };
+        let id = if limit == "codex" {
+            label
+        } else {
+            format!("{limit}:{label}")
+        };
+        let window = QuotaWindow {
+            id,
+            limit_id: limit.into(),
+            window_kind: kind.into(),
+            source: source.into(),
+            used_percent: used,
+            reset_at_ms: reset.filter(|s| *s >= 0).and_then(|s| s.checked_mul(1000)),
+            window_minutes: minutes,
+            observed_at_ms: now,
+        };
+        self.windows
+            .retain(|w| !(w.limit_id == limit && w.window_kind == kind));
+        self.windows.push(window);
+        self.observed_at_ms = Some(now);
+    }
+    /// backend-client/src/client/rate_limit_resets.rs + client.rs window mapping.
+    pub fn observe_usage(&mut self, value: &serde_json::Value, now: i64) {
+        self.usage_limit(&value["rate_limit"], "codex", now);
+        for extra in value["additional_rate_limits"]
+            .as_array()
+            .into_iter()
+            .flatten()
+        {
+            let limit = extra["metered_feature"]
+                .as_str()
+                .or_else(|| extra["limit_name"].as_str())
+                .unwrap_or("codex_other");
+            if valid_limit(limit) {
+                self.usage_limit(&extra["rate_limit"], limit, now);
+            }
+        }
+    }
+    fn usage_limit(&mut self, value: &serde_json::Value, limit: &str, now: i64) {
+        for (kind, key) in [
+            ("primary", "primary_window"),
+            ("secondary", "secondary_window"),
+        ] {
+            let w = &value[key];
+            let used = w["used_percent"].as_f64();
+            let minutes = w["limit_window_seconds"]
+                .as_u64()
+                .filter(|s| *s > 0 && *s % 60 == 0)
+                .map(|s| s / 60);
+            if let (Some(used), Some(minutes)) = (used, minutes) {
+                self.window(
+                    limit,
+                    kind,
+                    minutes,
+                    used,
+                    w["reset_at"].as_i64(),
+                    "chatgpt:/wham/usage",
+                    now,
+                );
+            }
+        }
+    }
+    /// codex-api/src/rate_limits.rs parse_all_rate_limits, including model-specific limits.
+    pub fn observe(&mut self, headers: &HeaderMap, now: i64) {
+        let mut limits = std::collections::BTreeSet::from(["codex".to_owned()]);
+        for name in headers.keys() {
+            if let Some(limit) = name
+                .as_str()
+                .strip_prefix("x-")
+                .and_then(|s| s.strip_suffix("-primary-used-percent"))
+            {
+                if valid_limit(limit) && limit.starts_with("codex") {
+                    limits.insert(limit.into());
+                }
+            }
+        }
+        for limit in limits {
+            for kind in ["primary", "secondary"] {
+                let get = |suffix: &str| {
+                    headers
+                        .get(format!("x-{}-{kind}-{suffix}", limit.replace('_', "-")))
+                        .and_then(|v| v.to_str().ok())
+                };
+                let used = get("used-percent").and_then(|s| s.parse::<f64>().ok());
+                let minutes = get("window-minutes").and_then(|s| s.parse::<u64>().ok());
+                if let (Some(used), Some(minutes)) = (used, minutes) {
+                    self.window(
+                        &limit,
+                        kind,
+                        minutes,
+                        used,
+                        get("reset-at").and_then(|s| s.parse::<i64>().ok()),
+                        "chatgpt:response_headers",
+                        now,
+                    );
+                }
+            }
+        }
+    }
+}
+fn valid_limit(s: &str) -> bool {
+    !s.is_empty()
+        && s.len() <= 100
+        && s.bytes()
+            .all(|c| c.is_ascii_alphanumeric() || c == b'-' || c == b'_')
+}

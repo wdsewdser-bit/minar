@@ -3,6 +3,7 @@ pub mod agy_mcp;
 pub mod image_resolver;
 pub mod attachments;
 pub mod auth;
+mod chatgpt;
 mod usage;
 mod message_projection;
 mod prefetch_contract;

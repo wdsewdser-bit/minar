@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onMount, type JSX } from "solid-js";
+import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { ProvidersSection, EMPTY_PROVIDER_DRAFT } from "./Providers.tsx";
@@ -57,6 +58,7 @@ const FLAG_DESC: Record<string, string> = {
 export interface SettingsProps {
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
+  chatgptAction?: ChatGptAction;
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
@@ -390,6 +392,7 @@ export function Settings(props: SettingsProps) {
             </Show>
 
             <Show when={props.section === "providers"}>
+              <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
               <ProvidersSection items={props.providers} draft={providerDraft()} onDraft={setProviderDraft} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} />
             </Show>
 

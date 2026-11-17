@@ -217,6 +217,14 @@ pub enum RpcMethod {
     ProviderCheck,
     #[serde(rename = "provider.list")]
     ProviderList,
+    #[serde(rename = "chatgpt.status")]
+    ChatGptStatus,
+    #[serde(rename = "chatgpt.login")]
+    ChatGptLogin,
+    #[serde(rename = "chatgpt.import")]
+    ChatGptImport,
+    #[serde(rename = "chatgpt.logout")]
+    ChatGptLogout,
     #[serde(rename = "decision.get")]
     DecisionGet,
     #[serde(rename = "decision.set")]
@@ -298,6 +306,10 @@ impl RpcMethod {
         Self::ProviderSave,
         Self::ProviderCheck,
         Self::ProviderList,
+        Self::ChatGptStatus,
+        Self::ChatGptLogin,
+        Self::ChatGptImport,
+        Self::ChatGptLogout,
         Self::DecisionGet,
         Self::DecisionSet,
         Self::DecisionWarm,
@@ -356,6 +368,10 @@ impl RpcMethod {
             Self::ProviderSave => "provider.save",
             Self::ProviderCheck => "provider.check",
             Self::ProviderList => "provider.list",
+            Self::ChatGptStatus => "chatgpt.status",
+            Self::ChatGptLogin => "chatgpt.login",
+            Self::ChatGptImport => "chatgpt.import",
+            Self::ChatGptLogout => "chatgpt.logout",
             Self::DecisionGet => "decision.get",
             Self::DecisionSet => "decision.set",
             Self::DecisionWarm => "decision.warm",

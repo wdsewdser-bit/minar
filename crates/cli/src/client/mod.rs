@@ -56,6 +56,8 @@ const USAGE: &str = "Harness CLI
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
   harness run \"prompt\" [--session ID] [--json] [--url URL]
   harness sessions [--url URL]
+  harness chatgpt login [--device] [--url URL] [--no-autostart]
+  harness chatgpt status|import|logout [--url URL]
 URL: --url > HARNESS_URL > http://127.0.0.1:8787
 Auth: automatic local login; remote addresses require a pairing code.
 Local serve starts automatically when absent; --no-autostart disables this.
@@ -66,6 +68,7 @@ Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
 #[derive(Debug)]
 struct Options {
     command: String,
+    device: bool,
     prompt: Option<String>,
     session: Option<String>,
     new: bool,
@@ -77,11 +80,12 @@ struct Options {
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.unwrap_or_else(|| "tui".into());
-        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions") {
+        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "chatgpt") {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
             command,
+            device: false,
             prompt: None,
             session: None,
             new: false,
@@ -104,6 +108,7 @@ impl Options {
                     return Err(Error::usage("Duplicate option"));
                 }
                 match arg.as_str() {
+                    "--device" if options.command == "chatgpt" => options.device = true,
                     "--new" if matches!(options.command.as_str(), "chat" | "tui") => {
                         options.new = true
                     }
@@ -116,7 +121,7 @@ impl Options {
                             .ok_or_else(|| Error::usage("Missing option value"))?;
                         match arg.as_str() {
                             "--url" => options.url = value,
-                            "--session" if options.command != "sessions" => {
+                            "--session" if matches!(options.command.as_str(),"tui"|"chat"|"run") => {
                                 options.session = Some(value)
                             }
                             "--cwd" if matches!(options.command.as_str(), "chat" | "tui") => {
@@ -127,7 +132,7 @@ impl Options {
                     }
                     _ => return Err(Error::usage("Unknown option; use harness --help")),
                 }
-            } else if options.command == "run" && options.prompt.is_none() {
+            } else if matches!(options.command.as_str(),"run"|"chatgpt") && options.prompt.is_none() {
                 options.prompt = Some(arg);
             } else {
                 return Err(Error::usage("Unexpected argument"));
@@ -139,6 +144,7 @@ impl Options {
         if options.session.is_some() && options.new || options.cwd.is_some() && !options.new {
             return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
         }
+        if options.command == "chatgpt" && !matches!(options.prompt.as_deref(),Some("login"|"status"|"import"|"logout")) {return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));}
         options.url = auth::normalize_url(&options.url)?;
         Ok(options)
     }
@@ -257,6 +263,30 @@ fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
 async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
+    if options.command == "chatgpt" {
+        let action=options.prompt.as_deref().unwrap_or("status");
+        if action != "login" {
+            let result=rpc.call(&format!("chatgpt.{action}"),json!({})).await?;
+            println!("{}",result);return Ok(0);
+        }
+        let device=options.device || !auth::is_loopback(&options.url);
+        let result=rpc.call("chatgpt.login",json!({"method":if device{"device"}else{"browser"}})).await?;
+        if device {
+            println!("Open {} and enter code: {}",string(&result,"verification_url"),string(&result,"user_code"));
+        } else {
+            let url=string(&result,"authorization_url");
+            println!("Complete ChatGPT authorization in your browser.");
+            let (program,args)=crate::browser::launcher(&url);
+            if std::process::Command::new(program).args(args).spawn().is_err(){return Err(Error::client("Cannot open browser; use harness chatgpt login --device"));}
+        }
+        let wait=async {loop {tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+            let status=rpc.call("chatgpt.status",json!({})).await?;
+            let state=string(&status,"login_state");
+            if state=="complete" {println!("ChatGPT signed in. Select the chatgpt provider in settings.");return Ok(0);}
+            if !state.starts_with("pending_"){return Err(Error::client(format!("ChatGPT sign-in did not complete: {}",one_line(&state))));}
+        }};
+        return tokio::select!{r=tokio::time::timeout(std::time::Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
+    }
     if options.command == "sessions" {
         let list = rpc.call("session.list", json!({"limit":500})).await?;
         println!("SESSION	STATE	ARCHIVED	LAST ACTIVE (ms)	TITLE	WORKSPACE");
@@ -484,6 +514,13 @@ mod tests {
     fn arguments() {
         assert_eq!(Options::parse(None, vec![]).unwrap().command, "tui");
         assert_eq!(parse("tui", &["--new"]).unwrap().command, "tui");
+        for command in ["chat","tui"] {
+            let options=parse(command,&["--new","--cwd","."]).unwrap();
+            assert!(options.new); assert_eq!(options.cwd,Some(PathBuf::from(".")));
+            assert_eq!(parse(command,&["--session","existing"]).unwrap().session.as_deref(),Some("existing"));
+        }
+        let implicit=Options::parse(None,vec!["--new".into(),"--cwd".into(),".".into()]).unwrap();
+        assert_eq!(implicit.command,"tui"); assert!(implicit.new);
         assert!(parse("run", &["hello", "--json"]).unwrap().json);
         for (cmd, args) in [
             ("run", vec![]),
@@ -494,6 +531,12 @@ mod tests {
         ] {
             assert!(parse(cmd, &args).is_err());
         }
+    }
+    #[test]
+    fn chatgpt_auth_arguments() {
+        assert!(parse("chatgpt", &["login", "--device", "--no-autostart"]).unwrap().device);
+        assert!(parse("chatgpt", &["status"]).is_ok());
+        for args in [vec![],vec!["invalid"],vec!["login","--session","id"]] {assert!(parse("chatgpt",&args).is_err());}
     }
     #[test]
     fn approvals_and_terminal_safety() {

@@ -75,7 +75,10 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     assert_eq!(f.service.session_get(json!({"session_id":sid})).unwrap()["summary"]["selection_status"],"provider_deleted");
     let restarted=f.restart();
     let err=restarted.turn_send(&f.admin,ui2_command("ui2-deleted-send",json!({"session_id":sid,"content":[{"type":"text","text":"blocked"}],"skip_prefetch":true}))).await.unwrap_err();assert_eq!(err.message,"PROVIDER_DELETED_RESELECT");
-    assert!(f.service.provider_list()["items"].as_array().unwrap().is_empty());
+    let providers=f.service.provider_list();
+    let providers=providers["items"].as_array().unwrap();
+    assert!(providers.iter().all(|p|p["provider_id"]!="test"));
+    assert_eq!(providers.iter().filter(|p|p["provider_id"]=="chatgpt").count(),1);
     let disk:Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();assert_eq!(disk["providers"],json!([]));
 }
 #[tokio::test]

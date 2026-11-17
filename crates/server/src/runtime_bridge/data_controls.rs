@@ -33,6 +33,7 @@ impl RuntimeService {
         device.require(harness_types::DeviceScope::Manage)?;
         let _guard=self.update_gate.lock().await;
         let id=params["provider_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
+        if id=="chatgpt" { return Err(Error::rpc(-32019,"BUILTIN_CHATGPT_PROVIDER_USE_CHATGPT_LOGOUT")); }
         // Running/pending actors are checked under the same gate as turn.send, even for force.
         let handles:Vec<_>=self.sessions.lock().unwrap().values().map(|s|s.handle.clone()).collect();
         for handle in handles {let snap=handle.snapshot().await.map_err(runtime_rpc_error)?; if snap.state!=harness_runtime::SessionActorState::Idle || snap.pending_turns>0 {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}}

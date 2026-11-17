@@ -1,5 +1,5 @@
-//! 复用 W07 Responses 编解码；传输入口显式配置，不猜测订阅端点。
-//! Reuse W07 Responses codecs; require explicit transport endpoints, never guess subscription endpoints.
+//! Responses wire adapter for the audited direct subscription endpoint.
+//! Keep explicit transport injection for offline contracts; see docs/chatgpt-login.md.
 use super::auth::{unix_now, AuthError, AuthManager};
 use crate::{
     post_sse_with_retry, sse_bytes_to_model_stream_with_idle_timeout, BoxFuture, HttpRequestSpec,
@@ -22,6 +22,10 @@ pub struct ChatGptProvider {
     responses: ResponsesConfig,
 }
 impl ChatGptProvider {
+    pub fn with_image_resolver(mut self, resolver: Arc<dyn crate::ImageResolver>) -> Self {
+        self.codec = self.codec.with_image_resolver(resolver);
+        self
+    }
     pub fn with_transport(
         config: ChatGptConfig,
         auth: Arc<AuthManager>,
@@ -44,7 +48,7 @@ impl ChatGptProvider {
             }
         }
         let responses = ResponsesConfig {
-            default_quota_bucket_id: "chatgpt:experimental".into(),
+            default_quota_bucket_id: super::native::QUOTA_BUCKET.into(),
             cache_ttl_secs: 0,
             strip_historical_thinking: false,
             ..ResponsesConfig::default()
@@ -62,9 +66,8 @@ impl ChatGptProvider {
 impl RequestProvider for ChatGptProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut c = self.codec.capabilities();
-        // 订阅能力尚未实测，禁止宣称图像与缓存报告支持。
-        // Subscription capabilities are unverified: do not claim vision or cache reporting.
-        c.supports_vision = false;
+        // Images reuse the A1 Responses resolver; subscription cache-write accounting stays unknown.
+        c.supports_vision = true;
         c.reports_cache_write = false;
         c.can_strip_thinking_in_window = false;
         c.rewind_available = false;
@@ -75,24 +78,34 @@ impl RequestProvider for ChatGptProvider {
         if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
             return Err(provider_auth(AuthError::Disabled));
         }
-        if request.provider_id.0 != "chatgpt" || request.quota_bucket_id.0 != "chatgpt:experimental"
+        if request.provider_id.0 != "chatgpt"
+            || !matches!(
+                request.quota_bucket_id.0.as_str(),
+                "chatgpt:experimental" | "chatgpt:default" | "chatgpt:subscription" | "prefetch"
+            )
         {
             return Err(ProviderError::Protocol {
                 message: "ChatGPT requires explicit chatgpt identity and subscription quota bucket"
                     .into(),
             });
         }
-        if request
-            .messages
-            .iter()
-            .flat_map(|m| &m.blocks)
-            .any(|b| matches!(b, harness_types::Block::Image { .. }))
-        {
-            return Err(ProviderError::CapabilityUnsupported {
-                capability: "experimental ChatGPT vision is unverified".into(),
-            });
+        let mut wire = self.codec.prepare(request)?;
+        let payload = wire
+            .payload
+            .as_object_mut()
+            .ok_or_else(|| ProviderError::Protocol {
+                message: "expected Responses object".into(),
+            })?;
+        for key in ["max_output_tokens", "temperature", "prompt_cache_retention"] {
+            payload.remove(key);
         }
-        self.codec.prepare(request)
+        payload.insert("store".into(), serde_json::json!(false));
+        payload
+            .entry("instructions")
+            .or_insert(serde_json::json!(""));
+        payload.insert("parallel_tool_calls".into(), serde_json::json!(true));
+        wire.wire_hash = crate::compute_wire_hash(&wire.payload)?;
+        Ok(wire)
     }
     fn start(
         &self,
@@ -122,6 +135,9 @@ impl RequestProvider for ChatGptProvider {
                     url: url.clone(),
                     headers: vec![
                         ("content-type".into(), "application/json".into()),
+                        ("accept".into(), "text/event-stream".into()),
+                        ("chatgpt-account-id".into(), auth.account_id().into()),
+                        ("originator".into(), "harness".into()),
                         (
                             "authorization".into(),
                             format!("Bearer {}", credential.token),
@@ -178,6 +194,13 @@ impl HttpTransport for StatusTransport {
         let failure = Arc::clone(&self.auth_failure);
         Box::pin(async move {
             let result = inner.post_sse(req, cancel).await;
+            let result = result.map_err(|e| match e {
+                crate::HttpTransportError::Status(mut s) => {
+                    s.body = "ChatGPT upstream request rejected (body redacted)".into();
+                    crate::HttpTransportError::Status(s)
+                }
+                other => other,
+            });
             if let Err(crate::HttpTransportError::Status(status)) = &result {
                 if matches!(status.status, 401 | 403) {
                     *failure.lock().expect("status lock poisoned") = Some(status.clone());
