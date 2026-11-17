@@ -519,6 +519,13 @@ export class HarnessRpcClient {
     return this.subscribedSessions.includes(id) || this.pendingSessionAdds.has(id);
   }
 
+  /** 移除已删除会话的本地订阅记录 / Drop deleted sessions from tracked subscription state. */
+  removeSessions(ids: string[]): void {
+    const dropSet = new Set(ids);
+    for (const id of dropSet) this.pendingSessionAdds.delete(id);
+    this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
+  }
+
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.ws || this.ws.readyState !== 1) {
       return Promise.reject(new Error("WebSocket is not open"));

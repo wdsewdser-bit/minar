@@ -178,9 +178,26 @@ export interface QuotaBucketStatus {
   unknown_fields?: Record<string, unknown>;
 }
 
+export interface SessionDirectoryItem {
+  session_id: string;
+  workspace_id?: string;
+  title?: string;
+  baseline_tier?: Tier;
+  active_tier?: Tier;
+  archived?: boolean;
+  state?: string;
+  seq?: string;
+  created_at_ms?: number;
+  updated_at_ms?: number;
+  last_active_at_ms?: number;
+  last_event_gseq?: string;
+}
+
 export interface SessionView {
   policyId?: string;
+  archived?: boolean;
   lastActivityAtMs?: number;
+  lastEventGseq?: string;
   session_id: string;
   title: string;
   baseline_tier: Tier;

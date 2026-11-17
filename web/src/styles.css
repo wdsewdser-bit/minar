@@ -111,7 +111,7 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   flex: 1;
   min-height: 0;
   display: grid;
-  grid-template-columns: 220px 1fr 260px;
+  grid-template-columns: 250px 1fr 260px;
 }
 
 .sidebar, .pin-panel {
@@ -132,17 +132,91 @@ body { margin: 0; background: var(--bg); color: var(--text); }
   border-bottom: 1px solid var(--border);
 }
 
+.session-tabs {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 4px;
+  padding: 6px 8px;
+  border-bottom: 1px solid var(--border);
+}
+.session-tab {
+  background: transparent;
+  border: 1px solid var(--border);
+  color: var(--muted);
+  padding: 4px 6px;
+  font-size: 12px;
+  border-radius: 6px;
+}
+.session-tab.active {
+  color: var(--text);
+  border-color: var(--accent);
+  background: rgba(76, 141, 255, 0.16);
+  font-weight: 600;
+}
+
 .session-item {
+  width: 100%;
+  border-bottom: 1px solid var(--border);
+  padding: 6px 10px 8px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.session-item.active { background: rgba(76, 141, 255, 0.15); }
+.session-main {
   width: 100%;
   text-align: left;
   background: transparent;
   color: var(--text);
   border: none;
-  border-bottom: 1px solid var(--border);
-  padding: 8px 10px;
+  padding: 0;
   cursor: pointer;
 }
-.session-item.active { background: rgba(76, 141, 255, 0.15); }
+.session-title {
+  font-weight: 500;
+  overflow-wrap: anywhere;
+}
+.session-actions {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.btn-xs {
+  padding: 2px 8px;
+  font-size: 11px;
+  line-height: 1.4;
+}
+
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  z-index: 60;
+  background: rgba(0, 0, 0, 0.62);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 12px;
+}
+.modal-card {
+  width: min(380px, calc(100vw - 24px));
+  background: var(--panel);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 16px;
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  box-shadow: 0 12px 32px rgba(0, 0, 0, 0.5);
+}
+.modal-card h3 { margin: 0; font-size: 16px; }
+.modal-card p { margin: 0; overflow-wrap: anywhere; }
+.modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 4px;
+}
 
 .chat-pane {
   display: flex;
@@ -381,6 +455,10 @@ button:disabled { cursor: not-allowed; opacity: 0.5; }
 
   .pair-bar { padding: 8px; }
   .pair-bar input { flex: 1 1 100%; min-height: 38px; }
+  .session-tab { min-height: 36px; font-size: 13px; }
+  .session-item { padding: 10px 12px; gap: 8px; }
+  .btn-xs { min-height: 32px; padding: 4px 12px; font-size: 12px; }
+  .modal-actions button { min-height: 38px; flex: 1 1 0; }
   .pair-code { font-size: 22px; letter-spacing: 2px; }
   .qr-box svg { width: min(220px, 70vw); }
   .device-row { align-items: stretch; flex-direction: column; }

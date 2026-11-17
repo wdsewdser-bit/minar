@@ -10,6 +10,7 @@ import type {
   LiveBlock,
   ModelPoolItem,
   QuotaBucketStatus,
+  SessionDirectoryItem,
   SessionView,
   StreamDelta,
   Tier,
@@ -120,13 +121,42 @@ export function directorySessionIds(
   events: DurableEvent[],
   isTracked: (id: string) => boolean,
 ): string[] {
+  const deleted = new Set<string>();
+  for (const ev of events) {
+    if (ev.type === "session.deleted" && typeof ev.data?.session_id === "string") {
+      deleted.add(ev.data.session_id);
+    }
+  }
   const out: string[] = [];
   for (const ev of events) {
     if (ev.type !== "session.listed" && ev.type !== "session.created") continue;
     const id = sessionDirectoryId(ev);
-    if (id && !isTracked(id) && !out.includes(id)) out.push(id);
+    if (id && !deleted.has(id) && !isTracked(id) && !out.includes(id)) out.push(id);
   }
   return out;
+}
+
+/** 按上次活跃时间倒序排列会话，同毫秒按事件 gseq 倒序 / Sort sessions by last activity descending. */
+export function sortSessions(sessions: SessionView[]): SessionView[] {
+  return [...sessions].sort((a, b) => {
+    const timeDiff = (b.lastActivityAtMs ?? 0) - (a.lastActivityAtMs ?? 0);
+    if (timeDiff !== 0) return timeDiff;
+    const gseqDiff = compareDecimal(b.lastEventGseq ?? "0", a.lastEventGseq ?? "0");
+    if (gseqDiff !== 0) return gseqDiff;
+    return b.session_id.localeCompare(a.session_id);
+  });
+}
+
+/** 将会话划分为主列表与已归档列表，各自按上次活跃时间倒序 / Partition active vs archived sessions. */
+export function partitionSessions(sessions: Record<string, SessionView>): {
+  active: SessionView[];
+  archived: SessionView[];
+} {
+  const all = Object.values(sessions);
+  return {
+    active: sortSessions(all.filter((s) => !s.archived)),
+    archived: sortSessions(all.filter((s) => Boolean(s.archived))),
+  };
 }
 
 /** session.list 里还没订阅的会话 id，保持服务端顺序 / Listed session ids that are not tracked yet, in server order. */
@@ -212,6 +242,8 @@ export type StateAction =
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string }
+  | { type: "session.directory_synced"; items: SessionDirectoryItem[] }
+  | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
       type: "features.updated";
@@ -259,6 +291,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     ...session,
     events: insertSortedEvent(session.events, evt),
     lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
+    lastEventGseq:
+      compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
+        ? evt.gseq
+        : session.lastEventGseq,
     seenGseqs: { ...session.seenGseqs, [evt.gseq]: true },
     seenEventIds: { ...session.seenEventIds, [evt.event_id]: true },
     lastSeq:
@@ -286,6 +322,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       next = {
         ...next,
         title: typeof patch.title === "string" ? patch.title : next.title,
+        archived: typeof patch.archived === "boolean" ? patch.archived : next.archived,
         explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
         thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
         policyId: typeof patch.policy_id==="string"?patch.policy_id:next.policyId,
@@ -303,7 +340,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       break;
     }
     case "input.enqueued": {
-      if(/^会话 \/ Session \d+$|^Session \d+$/.test(next.title) && !next.messages.some(m=>m.role==="user")){next={...next,title:String(d.text??"").trim().slice(0,36)||next.title};}
+      if(/^(?:会话 \/ Session|Session|会话) \d+$/.test(next.title) && !next.messages.some(m=>m.role==="user")){next={...next,title:String(d.text??"").trim().slice(0,36)||next.title};}
       const id=String(d.message_id ?? d.input_id ?? "");
       next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true})};
       break;
@@ -532,11 +569,21 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "baseline.commit": {
       const { baseline, logEpoch } = action;
       const nextSessions: Record<string, SessionView> = {};
+      for (const [sid, prev] of Object.entries(state.sessions)) {
+        nextSessions[sid] = { ...prev };
+      }
 
       // Group timeline events by stream_id
       const sortedTimeline = [...baseline.timeline].sort((a, b) =>
         compareDecimal(a.gseq, b.gseq),
       );
+      const deletedIds = new Set<string>();
+      for (const evt of sortedTimeline) {
+        if (evt.type === "session.deleted" && typeof evt.data?.session_id === "string") {
+          deletedIds.add(evt.data.session_id);
+          delete nextSessions[evt.data.session_id];
+        }
+      }
       let nextQuotaBuckets = { ...state.quotaBuckets };
       let nextCacheTtlRemainingMs = state.cacheTtlRemainingMs;
       let nextCacheTtlObservedAtMs = state.cacheTtlObservedAtMs;
@@ -553,7 +600,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           nextCacheTtlObservedAtMs = evt.at_ms ?? Date.now();
         }
         const sid = evt.stream_id || "global";
-        if (sid === "global") continue;
+        if (sid === "global" || deletedIds.has(sid)) continue;
         const cur = nextSessions[sid] ?? createEmptySession(sid);
         nextSessions[sid] = applyEventToSession(cur, evt);
       }
@@ -572,9 +619,14 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         };
       }
 
-      const sessionIds = Object.keys(nextSessions);
+      const sortedActive = sortSessions(Object.values(nextSessions).filter((s) => !s.archived));
+      const sortedAll = sortSessions(Object.values(nextSessions));
+      const keepExisting =
+        state.activeSessionId && nextSessions[state.activeSessionId]
+          ? state.activeSessionId
+          : null;
       const activeSessionId =
-        state.activeSessionId ?? sessionIds[0] ?? null;
+        keepExisting ?? sortedActive[0]?.session_id ?? sortedAll[0]?.session_id ?? null;
 
       return {
         ...state,
@@ -633,6 +685,18 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           nextState.cursor && compareDecimal(evt.gseq, nextState.cursor.gseq) > 0
             ? { ...nextState.cursor, gseq: evt.gseq }
             : nextState.cursor;
+        if (evt.type === "session.deleted" && typeof evt.data?.session_id === "string") {
+          const delId = evt.data.session_id;
+          const remaining = { ...nextState.sessions };
+          delete remaining[delId];
+          const nextActive =
+            nextState.activeSessionId === delId
+              ? sortSessions(Object.values(remaining).filter((s) => !s.archived))[0]?.session_id ??
+                sortSessions(Object.values(remaining))[0]?.session_id ??
+                null
+              : nextState.activeSessionId;
+          return { ...nextState, sessions: remaining, activeSessionId: nextActive, cursor: nextCursor };
+        }
         return { ...nextState, cursor: nextCursor };
       }
 
@@ -730,6 +794,73 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         ...state,
         activeSessionId: action.sessionId,
         sessions:{...state.sessions,[action.sessionId]:state.sessions[action.sessionId]??createEmptySession(action.sessionId)},
+      };
+    }
+
+    case "session.directory_synced": {
+      const nextSessions: Record<string, SessionView> = { ...state.sessions };
+      for (const item of action.items) {
+        const sid = item.session_id;
+        if (!sid || sid === "global") continue;
+        const prev = nextSessions[sid] ?? createEmptySession(sid);
+        const lastActivityAtMs = Math.max(
+          prev.lastActivityAtMs ?? 0,
+          item.last_active_at_ms ?? item.updated_at_ms ?? 0,
+        );
+        const lastEventGseq =
+          item.last_event_gseq &&
+          compareDecimal(item.last_event_gseq, prev.lastEventGseq ?? "0") > 0
+            ? item.last_event_gseq
+            : prev.lastEventGseq;
+        const lastSeq =
+          item.seq && compareDecimal(item.seq, prev.lastSeq) > 0
+            ? item.seq
+            : prev.lastSeq;
+        nextSessions[sid] = {
+          ...prev,
+          title: item.title ?? prev.title,
+          baseline_tier: item.baseline_tier ?? prev.baseline_tier,
+          active_tier: item.active_tier ?? prev.active_tier,
+          archived:
+            typeof item.archived === "boolean"
+              ? item.archived
+              : item.state === "archived"
+                ? true
+                : prev.archived,
+          lastActivityAtMs: lastActivityAtMs > 0 ? lastActivityAtMs : prev.lastActivityAtMs,
+          lastEventGseq,
+          lastSeq,
+        };
+      }
+      const activePool = sortSessions(Object.values(nextSessions).filter((s) => !s.archived));
+      const keepActive =
+        state.activeSessionId &&
+        nextSessions[state.activeSessionId] &&
+        !nextSessions[state.activeSessionId].archived
+          ? state.activeSessionId
+          : null;
+      const activeSessionId =
+        keepActive ?? activePool[0]?.session_id ?? state.activeSessionId ?? null;
+      return {
+        ...state,
+        sessions: nextSessions,
+        activeSessionId,
+      };
+    }
+
+    case "session.deleted": {
+      if (!state.sessions[action.sessionId]) return state;
+      const remaining = { ...state.sessions };
+      delete remaining[action.sessionId];
+      const activePool = sortSessions(Object.values(remaining).filter((s) => !s.archived));
+      const nextActive =
+        state.activeSessionId === action.sessionId
+          ? activePool[0]?.session_id ?? sortSessions(Object.values(remaining))[0]?.session_id ?? null
+          : state.activeSessionId;
+      return {
+        ...state,
+        sessions: remaining,
+        activeSessionId: nextActive,
       };
     }
 

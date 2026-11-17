@@ -35,6 +35,7 @@ import {
   isMethodUnsupported,
   missingSessionIds,
   directorySessionIds,
+  partitionSessions,
   sessionDirectoryId,
   backendNotices,
   runPhaseLabel,
@@ -46,6 +47,8 @@ import type {
   PermissionDecision,
   QuotaBucketStatus,
   RevertMode,
+  SessionDirectoryItem,
+  SessionView,
   TierBindingInfo,
 } from "./types.ts";
 
@@ -77,6 +80,10 @@ export function App() {
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
   const [creating,setCreating]=createSignal(false);
+  const [sessionTab, setSessionTab] = createSignal<"active" | "archived">("active");
+  const [archivingId, setArchivingId] = createSignal<string | null>(null);
+  const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
+  const [deletingSession, setDeletingSession] = createSignal(false);
   const [sendingSince,setSendingSince]=createSignal<Record<string,number>>({});
   const sessionRevisions=new SessionRevisions();
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
@@ -127,6 +134,9 @@ export function App() {
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
+          if (note.event.type === "session.deleted" && typeof note.event.data?.session_id === "string") {
+            client.removeSessions([note.event.data.session_id]);
+          }
           // session.listed（global）与 session.created 都能带出新会话 id / Both directory events yield a new id.
           const newSid = sessionDirectoryId(note.event);
           if (newSid && !client.isSessionTracked(newSid)) {
@@ -173,13 +183,16 @@ export function App() {
     },
   });
 
-  /** 重连成功后对一次会话目录，补上离线期间新建的会话 / Reconcile the directory after a reconnect. */
+  /** 重连成功后对一次会话目录，补上离线期间新建的会话并同步归档/排序状态 / Reconcile the directory after a reconnect. */
   async function refreshSessionDirectory(): Promise<void> {
     const res = await safeRpc(() =>
-      client.call<{ items?: Array<{ session_id: string }> }>("session.list", {}),
+      client.call<{ items?: SessionDirectoryItem[] }>("session.list", {}),
     );
     if (!res.ok) return;
     const items = Array.isArray(res.value?.items) ? res.value.items : [];
+    if (items.length > 0) {
+      dispatch({ type: "session.directory_synced", items });
+    }
     const listed = items.map((item) => String(item?.session_id ?? ""));
     const missing = missingSessionIds(listed, (id) => client.isSessionTracked(id));
     if (missing.length > 0) {
@@ -208,14 +221,37 @@ export function App() {
   async function connectAndBootstrap() {
     try {
       await client.connect();
-      const subscribed = await bootstrapSessionSubscription(client, (err) => {
-        dispatch({
-          type: "notice.push",
-          message: err instanceof Error ? err.message : String(err),
+      let listedItems: SessionDirectoryItem[] = [];
+      let listSupported = true;
+      try {
+        const listed = await client.call<{ items?: SessionDirectoryItem[] }>("session.list", {});
+        listedItems = Array.isArray(listed?.items) ? listed.items : [];
+      } catch (err) {
+        if (err instanceof RpcError && err.isCapabilityUnsupported) {
+          listSupported = false;
+        } else {
+          dispatch({
+            type: "notice.push",
+            message: err instanceof Error ? err.message : String(err),
+          });
+        }
+      }
+      if (listedItems.length > 0) {
+        dispatch({ type: "session.directory_synced", items: listedItems });
+        const ids = listedItems.map((i) => i.session_id).filter(Boolean);
+        await client.subscribe(ids, true);
+      } else {
+        await bootstrapSessionSubscription(client, (err) => {
+          dispatch({
+            type: "notice.push",
+            message: err instanceof Error ? err.message : String(err),
+          });
         });
-      });
+      }
       await safeRpc(refreshProviders);
-      if(subscribed.length===0 && state().tiers.some(t=>tierReady(t.tier)))await handleCreateSession();
+      if (listSupported && listedItems.length === 0 && state().tiers.some((t) => tierReady(t.tier))) {
+        await handleCreateSession();
+      }
       // 检测可选业务方法 / Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
       await safeRpc(async () => {
         const tiersRes = await client.call<{
@@ -345,7 +381,12 @@ export function App() {
     return sid ? state().sessions[sid] ?? null : null;
   });
 
-  const sessionList = createMemo(() => Object.values(state().sessions));
+  const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
+  const activeSessions = createMemo(() => partitionedSessions().active);
+  const archivedSessions = createMemo(() => partitionedSessions().archived);
+  const sessionList = createMemo(() =>
+    sessionTab() === "archived" ? archivedSessions() : activeSessions(),
+  );
 
   /** 只有管理权限的设备才看得到配对页 / Only devices with manage may open the pairing page. */
   const canManage = createMemo(() => {
@@ -540,20 +581,97 @@ export function App() {
     const res = await safeRpc(() =>
       client.mutate<{ session_id?: string }>("session.create", {
         workspace_id: "default",
-        title: `会话 / Session ${sessionList().length + 1}`,
+        title: `会话 ${Object.keys(state().sessions).length + 1}`,
         baseline_tier: tier,
         policy_id: "default",
       }),
     );
     if (res.ok && res.value?.session_id) {
       const sid = res.value.session_id;
+      setSessionTab("active");
       dispatch({type:"session.select",sessionId:sid});
       setView("chat");setShowSessionsMobile(false);
       await safeRpc(()=>client.addSessions([sid]));
-      dispatch({type:"session.select",sessionId:sid});setActionFeedback("已创建并进入新会话 / New session created and selected");
-    }else setActionFeedback("新建失败，请查看错误提示并重试 / Creation failed; review the error and retry");
+      dispatch({type:"session.select",sessionId:sid});setActionFeedback("已创建并进入新会话");
+    }else setActionFeedback("新建失败，请查看错误提示并重试");
     } finally {setCreating(false);}
   });
+
+  const handleArchiveToggle = async (sess: SessionView, archive: boolean) => {
+    if (archivingId()) return;
+    if (archive && sess.activeRunId) {
+      setActionFeedback("该会话正在运行回合，请先停止后再归档");
+      return;
+    }
+    setArchivingId(sess.session_id);
+    try {
+      const res = await safeRpc(() =>
+        client.mutate<{ seq?: string }>("session.update", {
+          session_id: sess.session_id,
+          expected_seq: sessionRevisions.next(sess.session_id, sess.lastSeq),
+          patch: { archived: archive },
+        }),
+      );
+      if (res.ok) {
+        if (res.value?.seq) sessionRevisions.acknowledge(sess.session_id, res.value.seq);
+        if (!archive) {
+          if (!client.isSessionTracked(sess.session_id)) {
+            await safeRpc(() => client.addSessions([sess.session_id]));
+          }
+          setSessionTab("active");
+          dispatch({ type: "session.select", sessionId: sess.session_id });
+        } else if (state().activeSessionId === sess.session_id) {
+          const nextActive = activeSessions().find((s) => s.session_id !== sess.session_id);
+          if (nextActive) {
+            dispatch({ type: "session.select", sessionId: nextActive.session_id });
+          }
+        }
+        setActionFeedback(archive ? "会话已归档" : "会话已取消归档");
+      }
+    } finally {
+      setArchivingId(null);
+    }
+  };
+
+  const requestDeleteSession = (sess: SessionView) => {
+    if (sess.activeRunId) {
+      setActionFeedback("该会话正在运行回合，请先停止后再删除");
+      return;
+    }
+    if (!canManage()) {
+      setActionFeedback("当前设备缺少管理（manage）权限，无法删除会话");
+      return;
+    }
+    setDeleteTarget({
+      session_id: sess.session_id,
+      title: sess.title,
+      lastSeq: sess.lastSeq,
+    });
+  };
+
+  const confirmDeleteSession = async () => {
+    const target = deleteTarget();
+    if (!target || deletingSession()) return;
+    setDeletingSession(true);
+    try {
+      const res = await safeRpc(() =>
+        client.mutate<{ deleted?: boolean; seq?: string }>("session.delete", {
+          session_id: target.session_id,
+          expected_seq: sessionRevisions.next(target.session_id, target.lastSeq),
+        }),
+      );
+      if (res.ok) {
+        client.removeSessions([target.session_id]);
+        dispatch({ type: "session.deleted", sessionId: target.session_id });
+        setDeleteTarget(null);
+        setActionFeedback("会话已永久删除");
+      } else {
+        setDeleteTarget(null);
+      }
+    } finally {
+      setDeletingSession(false);
+    }
+  };
 
   const currentTarget=():TierBindingTarget=>{
     const s=activeSession();const override=sessionChoices()[s?.session_id??""];
@@ -762,14 +880,14 @@ export function App() {
           {/* Left: Sessions */}
           <aside class={showSessionsMobile() ? "sidebar open" : "sidebar"}>
             <div class="sidebar-header">
-              <strong>会话 / Sessions</strong>
+              <strong>会话</strong>
               <div class="row-gap">
                 <button
                   type="button"
                   class="btn-secondary btn-sm show-mobile"
                   onClick={() => setShowSessionsMobile(false)}
                 >
-                  关闭 / Close
+                  关闭
                 </button>
                 <button
                   type="button"
@@ -778,36 +896,95 @@ export function App() {
                   title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
                   onClick={handleCreateSession}
                 >
-                  {creating()?"新建中 / Creating…":"+ 新建 / New"}
+                  {creating() ? "新建中…" : "+ 新建"}
                 </button>
               </div>
             </div>
+            <div class="session-tabs" role="tablist" aria-label="会话视图切换">
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sessionTab() === "active"}
+                class={sessionTab() === "active" ? "session-tab active" : "session-tab"}
+                onClick={() => setSessionTab("active")}
+              >
+                全部会话 ({activeSessions().length})
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={sessionTab() === "archived"}
+                class={sessionTab() === "archived" ? "session-tab active" : "session-tab"}
+                onClick={() => setSessionTab("archived")}
+              >
+                已归档 ({archivedSessions().length})
+              </button>
+            </div>
             <Show when={isUnsupported("session.create")}>
-              <div class="badge-warn">session.create 不可用 / Unavailable</div>
+              <div class="badge-warn">session.create 不可用</div>
             </Show>
             <div class="session-list">
               <For
                 each={sessionList()}
-                fallback={<div class="muted pad-sm">暂无会话 / No sessions yet</div>}
+                fallback={
+                  <div class="muted pad-sm">
+                    {sessionTab() === "archived" ? "暂无已归档会话" : "暂无会话"}
+                  </div>
+                }
               >
                 {(sess) => (
-                  <button
-                    type="button"
+                  <div
                     class={
                       sess.session_id === state().activeSessionId
                         ? "session-item active"
                         : "session-item"
                     }
-                    onClick={() => {
-                      dispatch({ type: "session.select", sessionId: sess.session_id });
-                      setShowSessionsMobile(false);
-                    }}
+                    data-session-id={sess.session_id}
                   >
-                    <div class="session-title">{sess.title}</div>
-                    <div class="muted small">
-                      {sess.active_tier} · {sess.activeRunId?"运行中 / Running":"空闲 / Idle"} · {sess.lastActivityAtMs?new Date(sess.lastActivityAtMs).toLocaleString("zh-CN"):""}
+                    <button
+                      type="button"
+                      class="session-main"
+                      onClick={async () => {
+                        if (!client.isSessionTracked(sess.session_id)) {
+                          await safeRpc(() => client.addSessions([sess.session_id]));
+                        }
+                        dispatch({ type: "session.select", sessionId: sess.session_id });
+                        setShowSessionsMobile(false);
+                      }}
+                    >
+                      <div class="session-title">{sess.title}</div>
+                      <div class="muted small">
+                        {sess.active_tier} · {sess.activeRunId ? "运行中" : "空闲"}
+                        {sess.lastActivityAtMs ? ` · ${new Date(sess.lastActivityAtMs).toLocaleString("zh-CN")}` : ""}
+                      </div>
+                    </button>
+                    <div class="session-actions">
+                      <button
+                        type="button"
+                        class="btn-secondary btn-xs"
+                        disabled={archivingId() === sess.session_id}
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          void handleArchiveToggle(sess, !sess.archived);
+                        }}
+                      >
+                        {sess.archived ? "取消归档" : "归档"}
+                      </button>
+                      <Show when={canManage()}>
+                        <button
+                          type="button"
+                          class="btn-danger btn-xs"
+                          disabled={deletingSession()}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            requestDeleteSession(sess);
+                          }}
+                        >
+                          删除
+                        </button>
+                      </Show>
                     </div>
-                  </button>
+                  </div>
                 )}
               </For>
             </div>
@@ -1095,6 +1272,49 @@ export function App() {
         </Show>
       </footer>
       </fieldset>
+      <Show when={deleteTarget()}>
+        {(target) => (
+          <div
+            class="modal-backdrop"
+            role="presentation"
+            onClick={() => {
+              if (!deletingSession()) setDeleteTarget(null);
+            }}
+          >
+            <div
+              class="modal-card"
+              role="dialog"
+              aria-modal="true"
+              aria-labelledby="delete-session-title"
+              onClick={(e) => e.stopPropagation()}
+            >
+              <h3 id="delete-session-title">确认删除会话</h3>
+              <p>确定要永久删除会话「<strong>{target().title}</strong>」吗？</p>
+              <p class="muted small">
+                删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。
+              </p>
+              <div class="modal-actions">
+                <button
+                  type="button"
+                  class="btn-secondary"
+                  disabled={deletingSession()}
+                  onClick={() => setDeleteTarget(null)}
+                >
+                  取消
+                </button>
+                <button
+                  type="button"
+                  class="btn-danger"
+                  disabled={deletingSession()}
+                  onClick={() => void confirmDeleteSession()}
+                >
+                  {deletingSession() ? "删除中…" : "确认删除"}
+                </button>
+              </div>
+            </div>
+          </div>
+        )}
+      </Show>
     </div>
   );
 }
