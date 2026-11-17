@@ -2536,7 +2536,11 @@ impl RuntimeService {
     /// placeholder while the first user message already exists. Derive the same canonical title,
     /// emit one session.changed, and record completion in meta so restarts are idempotent.
     fn backfill_legacy_session_titles(&self) -> Result<()> {
-        const META_KEY: &str = "session_title_backfill_0920590";
+        // v2：首版按 message.source_event_id 取 payload.text，真实数据里那是 message.finalized（正文在 blob），
+        // 一个都没匹配上；换新键让已跑过首版的库重跑。
+        // v2: the first version read payload.text of message.source_event_id, which in real data is
+        // message.finalized with the body in a blob, so nothing matched; a new key reruns it.
+        const META_KEY: &str = "session_title_backfill_v2";
         let done: bool = self.store.read_with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
@@ -2547,7 +2551,7 @@ impl RuntimeService {
         if done {
             return Ok(());
         }
-        self.store.write_with(|tx, _| {
+        self.store.write_with(|tx, root| {
             let sessions: Vec<(String, String)> = {
                 let mut q =
                     tx.prepare("SELECT id, title FROM session WHERE state <> 'deleted' ORDER BY id")?;
@@ -2558,12 +2562,13 @@ impl RuntimeService {
                 if !is_placeholder_session_title(&prev_title) {
                     continue;
                 }
+                // 首条用户输入：input.enqueued 的正文在 content_ref 指向的 text/plain blob 里。
+                // First user input: the input.enqueued body lives in the text/plain blob at content_ref.
                 let first_message: Option<(String, i64)> = {
                     let mut q = tx.prepare(
-                        "SELECT e.payload_json, e.at_ms
-                         FROM message m JOIN event e ON e.event_id = m.source_event_id
-                         WHERE m.session_id = ?1 AND m.role = 'user'
-                         ORDER BY m.finalized_seq ASC, m.id ASC LIMIT 1",
+                        "SELECT payload_json, at_ms FROM event
+                         WHERE stream_id = ?1 AND type = 'input.enqueued'
+                         ORDER BY seq ASC LIMIT 1",
                     )?;
                     let mut rows = q.query([&sid])?;
                     match rows.next()? {
@@ -2574,9 +2579,17 @@ impl RuntimeService {
                 let Some((payload, at_ms)) = first_message else {
                     continue;
                 };
-                let text = serde_json::from_str::<Value>(&payload)
-                    .ok()
-                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
+                let payload = serde_json::from_str::<Value>(&payload).unwrap_or(Value::Null);
+                let text = match payload.get("text").and_then(Value::as_str) {
+                    Some(text) => Some(text.to_owned()),
+                    None => match payload["content_ref"]["blake3"].as_str() {
+                        Some(hash) => harness_store::blobs::get_blob_with_conn(tx, root, hash)
+                            .ok()
+                            .flatten()
+                            .and_then(|bytes| String::from_utf8(bytes).ok()),
+                        None => None,
+                    },
+                };
                 let Some(title) = text.as_deref().and_then(derive_session_title) else {
                     continue;
                 };

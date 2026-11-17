@@ -536,7 +536,8 @@ fn insert_legacy_user_message(f: &Fixture, sid: &str, text: &str) {
     let payload = json!({
         "input_id": format!("inp_legacy_{sid}"),
         "message_id": &msg_id,
-        "text": text,
+        // 与真实数据一致：正文只在 blob 里，payload 没有 text 字段。
+        // Matches real data: the body is only in the blob, no text field in the payload.
         "content_deferred": false,
         "content_ref": blob,
         "requested_delivery": "next_turn",
@@ -578,7 +579,7 @@ fn clear_title_backfill_marker(f: &Fixture) {
         .store
         .write_with(|tx, _| {
             tx.execute(
-                "DELETE FROM meta WHERE key='session_title_backfill_0920590'",
+                "DELETE FROM meta WHERE key='session_title_backfill_v2'",
                 [],
             )?;
             Ok(())
@@ -664,7 +665,7 @@ async fn title_backfill_is_marked_done_and_never_runs_twice() {
         .store
         .read_with(|c| {
             Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='session_title_backfill_0920590')",
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='session_title_backfill_v2')",
                 [],
                 |r| r.get(0),
             )?)
