@@ -97,6 +97,21 @@ pub fn next_pacific_midnight_ms(at_ms:i64)->i64 {
     let midnight=local.date_naive().succ_opt().expect("next day").and_hms_opt(0,0,0).expect("midnight");
     chrono_tz::America::Los_Angeles.from_local_datetime(&midnight).earliest().expect("Pacific midnight").timestamp_millis()
 }
+fn score_scale(question:&Value)->Option<f64> {
+    let len=question.get("criteria").and_then(Value::as_array)?.len();
+    (len>=2).then_some((len-1) as f64)
+}
+fn normalize_noul(answer:&Value)->Option<f64> {
+    if answer["type"]!="noul"{return None;}
+    let raw=answer["noul"].as_f64().filter(|v|v.is_finite())?;
+    ((-1e-6..=1.0+1e-6).contains(&raw)).then_some(raw.clamp(0.0,1.0))
+}
+fn normalize_score(question:&Value,answer:&Value)->Option<f64> {
+    if answer["type"]!="score"{return None;}
+    let max_raw=score_scale(question)?;
+    let raw=answer["score"].as_f64().filter(|v|v.is_finite())?;
+    ((-1e-6..=max_raw+1e-6).contains(&raw)).then_some((raw/max_raw).clamp(0.0,1.0))
+}
 fn quota_fields(value:&Value, daily:&mut bool, delay_ms:&mut i64) {
     match value {
         Value::Object(map)=>for (key,v) in map {if key=="quotaId" && v.as_str().is_some_and(|s|s.to_ascii_lowercase().contains("perday")){*daily=true;}
@@ -136,7 +151,7 @@ impl DecisionBackend {
                 let mut summary=serde_json::Map::new();
                 for (id,q) in questions.as_object().into_iter().flatten(){
                     let a=&answers[id];
-                    let v=match q["type"].as_str(){Some("noul")=>a["noul"].clone(),Some("score")=>a["score"].clone(),Some("choice")=>a["choice"].clone(),_=>Value::Null};
+                    let v=match q["type"].as_str(){Some("noul")=>normalize_noul(a).map(|s|json!(s)).unwrap_or(Value::Null),Some("score")=>normalize_score(q,a).map(|s|json!(s)).unwrap_or(Value::Null),Some("choice")=>a["choice"].clone(),_=>Value::Null};
                     summary.insert(id.clone(),v);
                 }
                 guard.audit.result=json!({"status":"available","answers":summary});guard.audit.fallback=false;guard.audit.reason=None;
@@ -187,8 +202,8 @@ impl DecisionBackend {
             let Some(answers)=value.get("answers").filter(|v|v.is_object()) else {return self.unavailable("决策响应缺少答案");};
             for (id,q) in questions.as_object().expect("validated questions") {
                 let answer=&answers[id];let valid=answer["type"]==q["type"] && match q["type"].as_str() {
-                    Some("noul")=>answer["noul"].as_f64().is_some_and(|v|v.is_finite()&&(0.0..=1.0).contains(&v)),
-                    Some("score")=>answer["score"].as_f64().is_some_and(|v|v.is_finite()&&(0.0..=2.0).contains(&v)),
+                    Some("noul")=>normalize_noul(answer).is_some(),
+                    Some("score")=>normalize_score(q,answer).is_some(),
                     Some("choice")=>answer["choice"].as_str().is_some_and(|v|q["criteria"].get(v).is_some()),_=>false,
                 };if !valid{return self.unavailable("决策响应格式无效");}
             }
@@ -204,11 +219,12 @@ impl DecisionBackend {
         for (id,instructions) in files.iter().chain(anchors.iter()) {
             questions.insert(id.clone(),json!({"type":"score","instructions":instructions,"criteria":["Irrelevant to the current task","Potentially useful supporting context","Directly necessary for the current task"]}));
         }
-        match self.request_audited(input,Value::Object(questions),Some(session_id)).await {
+        let q_obj=Value::Object(questions);
+        match self.request_audited(input,q_obj.clone(),Some(session_id)).await {
             DecisionResult::Available(answers)=>DecisionResult::Available(TurnDecision{
-                prefetch_probability:answers["prefetch"]["noul"].as_f64().expect("validated probability"),
-                file_scores:files.keys().map(|id|(id.clone(),answers[id]["score"].as_f64().expect("validated score")/2.0)).collect(),
-                anchor_scores:anchors.keys().map(|id|(id.clone(),answers[id]["score"].as_f64().expect("validated score")/2.0)).collect(),
+                prefetch_probability:normalize_noul(&answers["prefetch"]).expect("validated probability"),
+                file_scores:files.keys().map(|id|(id.clone(),normalize_score(&q_obj[id],&answers[id]).expect("validated score"))).collect(),
+                anchor_scores:anchors.keys().map(|id|(id.clone(),normalize_score(&q_obj[id],&answers[id]).expect("validated score"))).collect(),
                 tier:None,notes:None,
             }),DecisionResult::Unavailable(reason)=>DecisionResult::Unavailable(reason)
         }
@@ -231,10 +247,11 @@ impl DecisionBackend {
     /// Rubric levels are ordered. Return the expected score normalized to 0..1.
     pub async fn score(&self,input:String,instructions:BTreeMap<String,String>)->DecisionResult<BTreeMap<String,f64>> {
         let questions:serde_json::Map<String,Value>=instructions.iter().map(|(id,text)|(id.clone(),json!({"type":"score","instructions":text,"criteria":["Irrelevant to the current task","Potentially useful supporting context","Directly necessary for the current task"]}))).collect();
-        match self.request(input,Value::Object(questions)).await {
+        let q_obj=Value::Object(questions);
+        match self.request(input,q_obj.clone()).await {
             DecisionResult::Available(answers)=>{
                 let mut scores=BTreeMap::new();
-                for id in instructions.keys(){let answer=&answers[id];let Some(score)=answer["score"].as_f64().filter(|v|v.is_finite()&&(0.0..=2.0).contains(v)) else{return self.unavailable("决策打分题响应无效");};if answer["type"]!="score"{return self.unavailable("决策打分题响应无效");}scores.insert(id.clone(),score/2.0);}
+                for id in instructions.keys(){let Some(score)=normalize_score(&q_obj[id],&answers[id]) else{return self.unavailable("决策打分题响应无效");};scores.insert(id.clone(),score);}
                 DecisionResult::Available(scores)
             },DecisionResult::Unavailable(reason)=>DecisionResult::Unavailable(reason)
         }
@@ -250,6 +267,59 @@ mod tests {
             let parse=|s:&str|chrono::DateTime::parse_from_rfc3339(s).unwrap().timestamp_millis();
             assert_eq!(next_pacific_midnight_ms(parse(at)),parse(expected));
         }
+    }
+    #[test]
+    fn score_normalization_validates_and_clamps_to_unit_interval() {
+        let q3=json!({"type":"score","instructions":"rel","criteria":["Irrelevant","Supporting","Necessary"]});
+        assert!((normalize_score(&q3,&json!({"type":"score","score":1.969})).unwrap()-0.9845).abs()<1e-12);
+        assert_eq!(normalize_score(&q3,&json!({"type":"score","score":2.0+5e-7})),Some(1.0));
+        assert_eq!(normalize_score(&q3,&json!({"type":"score","score":-5e-7})),Some(0.0));
+        assert_eq!(normalize_score(&q3,&json!({"type":"score","score":2.5})),None);
+        assert_eq!(normalize_score(&q3,&json!({"type":"score","score":-0.5})),None);
+        assert_eq!(normalize_score(&q3,&json!({"type":"score","score":Value::Null})),None);
+        let q4=json!({"type":"score","instructions":"rel","criteria":["0","1","2","3"]});
+        assert!((normalize_score(&q4,&json!({"type":"score","score":1.5})).unwrap()-0.5).abs()<1e-12);
+    }
+    #[tokio::test]
+    async fn decide_turn_and_audit_record_normalized_unit_scores_and_reject_out_of_range() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        async fn serve_once(body_json:String)->(String,tokio::task::JoinHandle<()>) {
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let endpoint=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
+            let task=tokio::spawn(async move {
+                let (mut sock,_)=listener.accept().await.unwrap();
+                let mut buf=[0u8;4096];let _=sock.read(&mut buf).await;
+                let resp=format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body_json.len(),body_json);
+                let _=sock.write_all(resp.as_bytes()).await;
+            });
+            (endpoint,task)
+        }
+        std::env::set_var("HARNESS_DECISION_UNIT_TEST_KEY","fixture-unit-key");
+        let payload=json!({"answers":{"prefetch":{"type":"noul","noul":0.92},"file_3":{"type":"score","score":1.969},"anchor_0":{"type":"score","score":2.0+5e-7}}}).to_string();
+        let (ep,task)=serve_once(payload).await;
+        let backend=DecisionBackend::default();
+        backend.configure(DecisionConfig{endpoint:ep,api_key_env:"HARNESS_DECISION_UNIT_TEST_KEY".into(),prefetch_backend:"gemini".into(),timeout_ms:1500,..Default::default()});
+        let audits=Arc::new(Mutex::new(Vec::new()));let sink=audits.clone();
+        backend.set_audit_sink(Arc::new(move|a|sink.lock().unwrap().push(a)));
+        let res=backend.decide_turn("s1".into(),"inspect".into(),[("file_3".into(),"f3".into())].into(),[("anchor_0".into(),"a0".into())].into()).await;
+        let _=task.await;
+        let DecisionResult::Available(td)=res else {panic!("expected available");};
+        assert!((td.file_scores["file_3"]-0.9845).abs()<1e-12);
+        assert!((0.0..=1.0).contains(&td.file_scores["file_3"]));
+        assert_eq!(td.anchor_scores["anchor_0"],1.0);
+        let audit_list=audits.lock().unwrap();
+        let completed=audit_list.iter().find(|a|a.phase=="completed").expect("completed audit");
+        let logged=completed.result["answers"]["file_3"].as_f64().expect("audit file_3");
+        assert!((logged-0.9845).abs()<1e-12,"audit must record normalized 0..1 score, got {logged}");
+        assert_eq!(completed.result["answers"]["anchor_0"].as_f64(),Some(1.0));
+        drop(audit_list);
+
+        let bad_payload=json!({"answers":{"prefetch":{"type":"noul","noul":0.9},"file_3":{"type":"score","score":2.5}}}).to_string();
+        let (ep2,task2)=serve_once(bad_payload).await;
+        backend.configure(DecisionConfig{endpoint:ep2,api_key_env:"HARNESS_DECISION_UNIT_TEST_KEY".into(),prefetch_backend:"gemini".into(),timeout_ms:1500,..Default::default()});
+        let bad=backend.decide_turn("s1".into(),"inspect".into(),[("file_3".into(),"f3".into())].into(),BTreeMap::new()).await;
+        let _=task2.await;
+        assert!(matches!(bad,DecisionResult::Unavailable(_)));
     }
 }
 
