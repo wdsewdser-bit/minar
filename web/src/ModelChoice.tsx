@@ -220,7 +220,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps & { close?: () => v
             {(l) => <button type="button" role="radio" aria-checked={!props.thinkingAuto && props.target.default_thinking === l} class={!props.thinkingAuto && props.target.default_thinking === l ? "on" : ""} disabled={props.disabled || !selected()?.available} onClick={() => props.onThinking(l)}>{THINKING_LABELS[l]}</button>}
           </For>
         </div>
-        <Show when={levels().length <= 1}><p class="mt-note">此模型不支持调节思考强度</p></Show>
+        <Show when={levels().length <= 1}><p class="mt-note">此模型不支持调节思考强度{!levels().includes(props.target.default_thinking) && props.target.default_thinking ? `（已保存“${thinkingLabel(props.target.default_thinking)}”，对此模型不生效）` : ""}</p></Show>
         <Show when={!levels().includes(props.target.default_thinking) && levels().length > 1}><p class="mt-note">当前保存值“{thinkingLabel(props.target.default_thinking)}”不在此模型支持范围内</p></Show>
       </div>
       <Show when={tierList().length > 0}>
