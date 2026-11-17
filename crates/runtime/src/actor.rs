@@ -412,6 +412,8 @@ impl SessionActorConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub user_input: String,
+    #[serde(default)]
+    pub user_content: Vec<Block>,
     /// 服务端已接受的用户消息 ID，定稿必须沿用 / Reuse the server-accepted user message ID at finalization.
     #[serde(default)]
     pub accepted_message_id: Option<MessageId>,
@@ -436,6 +438,7 @@ impl TurnRequest {
     pub fn new(user_input: impl Into<String>) -> Self {
         Self {
             user_input: user_input.into(),
+            user_content: Vec::new(),
             accepted_message_id: None,
             override_selector: None,
             tier_advice: None,
@@ -1834,9 +1837,7 @@ where
 
         let user_msg = self.make_message_with_id(
             Role::User,
-            vec![Block::Text {
-                text: queued.request.user_input.clone(),
-            }],
+            queued.request.content_blocks(),
             Provenance::User {
                 device_id: DeviceId("local-device".to_string()),
             },

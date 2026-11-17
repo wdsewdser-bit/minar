@@ -1,5 +1,7 @@
 //! W06/W16a：回环监听 + 可选局域网入口的认证 RPC 服务 / W06/W16a: authenticated RPC service on loopback plus an optional LAN ingress.
 pub mod agy_mcp;
+pub mod image_resolver;
+pub mod attachments;
 pub mod auth;
 mod usage;
 pub mod lan;
@@ -99,6 +101,7 @@ pub struct Ingress {
 
 #[derive(Clone)]
 pub struct Server {
+    pub(crate) store: Store,
     pub auth: Auth,
     pub dispatcher: Dispatcher,
     pub allowlist: Allowlist,
@@ -110,8 +113,9 @@ pub struct Server {
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
         let auth = Auth::new(store.clone());
-        let dispatcher = Dispatcher::new(store)?;
+        let dispatcher = Dispatcher::new(store.clone())?;
         Ok(Self {
+            store,
             rpc: Arc::new(rpc::RpcService::new()),
             auth,
             dispatcher,
@@ -160,6 +164,8 @@ impl Server {
             .route("/", get(index))
             .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
+            .route("/api/sessions/{session}/attachments/upload/{name}", post(attachments::upload).layer(DefaultBodyLimit::max(harness_store::attachments::MAX_FILE_BYTES)))
+            .route("/api/sessions/{session}/attachments/{id}", get(attachments::download))
             .route("/auth/pair/consume", post(consume))
             .route("/auth/local/consume", post(consume_local))
             .route("/auth/local/browser", post(local_browser))

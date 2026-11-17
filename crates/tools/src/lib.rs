@@ -4,6 +4,7 @@
 pub mod daemon;
 pub mod exec;
 pub mod files;
+mod attachment_reads;
 pub mod gateway;
 pub mod jobs;
 pub mod journal;

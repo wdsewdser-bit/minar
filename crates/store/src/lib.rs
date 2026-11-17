@@ -1,5 +1,6 @@
 //! harness-store: SQLite persistence, content-addressed blobs, migrations, and FTS5 queries (W02).
 
+pub mod attachments;
 pub mod blobs;
 pub mod migrate;
 pub mod metering;

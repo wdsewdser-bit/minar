@@ -751,7 +751,7 @@ impl RuntimeBackend for ProviderRegistry {
                     })),
                     ..Default::default()
                 };
-                let mut user_prompt = native_user_prompt(&request.messages);
+                let mut user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
                 let resume_ref = resume_store
                     .as_ref()
@@ -797,6 +797,7 @@ impl RuntimeBackend for ProviderRegistry {
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                opts.image_content=native_user_prompt(resume_store.as_ref(),&request.messages,reset || transition.is_some() || (resume_ref.is_none() && claude.claude_session_id(&session_id).is_none()))?;
                 if let Some(store) = resume_store.as_ref() {
                     let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_,String>(0))?)).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                     let features:HarnessFeatures=serde_json::from_str(&serialized).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
@@ -873,7 +874,7 @@ impl RuntimeBackend for ProviderRegistry {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
                     })),
                 };
-                let user_prompt = native_user_prompt(&request.messages);
+                let user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态。
                 let resume_ref = resume_store
                     .as_ref()
@@ -3159,7 +3160,7 @@ impl RuntimeService {
         Ok(())
     }
 
-    fn load_tier_config(
+    pub(crate) fn load_tier_config(
         &self,
         session_id: &str,
         baseline_tier: Tier,
@@ -4674,17 +4675,8 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .ok_or_else(Error::invalid)?
             .to_owned();
-        let blocks: Vec<Block> = serde_json::from_value(
-            params.get("content").cloned().ok_or_else(Error::invalid)?,
-        )?;
-        let user_text = blocks
-            .iter()
-            .filter_map(|b| match b {
-                Block::Text { text } => Some(text.as_str()),
-                _ => None,
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
+        let (blocks, attachments) = crate::attachments::resolve(&self.store,&session_id,&params,auth::now_ms())?;
+        let user_text = crate::attachments::plain_text(&blocks);
         let skip_prefetch = params
             .get("skip_prefetch")
             .and_then(Value::as_bool)
@@ -4711,6 +4703,7 @@ impl RuntimeService {
             .transpose()?;
 
         let handle = self.ensure_session(&session_id)?;
+        let attachment_delivery=crate::attachments::validate_model(self,&handle,&session_id,tier_ov,model_ov.as_deref(),&blocks).await?;
         let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
             let st = map.get(&session_id).ok_or_else(Error::not_found)?;
@@ -4724,7 +4717,8 @@ impl RuntimeService {
 
         let input_id = format!("inp_{}", auth::random_secret()?);
         let now = auth::now_ms();
-        let content_ref = self.store.put_blob(user_text.as_bytes(), "text/plain")?;
+        let content_ref = self.store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
+        let attachment_ids:Vec<String>=attachments.iter().map(|a|a.id.clone()).collect();
         let evt_id = format!("evt_{}", auth::random_secret()?);
         let user_msg_id = format!("umsg_{}", auth::random_secret()?);
 
@@ -4743,6 +4737,8 @@ impl RuntimeService {
             "content_ref": content_ref,
             "requested_delivery": delivery,
             "device_id": dev_tx,
+            "attachments": attachments,
+            "attachment_delivery": attachment_delivery,
         }))?;
         let body_hash = content_ref.blake3.clone();
         let accepted_message_id=harness_types::MessageId::new(&user_msg_id);
@@ -4755,6 +4751,7 @@ impl RuntimeService {
                     if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
                         return Ok((prev, true));
                     }
+                    harness_store::attachments::claim_in_tx(tx,&sid_tx,&attachment_ids)?;
                     let current_seq: i64 = tx.query_row(
                         "SELECT last_seq FROM stream WHERE id = ?1",
                         [&sid_tx],
@@ -4986,7 +4983,7 @@ impl RuntimeService {
                         append_observed_event(&dispatcher,&sid,"prefetch.timeout",None,json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),None,auth::now_ms());
                     }
                 }
-                let mut req = TurnRequest::new(user_text);
+                let mut req = TurnRequest::new(user_text).with_content(blocks);
                 if auto_mode.is_some() {
                     let result=timings.lock().expect("timings").turn_decision.clone();
                     let (direction,confidence,reason)=match result {
@@ -5865,7 +5862,11 @@ fn runtime_rpc_error(e: RuntimeError) -> Error {
     }
 }
 
-fn native_user_prompt(messages:&[Message])->String {
+fn native_user_prompt(store:Option<&Store>,messages:&[Message],restore_history:bool)->std::result::Result<Vec<Value>,ProviderError>{
+    crate::image_resolver::native_images(store,messages,restore_history)
+}
+
+fn native_user_text(messages:&[Message])->String {
     let Some(last)=messages.iter().rposition(|m|m.role==Role::User || (m.role==Role::System && message_text(m).starts_with("[ANTI-SLUMP:"))) else{return String::new();};
     let mut first=last;
     while first>0 && messages[first-1].role==Role::User {first-=1;}
