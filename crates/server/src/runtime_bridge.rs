@@ -695,7 +695,7 @@ impl RuntimeBackend for ProviderRegistry {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
             let cache_ttl_secs=keeper_policy.ttl_secs;
-            let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs});
+            let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"model_id":request.model_id,"thinking":request.thinking,"ttl_secs":cache_ttl_secs});
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
             if let Some(reason)=fallback_reason {append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id),json!({"code":"PROVIDER_FALLBACK","message":reason}),None,auth::now_ms());}

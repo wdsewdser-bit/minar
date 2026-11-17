@@ -2240,6 +2240,16 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
+                        if let Some(identity)=output.native_items.iter().find(|i|i.kind=="request_backend") {
+                            if let Some((request,_))=self.cache_request.as_mut() {
+                                if let Some(provider)=identity.payload["provider_id"].as_str(){
+                                    if provider!=request.provider_id.as_str(){self.cache_keeper.pause("backend_changed");request.provider_id=ProviderId::new(provider);}
+                                }
+                                if let Some(model)=identity.payload["model_id"].as_str(){request.model_id=model.into();}
+                                if let Ok(thinking)=serde_json::from_value(identity.payload["thinking"].clone()){request.thinking=thinking;}
+                                self.cache_policy=self.backend.cache_keepalive_policy(request);
+                            }
+                        }
                         if let (Some((_,started)),Some(usage))=(&self.cache_request,&output.last_usage) {
                             self.cache_keeper.baseline(*started,usage.cache_read_tokens,if self.backend.tier_cache_provider_kind(&self.cache_request.as_ref().expect("request").0.provider_id)=="agy" {usage.cache_write_tokens.max(usage.input_tokens)}else{usage.cache_write_tokens});
                         }
