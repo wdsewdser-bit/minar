@@ -9,6 +9,9 @@ name = "harness"
 path = "src/main.rs"
 
 [dependencies]
+futures-util = { version = "0.3", features = ["sink"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls"] }
+tokio-tungstenite = { workspace = true }
 harness-providers = { path = "../providers" }
 harness-runtime = { path = "../runtime" }
 harness-server = { path = "../server" }
@@ -18,10 +21,11 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "signal"] }
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_System_Threading", "Win32_System_Console", "Win32_Storage_FileSystem"] }
+
 [dev-dependencies]
 futures-core = "0.3"
-futures-util = { version = "0.3", features = ["sink"] }
 tempfile = "3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
-tokio-tungstenite = "0.29"
 tokio-util = { version = "0.7", default-features = false }

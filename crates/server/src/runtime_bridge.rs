@@ -716,6 +716,15 @@ impl RuntimeBackend for ProviderRegistry {
                 }
             };
             if emit_started {
+                // The live event precedes the actor outcome: recover the accepted input ID
+                // from the already-preserved user message, not a per-actor input counter.
+                let input_ids: Vec<String> = request.messages.iter().rev()
+                    .find(|m| matches!(m.source, Provenance::User { .. }))
+                    .and_then(|message| resume_store.as_ref().and_then(|store| store.read_with(|c| {
+                        let mut q = c.prepare("SELECT json_extract(payload_json,'$.input_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+                        let mut rows = q.query((&session_id, message.id.as_str()))?;
+                        Ok(if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None })
+                    }).ok().flatten())).into_iter().collect();
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -723,6 +732,7 @@ impl RuntimeBackend for ProviderRegistry {
                     Some(&run_id_ev),
                     json!({
                         "run_id": run_id_ev,
+                        "input_ids": input_ids,
                         "tier": request.tier,
                         "backend": request.provider_id.as_str(),
                         "model": request.model_id,
@@ -4986,7 +4996,7 @@ impl RuntimeService {
                         append_observed_event(&dispatcher,&sid,"prefetch.timeout",None,json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),None,auth::now_ms());
                     }
                 }
-                let mut req = TurnRequest::new(user_text);
+                let mut req = TurnRequest::new(user_text).with_input_id(inp_id.clone());
                 if auto_mode.is_some() {
                     let result=timings.lock().expect("timings").turn_decision.clone();
                     let (direction,confidence,reason)=match result {

@@ -1,0 +1,200 @@
+//! Full-duplex view of the same session as the web UI, including a chunked baseline.
+use super::*;
+#[derive(Default)]
+struct View {
+    output: Output,
+    finalized: HashSet<String>,
+    users: HashSet<String>,
+    approvals: VecDeque<Value>,
+}
+impl View {
+    async fn event(
+        &mut self,
+        rpc: &mut Rpc,
+        sid: &str,
+        event: &Value,
+        baseline: bool,
+    ) -> Result<()> {
+        let data = &event["data"];
+        match event["type"].as_str().unwrap_or("") {
+            "input.enqueued" => {
+                let id = string(data, "message_id");
+                if self.users.insert(id) {
+                    println!("\n[user] {}", clean(&full_message(rpc, sid, data).await?));
+                }
+            }
+            "run.started" => {
+                self.output.run = Some(string(data, "run_id"));
+                if !baseline {
+                    eprintln!(
+                        "[running: {}]",
+                        one_line(self.output.run.as_deref().unwrap_or(""))
+                    );
+                }
+            }
+            "run.finished" => {
+                if self.output.run.as_deref()
+                    == event["run_id"].as_str().or_else(|| data["run_id"].as_str())
+                {
+                    self.output.run = None;
+                }
+                if !baseline {
+                    eprintln!(
+                        "[run {}: {}]",
+                        one_line(&string(data, "status")),
+                        one_line(&string(data, "reason"))
+                    );
+                }
+            }
+            "input.cancelled" => {
+                if !baseline {
+                    eprintln!("[input cancelled: {}]", one_line(&string(data, "reason")));
+                }
+            }
+            "message.finalized" if data["role"] == "assistant" => {
+                let id = string(data, "message_id");
+                if self.finalized.insert(id.clone()) {
+                    self.thinking(&id, data);
+                    self.output
+                        .render(&id, &full_message(rpc, sid, data).await?)?;
+                    println!();
+                }
+            }
+            "tool.state" => {
+                if self.output.tools.insert(string(data, "call_id")) {
+                    eprintln!("[tool: {}]", one_line(&string(data, "name")));
+                }
+            }
+            "permission.requested" => {
+                if !self
+                    .approvals
+                    .iter()
+                    .any(|a| a["permission_id"] == data["permission_id"])
+                {
+                    self.approvals.push_back(data.clone());
+                    if !baseline && self.approvals.len() == 1 {
+                        approval_prompt(data);
+                    }
+                }
+            }
+            "permission.resolved" => {
+                let before = self.approvals.len();
+                self.approvals
+                    .retain(|a| a["permission_id"] != data["permission_id"]);
+                if !baseline && before != self.approvals.len() {
+                    eprintln!(
+                        "[approval resolved: {} ({})]",
+                        one_line(&string(data, "permission_id")),
+                        one_line(&string(data, "decision"))
+                    );
+                    if let Some(next) = self.approvals.front() {
+                        approval_prompt(next);
+                    }
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    fn thinking(&mut self, id: &str, data: &Value) {
+        if data["reasoning"].as_str().is_some_and(|s| !s.is_empty())
+            && self.output.thinking.insert(id.to_owned())
+        {
+            eprintln!("[thinking]");
+        }
+    }
+    fn live(&mut self, block: &Value) -> Result<()> {
+        let id = string(block, "message_id");
+        if self.finalized.contains(&id) {
+            return Ok(());
+        }
+        self.thinking(&id, block);
+        self.output.render(&id, &string(block, "text"))
+    }
+}
+pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<i32> {
+    rpc.call(
+        "event.subscribe",
+        json!({"session_ids":[sid],"include_global":false,"mode":"baseline"}),
+    )
+    .await?;
+    let mut view = View::default();
+    let mut baseline = true;
+    let mut interrupted = false;
+    let mut pending_input: Option<String> = None;
+    eprintln!("Loading history; live changes from every client will follow. /exit quits.");
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                if interrupted { return Err(Error::interrupted()); }
+                interrupted=true;
+                if let Some(run)=&view.output.run {
+                    tokio::select! {
+                        result=rpc.mutate("turn.interrupt",json!({"session_id":sid,"run_id":run})) => { result?; },
+                        _=tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+                    }
+                    eprintln!("Stopping turn; Ctrl+C again exits.");
+                } else { eprintln!("Ctrl+C again exits (queued input will be stopped when it starts)."); }
+            }
+            notification=rpc.events.recv() => {
+                let notification=notification.ok_or_else(||Error::client("Session connection closed; reconnect explicitly to recover history"))?;
+                let params=&notification["params"];
+                match notification["method"].as_str().unwrap_or("") {
+                    "subscription.snapshot" => {
+                        for event in params["timeline"].as_array().into_iter().flatten() {
+                            view.event(rpc,sid,event,true).await?;
+                        }
+                        for block in params["live_blocks"].as_array().into_iter().flatten() { view.live(block)?; }
+                    }
+                    "subscription.synced" => {
+                        baseline=false;
+                        if let Some(run)=&view.output.run {eprintln!("[running: {}]",one_line(run));}
+                        if let Some(approval)=view.approvals.front(){approval_prompt(approval);} else {eprint!("> ");}
+                    }
+                    "event" if params["stream_id"]==sid => {
+                        view.event(rpc,sid,params,baseline).await?;
+                        if params["type"]=="run.started" {
+                            if let Some(wanted)=&pending_input {
+                                if params["data"]["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id==wanted)) {
+                                    pending_input=None;
+                                    if interrupted {rpc.mutate("turn.interrupt",json!({"session_id":sid,"run_id":view.output.run})).await?;}
+                                }
+                            }
+                        }
+                        if params["type"]=="input.cancelled" && pending_input.as_deref()==params["data"]["input_id"].as_str() {pending_input=None;}
+                        if params["type"]=="run.finished" {eprint!("> ");}
+                    }
+                    "stream.snapshot" if params["session_id"]==sid => {view.live(params)?;}
+                    "server.warning" => eprintln!("Server warning received; inspect daemon logs."),
+                    _=>{}
+                }
+                std::io::stderr().flush()?;
+            }
+            line=input.recv(), if !baseline && (!view.approvals.is_empty() || view.output.run.is_none() && pending_input.is_none()) => {
+                let Some(line)=line else {
+                    // EOF must never leave our submitted run waiting for approval.
+                    while let Some(approval)=view.approvals.pop_front(){reply(rpc,&approval,"reject").await?;}
+                    return Ok(0);
+                };
+                if line.trim()=="/exit" {return Ok(0);}
+                if let Some(approval)=view.approvals.front() {
+                    if let Some(choice)=decision(&line) {
+                        match reply(rpc,approval,choice).await {
+                            Ok(_)=>{view.approvals.pop_front();if let Some(next)=view.approvals.front(){approval_prompt(next);}},
+                            Err(error)=>eprintln!("Approval not accepted: {}",error),
+                        }
+                    } else {eprintln!("Choose once / always / reject (1 / 2 / 3).");}
+                } else if decision(&line).is_some() {
+                    // Never turn a late approval response (already handled elsewhere) into a user turn.
+                    eprintln!("No pending approval; answer ignored.");
+                } else if !line.trim().is_empty() {
+                    interrupted=false;
+                    let summary=rpc.call("session.get",json!({"session_id":sid})).await?;
+                    let accepted=rpc.mutate("turn.send",json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":line}],"delivery":"queue"})).await?;
+                    pending_input=Some(string(&accepted,"input_id"));
+                }
+            }
+        }
+    }
+}

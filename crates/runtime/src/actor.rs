@@ -412,6 +412,9 @@ impl SessionActorConfig {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnRequest {
     pub user_input: String,
+    /// Accepted ingress ID; keep run.started correlated with turn.send.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub input_id: Option<String>,
     /// 服务端已接受的用户消息 ID，定稿必须沿用 / Reuse the server-accepted user message ID at finalization.
     #[serde(default)]
     pub accepted_message_id: Option<MessageId>,
@@ -436,6 +439,7 @@ impl TurnRequest {
     pub fn new(user_input: impl Into<String>) -> Self {
         Self {
             user_input: user_input.into(),
+            input_id: None,
             accepted_message_id: None,
             override_selector: None,
             tier_advice: None,
@@ -447,6 +451,12 @@ impl TurnRequest {
             user_steer_notes: Vec::new(),
             harness_notes: Vec::new(),
         }
+    }
+
+    /// Preserve an already accepted input ID without changing the user payload.
+    pub fn with_input_id(mut self, input_id: impl Into<String>) -> Self {
+        self.input_id = Some(input_id.into());
+        self
     }
 
     /// 附带一个显式越级选择器 / Attach an explicit `ModelSelector` override to this turn.
@@ -1382,7 +1392,7 @@ where
     async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
             ActorCommand::SubmitTurn { request, reply } => {
-                let input_id = InputId(format!("input-{}", self.next_input_seq));
+                let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
                 if self.active_turn.is_some() {
                     if self.pending_turns.len() >= self.max_pending_turns {

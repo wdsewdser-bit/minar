@@ -1,0 +1,444 @@
+//! Thin terminal client. No provider, store or runtime is instantiated here.
+mod auth;
+mod chat;
+mod rpc;
+use chat::chat;
+use rpc::Rpc;
+use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    fmt,
+    io::{BufRead, Write},
+    path::PathBuf,
+};
+use tokio::sync::mpsc;
+type Result<T> = std::result::Result<T, Error>;
+#[derive(Debug)]
+struct Error {
+    code: i32,
+    message: String,
+}
+impl Error {
+    fn client(message: impl Into<String>) -> Self {
+        Self {
+            code: 1,
+            message: message.into(),
+        }
+    }
+    fn usage(message: impl Into<String>) -> Self {
+        Self {
+            code: 2,
+            message: message.into(),
+        }
+    }
+    fn interrupted() -> Self {
+        Self {
+            code: 130,
+            message: "Interrupted".into(),
+        }
+    }
+}
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+impl From<std::io::Error> for Error {
+    fn from(e: std::io::Error) -> Self {
+        Self::client(e.to_string())
+    }
+}
+const USAGE: &str = "Harness CLI
+  harness serve [server options]
+  harness chat [--session ID | --new [--cwd DIR]] [--url URL]
+  harness run \"prompt\" [--session ID] [--json] [--url URL]
+  harness sessions [--url URL]
+URL: --url > HARNESS_URL > http://127.0.0.1:8787
+Auth: one-time device pairing code on first use; ~/.harness/cli-token
+Approval: once / always / reject (1 / 2 / 3). EOF rejects.
+Ctrl+C: stop current turn; again exits. /exit leaves chat.
+Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
+#[derive(Debug)]
+struct Options {
+    command: String,
+    prompt: Option<String>,
+    session: Option<String>,
+    new: bool,
+    cwd: Option<PathBuf>,
+    json: bool,
+    url: String,
+}
+impl Options {
+    fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
+        let command = command.ok_or_else(|| Error::usage(USAGE))?;
+        if !matches!(command.as_str(), "chat" | "run" | "sessions") {
+            return Err(Error::usage(USAGE));
+        }
+        let mut options = Self {
+            command,
+            prompt: None,
+            session: None,
+            new: false,
+            cwd: None,
+            json: false,
+            url: std::env::var("HARNESS_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into()),
+        };
+        let mut args = args.into_iter();
+        let mut seen = HashSet::new();
+        let mut positional = false;
+        while let Some(arg) = args.next() {
+            if !positional && arg == "--" {
+                positional = true;
+                continue;
+            }
+            if !positional && arg.starts_with("--") {
+                if !seen.insert(arg.clone()) {
+                    return Err(Error::usage("Duplicate option"));
+                }
+                match arg.as_str() {
+                    "--new" if options.command == "chat" => options.new = true,
+                    "--json" if options.command == "run" => options.json = true,
+                    "--url" | "--session" | "--cwd" => {
+                        let value = args
+                            .next()
+                            .filter(|v| !v.is_empty() && !v.starts_with("--"))
+                            .ok_or_else(|| Error::usage("Missing option value"))?;
+                        match arg.as_str() {
+                            "--url" => options.url = value,
+                            "--session" if options.command != "sessions" => {
+                                options.session = Some(value)
+                            }
+                            "--cwd" if options.command == "chat" => {
+                                options.cwd = Some(value.into())
+                            }
+                            _ => return Err(Error::usage("Option not supported for this command")),
+                        }
+                    }
+                    _ => return Err(Error::usage("Unknown option; use harness --help")),
+                }
+            } else if options.command == "run" && options.prompt.is_none() {
+                options.prompt = Some(arg);
+            } else {
+                return Err(Error::usage("Unexpected argument"));
+            }
+        }
+        if options.command == "run" && options.prompt.as_ref().is_none_or(|p| p.trim().is_empty()) {
+            return Err(Error::usage("run requires a nonempty prompt"));
+        }
+        if options.session.is_some() && options.new || options.cwd.is_some() && !options.new {
+            return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
+        }
+        options.url = auth::normalize_url(&options.url)?;
+        Ok(options)
+    }
+}
+/// Detached OS reader: unlike tokio stdin, it does not prevent Ctrl+C shutdown on a blocked read.
+struct Input {
+    lines: mpsc::Receiver<String>,
+    eof: bool,
+}
+impl Input {
+    fn start() -> Self {
+        let (tx, lines) = mpsc::channel(64);
+        std::thread::spawn(move || {
+            for line in std::io::stdin().lock().lines() {
+                let Ok(line) = line else { break };
+                if tx.blocking_send(line).is_err() {
+                    break;
+                }
+            }
+        });
+        Self { lines, eof: false }
+    }
+    async fn recv(&mut self) -> Option<String> {
+        let line = self.lines.recv().await;
+        self.eof |= line.is_none();
+        line
+    }
+}
+pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
+    // Git Bash / script launchers may propagate the Windows ignore-Ctrl+C flag.
+    // Clear only that inherited flag; Tokio owns the actual console handler.
+    #[cfg(windows)]
+    unsafe {
+        windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+    if command
+        .as_deref()
+        .is_some_and(|s| matches!(s, "--help" | "-h" | "help"))
+        || args.iter().any(|s| s == "--help" || s == "-h")
+    {
+        println!("{USAGE}");
+        return 0;
+    }
+    let result = async {
+        let options = Options::parse(command, args)?;
+        let mut input = Input::start();
+        let token = auth::credential(&options.url, &mut input).await?;
+        let mut rpc = Rpc::connect(&options.url, &token).await?;
+        execute(options, &mut rpc, &mut input).await
+    }
+    .await;
+    match result {
+        Ok(code) => code,
+        Err(error) => {
+            eprintln!("harness: {}", clean(&error.message));
+            error.code
+        }
+    }
+}
+fn clean(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+fn one_line(text: &str) -> String {
+    clean(text).split_whitespace().collect::<Vec<_>>().join(" ")
+}
+fn string(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or("").to_owned()
+}
+async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
+    if options.command == "sessions" {
+        let list = rpc.call("session.list", json!({"limit":500})).await?;
+        println!("SESSION	STATE	ARCHIVED	LAST ACTIVE (ms)	TITLE	WORKSPACE");
+        // The server sorts by last_active_at_ms and event gseq (not creation time).
+        for item in list["items"].as_array().into_iter().flatten() {
+            println!(
+                "{}	{}	{}	{}	{}	{}",
+                one_line(&string(item, "session_id")),
+                one_line(&string(item, "state")),
+                item["archived"],
+                item["last_active_at_ms"],
+                one_line(&string(item, "title")),
+                one_line(&string(item, "workspace_path"))
+            );
+        }
+        return Ok(0);
+    }
+    let session = if let Some(id) = options.session {
+        id
+    } else {
+        let latest = if options.command == "chat" && !options.new {
+            rpc.call("session.list", json!({"limit":1,"archived":false}))
+                .await?["items"]
+                .as_array()
+                .and_then(|a| a.first())
+                .and_then(|v| v["session_id"].as_str())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        if let Some(id) = latest {
+            id
+        } else {
+            let cwd = options.cwd.unwrap_or(std::env::current_dir()?);
+            let cwd = std::fs::canonicalize(cwd)?;
+            let created = rpc
+                .mutate(
+                    "session.create",
+                    json!({"workspace_path":cwd,"title":"CLI"}),
+                )
+                .await?;
+            created["session_id"]
+                .as_str()
+                .ok_or_else(|| Error::client("session.create returned no session_id"))?
+                .to_owned()
+        }
+    };
+    eprintln!("Session: {}", one_line(&session));
+    if options.command == "run" {
+        rpc.subscribe(&session).await?;
+        return turn(rpc, input, &session, options.prompt.unwrap(), options.json).await;
+    }
+    chat(rpc, input, &session).await
+}
+#[derive(Default)]
+struct Output {
+    run: Option<String>,
+    rendered: HashMap<String, String>,
+    thinking: HashSet<String>,
+    tools: HashSet<String>,
+    last_reply: String,
+    denied: bool,
+    stopped: bool,
+    terminal: Option<i32>,
+}
+impl Output {
+    fn render(&mut self, id: &str, text: &str) -> Result<()> {
+        let old = self.rendered.entry(id.to_owned()).or_default();
+        if let Some(suffix) = text.strip_prefix(old.as_str()) {
+            print!("{}", clean(suffix));
+        } else if text != old {
+            print!("\n{}", clean(text));
+        }
+        *old = text.to_owned();
+        std::io::stdout().flush()?;
+        Ok(())
+    }
+}
+async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
+    if data["content_deferred"] != true {
+        return Ok(string(data, "text"));
+    }
+    let mut text = String::new();
+    let mut offset = 0;
+    loop {
+        let page = rpc.call("message.content", json!({"session_id":sid,"message_id":data["message_id"],"offset":offset,"limit":32768})).await?;
+        text.push_str(&string(&page, "text"));
+        match page["next_offset"].as_u64() {
+            Some(next) if next > offset => offset = next,
+            None => return Ok(text),
+            _ => return Err(Error::client("Invalid message pagination")),
+        }
+    }
+}
+async fn turn(
+    rpc: &mut Rpc,
+    input: &mut Input,
+    sid: &str,
+    prompt: String,
+    json_output: bool,
+) -> Result<i32> {
+    let summary = rpc.call("session.get", json!({"session_id":sid})).await?;
+    let accepted = rpc.mutate("turn.send", json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":prompt}],"delivery":"queue"})).await?;
+    let input_id = accepted["input_id"]
+        .as_str()
+        .ok_or_else(|| Error::client("No input_id in acceptance"))?
+        .to_owned();
+    let mut output = Output::default();
+    let mut approvals: VecDeque<Value> = VecDeque::new();
+    loop {
+        tokio::select! {
+            biased;
+            _ = tokio::signal::ctrl_c() => {
+                if output.stopped { return Err(Error::interrupted()); }
+                output.stopped = true;
+                approvals.clear();
+                if let Some(run) = &output.run {
+                    rpc.mutate("turn.interrupt", json!({"session_id":sid,"run_id":run})).await?;
+                    eprintln!("Stopping turn; Ctrl+C again exits.");
+                } else { eprintln!("Stopping as soon as the queued turn starts; Ctrl+C again exits."); }
+            }
+            line = input.lines.recv(), if !input.eof && !approvals.is_empty() => {
+                let Some(line) = line else {
+                    input.eof = true;
+                    // EOF cannot leave a script hanging on an approval.
+                    while let Some(approval) = approvals.pop_front() { output.denied |= reply(rpc, &approval, "reject").await?; }
+                    continue;
+                };
+                if let Some(approval) = approvals.front() {
+                    if let Some(decision) = decision(&line) {
+                        output.denied |= reply(rpc, approval, decision).await?;
+                        approvals.pop_front();
+                        if let Some(next) = approvals.front() { approval_prompt(next); }
+                    } else { eprintln!("Choose once / always / reject (1 / 2 / 3)."); }
+                }
+            }
+            event = rpc.events.recv() => {
+                let event = event.ok_or_else(|| Error::client("Connection lost before run.finished; outcome unknown"))?;
+                let method = string(&event,"method");
+                let params = &event["params"];
+                if method == "event" && params["stream_id"] == sid {
+                    let kind = string(params,"type"); let data = &params["data"];
+                    if kind == "run.started" && data["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id == &input_id)) {
+                        output.run = Some(string(data,"run_id"));
+                        if output.stopped { rpc.mutate("turn.interrupt", json!({"session_id":sid,"run_id":output.run})).await?; }
+                    }
+                    if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
+                    if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
+                    if output.run.is_none() { continue; }
+                    // Durable events carry run_id at the top level; permission events do not.
+                    if let Some(run) = params["run_id"].as_str().or_else(||data["run_id"].as_str()) { if Some(run) != output.run.as_deref() { continue; } }
+                    if json_output { println!("{event}"); std::io::stdout().flush()?; }
+                    match kind.as_str() {
+                        "permission.requested" => {
+                            if input.eof || output.stopped { output.denied |= reply(rpc, data, "reject").await?; }
+                            else { if approvals.is_empty() { approval_prompt(data); } approvals.push_back(data.clone()); }
+                        }
+                        "permission.resolved" => {
+                            output.denied |= matches!(data["decision"].as_str(), Some("reject" | "timeout"));
+                            let before = approvals.len();
+                            approvals.retain(|a| a["permission_id"] != data["permission_id"]);
+                            if before != approvals.len() {
+                                eprintln!("[approval resolved: {} ({})]", one_line(&string(data,"permission_id")), one_line(&string(data,"decision")));
+                                if let Some(next) = approvals.front() { approval_prompt(next); }
+                            }
+                        }
+                        "message.finalized" if data["role"] == "assistant" => {
+                            output.last_reply = full_message(rpc, sid, data).await?;
+                        }
+                        "run.finished" => {
+                            output.terminal = Some(if output.stopped || data["status"] == "cancelled" {130} else if output.denied {3} else if data["status"] == "succeeded" {0} else {1});
+                            if data["status"] != "succeeded" { eprintln!("Run {}: {}", one_line(&string(data,"status")), one_line(&string(data,"reason"))); }
+                            break;
+                        }
+                        "error" if data["terminal"] == true => return Err(Error::client("Terminal server error")),
+                        _ => {}
+                    }
+                } else if matches!(method.as_str(), "stream.snapshot" | "stream.delta") && params["session_id"] == sid {
+                    // Current server emits full snapshots; delta text_append is supported for compatible servers.
+                    if output.run.is_none() { continue; }
+                    if json_output { println!("{event}"); std::io::stdout().flush()?; }
+                } else if method == "server.warning" { eprintln!("Server warning received; inspect daemon logs."); }
+            }
+        }
+    }
+    if !json_output {
+        println!("{}", output.last_reply);
+    }
+    Ok(output.terminal.unwrap_or(1))
+}
+fn decision(line: &str) -> Option<&'static str> {
+    match line.trim().to_ascii_lowercase().as_str() {
+        "1" | "once" => Some("once"),
+        "2" | "always" => Some("always"),
+        "3" | "reject" | "deny" => Some("reject"),
+        _ => None,
+    }
+}
+fn approval_prompt(data: &Value) {
+    eprintln!(
+        "[approval: {} {}] once / always / reject [1/2/3]:",
+        one_line(&string(data, "action")),
+        one_line(&data["resources"].to_string())
+    );
+}
+async fn reply(rpc: &mut Rpc, data: &Value, decision: &str) -> Result<bool> {
+    let accepted = rpc
+        .mutate(
+            "permission.reply",
+            json!({"permission_id":data["permission_id"],"decision":decision}),
+        )
+        .await?;
+    Ok(accepted["decision"] == "reject")
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn parse(command: &str, args: &[&str]) -> Result<Options> {
+        Options::parse(
+            Some(command.into()),
+            args.iter().map(|s| (*s).into()).collect(),
+        )
+    }
+    #[test]
+    fn arguments() {
+        assert!(parse("run", &["hello", "--json"]).unwrap().json);
+        for (cmd, args) in [
+            ("run", vec![]),
+            ("chat", vec!["--cwd", "."]),
+            ("chat", vec!["--new", "--session", "x"]),
+            ("sessions", vec!["--json"]),
+            ("run", vec!["hi", "--url", "http://user:secret@localhost:1"]),
+        ] {
+            assert!(parse(cmd, &args).is_err());
+        }
+    }
+    #[test]
+    fn approvals_and_terminal_safety() {
+        assert_eq!(decision(" 2 "), Some("always"));
+        assert_eq!(decision("yes"), None);
+        assert_eq!(one_line("a\n\x1bb"), "a b");
+    }
+}
