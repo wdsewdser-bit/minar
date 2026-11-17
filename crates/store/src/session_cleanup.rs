@@ -19,7 +19,7 @@ pub struct DeleteSessionResult {
 /// Remove unreferenced external blob files after the delete transaction has committed.
 pub fn remove_blob_files(paths: &[PathBuf]) {
     for path in paths {
-        let _ = std::fs::remove_file(path);
+        if path.is_dir() { let _ = std::fs::remove_dir_all(path); } else { let _ = std::fs::remove_file(path); }
     }
 }
 
@@ -64,9 +64,11 @@ fn collect_pair_hashes(
     Ok(())
 }
 
-fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<bool, StoreError> {
+pub(crate) fn is_blob_referenced(tx: &Transaction<'_>, hash: &str) -> Result<bool, StoreError> {
     let referenced: bool = tx.query_row(
         "SELECT EXISTS(
+            SELECT 1 FROM attachment WHERE blob_hash = ?1
+            UNION ALL
             SELECT 1 FROM event_blob WHERE blob_hash = ?1
             UNION ALL
             SELECT 1 FROM artifact WHERE body_hash = ?1
@@ -179,6 +181,8 @@ pub fn delete_session_in_tx(
 
     // 1. Collect candidate blob hashes before deleting rows.
     let mut candidate_blobs = BTreeSet::new();
+    collect_hashes(tx,"SELECT blob_hash FROM attachment WHERE session_id=?1",session_id,&mut candidate_blobs)?;
+    let attachment_dir=root_dir.join("attachments").join(blake3::hash(session_id.as_bytes()).to_hex().as_str());
     collect_hashes(
         tx,
         "SELECT eb.blob_hash FROM event_blob eb
@@ -379,7 +383,7 @@ pub fn delete_session_in_tx(
 
     // 4. Garbage-collect blobs no longer referenced by any remaining record.
     let mut deleted_blobs = 0usize;
-    let mut blob_files_to_delete = Vec::new();
+    let mut blob_files_to_delete = vec![attachment_dir];
     for hash in candidate_blobs {
         if is_blob_referenced(tx, &hash)? {
             continue;

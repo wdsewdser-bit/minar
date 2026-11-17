@@ -1,3 +1,4 @@
+import {MessageAttachments} from "./AttachmentPicker.tsx";
 import { For, Show, createMemo } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
@@ -183,7 +184,7 @@ function MessageItem(props: {
       </Show>
       <Show
         when={!isUser() && m().role !== "tool"}
-        fallback={<Show when={isUser()}><div class="bubble"><span class="sr-only">你：</span><Markdown text={m().text} /></div></Show>}
+        fallback={<Show when={isUser()}><div class="bubble"><span class="sr-only">你：</span><Markdown text={m().text} /><MessageAttachments items={m().attachments} delivery={m().attachmentDelivery}/></div></Show>}
       >
         <div class="msg-meta">
           <span class="role">{roleLabel(m().role)}</span>

@@ -137,6 +137,7 @@ pub struct ToolGateway {
     active_batch: Option<ActiveBatch>,
     jobs: JobRegistry,
     daemons: DaemonManager,
+    attachment_session: Option<String>,
 }
 
 impl ToolGateway {
@@ -174,11 +175,13 @@ impl ToolGateway {
             active_batch: None,
             jobs,
             daemons,
+            attachment_session: None,
         }
     }
 
     /// 绑定已存在的 workspace/session 审计上下文 / Attach an existing store workspace/session context.
     pub fn attach_session(&mut self, workspace_id: WorkspaceId, session_id: SessionId) {
+        self.attachment_session=Some(session_id.to_string());
         self.journal
             .attach_session(workspace_id.clone(), session_id.clone());
         self.jobs.attach_session(session_id.clone(), None);
@@ -308,6 +311,7 @@ impl ToolGateway {
         opts: ReadOptions,
         cancel: Option<&crate::CancelToken>,
     ) -> Result<ReadResult, ToolsError> {
+        if let Some(result)=crate::attachment_reads::read_attachment(&self.store,self.attachment_session.as_deref(),path,opts.clone(),cancel) {return result;}
         read_file_with_cancel(&self.workspace_root, path, opts, cancel)
     }
 

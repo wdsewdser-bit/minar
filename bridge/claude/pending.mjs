@@ -1,6 +1,8 @@
 // 待决请求、工具网关与回合跟踪器 / Pending requests, tool-gate, and turn tracker.
 import crypto from 'node:crypto';
 
+import { userContent } from './user-content.mjs';
+
 export class AsyncInputQueue {
   constructor(initialPrompt = null, sessionId = '') {
     this.initialPrompt = initialPrompt;
@@ -22,7 +24,7 @@ export class AsyncInputQueue {
     }
     const msg = {
       type: 'user',
-      message: { role: 'user', content: String(text) },
+      message: { role: 'user', content: userContent(text) },
       parent_tool_use_id: null,
       session_id: sessionId || '',
     };

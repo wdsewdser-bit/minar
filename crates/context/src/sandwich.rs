@@ -13,7 +13,7 @@ use serde_json::Value;
 
 use crate::note_parser::strip_historical_thinking;
 use crate::skeletal_tower::{
-    build_skeletal_tower, effective_context_limit, fold_expired_images, SkeletalTowerInput,
+    build_skeletal_tower, effective_context_limit, SkeletalTowerInput,
     TowerBudget, DEFAULT_IMAGE_TTL_TURNS,
 };
 use crate::{estimate_message_tokens, estimate_tokens, normalize_message, normalize_newlines};
@@ -357,8 +357,8 @@ fn build_layer4(input: &SandwichInput) -> Vec<Message> {
     // 0. 跨平台换行符归一化 / Normalize newlines across all input messages.
     let normalized: Vec<Message> = input.window_messages.iter().map(normalize_message).collect();
 
-    // 1. 图片 TTL 折叠（跳过 is_pinned，清理失效 canonical_bytes_ref）/ Fold expired images.
-    let after_images = fold_expired_images(&normalized, input.image_ttl_turns);
+    // Never mutate cached active-window image prefixes. TTL belongs to tower/window transitions.
+    let after_images = normalized;
 
     // 2. 按 enable_rationale 与 can_strip_thinking_in_window 决定是否剥离历史 thinking
     // 2. Strip historical thinking only when enabled AND backend supports in-window stripping.

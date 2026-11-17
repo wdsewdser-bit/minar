@@ -239,6 +239,7 @@ impl AppConfig {
 
     /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
     pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
+        let image_store=dispatcher.commit(|store|Ok(store.clone())).ok();
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
         registry.configure_decision(self.decision_api.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
@@ -274,26 +275,26 @@ impl AppConfig {
                         let mut cfg = AnthropicConfig::default();
                         cfg.base_url = p.base_url.clone();
                         cfg.api_key = Some(api_key.clone());
-                        Some(Arc::new(AnthropicProvider::new(cfg)) as Arc<dyn RequestProvider>)
+                        Some(Arc::new(AnthropicProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     "responses" => {
                         let mut cfg = ResponsesConfig::default();
                         cfg.base_url = p.base_url.clone();
                         cfg.api_key = Some(api_key.clone());
-                        Some(Arc::new(ResponsesProvider::new(cfg)) as Arc<dyn RequestProvider>)
+                        Some(Arc::new(ResponsesProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     "chat_completions" => {
                         let mut cfg = ChatCompletionsConfig::openai();
                         cfg.base_url = p.base_url.clone();
                         cfg.api_key = Some(api_key.clone());
-                        Some(Arc::new(ChatCompletionsProvider::new(cfg)) as Arc<dyn RequestProvider>)
+                        Some(Arc::new(ChatCompletionsProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     "deepseek" => {
                         let mut cfg = ChatCompletionsConfig::openai();
                         cfg.dialect = ChatCompletionsDialect::DeepSeek;
                         cfg.base_url = p.base_url.clone();
                         cfg.api_key = Some(api_key.clone());
-                        Some(Arc::new(ChatCompletionsProvider::new(cfg)) as Arc<dyn RequestProvider>)
+                        Some(Arc::new(ChatCompletionsProvider::new(cfg).with_image_resolver(Arc::new(harness_server::image_resolver::StoreImageResolver(image_store.clone()?)))) as Arc<dyn RequestProvider>)
                     }
                     _ => None,
                 }

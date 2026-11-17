@@ -415,6 +415,8 @@ pub struct TurnRequest {
     /// Accepted ingress ID; keep run.started correlated with turn.send.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub input_id: Option<String>,
+    #[serde(default)]
+    pub user_content: Vec<Block>,
     /// 服务端已接受的用户消息 ID，定稿必须沿用 / Reuse the server-accepted user message ID at finalization.
     #[serde(default)]
     pub accepted_message_id: Option<MessageId>,
@@ -440,6 +442,7 @@ impl TurnRequest {
         Self {
             user_input: user_input.into(),
             input_id: None,
+            user_content: Vec::new(),
             accepted_message_id: None,
             override_selector: None,
             tier_advice: None,
@@ -1700,7 +1703,7 @@ where
     }
 
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
-        if queued.request.user_input.trim().is_empty() {
+        if queued.request.user_input.trim().is_empty() && !queued.request.user_content.iter().any(|b|matches!(b,Block::Image{..})) {
             // 空输入边界拒绝，同时清理任何孤立的临时借调 / Reject empty input & clear dangling temp overrides.
             let _ = self.tier_router.on_turn_finished();
             self.next_step_routing_mode = RoutingMode::InPlace;
@@ -1844,9 +1847,7 @@ where
 
         let user_msg = self.make_message_with_id(
             Role::User,
-            vec![Block::Text {
-                text: queued.request.user_input.clone(),
-            }],
+            queued.request.content_blocks(),
             Provenance::User {
                 device_id: DeviceId("local-device".to_string()),
             },

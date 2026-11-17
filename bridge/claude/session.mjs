@@ -1,6 +1,7 @@
 // Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 import { spawn } from 'node:child_process';
+import { validPrompt } from './user-content.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
@@ -645,8 +646,8 @@ export class ClaudeBridgeSession {
     }
 
     const prompt = params.prompt;
-    if (typeof prompt !== 'string' || prompt.length === 0) {
-      throw new BridgeError('INVALID_ARGUMENT', 'sendTurn requires a non-empty string prompt');
+    if (!validPrompt(prompt)) {
+      throw new BridgeError('INVALID_ARGUMENT', 'sendTurn requires non-empty text or image content blocks');
     }
 
     const useSafeAnchor = Boolean(params.use_safe_anchor);
@@ -741,7 +742,7 @@ export class ClaudeBridgeSession {
       mcpServers: params.mcp_servers ?? this.mcpServers,
       mcpConfigPath: params.mcp_config_path ?? this.mcpConfigPath,
       allowedTools: params.allowed_tools ?? this.allowedTools,
-      streamingInput: params.streaming_input ?? true,
+      streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
       env: params.env,
     });
 

@@ -384,7 +384,7 @@ impl Dispatcher {
                 if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
             }
             if kind == "input.enqueued" {
-                if let Some(hash)=event["data"]["content_ref"]["blake3"].as_str(){if let Some(bytes)=self.store.get_blob(hash)?{if let Ok(text)=String::from_utf8(bytes){event["data"]["text"]=json!(text.chars().take(4000).collect::<String>());event["data"]["content_deferred"]=json!(text.chars().count()>4000);}}}
+                if let Some(hash)=event["data"]["content_ref"]["blake3"].as_str(){if let Some(bytes)=self.store.get_blob(hash)?{let text=crate::attachments::decode_text(&bytes);event["data"]["text"]=json!(text.chars().take(4000).collect::<String>());event["data"]["content_deferred"]=json!(text.chars().count()>4000);}}
             }
             if kind == "message.finalized" {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
@@ -420,8 +420,8 @@ impl Dispatcher {
                                 }
                                 event["data"]["note_attribute_diagnostics"]=json!(attrs);
                             } else { event["data"]["text"] = json!(text); }
-                        } else if let Ok(text) = String::from_utf8(bytes) {
-                            event["data"]["text"] = json!(text);
+                        } else {
+                            event["data"]["text"] = json!(crate::attachments::decode_text(&bytes));
                         }
                     }
                 }

@@ -51,7 +51,7 @@ impl StoreConfig {
         }
     }
 
-    fn disk_budget(&self) -> DiskSpaceBudget {
+    pub(crate) fn disk_budget(&self) -> DiskSpaceBudget {
         DiskSpaceBudget {
             fail_closed_free_bytes: self.fail_closed_free_bytes,
             simulated_free_bytes: self.simulated_free_bytes,
@@ -480,7 +480,7 @@ impl Store {
         self.write_with_config(move |tx, cfg, _created| f(tx, &cfg.root_dir))
     }
 
-    fn write_with_config<F, T>(&self, f: F) -> Result<T, StoreError>
+    pub(crate) fn write_with_config<F, T>(&self, f: F) -> Result<T, StoreError>
     where
         F: FnOnce(&Transaction<'_>, &StoreConfig, &mut Vec<PathBuf>) -> Result<T, StoreError>
             + Send

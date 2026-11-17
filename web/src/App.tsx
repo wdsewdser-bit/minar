@@ -7,6 +7,8 @@ import { explainError, modelLabel, type ProviderStatus } from "./providerCore.ts
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { MessageList } from "./Messages.tsx";
+import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
+import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { thinkingLabel } from "./ModelChoice.tsx";
@@ -498,10 +500,14 @@ export function App() {
     setAuthSession(null);
   };
 
+  const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
+  const imageNotice=()=>{const t=currentTarget();return visionNotice(providers().find(p=>p.provider_id===t.provider_id)?.kind??"",t.model_id,state().availableModels.find(m=>m.provider_id===t.provider_id&&m.model_id===t.model_id)?.supports_vision);};
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
     const s = activeSession();
-    if (!composerText().trim()) return;
+    if (!composerText().trim()&&!attachmentDrafts.items().length) return;
+    if(!attachmentDrafts.ready()){setActionFeedback("请等待上传完成，或重试失败的附件");return;}
+    if(attachmentDrafts.items().some(a=>a.file.type.startsWith("image/"))&&imageNotice()&&!imageNotice()?.startsWith("图片未送达")){setActionFeedback(imageNotice()!);return;}
     if(!s){await createDefaultSession();return;}
     const sid = s.session_id;
     if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){openSettings("providers");return;}
@@ -514,11 +520,12 @@ export function App() {
           session_id: sid,
           expected_seq: s?.lastSeq ?? "0",
           text: composerText(),
+          attachments: attachmentDrafts.ids(),
           delivery: delivery(),
 
 
         },
-        () => setComposerText(""),
+        () => {setComposerText("");attachmentDrafts.clear();},
       ),
     );
     if(!sent.ok)setSendingSince(v=>{const n={...v};delete n[sid];return n;});
@@ -1181,6 +1188,10 @@ export function App() {
                 <div class="composer-dock col">
                   {approvals()}
                   <Composer
+                    attachments={<AttachmentPicker items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry} notice={imageNotice()}/>}
+                    hasAttachments={attachmentDrafts.items().length>0}
+                    attachmentsReady={attachmentDrafts.ready()}
+                    onFiles={attachmentDrafts.add}
                     text={composerText()}
                     onText={setComposerText}
                     onSubmit={handleSendTurn}

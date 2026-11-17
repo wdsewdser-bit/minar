@@ -502,7 +502,7 @@ pub struct TurnSendParams {
     pub content: Vec<Block>,
     pub delivery: InputDeliveryMode,
     #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub attachments: Option<Vec<Value>>,
+    pub attachments: Option<Vec<String>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tier_override: Option<Tier>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

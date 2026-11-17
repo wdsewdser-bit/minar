@@ -13,7 +13,7 @@ pub(super) struct Model {
     pub(super) scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
     failure: Mutex<Option<ProviderError>>,
     pub(super) pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
-    caps: Mutex<Option<RequestCapabilities>>,
+    pub(super) caps: Mutex<Option<RequestCapabilities>>,
 }
 impl RequestProvider for Model {
     fn capabilities(&self) -> RequestCapabilities {

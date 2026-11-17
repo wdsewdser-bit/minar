@@ -140,6 +140,10 @@ export function SessionControls(props: SessionControlsProps) {
 
 /** 输入框：Enter 发送（输入法组字中不发送），停止按钮常驻 / Composer with IME-safe Enter and a resident stop button. */
 export function Composer(props: {
+  attachments?: JSX.Element;
+  hasAttachments?: boolean;
+  attachmentsReady?: boolean;
+  onFiles?: (files: File[]) => void;
   text: string;
   onText: (v: string) => void;
   onSubmit: (e: Event) => void;
@@ -174,7 +178,8 @@ export function Composer(props: {
   const coarse = typeof matchMedia === "function" && matchMedia("(pointer: coarse)").matches;
   const stopTitle = () => (props.stopUnsupported ? "当前服务不支持停止" : props.running ? "停止当前回合" : "当前没有运行中的回合");
   return (
-    <form ref={form} class="composer" onSubmit={props.onSubmit}>
+    <form ref={form} class="composer" onSubmit={props.onSubmit} onDragOver={e=>{if(e.dataTransfer?.types.includes("Files"))e.preventDefault();}} onDrop={e=>{if(e.dataTransfer?.files.length){e.preventDefault();props.onFiles?.(Array.from(e.dataTransfer.files));}}}>
+      {props.attachments}
       <textarea
         ref={area}
         rows={1}
@@ -184,6 +189,7 @@ export function Composer(props: {
         onInput={(e) => { props.onText(e.currentTarget.value); grow(); }}
         onFocus={props.onFocus}
         onKeyDown={onKey}
+        onPaste={e=>{const files=Array.from(e.clipboardData?.files??[]);if(files.length){e.preventDefault();props.onFiles?.(files);}}}
       />
       <div class="composer-bar">
         <div class="controls">{props.controls}</div>
@@ -203,7 +209,7 @@ export function Composer(props: {
             <Icon name="stop" size={14} />
             <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
           </button>
-          <button type="submit" class="send-btn" aria-label="发送" title={props.sendUnsupported ? "当前服务不支持发送" : "发送"} disabled={props.sendUnsupported || !props.text.trim()}>
+          <button type="submit" class="send-btn" aria-label="发送" title={props.sendUnsupported ? "当前服务不支持发送" : "发送"} disabled={props.sendUnsupported || (!props.text.trim() && !props.hasAttachments) || props.attachmentsReady===false}>
             <Icon name="send" size={16} />
           </button>
         </div>

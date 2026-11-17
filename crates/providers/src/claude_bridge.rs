@@ -108,6 +108,7 @@ impl std::fmt::Debug for ClaudeMcpSessionEnv {
 /// 单回合执行选项 / Options for `ClaudeBridge::run_turn_with_options`.
 #[derive(Clone, Debug)]
 pub struct ClaudeTurnOptions {
+    pub image_content: Vec<Value>,
     pub thinking: ThinkingLevel,
     pub resume_session_at: Option<String>,
     /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
@@ -126,6 +127,7 @@ pub struct ClaudeTurnOptions {
 impl Default for ClaudeTurnOptions {
     fn default() -> Self {
         Self {
+            image_content: Vec::new(),
             thinking: ThinkingLevel::Medium,
             resume_session_at: None,
             restore_session_id: None,
@@ -2429,6 +2431,12 @@ impl ClaudeBridge {
                 "model": norm_model,
                 "streaming_input": options.streaming_input,
             });
+            if !options.image_content.is_empty() {
+                let mut content=vec![json!({"type":"text","text":effective_prompt})];
+                content.extend(options.image_content.clone());
+                turn_params["prompt"]=json!(content);
+                turn_params["streaming_input"]=json!(true);
+            }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }
