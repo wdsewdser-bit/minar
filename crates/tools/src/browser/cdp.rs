@@ -1,31 +1,60 @@
 //! Bounded CDP transport. One reader task handles unsolicited events even while idle.
-use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use super::{domain, valid_url, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
+use std::{
+    collections::{HashMap, HashSet, VecDeque},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
 use tokio::sync::{mpsc, oneshot};
-use super::{Result, domain, valid_url};
 
 #[derive(Default)]
 pub struct Events {
     pub epochs: HashMap<String, u64>,
+    pub attached: HashMap<String, (String, String, bool)>, // target -> (session, opener, ready)
     pub allowed: HashMap<String, HashSet<String>>,
     pub notices: VecDeque<Value>,
     pub console: HashMap<String, VecDeque<Value>>,
     pub network: HashMap<String, VecDeque<Value>>,
 }
 pub struct Cdp {
-    tx: mpsc::UnboundedSender<(String, Value, Option<String>, oneshot::Sender<Result<Value>>)>,
+    tx: mpsc::UnboundedSender<(
+        String,
+        Value,
+        Option<String>,
+        oneshot::Sender<Result<Value>>,
+    )>,
     task: tokio::task::JoinHandle<()>,
     pub events: Arc<Mutex<Events>>,
 }
-fn push(q: &mut VecDeque<Value>, v: Value) { if q.len() >= 100 { q.pop_front(); } q.push_back(v); }
+fn push(q: &mut VecDeque<Value>, v: Value) {
+    let encoded = v.to_string();
+    let v = if encoded.len() > 8192 {
+        json!({"truncated":true,"preview":encoded.chars().take(2048).collect::<String>()})
+    } else {
+        v
+    };
+    if q.len() >= 100 {
+        q.pop_front();
+    }
+    q.push_back(v);
+}
 impl Cdp {
     pub async fn connect(endpoint: &str) -> Result<Self> {
-        let (socket, _) = tokio_tungstenite::connect_async(endpoint).await.map_err(|e| e.to_string())?;
+        let (socket, _) = tokio_tungstenite::connect_async(endpoint)
+            .await
+            .map_err(|e| e.to_string())?;
         let (mut sink, mut stream) = socket.split();
-        let (tx, mut rx) = mpsc::unbounded_channel::<(String,Value,Option<String>,oneshot::Sender<Result<Value>>)>();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(
+            String,
+            Value,
+            Option<String>,
+            oneshot::Sender<Result<Value>>,
+        )>();
         let events = Arc::new(Mutex::new(Events::default()));
         let shared = events.clone();
+        let callback_tx = tx.clone();
         let task = tokio::spawn(async move {
             let mut id = 0u64;
             let mut pending = HashMap::<u64, oneshot::Sender<Result<Value>>>::new();
@@ -56,10 +85,43 @@ impl Cdp {
                         let sid = v["sessionId"].as_str().unwrap_or("").to_owned();
                         let method = v["method"].as_str().unwrap_or("");
                         let p = &v["params"];
+                        if method == "Target.attachedToTarget" && p["targetInfo"]["type"] == "page" {
+                            let target=p["targetInfo"]["targetId"].as_str().unwrap_or("").to_owned();
+                            let session=p["sessionId"].as_str().unwrap_or("").to_owned();
+                            let opener=p["targetInfo"]["openerId"].as_str().unwrap_or("").to_owned();
+                            {
+                                let mut e=shared.lock().unwrap();
+                                let inherited=e.attached.get(&opener).and_then(|(s,_,_)|e.allowed.get(s)).cloned().unwrap_or_default();
+                                e.allowed.insert(session.clone(),inherited);
+                                e.attached.insert(target.clone(),(session.clone(),opener,false));
+                            }
+                            let tx=callback_tx.clone();let state=shared.clone();
+                            tokio::spawn(async move {
+                                let init=async {
+                                    for (method,params) in [
+                                        ("Page.enable",json!({})), ("Runtime.enable",json!({})),
+                                        ("Accessibility.enable",json!({})),
+                                        ("Fetch.enable",json!({"patterns":[{"urlPattern":"*","requestStage":"Request"}]})),
+                                        ("Runtime.runIfWaitingForDebugger",json!({}))
+                                    ] {
+                                        let (reply,rx)=oneshot::channel();
+                                        tx.send((method.into(),params,Some(session.clone()),reply)).map_err(|_|"CDP closed")?;
+                                        rx.await.map_err(|_|"CDP closed")??;
+                                    }
+                                    Ok::<(),String>(())
+                                };
+                                let ready=tokio::time::timeout(Duration::from_secs(5),init).await.is_ok_and(|r|r.is_ok());
+                                if let Some(entry)=state.lock().unwrap().attached.get_mut(&target){entry.2=ready;}
+                            });
+                            continue;
+                        }
                         let mut automatic = None;
                         {
                             let mut e = shared.lock().expect("CDP events");
                             match method {
+                                "Target.detachedFromTarget" => {
+                                    if let Some(s)=p["sessionId"].as_str(){e.allowed.remove(s);e.epochs.remove(s);e.console.remove(s);e.network.remove(s);e.attached.retain(|_,(session,_,_)|session!=s);}
+                                }
                                 "Page.frameNavigated" if p["frame"].get("parentId").is_none() => { *e.epochs.entry(sid.clone()).or_default() += 1; }
                                 "Page.navigatedWithinDocument" => { *e.epochs.entry(sid.clone()).or_default() += 1; }
                                 "Page.javascriptDialogOpening" => {
@@ -85,15 +147,25 @@ impl Cdp {
                     }
                 }
             }
-            for (_, reply) in pending { let _ = reply.send(Err("CDP connection closed".into())); }
+            for (_, reply) in pending {
+                let _ = reply.send(Err("CDP connection closed".into()));
+            }
         });
         Ok(Self { tx, task, events })
     }
     pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
         let (tx, rx) = oneshot::channel();
-        self.tx.send((method.into(),params,session.map(str::to_owned),tx)).map_err(|_| "CDP worker closed".to_owned())?;
+        self.tx
+            .send((method.into(), params, session.map(str::to_owned), tx))
+            .map_err(|_| "CDP worker closed".to_owned())?;
         tokio::time::timeout(Duration::from_secs(7),rx).await.map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?.map_err(|_| "CDP connection closed".to_owned())?
     }
-    pub fn epoch(&self, sid: &str) -> u64 { *self.events.lock().unwrap().epochs.get(sid).unwrap_or(&0) }
+    pub fn epoch(&self, sid: &str) -> u64 {
+        *self.events.lock().unwrap().epochs.get(sid).unwrap_or(&0)
+    }
 }
-impl Drop for Cdp { fn drop(&mut self) { self.task.abort(); } }
+impl Drop for Cdp {
+    fn drop(&mut self) {
+        self.task.abort();
+    }
+}
