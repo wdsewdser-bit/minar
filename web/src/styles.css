@@ -718,7 +718,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .dialog { padding: var(--s4); }
   .dialog-actions .btn-primary, .dialog-actions .btn-secondary, .dialog-actions .btn-danger { min-height: 44px; }
   .approval-actions button { min-height: 44px; flex: 1; }
-  .approvals { max-height: 36vh; }
+  .approvals { max-height: 180px; } /* 手机上最多露出一张完整审批卡，其余在审批区内滚动，保证消息区仍过半屏 */
   .approval { padding: var(--s2) 10px; }
   .approval-what { margin: 2px 0; }
   .approval-preview { max-height: 64px; margin: 4px 0; padding: 6px 10px; }
