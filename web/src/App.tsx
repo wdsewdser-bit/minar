@@ -1,17 +1,18 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
-import {formatCountdown,formatQuotaPool} from "./usageCore.ts";
-import { Devices } from "./Devices.tsx";
-import { Settings } from "./Settings.tsx";
+import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
-import { Providers } from "./Providers.tsx";
-import { ModelChoice } from "./ModelChoice.tsx";
-import { Thinking } from "./Thinking.tsx";
-import { Markdown } from "./Markdown.tsx";
-import { ToolActivity } from "./ToolActivity.tsx";
-import { toolEventsForMessage } from "./toolTimeline.ts";
 import { followTimeline } from "./followScroll.ts";
 import {buildWarning,webCommit} from "./buildVersion.ts";
-import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
+import { explainError, modelLabel, type ProviderStatus } from "./providerCore.ts";
+import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
+import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
+import { MessageList } from "./Messages.tsx";
+import { ApprovalCards, Composer, SessionControls, policyLabel } from "./Composer.tsx";
+import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
+import { thinkingLabel } from "./ModelChoice.tsx";
+import { applyTheme, themePref, zhOnly } from "./prefs.ts";
+import type { SessionFilter } from "./uiCore.ts";
+import { Dialog, Icon, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
@@ -62,14 +63,20 @@ import type {
 export function App() {
   const { state, dispatch } = createAppStore();
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
-  const [view, setView] = createSignal<"chat" | "settings" | "devices" | "providers">("chat");
+  const [view, setView] = createSignal<"chat" | "settings">("chat");
+  const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
+  const [settingsDirty, setSettingsDirty] = createSignal(false);
+  /** 进入设置的某个分区 / Open a settings section. */
+  const openSettings = (section: SettingsSection = settingsSection()) => { setSettingsSection(section); setView("settings"); setSheet(null); };
+  /** 离开设置前确认未保存改动 / Confirm before leaving settings with unsaved drafts. */
+  const leaveSettings = () => { if (settingsDirty() && !window.confirm("设置里有未保存的改动，离开会丢弃这些草稿。确定离开？")) return false; setSettingsDirty(false); setView("chat"); return true; };
   const [authSession, setAuthSession] = createSignal<AuthSessionInfo | null>(null);
   const [pairCode, setPairCode] = createSignal("");
   const [pairError, setPairError] = createSignal("");
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration=new AuthGeneration();
   const [buildMismatch,setBuildMismatch]=createSignal("");
-  onMount(()=>{void fetch("/healthz",{cache:"no-store"}).then(r=>r.json()).then(info=>setBuildMismatch(buildWarning(webCommit,info.backend_commit))).catch(()=>setBuildMismatch("构建版本检查失败 / Build version check failed"));});
+  onMount(()=>{void fetch("/healthz",{cache:"no-store"}).then(r=>r.json()).then(info=>setBuildMismatch(buildWarning(webCommit,info.backend_commit))).catch(()=>setBuildMismatch("构建版本检查失败，无法确认前后端是同一版本"));});
   const [actionFeedback,setActionFeedback]=createSignal("");
   let timelineContainer:HTMLDivElement|undefined;
   const attachTimeline=(content:HTMLDivElement)=>{onMount(()=>{if(timelineContainer){const cleanup=followTimeline(timelineContainer,content);onCleanup(cleanup);}});};
@@ -81,10 +88,18 @@ export function App() {
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
   const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
-  const [targetCheckpointId, setTargetCheckpointId] = createSignal("");
-  const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
-  const [showPinMobile, setShowPinMobile] = createSignal(false);
-  const [tower, setTower] = createSignal<{ sessionId: string; revision: string; text: string } | null>(null);
+  /** 手机底部弹层 / Mobile bottom sheets. */
+  const [sheet, setSheet] = createSignal<null | "sessions" | "controls" | "ledger" | "quota">(null);
+  const [ledgerOpen, setLedgerOpen] = createSignal(false);
+  const [sessionFilter, setSessionFilter] = createSignal<SessionFilter>("active");
+  const [revertTarget, setRevertTarget] = createSignal<{ messageId: string; turn: number; text: string } | null>(null);
+  const [revertMode, setRevertMode] = createSignal<RevertMode>("context_only");
+  const [reverting, setReverting] = createSignal(false);
+  const [renameTarget, setRenameTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
+  const [renameText, setRenameText] = createSignal("");
+  const [renaming, setRenaming] = createSignal(false);
+  const [tower, setTower] = createSignal<TowerSnapshot | null>(null);
+  const [towerBusy, setTowerBusy] = createSignal(false);
   const [submittingPermissions, setSubmittingPermissions] = createSignal<Record<string, boolean>>({});
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [providers,setProviders]=createSignal<ProviderStatus[]>([]);
@@ -95,7 +110,6 @@ export function App() {
   const [createWsSelected, setCreateWsSelected] = createSignal("default");
   const [createWsCustom, setCreateWsCustom] = createSignal("");
   const [createError, setCreateError] = createSignal("");
-  const [sessionTab, setSessionTab] = createSignal<"active" | "archived">("active");
   const [archivingId, setArchivingId] = createSignal<string | null>(null);
   const [deleteTarget, setDeleteTarget] = createSignal<{ session_id: string; title: string; lastSeq: string } | null>(null);
   const [deletingSession, setDeletingSession] = createSignal(false);
@@ -145,7 +159,7 @@ export function App() {
           break;
         case "event": {
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
-          if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在收尾|finalizing/.test(prev)?"已停止 / Stopped":prev);
+          if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在收尾|finalizing/.test(prev)?"已停止":prev);
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
@@ -182,7 +196,7 @@ export function App() {
             dispatch({
               type: "notice.push",
               message:
-                "设备已被撤销或已过期，请重新配对 / Device revoked or expired, please pair again",
+                "设备已被撤销或已过期，请重新配对",
             });
             break;
           }
@@ -321,7 +335,7 @@ export function App() {
     } catch (err) {
       dispatch({
         type: "notice.push",
-        message: `连接失败 / Connect failed: ${err instanceof Error ? err.message : String(err)}`,
+        message: `连接失败：${err instanceof Error ? err.message : String(err)}`,
       });
     }
   }
@@ -351,7 +365,7 @@ export function App() {
       let session = await fetchAuthSession();
       if (!session && !isLanEntry(window.location.hostname)) {
         const response = await fetch("/auth/local/browser", {method:"POST", credentials:"same-origin"});
-        if (!response.ok) throw new Error("本机登录失败 / Local login failed");
+        if (!response.ok) throw new Error("本机登录失败");
         session = await fetchAuthSession();
       }
       if(!authGeneration.isCurrent(version))return !!authSession();
@@ -360,7 +374,7 @@ export function App() {
       return !!session;
     };
     const fragments = watchLoginFragments(window, pairWith, async () => {
-      setPairError("链接已失效 / Link expired or already used");
+      setPairError("链接已失效：配对链接已过期或已被使用");
       return restoreCookie();
     });
     const refreshAuth = async () => {
@@ -369,7 +383,7 @@ export function App() {
         let session = await fetchAuthSession();
       if (!session && !isLanEntry(window.location.hostname)) {
         const response = await fetch("/auth/local/browser", {method:"POST", credentials:"same-origin"});
-        if (!response.ok) throw new Error("本机登录失败 / Local login failed");
+        if (!response.ok) throw new Error("本机登录失败");
         session = await fetchAuthSession();
       }
         if(!authGeneration.isCurrent(version))return;
@@ -391,14 +405,6 @@ export function App() {
     } catch { /* 尚未认证或离线 / Not authenticated yet or offline. */ }
   });
 
-  let revertSignature = "";
-  createEffect(() => {
-    const s = activeSession();
-    const users = s?.messages.filter(m=>m.role==="user") ?? [];
-    const signature=(s?.session_id??"")+":"+users.map(m=>m.message_id).join(",");
-    if(signature!==revertSignature){revertSignature=signature;setTargetCheckpointId(users.at(-1)?.message_id??"");}
-  });
-
   const activeSession = createMemo(() => {
     const sid = state().activeSessionId;
     return sid ? state().sessions[sid] ?? null : null;
@@ -407,9 +413,6 @@ export function App() {
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
   const activeSessions = createMemo(() => partitionedSessions().active);
   const archivedSessions = createMemo(() => partitionedSessions().archived);
-  const sessionList = createMemo(() =>
-    sessionTab() === "archived" ? archivedSessions() : activeSessions(),
-  );
 
   /** 只有管理权限的设备才看得到配对页 / Only devices with manage may open the pairing page. */
   const canManage = createMemo(() => {
@@ -437,16 +440,16 @@ export function App() {
   const pairWith = async (raw: string, local = false): Promise<boolean> => {
     if(pairBusy())return false;
     const version=authGeneration.begin();
-    setPairBusy(true);setActionFeedback("正在配对并连接 / Pairing and connecting…");
+    setPairBusy(true);setActionFeedback("正在配对并连接…");
     setPairError("");
     const normalized = normalizePairCode(raw);
     const codeOrKey = normalized ?? raw.trim();
-    if (!codeOrKey) {setPairError("请输入配对码 / Enter a pairing code");setPairBusy(false);return false;}
+    if (!codeOrKey) {setPairError("请输入配对码");setPairBusy(false);return false;}
     try {
       const label = isLanEntry(window.location.hostname) ? "phone" : "web-client";
       await pairConsume(codeOrKey, label, "", local);
       client.disconnect();
-      if (local) setView("devices");
+      if (local) openSettings("devices");
       setPairCode("");
       if (window.location.hash.startsWith("#p=")) {
         window.history.replaceState(null, "", window.location.pathname);
@@ -456,12 +459,12 @@ export function App() {
       authGeneration.begin(); // 登录提交也推进代际，淘汰配对期间的旧探测 / Committing login invalidates probes started during pairing.
       setAuthSession(session);
       await connectAndBootstrap();
-      if(!client.isConnected)throw new Error("已配对，但连接未就绪，请检查连接提示后重试 / Paired, but connection is not ready");
-      setActionFeedback("配对成功，已连接 / Paired and connected");
+      if(!client.isConnected)throw new Error("已配对，但连接未就绪，请检查连接提示后重试");
+      setActionFeedback("配对成功，已连接");
       return true;
     } catch (err) {
       setPairError(err instanceof Error ? err.message : String(err));
-      setActionFeedback("配对失败，请查看上方原因后重试 / Pairing failed; review the reason and retry");
+      setActionFeedback("配对失败，请查看原因后重试");
       return false;
     } finally { setPairBusy(false); }
   };
@@ -501,7 +504,7 @@ export function App() {
     if (!composerText().trim()) return;
     if(!s){await createDefaultSession();return;}
     const sid = s.session_id;
-    if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){setView("providers");return;}
+    if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){openSettings("providers");return;}
     setActionFeedback("");
     setSendingSince(v=>({...v,[sid]:Date.now()}));
     const sent=await safeRpc(() =>
@@ -522,10 +525,10 @@ export function App() {
   };
 
   const handleStopRun = async () => {
-    const s=activeSession();if(!s?.activeRunId){setActionFeedback("回合已结束，当前没有可停止的任务 / Run already finished");return;}
-    if(stopping())return;setStopping(true);setActionFeedback("正在停止 / Stopping…");
+    const s=activeSession();if(!s?.activeRunId){setActionFeedback("回合已结束，当前没有可停止的任务");return;}
+    if(stopping())return;setStopping(true);setActionFeedback("正在停止…");
     try{const res=await safeRpc(()=>client.mutate<{status:string}>("turn.interrupt",{session_id:s.session_id,run_id:s.activeRunId,reason:"user_stop"}));
-    if(res.ok)setActionFeedback(res.value.status==="already_terminal"?"回合已在停止请求到达前结束 / Run finished before the stop request arrived":"已发送停止请求，正在收尾 / Stop requested; finalizing");}finally{setStopping(false);}
+    if(res.ok)setActionFeedback(res.value.status==="already_terminal"?"回合已在停止请求到达前结束":"已发送停止请求，正在收尾");}finally{setStopping(false);}
   };
 
   const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
@@ -572,14 +575,21 @@ export function App() {
   });
 
   const canRestoreFiles=()=> (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
-  const handleRevert = async (mode: RevertMode) => {
+  /**
+   * 回退到某条用户消息之前；对话框本身就是二次确认 / Revert to before a user message; the dialog is the confirmation.
+   * 权限仍由服务端校验，界面只做提前说明 / The server still enforces permissions.
+   */
+  const handleRevert = async (mode: RevertMode, messageId: string) => {
     const s=activeSession();if(!s)return;
     if(mode!=="context_only"&&!canRestoreFiles()){dispatch({type:"notice.push",message:"FILE_REVERT_EXEC_REQUIRED"});return;}
-    if(!targetCheckpointId()){setActionFeedback("没有可回退的内容");return;}
-    await confirmedRevert(mode,"撤销所选轮及之后的回合 / Before selected turn",message=>window.confirm(message),async()=>{
-      const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:targetCheckpointId()||undefined,mode}));
-      if(res.ok)setActionFeedback("回退已完成 / Revert completed: "+mode+" · "+targetCheckpointId());
-    });
+    if(!messageId){setActionFeedback("没有可回退的内容");return;}
+    setReverting(true);
+    try {
+      await confirmedRevert(mode,"所选轮之前",()=>true,async()=>{
+        const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:messageId,mode}));
+        if(res.ok){setActionFeedback("回退已完成："+({context_only:"仅上下文",files_only:"仅文件",both:"上下文和文件"}[mode]));setRevertTarget(null);}
+      });
+    } finally { setReverting(false); }
   };
 
   const handleTogglePin = async (
@@ -620,10 +630,10 @@ export function App() {
       );
       if (res.ok && res.value?.session_id) {
         const sid = res.value.session_id;
-        setSessionTab("active");
+        setSessionFilter("active");
         dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         setView("chat");
-        setShowSessionsMobile(false);
+        setSheet(null);
         await safeRpc(() => client.addSessions([sid]));
         dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         await refreshSessionDirectory();
@@ -675,10 +685,10 @@ export function App() {
         const sid = created.session_id;
         const createdTitle = String(built.params.title ?? "");
         setCreateModalOpen(false);
-        setSessionTab("active");
+        setSessionFilter("active");
         dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
         setView("chat");
-        setShowSessionsMobile(false);
+        setSheet(null);
         await safeRpc(() => client.addSessions([sid]));
         dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
         await refreshSessionDirectory();
@@ -713,7 +723,7 @@ export function App() {
           if (!client.isSessionTracked(sess.session_id)) {
             await safeRpc(() => client.addSessions([sess.session_id]));
           }
-          setSessionTab("active");
+          setSessionFilter("active");
           dispatch({ type: "session.select", sessionId: sess.session_id });
         } else if (state().activeSessionId === sess.session_id) {
           const nextActive = activeSessions().find((s) => s.session_id !== sess.session_id);
@@ -721,7 +731,7 @@ export function App() {
             dispatch({ type: "session.select", sessionId: nextActive.session_id });
           }
         }
-        setActionFeedback(archive ? "会话已归档" : "会话已取消归档");
+        setActionFeedback(archive ? "会话已归档，可在“已归档”筛选里找到" : "会话已取消归档");
       }
     } finally {
       setArchivingId(null);
@@ -780,7 +790,7 @@ export function App() {
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
     try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
-    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话模型设置已保存 / Session model selection saved");}}finally{setUpdatingSession(false);}
+    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
   };
   const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 
@@ -791,739 +801,565 @@ export function App() {
       method,
     );
 
-  return (
-    <div class="app-shell">
-      {/* Top Bar: Quota Pools + Cache Countdown + Connection + Settings */}
-      <header class="topbar">
-        <div class="topbar-brand">
-          <strong>Harness</strong>
-          <span class={`status-dot status-${state().connection.status}`}>
-            {state().connection.status}
-          </span>
-          <Show when={state().connection.device}>
-            {(dev) => <span class="muted hide-mobile">dev:{dev().id.slice(0, 8)}</span>}
-          </Show>
-        </div>
+  const pendingPermissions = () => activeSession()?.pendingPermissions ?? [];
+  const running = () => !!activeSession()?.activeRunId;
+  const showLogin = () => isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected";
+  const pinUnsupported = () => isUnsupported("pin.toggle");
+  const shortModel = (id: string) => modelLabel(id).replace(/\s\(.*\)$/, "");
 
-        <div class="quota-strip" aria-label="Quota Pools & Cache TTL">
-          <For each={quotaOrder}>
-            {(bucketId) => {
-              const qb = () => state().quotaBuckets[bucketId];
-              return (
-                <div class="quota-chip">
-                  <span class="quota-label">{qb()?.label ?? bucketId}</span>
-                  <strong class="quota-val">{qb() ? formatQuotaPool(qb()!) : "暂不可用：尚未取得额度数据"}</strong>
-                </div>
-              );
-            }}
-          </For>
-          <div class="quota-chip cache-chip">
-            <span class="quota-label">Cache TTL</span>
-            <strong class="quota-val">{formatCountdown(remainingCacheMs())}</strong>
+  onMount(() => {
+    applyTheme();
+    const media = typeof matchMedia === "function" ? matchMedia("(prefers-color-scheme: light)") : null;
+    const onScheme = () => { if (themePref() === "system") applyTheme("system"); };
+    media?.addEventListener("change", onScheme);
+    const beforeUnload = (e: BeforeUnloadEvent) => { if (settingsDirty()) { e.preventDefault(); e.returnValue = ""; } };
+    window.addEventListener("beforeunload", beforeUnload);
+    onCleanup(() => { media?.removeEventListener("change", onScheme); window.removeEventListener("beforeunload", beforeUnload); });
+  });
+
+  // 新的审批出现时收起弹层，保证审批卡立即可见 / Close sheets when a new approval arrives so it is visible at once.
+  let lastPending = 0;
+  createEffect(() => {
+    const n = pendingPermissions().length;
+    if (n > lastPending) setSheet((s) => (s === "controls" || s === "sessions" || s === "ledger" || s === "quota" ? null : s));
+    lastPending = n;
+  });
+
+  const selectSession = async (sess: SessionView) => {
+    if (!client.isSessionTracked(sess.session_id)) {
+      await safeRpc(() => client.addSessions([sess.session_id]));
+    }
+    if (state().activeSessionId !== sess.session_id) setActionFeedback("");
+    dispatch({ type: "session.select", sessionId: sess.session_id });
+    setSheet(null);
+  };
+
+  const refreshTower = async () => {
+    const s = activeSession();
+    if (!s || towerBusy()) return;
+    setTowerBusy(true);
+    try {
+      await safeRpc(async () => {
+        const sessionId = s.session_id;
+        const result = await client.call<{ tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
+        setTower({ sessionId, revision: result.view_revision, raw: result.tower_summary, text: JSON.stringify(result.tower_summary, null, 2) });
+      });
+    } finally {
+      setTowerBusy(false);
+    }
+  };
+  // 打开账本时若还没有当前会话的快照，自动读一次（只读）/ Fetch a read-only tower snapshot when the ledger opens.
+  createEffect(() => {
+    const open = ledgerOpen() || sheet() === "ledger";
+    const s = activeSession();
+    if (open && s && tower()?.sessionId !== s.session_id && ready()) void refreshTower();
+  });
+
+  const requestRename = (sess: SessionView) => {
+    setRenameTarget({ session_id: sess.session_id, title: sess.title, lastSeq: sess.lastSeq });
+    setRenameText(sess.title);
+  };
+  const confirmRename = async (e: Event) => {
+    e.preventDefault();
+    const target = renameTarget();
+    const title = renameText().trim();
+    if (!target || renaming()) return;
+    if (!title) return;
+    if (title === target.title) { setRenameTarget(null); return; }
+    setRenaming(true);
+    try {
+      const res = await safeRpc(() => client.mutate<{ seq?: string }>("session.update", {
+        session_id: target.session_id,
+        expected_seq: sessionRevisions.next(target.session_id, target.lastSeq),
+        patch: { title },
+      }));
+      if (res.ok) {
+        if (res.value?.seq) sessionRevisions.acknowledge(target.session_id, res.value.seq);
+        setRenameTarget(null);
+        setActionFeedback("会话已重命名");
+        void refreshSessionDirectory();
+      }
+    } finally {
+      setRenaming(false);
+    }
+  };
+
+  const waiting = createMemo(() => {
+    const since = waitingSince();
+    if (!since) return null;
+    const phase = liveBlockList().length > 0 ? null : runPhaseLabel(activeSession()?.events ?? [], activeSession()?.activeRunId ?? null);
+    return { seconds: Math.max(0, Math.floor((nowMs() - since) / 1000)), phase };
+  });
+
+  const statusLine = () => {
+    if (actionFeedback()) return zhOnly(actionFeedback());
+    const parts = [running() ? "回合运行中" : "没有运行中的回合", pendingPermissions().length > 0 ? `${pendingPermissions().length} 个待审批权限` : "无待审批权限"];
+    return parts.join(" · ");
+  };
+
+  const mobileSummary = () => {
+    const s = activeSession();
+    if (!s) return "未选择会话";
+    const t = currentTarget();
+    const tier = autoConfig()?.auto_tier && autoConfig()?.auto_tier_mode === "tier" && selection().tier_auto ? "自动" : s.baseline_tier;
+    return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考${selection().effort_auto && autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
+  };
+
+  const titleDetails = (): Array<[string, any]> => {
+    const s = activeSession();
+    if (!s) return [];
+    const t = currentTarget();
+    return [
+      ["工作区", <span class="mono">{s.workspacePath ?? s.workspaceId ?? "default"}</span>],
+      ["会话 ID", <span class="mono">{s.session_id}</span>],
+      ["基准档位", s.baseline_tier],
+      ["当前档位", s.active_tier],
+      ["生效模型", <span class="mono">{t.provider_id || "—"} / {t.model_id || "—"}</span>],
+      ["思考", thinkingLabel(t.default_thinking)],
+      ["权限", policyLabel(s.policyId)],
+      ["状态", running() ? "运行中" : "空闲"],
+    ];
+  };
+
+  const controlsProps = () => ({
+    hasSession: !!activeSession(),
+    tiers: state().tiers,
+    tierReady: (t: string) => tierReady(t as Tier),
+    baselineTier: activeSession()?.baseline_tier,
+    autoConfig: autoConfig(),
+    selection: selection(),
+    target: currentTarget(),
+    providers: providers(),
+    updating: updatingSession(),
+    running: running(),
+    policyId: activeSession()?.policyId,
+    delivery: delivery(),
+    onTier: (v: string) => void (v === "auto" ? changeSession({ auto_tier_selection: { ...selection(), tier_auto: true } }) : changeSession({ baseline_tier: v })),
+    onModel: (t: TierBindingTarget) => void changeSession({ explicit_model: t.provider_id + "/" + t.model_id, thinking: t.default_thinking }, t),
+    onAutoThinking: () => void changeSession({ auto_tier_selection: { ...selection(), effort_auto: true } }),
+    onBaseline: (v: string) => { const s = selection(); void changeSession({ auto_tier_selection: { ...s, ...(autoConfig()?.auto_tier_mode === "tier" ? { baseline_tier: v } : { baseline_effort: v }) } }); },
+    onPolicy: (v: string) => void changeSession({ policy_id: v }),
+    onDelivery: setDelivery,
+    onRecheck: async (id: string) => { await safeRpc(() => client.call("provider.check", { provider_id: id })); await safeRpc(refreshProviders); },
+    onConfigure: () => openSettings("providers"),
+  });
+
+  const quotaProps = () => ({
+    order: quotaOrder,
+    buckets: state().quotaBuckets,
+    cacheMs: remainingCacheMs(),
+    connection: state().connection.status,
+    deviceId: state().connection.device?.id,
+  });
+
+  const sessionPanel = () => (
+    <SessionPanel
+      parts={partitionedSessions()}
+      activeSessionId={state().activeSessionId}
+      nowMs={nowMs()}
+      creating={creating()}
+      createUnsupported={isUnsupported("session.create")}
+      canManage={canManage()}
+      archivingId={archivingId()}
+      deleting={deletingSession()}
+      filter={sessionFilter()}
+      onFilter={setSessionFilter}
+      onCreate={openCreateModal}
+      onSelect={(s) => void selectSession(s)}
+      onArchive={(s, archive) => void handleArchiveToggle(s, archive)}
+      onRename={requestRename}
+      onDelete={requestDeleteSession}
+    />
+  );
+
+  const globalActions = () => (
+    <GlobalActions
+      canManage={canManage()}
+      hasAuth={!!authSession()}
+      ready={ready()}
+      onSettings={() => openSettings(settingsSection() === "providers" || settingsSection() === "devices" ? "features" : settingsSection())}
+      onProviders={() => openSettings("providers")}
+      onPairing={() => openSettings("devices")}
+      onLogout={() => void handleLogout()}
+    />
+  );
+
+  const stopButton = (extraClass = "") => (
+    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={stopping() || !running() || isUnsupported("turn.interrupt")} title={isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合" : "当前没有运行中的回合"} onClick={handleStopRun}>
+      <Icon name="stop" size={14} /><span class="stop-text">{stopping() ? "正在停止…" : isUnsupported("turn.interrupt") ? "停止不可用" : "停止"}</span>
+    </button>
+  );
+
+  const approvals = () => (
+    <ApprovalCards items={pendingPermissions()} submitting={submittingPermissions()} unsupported={isUnsupported("permission.reply")} onReply={(id, d) => void handlePermissionReply(id, d)} />
+  );
+
+  const banners = () => (
+    <div class="banners">
+      <Show when={buildMismatch()}><div class="banner warn" role="alert"><Icon name="alert" size={15} /><span>{zhOnly(buildMismatch())}</span></div></Show>
+      <Show when={authSession() && state().connection.status !== "connected"}>
+        <div class="banner info" role="status"><span class="spinner" aria-hidden="true" />
+          <span>{state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连，恢复后按 seq 续传"}</span>
+        </div>
+      </Show>
+      <Show when={!authSession() && !showLogin()}><div class="banner info" role="status"><Icon name="info" size={15} /><span>尚未登录：先配对；已配对请等待重新连接</span></div></Show>
+      <Show when={view() !== "chat" && actionFeedback() && !showLogin()}><div class="banner info" role="status"><Icon name="info" size={15} /><span>{zhOnly(actionFeedback())}</span><button type="button" class="icon-btn" aria-label="关闭" onClick={() => setActionFeedback("")}><Icon name="close" size={14} /></button></div></Show>
+      <Show when={pairError() && !showLogin()}><div role="alert" class="banner warn"><Icon name="alert" size={15} /><span>{zhOnly(pairError())}</span><button type="button" class="icon-btn" aria-label="关闭" onClick={() => setPairError("")}><Icon name="close" size={14} /></button></div></Show>
+      <For each={state().notices}>
+        {(msg, idx) => (
+          <div class="banner" role="alert">
+            <Icon name="info" size={15} />
+            <div class="banner-text">{zhOnly(explainError(msg))}<details class="raw"><summary>原始信息</summary><pre>{msg}</pre></details></div>
+            <button type="button" class="icon-btn" aria-label="关闭此提示" onClick={() => dispatch({ type: "notice.clear", index: idx() })}><Icon name="close" size={14} /></button>
           </div>
-        </div>
+        )}
+      </For>
+    </div>
+  );
 
-        <div class="topbar-actions">
-          <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""}>
-          <button
-            type="button"
-            class="btn-secondary btn-sm show-mobile"
-            onClick={() => setShowSessionsMobile((v) => !v)}
-          >
-            会话 / Sessions
-          </button>
-          <button
-            type="button"
-            class="btn-secondary btn-sm show-mobile"
-            onClick={() => setShowPinMobile((v) => !v)}
-          >
-            📌 Pin
-          </button>
-          <Show when={canManage()}>
+  const ledgerCount = () => (activeSession()?.pinnedItems.length ?? 0) + (activeSession()?.ledgerNotes.length ?? 0);
+  const ledgerPanel = () => (
+    <LedgerPanel
+      session={activeSession()}
+      tower={tower()}
+      towerBusy={towerBusy()}
+      pinUnsupported={pinUnsupported()}
+      onRefreshTower={() => void refreshTower()}
+      onTogglePin={(kind, id, pinned) => void handleTogglePin(kind, id, pinned)}
+    />
+  );
+
+  const topTitle = () => (view() === "settings" ? "设置" : activeSession() ? activeSession()!.title || "未命名会话" : "Harness");
+
+  return (
+    <Show
+      when={!showLogin()}
+      fallback={
+        <div class="login-page">
+          {banners()}
+          <form class="login-card" onSubmit={handlePair}>
+            <div class="brand"><span class="logo" aria-hidden="true">H</span>Harness</div>
+            <h1>电脑登录 / 手机配对</h1>
+            <p class="muted">手机请扫电脑“手机配对”页上的二维码，配对一次即可；也可以在这里输入配对码。</p>
+            <Show when={pairError()}><p role="alert" class="pair-error">{zhOnly(pairError())}</p></Show>
+            <input
+              type="text"
+              inputmode="text"
+              autocapitalize="characters"
+              autocomplete="one-time-code"
+              spellcheck={false}
+              aria-label="配对码"
+              placeholder={isLanEntry(window.location.hostname) ? "手机配对码 XXXX-XXXX" : "电脑主密钥或配对码"}
+              value={pairCode()}
+              onInput={(e) => setPairCode(e.currentTarget.value)}
+            />
+            <button type="submit" class="btn-primary" disabled={pairBusy()}>{pairBusy() ? "正在配对…" : "配对并连接"}</button>
+            <Show when={actionFeedback()}><p role="status" class="muted">{zhOnly(actionFeedback())}</p></Show>
+          </form>
+        </div>
+      }
+    >
+      <div class={`app view-${view()}${ledgerOpen() && view() === "chat" ? " ledger-open" : ""}`}>
+        <fieldset class="auth-controls" disabled={!ready()} data-region="sidebar" title={!ready() ? "先配对或等待重新连接" : ""}>
+          <aside class="sidebar" aria-label="会话侧栏">
+            <div class="brand">
+              <span class="logo" aria-hidden="true">H</span>
+              <span>Harness</span>
+              <span class={`status-dot status-${state().connection.status}`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} title={`连接：${connectionLabel(state().connection.status)}`} />
+            </div>
+            <Show
+              when={view() === "chat"}
+              fallback={<button type="button" class="nav-item back-link" onClick={leaveSettings}><Icon name="back" /><span>返回对话</span></button>}
+            >
+              {sessionPanel()}
+            </Show>
+            {globalActions()}
+          </aside>
+        </fieldset>
+
+        <fieldset class="auth-controls" disabled={!ready()} data-region="main" title={!ready() ? "先配对或等待重新连接" : ""}>
+          <header class="topbar">
             <button
               type="button"
-              class="btn-primary" title="手机扫码配对入口 / Phone pairing QR"
-              onClick={() => setView((v) => (v === "devices" ? "chat" : "devices"))}
+              class="icon-btn touch mobile-only"
+              aria-label={view() === "settings" ? "返回对话" : "会话列表"}
+              onClick={() => (view() === "settings" ? leaveSettings() : setSheet("sessions"))}
             >
-              📱 显示手机配对二维码 / Phone pairing QR
+              <Icon name={view() === "settings" ? "back" : "menu"} size={20} />
             </button>
-          </Show>
-          <button type="button" class="btn-secondary btn-sm" onClick={()=>setView("providers")}>供应商 / 账户</button>
-          <button
-            type="button"
-            class={view() === "settings" ? "btn-primary btn-sm" : "btn-secondary btn-sm"}
-            onClick={() => setView((v) => (v === "settings" ? "chat" : "settings"))}
-          >
-            {view() === "settings" ? "返回对话 / Chat" : "设置 / Settings"}
-          </button>
-          </fieldset>
-          <Show when={authSession()}>
-            <button type="button" class="btn-secondary btn-sm" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""} onClick={handleLogout}>
-              注销 / Logout
-            </button>
-          </Show>
-        </div>
-      </header>
-
-      <Show when={buildMismatch()}><div class="notice-banner badge-warn" role="alert">{buildMismatch()}</div></Show>
-      {/* Capability / Warning Notices */}
-      <Show when={state().notices.length > 0}>
-        <div class="notices-bar">
-          <For each={state().notices}>
-            {(msg, idx) => (
-              <div class="notice-banner">
-                <span>{explainError(msg)}<details><summary>原始信息 / Details</summary>{msg}</details></span>
-                <button
-                  type="button"
-                  class="btn-link"
-                  onClick={() => dispatch({ type: "notice.clear", index: idx() })}
-                >
-                  ×
-                </button>
-              </div>
-            )}
-          </For>
-        </div>
-      </Show>
-
-      <Show when={actionFeedback()}><div class="notice-banner" role="status">{actionFeedback()}</div></Show>
-      <Show when={pairError()}><div role="alert" class="pair-error">{pairError()}</div></Show>
-      {/* Reconnect banner: the client auto-resumes from its cursor / 自动重连提示 */}
-      <Show when={authSession() && state().connection.status !== "connected"}>
-        <div class="reconnect-bar" role="status">
-          {state().connection.status === "connecting"
-            ? "正在连接 / Connecting..."
-            : "连接已断开，自动重连并按 seq 续传 / Disconnected, auto-reconnecting from cursor"}
-        </div>
-      </Show>
-
-      {/* Pair / Auth Banner when disconnected */}
-      <Show when={isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected"}>
-        <form class="pair-bar" onSubmit={handlePair}>
-          <strong>电脑登录 / 手机配对 · Desktop login / Phone pairing</strong>
-
-          <span>手机请扫电脑“手机配对”页上的二维码，配对一次即可。/ Scan the PC pairing QR once.</span>
-          <Show when={pairError()}><span role="alert" class="pair-error">{pairError()}</span></Show>
-          <input
-            type="text"
-            inputmode="text"
-            autocapitalize="characters"
-            autocomplete="one-time-code"
-            spellcheck={false}
-            placeholder={isLanEntry(window.location.hostname)?"手机配对码 XXXX-XXXX / Phone pairing code":"电脑主密钥或配对码 / Desktop key or pairing code"}
-            value={pairCode()}
-            onInput={(e) => setPairCode(e.currentTarget.value)}
-          />
-          <button type="submit" class="btn-primary btn-sm" disabled={pairBusy()}>
-            配对连接 / Pair & Connect
-          </button>
-        </form>
-      </Show>
-
-      <Show when={!ready()}><div class="badge-warn" role="status">先配对；已配对请等待重新连接 / Pair first, or wait for reconnection</div></Show>
-      <fieldset class="auth-controls" disabled={!ready()} title={!ready() ? "先配对 / Pair first (or reconnect)" : ""}>
-      <Show
-        when={view() === "chat"}
-        fallback={
-          <>
-            <Show when={view() === "providers"}><Providers items={providers()} onClose={()=>setView("chat")} onCheck={async id=>{await client.call("provider.check",{provider_id:id});await refreshProviders();}} onSave={async provider=>{await client.call("provider.save",{provider});await refreshProviders();}}/></Show>
-            <Show when={view() === "devices"}>
-              <Devices
-                connected={state().connection.status === "connected"}
-                createPair={createPair}
-                listDevices={listDevices}
-                revokeDevice={revokeDevice}
-                onNotice={(message) => dispatch({ type: "notice.push", message })}
-              />
+            <span class={`status-dot status-${state().connection.status} mobile-only`} role="img" aria-label={`连接：${connectionLabel(state().connection.status)}`} />
+            <TitleButton title={topTitle()} details={view() === "chat" ? titleDetails() : undefined} />
+            <Show when={view() === "chat" && activeSession()}>
+              <span class="top-ws mono desktop-only" title={activeSession()?.workspacePath ?? activeSession()?.workspaceId}>{activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? ""}</span>
             </Show>
-            <Show when={view() === "settings"}>
-          <Settings
-            providers={providers()}
-            onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}}
-            onConfigure={()=>setView("providers")}
-            tiers={state().tiers}
-            availableModels={state().availableModels}
-            features={state().features}
-            activePreset={state().activePreset}
-            advertisedMethods={state().connection.advertisedMethods}
-            unsupportedMethods={state().connection.unsupportedMethods}
-            loadDecision={async () => {const s=await client.call<DecisionSettings>("decision.get", {});setAutoConfig(s);return s;}}
-            saveDecision={async (config, api_key) => {const s=await client.call<DecisionSettings>("decision.set", { config, api_key });setAutoConfig(s);return s;}}
-            onSaveTier={async (scope,binding)=>{await client.mutate("tier.set",buildTierSetParams(scope,binding));dispatch({type:"tiers.updated",tiers:state().tiers.map(t=>t.tier===binding.tier?binding:t)});}}
-            onApplyPreset={async (preset, nextFeatures) => {
-              dispatch({ type: "features.updated", features: nextFeatures, activePreset: preset });
-              await safeRpc(() =>
-                client.mutate(
-                  "features.set",
-                  { scope: "machine", preset },
-                  { dedupeKey: `features.set:preset:${preset}` },
-                ),
-              );
-            }}
-            onToggleFeature={async (patch, nextFeatures) => {
-              dispatch({ type: "features.updated", features: nextFeatures });
-              await safeRpc(() =>
-                client.mutate("features.set", { scope: "machine", patch }),
-              );
-            }}
-            onClose={() => setView("chat")}
-          />
-            </Show>
-          </>
-        }
-      >
-        <main class="workspace-grid">
-          {/* Left: Sessions */}
-          <aside class={showSessionsMobile() ? "sidebar open" : "sidebar"}>
-            <div class="sidebar-header">
-              <strong>会话</strong>
-              <div class="row-gap">
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm show-mobile"
-                  onClick={() => setShowSessionsMobile(false)}
-                >
-                  关闭
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={creating() || isUnsupported("session.create")}
-                  title={isUnsupported("session.create") ? "CAPABILITY_UNSUPPORTED" : ""}
-                  onClick={openCreateModal}
-                >
-                  {creating() ? "新建中…" : "+ 新建"}
-                </button>
-              </div>
-            </div>
-            <div class="session-tabs" role="tablist" aria-label="会话视图切换">
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionTab() === "active"}
-                class={sessionTab() === "active" ? "session-tab active" : "session-tab"}
-                onClick={() => setSessionTab("active")}
-              >
-                全部会话 ({activeSessions().length})
+            <span class="spacer" />
+            <div class="desktop-only"><QuotaIndicator {...quotaProps()} /></div>
+            <Show when={view() === "chat"}>
+              <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：记忆塔、已钉住、笔记" onClick={() => setLedgerOpen((v) => !v)}>
+                <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
               </button>
-              <button
-                type="button"
-                role="tab"
-                aria-selected={sessionTab() === "archived"}
-                class={sessionTab() === "archived" ? "session-tab active" : "session-tab"}
-                onClick={() => setSessionTab("archived")}
-              >
-                已归档 ({archivedSessions().length})
+              <button type="button" class="icon-btn touch mobile-only" aria-label="会话设置与更多" onClick={() => setSheet("controls")}>
+                <Icon name="more" size={20} />
+                <Show when={pendingPermissions().length > 0}><span class="badge-dot" aria-hidden="true" /></Show>
               </button>
-            </div>
-            <Show when={isUnsupported("session.create")}>
-              <div class="badge-warn">session.create 不可用</div>
             </Show>
-            <div class="session-list">
-              <For
-                each={sessionList()}
-                fallback={
-                  <div class="muted pad-sm">
-                    {sessionTab() === "archived" ? "暂无已归档会话" : "暂无会话"}
-                  </div>
-                }
-              >
-                {(sess) => (
-                  <div
-                    class={
-                      sess.session_id === state().activeSessionId
-                        ? "session-item active"
-                        : "session-item"
-                    }
-                    data-session-id={sess.session_id}
-                  >
-                    <button
-                      type="button"
-                      class="session-main"
-                      onClick={async () => {
-                        if (!client.isSessionTracked(sess.session_id)) {
-                          await safeRpc(() => client.addSessions([sess.session_id]));
-                        }
-                        dispatch({ type: "session.select", sessionId: sess.session_id });
-                        setShowSessionsMobile(false);
-                      }}
-                    >
-                      <div class="session-title">{sess.title || "会话 / Session"}</div>
-                      <div class="muted small">
-                        {sess.active_tier} · {sess.activeRunId ? "运行中" : "空闲"}
-                        {sess.workspaceId && sess.workspaceId !== "default"
-                          ? ` · 目录:${shortWorkspaceLabel(sess.workspacePath ?? sess.workspaceId)}`
-                          : ""}
-                        {sess.lastActivityAtMs ? ` · ${new Date(sess.lastActivityAtMs).toLocaleString("zh-CN")}` : ""}
-                      </div>
-                    </button>
-                    <div class="session-actions">
-                      <button
-                        type="button"
-                        class="btn-secondary btn-xs"
-                        disabled={archivingId() === sess.session_id}
-                        onClick={(e) => {
-                          e.stopPropagation();
-                          void handleArchiveToggle(sess, !sess.archived);
-                        }}
-                      >
-                        {sess.archived ? "取消归档" : "归档"}
-                      </button>
-                      <Show when={canManage()}>
-                        <button
-                          type="button"
-                          class="btn-danger btn-xs"
-                          disabled={deletingSession()}
-                          onClick={(e) => {
-                            e.stopPropagation();
-                            requestDeleteSession(sess);
-                          }}
-                        >
-                          删除
-                        </button>
-                      </Show>
+          </header>
+          {banners()}
+
+          <Show
+            when={view() === "chat"}
+            fallback={
+              <Settings
+                section={settingsSection()}
+                onSection={setSettingsSection}
+                providers={providers()}
+                onRecheck={async (id) => { await client.call("provider.check", { provider_id: id }); await refreshProviders(); }}
+                onSaveProvider={async (provider) => {
+                  await client.call("provider.save", { provider });
+                  await refreshProviders();
+                  const p = providers().find((x) => x.provider_id === provider.id);
+                  return p ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${p.reason}），模型 ${p.models.length} 个` : "已保存；尚未取得检测结果";
+                }}
+                tiers={state().tiers}
+                availableModels={state().availableModels}
+                features={state().features}
+                activePreset={state().activePreset}
+                advertisedMethods={state().connection.advertisedMethods}
+                unsupportedMethods={state().connection.unsupportedMethods}
+                loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
+                saveDecision={async (config, api_key) => { const s = await client.call<DecisionSettings>("decision.set", { config, api_key }); setAutoConfig(s); return s; }}
+                onSaveTier={async (scope, binding) => { await client.mutate("tier.set", buildTierSetParams(scope, binding)); dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
+                onSaveFeatures={async (req, next) => {
+                  if (req.kind === "preset") await client.mutate("features.set", { scope: "machine", preset: req.preset }, { dedupeKey: `features.set:preset:${req.preset}` });
+                  else await client.mutate("features.set", { scope: "machine", patch: req.patch });
+                  dispatch(req.kind === "preset" ? { type: "features.updated", features: next, activePreset: req.preset } : { type: "features.updated", features: next });
+                }}
+                onDirtyChange={setSettingsDirty}
+                devices={{
+                  connected: state().connection.status === "connected",
+                  createPair,
+                  listDevices,
+                  revokeDevice,
+                  onNotice: (message) => dispatch({ type: "notice.push", message }),
+                  canManage: canManage(),
+                  deviceId: state().connection.device?.id,
+                  scopes: state().connection.device?.scopes ?? authSession()?.scopes ?? [],
+                }}
+                runStrip={
+                  <Show when={running() || pendingPermissions().length > 0}>
+                    <div class="run-strip" role="status">
+                      <span class="spinner" aria-hidden="true" />
+                      <span>会话「{activeSession()?.title || "未命名会话"}」{running() ? "正在运行" : ""}{pendingPermissions().length > 0 ? ` · ${pendingPermissions().length} 个待审批` : ""}</span>
+                      <span class="spacer" />
+                      {stopButton()}
                     </div>
-                  </div>
-                )}
-              </For>
-            </div>
-          </aside>
-
-          {/* Center: Timeline + Live Blocks + Three-Way Revert + Composer */}
-          <section class="chat-pane">
-            <div class="chat-toolbar">
-              <div>
-                <strong>{activeSession() ? (activeSession()?.title || "会话 / Session") : "未选择会话 / No Session"}</strong>
-                <Show when={activeSession()}><div class="row-gap">
-                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={autoConfig()?.auto_tier&&autoConfig()?.auto_tier_mode==="tier"&&selection().tier_auto?"auto":activeSession()?.baseline_tier} onChange={e=>void (e.currentTarget.value==="auto"?changeSession({auto_tier_selection:{...selection(),tier_auto:true}}):changeSession({baseline_tier:e.currentTarget.value}))}>
-                    <Show when={autoConfig()?.auto_tier&&autoConfig()?.auto_tier_mode==="tier"}><option value="auto">自动（基准 {selection().baseline_tier}）</option></Show>
-                    <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
-                  </select>
-                  <ModelChoice target={currentTarget()} providers={providers()} autoThinkingEnabled={!!autoConfig()?.auto_tier&&(autoConfig()?.auto_tier_mode??"effort")==="effort"} autoThinking={selection().effort_auto} thinkingBaseline={selection().baseline_effort} onAutoThinking={()=>void changeSession({auto_tier_selection:{...selection(),effort_auto:true}})} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
-                  <label>权限模式 / Permissions <select aria-label="权限模式 / Permissions" disabled={updatingSession()} value={activeSession()?.policyId??"default"} onChange={e=>void changeSession({policy_id:e.currentTarget.value})}>
-                    <option value="default">每次询问 / Ask every time</option><option value="auto_edits">自动允许编辑 / Allow edits</option><option value="auto_approve">全部允许 / Allow all</option>
-                  </select></label>
-                  <Show when={autoConfig()?.auto_tier&&(selection().effort_auto||selection().tier_auto)}><label>自动回退基准<select aria-label="自动回退基准" value={autoConfig()?.auto_tier_mode==="tier"?selection().baseline_tier:selection().baseline_effort} onChange={e=>{const s=selection();void changeSession({auto_tier_selection:{...s,...(autoConfig()?.auto_tier_mode==="tier"?{baseline_tier:e.currentTarget.value}:{baseline_effort:e.currentTarget.value})}});}}><For each={autoConfig()?.auto_tier_mode==="tier"?["low","med","high"]:["off","low","medium","high","xhigh"]}>{v=><option value={v}>{v}</option>}</For></select></label></Show>
-                  <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking} · 工作区 {activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? "default"}</span>
-                </div></Show>
-              </div>
-
-              <Show when={!canRestoreFiles()}><span class="badge-warn">当前配对设备无文件恢复权限；仅上下文可用。文件恢复需电脑本机管理员登录 / File restore requires local administrator login</span></Show>
-              {/* Three-way independent revert buttons */}
-              <div class="revert-bar" aria-label="Three-way Revert / 三向独立回退">
-                <span class="muted small">回退 / Revert:</span>
-                 <select aria-label="回退目标 / Revert target" value={targetCheckpointId()} onChange={e=>setTargetCheckpointId(e.currentTarget.value)} disabled={!!activeSession()?.activeRunId || !targetCheckpointId()}>
-                   <For each={activeSession()?.messages.filter(m=>m.role==="user")??[]}>{(m,i)=><option value={m.message_id}>第 {i()+1} 轮之前 · {m.text.slice(0,22)}</option>}</For>
-                 </select>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
-                  onClick={() => handleRevert("context_only")}
-                >
-                  仅上下文 / Context Only
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
-                  onClick={() => handleRevert("files_only")}
-                >
-                  仅文件 / Files Only
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={!activeSession() || !targetCheckpointId() || !!activeSession()?.activeRunId || isUnsupported("session.revert")}
-                  onClick={() => handleRevert("both")}
-                >
-                  双回退 / Both
-                </button>
-                <Show when={isUnsupported("session.revert")}>
-                  <span class="badge-warn">不可用 / Unavailable</span>
-                </Show>
-              </div>
-            </div>
-
-            <div class="messages-scroll" ref={timelineContainer}><div class="timeline-content" ref={attachTimeline}>
-              <Show when={ready() && !state().tiers.some(t=>tierReady(t.tier))}><div class="empty-state">未配置可用供应商 / No available provider<button type="button" onClick={()=>setView("providers")}>去配置供应商 / Configure providers</button></div></Show>
-              <Show when={waitingSince()}>{since=><div role="status">正在思考{(()=>{const p=liveBlockList().length>0?null:runPhaseLabel(activeSession()?.events??[],activeSession()?.activeRunId??null);return p?` · ${p}`:"";})()} · 已等待 {Math.max(0,Math.floor((nowMs()-since())/1000))} 秒 / Thinking</div>}</Show>
-              <For each={backendNotices(activeSession()?.events ?? [])}>{(message) =>
-                <div class="notice-banner" role="alert">{explainError(message)}<details><summary>原始信息 / Details</summary>{message}</details></div>
-              }</For>
-              <Show
-                when={
-                  (activeSession()?.messages.length ?? 0) > 0 || liveBlockList().length > 0
+                    {approvals()}
+                  </Show>
                 }
-                fallback={
-                  <div class="empty-state muted">
-                    等待会话事件或发送消息 / Waiting for events or send a message...
+              />
+            }
+          >
+            <div class="chat-area">
+              <div class="chat-col">
+                <div class="messages-scroll" ref={timelineContainer}>
+                  <div class="timeline-content col" ref={attachTimeline}>
+                    <MessageList
+                      session={activeSession()}
+                      live={liveBlockList()}
+                      noProvider={ready() && !state().tiers.some((t) => tierReady(t.tier))}
+                      waiting={waiting()}
+                      unsupported={isUnsupported}
+                      onConfigure={() => openSettings("providers")}
+                      onPin={(id, pinned) => void handleTogglePin("message", id, pinned)}
+                      onRevert={(msg, turn) => { setRevertMode("context_only"); setRevertTarget({ messageId: msg.message_id, turn, text: msg.text }); }}
+                      onLoadFull={(msg) => void loadMessageContent(msg.session_id, msg.message_id)}
+                      onSkipPrefetch={(sessionId, callId) => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId })}
+                      onFeedback={setActionFeedback}
+                    />
                   </div>
-                }
-              >
-                <For each={activeSession()?.messages ?? []}>
-                  {(msg) => (<>
-                    <article class={`msg-card role-${msg.role} ${msg.status === "failed" || msg.status === "uncertain" ? "turn-failed" : ""}`}>
-                      <Show when={msg.status === "failed" || msg.status === "uncertain"}><div role="alert">发送失败 / Failed: {explainError(msg.failureReason ?? "")}<details><summary>原因 / Reason</summary>{msg.failureReason}</details></div></Show>
-                      <Show when={msg.status === "partial"}><div role="alert">已收到回复，但后续步骤失败 / Reply received; a later step failed: {explainError(msg.failureReason ?? "")}</div></Show>
-                      <Show when={msg.status === "interrupted" || msg.status === "cancelled"}><div>已中断 / Interrupted</div></Show>
-                      <div class="msg-meta">
-                        <strong>{msg.role}</strong>
-
-                        <button
-                          type="button"
-                          class="btn-link small"
-                          disabled={isUnsupported("pin.toggle")}
-                          onClick={() => handleTogglePin("message", msg.message_id, true)}
-                        >
-                          📌 Pin
-                        </button>
-                      </div>
-                      <Thinking reasoning={msg.reasoning} tokens={msg.rawThinkingTokens} backend={msg.backend} model={msg.actualModel} />
-                      <Show when={msg.actualModel}><span class="muted small">实际模型：{msg.actualModel}</span></Show>
-                      <Show when={modelMismatch(msg.selectedModel,msg.actualModel)}><strong role="alert" class="badge-warn">所选模型与实际模型不一致：{msg.selectedModel} → {msg.actualModel}</strong></Show>
-                      <div class="msg-body"><Markdown text={msg.text}/></div>
-                      <Show when={msg.contentDeferred}>
-                        <button type="button" class="btn-link small" onClick={() => void loadMessageContent(msg.session_id, msg.message_id)}>
-                          加载完整正文 / Load full text
-                        </button>
-                      </Show>
-                    </article>
-                    <Show when={msg.role==="user"}><ToolActivity events={toolEventsForMessage(activeSession()?.events??[],msg.message_id)} onSkipPrefetch={call_id=>client.mutate("prefetch.skip",{session_id:msg.session_id,call_id})}/></Show>
-                  </>)}
-                </For>
-
-                <For each={liveBlockList()}>
-                  {(block) => (
-                    <article class="msg-card live-block">
-                      <div class="msg-meta">
-                        <strong>{block.role ?? "assistant"}</strong>
-                        <span class="badge-live">LIVE rev {block.rev}</span>
-                      </div>
-                      <Show when={block.reasoning}><Thinking reasoning={block.reasoning} live /></Show>
-                      <div class="msg-body"><Markdown text={block.text}/></div>
-                    </article>
-                  )}
-                </For>
+                </div>
+                <div class="composer-dock col">
+                  {approvals()}
+                  <Composer
+                    text={composerText()}
+                    onText={setComposerText}
+                    onSubmit={handleSendTurn}
+                    onFocus={() => warmDecision()}
+                    sendUnsupported={isUnsupported("turn.send")}
+                    running={running()}
+                    delivery={delivery()}
+                    stopping={stopping()}
+                    stopUnsupported={isUnsupported("turn.interrupt")}
+                    onStop={() => void handleStopRun()}
+                    controls={<SessionControls layout="bar" {...controlsProps()} />}
+                    mobileSummary={mobileSummary()}
+                    onOpenControls={() => setSheet("controls")}
+                  />
+                  <div class="composer-status" role="status">{statusLine()}</div>
+                </div>
+              </div>
+              <Show when={ledgerOpen()}>
+                <aside class="ledger-drawer" aria-label="账本">
+                  <div class="drawer-head">
+                    <strong>账本</strong>
+                    <button type="button" class="icon-btn" aria-label="关闭账本" onClick={() => setLedgerOpen(false)}><Icon name="close" /></button>
+                  </div>
+                  <div class="drawer-body">{ledgerPanel()}</div>
+                </aside>
               </Show>
-            </div></div>
-
-            {/* Composer */}
-            <form class="composer" onSubmit={handleSendTurn}>
-              <select
-                value={delivery()}
-                onChange={(e) => setDelivery(e.currentTarget.value as "queue" | "steer")}
-                aria-label="Delivery mode"
-              >
-                <option value="queue">queue (排队)</option>
-                <option value="steer">steer (插话)</option>
-              </select>
-              <input
-                type="text"
-                placeholder="输入指令 / Type message..."
-                value={composerText()}
-                onInput={(e) => setComposerText(e.currentTarget.value)}
-                onFocus={() => warmDecision()}
-              />
-
-              <button
-                type="submit"
-                class="btn-primary"
-                disabled={isUnsupported("turn.send")}
-              >
-                发送 / Send
-              </button>
-            </form>
-          </section>
-
-          {/* Right: Live Ledger Pin Panel */}
-          <aside class={showPinMobile() ? "pin-panel open" : "pin-panel"}>
-            <div class="sidebar-header">
-              <strong>📌 活体账本 / Live Ledger</strong>
-              <button
-                type="button"
-                class="btn-secondary btn-sm show-mobile"
-                onClick={() => setShowPinMobile(false)}
-              >
-                关闭 / Close
-              </button>
             </div>
-            <div class="pin-list">
-              <button type="button" class="btn-secondary btn-sm" disabled={!activeSession()} onClick={() => void safeRpc(async () => {
-                const sessionId = activeSession()!.session_id;
-                const result = await client.call<{ tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
-                setTower({ sessionId, revision: result.view_revision, text: JSON.stringify(result.tower_summary, null, 2) });
-              })}>记忆塔 / Memory tower ↻</button>
-              <Show when={tower()?.sessionId === activeSession()?.session_id && tower()}>{(value) =>
-                <details open><summary>只读快照 / Read-only snapshot #{value().revision}</summary><pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{value().text}</pre></details>
-              }</Show>
-              <div class="muted small pad-sm">
-                已钉住 / Pinned ({activeSession()?.pinnedItems.length ?? 0})
-              </div>
-              <For each={activeSession()?.pinnedItems ?? []}>
-                {(item) => (
-                  <div class="pin-item">
-                    <span>
-                      📌 [{item.target_kind}] {item.target_id}
-                    </span>
-                    <button
-                      type="button"
-                      class="btn-link small"
-                      disabled={isUnsupported("pin.toggle")}
-                      onClick={() => handleTogglePin(item.target_kind, item.target_id, false)}
-                    >
-                      取消 / Unpin
-                    </button>
-                  </div>
-                )}
-              </For>
+          </Show>
 
-              <div class="muted small pad-sm">
-                账本笔记 / Notes ({activeSession()?.ledgerNotes.length ?? 0})
+          <Show when={sheet() === "sessions"}>
+            <Sheet title="会话" onClose={() => setSheet(null)}>
+              {sessionPanel()}
+              {globalActions()}
+            </Sheet>
+          </Show>
+          <Show when={sheet() === "controls"}>
+            <Sheet title="会话设置" onClose={() => setSheet(null)}>
+              <SessionControls layout="sheet" {...controlsProps()} />
+              <div class="sheet-row">
+                <span class="sheet-k">当前回合</span>
+                <div class="sheet-v">{stopButton("touch")}</div>
               </div>
-              <For
-                each={activeSession()?.ledgerNotes ?? []}
-                fallback={<div class="muted small pad-sm">暂无笔记 / No notes</div>}
-              >
-                {(note) => (
-                  <div class="note-item">
-                    <div class="row-between">
-                      <span class="muted small">
-                        {note.kind} {note.status ? `· ${note.status}` : ""} {note.evidence_status ? "· 证据未验证 / Evidence unverified" : ""}
-                      </span>
-                      <button
-                        type="button"
-                        class="btn-link small"
-                        disabled={isUnsupported("pin.toggle")}
-                        onClick={() => handleTogglePin("note", note.note_id, !note.is_pinned)}
-                      >
-                        {note.is_pinned ? "📌 已钉" : "Pin"}
-                      </button>
-                    </div>
-                    <div>{note.content}</div>
-                  </div>
-                )}
-              </For>
-            </div>
-          </aside>
-        </main>
-      </Show>
+              <button type="button" class="sheet-row link" onClick={() => setSheet("ledger")}>
+                <span class="sheet-k">账本</span><span class="sheet-v muted">{ledgerCount()} 项 <Icon name="chevron" size={15} /></span>
+              </button>
+              <button type="button" class="sheet-row link" onClick={() => setSheet("quota")}>
+                <span class="sheet-k">额度与缓存</span>
+                <span class="sheet-v muted">{connectionLabel(state().connection.status)} <Icon name="chevron" size={15} /></span>
+              </button>
+              <Show when={activeSession()}>
+                <details class="sheet-details">
+                  <summary>会话详情</summary>
+                  <div class="quota-details"><For each={titleDetails()}>{([k, v]) => <div class="kv"><span>{k}</span><b class="kv-v wrap">{v}</b></div>}</For></div>
+                </details>
+              </Show>
+            </Sheet>
+          </Show>
+          <Show when={sheet() === "ledger"}>
+            <Sheet title="账本" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}>{ledgerPanel()}</Sheet>
+          </Show>
+          <Show when={sheet() === "quota"}>
+            <Sheet title="额度与缓存" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}><QuotaDetails {...quotaProps()} /></Sheet>
+          </Show>
+        </fieldset>
 
-      {/* Narrow-screen & desktop persistent Stop / Approve bar */}
-      <footer class="sticky-action-bar" aria-label="Quick Stop and Approve / 快捷停止与批准">
-        <button
-          type="button"
-          class="btn-danger"
-          disabled={stopping() || !activeSession()?.activeRunId || isUnsupported("turn.interrupt")}
-          onClick={handleStopRun}
-        >
-          {stopping()?"正在停止 / Stopping…":"⏹ 停止 / Stop"}
-          <Show when={isUnsupported("turn.interrupt")}> (不可用)</Show>
-        </button>
-
-        <Show when={activeSession() && !activeSession()?.activeRunId}><span class="muted small">当前没有运行中的回合 / No active run</span></Show>
-        <Show
-          when={(activeSession()?.pendingPermissions.length ?? 0) > 0}
-          fallback={
-            <span class="muted small">无待批准权限 / No pending approvals</span>
-          }
-        >
-          <For each={activeSession()?.pendingPermissions ?? []}>
-            {(perm) => (
-              <div class="approval-group">
-                <span class="small">
-                  批准 / Approve: <strong>{perm.action}</strong> · {perm.resources.join(", ")}
-                  <span class="muted small">请求 / Request: {perm.permission_id.slice(-8)}</span>
-                  <Show when={perm.preview}><pre>{perm.preview}</pre></Show>
-                </span>
-                <button
-                  type="button"
-                  class="btn-primary btn-sm"
-                  disabled={
-                    isUnsupported("permission.reply") ||
-                    Boolean(submittingPermissions()[perm.permission_id])
-                  }
-                  onClick={() => handlePermissionReply(perm.permission_id, "once")}
-                >
-                  允许一次 / Once
-                </button>
-                <button
-                  type="button"
-                  class="btn-secondary btn-sm"
-                  disabled={
-                    isUnsupported("permission.reply") ||
-                    Boolean(submittingPermissions()[perm.permission_id])
-                  }
-                  onClick={() => handlePermissionReply(perm.permission_id, "always")}
-                >
-                  总是 / Always
-                </button>
-                <button
-                  type="button"
-                  class="btn-danger btn-sm"
-                  disabled={
-                    isUnsupported("permission.reply") ||
-                    Boolean(submittingPermissions()[perm.permission_id])
-                  }
-                  onClick={() => handlePermissionReply(perm.permission_id, "reject")}
-                >
-                  拒绝 / Reject
-                </button>
-              </div>
-            )}
-          </For>
-        </Show>
-      </footer>
-      </fieldset>
-      <Show when={createModalOpen()}>
-        <div
-          class="modal-backdrop"
-          role="presentation"
-          onClick={() => {
-            if (!creating()) setCreateModalOpen(false);
-          }}
-        >
-          <form
-            class="modal-card"
-            role="dialog"
-            aria-modal="true"
-            aria-labelledby="create-session-title"
-            onClick={(e) => e.stopPropagation()}
+        <Show when={createModalOpen()}>
+          <Dialog
+            title="新建会话"
+            as="form"
+            busy={creating()}
+            onClose={() => setCreateModalOpen(false)}
             onSubmit={(e) => void handleConfirmCreateSession(e)}
+            footer={<>
+              <button type="button" class="btn-secondary" disabled={creating()} onClick={() => setCreateModalOpen(false)}>取消</button>
+              <button type="submit" class="btn-primary" disabled={creating()}>{creating() ? "创建中…" : "确认创建"}</button>
+            </>}
           >
-            <h3 id="create-session-title">新建会话</h3>
-            <label class="modal-field">
-              <span class="small">会话标题（可选）</span>
-              <input
-                type="text"
-                placeholder="留空将使用默认标题"
-                value={createTitle()}
-                onInput={(e) => setCreateTitle(e.currentTarget.value)}
-              />
+            <label class="field">
+              <span>会话标题（可选）</span>
+              <input type="text" placeholder="留空将使用默认标题" value={createTitle()} onInput={(e) => setCreateTitle(e.currentTarget.value)} />
             </label>
-            <div class="modal-field">
-              <span class="small">工作目录</span>
-              <div class="ws-mode-tabs" role="radiogroup" aria-label="工作目录选择方式">
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={createWsMode() === "existing"}
-                  class={createWsMode() === "existing" ? "session-tab active" : "session-tab"}
-                  onClick={() => {
-                    setCreateWsMode("existing");
-                    setCreateError("");
-                  }}
-                >
-                  已有工作区
-                </button>
-                <button
-                  type="button"
-                  role="radio"
-                  aria-checked={createWsMode() === "custom"}
-                  class={createWsMode() === "custom" ? "session-tab active" : "session-tab"}
-                  onClick={() => {
-                    setCreateWsMode("custom");
-                    setCreateError("");
-                  }}
-                >
-                  手动输入路径
-                </button>
+            <div class="field">
+              <span>工作目录</span>
+              <div class="segmented" role="radiogroup" aria-label="工作目录选择方式">
+                <button type="button" role="radio" aria-checked={createWsMode() === "existing"} class={createWsMode() === "existing" ? "on" : ""} onClick={() => { setCreateWsMode("existing"); setCreateError(""); }}>已有工作区</button>
+                <button type="button" role="radio" aria-checked={createWsMode() === "custom"} class={createWsMode() === "custom" ? "on" : ""} onClick={() => { setCreateWsMode("custom"); setCreateError(""); }}>手动输入路径</button>
               </div>
               <Show
                 when={createWsMode() === "existing"}
                 fallback={
-                  <div class="modal-field">
-                    <input
-                      type="text"
-                      aria-label="手动输入工作目录路径"
-                      placeholder="例如 D:\Projects\my-repo"
-                      value={createWsCustom()}
-                      onInput={(e) => setCreateWsCustom(e.currentTarget.value)}
-                    />
-                    <span class="muted small">提交后由服务端校验该目录是否存在</span>
-                  </div>
+                  <>
+                    <input type="text" aria-label="手动输入工作目录路径" placeholder="例如 D:\Projects\my-repo" value={createWsCustom()} onInput={(e) => setCreateWsCustom(e.currentTarget.value)} />
+                    <span class="row-d">提交后由服务端校验该目录是否存在</span>
+                  </>
                 }
               >
-                <select
-                  aria-label="选择已有工作区"
-                  value={createWsSelected()}
-                  onChange={(e) => setCreateWsSelected(e.currentTarget.value)}
-                >
-                  <For each={state().workspaces}>
-                    {(ws) => (
-                      <option value={ws.workspace_id}>
-                        {workspaceOptionLabel(ws)}
-                      </option>
-                    )}
-                  </For>
+                <select aria-label="选择已有工作区" value={createWsSelected()} onChange={(e) => setCreateWsSelected(e.currentTarget.value)}>
+                  <For each={state().workspaces}>{(ws) => <option value={ws.workspace_id}>{workspaceOptionLabel(ws)}</option>}</For>
                 </select>
               </Show>
             </div>
-            <Show when={createError()}>
-              <div class="badge-warn" role="alert">
-                {createError()}
-              </div>
-            </Show>
-            <div class="modal-actions">
-              <button
-                type="button"
-                class="btn-secondary"
-                disabled={creating()}
-                onClick={() => setCreateModalOpen(false)}
-              >
-                取消
-              </button>
-              <button type="submit" class="btn-primary" disabled={creating()}>
-                {creating() ? "创建中…" : "确认创建"}
-              </button>
-            </div>
-          </form>
-        </div>
-      </Show>
-      <Show when={deleteTarget()}>
-        {(target) => (
-          <div
-            class="modal-backdrop"
-            role="presentation"
-            onClick={() => {
-              if (!deletingSession()) setDeleteTarget(null);
-            }}
-          >
-            <div
-              class="modal-card"
-              role="dialog"
-              aria-modal="true"
-              aria-labelledby="delete-session-title"
-              onClick={(e) => e.stopPropagation()}
+            <Show when={createError()}><p class="inline-alert" role="alert">{zhOnly(createError())}</p></Show>
+          </Dialog>
+        </Show>
+
+        <Show when={deleteTarget()}>
+          {(target) => (
+            <Dialog
+              title="确认删除会话"
+              busy={deletingSession()}
+              onClose={() => setDeleteTarget(null)}
+              footer={<>
+                <button type="button" class="btn-secondary" disabled={deletingSession()} onClick={() => setDeleteTarget(null)}>取消</button>
+                <button type="button" class="btn-danger" disabled={deletingSession()} onClick={() => void confirmDeleteSession()}>{deletingSession() ? "删除中…" : "永久删除"}</button>
+              </>}
             >
-              <h3 id="delete-session-title">确认删除会话</h3>
-              <p>确定要永久删除会话「<strong>{target().title || "会话 / Session"}</strong>」吗？</p>
-              <p class="muted small">
-                删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。
-              </p>
-              <div class="modal-actions">
-                <button
-                  type="button"
-                  class="btn-secondary"
-                  disabled={deletingSession()}
-                  onClick={() => setDeleteTarget(null)}
-                >
-                  取消
+              <p>确定要永久删除会话「<strong>{target().title || "未命名会话"}</strong>」吗？</p>
+              <p class="row-d">删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。只想收起它可以改用“归档”。</p>
+            </Dialog>
+          )}
+        </Show>
+
+        <Show when={renameTarget()}>
+          <Dialog
+            title="重命名会话"
+            as="form"
+            busy={renaming()}
+            onClose={() => setRenameTarget(null)}
+            onSubmit={(e) => void confirmRename(e)}
+            footer={<>
+              <button type="button" class="btn-secondary" disabled={renaming()} onClick={() => setRenameTarget(null)}>取消</button>
+              <button type="submit" class="btn-primary" disabled={renaming() || !renameText().trim()}>{renaming() ? "保存中…" : "保存"}</button>
+            </>}
+          >
+            <label class="field"><span>会话标题</span><input type="text" value={renameText()} onInput={(e) => setRenameText(e.currentTarget.value)} /></label>
+          </Dialog>
+        </Show>
+
+        <Show when={revertTarget()}>
+          {(target) => (
+            <Dialog
+              title={`回退到第 ${target().turn} 轮之前`}
+              wide
+              busy={reverting()}
+              onClose={() => setRevertTarget(null)}
+              footer={<>
+                <button type="button" class="btn-secondary" disabled={reverting()} onClick={() => setRevertTarget(null)}>取消</button>
+                <button type="button" class="btn-danger" disabled={reverting() || running() || isUnsupported("session.revert") || (revertMode() !== "context_only" && !canRestoreFiles())} onClick={() => void handleRevert(revertMode(), target().messageId)}>
+                  {reverting() ? "回退中…" : "确认回退"}
                 </button>
-                <button
-                  type="button"
-                  class="btn-danger"
-                  disabled={deletingSession()}
-                  onClick={() => void confirmDeleteSession()}
-                >
-                  {deletingSession() ? "删除中…" : "确认删除"}
-                </button>
+              </>}
+            >
+              <p class="row-d">目标：撤销这条消息及之后的回合。</p>
+              <blockquote class="quote">{target().text.length > 160 ? target().text.slice(0, 160) + "…" : target().text}</blockquote>
+              <Show when={running()}><p class="inline-alert">回合运行中，请先停止再回退。</p></Show>
+              <Show when={isUnsupported("session.revert")}><p class="inline-alert">当前服务不支持回退。</p></Show>
+              <Show when={!canRestoreFiles()}><p class="inline-alert">当前配对设备没有文件恢复（exec）权限，只能回退上下文。文件恢复需在电脑本机用管理员登录。</p></Show>
+              <div class="choice-list" role="radiogroup" aria-label="回退方式">
+                <For each={[
+                  ["context_only", "仅上下文", "撤回这条消息之后的对话上下文，不修改文件。"],
+                  ["files_only", "仅文件", "把文件恢复到这一轮之前的检查点，对话上下文不变。"],
+                  ["both", "上下文和文件", "同时回退对话上下文和文件。"],
+                ] as Array<[RevertMode, string, string]>}>
+                  {([mode, label, desc]) => {
+                    const blocked = () => mode !== "context_only" && !canRestoreFiles();
+                    return (
+                      <label class={`choice${revertMode() === mode ? " on" : ""}${blocked() ? " disabled" : ""}`}>
+                        <input type="radio" name="revert-mode" value={mode} checked={revertMode() === mode} disabled={blocked()} onChange={() => setRevertMode(mode)} />
+                        <span><b>{label}</b><small>{blocked() ? "需要文件恢复权限" : desc}</small></span>
+                      </label>
+                    );
+                  }}
+                </For>
               </div>
-            </div>
-          </div>
-        )}
-      </Show>
-    </div>
+            </Dialog>
+          )}
+        </Show>
+      </div>
+    </Show>
   );
 }
 

@@ -1,0 +1,102 @@
+import { createSignal } from "solid-js";
+import type { SessionView } from "./types.ts";
+
+/**
+ * 折叠行的展开状态按稳定 id 保存，事件流重建节点后仍保持 / Fold open-state keyed by stable id,
+ * so rows rebuilt by streaming events keep what the user expanded.
+ */
+const [openFolds, setOpenFolds] = createSignal<Record<string, boolean>>({});
+export function isFoldOpen(id: string, fallback = false): boolean {
+  const value = openFolds()[id];
+  return value === undefined ? fallback : value;
+}
+export function setFoldOpen(id: string, open: boolean): void {
+  setOpenFolds((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
+}
+
+export type SessionFilter = "active" | "archived" | "all";
+
+/** 会话筛选与搜索：标题、工作区路径都参与匹配 / Filter by archive state, then match title or workspace. */
+export function filterSessions(
+  parts: { active: SessionView[]; archived: SessionView[] },
+  filter: SessionFilter,
+  query: string,
+): SessionView[] {
+  const base = filter === "active" ? parts.active : filter === "archived" ? parts.archived : [...parts.active, ...parts.archived];
+  const q = query.trim().toLowerCase();
+  if (!q) return base;
+  return base.filter((s) =>
+    [s.title, s.workspacePath ?? "", s.workspaceId ?? ""].some((field) => field.toLowerCase().includes(q)),
+  );
+}
+
+/** 按最近活跃分组：今天 / 昨天 / 七天内 / 更早 / Group by last activity day. */
+export function activityGroup(atMs: number | undefined, nowMs: number): string {
+  if (!atMs) return "更早";
+  const day = (ms: number) => {
+    const d = new Date(ms);
+    return new Date(d.getFullYear(), d.getMonth(), d.getDate()).getTime();
+  };
+  const diffDays = Math.round((day(nowMs) - day(atMs)) / 86_400_000);
+  if (diffDays <= 0) return "今天";
+  if (diffDays === 1) return "昨天";
+  if (diffDays < 7) return "七天内";
+  return "更早";
+}
+
+/** 相对时间，列表里用短格式 / Short relative time for list rows. */
+export function relativeTime(atMs: number | undefined, nowMs: number): string {
+  if (!atMs) return "";
+  const sec = Math.max(0, Math.round((nowMs - atMs) / 1000));
+  if (sec < 60) return "刚刚";
+  if (sec < 3600) return `${Math.floor(sec / 60)} 分钟前`;
+  if (sec < 86_400) return `${Math.floor(sec / 3600)} 小时前`;
+  const d = new Date(atMs);
+  return `${d.getMonth() + 1}月${d.getDate()}日`;
+}
+
+/** 额度常驻指示取最紧张的池，不把不同池相加 / The resident meter shows the most constrained pool, never a sum. */
+export function worstQuotaPercent(buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>): number | null {
+  let worst: number | null = null;
+  for (const bucket of buckets) {
+    const used = bucket?.windows[0]?.used_percent;
+    if (typeof used === "number" && Number.isFinite(used)) worst = worst === null ? used : Math.max(worst, used);
+  }
+  return worst;
+}
+
+export interface TowerDigestRow { label: string; value: string }
+export interface TowerDigest { rows: TowerDigestRow[]; summary: string }
+
+/**
+ * 记忆塔摘要只取返回里真实存在的字段；原文另行只读展示 / Digest uses only fields actually present;
+ * the raw snapshot stays available read-only.
+ */
+export function towerDigest(raw: unknown): TowerDigest {
+  if (!raw || typeof raw !== "object") return { rows: [], summary: "" };
+  const t = raw as Record<string, unknown>;
+  const rows: TowerDigestRow[] = [];
+  const count = (key: string, label: string) => {
+    if (Array.isArray(t[key])) rows.push({ label, value: `${(t[key] as unknown[]).length} 条` });
+  };
+  if (typeof t.epoch_no === "number") rows.push({ label: "纪元", value: `#${t.epoch_no}` });
+  count("chapter_cards", "章节卡");
+  count("hot_files", "热文件");
+  count("notes", "笔记");
+  count("pinned_items", "已钉住");
+  count("recent_skeletal_history", "骨架历史");
+  if (typeof t.handoff_advice_level === "number" && t.handoff_advice_level > 0) {
+    rows.push({ label: "换窗提示级别", value: String(t.handoff_advice_level) });
+  }
+  const budget = t.budget;
+  if (budget && typeof budget === "object") {
+    for (const [key, value] of Object.entries(budget as Record<string, unknown>)) {
+      if (typeof value === "number") rows.push({ label: `预算 · ${key}`, value: value.toLocaleString("zh-CN") });
+    }
+  }
+  if (typeof t.projection === "string" && t.projection) {
+    rows.push({ label: "投影长度", value: `${t.projection.length.toLocaleString("zh-CN")} 字符` });
+  }
+  const summary = typeof t.core_ledger_summary === "string" ? t.core_ledger_summary.trim() : "";
+  return { rows, summary };
+}
