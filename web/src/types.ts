@@ -28,7 +28,7 @@ export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export interface ContextUsage {context_tokens:number;context_window:number|null;used_percent:number|null;source:"reported_canonical"|"local_estimated";provider_id:string;model_id:string;observed_at_ms:number}
 export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
-export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
+export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
 export interface UsageResult {quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export interface TierBindingTarget {
   selection_status?: SelectionStatus;

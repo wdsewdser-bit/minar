@@ -8,9 +8,11 @@ export function formatCountdown(ms: number | null): string {
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
 }
 
+/** Claude 订阅窗口没有 window_minutes，按已知 id 给中文名 / Chinese names for Claude window ids. */
+const WINDOW_NAMES: Record<string, string> = { five_hour: "5 小时", seven_day: "7 天", seven_day_opus: "7 天 · Opus", seven_day_sonnet: "7 天 · Sonnet", seven_day_oauth_apps: "7 天 · 第三方应用" };
 export function quotaWindowLabel(window: QuotaWindow): string {
   const minutes = window.window_minutes;
-  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return window.id;
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return WINDOW_NAMES[window.id] ?? window.id;
   if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
   if (minutes % 60 === 0) return `${minutes / 60} 小时`;
   return `${minutes} 分钟`;

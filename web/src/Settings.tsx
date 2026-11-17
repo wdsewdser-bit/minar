@@ -4,7 +4,8 @@ import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
-import { ProvidersSection, EMPTY_PROVIDER_DRAFT } from "./Providers.tsx";
+import { ProvidersSection } from "./Providers.tsx";
+import { ModelPoolDropdown } from "./ModelPool.tsx";
 import { Devices, type DevicesProps } from "./Devices.tsx";
 import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
@@ -26,13 +27,11 @@ import {
   runSaveItems,
   sameBinding,
   summarizeSave,
-  validateProviderDraft,
-  type ProviderDraft,
   type SaveItem,
   type SaveResult,
 } from "./settingsSave.ts";
-import type { FeaturePreset, HarnessFeatures, ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
-import { Icon, Toggle } from "./ui.tsx";
+import type { FeaturePreset, HarnessFeatures, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import { Icon, Select, Toggle } from "./ui.tsx";
 
 export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "devices" | "appearance";
 export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
@@ -70,6 +69,12 @@ export interface SettingsProps {
   onRecheck: (id: string) => Promise<void>;
   onSaveProvider: (provider: Record<string, unknown>) => Promise<string>;
   availableModels: ModelPoolItem[];
+  /** 已启用的共享模型池（聊天栏与档位选择共用）/ Enabled shared model pool. */
+  pool?: ModelPoolItem[];
+  listModels?: () => Promise<ModelPoolItem[]>;
+  setModelEnabled?: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
+  deleteProvider?: (providerId: string, force: boolean) => Promise<ProviderDeleteResult>;
+  deleteDecisionKey?: (keyId: string) => Promise<DecisionConfig>;
   features: HarnessFeatures;
   activePreset: FeaturePreset | null;
   advertisedMethods?: string[];
@@ -95,7 +100,6 @@ export function Settings(props: SettingsProps) {
   const [decisionKey, setDecisionKey] = createSignal("");
   const [decisionError, setDecisionError] = createSignal("");
   const [decisionBusy, setDecisionBusy] = createSignal(false);
-  const [providerDraft, setProviderDraft] = createSignal<ProviderDraft>({ ...EMPTY_PROVIDER_DRAFT });
   const [checkBusy, setCheckBusy] = createSignal("");
   const [checkError, setCheckError] = createSignal("");
   const [saving, setSaving] = createSignal(false);
@@ -142,18 +146,11 @@ export function Settings(props: SettingsProps) {
     if (!d || !s) return false;
     return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
   });
-  const providerDirty = createMemo(() => {
-    const d = providerDraft();
-    if (!d.id.trim() && !d.url.trim() && !d.keyEnv.trim()) return false;
-    const existing = props.providers.find((p) => p.provider_id === d.id);
-    return !existing || existing.base_url !== d.url || existing.api_key_env !== d.keyEnv || existing.kind !== d.kind;
-  });
   const scopeLabel = () => (scope() === "machine" ? "本机" : "项目");
   const dirtyLabels = createMemo(() => [
     ...(decisionDirty() ? ["决策 API"] : []),
     ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
     ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
-    ...(providerDirty() ? [`供应商 ${providerDraft().id || "（未填 ID）"}`] : []),
   ]);
   createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0));
 
@@ -164,7 +161,6 @@ export function Settings(props: SettingsProps) {
     const s = decisionSaved();
     if (s) setDecisionDraft({ ...s });
     setDecisionKey("");
-    setProviderDraft({ ...EMPTY_PROVIDER_DRAFT });
     setResults([]);
   };
 
@@ -211,20 +207,6 @@ export function Settings(props: SettingsProps) {
         },
       });
     }
-    if (providerDirty()) {
-      const d = providerDraft();
-      items.push({
-        key: "provider",
-        label: `供应商 ${d.id || "（未填 ID）"}`,
-        run: async () => {
-          const invalid = validateProviderDraft(d);
-          if (invalid) throw new Error(invalid);
-          const note = await props.onSaveProvider({ id: d.id, kind: d.kind, base_url: d.url, api_key_env: d.keyEnv, models: props.providers.find((p) => p.provider_id === d.id)?.models ?? [] });
-          setProviderDraft({ ...EMPTY_PROVIDER_DRAFT });
-          return note;
-        },
-      });
-    }
     if (items.length === 0) return;
     setSaving(true);
     try {
@@ -263,7 +245,7 @@ export function Settings(props: SettingsProps) {
           {([id, label]) => (
             <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
               <span>{label}</span>
-              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty()) || (id === "providers" && providerDirty())}>
+              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty())}>
                 <span class="dirty-dot" aria-label="有未保存改动" />
               </Show>
             </button>
@@ -273,7 +255,6 @@ export function Settings(props: SettingsProps) {
       <div class="settings-body">
         <div class="settings-scroll">
           <div class="settings-inner">
-            <Show when={props.section === "features" && props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
             {props.runStrip}
             <h2>{sectionTitle()}</h2>
 
@@ -308,19 +289,16 @@ export function Settings(props: SettingsProps) {
                 </For>
                 <div class="row">
                   <div class="row-l"><div>防滑坡模式</div><div class="row-d">low 档表现下滑时如何接手</div></div>
-                  <select aria-label="防滑坡模式" disabled={featuresUnavailable()} value={features().anti_slump_mode ?? "subagent"} onChange={(e) => { setFeatureDraft({ ...features(), anti_slump_mode: e.currentTarget.value as HarnessFeatures["anti_slump_mode"] }); setPresetDraft(null); }}>
-                    <option value="subagent">派 med 子代理接手，不换主模型</option>
-                    <option value="borrow">旧版：下一回合临时升到 med 档</option>
-                  </select>
+                  <Select ariaLabel="防滑坡模式" placement="bottom-end" width={280} disabled={featuresUnavailable()} value={features().anti_slump_mode ?? "subagent"} onChange={(v) => { setFeatureDraft({ ...features(), anti_slump_mode: v as HarnessFeatures["anti_slump_mode"] }); setPresetDraft(null); }}
+                    options={[{ value: "subagent", label: "派 med 子代理接手，不换主模型" }, { value: "borrow", label: "旧版：下一回合临时升到 med 档" }]} />
                 </div>
                 <div class="row">
                   <div class="row-l"><div>工具面模式</div><div class="row-d">提供给模型的工具集合</div></div>
-                  <select aria-label="工具面模式" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(e) => { setFeatureDraft({ ...features(), tool_surface_mode: e.currentTarget.value as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}>
-                    <option value="compact_2">极限双工具</option>
-                    <option value="classic_tools">经典 8 工具</option>
-                  </select>
+                  <Select ariaLabel="工具面模式" placement="bottom-end" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(v) => { setFeatureDraft({ ...features(), tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}
+                    options={[{ value: "compact_2", label: "极限双工具" }, { value: "classic_tools", label: "经典 8 工具" }]} />
                 </div>
               </div>
+              <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
               <details class="advanced">
                 <summary>高级：内部标志名</summary>
                 <dl class="facts mono">
@@ -337,11 +315,14 @@ export function Settings(props: SettingsProps) {
               <div class="card">
                 <div class="row">
                   <div class="row-l"><div>保存目标</div><div class="row-d">切换不会丢草稿，只改变保存写到哪里</div></div>
-                  <select aria-label="作用范围" value={scope()} onChange={(e) => setScope(e.currentTarget.value as "machine" | "project")}>
-                    <option value="machine">本机（所有项目）</option>
-                    <option value="project">当前项目</option>
-                  </select>
+                  <Select ariaLabel="作用范围" placement="bottom-end" value={scope()} onChange={(v) => setScope(v as "machine" | "project")}
+                    options={[{ value: "machine", label: "本机（所有项目）" }, { value: "project", label: "当前项目" }]} />
                 </div>
+                <Show when={props.listModels && props.setModelEnabled}>
+                  <div class="row">
+                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                  </div>
+                </Show>
               </div>
               <Show when={tierUnavailable()}><p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p></Show>
               <div class="tier-grid">
@@ -354,7 +335,7 @@ export function Settings(props: SettingsProps) {
                       </div>
                       <div class="tier-row">
                         <span class="tier-k">主模型</span>
-                        <div class="tier-v"><ModelChoice target={binding(tier).primary} providers={props.providers} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "primary", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} /></div>
+                        <div class="tier-v"><ModelChoice target={binding(tier).primary} providers={props.providers} pool={props.pool} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "primary", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} /></div>
                       </div>
                       <div class="tier-row">
                         <span class="tier-k">备选</span>
@@ -362,14 +343,14 @@ export function Settings(props: SettingsProps) {
                           <Show
                             when={binding(tier).fallback}
                             fallback={
-                              <button type="button" class="btn-link" disabled={tierUnavailable() || saving() || !props.providers.some((p) => p.available)} onClick={() => { const p = props.providers.find((x) => x.available); if (p) editTier(tier, "fallback", { provider_id: p.provider_id, model_id: p.models[0] ?? "", default_thinking: "off" }); }}>
+                              <button type="button" class="btn-link" disabled={tierUnavailable() || saving() || !props.providers.some((p) => p.available)} onClick={() => { const p = props.providers.find((x) => x.available); if (p) editTier(tier, "fallback", { provider_id: p.provider_id, model_id: (props.pool?.find((m) => m.provider_id === p.provider_id)?.model_id) ?? p.models[0] ?? "", default_thinking: "off" }); }}>
                                 <Icon name="plus" size={14} /> 添加备选
                               </button>
                             }
                           >
                             {(fb) => (
                               <>
-                                <ModelChoice target={fb()} providers={props.providers} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "fallback", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} />
+                                <ModelChoice target={fb()} providers={props.providers} pool={props.pool} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "fallback", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} />
                                 <button type="button" class="btn-ghost btn-sm" disabled={tierUnavailable() || saving()} onClick={() => editTier(tier, "fallback", null)}>清除备选</button>
                               </>
                             )}
@@ -392,13 +373,18 @@ export function Settings(props: SettingsProps) {
                   patch={(v) => setDecisionDraft((s) => (s ? { ...s, ...v } : s))}
                   onRefresh={refreshDecision}
                   busy={decisionBusy() || saving()}
+                  onDeleteKey={props.deleteDecisionKey ? async (keyId) => {
+                    const next = await props.deleteDecisionKey!(keyId);
+                    setDecisionSaved(next);
+                    setDecisionDraft((d) => (d ? { ...d, keys: next.keys, saved_keys: next.saved_keys, environment_keys: next.environment_keys, configured: next.configured, reason: next.reason } : { ...next }));
+                  } : undefined}
                 />
               </Show>
             </Show>
 
             <Show when={props.section === "providers"}>
               <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
-              <ProvidersSection items={props.providers} draft={providerDraft()} onDraft={setProviderDraft} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} />
+              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
             </Show>
 
             <Show when={props.section === "devices"}>
@@ -425,11 +411,9 @@ export function Settings(props: SettingsProps) {
                   </div>
                 </div>
                 <div class="row">
-                  <div class="row-l"><div>语言</div><div class="row-d">目前只提供中文界面；English 尚未实现，选项为占位</div></div>
-                  <select aria-label="界面语言" value={langPref()} onChange={(e) => setLangPref(e.currentTarget.value as "zh" | "en")}>
-                    <option value="zh">中文</option>
-                    <option value="en" disabled>English（暂未提供）</option>
-                  </select>
+                  <div class="row-l"><div>语言</div><div class="row-d">界面只用中文；英文界面将在这里切换，目前尚未提供</div></div>
+                  <Select ariaLabel="界面语言" placement="bottom-end" value={langPref()} onChange={(v) => setLangPref(v as "zh" | "en")}
+                    options={[{ value: "zh", label: "中文" }, { value: "en", label: "English", hint: "暂未提供", disabled: true }]} />
                 </div>
               </div>
             </Show>

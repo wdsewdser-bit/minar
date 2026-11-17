@@ -22,6 +22,9 @@ export interface DecisionSettings {
   max_files: number;
   timeout_ms: number;
   keys?: Array<{ index: number; suffix: string; status: string; exhausted_until_ms: number; cooldown_until_ms: number }>;
+  /** 可删除的稳定引用：保存态与环境变量态 / Stable deletable references (saved and environment keys). */
+  saved_keys?: Array<{ key_id: string; source: "saved"; suffix: string }>;
+  environment_keys?: Array<{ key_id: string; source: "environment"; name: string }>;
   configured: boolean;
   reason: string | null;
 }

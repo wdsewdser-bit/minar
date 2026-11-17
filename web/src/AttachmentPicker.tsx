@@ -1,6 +1,7 @@
 import {For,Show,createSignal,onCleanup} from "solid-js";
 import {randomUuid} from "./uuid.ts";
 import {fileError,uploadFile,attachmentUrl,type AttachmentDraft,type UploadedAttachment} from "./attachmentsCore.ts";
+import {Icon} from "./ui.tsx";
 import "./attachments.css";
 export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>string,notice:(s:string)=>void){
  const [all,setAll]=createSignal<AttachmentDraft[]>([]);const aborters=new Map<string,()=>void>();
@@ -24,20 +25,29 @@ export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>str
  onCleanup(()=>{for(const f of aborters.values())f();for(const a of all())if(a.preview)URL.revokeObjectURL(a.preview);});
  return {items,add,remove,retry:upload,clear,ready:()=>items().every(a=>a.status==="ready"),ids:()=>items().flatMap(a=>a.uploaded?[a.uploaded.id]:[])};
 }
-export function AttachmentPicker(props:{items:AttachmentDraft[];onFiles:(f:File[])=>void;onRemove:(k:string)=>void;onRetry:(a:AttachmentDraft)=>void;notice?:string}){
+const fmtSize=(n:number)=>n>=1048576?`${(n/1048576).toFixed(1)} MB`:n>=1024?`${Math.round(n/1024)} KB`:`${n} B`;
+/** 附件入口：按钮（放在输入栏左下）与草稿卡（放在输入框上方）分开渲染 / Button and draft cards render separately. */
+export function AttachmentPicker(props:{items:AttachmentDraft[];onFiles:(f:File[])=>void;onRemove:(k:string)=>void;onRetry:(a:AttachmentDraft)=>void;notice?:string;part?:"button"|"drafts"}){
  let input:HTMLInputElement|undefined;
- return <><button class="attachment-add" type="button" aria-label="添加图片或文件" title="添加图片或文件（也可粘贴或拖入）" onClick={()=>input?.click()}>＋</button>
- <input ref={input} hidden type="file" multiple aria-label="选择图片或文件" onChange={e=>{props.onFiles(Array.from(e.currentTarget.files??[]));e.currentTarget.value="";}} />
- <Show when={props.items.length}><div class="attachment-drafts"><For each={props.items}>{a=><div class="attachment-card">
- <Show when={a.preview}><img src={a.preview} alt={a.file.name}/></Show><span class="attachment-name">{a.file.name}</span>
- <Show when={a.status==="uploading"}><progress max="100" value={a.progress}/><span>{a.progress}%</span></Show>
- <Show when={a.status==="failed"}><span role="alert">{a.error}</span><button type="button" onClick={()=>props.onRetry(a)}>重试</button></Show>
- <button type="button" aria-label={"移除 "+a.file.name} onClick={()=>props.onRemove(a.key)}>×</button>
+ const button=()=><><button class="attachment-add icon-btn" type="button" aria-label="添加图片或文件" title="添加图片或文件（也可粘贴或拖入）" onClick={()=>input?.click()}><Icon name="plus" size={16}/></button>
+ <input ref={input} hidden type="file" multiple aria-label="选择图片或文件" onChange={e=>{props.onFiles(Array.from(e.currentTarget.files??[]));e.currentTarget.value="";}} /></>;
+ const drafts=()=><><Show when={props.items.length}><div class="attachment-drafts"><For each={props.items}>{a=><div class={`attachment-card is-${a.status}`}>
+ <Show when={a.preview} fallback={<span class="attachment-icon"><Icon name="file" size={18}/></span>}><img src={a.preview} alt={a.file.name}/></Show>
+ <span class="attachment-meta"><span class="attachment-name" title={a.file.name}>{a.file.name}</span>
+ <span class="attachment-state">
+ <Show when={a.status==="uploading"}><progress max="100" value={a.progress}/><span>上传中 {a.progress}%</span></Show>
+ <Show when={a.status==="ready"}><Icon name="check" size={12}/><span>已上传 · {fmtSize(a.file.size)}</span></Show>
+ <Show when={a.status==="failed"}><span role="alert" class="warn-text">上传失败：{a.error}</span><button type="button" class="btn-link" onClick={()=>props.onRetry(a)}>重试</button></Show>
+ </span></span>
+ <button type="button" class="icon-btn attachment-remove" aria-label={"移除 "+a.file.name} onClick={()=>props.onRemove(a.key)}><Icon name="close" size={13}/></button>
  </div>}</For></div></Show><Show when={props.notice&&props.items.some(a=>a.file.type.startsWith("image/"))}><div class="attachment-notice" role="status">{props.notice}</div></Show></>;
+ return <>{props.part!=="drafts"&&button()}{props.part!=="button"&&drafts()}</>;
 }
+/** 消息里的附件只显示文件卡（名称、大小）；给模型的内部提示不显示 / Message attachments show file cards only. */
 export function MessageAttachments(props:{items?:UploadedAttachment[];delivery?:string}){
- return <div class="message-attachments"><For each={props.items}>{a=><a href={attachmentUrl(a)} target="_blank" rel="noopener noreferrer" download={!a.blob.media_type.startsWith("image/")?a.name:undefined}>
- <Show when={a.blob.media_type.startsWith("image/")}><img src={attachmentUrl(a)} alt={a.name} loading="lazy"/></Show><span>{a.name}</span>
+ return <Show when={props.items?.length}><div class="message-attachments"><For each={props.items}>{a=><a class={a.blob.media_type.startsWith("image/")?"att image":"att file"} href={attachmentUrl(a)} target="_blank" rel="noopener noreferrer" download={!a.blob.media_type.startsWith("image/")?a.name:undefined} title={a.name}>
+ <Show when={a.blob.media_type.startsWith("image/")} fallback={<span class="attachment-icon"><Icon name="file" size={18}/></span>}><img src={attachmentUrl(a)} alt={a.name} loading="lazy"/></Show>
+ <span class="attachment-meta"><span class="attachment-name">{a.name}</span><span class="attachment-state">{typeof a.blob.bytes==="number"?fmtSize(a.blob.bytes):""}</span></span>
  <Show when={a.blob.media_type.startsWith("image/")&&props.delivery==="skipped"}><span class="attachment-notice">图片未送达</span></Show>
- </a>}</For></div>;
+ </a>}</For></div></Show>;
 }

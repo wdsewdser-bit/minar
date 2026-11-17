@@ -1,6 +1,6 @@
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import { decisionNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
-import { Toggle } from "./ui.tsx";
+import { Icon, Select, Toggle } from "./ui.tsx";
 
 /**
  * 决策 API 分区，只编辑草稿；持久化统一走设置页底部保存条 / Decision API section; edits a draft only,
@@ -14,7 +14,15 @@ export function DecisionSection(props: {
   patch: (value: Partial<Settings>) => void;
   onRefresh: () => void;
   busy: boolean;
+  onDeleteKey?: (keyId: string) => Promise<void>;
 }) {
+  const [keyBusy, setKeyBusy] = createSignal("");
+  const [keyError, setKeyError] = createSignal("");
+  const removeKey = async (keyId: string, label: string) => {
+    if (!props.onDeleteKey || !window.confirm(`删除 ${label}？保存态密钥会从本机加密存储中移除，环境变量引用只是不再使用该编号。`)) return;
+    setKeyBusy(keyId); setKeyError("");
+    try { await props.onDeleteKey(keyId); } catch (e) { setKeyError("删除失败：" + (e instanceof Error ? e.message : String(e))); } finally { setKeyBusy(""); }
+  };
   const num = (fn: (n: number) => void) => (e: InputEvent & { currentTarget: HTMLInputElement }) => fn(Number(e.currentTarget.value));
   return (
     <>
@@ -32,10 +40,8 @@ export function DecisionSection(props: {
             <div class="card">
               <div class="row">
                 <div class="row-l"><div>预取分流后端</div><div class="row-d">回答前的预取分流由谁来判断</div></div>
-                <select aria-label="预取分流后端" value={s().prefetch_backend} onChange={(e) => props.patch({ prefetch_backend: e.currentTarget.value as Settings["prefetch_backend"] })}>
-                  <option value="low">low 档模型（默认）</option>
-                  <option value="gemini">Gemini 决策 API</option>
-                </select>
+                <Select ariaLabel="预取分流后端" placement="bottom-end" value={s().prefetch_backend} onChange={(v) => props.patch({ prefetch_backend: v as Settings["prefetch_backend"] })}
+                  options={[{ value: "low", label: "low 档模型（默认）" }, { value: "gemini", label: "Gemini 决策 API" }]} />
               </div>
             </div>
 
@@ -48,20 +54,16 @@ export function DecisionSection(props: {
               <Show when={s().auto_tier}>
                 <div class="row">
                   <div class="row-l"><div>自动模式</div></div>
-                  <select aria-label="自动模式" value={s().auto_tier_mode ?? "effort"} onChange={(e) => props.patch({ auto_tier_mode: e.currentTarget.value as Settings["auto_tier_mode"] })}>
-                    <option value="effort">仅调整当前模型思考强度（默认）</option>
-                    <option value="tier">切换 low / med / high 档位</option>
-                  </select>
+                  <Select ariaLabel="自动模式" placement="bottom-end" width={280} value={s().auto_tier_mode ?? "effort"} onChange={(v) => props.patch({ auto_tier_mode: v as Settings["auto_tier_mode"] })}
+                    options={[{ value: "effort", label: "仅调整当前模型思考强度（默认）" }, { value: "tier", label: "切换 low / med / high 档位" }]} />
                 </div>
                 <div class="row">
                   <div class="row-l">
                     <div>降档保守策略</div>
                     <div class="row-d">同一模型仅调思考时，Claude / GPT 订阅可自由升降；换模型、第三方或 AGY 改思考会重建缓存，默认连续两轮同一降档建议才采用。0 表示只升不降。未知模型或不支持独立 effort 的后端保留现状，仅在回合开始时调整。</div>
                   </div>
-                  <select aria-label="降档保守策略" value={s().tier_downgrade_confirmations ?? 2} onChange={(e) => props.patch({ tier_downgrade_confirmations: Number(e.currentTarget.value) })}>
-                    <option value="0">只升不降</option>
-                    <For each={[2, 3, 4, 5, 6, 7, 8, 9, 10]}>{(n) => <option value={n}>连续 {n} 次相同建议才降档</option>}</For>
-                  </select>
+                  <Select ariaLabel="降档保守策略" placement="bottom-end" width={260} value={String(s().tier_downgrade_confirmations ?? 2)} onChange={(v) => props.patch({ tier_downgrade_confirmations: Number(v) })}
+                    options={[{ value: "0", label: "只升不降" }, ...[2, 3, 4, 5, 6, 7, 8, 9, 10].map((n) => ({ value: String(n), label: `连续 ${n} 次相同建议才降档` }))]} />
                 </div>
               </Show>
               <div class="row">
@@ -103,45 +105,60 @@ export function DecisionSection(props: {
                   <div class="row-l"><div>或设置多个新 key</div><div class="row-d">每行一个，仅加密保存；保存后不回显</div></div>
                   <textarea aria-label="决策 API 新密钥" class="secret" autocomplete="off" spellcheck={false} value={props.keyText} onInput={(e) => props.onKey(e.currentTarget.value)} />
                 </div>
-                <For each={s().keys ?? []}>
+                <Show when={keyError()}><p class="inline-alert" role="alert">{keyError()}</p></Show>
+                <For each={s().saved_keys ?? []}>
                   {(k) => (
                     <div class="row">
-                      <div class="row-l"><div>Key {k.index}</div><div class="row-d mono">…{k.suffix}</div></div>
-                      <span class="muted">{k.status}<Show when={k.cooldown_until_ms > Date.now()}> · 冷却至 {new Date(k.cooldown_until_ms).toLocaleString("zh-CN")}</Show></span>
+                      <div class="row-l"><div>已保存的密钥</div><div class="row-d mono">…{k.suffix}</div></div>
+                      <span class="muted">{s().keys?.find((x) => x.suffix === k.suffix)?.status ?? ""}</span>
+                      <Show when={props.onDeleteKey}><button type="button" class="btn-ghost btn-sm danger-text" disabled={keyBusy() === k.key_id} aria-label={`删除密钥 …${k.suffix}`} onClick={() => void removeKey(k.key_id, `密钥 …${k.suffix}`)}><Icon name="trash" size={14} />{keyBusy() === k.key_id ? "删除中…" : "删除"}</button></Show>
                     </div>
                   )}
                 </For>
+                <For each={s().environment_keys ?? []}>
+                  {(k) => (
+                    <div class="row">
+                      <div class="row-l"><div>环境变量</div><div class="row-d mono">{k.name}</div></div>
+                      <Show when={props.onDeleteKey}><button type="button" class="btn-ghost btn-sm danger-text" disabled={keyBusy() === k.key_id} aria-label={`删除环境变量引用 ${k.name}`} onClick={() => void removeKey(k.key_id, `环境变量 ${k.name}`)}><Icon name="trash" size={14} />{keyBusy() === k.key_id ? "删除中…" : "删除"}</button></Show>
+                    </div>
+                  )}
+                </For>
+                <Show when={!s().saved_keys && !s().environment_keys}>
+                  <For each={s().keys ?? []}>
+                    {(k) => (
+                      <div class="row">
+                        <div class="row-l"><div>Key {k.index}</div><div class="row-d mono">…{k.suffix}</div></div>
+                        <span class="muted">{k.status}<Show when={k.cooldown_until_ms > Date.now()}> · 冷却至 {new Date(k.cooldown_until_ms).toLocaleString("zh-CN")}</Show></span>
+                      </div>
+                    )}
+                  </For>
+                </Show>
               </div>
 
-              <h3 class="group-h">预取策略</h3>
+              <h3 class="group-h">预取方式</h3>
               <div class="card">
                 <div class="row">
-                  <div class="row-l"><div>省钱预取第二阶段</div><div class="row-d">本地优先、显示进度并可跳过；默认关闭</div></div>
-                  <Toggle label="省钱预取第二阶段" checked={s().prefetch_next ?? false} onChange={(v) => props.patch({ prefetch_next: v })} />
-                </div>
-                <Show when={s().prefetch_next}>
-                  <div class="row">
-                    <div class="row-l"><div>净成本门槛</div><div class="row-d">同价不派子代理；仅故障验收时关闭</div></div>
-                    <Toggle label="预取净成本门槛" checked={s().prefetch_cost_gate ?? true} onChange={(v) => props.patch({ prefetch_cost_gate: v })} />
-                  </div>
-                </Show>
-                <div class="row">
-                  <div class="row-l"><div>预取模式</div></div>
-                  <select aria-label="预取模式" value={s().prefetch_mode ?? "agent"} onChange={(e) => {
-                    const mode = e.currentTarget.value as Settings["prefetch_mode"];
-                    props.patch({ prefetch_mode: mode, ...(mode !== "agent" ? { prefetch_locate: mode } : {}) });
-                  }}>
-                    <option value="agent">只读调查子代理（默认）</option>
-                    <option value="local">本地 grep 定位</option>
-                    <option value="low">low 档模型定位</option>
-                  </select>
+                  <div class="row-l"><div>先判断要不要预取，需要时由低价模型只读调查</div><div class="row-d">决策 API 不可用时自动改用本地定位兜底，无需手动选择。</div></div>
+                  <Show when={(s().prefetch_mode ?? "agent") !== "agent"} fallback={<span class="tag ok">默认</span>}>
+                    <button type="button" class="btn-secondary btn-sm" onClick={() => props.patch({ prefetch_mode: "agent" })}>恢复默认</button>
+                  </Show>
                 </div>
               </div>
             </Show>
 
             <details class="advanced">
-              <summary>高级：技术参数</summary>
+              <summary>高级：技术参数与开发开关</summary>
               <div class="card">
+                <div class="row">
+                  <div class="row-l"><div>省钱预取第二阶段（开发）</div><div class="row-d">本地优先、显示进度并可跳过；默认关闭</div></div>
+                  <Toggle label="省钱预取第二阶段" checked={s().prefetch_next ?? false} onChange={(v) => props.patch({ prefetch_next: v })} />
+                </div>
+                <Show when={s().prefetch_next}>
+                  <div class="row">
+                    <div class="row-l"><div>净成本门槛（开发）</div><div class="row-d">同价不派子代理；仅故障验收时关闭</div></div>
+                    <Toggle label="预取净成本门槛" checked={s().prefetch_cost_gate ?? true} onChange={(v) => props.patch({ prefetch_cost_gate: v })} />
+                  </div>
+                </Show>
                 <div class="row"><div class="row-l"><div>升档置信门槛</div></div><input class="num" aria-label="升档置信门槛" type="number" min="0" max="1" step="0.01" value={s().tier_upgrade_threshold ?? 0.6} onInput={num((n) => props.patch({ tier_upgrade_threshold: n }))} /></div>
                 <div class="row"><div class="row-l"><div>降档置信门槛</div></div><input class="num" aria-label="降档置信门槛" type="number" min="0" max="1" step="0.01" value={s().tier_downgrade_threshold ?? 0.85} onInput={num((n) => props.patch({ tier_downgrade_threshold: n }))} /></div>
                 <div class="row"><div class="row-l"><div>防滑坡保护轮数</div></div><input class="num" aria-label="防滑坡保护轮数" type="number" min="0" max="20" value={s().tier_slump_protection_turns ?? 3} onInput={num((n) => props.patch({ tier_slump_protection_turns: n }))} /></div>

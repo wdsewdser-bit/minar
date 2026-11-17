@@ -1,37 +1,105 @@
-import { For, Show } from "solid-js";
+import { For, Show, createSignal } from "solid-js";
 import type { ProviderStatus } from "./providerCore.ts";
-import type { ProviderDraft } from "./settingsSave.ts";
-import { Icon } from "./ui.tsx";
-import { zhOnly } from "./prefs.ts";
+import { validateProviderDraft, type ProviderDraft } from "./settingsSave.ts";
+import type { ProviderDeleteResult } from "./types.ts";
+import { Dialog, Icon, Select } from "./ui.tsx";
+import { zhOnly, zhReason } from "./prefs.ts";
 
 const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
 const CONVERSATION: Record<string, string> = { unverified: "待验证", ready: "已验证", auth_invalid: "认证无效", unavailable: "不可用" };
-const SOURCE: Record<string, string> = { fallback: "回退列表", discovered: "已发现", sdk: "SDK", config: "配置" };
+const SOURCE: Record<string, string> = { fallback: "回退列表", discovered: "已发现", sdk: "SDK", config: "配置", api: "接口拉取" };
+const KIND_OPTIONS = [
+  { value: "chat_completions", label: "OpenAI chat" },
+  { value: "responses", label: "OpenAI responses" },
+  { value: "deepseek", label: "DeepSeek" },
+  { value: "anthropic", label: "Anthropic" },
+];
 
 export const EMPTY_PROVIDER_DRAFT: ProviderDraft = { id: "", url: "", keyEnv: "", kind: "chat_completions" };
 
+/** 删除接口的错误码转中文 / Chinese text for provider.delete errors. */
+export function providerDeleteError(err: unknown): string {
+  const raw = err instanceof Error ? err.message : String(err);
+  const code = (err as { codeName?: string } | null)?.codeName ?? raw;
+  if (/PROVIDER_BUSY/.test(code + raw)) return "有回合正在运行或待提交，等回合完成后再删除";
+  if (/BUILTIN_CHATGPT/.test(code + raw)) return "ChatGPT 是内置供应商，不能删除；请用上方“取消登录”退出";
+  if (/KEY_DELETE_FAILED/.test(code + raw)) return "本地密钥清理失败，供应商未删除";
+  if (/FORBIDDEN/.test(raw)) return "当前设备没有管理权限";
+  return "删除失败：" + raw.split(/\r?\n/)[0];
+}
+
+/** 可编辑的原生 API 表单：卡片内展开，有明确的“保存并检测” / Inline native API form with an explicit save-and-check. */
+function ProviderForm(props: { initial: ProviderDraft; idLocked?: boolean; onSave: (d: ProviderDraft) => Promise<string>; onCancel?: () => void; submitLabel?: string }) {
+  const [d, setD] = createSignal<ProviderDraft>({ ...props.initial });
+  const [busy, setBusy] = createSignal(false);
+  const [msg, setMsg] = createSignal<{ ok: boolean; text: string } | null>(null);
+  const submit = async (e: Event) => {
+    e.preventDefault();
+    const invalid = validateProviderDraft(d());
+    if (invalid) { setMsg({ ok: false, text: invalid }); return; }
+    setBusy(true); setMsg(null);
+    try { setMsg({ ok: true, text: zhOnly(await props.onSave(d())) }); }
+    catch (err) { setMsg({ ok: false, text: "保存失败：" + (err instanceof Error ? err.message : String(err)) }); }
+    finally { setBusy(false); }
+  };
+  return (
+    <form class="provider-form" onSubmit={(e) => void submit(e)}>
+      <label class="field"><span>供应商 ID</span><input aria-label="供应商 ID" value={d().id} disabled={props.idLocked} placeholder="字母、数字、下划线或连字符" onInput={(e) => setD({ ...d(), id: e.currentTarget.value })} /></label>
+      <label class="field"><span>地址</span><input aria-label="供应商地址" type="url" placeholder="https://api.example.com/v1" value={d().url} onInput={(e) => setD({ ...d(), url: e.currentTarget.value })} /></label>
+      <label class="field"><span>密钥环境变量名（填变量名，不是密钥值）</span><input aria-label="密钥环境变量名" placeholder="MY_API_KEY" value={d().keyEnv} onInput={(e) => setD({ ...d(), keyEnv: e.currentTarget.value })} /></label>
+      <div class="field"><span>协议</span><Select ariaLabel="协议" value={d().kind} options={KIND_OPTIONS} onChange={(v) => setD({ ...d(), kind: v })} /></div>
+      <Show when={msg()}><p class={msg()!.ok ? "form-msg ok" : "inline-alert"} role="status">{msg()!.text}</p></Show>
+      <div class="form-actions">
+        <Show when={props.onCancel}><button type="button" class="btn-secondary btn-sm" disabled={busy()} onClick={props.onCancel}>取消</button></Show>
+        <button type="submit" class="btn-primary btn-sm" disabled={busy()}>{busy() ? "保存并检测中…" : props.submitLabel ?? "保存并检测"}</button>
+      </div>
+    </form>
+  );
+}
+
 /**
- * 供应商分区：状态卡即时重检；原生 API 表单只填草稿，保存走底部保存条 /
- * Provider cards recheck immediately; the native API form edits a draft saved via the save bar.
+ * 供应商分区：状态卡可重检、在卡内编辑（保存并检测）、删除（先列出引用再确认）/
+ * Provider cards: recheck, inline edit with save-and-check, and delete with a reference confirmation.
  */
 export function ProvidersSection(props: {
   items: ProviderStatus[];
-  draft: ProviderDraft;
-  onDraft: (d: ProviderDraft) => void;
   onRecheck: (id: string) => void;
   busyId: string;
   checkError: string;
+  canManage: boolean;
+  onSave: (provider: Record<string, unknown>) => Promise<string>;
+  onDelete?: (id: string, force: boolean) => Promise<ProviderDeleteResult>;
 }) {
+  const [editing, setEditing] = createSignal("");
+  const [adding, setAdding] = createSignal(false);
+  const [del, setDel] = createSignal<{ id: string; refs: ProviderDeleteResult["references"] | null; busy: boolean; error: string; done?: ProviderDeleteResult } | null>(null);
   const status = (p: ProviderStatus) =>
     p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] : ["warn", "不可用"];
+  const save = (d: ProviderDraft) =>
+    props.onSave({ id: d.id.trim(), kind: d.kind, base_url: d.url.trim(), api_key_env: d.keyEnv.trim(), models: props.items.find((p) => p.provider_id === d.id)?.models ?? [] });
+  const builtin = (p: ProviderStatus) => p.provider_id === "chatgpt" || p.kind === "chatgpt";
+  // 第一次确认后才调用；服务端若要求确认（有引用），列出引用再二次确认并 force / Confirm first; force only after showing references.
+  const startDelete = (id: string) => setDel({ id, refs: null, busy: false, error: "" });
+  const confirmDelete = async () => {
+    const cur = del();
+    if (!cur || !props.onDelete) return;
+    setDel({ ...cur, busy: true, error: "" });
+    try {
+      const r = await props.onDelete(cur.id, cur.refs !== null);
+      if (r.deleted) setDel({ ...cur, busy: false, done: r, refs: r.references });
+      else setDel({ ...cur, busy: false, refs: r.references ?? [] });
+    } catch (e) { setDel({ ...cur, busy: false, error: providerDeleteError(e) }); }
+  };
+  const refText = (r: ProviderDeleteResult["references"][number]) =>
+    r.kind === "tier" ? `档位 ${r.tier ?? "?"}（${r.scope === "project" ? "项目" : "本机"}）${r.primary ? "主模型" : ""}${r.fallback ? "备选" : ""}` : `会话「${r.title || r.session_id}」`;
   return (
     <>
       <div class="note-box">原生 API 直连上游，不经过 CPA。这里只保存密钥所在的环境变量名，不保存密钥值。</div>
-      <Show when={props.checkError}><p class="inline-alert" role="alert">检测失败：{props.checkError}</p></Show>
+      <Show when={props.checkError}><p class="inline-alert" role="alert">检测失败：{zhOnly(props.checkError)}</p></Show>
       <div class="provider-list">
         <For each={props.items} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
           {(p) => (
-            <article class="card provider-card">
+            <article class={`card provider-card${editing() === p.provider_id ? " editing" : ""}`}>
               <div class="provider-head">
                 <div class="provider-name">
                   <strong>{p.provider_id}</strong>
@@ -41,12 +109,18 @@ export function ProvidersSection(props: {
                   <button type="button" class="btn-secondary btn-sm" disabled={!!props.busyId} onClick={() => props.onRecheck(p.provider_id)}>
                     <Icon name="refresh" size={14} />{props.busyId === p.provider_id ? "检测中…" : "重新检测"}
                   </button>
-                  <Show when={p.api_key_env}>
-                    <button type="button" class="btn-ghost btn-sm" disabled={!!props.busyId} onClick={() => props.onDraft({ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, kind: p.kind })}>编辑</button>
+                  <Show when={p.api_key_env && props.canManage}>
+                    <button type="button" class="btn-ghost btn-sm" aria-expanded={editing() === p.provider_id} onClick={() => setEditing(editing() === p.provider_id ? "" : p.provider_id)}><Icon name="edit" size={14} />{editing() === p.provider_id ? "收起" : "编辑"}</button>
+                  </Show>
+                  <Show when={props.onDelete && props.canManage && !builtin(p)}>
+                    <button type="button" class="btn-ghost btn-sm danger-text" onClick={() => startDelete(p.provider_id)}><Icon name="trash" size={14} />删除</button>
                   </Show>
                 </div>
               </div>
-              <p class="provider-reason">{zhOnly(p.reason)}</p>
+              <p class="provider-reason" title={p.reason}>{zhReason(p.reason, p.available)}</p>
+              <Show when={editing() === p.provider_id}>
+                <ProviderForm initial={{ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, kind: p.kind }} idLocked onSave={save} onCancel={() => setEditing("")} />
+              </Show>
               <dl class="facts">
                 <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>
                 <dt>检测时间</dt><dd>{p.checked_at_ms ? new Date(p.checked_at_ms).toLocaleString("zh-CN") : "检测中"}</dd>
@@ -58,7 +132,7 @@ export function ProvidersSection(props: {
                   <dd>请在电脑终端登录：<code>{p.kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：<code>{p.kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。</dd>
                 </Show>
                 <dt>模型来源</dt><dd>{SOURCE[p.models_source] ?? p.models_source}</dd>
-                <dt>模型</dt><dd class="mono wrap">{p.models.join(", ") || "—"}</dd>
+                <dt>模型</dt><dd>{p.models.length} 个<span class="muted">（启用与隐藏在“模型档位 · 可用模型”里设置）</span></dd>
                 <Show when={p.models_supplemental?.length}><dt>补充</dt><dd>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd></Show>
               </dl>
               <Show when={p.last_error}><details class="raw"><summary>对话失败原因</summary><pre>{p.last_error}</pre></details></Show>
@@ -68,34 +142,46 @@ export function ProvidersSection(props: {
         </For>
       </div>
 
-      <h3 class="group-h">添加 / 编辑原生 API</h3>
-      <div class="card">
-        <div class="row">
-          <div class="row-l"><div>供应商 ID</div><div class="row-d">字母、数字、下划线或连字符；与已有 ID 相同即为编辑</div></div>
-          <input aria-label="供应商 ID" value={props.draft.id} onInput={(e) => props.onDraft({ ...props.draft, id: e.currentTarget.value })} />
-        </div>
-        <div class="row">
-          <div class="row-l"><div>地址</div></div>
-          <input aria-label="供应商地址" type="url" placeholder="https://api.example.com/v1" value={props.draft.url} onInput={(e) => props.onDraft({ ...props.draft, url: e.currentTarget.value })} />
-        </div>
-        <div class="row">
-          <div class="row-l"><div>密钥环境变量名</div><div class="row-d">填变量名，不是密钥值</div></div>
-          <input aria-label="密钥环境变量名" placeholder="MY_API_KEY" value={props.draft.keyEnv} onInput={(e) => props.onDraft({ ...props.draft, keyEnv: e.currentTarget.value })} />
-        </div>
-        <div class="row">
-          <div class="row-l"><div>协议</div></div>
-          <select aria-label="协议" value={props.draft.kind} onChange={(e) => props.onDraft({ ...props.draft, kind: e.currentTarget.value })}>
-            <option value="chat_completions">OpenAI chat</option>
-            <option value="responses">OpenAI responses</option>
-            <option value="deepseek">DeepSeek</option>
-            <option value="anthropic">Anthropic</option>
-          </select>
-        </div>
-        <div class="row">
-          <span class="muted">保存后会检测连通性并拉取模型列表，结果在保存条里逐项报告。</span>
-          <button type="button" class="btn-ghost btn-sm" onClick={() => props.onDraft({ ...EMPTY_PROVIDER_DRAFT })}>清空表单</button>
-        </div>
-      </div>
+      <Show when={props.canManage}>
+        <Show when={adding()} fallback={<button type="button" class="btn-secondary add-provider" onClick={() => setAdding(true)}><Icon name="plus" size={14} />添加原生 API 供应商</button>}>
+          <div class="card provider-card editing">
+            <div class="provider-head"><strong>添加原生 API 供应商</strong></div>
+            <ProviderForm initial={{ ...EMPTY_PROVIDER_DRAFT }} onSave={async (d) => { const note = await save(d); setAdding(false); return note; }} onCancel={() => setAdding(false)} />
+          </div>
+        </Show>
+      </Show>
+
+      <Show when={del()}>
+        {(cur) => (
+          <Dialog
+            title={cur().done ? "供应商已删除" : `删除供应商「${cur().id}」？`}
+            busy={cur().busy}
+            onClose={() => setDel(null)}
+            footer={<Show when={!cur().done} fallback={<button type="button" class="btn-primary" onClick={() => setDel(null)}>知道了</button>}>
+              <button type="button" class="btn-secondary" disabled={cur().busy} onClick={() => setDel(null)}>取消</button>
+              <button type="button" class="btn-danger" disabled={cur().busy} onClick={() => void confirmDelete()}>{cur().busy ? "处理中…" : cur().refs ? "仍然删除" : "确认删除"}</button>
+            </Show>}
+          >
+            <Show when={cur().error}><p class="inline-alert" role="alert">{cur().error}</p></Show>
+            <Show when={cur().done} fallback={
+              <>
+                <p>删除后会移除该供应商配置并清理它在本机保存的密钥变量（不会撤销远端账号）。</p>
+                <Show when={cur().refs === null}><p class="muted">删除前会先检查是否有档位或会话在用它。</p></Show>
+                <Show when={(cur().refs ?? []).length > 0}>
+                  <p>以下档位和会话仍引用它。删除后它们会显示“已失效”，发送前需要重新选择模型，不会自动换成别的供应商：</p>
+                  <ul class="ref-list"><For each={cur().refs ?? []}>{(r) => <li>{refText(r)}</li>}</For></ul>
+                </Show>
+              </>
+            }>
+              <p>已删除「{cur().id}」。</p>
+              <Show when={(cur().done!.references ?? []).length > 0}>
+                <p class="inline-alert">以下档位或会话仍指向它，已标为“已失效”，请到“模型档位”或会话里重新选择：</p>
+                <ul class="ref-list"><For each={cur().done!.references}>{(r) => <li>{refText(r)}</li>}</For></ul>
+              </Show>
+            </Show>
+          </Dialog>
+        )}
+      </Show>
     </>
   );
 }

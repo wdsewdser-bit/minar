@@ -9,14 +9,14 @@ import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./To
 import { MessageList } from "./Messages.tsx";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
-import { ApprovalCards, Composer, SessionControls, policyLabel } from "./Composer.tsx";
+import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
-import { thinkingLabel } from "./ModelChoice.tsx";
-import { applyTheme, themePref, zhOnly } from "./prefs.ts";
+import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
+import { applyTheme, themePref, zhOnly, zhReason } from "./prefs.ts";
 import type { SessionFilter } from "./uiCore.ts";
-import { Dialog, Icon, Sheet } from "./ui.tsx";
+import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { Tier, TierBindingTarget } from "./types.ts";
+import type { ContextUsage, CurrentProvider, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
 import {
   HarnessRpcClient,
   RpcError,
@@ -66,6 +66,10 @@ export function App() {
   const { state, dispatch } = createAppStore();
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
   const [cacheKeepalive,setCacheKeepalive]=createSignal<import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null>(null);
+  /** usage.get 返回的当前供应商归属与上下文用量 / Current-provider attribution and context usage from usage.get. */
+  const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
+  const [usageContext,setUsageContext]=createSignal<ContextUsage|null>(null);
+  const applyUsage=(res:Partial<UsageResult>&{cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus})=>{setCacheKeepalive(res.cache_keepalive??null);setCurrentProvider(res.current_provider??null);setUsageContext(res.context_usage??null);};
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
   const [settingsDirty, setSettingsDirty] = createSignal(false);
@@ -328,7 +332,7 @@ export function App() {
         }>("usage.get", {session_id:state().activeSessionId??undefined});
         if (usageRes?.refreshing) setUsageRefreshPending(true);
         if (usageRes) {
-          setCacheKeepalive(usageRes.cache_keepalive??null);
+          applyUsage(usageRes as Partial<UsageResult>);
           dispatch({
             type: "usage.updated",
             quotaBuckets: usageRes.quota_buckets,
@@ -355,7 +359,7 @@ export function App() {
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
         void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean }>("usage.get", {session_id:state().activeSessionId??undefined})
           .then((res) => {
-            setCacheKeepalive(res.cache_keepalive??null);
+            applyUsage(res as Partial<UsageResult>);
             dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, cacheTtlRemainingMs:res.cache_ttl_remaining_ms??null, observedAtMs: Date.now() });
             setUsageRefreshPending(!!res.refreshing);
           }).catch(() => setUsageRefreshPending(false)).finally(() => { usageBusy = false; });
@@ -432,7 +436,7 @@ export function App() {
   });
 
   let usageSessionId:string|null|undefined;
-  createEffect(()=>{const id=state().activeSessionId;if(id!==usageSessionId){usageSessionId=id;setCacheKeepalive(null);setUsageRefreshPending(true);dispatch({type:"usage.updated",cacheTtlRemainingMs:null,observedAtMs:Date.now()});}});
+  createEffect(()=>{const id=state().activeSessionId;if(id!==usageSessionId){usageSessionId=id;setCacheKeepalive(null);setCurrentProvider(null);setUsageContext(null);setUsageRefreshPending(true);dispatch({type:"usage.updated",cacheTtlRemainingMs:null,observedAtMs:Date.now()});}});
   const remainingCacheMs = createMemo(() => {
     const base = state().cacheTtlRemainingMs;
     const obs = state().cacheTtlObservedAtMs;
@@ -941,6 +945,7 @@ export function App() {
     selection: selection(),
     target: currentTarget(),
     providers: providers(),
+    pool: state().availableModels,
     updating: updatingSession(),
     running: running(),
     policyId: activeSession()?.policyId,
@@ -955,7 +960,41 @@ export function App() {
     onConfigure: () => openSettings("providers"),
   });
 
+  const tierAutoMode = () => !!autoConfig()?.auto_tier && autoConfig()?.auto_tier_mode === "tier";
+  const effortAutoMode = () => !!autoConfig()?.auto_tier && (autoConfig()?.auto_tier_mode ?? "effort") === "effort";
+  const targetInvalid = () => currentProvider()?.selection_status === "provider_deleted" || currentTarget().selection_status === "provider_deleted";
+  /** 事件流与 usage.get 取较新的那份 / Prefer the fresher of the event stream and usage.get. */
+  const contextUsage = () => {
+    const a = activeSession()?.contextUsage, b = usageContext();
+    if (!a || !b) return a ?? b;
+    return (b.observed_at_ms ?? 0) > (a.observed_at_ms ?? 0) ? b : a;
+  };
+  const pillProps = () => ({
+    target: currentTarget(),
+    providers: providers(),
+    pool: state().availableModels,
+    tiers: state().tiers,
+    tierReady: (t: string) => tierReady(t as Tier),
+    tierValue: activeSession()?.baseline_tier,
+    tierAuto: tierAutoMode() && selection().tier_auto,
+    tierAutoEnabled: tierAutoMode(),
+    thinkingAuto: effortAutoMode() && selection().effort_auto,
+    thinkingAutoEnabled: effortAutoMode(),
+    thinkingBaseline: selection().baseline_effort,
+    disabled: updatingSession() || running() || !activeSession(),
+    invalid: targetInvalid(),
+    summary: mobileSummary(),
+    onModel: controlsProps().onModel,
+    onThinking: (level: ThinkingLevel) => void changeSession({ thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...currentTarget(), default_thinking: level }),
+    onAutoThinking: controlsProps().onAutoThinking,
+    onTier: controlsProps().onTier,
+    onRecheck: controlsProps().onRecheck,
+    onManageModels: () => openSettings("tiers"),
+    onConfigure: () => openSettings("providers"),
+  });
+
   const quotaProps = () => ({
+    current: currentProvider(),
     order: quotaOrder,
     buckets: state().quotaBuckets,
     cacheMs: remainingCacheMs(),
@@ -1010,8 +1049,8 @@ export function App() {
     <div class="banners">
       <Show when={buildMismatch()}><div class="banner warn" role="alert"><Icon name="alert" size={15} /><span>{zhOnly(buildMismatch())}</span></div></Show>
       <Show when={authSession() && state().connection.status !== "connected"}>
-        <div class="banner info" role="status"><span class="spinner" aria-hidden="true" />
-          <span>{state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连，恢复后按 seq 续传"}</span>
+        <div class="banner thin conn" role="status"><span class={`status-dot status-${state().connection.status}`} aria-hidden="true" />
+          <span>{state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连；恢复后自动补齐消息"}</span>
         </div>
       </Show>
       <Show when={!authSession() && !showLogin()}><div class="banner info" role="status"><Icon name="info" size={15} /><span>尚未登录：先配对；已配对请等待重新连接</span></div></Show>
@@ -1131,7 +1170,7 @@ export function App() {
                   await client.call("provider.save", { provider });
                   await refreshProviders();
                   const p = providers().find((x) => x.provider_id === provider.id);
-                  return p ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${p.reason}），模型 ${p.models.length} 个` : "已保存；尚未取得检测结果";
+                  return p ? `已保存；检测：${p.available ? "可连通" : "不可用"}（${zhReason(p.reason, p.available)}），模型 ${p.models.length} 个` : "已保存；尚未取得检测结果";
                 }}
                 tiers={state().tiers}
                 availableModels={state().availableModels}
@@ -1141,6 +1180,11 @@ export function App() {
                 unsupportedMethods={state().connection.unsupportedMethods}
                 loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
                 saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
+                pool={state().availableModels}
+                listModels={async () => (await client.listModels(undefined, true)).items}
+                setModelEnabled={async (providerId, modelId, enabled) => { await client.setModelEnabled(providerId, modelId, enabled); await refreshProviders(); }}
+                deleteProvider={async (providerId, force) => { const r = await client.deleteProvider(providerId, force); if (r.deleted) await refreshProviders(); return r; }}
+                deleteDecisionKey={async (keyId) => { const s = await client.deleteDecisionKey(keyId) as DecisionSettings; setAutoConfig(s); return s; }}
                 loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
                 saveDecision={async (config, api_key) => { const s = await client.call<DecisionSettings>("decision.set", { config, api_key }); setAutoConfig(s); return s; }}
                 onSaveTier={async (scope, binding) => { await client.mutate("tier.set", buildTierSetParams(scope, binding)); dispatch({ type: "tiers.updated", tiers: state().tiers.map((t) => (t.tier === binding.tier ? binding : t)) }); }}
@@ -1196,7 +1240,8 @@ export function App() {
                 <div class="composer-dock col">
                   {approvals()}
                   <Composer
-                    attachments={<AttachmentPicker items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry} notice={imageNotice()}/>}
+                    attachments={<AttachmentPicker part="drafts" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry} notice={imageNotice()}/>}
+                    attachButton={<AttachmentPicker part="button" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry}/>}
                     hasAttachments={attachmentDrafts.items().length>0}
                     attachmentsReady={attachmentDrafts.ready()}
                     onFiles={attachmentDrafts.add}
@@ -1207,12 +1252,12 @@ export function App() {
                     sendUnsupported={isUnsupported("turn.send")}
                     running={running()}
                     delivery={delivery()}
+                    onDelivery={setDelivery}
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
-                    controls={<SessionControls layout="bar" {...controlsProps()} />}
-                    mobileSummary={mobileSummary()}
-                    onOpenControls={() => setSheet("controls")}
+                    left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
+                    right={<><Show when={activeSession()}><ModelThinkingPill {...pillProps()} /></Show><ContextRing usage={contextUsage()} /></>}
                   />
                   <div class="composer-status" role="status">{statusLine()}</div>
                 </div>
@@ -1296,9 +1341,8 @@ export function App() {
                   </>
                 }
               >
-                <select aria-label="选择已有工作区" value={createWsSelected()} onChange={(e) => setCreateWsSelected(e.currentTarget.value)}>
-                  <For each={state().workspaces}>{(ws) => <option value={ws.workspace_id}>{workspaceOptionLabel(ws)}</option>}</For>
-                </select>
+                <Select ariaLabel="选择已有工作区" class="full" width={400} value={createWsSelected()} onChange={setCreateWsSelected}
+                  options={state().workspaces.map((ws) => ({ value: ws.workspace_id, label: workspaceOptionLabel(ws) }))} />
               </Show>
             </div>
             <Show when={createError()}><p class="inline-alert" role="alert">{zhOnly(createError())}</p></Show>
