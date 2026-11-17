@@ -2,6 +2,7 @@
 //! harness-types: lifetime-free core protocol and domain types (W00).
 
 pub mod backend;
+pub mod browser;
 pub mod errors;
 pub mod events;
 pub mod early_stop;

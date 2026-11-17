@@ -35,6 +35,9 @@ pub enum AntiSlumpMode { #[default] Subagent, Borrow }
 /// 全功能模块化开关（支持预设一键切换或独立开关）/ Modular feature flags.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessFeatures {
+    /// Browser tool availability is fixed when the session is created.
+    #[serde(default = "crate::browser::default_enabled")]
+    pub enable_browser: bool,
     /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
     pub enable_prefetch: bool,
     /// 强制 rationale 思考结晶并剥离旧 thinking / Mandatory rationale + thinking stripping.
@@ -63,6 +66,7 @@ impl HarnessFeatures {
     /// 预设一：极限省额（全部优化开启 + compact_2）/ Preset: ultra_saver.
     pub fn ultra_saver() -> Self {
         Self {
+            enable_browser: true,
             enable_prefetch: true,
             enable_rationale: true,
             enable_rewind_squash: true,
@@ -80,6 +84,7 @@ impl HarnessFeatures {
     /// 预设二：均衡模式（开启核心自动压缩与安全护栏，关闭强约束与额外预取）/ Preset: balanced.
     pub fn balanced() -> Self {
         Self {
+            enable_browser: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: true,
@@ -97,6 +102,7 @@ impl HarnessFeatures {
     /// 预设三：原生经典（全部优化关闭 + classic_tools）/ Preset: vanilla_classic.
     pub fn vanilla_classic() -> Self {
         Self {
+            enable_browser: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: false,
@@ -135,6 +141,7 @@ impl HarnessFeatures {
 
     /// 应用部分开关补丁 / Apply a partial feature patch.
     pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
+        if let Some(v) = patch.enable_browser { self.enable_browser = v; }
         if let Some(v) = patch.enable_prefetch {
             self.enable_prefetch = v;
         }
@@ -178,6 +185,8 @@ impl Default for HarnessFeatures {
 /// 特性开关部分补丁（对应 features.set / session.update）/ Partial feature flags patch.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct HarnessFeaturesPatch {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_browser: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_prefetch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -342,6 +351,9 @@ fn effort_tool_schema() -> Value {
 /// Feature-aware schema: validation remains authoritative for non-whitespace length.
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);
+    if features.enable_browser && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
+        surface["tools"].as_array_mut().unwrap().push(crate::browser::tool_schema());
+    }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         if tool["name"] == "effort" { continue; }
         let params = &mut tool["parameters"];

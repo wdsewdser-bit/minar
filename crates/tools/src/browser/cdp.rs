@@ -1,0 +1,99 @@
+//! Bounded CDP transport. One reader task handles unsolicited events even while idle.
+use std::{collections::{HashMap, HashSet, VecDeque}, sync::{Arc, Mutex}, time::Duration};
+use futures_util::{SinkExt, StreamExt};
+use serde_json::{json, Value};
+use tokio::sync::{mpsc, oneshot};
+use super::{Result, domain, valid_url};
+
+#[derive(Default)]
+pub struct Events {
+    pub epochs: HashMap<String, u64>,
+    pub allowed: HashMap<String, HashSet<String>>,
+    pub notices: VecDeque<Value>,
+    pub console: HashMap<String, VecDeque<Value>>,
+    pub network: HashMap<String, VecDeque<Value>>,
+}
+pub struct Cdp {
+    tx: mpsc::UnboundedSender<(String, Value, Option<String>, oneshot::Sender<Result<Value>>)>,
+    task: tokio::task::JoinHandle<()>,
+    pub events: Arc<Mutex<Events>>,
+}
+fn push(q: &mut VecDeque<Value>, v: Value) { if q.len() >= 100 { q.pop_front(); } q.push_back(v); }
+impl Cdp {
+    pub async fn connect(endpoint: &str) -> Result<Self> {
+        let (socket, _) = tokio_tungstenite::connect_async(endpoint).await.map_err(|e| e.to_string())?;
+        let (mut sink, mut stream) = socket.split();
+        let (tx, mut rx) = mpsc::unbounded_channel::<(String,Value,Option<String>,oneshot::Sender<Result<Value>>)>();
+        let events = Arc::new(Mutex::new(Events::default()));
+        let shared = events.clone();
+        let task = tokio::spawn(async move {
+            let mut id = 0u64;
+            let mut pending = HashMap::<u64, oneshot::Sender<Result<Value>>>::new();
+            loop {
+                // Drop receivers whose deadline/cancellation has elapsed, including hung evals.
+                pending.retain(|_, tx| !tx.is_closed());
+                tokio::select! {
+                    req = rx.recv() => {
+                        let Some((method, params, session, reply)) = req else { break; };
+                        if reply.is_closed() { continue; }
+                        id += 1;
+                        let mut msg = json!({"id":id,"method":method,"params":params});
+                        if let Some(s) = session { msg["sessionId"] = json!(s); }
+                        if sink.send(msg.to_string().into()).await.is_err() { break; }
+                        pending.insert(id, reply);
+                    }
+                    msg = stream.next() => {
+                        let Some(Ok(msg)) = msg else { break; };
+                        let Ok(text) = msg.to_text() else { continue; };
+                        let Ok(v) = serde_json::from_str::<Value>(text) else { continue; };
+                        if let Some(n) = v["id"].as_u64() {
+                            if let Some(reply) = pending.remove(&n) {
+                                let result = if v.get("error").is_some() { Err(v["error"].to_string()) } else { Ok(v["result"].clone()) };
+                                let _ = reply.send(result);
+                            }
+                            continue;
+                        }
+                        let sid = v["sessionId"].as_str().unwrap_or("").to_owned();
+                        let method = v["method"].as_str().unwrap_or("");
+                        let p = &v["params"];
+                        let mut automatic = None;
+                        {
+                            let mut e = shared.lock().expect("CDP events");
+                            match method {
+                                "Page.frameNavigated" if p["frame"].get("parentId").is_none() => { *e.epochs.entry(sid.clone()).or_default() += 1; }
+                                "Page.navigatedWithinDocument" => { *e.epochs.entry(sid.clone()).or_default() += 1; }
+                                "Page.javascriptDialogOpening" => {
+                                    push(&mut e.notices, json!({"session":sid,"dialog":p,"handled":"dismissed"}));
+                                    automatic = Some(("Page.handleJavaScriptDialog", json!({"accept":false})));
+                                }
+                                "Fetch.requestPaused" => {
+                                    let u = p["request"]["url"].as_str().unwrap_or("");
+                                    let allowed = valid_url(u).is_ok() && (p["resourceType"] != "Document" || domain(u).is_none_or(|d| e.allowed.get(&sid).is_some_and(|a| a.contains(&d))));
+                                    automatic = Some(if allowed { ("Fetch.continueRequest",json!({"requestId":p["requestId"]})) }
+                                        else { push(&mut e.notices,json!({"session":sid,"blocked_url":u,"reason":"Open this domain explicitly for approval; only http(s)/about:blank allowed"})); ("Fetch.failRequest",json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"})) });
+                                }
+                                "Runtime.consoleAPICalled" => { if let Some(q) = e.console.get_mut(&sid) { push(q,p.clone()); } }
+                                "Network.responseReceived" | "Network.loadingFailed" => { if let Some(q) = e.network.get_mut(&sid) { push(q,p.clone()); } }
+                                _ => {}
+                            }
+                        }
+                        if let Some((method,params)) = automatic {
+                            id += 1;
+                            let msg = json!({"id":id,"method":method,"params":params,"sessionId":sid});
+                            if sink.send(msg.to_string().into()).await.is_err() { break; }
+                        }
+                    }
+                }
+            }
+            for (_, reply) in pending { let _ = reply.send(Err("CDP connection closed".into())); }
+        });
+        Ok(Self { tx, task, events })
+    }
+    pub async fn call(&self, session: Option<&str>, method: &str, params: Value) -> Result<Value> {
+        let (tx, rx) = oneshot::channel();
+        self.tx.send((method.into(),params,session.map(str::to_owned),tx)).map_err(|_| "CDP worker closed".to_owned())?;
+        tokio::time::timeout(Duration::from_secs(7),rx).await.map_err(|_| format!("CDP timeout: {method}; execution may have happened, do not replay automatically"))?.map_err(|_| "CDP connection closed".to_owned())?
+    }
+    pub fn epoch(&self, sid: &str) -> u64 { *self.events.lock().unwrap().epochs.get(sid).unwrap_or(&0) }
+}
+impl Drop for Cdp { fn drop(&mut self) { self.task.abort(); } }

@@ -1,0 +1,66 @@
+//! System browser discovery and Job Object lifetime (never shares a user's normal profile).
+use std::{path::{Path, PathBuf}, process::{Child, Command, Stdio}, time::Duration};
+use super::Result;
+
+pub fn executable() -> Result<PathBuf> {
+    for product in ["Microsoft/Edge/Application/msedge.exe", "Google/Chrome/Application/chrome.exe"] {
+        for root in ["PROGRAMFILES(X86)", "PROGRAMFILES", "LOCALAPPDATA"] {
+            if let Some(root) = std::env::var_os(root) {
+                let p = PathBuf::from(root).join(product);
+                if p.is_file() { return Ok(p); }
+            }
+        }
+    }
+    Err("System Edge/Chrome not found".into())
+}
+
+pub struct Process {
+    child: Child,
+    #[cfg(windows)]
+    job: crate::JobObject,
+}
+impl Process {
+    pub fn spawn(profile: &Path, headed: bool) -> Result<Self> {
+        std::fs::create_dir_all(profile).map_err(|e| e.to_string())?;
+        // A previous clean/crashed process may have left an obsolete endpoint.
+        let port = profile.join("DevToolsActivePort");
+        if port.exists() { std::fs::remove_file(port).map_err(|e| e.to_string())?; }
+        let mut cmd = Command::new(executable()?);
+        cmd.arg(format!("--user-data-dir={}", profile.display()))
+            .args(["--remote-debugging-port=0", "--remote-debugging-address=127.0.0.1", "--no-first-run", "--no-default-browser-check", "--disable-background-mode", "--disable-features=msEdgeSidebarV2", "--window-size=1280,900"])
+            .stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null());
+        if !headed { cmd.arg("--headless=new"); }
+        cmd.arg("about:blank");
+        #[cfg(windows)] {
+            let job = crate::JobObject::new().map_err(|e| e.to_string())?;
+            let child = crate::windows_process::spawn_in_job(&mut cmd, &job).map_err(|e| e.to_string())?;
+            Ok(Self { child, job })
+        }
+        #[cfg(not(windows))] {
+            let child = cmd.spawn().map_err(|e| e.to_string())?;
+            Ok(Self { child })
+        }
+    }
+    pub fn pid(&self) -> u32 { self.child.id() }
+    pub fn alive(&mut self) -> bool { self.child.try_wait().ok().flatten().is_none() }
+    pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
+        for _ in 0..120 {
+            if !self.alive() { return Err("Browser exited before DevToolsActivePort was written (profile may be in use)".into()); }
+            if let Ok(text) = std::fs::read_to_string(profile.join("DevToolsActivePort")) {
+                let mut lines = text.lines();
+                if let (Some(port), Some(path)) = (lines.next().and_then(|s| s.parse::<u16>().ok()), lines.next()) {
+                    if path.starts_with("/devtools/browser/") { return Ok(format!("ws://127.0.0.1:{port}{path}")); }
+                }
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        Err("Timed out reading DevToolsActivePort".into())
+    }
+}
+impl Drop for Process {
+    fn drop(&mut self) {
+        #[cfg(windows)] { let _ = self.job.terminate(1); let _ = self.job.wait_until_empty(Duration::from_secs(2)); }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
