@@ -145,7 +145,7 @@ async fn local_login_is_short_lived_single_use_and_listener_bound() {
     assert!(!body.to_string().contains(&token));
     let old = f.server.auth.issue_local_login(at).unwrap();
     let _new = f.server.auth.issue_local_login(at).unwrap();
-    assert!(f.server.auth.consume_local_login(&old, true, at).is_err());
+    assert!(f.server.auth.consume_local_login(&old, true, None, at).is_err());
 }
 
 #[tokio::test]

@@ -90,6 +90,10 @@ async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
         assert!(cookie.starts_with(&format!("harness_session_{port}=")));
         assert!(cookie.contains("HttpOnly") && cookie.contains("SameSite=Strict"));
         cookies.push(cookie.split(';').next().unwrap().to_owned());
+        let browser = response.headers().get_all("set-cookie").iter()
+            .map(|v| v.to_str().unwrap()).find(|v| v.starts_with(&format!("harness_browser_{port}="))).unwrap();
+        assert!(browser.contains("HttpOnly; SameSite=Strict"));
+        cookies.push(browser.split(';').next().unwrap().to_owned());
     }
     let jar=cookies.join("; ");
     for port in [18801,18803] {
@@ -100,4 +104,92 @@ async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
             .header("cookie",&jar).body(Body::empty()).unwrap()).await.unwrap();
         assert!(response.status().is_success(),"each port must retain its own login");
     }
+}
+
+// 内存 Router 请求，不连接运行中的服务 / In-memory requests, never a live service.
+async fn browser_login(server: &Server, path: &str, cookie: Option<&str>, body: Value, lan: bool) -> Response {
+    use axum::{body::Body, http::Request};
+    use tower::ServiceExt;
+    let mut request = Request::builder().method("POST").uri(path)
+        .header("host", "127.0.0.1:8787").header("origin", "http://127.0.0.1:8787")
+        .header("content-type", "application/json");
+    if let Some(cookie) = cookie { request = request.header("cookie", cookie); }
+    let router = if lan { server.clone().router_lan() } else { server.clone().router() };
+    router.oneshot(request.body(Body::from(body.to_string())).unwrap()).await.unwrap()
+}
+
+async fn browser_grant(response: Response) -> (Value, String, String) {
+    assert_eq!(response.status(), StatusCode::OK);
+    let cookies: Vec<_> = response.headers().get_all("set-cookie").iter().map(|v| {
+        let value = v.to_str().unwrap();
+        assert!(value.contains("HttpOnly; SameSite=Strict"));
+        value.split(';').next().unwrap().to_owned()
+    }).collect();
+    let session = cookies.iter().find(|v| v.starts_with("harness_session_8787=")).unwrap().clone();
+    let browser = cookies.iter().find(|v| v.starts_with("harness_browser_8787=")).unwrap().clone();
+    assert_ne!(session.split_once('=').unwrap().1, browser.split_once('=').unwrap().1);
+    let body = axum::body::to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    (serde_json::from_slice(&body).unwrap(), session, browser)
+}
+
+#[tokio::test]
+async fn local_browser_reuses_persisted_identity_rotates_credentials_and_preserves_history() {
+    let (_dir, mut server) = fixture();
+    let at = auth::now_ms();
+    let master = auth::random_secret().unwrap();
+    server.auth.bootstrap(&master, at).unwrap();
+    let (legacy, legacy_token) = server.auth.consume(&master, "Local browser", "web", true, at).unwrap();
+    let (first, mut session, mut browser) = browser_grant(browser_login(&server, "/auth/local/browser", None, json!({}), false).await).await;
+    for _ in 0..26 {
+        let old_token = session.split_once('=').unwrap().1.to_owned();
+        let device = server.auth.by_token(&old_token, at).unwrap();
+        let mut closed = server.auth.watch(&device);
+        let jar = format!("{session}; {browser}");
+        let (grant, next_session, next_browser) = browser_grant(browser_login(&server, "/auth/local/browser", Some(&jar), json!({}), false).await).await;
+        assert_eq!(grant["device_id"], first["device_id"]);
+        assert_eq!(browser, next_browser);
+        assert_ne!(session, next_session);
+        assert!(server.auth.by_token(&old_token, at).is_err());
+        assert!(server.auth.current(&device, at).is_err());
+        assert!(*closed.borrow_and_update(), "old connections are notified");
+        session = next_session;
+        browser = next_browser;
+    }
+    server.auth = auth::Auth::new(server.auth.store.clone());
+    // 无会话 Cookie 仍可凭持久标识复用，但仅限本机登录入口 / Identifier reuse is restricted to local login.
+    let (grant, _, _) = browser_grant(browser_login(&server, "/auth/local/browser", Some(&browser), json!({}), false).await).await;
+    assert_eq!(grant["device_id"], first["device_id"]);
+    assert_eq!(server.auth.by_token(&legacy_token, at).unwrap().id, legacy.device_id);
+    let count: i64 = server.auth.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM device", [], |r| r.get(0))?)).unwrap();
+    assert_eq!(count, 3, "root, untouched history and one browser");
+    let link = server.auth.issue_local_login(auth::now_ms()).unwrap();
+    let (grant, _, _) = browser_grant(browser_login(&server, "/auth/local/consume", Some(&browser), json!({"token":link}), false).await).await;
+    assert_eq!(grant["device_id"], first["device_id"]);
+}
+
+#[tokio::test]
+async fn local_browser_identity_never_restores_revoked_or_expired_devices_or_bypasses_ingress() {
+    let (_dir, server) = fixture();
+    let at = auth::now_ms();
+    server.auth.bootstrap(&auth::random_secret().unwrap(), at).unwrap();
+    let (grant, session, browser) = browser_grant(browser_login(&server, "/auth/local/browser", None, json!({}), false).await).await;
+    let id = grant["device_id"].as_str().unwrap();
+    assert!(!browser_login(&server, "/auth/local/browser", Some(&browser), json!({}), true).await.status().is_success());
+    assert!(server.auth.by_token(browser.split_once('=').unwrap().1, at).is_err());
+    let (other, _, _) = browser_grant(browser_login(&server, "/auth/local/browser", None, json!({}), false).await).await;
+    assert_ne!(grant["device_id"], other["device_id"]);
+    server.auth.revoke_session(id, at).unwrap();
+    let jar = format!("{session}; {browser}");
+    let (replacement, _, new_browser) = browser_grant(browser_login(&server, "/auth/local/browser", Some(&jar), json!({}), false).await).await;
+    assert_ne!(replacement["device_id"], grant["device_id"]);
+    assert_ne!(new_browser, browser);
+    assert!(server.auth.by_token(session.split_once('=').unwrap().1, at).is_err());
+    let revoked: Option<i64> = server.auth.store.read_with(|c| Ok(c.query_row("SELECT revoked_at_ms FROM device WHERE id=?1", [id], |r| r.get(0))?)).unwrap();
+    assert_eq!(revoked, Some(at));
+    let replacement_id = replacement["device_id"].as_str().unwrap().to_owned();
+    server.auth.store.write_with(move |tx, _| { tx.execute("UPDATE device SET expires_at_ms=?2 WHERE id=?1", (&replacement_id, at))?; Ok(()) }).unwrap();
+    let (fresh, _, _) = browser_grant(browser_login(&server, "/auth/local/browser", Some(&new_browser), json!({}), false).await).await;
+    assert_ne!(fresh["device_id"], replacement["device_id"]);
+    let duplicate = format!("{new_browser}; {new_browser}");
+    assert!(!browser_login(&server, "/auth/local/browser", Some(&duplicate), json!({}), false).await.status().is_success());
 }
