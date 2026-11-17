@@ -573,10 +573,12 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         // 历史定稿事件是保留索引；回退可重新激活已折叠消息 / Retained finalizations index messages that a revert may reactivate.
         const index = new Map(next.messages.map((message) => [message.message_id, message]));
         for (const event of next.events) {
-          if (event.type !== "message.finalized") continue;
+          if (event.type !== "message.finalized" && event.type !== "input.enqueued") continue;
           const data = event.data;
           const id = String(data.message_id ?? "");
-          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, role: String(data.role ?? "assistant"),
+          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
+            attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
+            attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
             text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
             seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });

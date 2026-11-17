@@ -112,6 +112,7 @@ pub struct Server {
 }
 impl Server {
     pub fn new(store: Store, allowlist: Allowlist) -> Result<Self> {
+        store.expire_attachments(auth::now_ms())?;
         let auth = Auth::new(store.clone());
         let dispatcher = Dispatcher::new(store.clone())?;
         Ok(Self {

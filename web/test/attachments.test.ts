@@ -2,6 +2,7 @@ import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {fileError,visionNotice,attachmentUrl} from '../src/attachmentsCore.ts';
 import {sendComposerDraft} from '../src/rpcCore.ts';
+import {createInitialState,reduceState} from '../src/stateCore.ts';
 test('image-only send references uploaded IDs, never base64',async()=>{
  let called:any;let cleared=false;
  const client={mutate:async(method:string,params:any)=>{called={method,params};}} as any;
@@ -19,6 +20,12 @@ test('limits and unsupported image formats are actionable',()=>{
  assert.match(fileError({size:21*1024*1024,type:'application/pdf',name:'a.pdf'})!,/20 MiB/);
  assert.equal(fileError({size:1,type:'text/plain',name:'a.txt'}),undefined);
  assert.equal(attachmentUrl({id:'att_a',session_id:'s',name:'x',blob:{blake3:'',bytes:1,media_type:'text/plain'}}),'/api/sessions/s/attachments/att_a');
+});
+test('AGY skipped badge and attachment preview survive revert/reactivation and replay',()=>{
+ const a={id:'att_a',session_id:'s',name:'p.png',blob:{blake3:'hash',bytes:1,media_type:'image/png'}};
+ const events:any[]=[{event_id:'1',gseq:'1',seq:'1',stream_id:'s',type:'input.enqueued',at_ms:1,data:{message_id:'u',text:'',attachments:[a],attachment_delivery:'skipped'}},{event_id:'2',gseq:'2',seq:'2',stream_id:'s',type:'context.activated',at_ms:2,data:{active_message_ids:[]}},{event_id:'3',gseq:'3',seq:'3',stream_id:'s',type:'context.activated',at_ms:3,data:{active_message_ids:['u']}}];
+ let state=createInitialState();for(const event of events)state=reduceState(state,{type:'event.received',event});
+ assert.deepEqual(state.sessions.s.messages[0].attachments,[a]);assert.equal(state.sessions.s.messages[0].attachmentDelivery,'skipped');assert.equal(state.sessions.s.messages[0].role,'user');
 });
 test('failed send preserves attachments and text for retry',async()=>{
  let cleared=false;const client={mutate:async()=>{throw Error('offline');}}as any;

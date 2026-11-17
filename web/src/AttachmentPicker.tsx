@@ -1,4 +1,5 @@
 import {For,Show,createSignal,onCleanup} from "solid-js";
+import {randomUuid} from "./uuid.ts";
 import {fileError,uploadFile,attachmentUrl,type AttachmentDraft,type UploadedAttachment} from "./attachmentsCore.ts";
 import "./attachments.css";
 export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>string,notice:(s:string)=>void){
@@ -14,7 +15,7 @@ export function createAttachmentDrafts(session:()=>string|undefined,csrf:()=>str
   const sid=session();if(!sid){notice("请先新建会话，再添加附件");return;}
   for(const file of files){const error=fileError(file);if(error){notice(error);continue;}
    if(items().length>=20){notice("每条消息最多 20 个附件");break;}
-   const a:AttachmentDraft={key:crypto.randomUUID(),session:sid,file,status:"uploading",progress:0,preview:file.type.startsWith("image/")?URL.createObjectURL(file):undefined};
+   const a:AttachmentDraft={key:randomUuid(),session:sid,file,status:"uploading",progress:0,preview:file.type.startsWith("image/")?URL.createObjectURL(file):undefined};
    setAll(v=>[...v,a]);upload(a);
   }
  };

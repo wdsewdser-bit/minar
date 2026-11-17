@@ -1693,7 +1693,7 @@ where
     }
 
     fn try_start_turn(&mut self, queued: QueuedTurn) -> bool {
-        if queued.request.user_input.trim().is_empty() {
+        if queued.request.user_input.trim().is_empty() && !queued.request.user_content.iter().any(|b|matches!(b,Block::Image{..})) {
             // 空输入边界拒绝，同时清理任何孤立的临时借调 / Reject empty input & clear dangling temp overrides.
             let _ = self.tier_router.on_turn_finished();
             self.next_step_routing_mode = RoutingMode::InPlace;

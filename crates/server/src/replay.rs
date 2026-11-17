@@ -420,8 +420,8 @@ impl Dispatcher {
                                 }
                                 event["data"]["note_attribute_diagnostics"]=json!(attrs);
                             } else { event["data"]["text"] = json!(text); }
-                        } else if let Ok(text) = String::from_utf8(bytes) {
-                            event["data"]["text"] = json!(text);
+                        } else {
+                            event["data"]["text"] = json!(crate::attachments::decode_text(&bytes));
                         }
                     }
                 }

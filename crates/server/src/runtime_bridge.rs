@@ -3057,7 +3057,7 @@ impl RuntimeService {
                         Some(hash) => harness_store::blobs::get_blob_with_conn(tx, root, hash)
                             .ok()
                             .flatten()
-                            .and_then(|bytes| String::from_utf8(bytes).ok()),
+                            .map(|bytes| crate::attachments::decode_text(&bytes)),
                         None => None,
                     },
                 };
@@ -6190,6 +6190,9 @@ mod prefetch_next_tests;
 mod native_tool_tests;
 #[cfg(test)]
 mod session_list_tests;
+#[cfg(test)]
+#[path = "runtime_bridge/attachment_tests.rs"]
+mod attachment_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

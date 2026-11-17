@@ -57,7 +57,12 @@ impl Store {
    let blob=crate::blobs::put_blob_in_tx_with_budget(tx,store.root_dir(),&bytes,&mime,now,cfg.disk_budget(),created)?;
    let a=Attachment{id:aid,session_id:sid,name,blob,created_at_ms:now,claimed:false};
    tx.execute("INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms) VALUES (?1,?2,?3,?4,?5,?6,?7)",(&a.id,&a.session_id,&a.blob.blake3,&a.name,&a.blob.media_type,a.blob.bytes as i64,now))?;
-   if !a.is_image() { let path=a.path(&store); std::fs::create_dir_all(path.parent().unwrap())?; std::fs::write(path,&bytes)?; }
+   if !a.is_image() {
+    use std::io::Write;
+    let path=a.path(&store); std::fs::create_dir_all(path.parent().unwrap())?;
+    let mut file=std::fs::OpenOptions::new().write(true).create_new(true).open(&path)?;
+    created.push(path); file.write_all(&bytes)?; file.sync_all()?;
+   }
    Ok(a)
   })
  }
