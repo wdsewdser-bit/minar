@@ -344,6 +344,18 @@ pub enum DeviceAction {
     ScopeChanged,
 }
 
+/// Locator results gathered after the prefetch classifier crosses its threshold.
+/// An absent count means the phase did not run; zero is a completed search with no hits.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchStages {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exact_slices: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ranked_slices: Option<usize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagent_cost_reason: Option<String>,
+}
+
 /// 预取切片引用（用于 prefetch.completed 事件）/ Slice reference in prefetch.completed.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PrefetchSliceRef {
@@ -435,6 +447,8 @@ pub enum PersistentEvent {
         action: PrefetchAction,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reason: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        stages: Option<PrefetchStages>,
         slices: Vec<PrefetchSliceRef>,
         duration_ms: u64,
         tier: Tier,

@@ -1076,6 +1076,10 @@ struct PrefetchStageTimings {
     #[serde(skip)]
     turn_decision: Option<harness_providers::decision::DecisionResult<harness_providers::decision::TurnDecision>>,
     #[serde(skip)]
+    prefetch_stages: harness_types::events::PrefetchStages,
+    #[serde(skip)]
+    prefetch_recommended: bool,
+    #[serde(skip)]
     auto_mode: Option<harness_types::auto_tier::AutoTierMode>,
 }
 
@@ -1259,10 +1263,12 @@ Hot files:
         use harness_providers::decision::DecisionResult;
         use harness_runtime::prefetch::{PrefetchAgentResult, SliceCoordinate};
         let rules_start = std::time::Instant::now();
-        let skip = prefetch_skip_reason(&prompt);
+        let config = self.registry.decision.config();
+        let skip = prefetch_skip_reason(&prompt).filter(|_| {
+            !config.prefetch_next || !harness_runtime::prefetch_precise::has_explicit_request(&prompt.user_text)
+        });
         self.timings.lock().expect("timings").rules_ms = rules_start.elapsed().as_millis() as u64;
         if let Some(reason)=skip{return Ok(PrefetchDecision::Skipped{reason:reason.into()});}
-        let config=self.registry.decision.config();
         let mode = config.prefetch_mode.clone();
         {
             let mut t = self.timings.lock().expect("timings");
@@ -1289,32 +1295,60 @@ Hot files:
         };
         // Tier advice is consumed once by the actor at the actual turn boundary.
         if decision.prefetch_probability<config.prefetch_threshold{return Ok(PrefetchDecision::Pass);}
+        self.timings.lock().expect("timings").prefetch_recommended = true;
         let mut ranked:Vec<_>=prompt.hot_files.iter().enumerate().filter_map(|(i,f)|decision.file_scores.get(&format!("file_{i}")).filter(|s|**s>=config.relevance_threshold).map(|s|(*s,i,f.clone()))).collect();
         ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         if ranked.is_empty() && !config.prefetch_next {return Ok(PrefetchDecision::Pass);}
-        let mut progress = if config.prefetch_next { Some(prefetch_next::Progress::new(self)) } else { None };
-        if config.prefetch_next {
-            let all: Vec<String> = prompt.hot_files.iter().map(|f|f.path.clone()).collect();
-            let mut exact = harness_runtime::prefetch_precise::locate(&self.workspace_root,&all,&prompt.user_text);
-            if exact.is_empty() { exact=prefetch_stack_seeds(&[prompt.user_text.clone()],&all); }
-            if exact.is_empty() { exact=prefetch_stack_seeds(&prompt.recent_tool_outputs,&all); }
-            if !exact.is_empty() && decision.multi_hop_probability.is_some_and(|p|p<0.5) {
-                if let Some(p)=&mut progress {p.finish("completed","precise_local");}
-                return Ok(PrefetchDecision::LocalNote { slices:exact });
+        let candidates: Vec<String> = ranked.iter().take(config.max_files).map(|(_, _, f)| f.path.clone()).collect();
+        let mut progress = config.prefetch_next.then(|| prefetch_next::Progress::new(self));
+        if let Some(p) = &mut progress {
+            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
+            let (mut exact, explicit_files) = harness_runtime::prefetch_precise::locate_with_explicit_revisions(
+                &self.workspace_root, &all, &prompt.user_text,
+            );
+            if exact.is_empty() { exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all); }
+            if exact.is_empty() { exact = prefetch_stack_seeds(&prompt.recent_tool_outputs, &all); }
+            p.located("exact", exact.len());
+            if !exact.is_empty() && decision.multi_hop_probability.is_some_and(|p| p < 0.5) {
+                p.finish("completed", "precise_local");
+                return Ok(PrefetchDecision::LocalNote { slices: exact, explicit_files });
             }
             let main = self.timings.lock().expect("timings").main_model.clone();
-            let child = format!("{}/{}",prompt.target.provider_id,prompt.target.model_id);
-            let estimate = harness_providers::prefetch_cost::estimate(&config.prefetch_prices,&main,&child,decision.prefetch_probability);
+            let child = format!("{}/{}", prompt.target.provider_id, prompt.target.model_id);
+            let estimate = harness_providers::prefetch_cost::estimate(&config.prefetch_prices, &main, &child, decision.prefetch_probability);
             append_observed_event(&self.registry.dispatcher,&self.session_id,"prefetch.cost_estimate",None,json!({"input_id":self.timings.lock().expect("timings").input_id,"main_model":main,"child_model":child,"gate_enabled":config.prefetch_cost_gate,"estimate":estimate}),None,auth::now_ms());
-            if (config.prefetch_cost_gate && !estimate.allowed) || mode != "agent" {
-                if let Some(p)=&mut progress {p.finish(if exact.is_empty(){"skipped"}else{"completed"},estimate.reason);}
-                // Same-price models may still receive exact local evidence, never fuzzy head fallback.
-                return if exact.is_empty() {Ok(PrefetchDecision::Pass)} else {Ok(PrefetchDecision::LocalNote {slices:exact})};
+            let cost_blocked = config.prefetch_cost_gate && !estimate.allowed;
+            if cost_blocked || mode != "agent" {
+                if cost_blocked && exact.is_empty() && !candidates.is_empty() {
+                    // Same-price models can receive anchored evidence, never fuzzy head fallback.
+                    let locate_start = std::time::Instant::now();
+                    let (slices, diagnostics) = harness_runtime::prefetch_locate::locate_matches_in_workspace(
+                        &self.workspace_root, &candidates, &prompt.user_text, &prompt.ledger_and_notes,
+                    );
+                    {
+                        let mut t = self.timings.lock().expect("timings");
+                        t.locate_ms = locate_start.elapsed().as_millis() as u64;
+                        t.locate_candidates = candidates.len() as u64;
+                        t.locate_slices = slices.len() as u64;
+                        t.locate_diagnostics = diagnostics.len() as u64;
+                    }
+                    p.located("ranked", slices.len());
+                    exact = slices;
+                }
+                if cost_blocked {
+                    p.skip_agent_for_cost(estimate.reason);
+                } else {
+                    p.finish("completed", "subagent_disabled");
+                }
+                return if exact.is_empty() {
+                    Ok(PrefetchDecision::Pass)
+                } else {
+                    Ok(PrefetchDecision::LocalNote { slices: exact, explicit_files })
+                };
             }
-            if let Some(p)=&mut progress {p.agent();}
+            p.agent();
         }
         if mode == "low" { return self.decide_low(prompt).await; }
-        let candidates: Vec<String> = ranked.iter().take(config.max_files).map(|(_, _, f)| f.path.clone()).collect();
         if mode == "local" {
             return self.run_local_locate(&prompt, candidates);
         }
@@ -5090,8 +5124,9 @@ impl RuntimeService {
                     let pre_out=if auto_mode.is_some() {
                         tokio::time::timeout(harness_runtime::prefetch::HARD_TIMEOUT.saturating_sub(pf_total_start.elapsed()),pre_out).await.ok()
                     } else {Some(pre_out.await)};
-                    if let Some(pre_out)=pre_out {
+                    if let Some(mut pre_out)=pre_out {
                     let run_ms = run_start.elapsed().as_millis() as u64;
+                    prefetch_next::annotate_completion(&timings, &mut pre_out.event);
                     if let Err(e) = commit_persistent_event(&dispatcher, &sid, None, &pre_out.event) {
                         record_runtime_error(&dispatcher, &sid, None, "prefetch.event", &e.to_string());
                     }

@@ -63,7 +63,7 @@ pub fn terms(user_text: &str, ledger_and_notes: &str) -> Vec<LocateTerm> {
 /// Pure function: locate windows inside one file's text without cross-file budgets.
 pub fn locate_file(path: &str, content: &str, terms: &[LocateTerm]) -> Vec<SliceCoordinate> {
     let lines: Vec<&str> = content.lines().collect();
-    windows(&lines, terms)
+    windows(&lines, terms, true)
         .into_iter()
         .map(|w| SliceCoordinate {
             path: path.to_owned(),
@@ -81,6 +81,27 @@ pub fn locate_in_workspace(
     candidates: &[String],
     user_text: &str,
     ledger_and_notes: &str,
+) -> (Vec<SliceCoordinate>, Vec<String>) {
+    locate_workspace(root, candidates, user_text, ledger_and_notes, true)
+}
+
+/// Same budgets and ranking as the standard locator, but only return windows containing a
+/// keyword or ledger anchor. A fallback cannot consume budget ahead of a later anchored file.
+pub fn locate_matches_in_workspace(
+    root: &Path,
+    candidates: &[String],
+    user_text: &str,
+    ledger_and_notes: &str,
+) -> (Vec<SliceCoordinate>, Vec<String>) {
+    locate_workspace(root, candidates, user_text, ledger_and_notes, false)
+}
+
+fn locate_workspace(
+    root: &Path,
+    candidates: &[String],
+    user_text: &str,
+    ledger_and_notes: &str,
+    allow_fallback: bool,
 ) -> (Vec<SliceCoordinate>, Vec<String>) {
     let terms = terms(user_text, ledger_and_notes);
     let mut coords: Vec<SliceCoordinate> = Vec::new();
@@ -120,7 +141,7 @@ pub fn locate_in_workspace(
             continue;
         }
         let mut file_used = 0usize;
-        for window in windows(&lines, &terms) {
+        for window in windows(&lines, &terms, allow_fallback) {
             if coords.len() >= MAX_LOCATE_SLICES {
                 break;
             }
@@ -161,7 +182,7 @@ struct Window {
     reason: String,
 }
 
-fn windows(lines: &[&str], terms: &[LocateTerm]) -> Vec<Window> {
+fn windows(lines: &[&str], terms: &[LocateTerm], allow_fallback: bool) -> Vec<Window> {
     let total = lines.len();
     if total == 0 {
         return Vec::new();
@@ -175,6 +196,9 @@ fn windows(lines: &[&str], terms: &[LocateTerm]) -> Vec<Window> {
         }
     }
     if term_hits.iter().all(Vec::is_empty) {
+        if !allow_fallback {
+            return Vec::new();
+        }
         let end = total.min(FALLBACK_HEAD_LINES);
         return vec![Window {
             start: 1,
@@ -237,8 +261,12 @@ fn windows(lines: &[&str], terms: &[LocateTerm]) -> Vec<Window> {
                     let focus = group_hits
                         .iter()
                         .copied()
-                        .find(|line| *line >= start && *line <= end)
-                        .unwrap_or(start);
+                        .find(|line| *line >= start && *line <= end);
+                    if focus.is_none() && !allow_fallback {
+                        start = end + 1;
+                        continue;
+                    }
+                    let focus = focus.unwrap_or(start);
                     out.push(Window {
                         start,
                         end,

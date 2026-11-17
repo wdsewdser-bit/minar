@@ -5,6 +5,7 @@ pub(super) struct Progress {
     sid: String,
     id: String,
     phase: &'static str,
+    timings: Arc<Mutex<PrefetchStageTimings>>,
     start: std::time::Instant,
     done: bool,
     pub cancel: CancellationToken,
@@ -23,7 +24,8 @@ impl Progress {
                     input
                 }
             ),
-            phase: "local",
+            phase: "exact",
+            timings: Arc::clone(&model.timings),
             start: std::time::Instant::now(),
             done: false,
             cancel: CancellationToken::new(),
@@ -32,15 +34,33 @@ impl Progress {
         p
     }
     fn emit(&self, state: &str, reason: &str) {
+        let stages = self.timings.lock().expect("timings").prefetch_stages.clone();
         append_observed_event(
             &self.registry.dispatcher,
             &self.sid,
             "prefetch.progress",
             None,
-            json!({"input_id":self.id.strip_prefix("prefetch-").unwrap_or(&self.id),"call_id":self.id,"phase":self.phase,"state":state,"reason":reason,"duration_ms":self.start.elapsed().as_millis() as u64,"skippable":self.phase=="agent" && state=="running","started_at_ms":auth::now_ms()-self.start.elapsed().as_millis() as i64}),
+            json!({"input_id":self.id.strip_prefix("prefetch-").unwrap_or(&self.id),"call_id":self.id,"phase":self.phase,"stages":stages,"state":state,"reason":reason,"duration_ms":self.start.elapsed().as_millis() as u64,"skippable":self.phase=="agent" && state=="running","started_at_ms":auth::now_ms()-self.start.elapsed().as_millis() as i64}),
             None,
             auth::now_ms(),
         );
+    }
+    pub fn located(&mut self, phase: &'static str, slices: usize) {
+        self.phase = phase;
+        {
+            let mut t = self.timings.lock().expect("timings");
+            match phase {
+                "exact" => t.prefetch_stages.exact_slices = Some(slices),
+                "ranked" => t.prefetch_stages.ranked_slices = Some(slices),
+                _ => unreachable!("invalid locator phase"),
+            }
+        }
+        self.emit("completed", if phase == "exact" { "precise_local" } else { "ranked_local" });
+    }
+    pub fn skip_agent_for_cost(&mut self, reason: &str) {
+        self.timings.lock().expect("timings").prefetch_stages.subagent_cost_reason = Some(reason.into());
+        self.phase = "agent";
+        self.finish("skipped", reason);
     }
     pub fn agent(&mut self) {
         self.phase = "agent";
@@ -64,6 +84,19 @@ impl Progress {
         self.emit(state, reason);
     }
 }
+pub(super) fn annotate_completion(timings: &Mutex<PrefetchStageTimings>, event: &mut PersistentEvent) {
+    if let PersistentEvent::PrefetchCompleted { action, reason, stages, .. } = event {
+        let t = timings.lock().expect("timings");
+        if t.prefetch_stages.exact_slices.is_some() {
+            *stages = Some(t.prefetch_stages.clone());
+        }
+        // A pass records that nothing was injected, not necessarily a negative classifier result.
+        if t.prefetch_recommended && *action == harness_types::events::PrefetchAction::Pass && reason.is_none() {
+            *reason = Some("no_evidence".into());
+        }
+    }
+}
+
 impl Drop for Progress {
     fn drop(&mut self) {
         if !self.done {

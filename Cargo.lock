@@ -661,6 +661,7 @@ dependencies = [
  "harness-store",
  "harness-tools",
  "harness-types",
+ "regex",
  "serde",
  "serde_json",
  "tempfile",

@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn timing_reports_resolved_path_instead_of_configured_agent_mode() {
-    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::LocalNote { slices: vec![] }), "gemini", "agent"), "local");
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::LocalNote { slices: vec![], explicit_files: vec![] }), "gemini", "agent"), "local");
     assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Prefetch { slices: vec![] }), "gemini", "local"), "local");
     assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Pass), "gemini", "agent"), "pass");
     assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Skipped { reason: "no files".into() }), "gemini", "agent"), "skipped");

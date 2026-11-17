@@ -87,7 +87,12 @@ pub enum PrefetchDecision {
     Skipped { reason: String },
     Pass,
     Prefetch { slices: Vec<SliceCoordinate> },
-    LocalNote { slices: Vec<SliceCoordinate> },
+    LocalNote {
+        slices: Vec<SliceCoordinate>,
+        // Observed by the local path resolver, never accepted from model output.
+        #[serde(skip)]
+        explicit_files: Vec<HotFile>,
+    },
     AgentNote(PrefetchAgentResult),
 }
 
@@ -264,7 +269,7 @@ impl SmartSlicePrefetcher {
             };
             let mut diagnostics = vec![];
             let mut agent_result: Option<PrefetchAgentResult> = None;
-            let mut local_note = false;
+            let mut local_note = None;
             let coords = match decision {
                 Ok(PrefetchDecision::Skipped { reason }) => return Err(reason),
                 Ok(PrefetchDecision::Pass) => vec![],
@@ -273,7 +278,10 @@ impl SmartSlicePrefetcher {
                     .generate_slices(prompt, slices)
                     .await
                     .map_err(|_| "prefetch slice generation failed; continuing turn".to_owned())?,
-                Ok(PrefetchDecision::LocalNote { slices }) => { local_note=true; slices },
+                Ok(PrefetchDecision::LocalNote { slices, explicit_files }) => {
+                    local_note = Some(explicit_files);
+                    slices
+                },
                 Ok(PrefetchDecision::AgentNote(res)) => {
                     agent_result = Some(res);
                     vec![]
@@ -330,14 +338,15 @@ impl SmartSlicePrefetcher {
                 return Ok((vec![], vec![], vec![], None, vision, diagnostics));
             }
             let root = input.workspace_root;
-            let hot = input.hot_files;
+            let hot = local_note.as_ref().into_iter().flatten().cloned()
+                .chain(input.hot_files).collect();
             let (slices, rejected) =
                 tokio::task::spawn_blocking(move || materialize(root, hot, coords))
                     .await
                     .map_err(|_| "source reader failed".to_owned())?;
             diagnostics.extend(rejected);
             let outcome_slices = slices.clone();
-            if local_note {
+            if local_note.is_some() {
                 let notes=if slices.is_empty(){vec![]}else{vec![("harness_runtime".into(),windows::format_local_note(&slices))]};
                 return Ok((vec![],outcome_slices,notes,None,vision,diagnostics));
             }
@@ -397,6 +406,7 @@ impl SmartSlicePrefetcher {
             input_id,
             action,
             reason: if diagnostics.is_empty() { None } else { Some(diagnostics.join("; ")) },
+            stages: None,
             slices: outcome_slices
                 .iter()
                 .map(|s| PrefetchSliceRef {

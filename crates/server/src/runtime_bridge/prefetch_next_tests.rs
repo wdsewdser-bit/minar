@@ -94,8 +94,8 @@ async fn precise_traceback_line_and_definition_skip_child_even_for_opus() {
         let m = model(&f, &sid, root, "claude-bridge/claude-opus-5-5");
         let result = m.decide(prompt(&f, &sid, user, outputs)).await.unwrap();
         assert!(
-            matches!(result,PrefetchDecision::LocalNote{ref slices} if slices[0].start_line<=480 && slices[0].end_line>=480),
-            "{result:?}"
+            matches!(result,PrefetchDecision::LocalNote{ref slices, ..} if slices[0].start_line<=480 && slices[0].end_line>=480),
+            "{user:?}: {result:?}"
         );
         assert!(f.events(&sid, "subagent.started").is_empty());
         let es = f.events(&sid, "prefetch.progress");
@@ -119,14 +119,21 @@ async fn same_price_multi_hop_no_code_and_missing_api_never_spend_child_tokens()
             f.service.registry.configure_decision(c);
         }
         let m = model(&f, &sid, root, "test/one");
-        let r = m
-            .decide(prompt(&f, &sid, "trace callers and configuration", vec![]))
-            .await
-            .unwrap();
-        assert!(matches!(r, PrefetchDecision::Pass));
+        let request = prompt(&f, &sid, "trace callers and configuration", vec![]);
+        let out = run_and_commit(&f, &sid, m, request).await;
+        assert_eq!(out.action, harness_types::events::PrefetchAction::Pass);
+        assert!(out.harness_notes.is_empty());
         assert!(f.events(&sid, "subagent.started").is_empty());
         if !pass && !missing {
-            let progress=f.events(&sid,"prefetch.progress");assert_eq!(progress.last().unwrap()["state"],"skipped");assert_eq!(progress.last().unwrap()["input_id"],"next");
+            let progress = f.events(&sid, "prefetch.progress");
+            let last = progress.last().unwrap();
+            assert_eq!(last["phase"], "agent");
+            assert_eq!(last["state"], "skipped");
+            assert_eq!(last["input_id"], "next");
+            assert_eq!(last["stages"], json!({"exact_slices":0,"ranked_slices":0,"subagent_cost_reason":"main_not_dearer"}));
+            let completed = f.events(&sid, "prefetch.completed");
+            assert_eq!(completed[0]["stages"], last["stages"]);
+            assert_eq!(completed[0]["reason_code"], "no_evidence");
             assert_eq!(
                 f.events(&sid, "prefetch.cost_estimate")[0]["estimate"]["reason"],
                 "main_not_dearer"
@@ -136,6 +143,96 @@ async fn same_price_multi_hop_no_code_and_missing_api_never_spend_child_tokens()
         let _ = task.await;
     }
 }
+async fn run_and_commit(
+    f: &Fixture,
+    sid: &str,
+    m: ProviderPrefetchModel,
+    prompt: PrefetchPrompt,
+) -> harness_runtime::prefetch::PrefetchOutcome {
+    let workspace_root = m.workspace_root.clone();
+    let timings = m.timings.clone();
+    let router = TierRouter::new(f.service.load_tier_config(sid, Tier::Low, None).unwrap()).unwrap();
+    let mut out = SmartSlicePrefetcher::new(Arc::new(m), Arc::new(NoopPrefetchEvents))
+        .run(&HarnessFeatures::ultra_saver(), &router, PrefetchInput {
+            input_id: InputId::new("next"),
+            skip_prefetch: false,
+            workspace_root,
+            user_text: prompt.user_text,
+            ledger_and_notes: prompt.ledger_and_notes,
+            recent_text_turns: prompt.recent_text_turns,
+            recent_tool_outputs: prompt.recent_tool_outputs,
+            hot_files: prompt.hot_files,
+            screenshots: vec![],
+            main_supports_vision: true,
+        }).await;
+    prefetch_next::annotate_completion(&timings, &mut out.event);
+    commit_persistent_event(&f.service.dispatcher, sid, None, &out.event).unwrap();
+    out
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn fresh_session_explicit_request_injects_and_records_exact_window() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let rel = "crates/server/src/rpc.rs";
+    let path = root.join(rel);
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    std::fs::write(path, format!("use std::path::Path;\n{}", "// more\n".repeat(40))).unwrap();
+    let (url, task) = decision_mock(0.9, false).await;
+    configure(&f, url, true, 30000);
+    let mut request = prompt(&f, &sid, "读一下 crates/server/src/rpc.rs 前 30 行，告诉我第一个 use 语句是什么", vec![]);
+    request.hot_files.clear();
+    let out = run_and_commit(&f, &sid, model(&f, &sid, root, "test/one"), request).await;
+    assert!(out.harness_notes[0].1.contains("1: use std::path::Path;"));
+    assert_eq!(out.outcome_slices.len(), 1);
+    let s = &out.outcome_slices[0];
+    assert_eq!((&*s.path, s.start_line, s.end_line), (rel, 1, 30));
+    assert!(f.events(&sid, "subagent.started").is_empty());
+    let complete = &f.events(&sid, "prefetch.completed")[0];
+    assert_eq!(complete["stages"], json!({"exact_slices":1,"subagent_cost_reason":"main_not_dearer"}));
+    assert_eq!(complete["slices"][0]["path"], rel);
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn cost_gate_injects_only_ranked_anchor_hits_within_max_files() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let (url, task) = decision_mock(0.9, false).await;
+    configure(&f, url, true, 30000);
+    let mut config = f.service.registry.decision.config();
+    config.max_files = 2;
+    f.service.registry.configure_decision(config);
+    let mut request = prompt(&f, &sid, "trace needle_call", vec![]);
+    request.hot_files = [
+        ("head.rs", "// no match\n".repeat(500)),
+        ("hit.rs", format!("{}needle_call();\n", "// filler\n".repeat(400))),
+        ("excluded.rs", "needle_call();\n".to_owned()),
+    ].into_iter().map(|(path, body)| {
+        std::fs::write(root.join(path), &body).unwrap();
+        HotFile { path: path.into(), current_blob_hash: harness_tools::files::compute_blake3(body.as_bytes()).0 }
+    }).collect();
+    let out = run_and_commit(&f, &sid, model(&f, &sid, root, "test/one"), request).await;
+    assert!(out.harness_notes[0].1.contains("401: needle_call();"));
+    assert_eq!(out.outcome_slices.len(), 1);
+    let s = &out.outcome_slices[0];
+    assert_eq!((&*s.path, s.start_line, s.end_line), ("hit.rs", 361, 401));
+    assert!(f.events(&sid, "subagent.started").is_empty());
+    let stages = json!({"exact_slices":0,"ranked_slices":1,"subagent_cost_reason":"main_not_dearer"});
+    let progress = f.events(&sid, "prefetch.progress");
+    assert!(progress.iter().any(|p| p["phase"] == "ranked" && p["stages"]["ranked_slices"] == 1));
+    assert_eq!(progress.last().unwrap()["stages"], stages);
+    let complete = &f.events(&sid, "prefetch.completed")[0];
+    assert_eq!(complete["stages"], stages);
+    assert_eq!(complete["action"], "prefetch");
+    assert_eq!(complete["slices"][0]["path"], "hit.rs");
+    task.abort();
+    let _ = task.await;
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn positive_net_multi_hop_dispatches_and_timeout_continues() {
     let f = Fixture::new();

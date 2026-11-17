@@ -11,6 +11,7 @@ harness-context = { path = "../context" }
 harness-store = { path = "../store" }
 harness-types = { path = "../types" }
 harness-tools = { path = "../tools" }
+regex = "1"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 thiserror = "2"

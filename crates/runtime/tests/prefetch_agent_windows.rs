@@ -138,7 +138,7 @@ async fn invalid_agent_citations_emit_rejection_event_without_fake_note() {
 
 struct LocalModel;
 impl PrefetchModel for LocalModel {
- fn decide(&self,_:PrefetchPrompt)->PrefetchFuture<Result<PrefetchDecision,String>> {Box::pin(async{Ok(PrefetchDecision::LocalNote{slices:vec![coord("scheduler.rs",468,492)]})})}
+ fn decide(&self,_:PrefetchPrompt)->PrefetchFuture<Result<PrefetchDecision,String>> {Box::pin(async{Ok(PrefetchDecision::LocalNote{slices:vec![coord("scheduler.rs",468,492)],explicit_files:vec![]})})}
 }
 #[tokio::test]
 async fn local_note_is_numbered_disk_only_without_child_metadata() {
