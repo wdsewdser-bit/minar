@@ -1,32 +1,66 @@
-//! 预取效果闭环：把本轮注入的切片与主模型实际读取的行段对照，产出可离线回放的判定。
-//! Prefetch outcome loop: compare this turn's injected slices with the main model's actual reads.
+//! 预取效果闭环：把本轮注入的切片与主模型的行为对照，产出可离线回放的判定。
+//! Prefetch outcome loop: compare this turn's injected slices with the main model's behaviour.
 //!
-//! 判定规则 / Verdict rules:
-//! 1. 每个被预取的文件一个判定 / one verdict per prefetched file:
-//!    - hit：本回合对该文件的所有读取行段都落在某个注入切片内；
-//!      hit: every read of that file this turn lies inside one injected slice.
-//!    - miss：至少一次读取越出所有切片；
-//!      miss: at least one read falls outside every slice.
-//!    - unused：本回合一次都没读该文件（含整回合没读任何文件）；
-//!      unused: the file was never read this turn (also when nothing at all was read).
-//! 2. 读了不在预取集合里的文件按文件记 miss_file；
-//!    Reading a file outside the prefetch set is recorded as miss_file, one entry per file.
-//! 3. 没有行号的整文件读取无法证明落在切片内，按越界（miss）处理，并在载荷里注明；
-//!    A whole-file read carries no line numbers, so it cannot be proven inside a slice; it is
-//!    treated as out-of-slice (miss) and flagged in the payload.
-//! 4. 行段判定是保守的：只有 start 与 end 都给全、且 1 <= start <= end 的读取才可能命中；
-//!    只给一端视为开放区间，一律按越界处理。
-//!    Containment is conservative: only reads with both bounds and 1 <= start <= end can hit;
-//!    a one-sided range is open-ended and counts as out-of-slice.
-//! 5. outline_only 读取不读正文行，因此不参与统计。
-//!    outline_only reads never load body lines and are ignored.
-//! 6. 路径按 / 归一（Windows 反斜杠转正斜杠、去掉 ./ 前缀）后比对；
-//!    不做工作区解析，避免误配到同名文件。
+//! 判定规则（schema_version = 2，按文件判定）/ Verdict rules (schema_version = 2, per file):
+//! 1. 本回合没有再读该预取文件 / The file was not read again this turn → covered:
+//!    - covered_used：最终回答文本引用了该文件切片范围内的行号（如 `scheduler.rs:478`），
+//!      或本回合工具调用入参里出现切片正文中的标识符（长度 >= 4、非关键字）；
+//!      covered_used: the final answer cites a line number inside the slice, or any identifier
+//!      (>= 4 chars, non-keyword) from the slice body appears in this turn's tool inputs.
+//!    - unused：两者都没有 / neither signal is present.
+//!    两个子计数之和就是 covered / covered is the sum of the two.
+//! 2. 读了该文件且读取行段全部落在切片内 → redundant_read（重复读取已注入的内容）。
+//!    Read again, and every read span lies inside the slices → redundant_read: the injected
+//!    content was not trusted and had to be re-read.
+//! 3. 读了切片以外的位置（含无行号整文件读取）→ miss，规则沿用 v1。
+//!    Any read outside the slices (including whole-file reads) → miss, unchanged from v1.
+//! 4. 读了不在预取集合里的文件按文件记 miss_file，规则沿用 v1。
+//!    Reading a file outside the prefetch set → miss_file per file, unchanged from v1.
+//! 5. 行段判定是保守的：只有 start 与 end 都给全、且 1 <= start <= end 的读取才算位于切片内；
+//!    只给一端视为开放区间，按越界处理。
+//!    Containment is conservative: only reads with both bounds and 1 <= start <= end can be
+//!    inside; a one-sided range is open-ended and counts as out-of-slice.
+//! 6. outline_only 读取不读正文行，因此不参与统计；失败或被拒绝的读取不记录。
+//!    outline_only reads never load body lines and are ignored; failed reads are not recorded.
+//! 7. 路径按 / 归一（Windows 反斜杠转正斜杠、去掉 ./ 前缀）后比对，不做工作区解析。
 //!    Paths are normalized (\ -> /, strip ./) before matching; no workspace resolution is done.
+//!
+//! 本模块只做纯计算；观察数据的采集在 runtime_bridge 的工具执行路径上完成。
+//! This module is pure computation; observation collection happens in runtime_bridge.
 
 use harness_types::PrefetchedSlice;
 use serde::Serialize;
 use serde_json::{json, Value};
+use std::collections::BTreeSet;
+use std::sync::{Arc, Mutex};
+
+/// 事件载荷版本；v1 没有该字段，v2 起始终写入。
+/// Payload version; v1 events carry no field, v2 onwards always do.
+pub const SCHEMA_VERSION: u32 = 2;
+/// 标识符最短长度 / Minimum identifier length used for coverage evidence.
+pub const MIN_IDENTIFIER_CHARS: usize = 4;
+/// 工具入参日志上限：条数与单条字符数，避免整轮写文件参数撑爆内存。
+/// Bounds for the tool-input log: entry count and per-entry characters.
+const MAX_TOOL_INPUTS: usize = 128;
+const MAX_TOOL_INPUT_CHARS: usize = 16_384;
+/// 每个文件最多保留的证据标识符数量 / Evidence identifiers kept per file.
+const MAX_EVIDENCE_IDENTIFIERS: usize = 5;
+
+/// 常见关键字与噪声词：即使出现在切片正文里也不作为命中证据。
+/// Keywords and noise words: never used as coverage evidence even when present in a slice.
+const IGNORED_IDENTIFIERS: &[&str] = &[
+    "self", "super", "crate", "this", "that", "then", "than", "with", "from", "into", "none",
+    "null", "true", "false", "some", "void", "async", "await", "else", "elif", "while", "loop",
+    "break", "continue", "match", "return", "const", "static", "struct", "class", "trait", "impl",
+    "enum", "type", "where", "pub", "let", "mut", "ref", "move", "dyn", "unsafe", "extern", "fn",
+    "def", "lambda", "pass", "raise", "catch", "throw", "finally", "switch", "case", "default",
+    "public", "private", "protected", "function", "import", "export", "require", "console",
+    "print", "format", "string", "number", "object", "array", "boolean", "float", "double",
+    "char", "line", "lines", "test", "tests", "name", "path", "file", "files", "value", "values",
+    "data", "args", "arg", "input", "output", "start", "end", "main", "body", "text", "and",
+    "not", "for", "the", "var", "new", "delete", "typeof", "yield", "select", "goto", "result",
+    "option", "unwrap", "expect", "collect", "iter",
+];
 
 /// 一次 read 工具调用观察到的目标；行号为 None 表示整文件读取。
 /// One observed read-tool call; None line bounds mean a whole-file read.
@@ -72,26 +106,93 @@ pub fn read_tool_call(name: &str, args: &Value) -> Option<ObservedRead> {
     })
 }
 
+/// 本回合的观察缓冲：读取记录与工具入参，运行时与工具执行器共享同一份。
+/// Per-turn observation buffers shared between the runtime and the tool runner.
+#[derive(Clone, Default)]
+pub struct TurnObservations {
+    reads: Arc<Mutex<Vec<ObservedRead>>>,
+    tool_inputs: Arc<Mutex<Vec<String>>>,
+}
+
+impl TurnObservations {
+    /// 新回合开始前清空，避免上一回合的观察混入统计。
+    /// Clear before a new turn so stale observations never leak into the stats.
+    pub fn clear(&self) {
+        self.reads.lock().expect("prefetch read log").clear();
+        self.tool_inputs.lock().expect("prefetch tool log").clear();
+    }
+
+    /// 记录一次成功的读文件调用；非 read / h.read 或 outline 读取在此被忽略。
+    /// Record one successful read call; other tools and outline reads are ignored here.
+    pub fn record_read_tool_call(&self, name: &str, args: &Value) {
+        if let Some(read) = read_tool_call(name, args) {
+            self.reads.lock().expect("prefetch read log").push(read);
+        }
+    }
+
+    /// 记录一次工具调用入参；超长截断、超量丢弃，仅用于标识符命中判定。
+    /// Record one tool call's arguments for identifier matching; truncated and bounded.
+    pub fn record_tool_input(&self, args: &Value) {
+        let Ok(text) = serde_json::to_string(args) else {
+            return;
+        };
+        let mut log = self.tool_inputs.lock().expect("prefetch tool log");
+        if log.len() >= MAX_TOOL_INPUTS {
+            return;
+        }
+        log.push(text.chars().take(MAX_TOOL_INPUT_CHARS).collect());
+    }
+
+    /// 取走本回合的全部观察；取走后缓冲为空。
+    /// Drain this turn's observations; the buffers are empty afterwards.
+    pub fn drain(&self) -> (Vec<ObservedRead>, String) {
+        let reads = std::mem::take(&mut *self.reads.lock().expect("prefetch read log"));
+        let inputs = std::mem::take(&mut *self.tool_inputs.lock().expect("prefetch tool log"));
+        (reads, inputs.join("\n"))
+    }
+
+    #[cfg(test)]
+    pub fn recorded_reads(&self) -> Vec<ObservedRead> {
+        self.reads.lock().expect("prefetch read log").clone()
+    }
+}
+
+/// 本回合可用于“覆盖已够用”判定的文本信号。
+/// Text signals available for the "coverage was sufficient" verdict.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct TurnSignals<'a> {
+    /// 本回合最终回答文本 / Final assistant text of this turn.
+    pub final_text: &'a str,
+    /// 本回合全部工具调用入参拼接 / Concatenated tool call arguments of this turn.
+    pub tool_inputs: &'a str,
+}
+
 /// 单文件判定 / Verdict for one prefetched file.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Verdict {
-    Hit,
-    Miss,
+    CoveredUsed,
     Unused,
+    RedundantRead,
+    Miss,
 }
 
 impl Verdict {
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Hit => "hit",
-            Self::Miss => "miss",
+            Self::CoveredUsed => "covered_used",
             Self::Unused => "unused",
+            Self::RedundantRead => "redundant_read",
+            Self::Miss => "miss",
         }
+    }
+
+    pub fn is_covered(self) -> bool {
+        matches!(self, Self::CoveredUsed | Self::Unused)
     }
 }
 
-/// 一个被预取文件的切片、实际读取与判定 / Slices, reads and verdict of one prefetched file.
+/// 一个被预取文件的切片、实际读取、判定与证据 / Slices, reads, verdict and evidence.
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct FileOutcome {
     pub path: String,
@@ -99,6 +200,10 @@ pub struct FileOutcome {
     pub reads: Vec<ReadSpan>,
     pub whole_file_reads: usize,
     pub verdict: Verdict,
+    /// 最终回答是否引用了切片内的行号 / Final answer cited a line inside a slice.
+    pub line_reference: bool,
+    /// 工具入参命中的切片标识符（最多 5 个）/ Slice identifiers found in tool inputs (max 5).
+    pub identifier_hits: Vec<String>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
@@ -125,11 +230,15 @@ pub struct MissFile {
     pub whole_file_reads: usize,
 }
 
+/// 计数：covered 是 covered_used 与 unused 之和。
+/// Counts: covered is the sum of covered_used and unused.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize)]
 pub struct Counts {
-    pub hit: usize,
-    pub miss: usize,
+    pub covered: usize,
+    pub covered_used: usize,
     pub unused: usize,
+    pub redundant: usize,
+    pub miss: usize,
     pub miss_file: usize,
 }
 
@@ -152,6 +261,7 @@ impl OutcomeReport {
             notes.push("whole_file_read_counts_as_miss: reads without both start and end cannot be proven inside a slice");
         }
         json!({
+            "schema_version": SCHEMA_VERSION,
             "input_id": input_id,
             "run_id": run_id,
             "turn_status": turn_status,
@@ -186,65 +296,175 @@ fn contained(read: &ObservedRead, slices: &[SliceSpan]) -> bool {
         .any(|s| s.start_line <= start && end <= s.end_line)
 }
 
-/// 对照注入切片与实际读取，产出判定报告；纯函数，不读写磁盘。
-/// Classify injected slices against actual reads; pure function, no I/O.
-pub fn classify(prefetched: &[PrefetchedSlice], reads: &[ObservedRead]) -> OutcomeReport {
+/// 从切片正文抽出的候选标识符（长度 >= 4、含字母、非关键字、去重排序）。
+/// Candidate identifiers from a slice body (>= 4 chars, has a letter, not a keyword, deduped).
+pub fn identifiers(text: &str) -> Vec<String> {
+    let mut found = BTreeSet::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' {
+            current.push(ch);
+            continue;
+        }
+        flush_identifier(&mut current, &mut found);
+    }
+    flush_identifier(&mut current, &mut found);
+    found.into_iter().collect()
+}
+
+fn flush_identifier(current: &mut String, found: &mut BTreeSet<String>) {
+    if current.is_empty() {
+        return;
+    }
+    let keyword = current.to_ascii_lowercase();
+    let keep = current.chars().count() >= MIN_IDENTIFIER_CHARS
+        && current.chars().any(|c| c.is_ascii_alphabetic())
+        && !IGNORED_IDENTIFIERS.contains(&keyword.as_str());
+    if keep {
+        found.insert(std::mem::take(current));
+    } else {
+        current.clear();
+    }
+}
+
+/// 解析 “:478” / “: 478-484” 这类行号引用，返回第一个行号。
+/// Parse a leading line reference such as ":478" or ": 478-484"; returns the first line.
+fn parse_line_reference(rest: &str) -> Option<u32> {
+    let rest = rest.trim_start().strip_prefix(':')?;
+    let rest = rest.trim_start();
+    let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+    if digits.is_empty() {
+        return None;
+    }
+    digits.parse::<u32>().ok().filter(|line| *line >= 1)
+}
+
+/// 最终回答是否引用了该文件切片范围内的行号（如 `scheduler.rs:478`）。
+/// Whether the final answer cites a line inside this file's slices (e.g. `scheduler.rs:478`).
+fn cites_line_in_slices(text: &str, path: &str, slices: &[SliceSpan]) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let key = path_key(path);
+    let basename = key.rsplit('/').next().unwrap_or(key.as_str()).to_owned();
+    let mut needles = vec![key];
+    if basename != needles[0] {
+        needles.push(basename);
+    }
+    for needle in needles {
+        for (idx, _) in text.match_indices(&needle) {
+            let rest = &text[idx + needle.len()..];
+            if let Some(line) = parse_line_reference(rest) {
+                if slices.iter().any(|s| s.start_line <= line && line <= s.end_line) {
+                    return true;
+                }
+            }
+        }
+    }
+    false
+}
+
+/// 切片标识符里在工具入参中出现过的那些（最多保留 5 个）。
+/// Slice identifiers that appear in this turn's tool arguments (at most 5 kept).
+fn identifier_hits(candidates: &[String], tool_inputs: &str) -> Vec<String> {
+    if tool_inputs.is_empty() {
+        return Vec::new();
+    }
+    candidates
+        .iter()
+        .filter(|ident| tool_inputs.contains(ident.as_str()))
+        .take(MAX_EVIDENCE_IDENTIFIERS)
+        .cloned()
+        .collect()
+}
+
+struct FileGroup {
+    path: String,
+    slices: Vec<SliceSpan>,
+    identifiers: Vec<String>,
+}
+
+/// 对照注入切片与本回合行为，产出判定报告；纯函数，不读写磁盘。
+/// Classify injected slices against this turn's behaviour; pure function, no I/O.
+pub fn classify(
+    prefetched: &[PrefetchedSlice],
+    reads: &[ObservedRead],
+    signals: TurnSignals<'_>,
+) -> OutcomeReport {
     let mut order: Vec<String> = Vec::new();
-    let mut groups: std::collections::BTreeMap<String, (String, Vec<SliceSpan>)> =
-        std::collections::BTreeMap::new();
+    let mut groups: std::collections::BTreeMap<String, FileGroup> = std::collections::BTreeMap::new();
     for slice in prefetched {
         let key = path_key(&slice.path);
-        let entry = groups.entry(key.clone()).or_insert_with(|| {
+        let group = groups.entry(key.clone()).or_insert_with(|| {
             order.push(key);
-            (slice.path.clone(), Vec::new())
+            FileGroup {
+                path: slice.path.clone(),
+                slices: Vec::new(),
+                identifiers: Vec::new(),
+            }
         });
-        entry.1.push(SliceSpan {
+        group.slices.push(SliceSpan {
             start_line: slice.start_line,
             end_line: slice.end_line,
         });
+        // 切片正文在注入时留存，这里抽标识符；同一文件多个切片取并集。
+        // Slice bodies are kept at injection time; identifiers are unioned per file.
+        group.identifiers.extend(identifiers(&slice.verbatim_lines));
     }
     let mut report = OutcomeReport::default();
-    let leftover: Vec<ObservedRead> = reads
-        .iter()
-        .filter(|r| !groups.contains_key(&path_key(&r.path)))
-        .cloned()
-        .collect();
     for key in &order {
-        let (path, slices) = &groups[key];
-        let file_reads: Vec<&ObservedRead> =
-            reads.iter().filter(|r| path_key(&r.path) == *key).collect();
-        let verdict = if file_reads.is_empty() {
-            Verdict::Unused
-        } else if file_reads.iter().all(|r| contained(r, slices)) {
-            Verdict::Hit
+        let group = groups.get_mut(key).expect("prefetch group");
+        group.identifiers.sort();
+        group.identifiers.dedup();
+        let file_reads: Vec<&ObservedRead> = reads
+            .iter()
+            .filter(|r| path_key(&r.path) == *key)
+            .collect();
+        let mut outcome = FileOutcome {
+            path: group.path.clone(),
+            slices: group.slices.clone(),
+            reads: file_reads.iter().map(|r| read_span(r)).collect(),
+            whole_file_reads: file_reads.iter().filter(|r| r.is_whole_file()).count(),
+            verdict: Verdict::Unused,
+            line_reference: false,
+            identifier_hits: Vec::new(),
+        };
+        outcome.verdict = if file_reads.is_empty() {
+            // 没再读：区分“预取已够用”和“预取没用上”。
+            // Not read again: tell "coverage was enough" from "coverage was not used".
+            outcome.line_reference =
+                cites_line_in_slices(signals.final_text, &group.path, &group.slices);
+            outcome.identifier_hits = identifier_hits(&group.identifiers, signals.tool_inputs);
+            if outcome.line_reference || !outcome.identifier_hits.is_empty() {
+                Verdict::CoveredUsed
+            } else {
+                Verdict::Unused
+            }
+        } else if file_reads.iter().all(|r| contained(r, &group.slices)) {
+            Verdict::RedundantRead
         } else {
             Verdict::Miss
         };
-        let whole_file_reads = file_reads.iter().filter(|r| r.is_whole_file()).count();
-        match verdict {
-            Verdict::Hit => report.counts.hit += 1,
-            Verdict::Miss => report.counts.miss += 1,
+        match outcome.verdict {
+            Verdict::CoveredUsed => report.counts.covered_used += 1,
             Verdict::Unused => report.counts.unused += 1,
+            Verdict::RedundantRead => report.counts.redundant += 1,
+            Verdict::Miss => report.counts.miss += 1,
         }
-        report.files.push(FileOutcome {
-            path: path.clone(),
-            slices: slices.clone(),
-            reads: file_reads.iter().map(|r| read_span(r)).collect(),
-            whole_file_reads,
-            verdict,
-        });
+        report.files.push(outcome);
     }
+    report.counts.covered = report.counts.covered_used + report.counts.unused;
     // 预取集合之外的文件：按文件聚合，保持首次出现的顺序。
     // Files outside the prefetch set: one entry per file, first-seen order.
     let mut miss_order: Vec<String> = Vec::new();
     let mut miss_groups: std::collections::BTreeMap<String, Vec<ObservedRead>> =
         std::collections::BTreeMap::new();
-    for read in leftover {
+    for read in reads.iter().filter(|r| !groups.contains_key(&path_key(&r.path))) {
         let key = path_key(&read.path);
         if !miss_groups.contains_key(&key) {
             miss_order.push(key.clone());
         }
-        miss_groups.entry(key).or_default().push(read);
+        miss_groups.entry(key).or_default().push(read.clone());
     }
     for key in miss_order {
         let group = &miss_groups[&key];
@@ -277,13 +497,13 @@ fn read_span(read: &ObservedRead) -> ReadSpan {
 mod tests {
     use super::*;
 
-    fn slice(path: &str, start_line: u32, end_line: u32) -> PrefetchedSlice {
+    fn slice(path: &str, start_line: u32, end_line: u32, body: &str) -> PrefetchedSlice {
         PrefetchedSlice {
             path: path.into(),
             start_line,
             end_line,
             rev_short: "abc".into(),
-            verbatim_lines: String::new(),
+            verbatim_lines: body.into(),
             reason: "test".into(),
         }
     }
@@ -296,97 +516,185 @@ mod tests {
         }
     }
 
-    #[test]
-    fn read_inside_slice_is_hit() {
-        let report = classify(
-            &[slice("src/lib.rs", 10, 40)],
-            &[read("src/lib.rs", Some(12), Some(20))],
-        );
-        assert_eq!(report.counts, Counts { hit: 1, miss: 0, unused: 0, miss_file: 0 });
-        assert_eq!(report.files[0].verdict, Verdict::Hit);
-        assert_eq!(report.files[0].reads.len(), 1);
-        assert_eq!(report.whole_file_reads, 0);
+    fn scheduler() -> PrefetchedSlice {
+        slice(
+            "crates/runtime/src/scheduler.rs",
+            440,
+            520,
+            "fn schedule_wave(\n    let budget = RateLimiterBudget::load(&config);\n}\n",
+        )
     }
 
     #[test]
-    fn read_partly_outside_slice_is_miss() {
+    fn covered_used_when_final_answer_cites_a_line_inside_the_slice() {
+        // 8787 实测案例：切片 440..520，回答引用 scheduler.rs:478，本回合没有再读。
+        // Field case: slice 440..520, answer cites scheduler.rs:478, no re-read.
         let report = classify(
-            &[slice("src/lib.rs", 10, 40)],
+            &[scheduler()],
+            &[],
+            TurnSignals {
+                final_text: "The limiter is applied at scheduler.rs:478-484.",
+                tool_inputs: "",
+            },
+        );
+        assert_eq!(report.files[0].verdict, Verdict::CoveredUsed);
+        assert!(report.files[0].line_reference);
+        assert!(report.files[0].identifier_hits.is_empty());
+        assert_eq!(
+            report.counts,
+            Counts { covered: 1, covered_used: 1, unused: 0, redundant: 0, miss: 0, miss_file: 0 }
+        );
+    }
+
+    #[test]
+    fn covered_used_when_a_slice_identifier_appears_in_tool_arguments() {
+        let report = classify(
+            &[scheduler()],
+            &[],
+            TurnSignals {
+                final_text: "Done.",
+                tool_inputs: r#"{"pattern":"RateLimiterBudget","path":"crates/runtime/src"}"#,
+            },
+        );
+        assert_eq!(report.files[0].verdict, Verdict::CoveredUsed);
+        assert_eq!(report.files[0].identifier_hits, vec!["RateLimiterBudget".to_owned()]);
+        assert!(!report.files[0].line_reference);
+        assert_eq!(report.counts.covered_used, 1);
+    }
+
+    #[test]
+    fn unused_when_neither_a_line_reference_nor_an_identifier_appears() {
+        let report = classify(
+            &[scheduler()],
+            &[],
+            TurnSignals {
+                final_text: "Nothing to report.",
+                tool_inputs: r#"{"pattern":"unrelated","path":"web"}"#,
+            },
+        );
+        assert_eq!(report.files[0].verdict, Verdict::Unused);
+        assert_eq!(
+            report.counts,
+            Counts { covered: 1, covered_used: 0, unused: 1, redundant: 0, miss: 0, miss_file: 0 }
+        );
+    }
+
+    #[test]
+    fn line_reference_outside_the_slice_does_not_count_as_used() {
+        let report = classify(
+            &[scheduler()],
+            &[],
+            TurnSignals {
+                final_text: "See scheduler.rs:778 for the retry path.",
+                tool_inputs: "",
+            },
+        );
+        assert_eq!(report.files[0].verdict, Verdict::Unused);
+    }
+
+    #[test]
+    fn keyword_only_slice_body_yields_no_identifier_evidence() {
+        let report = classify(
+            &[slice("src/a.rs", 1, 20, "return let self mut pub struct impl")],
+            &[],
+            TurnSignals {
+                final_text: "",
+                tool_inputs: "return let self mut pub struct impl",
+            },
+        );
+        assert_eq!(report.files[0].verdict, Verdict::Unused);
+    }
+
+    #[test]
+    fn re_reading_inside_the_slice_is_redundant_not_hit() {
+        let report = classify(
+            &[scheduler()],
+            &[read("crates/runtime/src/scheduler.rs", Some(478), Some(484))],
+            TurnSignals::default(),
+        );
+        assert_eq!(report.files[0].verdict, Verdict::RedundantRead);
+        assert_eq!(
+            report.counts,
+            Counts { covered: 0, covered_used: 0, unused: 0, redundant: 1, miss: 0, miss_file: 0 }
+        );
+        assert!(!report.files[0].line_reference);
+    }
+
+    #[test]
+    fn reading_outside_the_slice_is_miss() {
+        let report = classify(
+            &[scheduler()],
             &[
-                read("src/lib.rs", Some(12), Some(20)),
-                read("src/lib.rs", Some(35), Some(50)),
+                read("crates/runtime/src/scheduler.rs", Some(478), Some(484)),
+                read("crates/runtime/src/scheduler.rs", Some(510), Some(540)),
             ],
+            TurnSignals::default(),
         );
         assert_eq!(report.files[0].verdict, Verdict::Miss);
-        assert_eq!(report.counts, Counts { hit: 0, miss: 1, unused: 0, miss_file: 0 });
-    }
-
-    #[test]
-    fn read_spanning_two_adjacent_slices_is_miss() {
-        // 相邻切片之间不被视为连续区域：跨切片读取无法证明整段已注入。
-        // Adjacent slices are not merged: a read crossing the gap cannot be proven covered.
-        let report = classify(
-            &[slice("src/lib.rs", 10, 20), slice("src/lib.rs", 21, 30)],
-            &[read("src/lib.rs", Some(15), Some(25))],
+        assert_eq!(
+            report.counts,
+            Counts { covered: 0, covered_used: 0, unused: 0, redundant: 0, miss: 1, miss_file: 0 }
         );
-        assert_eq!(report.files[0].verdict, Verdict::Miss);
     }
 
     #[test]
-    fn unread_file_is_unused_and_still_counted() {
+    fn whole_file_read_is_miss_and_flagged_in_the_payload() {
         let report = classify(
-            &[slice("src/a.rs", 1, 10), slice("src/b.rs", 5, 9)],
-            &[read("src/a.rs", Some(2), Some(3))],
+            &[scheduler()],
+            &[read("crates/runtime/src/scheduler.rs", None, None)],
+            TurnSignals::default(),
         );
-        assert_eq!(report.counts, Counts { hit: 1, miss: 0, unused: 1, miss_file: 0 });
-        let b = report.files.iter().find(|f| f.path == "src/b.rs").unwrap();
-        assert_eq!(b.verdict, Verdict::Unused);
-        assert!(b.reads.is_empty());
-    }
-
-    #[test]
-    fn no_reads_at_all_marks_every_file_unused() {
-        let report = classify(&[slice("src/a.rs", 1, 10)], &[]);
-        assert_eq!(report.counts, Counts { hit: 0, miss: 0, unused: 1, miss_file: 0 });
-        assert_eq!(report.whole_file_reads, 0);
-    }
-
-    #[test]
-    fn read_of_other_file_is_miss_file_per_file() {
-        let report = classify(
-            &[slice("src/a.rs", 1, 10)],
-            &[
-                read("src/a.rs", Some(2), Some(3)),
-                read("src/other.rs", Some(1), Some(5)),
-                read("src/other.rs", Some(8), Some(9)),
-                read("src/third.rs", None, None),
-            ],
-        );
-        assert_eq!(report.counts, Counts { hit: 1, miss: 0, unused: 0, miss_file: 2 });
-        let other = report.miss_files.iter().find(|f| f.path == "src/other.rs").unwrap();
-        assert_eq!(other.reads.len(), 2);
-        assert_eq!(other.whole_file_reads, 0);
-        let third = report.miss_files.iter().find(|f| f.path == "src/third.rs").unwrap();
-        assert_eq!(third.whole_file_reads, 1);
-        assert_eq!(report.whole_file_reads, 1);
-    }
-
-    #[test]
-    fn whole_file_read_without_line_numbers_is_miss_and_flagged() {
-        let report = classify(&[slice("src/a.rs", 1, 10)], &[read("src/a.rs", None, None)]);
         assert_eq!(report.files[0].verdict, Verdict::Miss);
         assert_eq!(report.files[0].whole_file_reads, 1);
-        assert!(report.files[0].reads[0].whole_file);
+        assert_eq!(report.whole_file_reads, 1);
         let payload = report.payload("inp_1", "run_1", "succeeded");
+        assert_eq!(payload["schema_version"], 2);
         assert_eq!(payload["whole_file_reads"], 1);
         assert!(payload["notes"][0].as_str().unwrap().contains("whole_file_read"));
     }
 
     #[test]
+    fn read_of_another_file_is_miss_file_per_file() {
+        let report = classify(
+            &[scheduler()],
+            &[
+                read("crates/runtime/src/scheduler.rs", Some(450), Some(460)),
+                read("crates/runtime/src/tower.rs", Some(1), Some(5)),
+                read("crates/runtime/src/tower.rs", Some(8), Some(9)),
+                read("web/src/app.tsx", None, None),
+            ],
+            TurnSignals::default(),
+        );
+        assert_eq!(report.files[0].verdict, Verdict::RedundantRead);
+        assert_eq!(
+            report.counts,
+            Counts { covered: 0, covered_used: 0, unused: 0, redundant: 1, miss: 0, miss_file: 2 }
+        );
+        let tower = report.miss_files.iter().find(|f| f.path.ends_with("tower.rs")).unwrap();
+        assert_eq!(tower.reads.len(), 2);
+        assert_eq!(tower.whole_file_reads, 0);
+        let web = report.miss_files.iter().find(|f| f.path.ends_with("app.tsx")).unwrap();
+        assert_eq!(web.whole_file_reads, 1);
+        assert_eq!(report.whole_file_reads, 1);
+    }
+
+    #[test]
+    fn adjacent_slices_are_not_merged_for_containment() {
+        let report = classify(
+            &[slice("src/a.rs", 10, 20, ""), slice("src/a.rs", 21, 30, "")],
+            &[read("src/a.rs", Some(15), Some(25))],
+            TurnSignals::default(),
+        );
+        assert_eq!(report.files[0].verdict, Verdict::Miss);
+    }
+
+    #[test]
     fn one_sided_or_inverted_ranges_are_out_of_slice() {
-        let slices = [slice("src/a.rs", 10, 40)];
-        for (start, end) in [(Some(12), None), (None, Some(12)), (Some(30), Some(20)), (Some(0), Some(5))] {
-            let report = classify(&slices, &[read("src/a.rs", start, end)]);
+        let slices = [slice("src/a.rs", 10, 40, "")];
+        for (start, end) in
+            [(Some(12), None), (None, Some(12)), (Some(30), Some(20)), (Some(0), Some(5))]
+        {
+            let report = classify(&slices, &[read("src/a.rs", start, end)], TurnSignals::default());
             assert_eq!(report.files[0].verdict, Verdict::Miss, "range {start:?}..{end:?} must be a miss");
         }
     }
@@ -394,11 +702,12 @@ mod tests {
     #[test]
     fn paths_are_normalized_before_matching() {
         let report = classify(
-            &[slice("src\\lib.rs", 1, 10)],
+            &[slice("src\\lib.rs", 1, 10, "")],
             &[read(".\\src/lib.rs", Some(2), Some(4))],
+            TurnSignals::default(),
         );
         assert_eq!(report.files.len(), 1);
-        assert_eq!(report.files[0].verdict, Verdict::Hit);
+        assert_eq!(report.files[0].verdict, Verdict::RedundantRead);
         assert!(report.miss_files.is_empty());
     }
 
@@ -426,26 +735,49 @@ mod tests {
     }
 
     #[test]
-    fn payload_shape_is_stable_for_offline_stats() {
+    fn identifiers_skip_short_tokens_digits_and_keywords() {
+        let found = identifiers("fn run() { let x = 1234; parse_config_value(&RateLimiterBudget); }");
+        assert!(found.contains(&"parse_config_value".to_owned()));
+        assert!(found.contains(&"RateLimiterBudget".to_owned()));
+        assert!(!found.contains(&"1234".to_owned()), "all-digit tokens are not identifiers");
+        assert!(!found.contains(&"run".to_owned()), "tokens shorter than 4 chars are skipped");
+        assert!(!found.contains(&"let".to_owned()));
+    }
+
+    #[test]
+    fn payload_reports_covered_split_and_schema_version() {
         let report = classify(
-            &[slice("src/a.rs", 1, 10), slice("src/b.rs", 20, 30)],
-            &[
-                read("src/a.rs", Some(2), Some(3)),
-                read("src/other.rs", Some(1), Some(2)),
-            ],
+            &[scheduler(), slice("src/b.rs", 1, 9, "BudgetLedger::new()")],
+            &[],
+            TurnSignals { final_text: "scheduler.rs:500 is the entry.", tool_inputs: "" },
         );
+        assert_eq!(report.counts.covered, 2);
+        assert_eq!(report.counts.covered_used, 1);
+        assert_eq!(report.counts.unused, 1);
         let payload = report.payload("inp_9", "run_9", "succeeded");
-        assert_eq!(payload["input_id"], "inp_9");
-        assert_eq!(payload["run_id"], "run_9");
-        assert_eq!(payload["turn_status"], "succeeded");
-        assert_eq!(payload["counts"]["hit"], 1);
+        assert_eq!(payload["schema_version"], 2);
+        assert_eq!(payload["counts"]["covered"], 2);
+        assert_eq!(payload["counts"]["covered_used"], 1);
         assert_eq!(payload["counts"]["unused"], 1);
-        assert_eq!(payload["counts"]["miss_file"], 1);
-        assert_eq!(payload["files"][0]["slices"][0]["start_line"], 1);
-        assert_eq!(payload["files"][0]["slices"][0]["end_line"], 10);
-        assert_eq!(payload["files"][0]["reads"][0]["start_line"], 2);
-        assert_eq!(payload["files"][0]["verdict"], "hit");
-        assert_eq!(payload["miss_files"][0]["path"], "src/other.rs");
+        assert_eq!(payload["counts"]["redundant"], 0);
+        assert_eq!(payload["counts"]["miss"], 0);
+        assert_eq!(payload["counts"]["miss_file"], 0);
+        assert_eq!(payload["files"][0]["verdict"], "covered_used");
+        assert_eq!(payload["files"][1]["verdict"], "unused");
         assert_eq!(payload["notes"].as_array().unwrap().len(), 0);
+    }
+
+    #[test]
+    fn observations_buffer_records_reads_and_tool_inputs_and_drains_once() {
+        let observations = TurnObservations::default();
+        observations.record_read_tool_call("read", &json!({"path":"a.rs","start":5,"end":6}));
+        observations.record_read_tool_call("grep", &json!({"pattern":"x"}));
+        observations.record_tool_input(&json!({"path":"a.rs","reason":"inspect"}));
+        let (reads, inputs) = observations.drain();
+        assert_eq!(reads, vec![read("a.rs", Some(5), Some(6))]);
+        assert!(inputs.contains("inspect"));
+        let (reads, inputs) = observations.drain();
+        assert!(reads.is_empty());
+        assert!(inputs.is_empty());
     }
 }

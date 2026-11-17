@@ -124,37 +124,36 @@ async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {
     task.abort();let _=task.await;
 }
 
-// 读取观察只覆盖真实成功的 read / h.read 调用，供回合结束判定使用。
-// Read observations come only from successful read / h.read calls; the turn end consumes them.
+// 观察缓冲只覆盖真实成功的 read / h.read 调用，并留档工具入参供覆盖判定。
+// Observation buffers only see successful read / h.read calls, plus tool arguments for coverage.
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
     let f=Fixture::new();let sid=f.create();
     let root=f.service.resolve_workspace_path("isolated").unwrap();
     let body=(1..=60).map(|i|format!("line {i}")).collect::<Vec<_>>().join("\n");
     std::fs::write(root.join("source.rs"),&body).unwrap();
-    let log=Arc::new(Mutex::new(Vec::new()));
-    // 关掉 rationale，让测试只关心读取观察本身。/ Disable rationale so the test only covers read observation.
+    let observations=crate::prefetch_outcome::TurnObservations::default();
+    // 关掉 rationale，让测试只关心观察本身。/ Disable rationale so the test only covers observation.
     let mut features=HarnessFeatures::ultra_saver();features.enable_rationale=false;
     let mut runner=SessionToolRunner::new(sid.clone(),"isolated".into(),root.clone(),
         f.service.store.clone(),Arc::new(Mutex::new(features)),
         Arc::new(Mutex::new("auto_approve".into())),f.service.dispatcher.clone(),f.service.permissions.clone());
-    runner.attach_read_log(Arc::clone(&log));
+    runner.attach_observations(observations.clone());
     let ranged=runner.execute(CallId::new("r1"),"read".into(),json!({"path":"source.rs","start":10,"end":20}),CancellationToken::new()).await;
     assert!(!ranged.is_error,"{}",ranged.output);
     let whole=runner.execute(CallId::new("r2"),"h.read".into(),json!({"path":"source.rs"}),CancellationToken::new()).await;
     assert!(!whole.is_error,"{}",whole.output);
     let missed=runner.execute(CallId::new("r3"),"read".into(),json!({"path":"missing.rs","start":1,"end":2}),CancellationToken::new()).await;
     assert!(missed.is_error,"a failed read must not be recorded");
-    let other=runner.execute(CallId::new("r4"),"grep".into(),json!({"pattern":"line","path":"source.rs"}),CancellationToken::new()).await;
+    let other=runner.execute(CallId::new("r4"),"grep".into(),json!({"pattern":"BudgetLedger","path":"source.rs"}),CancellationToken::new()).await;
     assert!(!other.is_error,"{}",other.output);
-    let reads=log.lock().unwrap().clone();
+    let (reads,tool_inputs)=observations.drain();
     assert_eq!(reads.len(),2,"only successful read/h.read calls are observed: {reads:?}");
     assert_eq!((reads[0].path.as_str(),reads[0].start_line,reads[0].end_line),("source.rs",Some(10),Some(20)));
     assert_eq!((reads[1].path.as_str(),reads[1].start_line,reads[1].end_line),("source.rs",None,None));
-    // 追加写只会清在下一回合提交前，避免直接读到上回合的残留。
-    // The runtime clears the log before submitting the next turn, not here.
+    assert!(tool_inputs.contains("BudgetLedger"),"tool arguments must be kept for identifier checks");
     let slices=vec![harness_types::PrefetchedSlice{path:"source.rs".into(),start_line:1,end_line:40,rev_short:"rev".into(),verbatim_lines:String::new(),reason:"test".into()}];
-    let report=crate::prefetch_outcome::classify(&slices,&reads);
+    let report=crate::prefetch_outcome::classify(&slices,&reads,crate::prefetch_outcome::TurnSignals::default());
     assert_eq!(report.files[0].verdict,crate::prefetch_outcome::Verdict::Miss,"整文件读取无行号，按越界处理: {report:?}");
 }
 // 事件只在真的注入了切片时写；未做预取的回合不写。
@@ -163,29 +162,37 @@ async fn successful_read_tool_calls_are_recorded_for_the_outcome_log() {
 async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     let f=Fixture::new();let sid=f.create();
     let read=|path:&str,start:Option<u32>,end:Option<u32>|crate::prefetch_outcome::ObservedRead{path:path.into(),start_line:start,end_line:end};
-    let slices=vec![harness_types::PrefetchedSlice{path:"source.rs".into(),start_line:1,end_line:40,rev_short:"rev".into(),verbatim_lines:String::new(),reason:"test".into()}];
-    write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_1","run_1","succeeded",&[],&[read("source.rs",Some(1),Some(2))]);
+    let signals=crate::prefetch_outcome::TurnSignals{final_text:"",tool_inputs:""};
+    let slices=vec![harness_types::PrefetchedSlice{path:"source.rs".into(),start_line:1,end_line:40,rev_short:"rev".into(),verbatim_lines:"fn budget_guard() {}".into(),reason:"test".into()}];
+    write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_1","run_1","succeeded",&[],&[read("source.rs",Some(1),Some(2))],signals);
     assert!(f.events(&sid,"prefetch.outcome").is_empty(),"no injection means no event");
     write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_1","run_1","succeeded",&slices,&[
         read("source.rs",Some(5),Some(9)),
         read("other.rs",None,None),
-    ]);
+    ],signals);
     let events=f.events(&sid,"prefetch.outcome");
     assert_eq!(events.len(),1);
     let event=&events[0];
+    assert_eq!(event["schema_version"],2);
     assert_eq!(event["input_id"],"inp_1");
     assert_eq!(event["run_id"],"run_1");
     assert_eq!(event["turn_status"],"succeeded");
-    assert_eq!(event["counts"],json!({"hit":1,"miss":0,"unused":0,"miss_file":1}));
-    assert_eq!(event["files"][0]["verdict"],"hit");
+    assert_eq!(event["counts"],json!({"covered":0,"covered_used":0,"unused":0,"redundant":1,"miss":0,"miss_file":1}));
+    assert_eq!(event["files"][0]["verdict"],"redundant_read");
     assert_eq!(event["miss_files"][0]["path"],"other.rs");
     assert_eq!(event["whole_file_reads"],1);
     assert!(!event["notes"].as_array().unwrap().is_empty());
-    // 没读任何文件的回合仍然记 unused，而不是不写。
-    // A turn that reads nothing still records unused instead of staying silent.
-    write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_2","run_2","failed",&slices,&[]);
+    // 没读、回答引用了切片行号：记 covered_used；什么都没读也没引用：记 covered/unused。
+    // No re-read but the answer cites a slice line → covered_used; otherwise covered/unused.
+    write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_2","run_2","succeeded",&slices,&[],
+        crate::prefetch_outcome::TurnSignals{final_text:"see source.rs:12",tool_inputs:""});
+    write_prefetch_outcome(&f.service.dispatcher,&sid,"inp_3","run_3","failed",&slices,&[],signals);
     let events=f.events(&sid,"prefetch.outcome");
-    assert_eq!(events.len(),2);
-    assert_eq!(events[1]["counts"]["unused"],1);
-    assert_eq!(events[1]["turn_status"],"failed");
+    assert_eq!(events.len(),3);
+    assert_eq!(events[1]["counts"]["covered_used"],1);
+    assert_eq!(events[1]["counts"]["covered"],1);
+    assert_eq!(events[1]["files"][0]["line_reference"],true);
+    assert_eq!(events[2]["counts"]["unused"],1);
+    assert_eq!(events[2]["counts"]["covered"],1);
+    assert_eq!(events[2]["turn_status"],"failed");
 }

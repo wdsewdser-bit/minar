@@ -1400,9 +1400,9 @@ pub struct SessionToolRunner {
     workspace_root: PathBuf,
     store: Store,
     slump_context: Arc<Mutex<subagent::SlumpContext>>,
-    /// 本回合主模型的读文件观察，用于预取效果判定；由真实会话挂接共享实例。
-    /// Read-file observations from the main model this turn, used for prefetch outcome stats.
-    read_log: Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>>,
+    /// 本回合的读取与工具入参观察，用于预取效果判定；由真实会话挂接共享实例。
+    /// This turn's read and tool-argument observations, used for the prefetch outcome event.
+    observations: crate::prefetch_outcome::TurnObservations,
     #[cfg(test)]
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }
@@ -1436,31 +1436,19 @@ impl SessionToolRunner {
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None, workspace_root, store,
             slump_context: Default::default(),
-            read_log: Default::default(),
+            observations: Default::default(),
             #[cfg(test)]
             subagent_timeout_override_ms: Arc::new(Mutex::new(None)),
         }
     }
 
-    /// 挂接共享的读取日志；测试构造的运行器默认持有一份独立日志。
-    /// Attach a shared read log; runners built by tests keep a private one by default.
-    pub(crate) fn attach_read_log(
+    /// 挂接共享的观察缓冲；测试构造的运行器默认持有一份独立缓冲。
+    /// Attach shared observation buffers; runners built by tests keep a private pair by default.
+    pub(crate) fn attach_observations(
         &mut self,
-        log: Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>>,
+        observations: crate::prefetch_outcome::TurnObservations,
     ) {
-        self.read_log = log;
-    }
-}
-
-/// 只记录成功的读文件调用；失败或 outline 读取不计入判定。
-/// Record only successful read calls; failures and outline reads never count.
-fn record_read_into(
-    log: &Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>>,
-    name: &str,
-    args: &Value,
-) {
-    if let Some(read) = crate::prefetch_outcome::read_tool_call(name, args) {
-        log.lock().expect("prefetch read log").push(read);
+        self.observations = observations;
     }
 }
 
@@ -1531,7 +1519,7 @@ struct SessionRunCodeHost {
     async_cancel: CancellationToken,
     tracked_op_succeeded: bool,
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
-    read_log: Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>>,
+    observations: crate::prefetch_outcome::TurnObservations,
 }
 
 struct RpcCancelHookGuard {
@@ -1655,9 +1643,7 @@ impl RunCodeHost for SessionRunCodeHost {
         let val=result?;
         // h.read 已成功返回，才计入本回合的读取观察。
         // Count h.read only after it returned successfully.
-        if let Some(read)=crate::prefetch_outcome::read_tool_call(tool,&recorded_args) {
-            self.read_log.lock().expect("prefetch read log").push(read);
-        }
+        self.observations.record_read_tool_call(tool,&recorded_args);
         if is_mutating_tool(tool) {
             let bash_aborted = matches!(tool, "bash" | "h.bash")
                 && val["status"] != "succeeded";
@@ -1832,13 +1818,16 @@ impl SessionToolRunner {
         let permissions = Arc::clone(&self.permissions);
         let gateway = Arc::clone(&self.gateway);
         let run_code_runner = Arc::clone(&self.run_code_runner);
-        let read_log = Arc::clone(&self.read_log);
+        let observations = self.observations.clone();
         let self_subagent = self.clone();
 
         Box::pin(async move {
             let features = features_lock.lock().expect("features").clone();
             let policy = policy_lock.lock().expect("policy").clone();
             let effect_class = tool_effect_class(&name);
+            // 工具入参在本回合留档，供“预取已够用”的标识符命中判定。
+            // Keep this turn's tool arguments for the coverage identifier check.
+            observations.record_tool_input(&input);
             let rationale_opt = input
                 .get("rationale")
                 .and_then(Value::as_str)
@@ -1947,7 +1936,7 @@ impl SessionToolRunner {
                 let session_id_clone = session_id.clone();
                 let gateway_clone = Arc::clone(&gateway);
                 let permissions_clone = Arc::clone(&permissions);
-                let read_log_clone = Arc::clone(&read_log);
+                let observations_clone = observations.clone();
 
                 let mut worker = tokio::task::spawn_blocking(move || {
                     {
@@ -1967,7 +1956,7 @@ impl SessionToolRunner {
                         async_cancel,
                         tracked_op_succeeded: false,
                         slump_outcomes: Vec::new(),
-                        read_log: read_log_clone,
+                        observations: observations_clone,
                     };
                     let exec_res = {
                         let mut runner = run_code_runner.lock().expect("run_code_runner");
@@ -2370,7 +2359,7 @@ impl SessionToolRunner {
 
             match exec_res {
                 Ok((val, applied_changes, preflight)) => {
-                    record_read_into(&read_log, &name, &input);
+                    observations.record_read_tool_call(&name, &input);
                     let pf_status = preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                     if let Some(pf) = &preflight {
                         let t2 = match pf.tier2_status {
@@ -2472,9 +2461,9 @@ struct ActiveSessionState {
     /// 保留工具执行器，取消归档时可原样重新注册 MCP 凭证。
     /// Kept so un-archiving can re-register the MCP credentials for this session.
     tool_runner: Arc<dyn ToolRunner>,
-    /// 与执行器共享的读取日志，回合结束时被取走统计。
-    /// Read log shared with the runner; drained at turn end for the outcome event.
-    read_log: Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>>,
+    /// 与执行器共享的观察缓冲，回合结束时被取走统计。
+    /// Observation buffers shared with the runner; drained at turn end for the outcome event.
+    observations: crate::prefetch_outcome::TurnObservations,
 }
 
 /// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
@@ -3028,9 +3017,8 @@ impl RuntimeService {
             Arc::clone(&self.permissions),
         );
         tool_runner_impl.subagent_registry=Some(Arc::downgrade(&self.registry));
-        let prefetch_read_log: Arc<Mutex<Vec<crate::prefetch_outcome::ObservedRead>>> =
-            Arc::new(Mutex::new(Vec::new()));
-        tool_runner_impl.attach_read_log(Arc::clone(&prefetch_read_log));
+        let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
+        tool_runner_impl.attach_observations(prefetch_observations.clone());
         let tool_runner=Arc::new(tool_runner_impl);
 
         let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
@@ -3053,7 +3041,7 @@ impl RuntimeService {
                 features: features_arc,
                 policy_id: policy_arc,
                 tool_runner: tool_runner_dyn,
-                read_log: prefetch_read_log,
+                observations: prefetch_observations,
             },
         );
         Ok(handle)
@@ -4261,13 +4249,13 @@ impl RuntimeService {
             .transpose()?;
 
         let handle = self.ensure_session(&session_id)?;
-        let (workspace_id, workspace_root, prefetch_read_log) = {
+        let (workspace_id, workspace_root, prefetch_observations) = {
             let map = self.sessions.lock().expect("sessions");
             let st = map.get(&session_id).ok_or_else(Error::not_found)?;
             (
                 st.workspace_id.clone(),
                 st.workspace_root.clone(),
-                Arc::clone(&st.read_log),
+                st.observations.clone(),
             )
         };
 
@@ -4500,9 +4488,9 @@ impl RuntimeService {
                 // 保留本回合实际注入的切片，回合结束时与读取观察对照。
                 // Keep this turn's injected slices for the outcome comparison at turn end.
                 req.prefetched_slices = prefetched_slices.clone();
-                // 清空上一回合遗留的读取观察，保证统计只覆盖本回合。
+                // 清空上一回合遗留的观察，保证统计只覆盖本回合。
                 // Clear stale observations so the stats cover this turn only.
-                prefetch_read_log.lock().expect("prefetch read log").clear();
+                prefetch_observations.clear();
 
                 // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
                 // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
@@ -4554,12 +4542,10 @@ impl RuntimeService {
                     append_observed_event(&dispatcher,&sid,"provider.warning",None,json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),None,auth::now_ms());
                 }
                 let run_id_str = outcome.run_id.as_str().to_owned();
-                // 回合结束：取走本回合的读取观察并写判定事件；未注入切片则不写。
-                // Turn end: drain this turn's read observations and write the verdict event.
+                // 回合结束：取走本回合的观察并写判定事件；未注入切片则不写。
+                // Turn end: drain this turn's observations and write the verdict event.
                 if !prefetched_slices.is_empty() {
-                    let reads = std::mem::take(
-                        &mut *prefetch_read_log.lock().expect("prefetch read log"),
-                    );
+                    let (reads, tool_inputs) = prefetch_observations.drain();
                     let status_str = serde_json::to_value(outcome.status)
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_owned))
@@ -4567,6 +4553,10 @@ impl RuntimeService {
                     write_prefetch_outcome(
                         &dispatcher, &sid, &inp_id, &run_id_str, &status_str,
                         &prefetched_slices, &reads,
+                        crate::prefetch_outcome::TurnSignals {
+                            final_text: &outcome.assistant_text,
+                            tool_inputs: &tool_inputs,
+                        },
                     );
                 }
                 let (msg_id, already_started, partial_text) = registry
@@ -5165,11 +5155,12 @@ fn write_prefetch_outcome(
     status: &str,
     slices: &[harness_types::PrefetchedSlice],
     reads: &[crate::prefetch_outcome::ObservedRead],
+    signals: crate::prefetch_outcome::TurnSignals<'_>,
 ) {
     if slices.is_empty() {
         return;
     }
-    let report = crate::prefetch_outcome::classify(slices, reads);
+    let report = crate::prefetch_outcome::classify(slices, reads, signals);
     append_observed_event(
         dispatcher,
         stream_id,

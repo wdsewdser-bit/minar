@@ -8,15 +8,16 @@ DB 默认 ~/.harness/data/database.sqlite，以 file:...?mode=ro 只读打开，
 DB defaults to ~/.harness/data/database.sqlite and is opened read-only via file:...?mode=ro.
 
 统计来源 / Sources:
-  - event 表 type='prefetch.outcome'：每回合注入切片的命中情况（hit/miss/unused/miss_file）。
-  - event 表 type='decision.completed'：决策 API 的预取分数（prefetch 概率与文件分数）。
+  - event 表 type='prefetch.outcome'：每回合注入切片的判定。
+    - schema_version=2：covered（covered_used + unused）、redundant_read、miss、miss_file。
+    - v1（无 schema_version）：hit 记为 redundant，unused 记为 covered 但不拆分 used/unused。
+    口径见 crates/server/src/prefetch_outcome.rs。
+  - event 表 type='decision.completed'：决策 API 的预取分数分布。
+    phase='warm' 是预连接预热审计，没有分数，必须排除。
+    phase='warm' is pre-warm audit traffic without scores and is excluded.
     审计里文件按 file_N 编号，离线无法恢复成路径；因此只给分数分布，用于调
-    prefetch_threshold / relevance_threshold。file_N→path is not recoverable offline,
-    so only the score distribution is reported for threshold tuning.
+    prefetch_threshold / relevance_threshold。
   - event 表 type='prefetch.timing'：只取 action 计数，说明放行/预取比例。
-
-行段判定口径见 crates/server/src/prefetch_outcome.rs：整文件读取（无 start/end）按越界处理。
-Verdict rules live in crates/server/src/prefetch_outcome.rs; whole-file reads count as out-of-slice.
 """
 import argparse
 import collections
@@ -27,7 +28,7 @@ import sqlite3
 import sys
 
 DEFAULT_DB = pathlib.Path.home() / ".harness" / "data" / "database.sqlite"
-VERDICTS = ("hit", "miss", "unused", "miss_file")
+COUNTERS = ("covered", "covered_used", "covered_unused", "covered_unsplit", "redundant", "miss", "miss_file")
 
 
 def connect(path):
@@ -41,25 +42,60 @@ def connect(path):
 
 
 def bucket():
-    return {"turns": 0, "hit": 0, "miss": 0, "unused": 0, "miss_file": 0, "whole_file_reads": 0}
+    acc = {name: 0 for name in COUNTERS}
+    acc["turns"] = 0
+    acc["whole_file_reads"] = 0
+    return acc
+
+
+def normalize(payload):
+    """把 v1/v2 载荷归一成同一组计数。/ Normalize v1 and v2 payloads to one counter set."""
+    counts = payload.get("counts") or {}
+    raw_version = payload.get("schema_version")
+    version = int(raw_version) if isinstance(raw_version, (int, float)) else 1
+    if version >= 2:
+        used = int(counts.get("covered_used") or 0)
+        unused = int(counts.get("unused") or 0)
+        covered = int(counts.get("covered") or (used + unused))
+        redundant = int(counts.get("redundant") or 0)
+        unsplit = max(0, covered - used - unused)
+    else:
+        # v1: hit 等于“重复读取”，unused 归到 covered，但没有证据拆分。
+        # v1: hit maps to redundant, unused maps to covered with no used/unused split.
+        covered = int(counts.get("unused") or 0)
+        used = 0
+        unused = 0
+        unsplit = covered
+        redundant = int(counts.get("hit") or 0)
+    return {
+        "covered": covered,
+        "covered_used": used,
+        "covered_unused": unused,
+        "covered_unsplit": unsplit,
+        "redundant": redundant,
+        "miss": int(counts.get("miss") or 0),
+        "miss_file": int(counts.get("miss_file") or 0),
+    }
 
 
 def add_outcome(acc, payload):
-    counts = payload.get("counts") or {}
-    for verdict in VERDICTS:
-        acc[verdict] += int(counts.get(verdict) or 0)
+    normalized = normalize(payload)
+    for name, value in normalized.items():
+        acc[name] += value
     acc["whole_file_reads"] += int(payload.get("whole_file_reads") or 0)
     acc["turns"] += 1
 
 
 def with_ratios(acc):
-    """补上比例字段；分母为 0 时给 None 而不是伪造 0。/ Ratios; None when the denominator is 0."""
-    prefetched = acc["hit"] + acc["miss"] + acc["unused"]
+    """补上比例字段；分母为 0 时给 None，不伪造 0。/ Ratios; None when the denominator is 0."""
+    judged = acc["covered"] + acc["redundant"] + acc["miss"]
     out = dict(acc)
-    for verdict in ("hit", "miss", "unused"):
-        out[f"{verdict}_ratio"] = round(acc[verdict] / prefetched, 4) if prefetched else None
-    out["precision"] = round(acc["hit"] / (acc["hit"] + acc["miss"]), 4) if acc["hit"] + acc["miss"] else None
-    out["prefetched_files"] = prefetched
+    for name, value in (("covered", acc["covered"]), ("redundant", acc["redundant"]), ("miss", acc["miss"])):
+        out[f"{name}_ratio"] = round(value / judged, 4) if judged else None
+    out["covered_used_share"] = (
+        round(acc["covered_used"] / acc["covered"], 4) if acc["covered"] else None
+    )
+    out["prefetched_files"] = judged
     return out
 
 
@@ -68,8 +104,10 @@ def score_summary(values):
     if not values:
         return {"samples": 0}
     ordered = sorted(values)
+
     def quantile(q):
         return ordered[min(len(ordered) - 1, int(round(q * (len(ordered) - 1))))]
+
     hist = collections.Counter()
     for v in ordered:
         edge = min(9, int(v * 10))
@@ -97,13 +135,17 @@ def collect(conn, since_ms, only_session):
     scores = {"prefetch": [], "files": []}
     prefetch_by_day = collections.defaultdict(list)
     actions = collections.Counter()
+    warm_events = 0
     rows = conn.execute(
         "SELECT stream_id, at_ms, payload_json FROM event WHERE type='prefetch.outcome' ORDER BY at_ms, seq"
     )
     for sid, at_ms, raw in rows:
         if at_ms < since_ms or (only_session and sid != only_session):
             continue
-        payload = json.loads(raw)
+        try:
+            payload = json.loads(raw)
+        except ValueError:
+            continue
         add_outcome(overall, payload)
         add_outcome(by_day[day_of(at_ms)], payload)
         add_outcome(by_session[sid], payload)
@@ -116,6 +158,11 @@ def collect(conn, since_ms, only_session):
         try:
             payload = json.loads(raw)
         except ValueError:
+            continue
+        # 预热事件没有分数，且不该混进阈值统计。
+        # Pre-warm events carry no scores and must not pollute threshold tuning.
+        if payload.get("phase") == "warm":
+            warm_events += 1
             continue
         if payload.get("phase") != "completed" or payload.get("fallback"):
             continue
@@ -147,6 +194,7 @@ def collect(conn, since_ms, only_session):
             "prefetch_probability_by_day": {
                 k: score_summary(v) for k, v in sorted(prefetch_by_day.items())
             },
+            "warm_events_ignored": warm_events,
             "note": "file_N ids cannot be mapped back to paths offline; use the distribution only.",
         },
         "prefetch_timing_actions": dict(sorted(actions.items())),
@@ -158,26 +206,35 @@ def fmt_ratio(value):
 
 
 def print_text(summary):
-    print("== 总体 / overall")
     o = summary["overall"]
+    print("== 总体 / overall")
     print(
         f"turns={o['turns']} prefetched_files={o['prefetched_files']} "
-        f"hit={o['hit']}({fmt_ratio(o['hit_ratio'])}) miss={o['miss']}({fmt_ratio(o['miss_ratio'])}) "
-        f"unused={o['unused']}({fmt_ratio(o['unused_ratio'])}) precision={fmt_ratio(o['precision'])} "
-        f"miss_file={o['miss_file']} whole_file_reads={o['whole_file_reads']}"
+        f"covered={o['covered']}({fmt_ratio(o['covered_ratio'])}) "
+        f"[covered_used={o['covered_used']} unused={o['covered_unused']} unsplit_v1={o['covered_unsplit']}] "
+        f"redundant={o['redundant']}({fmt_ratio(o['redundant_ratio'])}) "
+        f"miss={o['miss']}({fmt_ratio(o['miss_ratio'])}) miss_file={o['miss_file']} "
+        f"whole_file_reads={o['whole_file_reads']}"
     )
     print("\n== 按天 / by day")
-    print(f"{'day':12} {'turns':>5} {'hit':>5} {'miss':>5} {'unused':>6} {'mfile':>6} {'prec':>6}")
+    print(f"{'day':12} {'turns':>5} {'covered':>7} {'used':>5} {'unused':>6} {'redun':>5} {'miss':>5} {'mfile':>6} {'cov%':>6}")
     for day, b in summary["by_day"].items():
-        print(f"{day:12} {b['turns']:5} {b['hit']:5} {b['miss']:5} {b['unused']:6} {b['miss_file']:6} {fmt_ratio(b['precision']):>6}")
+        print(
+            f"{day:12} {b['turns']:5} {b['covered']:7} {b['covered_used']:5} {b['covered_unused']:6} "
+            f"{b['redundant']:5} {b['miss']:5} {b['miss_file']:6} {fmt_ratio(b['covered_ratio']):>6}"
+        )
     print("\n== 按会话 / by session")
-    print(f"{'session':24} {'turns':>5} {'hit':>5} {'miss':>5} {'unused':>6} {'mfile':>6} {'prec':>6}")
+    print(f"{'session':24} {'turns':>5} {'covered':>7} {'used':>5} {'unused':>6} {'redun':>5} {'miss':>5} {'mfile':>6} {'cov%':>6}")
     for sid, b in summary["by_session"].items():
-        print(f"{sid[:24]:24} {b['turns']:5} {b['hit']:5} {b['miss']:5} {b['unused']:6} {b['miss_file']:6} {fmt_ratio(b['precision']):>6}")
+        print(
+            f"{sid[:24]:24} {b['turns']:5} {b['covered']:7} {b['covered_used']:5} {b['covered_unused']:6} "
+            f"{b['redundant']:5} {b['miss']:5} {b['miss_file']:6} {fmt_ratio(b['covered_ratio']):>6}"
+        )
     scores = summary["decision_scores"]
     print("\n== 决策分数分布 / decision score distribution")
     print(f"prefetch_probability: {json.dumps(scores['prefetch_probability'], ensure_ascii=False)}")
     print(f"file_scores:          {json.dumps(scores['file_scores'], ensure_ascii=False)}")
+    print(f"warm_events_ignored:  {scores['warm_events_ignored']}")
     print(f"timing actions:       {json.dumps(summary['prefetch_timing_actions'], ensure_ascii=False)}")
 
 
