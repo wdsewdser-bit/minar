@@ -679,6 +679,7 @@ impl RuntimeBackend for ProviderRegistry {
                     endpoint,
                     token,
                     rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
+                    rationale_schema_legacy: request.tools_schema["tools"].as_array().is_some_and(|tools|tools.iter().any(|tool|tool["parameters"]["properties"]["rationale"]["description"].as_str().is_some_and(|s|s!="Purpose of this operation."))),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
                     })),
@@ -797,6 +798,7 @@ impl RuntimeBackend for ProviderRegistry {
                     endpoint,
                     token,
                     rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
+                    rationale_schema_legacy: request.tools_schema["tools"].as_array().is_some_and(|tools|tools.iter().any(|tool|tool["parameters"]["properties"]["rationale"]["description"].as_str().is_some_and(|s|s!="Purpose of this operation."))),
                     tool_cancel: None,
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_turn_cancel(&sid_cb, tc);

@@ -118,6 +118,7 @@ pub struct AgyMcpSessionEnv {
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
+    pub rationale_schema_legacy: bool,
     /// 可选工具取消句柄：仅在真正强杀进程树时取消（宽限期内保持不取消）。
     pub tool_cancel: Option<CancellationToken>,
     /// 回调更新当前活跃工具取消令牌（每次回合更新）。
@@ -1773,6 +1774,7 @@ impl AgyBridge {
                 env_vars.push(("HARNESS_MCP_ENDPOINT".to_owned(), mcp.endpoint.clone()));
                 env_vars.push(("HARNESS_MCP_TOKEN".to_owned(), mcp.token.clone()));
                 env_vars.push(("HARNESS_RATIONALE_REQUIRED".to_owned(), mcp.rationale_required.to_string()));
+                env_vars.push(("HARNESS_RATIONALE_STYLE".to_owned(), if mcp.rationale_schema_legacy {"legacy"}else{"operation"}.into()));
                 if let Some(ref cb) = mcp.on_turn_tool_cancel {
                     cb(turn_tool_cancel.clone());
                 }

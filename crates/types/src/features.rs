@@ -335,7 +335,7 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
         let params = &mut tool["parameters"];
         params["properties"]["rationale"] = json!({
             "type": "string",
-            "description": "Operation note: why execute this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled. If rejected before execution, repair only this field once; never replay an executed command."
+            "description": "Purpose of this operation."
         });
         if features.enable_rationale {
             params["properties"]["rationale"]["minLength"] = json!(15);

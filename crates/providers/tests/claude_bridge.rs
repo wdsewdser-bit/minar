@@ -976,6 +976,7 @@ fn regression_tool_options(slot: Arc<Mutex<Option<CancellationToken>>>) -> Claud
         endpoint: "http://127.0.0.1:1".to_owned(),
         token: "offline".to_owned(),
         rationale_required: false,
+        rationale_schema_legacy: false,
         on_turn_tool_cancel: Some(Arc::new(move |token| {
             *slot.lock().unwrap() = Some(token);
         })),

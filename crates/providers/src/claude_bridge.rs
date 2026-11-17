@@ -89,6 +89,7 @@ pub struct ClaudeMcpSessionEnv {
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
+    pub rationale_schema_legacy: bool,
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
 }
 
@@ -1562,6 +1563,7 @@ fn build_mcp_bundle(
                 "HARNESS_MCP_ENDPOINT": mcp.endpoint,
                 "HARNESS_MCP_TOKEN": mcp.token,
                 "HARNESS_RATIONALE_REQUIRED": mcp.rationale_required.to_string(),
+                "HARNESS_RATIONALE_STYLE": if mcp.rationale_schema_legacy { "legacy" } else { "operation" },
             }
         }
     });
