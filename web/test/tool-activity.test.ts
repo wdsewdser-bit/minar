@@ -1,4 +1,6 @@
 import test,{after} from "node:test";import assert from "node:assert/strict";import {createServer} from "vite";import solid from "vite-plugin-solid";import {renderToString} from "solid-js/web";
+import {toolEventsForMessage} from "../src/toolTimeline.ts";
+import type {DurableEvent} from "../src/types.ts";
 const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});after(()=>vite.close());const {ToolActivity,toolActivity}=await vite.ssrLoadModule("/src/ToolActivity.tsx");
 test("native bridge tool lifecycle produces one safe card with output, also on replay",()=>{const events=[{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"running",rationale:"中文命令"}},{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"completed",output:"中文输出<script>bad</script>"}}];assert.equal(toolActivity(events).length,1);const html=renderToString(()=>ToolActivity({events}));assert.match(html,/bash/);assert.match(html,/中文输出/);assert.match(html,/completed/);assert(!html.includes("<script>"));assert.match(html,/中文命令/);});
 test("subagent card renders tier, model, automatic tag and separated trigger vs failure reason",()=>{
@@ -56,3 +58,13 @@ test("prefetch local/agent progress is replayable, timed and only active agents 
  const done=[e({phase:"agent",state:"running",skippable:true}),e({phase:"agent",state:"skipped",skippable:false,duration_ms:25})];assert.equal(toolActivity(done).length,1);const html=renderToString(()=>ToolActivity({events:done,onSkipPrefetch:async()=>{}}));assert.match(html,/25 ms/);assert(!html.includes("跳过调查"));
 });
 test("grep preview is the actual output prefix, not a relevance-selected source row",()=>{const output=JSON.stringify({matches:[{path:"src/scheduler.rs",line:480,text:"settle_timeout_window",after:[{line:481,text:"helper_481"}]}]});const html=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"g",name:"grep",state:"completed",output}}]}));assert.match(html,/settle_timeout_window/);assert.match(html,/helper_481/);assert(html.indexOf("settle_timeout_window")<html.indexOf("helper_481"));});
+test("no-tool pass turn survives message filtering and renders on live and reverse replay",()=>{
+ const e=(seq:number,type:string,data:Record<string,unknown>)=>({seq:String(seq),type,data} as DurableEvent);
+ const events=[e(1,"input.enqueued",{message_id:"u1",input_id:"i1"}),e(2,"run.started",{}),e(3,"input.enqueued",{message_id:"u2",input_id:"i2"}),e(4,"prefetch.timing",{input_id:"i1",action:"pass",decision_api_ms:630}),e(5,"message.created",{role:"assistant",text:"一句回答"})];
+ for(const source of [events,[...events].reverse()]){
+  const filtered=toolEventsForMessage(source,"u1");assert.equal(filtered.length,1);
+  assert.match(renderToString(()=>ToolActivity({events:filtered})),/预取 · 不需要 · 决策 630ms/);
+  assert.equal(toolEventsForMessage(source,"u2").length,0);
+ }
+});
+
