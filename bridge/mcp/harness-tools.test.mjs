@@ -99,6 +99,8 @@ test('initialize & tools/list returns empty when env vars are absent', async () 
 test('readonly and disable-subagent env flags filter MCP tool list', () => {
   const ro = harnessToolsForEnv({ HARNESS_READONLY: 'true' }).map((t) => t.name);
   assert.deepEqual(ro, ['read', 'glob', 'grep']);
+  const roLogs = harnessToolsForEnv({ HARNESS_READONLY: 'true', HARNESS_SESSION_LOGS: 'true' }).map((t) => t.name);
+  assert.deepEqual(roLogs, ['read', 'glob', 'grep', 'session_logs']);
   const noSub = harnessToolsForEnv({ HARNESS_DISABLE_SUBAGENT: 'true' }).map((t) => t.name);
   assert.deepEqual(noSub, ['read', 'write', 'edit', 'glob', 'grep', 'bash']);
 });

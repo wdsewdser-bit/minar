@@ -138,12 +138,30 @@ HARNESS_TOOLS.push({
   },
 });
 
+const SESSION_LOGS_TOOL = {
+  name: 'session_logs',
+  description: 'Read recent tool outputs, errors, and runtime logs from the current session (readonly).',
+  inputSchema: {
+    type: 'object',
+    properties: {
+      limit: { type: 'integer', minimum: 1, maximum: 50, description: 'Max recent entries (default 20).' },
+      only_errors: { type: 'boolean', description: 'Return only failed tool outputs and recorded errors.' },
+      keyword: { type: 'string', description: 'Optional case-insensitive substring filter.' },
+      rationale: { type: 'string', description: 'Optional brief reason when rationale mode is enabled.' },
+    },
+    additionalProperties: false,
+  },
+};
+
 const READONLY_TOOLS = new Set(['read', 'grep', 'glob']);
 
 export function harnessToolsForEnv(env) {
   let tools = structuredClone(HARNESS_TOOLS);
   if (env.HARNESS_READONLY === 'true') {
     tools = tools.filter((t) => READONLY_TOOLS.has(t.name));
+    if (env.HARNESS_SESSION_LOGS === 'true') {
+      tools.push(structuredClone(SESSION_LOGS_TOOL));
+    }
   } else if (env.HARNESS_DISABLE_SUBAGENT === 'true') {
     tools = tools.filter((t) => t.name !== 'subagent');
   }

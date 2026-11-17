@@ -408,6 +408,8 @@ pub struct TurnRequest {
     pub prefetched_slices: Vec<PrefetchedSlice>,
     #[serde(default)]
     pub user_steer_notes: Vec<String>,
+    #[serde(default)]
+    pub harness_notes: Vec<(String, String)>,
 }
 
 impl TurnRequest {
@@ -423,6 +425,7 @@ impl TurnRequest {
             max_output_tokens: 4096,
             prefetched_slices: Vec::new(),
             user_steer_notes: Vec::new(),
+            harness_notes: Vec::new(),
         }
     }
 
@@ -447,6 +450,12 @@ impl TurnRequest {
     /// 附带本轮用户实时 Steer 插话 / Attach real-time [USER STEER] notes for Layer 4.
     pub fn with_user_steer_notes(mut self, notes: Vec<String>) -> Self {
         self.user_steer_notes = notes;
+        self
+    }
+
+    /// 附带本轮末尾注入的 Harness 调查通告 / Attach tail HarnessNote entries (e.g. prefetch agent findings).
+    pub fn with_harness_notes(mut self, notes: Vec<(String, String)>) -> Self {
+        self.harness_notes = notes;
         self
     }
 }
@@ -1738,6 +1747,24 @@ where
             },
             queued.request.accepted_message_id.clone(),
         );
+        let mut initial_turn_messages = vec![user_msg];
+        let initial_note_blocks: Vec<Block> = queued
+            .request
+            .harness_notes
+            .iter()
+            .filter(|(_, text)| !text.trim().is_empty())
+            .map(|(source, text)| Block::HarnessNote {
+                source: source.clone(),
+                text: text.clone(),
+            })
+            .collect();
+        if !initial_note_blocks.is_empty() {
+            initial_turn_messages.push(self.make_message(
+                Role::User,
+                initial_note_blocks,
+                Provenance::CoreSynthetic,
+            ));
+        }
         let cancel = CancellationToken::new();
         let explicit_squash = queued.request.explicit_squash_requested;
         let mut turn = ActiveTurn {
@@ -1750,7 +1777,7 @@ where
                     message: "uninitialized".to_string(),
                 })
             })),
-            messages: vec![user_msg],
+            messages: initial_turn_messages,
             assistant_text: String::new(),
             reasoning_text: String::new(),
             last_usage: None,

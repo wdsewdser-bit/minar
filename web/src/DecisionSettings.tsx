@@ -30,9 +30,15 @@ export function DecisionSettings(props: { load: () => Promise<Settings>; save: (
         <p class="muted">按顺序读取 User 环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2、GEMINI_API_KEY_3…，遇到第一个缺失序号停止。每日限额在太平洋时间零点恢复。</p>
         <label>预取阈值<input aria-label="预取阈值" type="number" min="0" max="1" step="0.05" value={s().prefetch_threshold} onInput={e => patch({ prefetch_threshold: Number(e.currentTarget.value) })} /></label>
         <label>文件相关性阈值<input aria-label="文件相关性阈值" type="number" min="0" max="1" step="0.05" value={s().relevance_threshold} onInput={e => patch({ relevance_threshold: Number(e.currentTarget.value) })} /></label>
-        <label>行段定位<select aria-label="行段定位" value={s().prefetch_locate} onChange={e => patch({ prefetch_locate: e.currentTarget.value as Settings["prefetch_locate"] })}>
-          <option value="local">本地 grep 定位（默认，不调用模型）</option><option value="low">low 档模型定位</option>
+        <label>预取模式<select aria-label="预取模式" value={s().prefetch_mode ?? "agent"} onChange={e => {
+          const mode = e.currentTarget.value as Settings["prefetch_mode"];
+          patch({ prefetch_mode: mode, ...(mode !== "agent" ? { prefetch_locate: mode } : {}) });
+        }}>
+          <option value="agent">agent 只读调查子代理（默认）</option><option value="local">local 本地 grep 定位</option><option value="low">low 档模型定位</option>
         </select></label>
+        <Show when={(s().prefetch_mode ?? "agent") === "agent"}>
+          <label>子代理超时（毫秒）<input aria-label="子代理超时" type="number" min="100" max="120000" step="1000" value={s().prefetch_subagent_timeout_ms ?? 30000} onInput={e => patch({ prefetch_subagent_timeout_ms: Number(e.currentTarget.value) })} /></label>
+        </Show>
         <Show when={decisionNotice(s())}><p role="status">{decisionNotice(s())}；自动回到 low 档模型或规则跳过，发送不受影响。</p></Show>
       </Show>
       <button type="button" aria-label="保存决策设置" disabled={busy()} onClick={() => void save()}>保存决策设置 / Save</button>

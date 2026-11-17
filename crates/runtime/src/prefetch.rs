@@ -6,7 +6,7 @@ use harness_tools::files::{read_file, resolve_workspace_path, ReadOptions};
 use harness_types::{
     events::{PrefetchAction, PrefetchSliceRef},
     BlobRef, Block, HarnessFeatures, InputId, ModelSelector, OverrideDuration, PersistentEvent,
-    PrefetchedSlice, RequestCapabilities, ThinkingLevel, Tier,
+    PrefetchedSlice, RequestCapabilities, ThinkingLevel, Tier, TokenUsage,
 };
 use serde::{Deserialize, Serialize};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
@@ -36,6 +36,7 @@ pub struct PrefetchInput {
     pub ledger_and_notes: String,
     pub hot_files: Vec<HotFile>,
     pub recent_text_turns: Vec<String>,
+    pub recent_tool_outputs: Vec<String>,
     pub user_text: String,
     pub screenshots: Vec<BlobRef>,
     pub main_supports_vision: bool,
@@ -46,6 +47,7 @@ pub struct PrefetchPrompt {
     pub ledger_and_notes: String,
     pub hot_files: Vec<HotFile>,
     pub recent_text_turns: Vec<String>,
+    pub recent_tool_outputs: Vec<String>,
     pub user_text: String,
 }
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -56,20 +58,44 @@ pub struct SliceCoordinate {
     #[serde(default)]
     pub reason: String,
 }
+/// agent 模式下只读调查子代理产出的结论与元数据。
+/// Findings and metadata produced by the readonly prefetch investigation subagent.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrefetchAgentResult {
+    pub conclusion: String,
+    #[serde(default)]
+    pub cited_slices: Vec<SliceCoordinate>,
+    pub duration_ms: u64,
+    #[serde(default)]
+    pub token_usage: Option<TokenUsage>,
+    pub timed_out: bool,
+    pub partial: bool,
+}
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PrefetchAgentMeta {
+    pub duration_ms: u64,
+    pub token_usage: Option<TokenUsage>,
+    pub timed_out: bool,
+    pub partial: bool,
+}
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(tag = "action", rename_all = "snake_case", deny_unknown_fields)]
 pub enum PrefetchDecision {
     Skipped { reason: String },
     Pass,
     Prefetch { slices: Vec<SliceCoordinate> },
+    AgentNote(PrefetchAgentResult),
 }
 
-/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms，CLI 冷启动也受总计 10s 上限约束。
-/// Futures must yield cooperatively and be cancellation safe; CLI startup never extends the 10s total deadline.
+/// Future 必须协作让出执行且取消安全；原生 API 默认 300ms，CLI 冷启动受预算约束；agent 模式使用可配置的 30s 上限。
+/// Futures must yield cooperatively and be cancellation safe; agent mode uses the configurable 30s budget.
 pub trait PrefetchModel: Send + Sync + 'static {
     fn decide(&self, prompt: PrefetchPrompt) -> PrefetchFuture<Result<PrefetchDecision, String>>;
     /// CLI startup shares the bounded total budget; in-process classifiers retain the fast path.
     fn decision_budget(&self, _target: &ResolvedModelTarget) -> Duration { FAST_PASS_BUDGET }
+    /// 总时间上限：local/low 模式为 10 秒，agent 模式使用配置的子代理上限（默认 30 秒）加余量。
+    /// Total prefetch budget: 10s for local/low, configurable subagent timeout + slack for agent mode.
+    fn total_budget(&self) -> Duration { HARD_TIMEOUT }
     /// 明确要求预取后才生成坐标；默认兼容已在判定中提供坐标的模型。
     /// Generate coordinates only after opting in; default supports coordinates supplied with the decision.
     fn generate_slices(
@@ -98,7 +124,14 @@ pub trait PrefetchEvents: Send + Sync + 'static {
 #[derive(Clone, Debug)]
 pub struct PrefetchOutcome {
     pub action: PrefetchAction,
+    /// 注入到主模型请求里的原文切片（仅 local/low 模式非空；agent 模式改为 harness_notes）。
     pub slices: Vec<PrefetchedSlice>,
+    /// 供 prefetch.outcome 统计口径判定的切片集合（agent 模式为子代理结论引用的文件:行段）。
+    pub outcome_slices: Vec<PrefetchedSlice>,
+    /// agent 模式通过 HarnessNote 注入请求末尾的子代理调查结论。
+    pub harness_notes: Vec<(String, String)>,
+    /// agent 模式子代理运行元数据（耗时、token、是否超时）。
+    pub agent_meta: Option<PrefetchAgentMeta>,
     pub vision_text: Option<String>,
     pub diagnostics: Vec<String>,
     pub event: PersistentEvent,
@@ -138,6 +171,9 @@ impl SmartSlicePrefetcher {
                 input.input_id,
                 PrefetchAction::Skipped,
                 vec![],
+                vec![],
+                vec![],
+                None,
                 None,
                 vec![if input.skip_prefetch { "explicit skip_prefetch" } else { "prefetch disabled" }.into()],
                 None,
@@ -151,6 +187,9 @@ impl SmartSlicePrefetcher {
                     input.input_id,
                     PrefetchAction::Skipped,
                     vec![],
+                    vec![],
+                    vec![],
+                    None,
                     None,
                     vec![e],
                     None,
@@ -158,7 +197,8 @@ impl SmartSlicePrefetcher {
                 )
             }
         };
-        let decision_budget = self.model.decision_budget(&target).min(HARD_TIMEOUT);
+        let total_budget = self.model.total_budget().max(HARD_TIMEOUT);
+        let decision_budget = self.model.decision_budget(&target).min(total_budget);
         let model_id = Some(target.model_id.clone());
         let id = input.input_id.clone();
         let work = async {
@@ -199,6 +239,12 @@ impl SmartSlicePrefetcher {
                     .rev()
                     .map(|s| bounded(s, &mut remaining))
                     .collect(),
+                recent_tool_outputs: input
+                    .recent_tool_outputs
+                    .iter()
+                    .take(16)
+                    .map(|s| bounded(s, &mut remaining))
+                    .collect(),
             };
             // Classifier startup must fit its declared budget and the total hard deadline.
             let decision = match tokio::time::timeout_at(
@@ -213,6 +259,7 @@ impl SmartSlicePrefetcher {
                 }
             };
             let mut diagnostics = vec![];
+            let mut agent_result: Option<PrefetchAgentResult> = None;
             let coords = match decision {
                 Ok(PrefetchDecision::Skipped { reason }) => return Err(reason),
                 Ok(PrefetchDecision::Pass) => vec![],
@@ -221,6 +268,10 @@ impl SmartSlicePrefetcher {
                     .generate_slices(prompt, slices)
                     .await
                     .map_err(|_| "prefetch slice generation failed; continuing turn".to_owned())?,
+                Ok(PrefetchDecision::AgentNote(res)) => {
+                    agent_result = Some(res);
+                    vec![]
+                }
                 Err(_) => return Err("prefetch classifier request or response failed; continuing turn".into()),
             };
             let mut vision = None;
@@ -243,8 +294,34 @@ impl SmartSlicePrefetcher {
                         .push("no vision-capable med binding; screenshots not extracted".into()),
                 }
             }
+            if let Some(agent) = agent_result {
+                let root = input.workspace_root;
+                let cited = agent.cited_slices.clone();
+                let outcome_slices = if cited.is_empty() {
+                    Vec::new()
+                } else {
+                    tokio::task::spawn_blocking(move || materialize_cited(root, cited))
+                        .await
+                        .unwrap_or_default()
+                };
+                if agent.timed_out {
+                    diagnostics.push("subagent deadline exceeded; partial findings injected".into());
+                }
+                let notes = if agent.conclusion.trim().is_empty() {
+                    Vec::new()
+                } else {
+                    vec![("harness_runtime".to_owned(), agent.conclusion)]
+                };
+                let meta = PrefetchAgentMeta {
+                    duration_ms: agent.duration_ms,
+                    token_usage: agent.token_usage,
+                    timed_out: agent.timed_out,
+                    partial: agent.partial,
+                };
+                return Ok::<_, String>((vec![], outcome_slices, notes, Some(meta), vision, diagnostics));
+            }
             if coords.is_empty() {
-                return Ok((vec![], vision, diagnostics));
+                return Ok((vec![], vec![], vec![], None, vision, diagnostics));
             }
             let root = input.workspace_root;
             let hot = input.hot_files;
@@ -253,32 +330,39 @@ impl SmartSlicePrefetcher {
                     .await
                     .map_err(|_| "source reader failed".to_owned())?;
             diagnostics.extend(rejected);
-            Ok::<_, String>((slices, vision, diagnostics))
+            let outcome_slices = slices.clone();
+            Ok::<_, String>((slices, outcome_slices, vec![], None, vision, diagnostics))
         };
-        let (action, slices, vision, diagnostics) =
-            match tokio::time::timeout_at(start + HARD_TIMEOUT, work).await {
+        let (action, slices, outcome_slices, harness_notes, agent_meta, vision, diagnostics) =
+            match tokio::time::timeout_at(start + total_budget, work).await {
                 Err(_) => (
                     PrefetchAction::Skipped,
                     vec![],
+                    vec![],
+                    vec![],
+                    None,
                     None,
                     vec!["prefetch deadline exceeded; continuing turn".into()],
                 ),
-                Ok(Err(e)) => (PrefetchAction::Skipped, vec![], None, vec![e]),
-                Ok(Ok((s, v, d))) => (
-                    if s.is_empty() {
-                        if d.is_empty() { PrefetchAction::Pass } else { PrefetchAction::Skipped }
-                    } else {
+                Ok(Err(e)) => (PrefetchAction::Skipped, vec![], vec![], vec![], None, None, vec![e]),
+                Ok(Ok((s, os, notes, meta, v, d))) => {
+                    let act = if !s.is_empty() || !notes.is_empty() {
                         PrefetchAction::Prefetch
-                    },
-                    s,
-                    v,
-                    d,
-                ),
+                    } else if d.is_empty() {
+                        PrefetchAction::Pass
+                    } else {
+                        PrefetchAction::Skipped
+                    };
+                    (act, s, os, notes, meta, v, d)
+                }
             };
         self.complete(
             id,
             action,
             slices,
+            outcome_slices,
+            harness_notes,
+            agent_meta,
             vision,
             diagnostics,
             model_id,
@@ -291,6 +375,9 @@ impl SmartSlicePrefetcher {
         input_id: InputId,
         action: PrefetchAction,
         slices: Vec<PrefetchedSlice>,
+        outcome_slices: Vec<PrefetchedSlice>,
+        harness_notes: Vec<(String, String)>,
+        agent_meta: Option<PrefetchAgentMeta>,
         vision_text: Option<String>,
         diagnostics: Vec<String>,
         model_id: Option<String>,
@@ -300,7 +387,7 @@ impl SmartSlicePrefetcher {
             input_id,
             action,
             reason: if diagnostics.is_empty() { None } else { Some(diagnostics.join("; ")) },
-            slices: slices
+            slices: outcome_slices
                 .iter()
                 .map(|s| PrefetchSliceRef {
                     path: s.path.clone(),
@@ -317,6 +404,9 @@ impl SmartSlicePrefetcher {
         PrefetchOutcome {
             action,
             slices,
+            outcome_slices,
+            harness_notes,
+            agent_meta,
             vision_text,
             diagnostics,
             event,
@@ -410,4 +500,42 @@ fn materialize(
         }
     }
     (slices, diagnostics)
+}
+/// 为 agent 模式子代理引用的文件:行段物化只读切片（仅用于 prefetch.outcome 统计判定）。
+fn materialize_cited(root: PathBuf, coords: Vec<SliceCoordinate>) -> Vec<PrefetchedSlice> {
+    let mut slices = Vec::new();
+    let mut output_bytes = MAX_OUTPUT_BYTES;
+    for c in coords.into_iter().take(MAX_SLICES) {
+        if c.start_line == 0 || c.end_line < c.start_line || c.path.len() > 512 {
+            continue;
+        }
+        let Ok(wp) = resolve_workspace_path(&root, &c.path) else { continue; };
+        let Ok(meta) = std::fs::metadata(&wp.abs) else { continue; };
+        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
+            continue;
+        }
+        let end = (c.end_line as usize).min((c.start_line as usize).saturating_add(MAX_LINES - 1));
+        if let Ok(read) = read_file(
+            &root,
+            &c.path,
+            ReadOptions {
+                start: Some(c.start_line as usize),
+                end: Some(end),
+                outline_only: false,
+            },
+        ) {
+            if read.content.len() <= output_bytes {
+                output_bytes -= read.content.len();
+                slices.push(PrefetchedSlice {
+                    path: read.path,
+                    start_line: read.start_line as u32,
+                    end_line: read.end_line as u32,
+                    rev_short: read.rev_short,
+                    verbatim_lines: read.content,
+                    reason: bounded(&c.reason, &mut 512),
+                });
+            }
+        }
+    }
+    slices
 }

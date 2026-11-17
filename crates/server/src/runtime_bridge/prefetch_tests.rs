@@ -1,14 +1,16 @@
 use super::*;
 use super::w11_review_tests::Fixture;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
+async fn skip_rules_only_reject_empty_workset_never_keywords() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
- let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned(),timings:Default::default()};
- for query in ["hello","谢谢，晚安","Why did those two intentional commands return exit 3?","Run python tests and report results","Create hello.py containing print(1)"] {
-  let result=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"existing notes".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["previous".into()],user_text:query.into()}).await.unwrap();
-  assert!(matches!(result,PrefetchDecision::Skipped{reason} if reason.starts_with("rule:")));
+ let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
+ let empty_res=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"existing notes".into(),hot_files:vec![],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"Read source.rs".into()}).await.unwrap();
+ assert!(matches!(empty_res,PrefetchDecision::Skipped{reason} if reason.starts_with("rule:no_source_workset")));
+ // With files present, keyword queries like "hello" / "Run python tests" are NOT skipped by keyword rules.
+ for query in ["hello","谢谢，晚安","Run python tests and report results","为什么崩溃了"] {
+  let prompt=PrefetchPrompt{target:router.active().clone(),ledger_and_notes:String::new(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:query.into()};
+  assert!(prefetch_skip_reason(&prompt).is_none(),"keyword rule must not skip {query}");
  }
- // No bridge is configured: a successful Skipped result proves the request did not reach CLI transport.
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
@@ -20,11 +22,11 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         let source=(1..=300).map(|i| if i==250 {"fn parser_entry() { panic!(\"parser bug\"); }".to_string()} else {format!("// filler {i}")}).collect::<Vec<_>>().join("\n");
         std::fs::write(f._dir.path().join("source.rs"),&source).unwrap();
         let (url,hits,seen,task)=mock(if mode=="invalid"{401}else if mode=="exhausted"{429}else{200},if mode=="timeout"{800}else{0},if mode=="pass"{0.1}else{0.9}).await;
-        let mut cfg=config(url);if mode=="missing"{cfg.api_key_env="HARNESS_DECISION_MISSING_KEY_UNSET".into();}
+        let mut cfg=config(url);cfg.prefetch_mode=if matches!(mode,"positive"|"pass"){"local"}else{"low"}.into();if mode=="missing"{cfg.api_key_env="HARNESS_DECISION_MISSING_KEY_UNSET".into();}
         f.service.registry.configure_decision(cfg);
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"needed"}]}"#.into()}]);
-        let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
-        let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
+        let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
+        let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
         if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else if mode=="positive"{assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices[0].path=="source.rs" && slices[0].start_line<=250 && slices[0].end_line>=250),"local locate must center on the matched line: {decision:?}");assert_eq!(f.model.scripts.lock().unwrap().len(),1,"Gemini ranking must not trigger a second serial low-model call");}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),usize::from(mode!="missing"));
         if mode=="positive"{assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(),4);}
@@ -60,12 +62,12 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     f.service.registry.set_claude_bridge(bridge.clone());
     f.service.registry.register(ProviderEntry { id:"test".into(), kind:"claude-bridge".into(), base_url:"cli://fixture".into(), models:vec!["one".into()], has_key:true, provider:None });
     let router = TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
-    let model = Arc::new(ProviderPrefetchModel { registry:f.service.registry.clone(), session_id:sid.clone(), workspace_root:f._dir.path().to_owned(), timings:Default::default() });
+    let model = Arc::new(ProviderPrefetchModel { registry:f.service.registry.clone(), session_id:sid.clone(), workspace_root:f._dir.path().to_owned(), timings:Default::default(), tool_runner:None });
     assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
     let start = tokio::time::Instant::now();
     let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).run(
         &HarnessFeatures::ultra_saver(), &router,
-        PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
+        PrefetchInput { input_id:harness_types::InputId::new("slow"), skip_prefetch:false, workspace_root:f._dir.path().to_owned(), ledger_and_notes:String::new(), hot_files:vec![HotFile { path:"source.rs".into(), current_blob_hash:"a".repeat(64) }], recent_text_turns:vec![], recent_tool_outputs:vec![], user_text:"inspect source.rs".into(), screenshots:vec![], main_supports_vision:true }
     ).await;
     assert!(marker.exists(), "real CLI transport must have received the classifier request");
     assert!(start.elapsed() >= Duration::from_secs(10));
@@ -100,8 +102,8 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
     let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
     let target=router.active().clone();
-    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
-    let decision=tokio::time::timeout(Duration::from_secs(5),model.decide(PrefetchPrompt{target,ledger_and_notes:"task active".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],user_text:"inspect source".into()})).await.unwrap().unwrap();
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
+    let decision=tokio::time::timeout(Duration::from_secs(5),model.decide(PrefetchPrompt{target,ledger_and_notes:"task active".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"inspect source".into()})).await.unwrap().unwrap();
     assert!(matches!(decision,PrefetchDecision::Prefetch{slices} if slices[0].path=="source.rs"));
     assert!(bridge.claude_session_id(&sid).is_none(),"classifier must not mutate the main native session");
     assert!(f.events(&sid,"message.finalized").is_empty());
@@ -114,11 +116,11 @@ async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {
     let source=(1..=300).map(|i| if i==250 {"fn parser_entry() {}".to_string()} else {format!("// filler {i}")}).collect::<Vec<_>>().join("\n");
     std::fs::write(f._dir.path().join("source.rs"),&source).unwrap();
     let (url,_hits,_seen,task)=mock(200,0,0.9).await;
-    let mut cfg=config(url);cfg.prefetch_locate="low".into();
+    let mut cfg=config(url);cfg.prefetch_mode="low".into();
     f.service.registry.configure_decision(cfg);
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":3,"end_line":9,"reason":"located by low model"}]}"#.into()}]);
-    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
-    let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
+    let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
     assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices.len()==1 && slices[0].start_line==3 && slices[0].end_line==9 && slices[0].reason=="located by low model"),"low locate must use the model coordinates: {decision:?}");
     assert!(f.model.scripts.lock().unwrap().is_empty(),"the low model must be called once in low locate mode");
     task.abort();let _=task.await;
@@ -195,4 +197,474 @@ async fn prefetch_outcome_event_is_written_only_for_injected_slices() {
     assert_eq!(events[2]["counts"]["unused"],1);
     assert_eq!(events[2]["counts"]["covered"],1);
     assert_eq!(events[2]["turn_status"],"failed");
+}
+
+
+#[test]
+fn brief_assembly_includes_user_turns_errors_ledger_candidates_and_seed_clues() {
+    let prompt = PrefetchPrompt {
+        target: harness_runtime::ResolvedModelTarget {
+            provider_id: ProviderId::new("mock"),
+            model_id: "low-m".into(),
+            alias: None,
+            tier: Tier::Low,
+            thinking: ThinkingLevel::Off,
+        },
+        ledger_and_notes: "[constraint] Do not mutate config".into(),
+        hot_files: vec![HotFile {
+            path: "src/worker.py".into(),
+            current_blob_hash: "a".repeat(64),
+        }],
+        recent_text_turns: vec!["请跑一下 worker".into()],
+        recent_tool_outputs: vec![
+            "[seq 12 bash failed ERROR=EXIT_1]\nTraceback (most recent call last):\n  File \"src/worker.py\", line 220, in run_job\n    raise RuntimeError(\"boom\")".into(),
+        ],
+        user_text: "为什么崩溃了？".into(),
+    };
+    let ranked = vec![(0.92, "src/worker.py".to_owned())];
+    let seeds = vec![(
+        harness_runtime::prefetch::SliceCoordinate {
+            path: "src/worker.py".into(),
+            start_line: 200,
+            end_line: 230,
+            reason: "seed".into(),
+        },
+        "def run_job():\n    raise RuntimeError(\"boom\")".to_owned(),
+    )];
+    let brief = build_prefetch_agent_brief(&prompt, &ranked, &seeds);
+    assert!(brief.contains("为什么崩溃了？"));
+    assert!(brief.contains("请跑一下 worker"));
+    assert!(brief.contains("Traceback"));
+    assert!(brief.contains("line 220"));
+    assert!(brief.contains("[constraint] Do not mutate config"));
+    assert!(brief.contains("src/worker.py (score=0.92)"));
+    assert!(brief.contains("仅作线索，勿直接当成结论"));
+    assert!(brief.contains("文件:行号"));
+    assert!(brief.contains("摘录"));
+    assert!(brief.contains("判断"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recursive_candidate_collection_supports_git_nested_session_files_and_cap() {
+    let f = Fixture::new();
+    let dir = f._dir.path();
+    let run_git = |args: &[&str]| {
+        let out = std::process::Command::new("git")
+            .arg("-C")
+            .arg(dir)
+            .args(args)
+            .output()
+            .expect("git");
+        assert!(out.status.success(), "git {:?} failed: {}", args, String::from_utf8_lossy(&out.stderr));
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "test@example.com"]);
+    run_git(&["config", "user.name", "Test"]);
+    std::fs::create_dir_all(dir.join("src/deep/nested")).unwrap();
+    for i in 0..80 {
+        std::fs::write(dir.join(format!("src/deep/file_{i:02}.rs")), format!("fn f_{i}() {{}}\n")).unwrap();
+    }
+    std::fs::write(dir.join("src/deep/nested/crash.rs"), "pub fn crash_entry() {}\n").unwrap();
+    run_git(&["add", "."]);
+    run_git(&["commit", "-m", "init"]);
+
+    // Add a session-touched untracked file; it must appear first and nested files must be found.
+    std::fs::write(dir.join("src/deep/session_only.rs"), "pub fn touched() {}\n").unwrap();
+    let collected = collect_prefetch_candidates(
+        dir,
+        &["./src/deep/session_only.rs".to_owned(), "src/deep/nested/crash.rs".to_owned()],
+        64,
+    );
+    assert_eq!(collected.len(), 64, "must respect candidate limit");
+    assert_eq!(collected[0].path, "src/deep/session_only.rs", "session touched file comes first");
+    assert!(collected.iter().any(|h| h.path == "src/deep/nested/crash.rs"), "nested git file must be collected");
+
+    // Non-git fallback also collects recursively beyond 16 root files.
+    let nongit = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(nongit.path().join("sub/dir")).unwrap();
+    for i in 0..20 {
+        std::fs::write(nongit.path().join(format!("root_{i}.txt")), "x").unwrap();
+    }
+    std::fs::write(nongit.path().join("sub/dir/target.rs"), "fn target() {}").unwrap();
+    let fallback_collected = collect_prefetch_candidates(nongit.path(), &[], 64);
+    assert!(fallback_collected.iter().any(|h| h.path == "sub/dir/target.rs"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_slices() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    let source = (1..=260)
+        .map(|i| if i == 220 { "fn crash_here() { panic!(\"bad input\"); }".to_owned() } else { format!("// line {i}") })
+        .collect::<Vec<_>>()
+        .join("\n");
+    std::fs::write(root.join("src/worker.rs"), &source).unwrap();
+
+    let (url, _hits, _seen, task) = mock(200, 0, 0.9).await;
+    let mut cfg = config(url);
+    cfg.prefetch_mode = "agent".into();
+    cfg.prefetch_subagent_timeout_ms = 30_000;
+    f.service.registry.configure_decision(cfg);
+
+    let mut features = HarnessFeatures::ultra_saver();
+    features.enable_rationale = false;
+    let runner = Arc::new(SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(features.clone())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    ));
+    let mut runner_mut = (*runner).clone();
+    runner_mut.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    let runner = Arc::new(runner_mut);
+
+    // Step 1: subagent calls readonly 'read' tool; Step 2: returns cited conclusion.
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::ToolCall {
+            call_id: CallId::new("c1"),
+            name: "read".into(),
+            input: json!({"path": "src/worker.rs", "start": 215, "end": 225}),
+        },
+        ModelEvent::Usage {
+            usage: harness_types::TokenUsage {
+                input_tokens: 100,
+                output_tokens: 20,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: None,
+                cache_write_known: false,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                quota_bucket_id: None,
+            },
+        },
+    ]);
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::TextDelta {
+            text: "src/worker.rs:219-221\n摘录：fn crash_here() { panic!(\"bad input\"); }\n判断：第 220 行直接触发了 panic。".into(),
+        },
+        ModelEvent::Usage {
+            usage: harness_types::TokenUsage {
+                input_tokens: 150,
+                output_tokens: 35,
+                cache_read_tokens: 0,
+                cache_write_tokens: 0,
+                reasoning_tokens: None,
+                cache_write_known: false,
+                cache_write_5m_tokens: None,
+                cache_write_1h_tokens: None,
+                quota_bucket_id: None,
+            },
+        },
+    ]);
+
+    let model = Arc::new(ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid.clone(),
+        workspace_root: root.clone(),
+        timings: Default::default(),
+        tool_runner: Some(runner),
+    });
+    assert_eq!(model.total_budget(), Duration::from_millis(35_000));
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let candidates = collect_prefetch_candidates(&root, &[], 64);
+    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+        .run(
+            &features,
+            &router,
+            PrefetchInput {
+                input_id: harness_types::InputId::new("inp_agent"),
+                skip_prefetch: false,
+                workspace_root: root.clone(),
+                ledger_and_notes: String::new(),
+                hot_files: candidates,
+                recent_text_turns: vec![],
+                recent_tool_outputs: vec!["[seq 1 bash failed] panic at src/worker.rs:220".into()],
+                user_text: "为什么崩溃了？".into(),
+                screenshots: vec![],
+                main_supports_vision: true,
+            },
+        )
+        .await;
+
+    assert!(out.slices.is_empty(), "agent mode injects via harness_notes, not PrefetchedContext slices");
+    assert_eq!(out.harness_notes.len(), 1);
+    assert_eq!(out.harness_notes[0].0, "harness_runtime");
+    assert!(out.harness_notes[0].1.contains("src/worker.rs:219-221"));
+    assert_eq!(out.outcome_slices.len(), 1);
+    assert_eq!(out.outcome_slices[0].path, "src/worker.rs");
+    assert_eq!(out.outcome_slices[0].start_line, 219);
+    assert_eq!(out.outcome_slices[0].end_line, 221);
+    let meta = out.agent_meta.expect("agent_meta");
+    assert!(!meta.timed_out);
+    assert_eq!(meta.token_usage.as_ref().unwrap().input_tokens, 250);
+    assert_eq!(meta.token_usage.as_ref().unwrap().output_tokens, 55);
+
+    // Verify subagent request only exposed readonly tools (read/grep/glob/session_logs) and tier=low.
+    let sub_reqs = f.model.requests.lock().unwrap();
+    assert_eq!(sub_reqs.len(), 2);
+    assert_eq!(sub_reqs[0].tier, Tier::Low);
+    let tool_names: Vec<&str> = sub_reqs[0].tools_schema["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(tool_names, vec!["read", "grep", "glob", "session_logs"]);
+
+    // Verify outcome report includes subagent metadata & counts.
+    let report = crate::prefetch_outcome::classify(
+        &out.outcome_slices,
+        &[],
+        crate::prefetch_outcome::TurnSignals {
+            final_text: "崩溃原因是 src/worker.rs:220 触发 panic。",
+            tool_inputs: "",
+        },
+    );
+    let payload = report.payload_with_meta(
+        "inp_agent",
+        "run_1",
+        "succeeded",
+        Some(&crate::prefetch_outcome::PrefetchOutcomeMeta {
+            prefetch_mode: "agent".into(),
+            subagent: Some(meta),
+        }),
+    );
+    assert_eq!(payload["counts"]["covered_used"], 1);
+    assert_eq!(payload["prefetch_mode"], "agent");
+    assert_eq!(payload["subagent"]["timed_out"], false);
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetch_agent_timeout_returns_partial_results_marked_incomplete_and_uses_30s_budget() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/slow.rs"), "fn slow_bug() { let x = 1 / 0; }\n").unwrap();
+
+    let (url, _hits, _seen, task) = mock(200, 0, 0.9).await;
+    let mut cfg = config(url);
+    cfg.prefetch_mode = "agent".into();
+    cfg.prefetch_subagent_timeout_ms = 200;
+    f.service.registry.configure_decision(cfg);
+
+    let mut features = HarnessFeatures::ultra_saver();
+    features.enable_rationale = false;
+    let mut runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(features.clone())),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    let runner = Arc::new(runner);
+
+    // Pause stream after emitting a partial text delta so the subagent hits timeout_ms = 200.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&gate));
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::TextDelta {
+            text: "已发现线索：src/slow.rs:1 存在除零风险".into(),
+        },
+        ModelEvent::TextDelta {
+            text: "never reached".into(),
+        },
+    ]);
+
+    let model = Arc::new(ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid.clone(),
+        workspace_root: root.clone(),
+        timings: Default::default(),
+        tool_runner: Some(runner),
+    });
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let candidates = collect_prefetch_candidates(&root, &[], 64);
+    let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+        .run(
+            &features,
+            &router,
+            PrefetchInput {
+                input_id: harness_types::InputId::new("inp_timeout"),
+                skip_prefetch: false,
+                workspace_root: root,
+                ledger_and_notes: String::new(),
+                hot_files: candidates,
+                recent_text_turns: vec![],
+                recent_tool_outputs: vec![],
+                user_text: "排查 src/slow.rs".into(),
+                screenshots: vec![],
+                main_supports_vision: true,
+            },
+        )
+        .await;
+
+    gate.notify_waiters();
+    assert_eq!(out.harness_notes.len(), 1);
+    assert!(out.harness_notes[0].1.contains("未完成"), "must mark partial output as 未完成: {}", out.harness_notes[0].1);
+    assert!(out.harness_notes[0].1.contains("src/slow.rs:1"), "must preserve partial text: {}", out.harness_notes[0].1);
+    let meta = out.agent_meta.expect("agent_meta");
+    assert!(meta.timed_out);
+    assert!(meta.partial);
+    assert_eq!(out.outcome_slices.len(), 1);
+    assert_eq!(out.outcome_slices[0].path, "src/slow.rs");
+
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetch_mode_switches_between_agent_local_and_low_and_unavailable_fallback() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("source.rs"), "fn alpha() {}\nfn beta() {}\n").unwrap();
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let hot = collect_prefetch_candidates(&root, &[], 64);
+    let prompt = || PrefetchPrompt {
+        target: router.active().clone(),
+        ledger_and_notes: String::new(),
+        hot_files: hot.clone(),
+        recent_text_turns: vec![],
+        recent_tool_outputs: vec![],
+        user_text: "check beta in source.rs".into(),
+    };
+
+    // 1. decision.set switches between agent / local / low + timeout
+    let cfg_path = f._dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"schema_version":20}"#).unwrap();
+    f.service.registry.configure_catalog(cfg_path, vec![]);
+    let updated = f.service.registry.decision_set(&f.admin, json!({
+        "config": { "prefetch_mode": "local", "prefetch_subagent_timeout_ms": 25000 }
+    })).unwrap();
+    assert_eq!(updated["prefetch_mode"], "local");
+    assert_eq!(updated["prefetch_subagent_timeout_ms"], 25000);
+
+    // 2. Unavailable decision API: agent -> Pass, local -> local locate, low -> decide_low
+    let (bad_url, _hits, _seen, bad_task) = mock(500, 0, 0.9).await;
+    let mut cfg = config(bad_url);
+    cfg.prefetch_mode = "agent".into();
+    f.service.registry.configure_decision(cfg.clone());
+    let model = ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid.clone(),
+        workspace_root: root.clone(),
+        timings: Default::default(),
+        tool_runner: None,
+    };
+    assert!(matches!(model.decide(prompt()).await.unwrap(), PrefetchDecision::Pass));
+
+    cfg.prefetch_mode = "local".into();
+    f.service.registry.configure_decision(cfg.clone());
+    assert!(matches!(model.decide(prompt()).await.unwrap(), PrefetchDecision::Prefetch { .. }));
+
+    cfg.prefetch_mode = "low".into();
+    f.service.registry.configure_decision(cfg);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
+        text: r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"low fallback"}]}"#.into(),
+    }]);
+    assert!(matches!(model.decide(prompt()).await.unwrap(), PrefetchDecision::Prefetch { ref slices } if slices[0].reason == "low fallback"));
+
+    bad_task.abort();
+    let _ = bad_task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn prefetch_harness_note_is_injected_at_tail_without_mutating_cached_prefix() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let handle = f.service.ensure_session(&sid).unwrap();
+
+    // Turn 1 establishes cached conversation prefix.
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "turn 1 reply".into() }]);
+    let r1 = handle.submit_turn(harness_runtime::actor::TurnRequest::new("hello turn 1")).await.unwrap();
+    assert_eq!(r1.assistant_text, "turn 1 reply");
+
+    // Turn 2 attaches a prefetch agent HarnessNote.
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "adopted finding".into() }]);
+    let r2 = handle.submit_turn(
+        harness_runtime::actor::TurnRequest::new("为什么崩溃了？")
+            .with_harness_notes(vec![("harness_runtime".into(), "src/app.rs:210-215 panic root cause".into())])
+    ).await.unwrap();
+    assert_eq!(r2.assistant_text, "adopted finding");
+
+    let reqs = f.model.requests.lock().unwrap();
+    assert_eq!(reqs.len(), 2);
+    let req1 = &reqs[0];
+    let req2 = &reqs[1];
+    // System prefix and Turn 1 messages stay byte-for-byte identical in Turn 2's prefix.
+    assert_eq!(req1.system_layers, req2.system_layers);
+    assert_eq!(req1.tools_schema, req2.tools_schema);
+    assert_eq!(req2.messages[0].id, req1.messages[0].id);
+    assert_eq!(req2.messages[0].role, req1.messages[0].role);
+    assert_eq!(req2.messages[0].blocks, req1.messages[0].blocks);
+    assert_eq!(req2.messages[1].role, harness_types::Role::Assistant);
+    assert_eq!(req2.messages[2].role, harness_types::Role::User);
+    assert!(matches!(&req2.messages[2].blocks[0], Block::Text { text } if text == "为什么崩溃了？"));
+    // Tail message carries Block::HarnessNote.
+    let tail = req2.messages.last().unwrap();
+    assert_eq!(tail.role, harness_types::Role::User);
+    assert!(matches!(&tail.blocks[0], Block::HarnessNote { source, text } if source == "harness_runtime" && text.contains("src/app.rs:210-215")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "tool.state",
+        None,
+        json!({
+            "call_id": "bash_1",
+            "name": "bash",
+            "state": "failed",
+            "error": "EXIT_1",
+            "output": "Traceback: src/app.py:210 ZeroDivisionError",
+        }),
+        None,
+        crate::auth::now_ms(),
+    );
+    let mut features = HarnessFeatures::ultra_saver();
+    features.enable_rationale = false;
+    let runner = SessionToolRunner::new(
+        sid,
+        "isolated".into(),
+        root,
+        f.service.store.clone(),
+        Arc::new(Mutex::new(features)),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    let res = runner
+        .execute(
+            CallId::new("log_1"),
+            "session_logs".into(),
+            json!({"only_errors": true, "limit": 10}),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error, "{}", res.output);
+    assert!(res.output.contains("ZeroDivisionError"));
+    assert!(res.output.contains("src/app.py:210"));
 }

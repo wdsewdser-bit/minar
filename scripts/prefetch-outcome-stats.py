@@ -45,6 +45,12 @@ def bucket():
     acc = {name: 0 for name in COUNTERS}
     acc["turns"] = 0
     acc["whole_file_reads"] = 0
+    acc["subagent_runs"] = 0
+    acc["subagent_timeouts"] = 0
+    acc["subagent_duration_ms_sum"] = 0
+    acc["subagent_duration_samples"] = 0
+    acc["subagent_tokens_sum"] = 0
+    acc["subagent_token_samples"] = 0
     return acc
 
 
@@ -84,6 +90,25 @@ def add_outcome(acc, payload):
         acc[name] += value
     acc["whole_file_reads"] += int(payload.get("whole_file_reads") or 0)
     acc["turns"] += 1
+    sub = payload.get("subagent")
+    if isinstance(sub, dict):
+        acc["subagent_runs"] += 1
+        if sub.get("timed_out"):
+            acc["subagent_timeouts"] += 1
+        dur = sub.get("duration_ms")
+        if isinstance(dur, (int, float)):
+            acc["subagent_duration_ms_sum"] += int(dur)
+            acc["subagent_duration_samples"] += 1
+        usage = sub.get("token_usage")
+        if isinstance(usage, dict):
+            total_tok = (
+                int(usage.get("input_tokens") or 0)
+                + int(usage.get("output_tokens") or 0)
+                + int(usage.get("cache_read_tokens") or 0)
+                + int(usage.get("cache_write_tokens") or 0)
+            )
+            acc["subagent_tokens_sum"] += total_tok
+            acc["subagent_token_samples"] += 1
 
 
 def with_ratios(acc):
@@ -96,6 +121,21 @@ def with_ratios(acc):
         round(acc["covered_used"] / acc["covered"], 4) if acc["covered"] else None
     )
     out["prefetched_files"] = judged
+    out["subagent_timeout_rate"] = (
+        round(acc["subagent_timeouts"] / acc["subagent_runs"], 4)
+        if acc["subagent_runs"]
+        else None
+    )
+    out["subagent_avg_duration_ms"] = (
+        round(acc["subagent_duration_ms_sum"] / acc["subagent_duration_samples"], 2)
+        if acc["subagent_duration_samples"]
+        else None
+    )
+    out["subagent_avg_tokens"] = (
+        round(acc["subagent_tokens_sum"] / acc["subagent_token_samples"], 1)
+        if acc["subagent_token_samples"]
+        else None
+    )
     return out
 
 
@@ -215,6 +255,13 @@ def print_text(summary):
         f"redundant={o['redundant']}({fmt_ratio(o['redundant_ratio'])}) "
         f"miss={o['miss']}({fmt_ratio(o['miss_ratio'])}) miss_file={o['miss_file']} "
         f"whole_file_reads={o['whole_file_reads']}"
+    )
+    avg_dur = f"{o['subagent_avg_duration_ms']}ms" if o["subagent_avg_duration_ms"] is not None else "-"
+    avg_tok = f"{o['subagent_avg_tokens']}" if o["subagent_avg_tokens"] is not None else "-"
+    print(
+        f"subagent: runs={o['subagent_runs']} timeouts={o['subagent_timeouts']} "
+        f"timeout_rate={fmt_ratio(o['subagent_timeout_rate']).strip()} "
+        f"avg_duration={avg_dur} avg_tokens={avg_tok}"
     )
     print("\n== 按天 / by day")
     print(f"{'day':12} {'turns':>5} {'covered':>7} {'used':>5} {'unused':>6} {'redun':>5} {'miss':>5} {'mfile':>6} {'cov%':>6}")

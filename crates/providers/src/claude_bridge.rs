@@ -92,6 +92,7 @@ pub struct ClaudeMcpSessionEnv {
     pub rationale_schema_legacy: bool,
     pub readonly: bool,
     pub disable_subagent: bool,
+    pub allow_session_logs: bool,
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
 }
 
@@ -1568,6 +1569,7 @@ fn build_mcp_bundle(
                 "HARNESS_RATIONALE_STYLE": if mcp.rationale_schema_legacy { "legacy" } else { "operation" },
                 "HARNESS_READONLY": mcp.readonly.to_string(),
                 "HARNESS_DISABLE_SUBAGENT": mcp.disable_subagent.to_string(),
+                "HARNESS_SESSION_LOGS": mcp.allow_session_logs.to_string(),
             }
         }
     });

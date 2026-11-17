@@ -17,11 +17,18 @@ impl ProviderRegistry {
         let current=self.decision.config();
         let mut saved=serde_json::to_value(&current)?;
         let patch=params["config"].as_object().ok_or_else(Error::invalid)?;
+        let has_mode = patch.contains_key("prefetch_mode");
+        let has_locate = patch.contains_key("prefetch_locate");
         for (key,value) in patch {
-            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"){return Err(Error::invalid());}
+            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"){return Err(Error::invalid());}
             saved[key]=value.clone();
         }
         let mut config:DecisionConfig=serde_json::from_value(saved)?;
+        if has_mode && matches!(config.prefetch_mode.as_str(), "local" | "low") {
+            config.prefetch_locate = config.prefetch_mode.clone();
+        } else if has_locate && !has_mode {
+            config.prefetch_mode = config.prefetch_locate.clone();
+        }
         if params["clear_key"].as_bool()==Some(true) || config.api_key_env!=current.api_key_env {config.api_keys_encrypted.clear();}
         if let Some(key)=params.get("api_key").and_then(Value::as_str).filter(|k|!k.is_empty()) {
             if key.len()>4096 {return Err(Error::invalid());}

@@ -22,6 +22,176 @@ impl Default for SlumpContext {
     }
 }
 
+#[derive(Clone, Debug, Default)]
+pub(super) struct SubagentRunMeta {
+    pub duration_ms: u64,
+    pub usage: Option<TokenUsage>,
+    pub timed_out: bool,
+    pub partial: bool,
+}
+
+#[derive(Default)]
+struct SubagentPartialState {
+    current_text: String,
+    completed_texts: Vec<String>,
+    tool_findings: Vec<String>,
+    usage: Option<TokenUsage>,
+}
+
+impl SubagentPartialState {
+    fn push_delta(&mut self, delta: &str) {
+        if self.current_text.len() < 24_000 {
+            self.current_text.push_str(delta);
+        }
+    }
+
+    fn finish_step_text(&mut self) {
+        if !self.current_text.trim().is_empty() {
+            self.completed_texts.push(std::mem::take(&mut self.current_text));
+        } else {
+            self.current_text.clear();
+        }
+    }
+
+    fn push_tool_finding(&mut self, name: &str, input: &Value, output: &str) {
+        if self.tool_findings.len() >= 16 {
+            return;
+        }
+        let args = bounded(&input.to_string(), 240);
+        let excerpt = bounded(output, 1600);
+        self.tool_findings.push(format!("[{name}({args})]
+{excerpt}"));
+    }
+
+    fn add_usage(&mut self, u: TokenUsage) {
+        match &mut self.usage {
+            None => self.usage = Some(u),
+            Some(acc) => {
+                acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
+                acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
+                acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
+                acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(u.cache_write_tokens);
+                acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                    (Some(a), None) => Some(a),
+                    (None, Some(b)) => Some(b),
+                    (None, None) => None,
+                };
+            }
+        }
+    }
+
+    fn render_partial(&self) -> Option<String> {
+        let mut sections = Vec::new();
+        let mut text_parts = self.completed_texts.clone();
+        if !self.current_text.trim().is_empty() {
+            text_parts.push(self.current_text.clone());
+        }
+        if !text_parts.is_empty() {
+            sections.push(format!("已输出部分判断：
+{}", bounded(&text_parts.join("
+"), 8000)));
+        }
+        if !self.tool_findings.is_empty() {
+            sections.push(format!("已收集只读工具证据：
+{}", bounded(&self.tool_findings.join("
+
+"), 12000)));
+        }
+        if sections.is_empty() {
+            None
+        } else {
+            Some(format!(
+                "[未完成：子代理达到时间上限，以下为已获取的部分调查结果]
+
+{}",
+                sections.join("
+
+")
+            ))
+        }
+    }
+}
+
+fn build_readonly_subagent_schema(rationale_required: bool) -> Value {
+    let mut tools = vec![
+        json!({
+            "name": "read",
+            "description": "Read file lines or symbol outline within workspace.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": { "type": "string" },
+                    "start": { "type": "integer", "minimum": 1 },
+                    "end": { "type": "integer", "minimum": 1 },
+                    "outline_only": { "type": "boolean" }
+                },
+                "required": ["path"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "grep",
+            "description": "Search workspace files with regex pattern and optional glob filter.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "glob": { "type": "string" },
+                    "context_lines": { "type": "integer", "minimum": 0 },
+                    "max_matches": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "glob",
+            "description": "Find workspace files matching a glob pattern.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "pattern": { "type": "string" },
+                    "path": { "type": "string" },
+                    "max_files": { "type": "integer", "minimum": 1 }
+                },
+                "required": ["pattern"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "session_logs",
+            "description": "Read recent tool outputs, errors, and runtime logs from the current session.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                    "only_errors": { "type": "boolean" },
+                    "keyword": { "type": "string" }
+                },
+                "additionalProperties": false
+            }
+        }),
+    ];
+    if rationale_required {
+        for tool in &mut tools {
+            if let Some(props) = tool["parameters"]["properties"].as_object_mut() {
+                props.insert(
+                    "rationale".to_owned(),
+                    json!({ "type": "string", "minLength": 15, "description": "Purpose of this operation." }),
+                );
+            }
+            if let Some(req) = tool["parameters"]["required"].as_array_mut() {
+                req.push(json!("rationale"));
+            } else {
+                tool["parameters"]["required"] = json!(["rationale"]);
+            }
+        }
+    }
+    json!({ "mode": "classic_tools", "tools": tools })
+}
+
 fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -309,11 +479,20 @@ impl SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> ToolExecResult {
+        self.execute_subagent_detailed(call_id, input, cancel).await.0
+    }
+
+    pub(super) async fn execute_subagent_detailed(
+        &self,
+        call_id: CallId,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> (ToolExecResult, SubagentRunMeta) {
         let tier = match parse_optional_tier(&input) {
             Ok(t) => t,
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
-                return ToolExecResult {
+                return (ToolExecResult {
                     output,
                     is_error: true,
                     applied_file_changes: 0,
@@ -323,14 +502,14 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                };
+                }, SubagentRunMeta::default());
             }
         };
         let thinking_override = match parse_optional_thinking(&input) {
             Ok(t) => t,
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
-                return ToolExecResult {
+                return (ToolExecResult {
                     output,
                     is_error: true,
                     applied_file_changes: 0,
@@ -340,7 +519,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
-                };
+                }, SubagentRunMeta::default());
             }
         };
         let brief_base = input.get("brief").and_then(Value::as_str).unwrap_or("");
@@ -408,6 +587,8 @@ impl SessionToolRunner {
         let mut usage_out: Option<TokenUsage> = None;
         let mut resolved_provider: Option<String> = None;
         let mut resolved_model: Option<String> = None;
+        let mut timed_out = false;
+        let mut has_partial = false;
 
         let result = if brief_base.trim().is_empty() {
             Err("TaskBrief is required".into())
@@ -451,21 +632,26 @@ impl SessionToolRunner {
                 child.subagent_registry = None;
                 child.slump_context = Default::default();
                 child.rationale_repairs = Default::default();
+                child.observations = Default::default();
                 let mut features = child.features.lock().expect("features").clone();
                 features.enable_anti_slump = false;
                 features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
                 child.features = Arc::new(Mutex::new(features.clone()));
-                let mut schema = tool_surface_for_features(&features);
-                schema["tools"].as_array_mut().unwrap().retain(|t| {
-                    t["name"].as_str().is_some_and(|n| {
-                        is_supported_gateway_tool(n) && (!readonly || matches!(n, "read" | "grep" | "glob"))
-                    })
-                });
+                let schema = if readonly {
+                    build_readonly_subagent_schema(features.enable_rationale)
+                } else {
+                    let mut schema = tool_surface_for_features(&features);
+                    schema["tools"].as_array_mut().unwrap().retain(|t| {
+                        t["name"].as_str().is_some_and(is_supported_gateway_tool)
+                    });
+                    schema
+                };
                 let child_runner: Arc<dyn ToolRunner> = Arc::new(child);
                 registry
                     .agy_mcp()
                     .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
                 registry.agy_mcp().set_readonly(&child_id, readonly);
+                registry.agy_mcp().set_allow_session_logs(&child_id, readonly);
                 registry.agy_mcp().set_disable_subagent(&child_id, true);
                 registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
 
@@ -489,9 +675,11 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
 
+                let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
+                let mut work_changes = 0usize;
                 let work = self.subagent_work(
                     registry.clone(),
-                    child_id,
+                    child_id.clone(),
                     provider_id,
                     model_id,
                     thinking,
@@ -501,23 +689,48 @@ impl SessionToolRunner {
                     child_runner,
                     child_cancel.clone(),
                     readonly,
-                    &mut total_changes,
-                    &mut usage_out,
+                    &mut work_changes,
+                    Arc::clone(&partial_state),
                 );
                 let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
-                tokio::pin!(work);
-                tokio::pin!(sleep);
-                let outcome = tokio::select! {
-                    _ = cancel.cancelled() => {
-                        child_cancel.cancel();
-                        Err("子代理已取消 / cancelled".into())
+                let mut completed_from_work = false;
+                let outcome = {
+                    tokio::pin!(work);
+                    tokio::pin!(sleep);
+                    tokio::select! {
+                        _ = cancel.cancelled() => {
+                            child_cancel.cancel();
+                            Err("子代理已取消 / cancelled".into())
+                        }
+                        _ = &mut sleep => {
+                            timed_out = true;
+                            child_cancel.cancel();
+                            for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
+                                total_changes += tool_res.applied_file_changes;
+                                partial_state.lock().expect("partial").push_tool_finding(
+                                    &tool_name,
+                                    &json!({}),
+                                    &tool_res.output,
+                                );
+                            }
+                            let rendered = partial_state.lock().expect("partial").render_partial();
+                            if let Some(partial_text) = rendered {
+                                has_partial = true;
+                                Ok(partial_text)
+                            } else {
+                                Err("未完成：子代理超时 / deadline exceeded".into())
+                            }
+                        }
+                        r = &mut work => {
+                            completed_from_work = true;
+                            r
+                        }
                     }
-                    _ = &mut sleep => {
-                        child_cancel.cancel();
-                        Err("子代理超时 / deadline exceeded".into())
-                    }
-                    r = &mut work => r,
                 };
+                if completed_from_work {
+                    total_changes += work_changes;
+                }
+                usage_out = partial_state.lock().expect("partial").usage.clone();
                 drop(guard);
                 outcome
             } else {
@@ -556,6 +769,8 @@ impl SessionToolRunner {
                 "summary": summary,
                 "error": error_reason,
                 "usage": usage_out,
+                "timed_out": timed_out,
+                "partial": has_partial,
             }),
             None,
             finished_at,
@@ -582,11 +797,13 @@ impl SessionToolRunner {
                 "output_truncated": out_truncated,
                 "error": error_reason,
                 "usage": usage_out,
+                "timed_out": timed_out,
+                "partial": has_partial,
             }),
             None,
             finished_at,
         );
-        ToolExecResult {
+        (ToolExecResult {
             output: bounded(&output, 24000),
             is_error,
             applied_file_changes: total_changes,
@@ -596,7 +813,12 @@ impl SessionToolRunner {
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
-        }
+        }, SubagentRunMeta {
+            duration_ms,
+            usage: usage_out,
+            timed_out,
+            partial: has_partial,
+        })
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -614,7 +836,7 @@ impl SessionToolRunner {
         cancel: CancellationToken,
         readonly: bool,
         total_changes: &mut usize,
-        usage_out: &mut Option<TokenUsage>,
+        partial_state: Arc<Mutex<SubagentPartialState>>,
     ) -> std::result::Result<String, String> {
         let entry = registry
             .get_provider(&provider_id)
@@ -637,6 +859,7 @@ impl SessionToolRunner {
                 rationale_schema_legacy: false,
                 readonly,
                 disable_subagent: true,
+                allow_session_logs: readonly,
                 on_turn_tool_cancel: None,
             });
             let mut stream = bridge
@@ -660,9 +883,10 @@ impl SessionToolRunner {
                             return Err("subagent output limit".into());
                         }
                         text.push_str(&delta);
+                        partial_state.lock().expect("partial").push_delta(&delta);
                     }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
-                        *usage_out = Some(usage);
+                        partial_state.lock().expect("partial").add_usage(usage);
                     }
                     _ => {}
                 }
@@ -684,6 +908,8 @@ impl SessionToolRunner {
                 token,
                 rationale_required: self.features.lock().unwrap().enable_rationale,
                 rationale_schema_legacy: false,
+                readonly,
+                allow_session_logs: readonly,
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
             };
@@ -708,9 +934,10 @@ impl SessionToolRunner {
                             return Err("subagent output limit".into());
                         }
                         text.push_str(&delta);
+                        partial_state.lock().expect("partial").push_delta(&delta);
                     }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
-                        *usage_out = Some(usage);
+                        partial_state.lock().expect("partial").add_usage(usage);
                     }
                     _ => {}
                 }
@@ -774,6 +1001,7 @@ impl SessionToolRunner {
                                 return Err("subagent output limit".into());
                             }
                             text.push_str(&delta);
+                            partial_state.lock().expect("partial").push_delta(&delta);
                         }
                         ModelEvent::ToolCall {
                             call_id,
@@ -781,11 +1009,12 @@ impl SessionToolRunner {
                             input,
                         } => calls.push((call_id, name, input)),
                         ModelEvent::Usage { usage } => {
-                            *usage_out = Some(usage);
+                            partial_state.lock().expect("partial").add_usage(usage);
                         }
                         _ => {}
                     }
                 }
+                partial_state.lock().expect("partial").finish_step_text();
                 if calls.is_empty() {
                     return if text.is_empty() {
                         Err("subagent returned no public answer".into())
@@ -814,21 +1043,34 @@ impl SessionToolRunner {
                 messages.push(assistant);
                 let mut results = Vec::new();
                 for (id, name, input) in calls {
-                    let result = if !is_supported_gateway_tool(&name)
-                        || (readonly
-                            && !matches!(
+                    let allowed = is_supported_gateway_tool(&name)
+                        && (!readonly
+                            || matches!(
                                 name.as_str(),
-                                "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob"
-                            ))
-                    {
+                                "read"
+                                    | "h.read"
+                                    | "grep"
+                                    | "h.grep"
+                                    | "glob"
+                                    | "h.glob"
+                                    | "session_logs"
+                                    | "h.session_logs"
+                            ));
+                    let result = if !allowed {
                         ToolExecResult {
                             is_error: true,
                             ..ToolExecResult::ok_readonly("subagent tool not allowed")
                         }
                     } else {
-                        tools
-                            .execute(id.clone(), name, input, cancel.child_token())
-                            .await
+                        let out = tools
+                            .execute(id.clone(), name.clone(), input.clone(), cancel.child_token())
+                            .await;
+                        partial_state.lock().expect("partial").push_tool_finding(
+                            &name,
+                            &input,
+                            &out.output,
+                        );
+                        out
                     };
                     *total_changes += result.applied_file_changes;
                     results.push(Block::ToolResult {

@@ -242,6 +242,14 @@ pub struct Counts {
     pub miss_file: usize,
 }
 
+/// agent 模式预取统计元数据（耗时、token、是否超时）。
+#[derive(Clone, Debug, Default, Serialize)]
+pub struct PrefetchOutcomeMeta {
+    pub prefetch_mode: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub subagent: Option<harness_runtime::prefetch::PrefetchAgentMeta>,
+}
+
 /// 一回合的完整判定报告 / Full outcome report for one turn.
 #[derive(Clone, Debug, Default, PartialEq, Serialize)]
 pub struct OutcomeReport {
@@ -256,11 +264,22 @@ impl OutcomeReport {
     /// 事件载荷；runtime_bridge 在回合结束写入 event 表。
     /// Event payload written to the event table at turn end by runtime_bridge.
     pub fn payload(&self, input_id: &str, run_id: &str, turn_status: &str) -> Value {
+        self.payload_with_meta(input_id, run_id, turn_status, None)
+    }
+
+    /// 带预取模式和子代理元数据（耗时、token、超时标记）的事件载荷。
+    pub fn payload_with_meta(
+        &self,
+        input_id: &str,
+        run_id: &str,
+        turn_status: &str,
+        meta: Option<&PrefetchOutcomeMeta>,
+    ) -> Value {
         let mut notes = Vec::new();
         if self.whole_file_reads > 0 {
             notes.push("whole_file_read_counts_as_miss: reads without both start and end cannot be proven inside a slice");
         }
-        json!({
+        let mut obj = json!({
             "schema_version": SCHEMA_VERSION,
             "input_id": input_id,
             "run_id": run_id,
@@ -270,8 +289,110 @@ impl OutcomeReport {
             "counts": self.counts,
             "whole_file_reads": self.whole_file_reads,
             "notes": notes,
-        })
+        });
+        if let Some(m) = meta {
+            obj["prefetch_mode"] = json!(m.prefetch_mode);
+            if let Some(sub) = &m.subagent {
+                obj["subagent"] = json!(sub);
+            }
+        }
+        obj
     }
+}
+
+/// 从子代理结论文本中提取引用的 path:line / path:start-end 坐标。
+/// Extract cited path:line or path:start-end coordinates from subagent findings.
+pub fn extract_cited_slices_from_conclusion(
+    conclusion: &str,
+    workspace_root: &std::path::Path,
+    candidate_files: &[String],
+) -> Vec<harness_runtime::prefetch::SliceCoordinate> {
+    use harness_runtime::prefetch::SliceCoordinate;
+    let bytes = conclusion.as_bytes();
+    let mut coords: Vec<SliceCoordinate> = Vec::new();
+    let mut seen: BTreeSet<(String, u32, u32)> = BTreeSet::new();
+    let normalized_candidates: Vec<String> = candidate_files.iter().map(|p| path_key(p)).collect();
+
+    let is_path_char = |b: u8| {
+        b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'/' | b'\\' | b'-')
+    };
+
+    for (colon_idx, _) in conclusion.match_indices(':') {
+        let mut start_idx = colon_idx;
+        while start_idx > 0 && is_path_char(bytes[start_idx - 1]) {
+            start_idx -= 1;
+        }
+        let raw_path = &conclusion[start_idx..colon_idx];
+        if raw_path.is_empty() || (!raw_path.contains('.') && !raw_path.contains('/')) {
+            continue;
+        }
+        let after = &conclusion[colon_idx + 1..];
+        let after_trimmed = after.trim_start_matches(' ');
+        let start_digits: String = after_trimmed
+            .chars()
+            .take_while(char::is_ascii_digit)
+            .collect();
+        if start_digits.is_empty() {
+            continue;
+        }
+        let Ok(start_line) = start_digits.parse::<u32>() else {
+            continue;
+        };
+        if start_line == 0 || start_line > 1_000_000 {
+            continue;
+        }
+        let rest_after_start = &after_trimmed[start_digits.len()..];
+        let mut end_line = start_line;
+        if let Some(after_dash) = rest_after_start
+            .strip_prefix('-')
+            .or_else(|| rest_after_start.strip_prefix('–'))
+        {
+            let end_digits: String = after_dash
+                .trim_start_matches(' ')
+                .chars()
+                .take_while(char::is_ascii_digit)
+                .collect();
+            if let Ok(parsed_end) = end_digits.parse::<u32>() {
+                if parsed_end >= start_line && parsed_end <= 1_000_000 {
+                    end_line = parsed_end;
+                }
+            }
+        }
+
+        let norm = path_key(raw_path);
+        let resolved = if harness_tools::files::resolve_workspace_path(workspace_root, &norm)
+            .ok()
+            .is_some_and(|wp| wp.abs.is_file())
+        {
+            Some(norm)
+        } else {
+            let matches: Vec<&String> = normalized_candidates
+                .iter()
+                .filter(|c| {
+                    **c == norm
+                        || c.rsplit('/').next() == Some(norm.as_str())
+                        || c.ends_with(&format!("/{norm}"))
+                })
+                .collect();
+            if matches.len() == 1 {
+                Some(matches[0].clone())
+            } else {
+                matches.first().map(|s| (*s).clone())
+            }
+        };
+
+        if let Some(path) = resolved {
+            if seen.insert((path.clone(), start_line, end_line)) {
+                coords.push(SliceCoordinate {
+                    path,
+                    start_line,
+                    end_line,
+                    reason: "cited by prefetch subagent".to_owned(),
+                });
+            }
+        }
+    }
+    coords
 }
 
 /// 归一化路径以便比较 / Normalize a path for comparison.

@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 
-const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent"];
+const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs"];
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
@@ -27,6 +27,7 @@ struct SessionMcpRegistration {
     tool_runner: Arc<dyn ToolRunner>,
     readonly: bool,
     disable_subagent: bool,
+    allow_session_logs: bool,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
 }
@@ -131,6 +132,7 @@ impl AgyMcpServer {
                 tool_runner,
                 readonly: false,
                 disable_subagent: false,
+                allow_session_logs: false,
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 completed: Default::default(),
             },
@@ -160,6 +162,12 @@ impl AgyMcpServer {
     pub fn set_disable_subagent(&self, session_id: &str, disable: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.disable_subagent = disable;
+        }
+    }
+
+    pub fn set_allow_session_logs(&self, session_id: &str, allow: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.allow_session_logs = allow;
         }
     }
 
@@ -276,7 +284,8 @@ async fn handle_mcp_tool(
     };
 
     if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
-        || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob"))
+        || (req.tool == "session_logs" && !reg.allow_session_logs)
+        || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob" | "session_logs"))
         || (reg.disable_subagent && req.tool == "subagent")
     {
         return (

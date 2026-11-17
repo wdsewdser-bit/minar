@@ -140,6 +140,7 @@ fn input(dir: &TempDir) -> PrefetchInput {
             current_blob_hash: BlobRef::from_bytes(bytes, "text/plain").blake3,
         }],
         recent_text_turns: vec!["old".into(), "previous".into(), "latest".into()],
+        recent_tool_outputs: vec![],
         user_text: "fix source".into(),
         screenshots: vec![],
         main_supports_vision: true,
