@@ -15,11 +15,11 @@ class Scrubbing(unittest.TestCase):
     def test_nested_secrets_keep_json_types_and_ordinary_metrics(self):
         scrub = mod.Scrubber()
         data = {'headers': {'Authorization': 'Bearer x.y', 'Cookie': ['a=abc', 'b=def']},
-                'apiKey': 'dummy-value', 'client_secret': 5412, 'input_tokens': 8, 'blake3': '123',
+                'apiKey': 'dummy-value', 'key_suffix': 'dont-show', 'client_secret': 5412, 'input_tokens': 8, 'blake3': '123',
                 'output': json.dumps({'email': 'someone@example.test', 'output': 'ok\r\n'})}
         result = scrub.value(data)
         self.assertEqual(result, {'headers': {'Authorization': mod.REDACTED, 'Cookie': [mod.REDACTED] * 2},
-                                  'apiKey': mod.REDACTED, 'client_secret': 0, 'input_tokens': 8, 'blake3': '123',
+                                  'apiKey': mod.REDACTED, 'key_suffix': mod.REDACTED, 'client_secret': 0, 'input_tokens': 8, 'blake3': '123',
                                   'output': json.dumps({'email': mod.REDACTED, 'output': 'ok\r\n'}, separators=(',', ':'))})
         self.assertEqual(scrub.value({'a@example.test': 1, 'b@example.test': 2}), {mod.REDACTED: 1, mod.REDACTED + '-2': 2})
 

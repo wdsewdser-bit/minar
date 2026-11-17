@@ -121,7 +121,7 @@
         "http_ms": 525,
         "key_index": 1,
         "key_lookup_ms": 0,
-        "key_suffix": "Ju6A",
+        "key_suffix": "[REDACTED]",
         "phase": "attempt",
         "reason": null,
         "result": {
@@ -148,7 +148,7 @@
         "http_ms": 525,
         "key_index": 1,
         "key_lookup_ms": 0,
-        "key_suffix": "Ju6A",
+        "key_suffix": "[REDACTED]",
         "phase": "completed",
         "reason": null,
         "result": {
@@ -429,7 +429,7 @@
         "http_ms": 0,
         "key_index": 1,
         "key_lookup_ms": 0,
-        "key_suffix": "Ju6A",
+        "key_suffix": "[REDACTED]",
         "phase": "attempt",
         "reason": "调用超时 / deadline exceeded",
         "result": {
@@ -456,7 +456,7 @@
         "http_ms": 0,
         "key_index": 1,
         "key_lookup_ms": 0,
-        "key_suffix": "Ju6A",
+        "key_suffix": "[REDACTED]",
         "phase": "completed",
         "reason": "调用超时 / deadline exceeded",
         "result": {

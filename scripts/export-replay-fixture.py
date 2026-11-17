@@ -17,8 +17,8 @@ REDACTED = "[REDACTED]"
 OUTSIDE = "[EXTERNAL_PATH]"
 SECRET_NAME = (r"(?:[\w.-]*[_-])?(?:api[-_]?key|(?:access|refresh|id|auth|session|device|client|oauth)[-_]?token|"
                r"token|(?:client[-_]?)?secret|pass(?:word|phrase|wd)|private[-_]?key|authorization|"
-               r"(?:set[-_]?)?cookies?|session[-_]?key)"
-               r"(?:[_-](?:value|raw))?")
+               r"(?:set[-_]?)?cookies?|session[-_]?key|key[_-](?:suffix|prefix|last4))"
+               r"(?:[_-](?:value|raw|suffix|prefix|last4))?")
 SECRET_KEY = re.compile(SECRET_NAME, re.I)
 EMAIL = re.compile(r"[\w.!#$%&'*+/=?^\x60{|}~-]+@[\w-]+(?:\.[\w-]+)+", re.I)
 KNOWN = re.compile(
