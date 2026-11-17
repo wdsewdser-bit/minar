@@ -744,10 +744,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            11,
+            12,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
+            if key == "enable_browser" { continue; } // Session-creation-only; covered by browser policy/surface tests.
             if key == "enable_thinking_tail_strip" {
                 continue;
             } // 由下方实际 Claude 控制器替身链路覆盖。/ Covered by the real Claude controller/mock bridge test below.
@@ -800,7 +801,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             let expected: BTreeSet<_> = if enabled {
                                 vec!["effort", "run_code"]
                             } else {
-                                vec!["bash", "edit", "effort", "grep", "read", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "grep", "read", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();

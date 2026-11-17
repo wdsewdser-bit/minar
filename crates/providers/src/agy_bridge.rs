@@ -30,7 +30,7 @@ pub const DEFAULT_TOOL_GRACE_PERIOD: Duration = Duration::from_secs(10);
 /// 暴露给 agy 的 harness MCP 服务器名 / Registered MCP server name for harness.
 pub const HARNESS_MCP_SERVER_NAME: &str = "harness";
 /// 经 MCP 暴露并逐项在 --settings 中放行的经典工具名 / Classic tools exposed via harness MCP.
-pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent"];
+pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "browser"];
 /// 退出码 0 缺失结构时附带的原始输出最大样本字节数 / Max raw stdout sample bytes for SCHEMA_DRIFT.
 const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 
@@ -121,6 +121,7 @@ pub struct AgyMcpSessionEnv {
     pub rationale_schema_legacy: bool,
     pub readonly: bool,
     pub allow_session_logs: bool,
+    pub disable_browser: bool,
     /// 可选工具取消句柄：仅在真正强杀进程树时取消（宽限期内保持不取消）。
     pub tool_cancel: Option<CancellationToken>,
     /// 回调更新当前活跃工具取消令牌（每次回合更新）。
@@ -1785,6 +1786,7 @@ impl AgyBridge {
                 env_vars.push(("HARNESS_RATIONALE_STYLE".to_owned(), if mcp.rationale_schema_legacy {"legacy"}else{"operation"}.into()));
                 env_vars.push(("HARNESS_READONLY".to_owned(), mcp.readonly.to_string()));
                 env_vars.push(("HARNESS_SESSION_LOGS".to_owned(), mcp.allow_session_logs.to_string()));
+                env_vars.push(("HARNESS_BROWSER_ENABLED".to_owned(), (!mcp.disable_browser).to_string()));
                 if let Some(ref cb) = mcp.on_turn_tool_cancel {
                     cb(turn_tool_cancel.clone());
                 }

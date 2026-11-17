@@ -742,6 +742,7 @@ impl RuntimeBackend for ProviderRegistry {
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
                 let mcp_env = ClaudeMcpSessionEnv {
+                    disable_browser: !agy_mcp.browser_enabled(&session_id),
                     endpoint,
                     token,
                     rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
@@ -862,6 +863,7 @@ impl RuntimeBackend for ProviderRegistry {
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
                 let mcp_env = AgyMcpSessionEnv {
+                    disable_browser: !agy_mcp.browser_enabled(&session_id),
                     endpoint,
                     token,
                     rationale_required: request.tools_schema["tools"].as_array().is_some_and(|tools| tools.iter().any(|tool| tool["parameters"]["required"].as_array().is_some_and(|required| required.iter().any(|v| v == "rationale")))),
@@ -1767,6 +1769,7 @@ pub struct SessionToolRunner {
     dispatcher: Dispatcher,
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
+    browser: harness_tools::browser::BrowserSession,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
@@ -1806,6 +1809,7 @@ impl SessionToolRunner {
             policy_id,
             dispatcher,
             permissions,
+            browser: gateway.browser(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
@@ -1870,6 +1874,7 @@ fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.daemon_stop"
             | "session_logs"
             | "h.session_logs"
+            | "browser" | "h.browser"
     )
 }
 
@@ -1912,6 +1917,8 @@ struct SessionRunCodeHost {
     policy: Arc<Mutex<String>>,
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
+    browser: harness_tools::browser::BrowserSession,
+    store: Store,
     tokio_handle: tokio::runtime::Handle,
     async_cancel: CancellationToken,
     tracked_op_succeeded: bool,
@@ -1945,6 +1952,9 @@ impl RunCodeHost for SessionRunCodeHost {
             ));
         }
 
+        if matches!(tool, "browser" | "h.browser") {
+            return browser::call_sync(self, args, cancel);
+        }
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(
                 "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"
@@ -2388,6 +2398,8 @@ impl SessionToolRunner {
                         policy: policy_lock,
                         permissions: permissions_clone,
                         gateway: Arc::clone(&gateway_clone),
+                        browser: self_subagent.browser.clone(),
+                        store: self_subagent.store.clone(),
                         tokio_handle,
                         async_cancel,
                         tracked_op_succeeded: false,
@@ -2642,6 +2654,10 @@ impl SessionToolRunner {
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
                 };
+            }
+
+            if matches!(name.as_str(), "browser" | "h.browser") {
+                return browser::execute(&self_subagent, &call_id, &name, input, cancel).await;
             }
 
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
@@ -3471,6 +3487,7 @@ impl RuntimeService {
             Arc::clone(&tool_runner_dyn),
         );
 
+        self.registry.agy_mcp().set_browser_enabled(session_id, features_arc.lock().expect("features").enable_browser);
         let selected = TierRouter::new(cfg.router_config.clone()).map_err(|_| Error::internal())?.baseline().provider_id.as_str().to_owned();
         let backend = Arc::new(SessionBackend { registry: Arc::clone(&self.registry), provider: Mutex::new(selected) });
         let handle = SessionActorHandle::spawn(cfg, backend, tool_runner)
@@ -4140,6 +4157,7 @@ impl RuntimeService {
         };
 
         let mut features = self.load_features(&scope, &owner_id)?;
+        let initial_browser = features.enable_browser;
         if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
             let preset: FeaturePreset = serde_json::from_value(preset_val.clone())?;
             features = HarnessFeatures::from_preset(preset);
@@ -4157,6 +4175,7 @@ impl RuntimeService {
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
 
+        if scope == "session" { browser::validate_feature_change(initial_browser, &features)?; }
         let out = if scope == "session" {
             let sid = owner_id.clone();
             let f_str = serde_json::to_string(&features)?;
@@ -4318,7 +4337,9 @@ impl RuntimeService {
         let features_upd = if let Some(fp) = patch_obj.get("features_patch") {
             let mut f = self.load_features("session", &session_id)?;
             let parsed: HarnessFeaturesPatch = serde_json::from_value(fp.clone())?;
+            let initial_browser = f.enable_browser;
             f.apply_patch(&parsed);
+            browser::validate_feature_change(initial_browser, &f)?;
             Some(f)
         } else {
             None
@@ -4516,6 +4537,7 @@ impl RuntimeService {
                         workspace_root,
                         tool_runner,
                     );
+                    self.registry.agy_mcp().set_browser_enabled(&session_id, self.load_features("session", &session_id)?.enable_browser);
                 }
                 None => {
                     // 运行态已被销毁：走完整初始化（会重新注册 MCP）。
@@ -6158,6 +6180,8 @@ mod review_feature_signal_tests {
 }
 #[cfg(test)]
 mod w11_review_tests;
+#[path="runtime_bridge/browser.rs"]
+mod browser;
 #[path="runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]

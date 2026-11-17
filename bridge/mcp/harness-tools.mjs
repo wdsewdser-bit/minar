@@ -1,12 +1,14 @@
 // Shared zero-dependency stdio MCP server for Harness (W14 / W13b).
 // Exposes classic tools (read, write, edit, glob, grep, bash) ONLY when
 // HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are present in the environment.
+import { BROWSER_TOOL } from './browser-tool.mjs';
 import http from 'node:http';
 import https from 'node:https';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 export const HARNESS_TOOLS = [
+  BROWSER_TOOL,
   {
     name: 'read',
     description: 'Read file lines or symbol outline within workspace with BLAKE3 short revision.',
@@ -157,6 +159,7 @@ const READONLY_TOOLS = new Set(['read', 'grep', 'glob']);
 
 export function harnessToolsForEnv(env) {
   let tools = structuredClone(HARNESS_TOOLS);
+  if (env.HARNESS_BROWSER_ENABLED === 'false') tools = tools.filter(t => t.name !== 'browser');
   if (env.HARNESS_READONLY === 'true') {
     tools = tools.filter((t) => READONLY_TOOLS.has(t.name));
     if (env.HARNESS_SESSION_LOGS === 'true') {
