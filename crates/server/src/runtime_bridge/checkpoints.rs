@@ -1,0 +1,316 @@
+//! Native session resume refs, checkpoint lookup, and context operations.
+
+use super::*;
+
+/// 后端原生会话引用的持久化键：按后端种类与会话区分，重启后据此续接。
+/// Meta key for a backend-native resume ref, scoped by backend kind and session.
+fn backend_resume_key(backend_kind: &str, session_id: &str) -> String {
+    format!("provider_resume:{backend_kind}:{session_id}")
+}
+
+/// 读取某会话持久化的后端原生会话引用 / Load the persisted native resume ref of a session.
+pub(super) fn load_backend_resume(
+    store: &Store,
+    backend_kind: &str,
+    session_id: &str,
+) -> Option<String> {
+    let key = backend_resume_key(backend_kind, session_id);
+    let raw: Option<String> = store
+        .read_with(move |c| {
+            Ok(
+                c.query_row("SELECT value_json FROM meta WHERE key=?1", [&key], |r| {
+                    r.get::<_, String>(0)
+                })
+                .ok(),
+            )
+        })
+        .ok()
+        .flatten();
+    let value: Value = serde_json::from_str(raw.as_deref()?).ok()?;
+    value
+        .get("native_ref")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned)
+}
+
+/// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
+fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str) {
+    let native_ref = native_ref.trim();
+    if native_ref.is_empty() {
+        return;
+    }
+    let key = backend_resume_key(backend_kind, session_id);
+    let value = json!({ "native_ref": native_ref }).to_string();
+    let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
+        tx.execute(
+            "INSERT INTO meta(key,value_json) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+            (&key, &value),
+        )?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        eprintln!("failed to persist backend resume ref ({backend_kind}/{session_id}): {e}");
+    }
+}
+
+impl BackendCheckpointSink {
+    pub(super) fn persist(&self, native_ref: &str) {
+        persist_backend_resume(
+            &self.store,
+            &self.backend_kind,
+            &self.session_id,
+            native_ref,
+        );
+    }
+}
+
+/// 持久激活事件就是后端同步发件箱，ACK 持久化后不重复闪回。
+/// Durable activation events form the backend synchronization outbox.
+pub(super) fn pending_backend_context(
+    store: &Store,
+    sid: &str,
+    kind: &str,
+) -> std::result::Result<Option<(u64, harness_runtime::ContextSpecPayload)>, ProviderError> {
+    let load = || -> Result<_> {
+        let key = format!("context_ack:{kind}:{sid}");
+        let row: Option<(u64,String)> = store.read_with(|c| {
+            let mut q = c.prepare("SELECT gseq,payload_json FROM event WHERE stream_id=?1 AND type='context.activated' AND gseq>COALESCE((SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?2),0) ORDER BY gseq DESC LIMIT 1")?;
+            let mut rows = q.query((sid,key))?;
+            Ok(if let Some(r)=rows.next()? {Some((r.get(0)?,r.get(1)?))}else{None})
+        })?;
+        let Some((seq, payload)) = row else {
+            return Ok(None);
+        };
+        let payload: Value = serde_json::from_str(&payload)?;
+        let hash = payload["context_spec_ref"]["blake3"]
+            .as_str()
+            .ok_or_else(Error::internal)?;
+        let bytes = store.get_blob(hash)?.ok_or_else(Error::internal)?;
+        Ok(Some((seq, serde_json::from_slice(&bytes)?)))
+    };
+    load().map_err(|e| ProviderError::Protocol {
+        message: e.to_string(),
+    })
+}
+
+pub(super) fn acknowledge_backend_context(
+    store: &Store,
+    sid: &str,
+    kind: &str,
+    seq: u64,
+) -> std::result::Result<(), ProviderError> {
+    let key = format!("context_ack:{kind}:{sid}");
+    store.write_with(move |tx,_| {tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,seq.to_string()))?; Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})
+}
+
+pub(super) fn checkpoint_native_ref(
+    store: &Store,
+    sid: &str,
+    checkpoint: &str,
+) -> Option<(String, u64)> {
+    store.read_with(|c| {
+        let mut q=c.prepare("SELECT json_extract(payload_json,'$.backend_checkpoint_ref'),seq FROM event WHERE stream_id=?1 AND type='checkpoint.sealed' AND json_extract(payload_json,'$.checkpoint_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+        let mut rows=q.query((sid,checkpoint))?;
+        Ok(if let Some(r)=rows.next()? {r.get::<_,Option<String>>(0)?.map(|anchor| (anchor,r.get::<_,u64>(1).unwrap_or(0)))} else {None})
+    }).ok().flatten()
+}
+
+impl RuntimeService {
+    /// 三向回退与显式压缩；持久事件直接由 replay 补发 / Revert and compact; replay the runtime's durable events.
+    pub async fn session_context_mutate(
+        &self,
+        device: &Device,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        let _guard = self.update_gate.lock().await;
+        let cmd = parse_idempotent_command(device, method, &params)?;
+        if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(prior);
+        }
+        let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
+        let expected = params["expected_seq"]
+            .as_str()
+            .ok_or_else(Error::invalid)
+            .and_then(decimal)?;
+        if self
+            .pending_submissions
+            .lock()
+            .expect("pending")
+            .get(sid)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        let handle = self.ensure_session(sid)?;
+        let snapshot = handle.snapshot().await.map_err(runtime_rpc_error)?;
+        if snapshot.state != harness_runtime::SessionActorState::Idle || snapshot.pending_turns > 0
+        {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        let context = handle.context_snapshot().await.map_err(runtime_rpc_error)?;
+        let target = params.get("target_checkpoint_id").and_then(Value::as_str);
+        let cp = target
+            .map(|id| {
+                context
+                    .checkpoints
+                    .iter()
+                    .find(|c| c.checkpoint_id.as_str() == id)
+                    .ok_or_else(Error::not_found)
+            })
+            .transpose()?;
+        let op = format!("op-{}", cmd.command_id.as_str());
+        let mut result;
+        if method == "session.revert" {
+            let revert_target = if let Some(cp) = cp {
+                RevertTarget::Checkpoint(cp.checkpoint_id.clone())
+            } else {
+                // Default means undo the latest active user turn, not the latest (post-turn) checkpoint.
+                let before = params.get("before_message_id").and_then(Value::as_str);
+                let message = match before {
+                    Some(id) => context
+                        .window_messages
+                        .iter()
+                        .find(|m| m.id.as_str() == id && m.role == Role::User),
+                    None => context
+                        .window_messages
+                        .iter()
+                        .rev()
+                        .find(|m| m.role == Role::User),
+                }
+                .ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_REVERT"))?;
+                let accepted:Option<u64>=self.store.read_with(|c|{
+                    let mut q=c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1")?;
+                    let mut rows=q.query((sid,message.id.as_str()))?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})
+                })?;
+                RevertTarget::Seq(accepted.unwrap_or(message.seq).saturating_sub(1))
+            };
+            let mode: harness_types::rpc::RevertMode =
+                serde_json::from_value(params["mode"].clone())?;
+            if mode != harness_types::rpc::RevertMode::ContextOnly {
+                device.require(harness_types::DeviceScope::Exec)?;
+            }
+            if mode != harness_types::rpc::RevertMode::FilesOnly {
+                if let Some(cp) = cp {
+                    self.validate_native_target(
+                        sid,
+                        &snapshot.active.provider_id,
+                        cp.backend_checkpoint_ref.as_deref(),
+                    )?;
+                }
+            }
+            let out = handle
+                .revert(ActorRevertRequest {
+                    target: revert_target,
+                    mode,
+                    context_revert_mode: ContextRevertMode::Truncate,
+                    expected_seq: Some(expected),
+                    operation_id: Some(harness_types::OperationId::new(&op)),
+                })
+                .await
+                .map_err(runtime_rpc_error)?;
+            result = json!({"epoch_id":out.epoch_id,"operation_id":out.operation_id,"file_report":out.file_report,"rejection":out.rejection});
+        } else {
+            let mode: harness_types::rpc::CompactMode =
+                serde_json::from_value(params["mode"].clone())?;
+            if mode == harness_types::rpc::CompactMode::RewindSquash {
+                let basis = harness_runtime::rewind::resolve_squash_checkpoint(
+                    &context.checkpoints,
+                    context.tx_start_checkpoint_id.as_ref(),
+                    target.map(harness_types::CheckpointId::new).as_ref(),
+                )
+                .map_err(runtime_rpc_error)?;
+                self.validate_native_target(
+                    sid,
+                    &snapshot.active.provider_id,
+                    basis
+                        .as_ref()
+                        .and_then(|cp| cp.backend_checkpoint_ref.as_deref()),
+                )?;
+            }
+            let out = handle
+                .compact_checked(
+                    ActorCompactRequest {
+                        mode,
+                        target_checkpoint_id: target.map(harness_types::CheckpointId::new),
+                        explicit_squash_requested: true,
+                    },
+                    Some(expected),
+                )
+                .await
+                .map_err(runtime_rpc_error)?;
+            let mut epoch_id = out.epoch_id;
+            if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
+                &out.squash_outcome
+            {
+                append_internal_event(
+                    &self.dispatcher,
+                    sid,
+                    "provider.warning",
+                    None,
+                    json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
+                    None,
+                    auth::now_ms(),
+                )?;
+                // 返回实际换窗后的 epoch / Return the epoch after the actual handoff.
+                epoch_id = handle
+                    .compact(ActorCompactRequest {
+                        mode: harness_types::rpc::CompactMode::SkeletalHandoff,
+                        target_checkpoint_id: None,
+                        explicit_squash_requested: false,
+                    })
+                    .await
+                    .map_err(runtime_rpc_error)?
+                    .epoch_id;
+            }
+            result = json!({"job_id":op,"operation_id":op,"epoch_id":epoch_id,"squash_outcome":out.squash_outcome});
+        }
+        let seq: u64 = self.store.read_with(|c| {
+            Ok(
+                c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| {
+                    r.get(0)
+                })?,
+            )
+        })?;
+        result["seq"] = json!(seq.to_string());
+        let accepted = result.clone();
+        self.dispatcher.commit(move |store| {
+            store
+                .write_with(move |tx, _| {
+                    let gseq: u64 =
+                        tx.query_row("SELECT COALESCE(MAX(gseq),0) FROM event", [], |r| r.get(0))?;
+                    insert_dedupe_in_tx!(tx, &cmd, gseq, &accepted.to_string())?;
+                    Ok(())
+                })
+                .map_err(Error::from)
+        })?;
+        Ok(result)
+    }
+
+    pub(super) fn validate_native_target(
+        &self,
+        sid: &str,
+        provider: &ProviderId,
+        anchor: Option<&str>,
+    ) -> Result<()> {
+        let entry = self
+            .registry
+            .get_provider(provider.as_str())
+            .ok_or_else(Error::not_found)?;
+        if entry.kind.starts_with("claude") {
+            let bridge = self.registry.claude_bridge().ok_or_else(Error::internal)?;
+            if bridge.capabilities().rewind_available {
+                let anchor = anchor.ok_or_else(|| Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"))?;
+                bridge
+                    .validate_rewind(sid, anchor)
+                    .map_err(|_| Error::rpc(-32019, "UNSAFE_REWIND_ANCHOR"))?;
+            }
+        }
+        Ok(())
+    }
+}

@@ -1,0 +1,192 @@
+//! Live turn updates and native backend stream adapters.
+
+use super::*;
+
+impl Stream for LiveBridgeStream {
+    type Item = std::result::Result<ModelEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        let poll = Pin::new(&mut self.inner).poll_next(cx);
+        if let Poll::Ready(Some(Ok(ref event))) = poll {
+            if let ModelEvent::Usage { usage } = event {
+                let tokens = harness_runtime::compute_handoff_input_usage(usage).total_input_tokens;
+                append_observed_event(
+                    &self.dispatcher,
+                    &self.session_id,
+                    "context.usage",
+                    Some(&self.run_id),
+                    json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()}),
+                    None,
+                    auth::now_ms(),
+                );
+            }
+            let chunk = match event {
+                ModelEvent::TextDelta { text } => Some((text, false)),
+                ModelEvent::ReasoningDelta { text } => Some((text, true)),
+                _ => None,
+            };
+            if let Some((text, reasoning)) = chunk {
+                let snapshot = {
+                    let mut st = self.live_state.lock().expect("live_state");
+                    if st.last_step_id != self.step_id {
+                        st.last_step_id = self.step_id.clone();
+                        st.step_has_emitted = false;
+                    }
+                    if reasoning {
+                        st.reasoning.push_str(text);
+                    } else {
+                        if !st.step_has_emitted {
+                            st.step_has_emitted = true;
+                            if !st.text.is_empty() {
+                                st.text.push('\n');
+                            }
+                        }
+                        st.text.push_str(text);
+                    }
+                    st.rev += 1;
+                    LiveBlock {
+                        session_id: self.session_id.clone(),
+                        message_id: st.message_id.clone(),
+                        rev: st.rev.to_string(),
+                        text: st.text.clone(),
+                        reasoning: st.reasoning.clone(),
+                    }
+                };
+                // Durable deltas share the same seq clock as tool.state; live/replay order is identical.
+                append_observed_event(
+                    &self.dispatcher,
+                    &self.session_id,
+                    "message.part",
+                    Some(&self.run_id),
+                    json!({"message_id":snapshot.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text}),
+                    None,
+                    auth::now_ms(),
+                );
+                let _ = self.dispatcher.set_live(snapshot);
+            }
+        }
+        poll
+    }
+}
+
+impl AgyModelStreamAdapter {
+    fn persist_native_ref(&mut self, native_ref: String) {
+        if self.persisted_ref.as_deref() == Some(native_ref.as_str()) {
+            return;
+        }
+        if let Some(ref sink) = self.checkpoint_sink {
+            sink.persist(&native_ref);
+        }
+        self.persisted_ref = Some(native_ref);
+    }
+
+    /// 处理 CheckpointCaptured：持久化续接引用，并在后端另起新会话时明确告警。
+    /// Handle CheckpointCaptured: persist the resume ref and warn on silent conversation resets.
+    fn on_checkpoint(&mut self, raw_ref: &str) {
+        if self
+            .checkpoint_sink
+            .as_ref()
+            .is_some_and(|s| s.backend_kind.starts_with("claude"))
+        {
+            if let Some(sink) = &self.checkpoint_sink {
+                let key = format!("backend_anchor:{}:{}", self.session_id, self.run_id);
+                let value = json!({"anchor": raw_ref}).to_string();
+                if let Err(e) = sink.store.write_with(move |tx, _| {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key,value))?; Ok(())
+                }) { eprintln!("anchor persistence failed: {e}"); }
+            }
+        }
+        let Some(native_ref) = (self.resume_ref_of)(raw_ref) else {
+            return;
+        };
+        if !self.warned_divergence {
+            if let Some(expected) = self.expected_resume_ref.clone() {
+                if expected != native_ref {
+                    self.warned_divergence = true;
+                    append_observed_event(
+                        &self.dispatcher,
+                        &self.session_id,
+                        "provider.warning",
+                        Some(&self.run_id),
+                        json!({
+                            "message": format!(
+                                "BACKEND_CONTEXT_RESET: 期望续接的原生会话为 {expected}，后端实际使用 {native_ref}；此前对话历史对该后端不可见（未静默当作新会话）。"
+                            ),
+                            "expected_session_ref": expected,
+                            "observed_session_ref": native_ref,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+            }
+        }
+        self.persist_native_ref(native_ref);
+    }
+}
+
+impl Stream for AgyModelStreamAdapter {
+    type Item = std::result::Result<ModelEvent, ProviderError>;
+
+    fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        loop {
+            match Pin::new(&mut self.inner).poll_next(cx) {
+                Poll::Ready(Some(Ok(ev))) => match ev {
+                    // MCP 工具已在 agy CLI 回合内经 SessionToolRunner 执行；绝不再交给 SessionActor 重复执行。
+                    BackendEvent::Model(ModelEvent::ToolCall { .. }) => continue,
+                    BackendEvent::Model(m) => {
+                        if matches!(m, ModelEvent::Finished { .. }) {
+                            if let (Some(seq), Some(sink)) = (
+                                self.pending_context_ack.take(),
+                                self.checkpoint_sink.as_ref(),
+                            ) {
+                                if let Err(error) = acknowledge_backend_context(
+                                    &sink.store,
+                                    &self.session_id,
+                                    &sink.backend_kind,
+                                    seq,
+                                ) {
+                                    return Poll::Ready(Some(Err(error)));
+                                }
+                            }
+                        }
+                        return Poll::Ready(Some(Ok(m)));
+                    }
+                    BackendEvent::Warning { message } => {
+                        // 已明确携带 Squash 重建，不能再误报历史丢失 / An explicit Squash rebuild must not also report lost history.
+                        if message.contains("REWIND_RECOVERED") {
+                            self.expected_resume_ref = None;
+                        }
+                        append_observed_event(
+                            &self.dispatcher,
+                            &self.session_id,
+                            "provider.warning",
+                            Some(&self.run_id),
+                            json!({ "message": message }),
+                            None,
+                            auth::now_ms(),
+                        );
+                        continue;
+                    }
+                    BackendEvent::StateChanged { .. } => continue,
+                    BackendEvent::CheckpointCaptured {
+                        backend_checkpoint_ref,
+                    } => {
+                        self.on_checkpoint(&backend_checkpoint_ref);
+                        continue;
+                    }
+                },
+                Poll::Ready(Some(Err(e))) => return Poll::Ready(Some(Err(e))),
+                Poll::Ready(None) => {
+                    // 流结束时补一次：claude 的会话 id 可能只在 turn_completed 事件里出现。
+                    let tail_ref = (self.resume_ref_of)("");
+                    if let Some(native_ref) = tail_ref {
+                        self.persist_native_ref(native_ref);
+                    }
+                    return Poll::Ready(None);
+                }
+                Poll::Pending => return Poll::Pending,
+            }
+        }
+    }
+}
