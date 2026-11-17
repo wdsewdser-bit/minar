@@ -12,6 +12,9 @@ use serde::{Deserialize, Serialize};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
+#[path = "prefetch_windows.rs"]
+mod windows;
+
 pub const FAST_PASS_BUDGET: Duration = Duration::from_millis(300);
 pub const HARD_TIMEOUT: Duration = Duration::from_secs(10);
 const MAX_SLICES: usize = 16;
@@ -126,7 +129,7 @@ pub struct PrefetchOutcome {
     pub action: PrefetchAction,
     /// 注入到主模型请求里的原文切片（仅 local/low 模式非空；agent 模式改为 harness_notes）。
     pub slices: Vec<PrefetchedSlice>,
-    /// 供 prefetch.outcome 统计口径判定的切片集合（agent 模式为子代理结论引用的文件:行段）。
+    /// 供 prefetch.outcome 统计的实际注入窗口（agent 模式与 HarnessNote 原文窗口共用同一快照）。
     pub outcome_slices: Vec<PrefetchedSlice>,
     /// agent 模式通过 HarnessNote 注入请求末尾的子代理调查结论。
     pub harness_notes: Vec<(String, String)>,
@@ -297,20 +300,20 @@ impl SmartSlicePrefetcher {
             if let Some(agent) = agent_result {
                 let root = input.workspace_root;
                 let cited = agent.cited_slices.clone();
-                let outcome_slices = if cited.is_empty() {
-                    Vec::new()
-                } else {
-                    tokio::task::spawn_blocking(move || materialize_cited(root, cited))
-                        .await
-                        .unwrap_or_default()
-                };
+                let (outcome_slices, rejected) = tokio::task::spawn_blocking(move || windows::materialize(root, cited))
+                    .await
+                    .map_err(|_| "source window reader failed".to_owned())?;
+                let invalid_citation = rejected.iter().any(|d| d.starts_with("citation rejected:"));
+                diagnostics.extend(rejected);
                 if agent.timed_out {
                     diagnostics.push("subagent deadline exceeded; partial findings injected".into());
                 }
-                let notes = if agent.conclusion.trim().is_empty() {
+                let notes = if outcome_slices.is_empty() {
                     Vec::new()
                 } else {
-                    vec![("harness_runtime".to_owned(), agent.conclusion)]
+                    vec![("harness_runtime".to_owned(), windows::format_note(
+                        &agent.conclusion, agent.timed_out, &outcome_slices, invalid_citation,
+                    ))]
                 };
                 let meta = PrefetchAgentMeta {
                     duration_ms: agent.duration_ms,
@@ -500,42 +503,4 @@ fn materialize(
         }
     }
     (slices, diagnostics)
-}
-/// 为 agent 模式子代理引用的文件:行段物化只读切片（仅用于 prefetch.outcome 统计判定）。
-fn materialize_cited(root: PathBuf, coords: Vec<SliceCoordinate>) -> Vec<PrefetchedSlice> {
-    let mut slices = Vec::new();
-    let mut output_bytes = MAX_OUTPUT_BYTES;
-    for c in coords.into_iter().take(MAX_SLICES) {
-        if c.start_line == 0 || c.end_line < c.start_line || c.path.len() > 512 {
-            continue;
-        }
-        let Ok(wp) = resolve_workspace_path(&root, &c.path) else { continue; };
-        let Ok(meta) = std::fs::metadata(&wp.abs) else { continue; };
-        if !meta.is_file() || meta.len() > MAX_FILE_BYTES {
-            continue;
-        }
-        let end = (c.end_line as usize).min((c.start_line as usize).saturating_add(MAX_LINES - 1));
-        if let Ok(read) = read_file(
-            &root,
-            &c.path,
-            ReadOptions {
-                start: Some(c.start_line as usize),
-                end: Some(end),
-                outline_only: false,
-            },
-        ) {
-            if read.content.len() <= output_bytes {
-                output_bytes -= read.content.len();
-                slices.push(PrefetchedSlice {
-                    path: read.path,
-                    start_line: read.start_line as u32,
-                    end_line: read.end_line as u32,
-                    rev_short: read.rev_short,
-                    verbatim_lines: read.content,
-                    reason: bounded(&c.reason, &mut 512),
-                });
-            }
-        }
-    }
-    slices
 }

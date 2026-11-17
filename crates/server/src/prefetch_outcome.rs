@@ -338,9 +338,6 @@ pub fn extract_cited_slices_from_conclusion(
         let Ok(start_line) = start_digits.parse::<u32>() else {
             continue;
         };
-        if start_line == 0 || start_line > 1_000_000 {
-            continue;
-        }
         let rest_after_start = &after_trimmed[start_digits.len()..];
         // Seed-window echoes (path:1..80) are not verified path:line citations.
         if rest_after_start.starts_with('.') { continue; }
@@ -355,33 +352,22 @@ pub fn extract_cited_slices_from_conclusion(
                 .take_while(char::is_ascii_digit)
                 .collect();
             if let Ok(parsed_end) = end_digits.parse::<u32>() {
-                if parsed_end >= start_line && parsed_end <= 1_000_000 {
-                    end_line = parsed_end;
-                }
+                end_line = parsed_end;
             }
         }
 
         let norm = path_key(raw_path);
-        let resolved = if harness_tools::files::resolve_workspace_path(workspace_root, &norm)
-            .ok()
-            .is_some_and(|wp| wp.abs.is_file())
+        // Retain missing/unsafe citations for runtime validation and rejection events.
+        // Only an unambiguous bare filename may resolve to a candidate; never remap ../x.
+        let mut path = norm.clone();
+        if !norm.contains('/') && !harness_tools::files::resolve_workspace_path(workspace_root, &norm)
+            .ok().is_some_and(|wp| wp.abs.is_file())
         {
-            Some(norm)
-        } else {
-            let matches: Vec<&String> = normalized_candidates
-                .iter()
-                .filter(|c| {
-                    **c == norm
-                        || c.rsplit('/').next() == Some(norm.as_str())
-                        || c.ends_with(&format!("/{norm}"))
-                })
-                .collect();
-            if matches.len() == 1 {
-                Some(matches[0].clone())
-            } else {
-                matches.first().map(|s| (*s).clone())
-            }
-        };
+            let matches: Vec<_> = normalized_candidates.iter()
+                .filter(|c| c.rsplit('/').next() == Some(norm.as_str())).collect();
+            if matches.len() == 1 { path = matches[0].clone(); }
+        }
+        let resolved = Some(path);
 
         if let Some(path) = resolved {
             if seen.insert((path.clone(), start_line, end_line)) {

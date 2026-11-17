@@ -1072,15 +1072,6 @@ fn build_prefetch_agent_brief(
     )
 }
 
-fn format_prefetch_agent_harness_note(conclusion: &str, timed_out: bool) -> String {
-    let status = if timed_out {
-        "Harness 预取调查通告（只读子代理超时，以下为未完成的部分结果，主会话保持原模型不变；可直接引用已核实的文件与行号，未核实部分请自行补查）："
-    } else {
-        "Harness 预取调查通告（只读子代理已在回合前完成调查，主会话保持原模型不变；以下结论包含核实过的文件:行号、摘录与判断，可直接引用而无需重复读取已覆盖的行段）："
-    };
-    format!("{status}\n\n{conclusion}")
-}
-
 impl ProviderPrefetchModel {
     async fn decision_or_low(&self, prompt:PrefetchPrompt)->std::result::Result<PrefetchDecision,String> {
         use harness_providers::decision::DecisionResult;
@@ -1224,7 +1215,8 @@ Hot files:
                 &self.workspace_root,
                 &all_candidates,
             );
-        let conclusion = format_prefetch_agent_harness_note(&exec_res.output, meta.timed_out);
+        // Runtime materializes trusted source windows and formats the final note from this raw finding.
+        let conclusion = exec_res.output;
         Ok(PrefetchDecision::AgentNote(PrefetchAgentResult {
             conclusion,
             cited_slices,

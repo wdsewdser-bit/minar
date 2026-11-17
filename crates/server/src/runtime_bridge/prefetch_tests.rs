@@ -29,6 +29,20 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     assert!(!prefetch_stack_seeds(&[wrapped_excerpt], &["src/jobs/worker.py".into()]).is_empty());
 }
 
+#[test]
+fn prefetch_invalid_citations_reach_runtime_validation_without_basename_remapping() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("source.rs"), "one\ntwo\n").unwrap();
+    let coords = crate::prefetch_outcome::extract_cited_slices_from_conclusion(
+        "../source.rs:1 missing.rs:9 source.rs:0 source.rs:8-4",
+        dir.path(), &["source.rs".into()],
+    );
+    assert_eq!(coords.len(), 4);
+    assert_eq!(coords[0].path, "../source.rs");
+    assert_eq!(coords[1].path, "missing.rs");
+    assert_eq!(coords[2].start_line, 0);
+    assert_eq!((coords[3].start_line, coords[3].end_line), (8, 4));
+}
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn skip_rules_only_reject_empty_workset_never_keywords() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
@@ -429,8 +443,17 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     assert!(out.harness_notes[0].1.contains("src/worker.rs:219-221"));
     assert_eq!(out.outcome_slices.len(), 1);
     assert_eq!(out.outcome_slices[0].path, "src/worker.rs");
-    assert_eq!(out.outcome_slices[0].start_line, 219);
-    assert_eq!(out.outcome_slices[0].end_line, 221);
+    assert_eq!(out.outcome_slices[0].start_line, 207);
+    assert_eq!(out.outcome_slices[0].end_line, 233);
+    assert!(out.harness_notes[0].1.contains("由 Harness 运行时从磁盘读取的原文"));
+    assert!(out.harness_notes[0].1.contains("220: fn crash_here() { panic!(\"bad input\"); }"));
+    let reread = crate::prefetch_outcome::classify(
+        &out.outcome_slices,
+        &[crate::prefetch_outcome::ObservedRead { path: "src/worker.rs".into(), start_line: Some(210), end_line: Some(230) }],
+        crate::prefetch_outcome::TurnSignals { final_text: "", tool_inputs: "" },
+    );
+    assert_eq!(reread.counts.redundant, 1, "a read inside injected context is redundant, not a miss");
+    assert_eq!(reread.counts.miss, 0);
     let meta = out.agent_meta.expect("agent_meta");
     assert!(!meta.timed_out);
     assert_eq!(meta.token_usage.as_ref().unwrap().input_tokens, 250);
