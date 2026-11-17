@@ -12,13 +12,17 @@ async fn prefetch_collects_real_approved_run_code_traceback_and_message_bodies()
     let insert_sid = sid.clone();
     f.service.store.write_with(move |tx,_| { tx.execute("INSERT INTO message(id,session_id,role,finalized_seq,body_hash,skeletal_summary,complete,source_event_id) SELECT 'prior',?1,'user',seq,?2,'',1,event_id FROM event WHERE stream_id=?1 ORDER BY seq LIMIT 1", (&insert_sid,&blob.blake3))?; Ok(()) }).unwrap();
     let traceback = "Traceback (most recent call last):\n  File \"D:\\harness-accept-8787\\src\\jobs\\worker.py\", line 252, in dispatch\n    raise RuntimeError('quota exceeded')\nRuntimeError: quota exceeded: total=12 limit=2";
+    // Session A gseq 1210: approved execution persists as bash/completed,
+    // with failure status and stderr nested inside the output JSON (not state=failed).
+    append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"session-a-bash","name":"bash","state":"completed","output":json!({"stdout":"","stderr":traceback,"status":"failed","exit_code":1,"timed_out":false}).to_string()}),None,auth::now_ms());
+    // Also cover API-provider compact tool surfaces which wrap the same result in run_code.
     for (state, output) in [("running", "".to_string()), ("completed", json!({"results":[{"name":"bash","output":{"stdout":"","stderr":traceback,"status":"failed","exit_code":1}}]}).to_string())] {
         append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"approved-run-code","name":"run_code","state":state,"output":output}),None,auth::now_ms());
     }
     let (files,_,turns,outputs,_,_) = collect_prefetch_context(&f.service.store,&sid,&root,&[]);
     assert!(!files.is_empty()); assert!(turns.join(" ").contains("先运行 python"));
     assert!(!turns.join(" ").contains("blocks"), "must decode Message JSON");
-    assert_eq!(outputs.len(),1); assert!(outputs[0].contains("Traceback"));
+    assert_eq!(outputs.len(),2); assert!(outputs.iter().all(|s| s.contains("Traceback")));
     let coords = prefetch_stack_seeds(&outputs, &["src/jobs/worker.py".into()]);
     assert_eq!(coords.len(),1); assert!(coords[0].start_line <= 252 && coords[0].end_line >= 252); assert!(coords[0].start_line > 200);
     assert!(crate::prefetch_outcome::extract_cited_slices_from_conclusion("无法判断；线索窗口 src/jobs/worker.py:1..80",&root,&["src/jobs/worker.py".into()]).is_empty());
