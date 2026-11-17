@@ -391,6 +391,10 @@ pub fn fold_expired_images(messages: &[Message], image_ttl_turns: u64) -> Vec<Me
                             ),
                         }
                     }
+                    Block::ToolResult{call_id,content,is_error,artifact_ref,images} if !images.is_empty()=>{
+                        folded_any=true;
+                        Block::ToolResult{call_id,content:crate::tool_images::folded(content,images),is_error,artifact_ref,images:Vec::new()}
+                    },
                     other => other,
                 })
                 .collect();

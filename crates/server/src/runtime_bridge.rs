@@ -7,6 +7,9 @@
 //! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
 //! streaming live/finalized updates via Dispatcher.
 
+#[path = "tool_images.rs"]
+pub(crate) mod tool_images;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
@@ -698,6 +701,9 @@ impl RuntimeBackend for ProviderRegistry {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
+            let vision=crate::runtime_bridge::tool_images::visible(&entry,&request.model_id);
+            if !vision {crate::runtime_bridge::tool_images::downgrade(&mut request);}
+            agy_mcp.set_image_delivery(request.session_id.as_str(),resume_store.clone(),vision);
             let cache_ttl_secs=entry.provider.as_ref().map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300});
             let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window});
             let session_id = request.session_id.as_str().to_owned();
@@ -1949,6 +1955,7 @@ fn canonical_permission_action(name: &str) -> &str {
 }
 
 struct SessionRunCodeHost {
+    images: Vec<harness_types::ToolImage>,
     session_id: String,
     call_id: String,
     policy: Arc<Mutex<String>>,
@@ -2077,7 +2084,7 @@ impl RunCodeHost for SessionRunCodeHost {
         let recorded_args = args.clone();
         let result = {
             let mut gw = self.gateway.lock().expect("gateway");
-            gw.call_tool_with_cancel(tool, args, cancel)
+            gw.call_tool_with_images(tool, args, cancel).map(|(value,images)|{self.images.extend(images);value})
         };
         let signal = gateway_slump_signal(tool, result.as_ref());
         if let Some(signal) = signal {
@@ -2180,6 +2187,7 @@ fn format_run_code_failure_json(
 
 fn rationale_retry_result(retryable: bool) -> ToolExecResult {
     ToolExecResult {
+        images: Vec::new(),
         output: json!({
             "code":"MISSING_RATIONALE", "executed":false, "retryable":retryable,
             "message":if retryable {
@@ -2316,6 +2324,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: msg,
                     is_error: true,
                     applied_file_changes: 0,
@@ -2359,6 +2368,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: out_str,
                     is_error: false,
                     applied_file_changes: 0,
@@ -2391,6 +2401,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2430,6 +2441,7 @@ impl SessionToolRunner {
                         gw.begin_batch(b_opts)?;
                     }
                     let mut host = SessionRunCodeHost {
+                        images: Vec::new(),
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
                         policy: policy_lock,
@@ -2459,7 +2471,7 @@ impl SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_outcomes))
+                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_outcomes,host.images))
                 });
 
                 let joined = tokio::select! {
@@ -2474,7 +2486,7 @@ impl SessionToolRunner {
                 });
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
                             let t2 = match pf.tier2_status {
@@ -2542,6 +2554,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: false,
                                     applied_file_changes: report.changes.len(),
@@ -2582,6 +2595,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
@@ -2614,6 +2628,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
@@ -2647,6 +2662,7 @@ impl SessionToolRunner {
                             auth::now_ms(),
                         );
                         ToolExecResult {
+                            images: Vec::new(),
                             output: out_str,
                             is_error: true,
                             applied_file_changes: 0,
@@ -2681,6 +2697,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: msg,
                     is_error: true,
                     applied_file_changes: 0,
@@ -2722,6 +2739,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2744,6 +2762,7 @@ impl SessionToolRunner {
                     permissions.request_permission_details(&session_id, call_id.as_str(), &name, resources,tool_permission_preview(&input))
                 else {
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
                         is_error: true,
                         applied_file_changes: 0,
@@ -2760,6 +2779,7 @@ impl SessionToolRunner {
                     _ = cancel.cancelled() => {
                         permissions.resolve_cancelled(&perm_id);
                         return ToolExecResult {
+                            images: Vec::new(),
                             output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
                             is_error: true,
                             applied_file_changes: 0,
@@ -2796,6 +2816,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2824,7 +2845,7 @@ impl SessionToolRunner {
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
                             let report = gw.commit_batch()?;
-                            Ok((val, report.changes.len(), report.preflight))
+                            Ok((val, report.changes.len(), report.preflight,Vec::new()))
                         }
                         Err(e) => {
                             let _ = gw.rollback_batch();
@@ -2832,8 +2853,8 @@ impl SessionToolRunner {
                         }
                     }
                 } else {
-                    let val = gw.call_tool_with_cancel(&exec_name, exec_input, Some(worker_cancel))?;
-                    Ok((val, 0usize, None))
+                    let (val,images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
+                    Ok((val, 0usize, None,images))
                 }
             });
             let joined = tokio::select! {
@@ -2847,7 +2868,7 @@ impl SessionToolRunner {
             let exec_res = joined.unwrap_or_else(|e| Err(harness_tools::ToolsError::Io(std::io::Error::other(e.to_string()))));
 
             match exec_res {
-                Ok((val, applied_changes, preflight)) => {
+                Ok((val, applied_changes, preflight, images)) => {
                     observations.record_read_tool_call(&name, &input);
                     if matches!(name.as_str(), "read" | "h.read" | "write" | "h.write" | "edit" | "h.edit") {
                         if let Some(p) = input.get("path").and_then(Value::as_str) {
@@ -2897,7 +2918,8 @@ impl SessionToolRunner {
                     );
                     let slump_signal=gateway_slump_signal(&name,Ok(&val));
                     ToolExecResult {
-                        output: out_str,
+                        images,
+output: out_str,
                         is_error: slump_signal.is_some(),
                         applied_file_changes: applied_changes,
                         squash_requested: false,
@@ -2930,6 +2952,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -6300,6 +6323,9 @@ mod session_list_tests;
 #[cfg(test)]
 #[path = "runtime_bridge/attachment_tests.rs"]
 mod attachment_tests;
+#[cfg(test)]
+#[path="runtime_bridge/tool_image_tests.rs"]
+mod tool_image_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

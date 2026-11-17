@@ -319,6 +319,7 @@ impl ToolRunner for FakeToolRunner {
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: "cancelled".to_string(),
                     is_error: true,
                     applied_file_changes: 0,
