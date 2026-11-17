@@ -1,0 +1,543 @@
+//! Real CLI + real temporary serve + local HTTP/SSE provider. Never touches port 8787.
+use futures_util::{SinkExt, StreamExt};
+use harness_cli::config::AppConfig;
+use harness_server::auth::{now_ms, Auth};
+use harness_store::{Store, StoreConfig};
+use harness_types::DeviceScope;
+use serde_json::{json, Value};
+use std::{
+    io::{Read, Write},
+    net::{TcpListener, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Command, Stdio},
+    sync::{
+        atomic::{AtomicBool, Ordering},
+        Arc,
+    },
+    thread,
+    time::{Duration, Instant},
+};
+struct Process(Child);
+impl Drop for Process {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+struct Provider {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    worker: Option<thread::JoinHandle<()>>,
+}
+impl Provider {
+    fn start() -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        listener.set_nonblocking(true).unwrap();
+        let stop = Arc::new(AtomicBool::new(false));
+        let flag = stop.clone();
+        let worker = thread::spawn(move || {
+            while !flag.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((stream, _)) => serve_provider(stream),
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5))
+                    }
+                    Err(e) => panic!("{e}"),
+                }
+            }
+        });
+        Self {
+            port,
+            stop,
+            worker: Some(worker),
+        }
+    }
+}
+impl Drop for Provider {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Relaxed);
+        let _ = self.worker.take().unwrap().join();
+    }
+}
+fn serve_provider(mut stream: TcpStream) {
+    stream
+        .set_read_timeout(Some(Duration::from_secs(10)))
+        .unwrap();
+    let mut bytes = Vec::new();
+    let mut buf = [0; 8192];
+    let split = loop {
+        let Ok(n) = stream.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+        if let Some(i) = bytes.windows(4).position(|b| b == b"\r\n\r\n") {
+            break i + 4;
+        }
+    };
+    let headers = String::from_utf8_lossy(&bytes[..split]);
+    let length = headers
+        .lines()
+        .find_map(|l| {
+            l.to_ascii_lowercase()
+                .strip_prefix("content-length:")
+                .and_then(|s| s.trim().parse::<usize>().ok())
+        })
+        .unwrap_or(0);
+    let get = headers.starts_with("GET");
+    while bytes.len() < split + length {
+        let Ok(n) = stream.read(&mut buf) else { return };
+        if n == 0 {
+            return;
+        }
+        bytes.extend_from_slice(&buf[..n]);
+    }
+    if get {
+        let body = r#"{"data":[{"id":"cli-mock"}]}"#;
+        let _=write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\nContent-Type: application/json\r\n\r\n{}",body.len(),body);
+        return;
+    }
+    let request: Value = serde_json::from_slice(&bytes[split..split + length]).unwrap();
+    let messages = request["messages"].as_array().unwrap();
+    let prompt = messages
+        .iter()
+        .rev()
+        .find(|m| m["role"] == "user")
+        .map(|m| m["content"].to_string())
+        .unwrap_or_default();
+    if prompt.contains("FAIL_TEST") {
+        let _ = write!(
+            stream,
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        );
+        return;
+    }
+    let has_tool = messages
+        .iter()
+        .rev()
+        .take_while(|m| m["role"] != "user")
+        .any(|m| m["role"] == "tool");
+    let mut deltas = vec![];
+    if prompt.contains("APPROVE_TEST") && !has_tool {
+        let tool = request["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "write")
+            .expect("balanced preset must advertise write");
+        let args=json!({"path":"approved.txt","content":"approved by CLI\n","rationale":"Create the requested test fixture file in the isolated workspace"}).to_string();
+        deltas.push(json!({"tool_calls":[{"index":0,"id":"cli-call","type":"function","function":{"name":tool["function"]["name"],"arguments":args}}]}));
+    } else {
+        deltas.push(json!({"reasoning_content":"private deliberation not printed verbatim"}));
+        if prompt.contains("LONG_TEST") {
+            deltas.push(json!({"content":"L".repeat(45000)}));
+        } else if prompt.contains("SLOW_TEST") {
+            deltas.push(json!({"content":"slow prefix "}));
+            deltas.push(json!({"content":"slow suffix"}));
+        } else {
+            deltas.push(json!({"content":"hello "}));
+            deltas.push(json!({"content":"from mock"}));
+        }
+    }
+    let finish = if prompt.contains("APPROVE_TEST") && !has_tool {
+        "tool_calls"
+    } else {
+        "stop"
+    };
+    let _ = write!(
+        stream,
+        "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
+    );
+    for delta in deltas {
+        let _ = write!(
+            stream,
+            "data: {}\n\n",
+            json!({"id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[{"index":0,"delta":delta,"finish_reason":null}]})
+        );
+        let _ = stream.flush();
+        thread::sleep(Duration::from_millis(if prompt.contains("CTRL_C") {
+            6000
+        } else if prompt.contains("SLOW_TEST") {
+            1500
+        } else {
+            100
+        }));
+    }
+    let _ = write!(
+        stream,
+        "data: {}\n\ndata: [DONE]\n\n",
+        json!({"id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[{"index":0,"delta":{},"finish_reason":finish}]})
+    );
+}
+struct Fixture {
+    server: Process,
+    _provider: Provider,
+    store: Store,
+    url: String,
+    token: PathBuf,
+    counter: usize,
+    dir: tempfile::TempDir,
+}
+impl Fixture {
+    fn start() -> Self {
+        let dir = tempfile::tempdir().unwrap();
+        let provider = Provider::start();
+        let port = TcpListener::bind("127.0.0.1:0")
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port();
+        assert_ne!(port, 8787);
+        let mut cfg = serde_json::to_value(AppConfig::default()).unwrap();
+        cfg["schema_version"] = json!(20);
+        cfg["providers"] = json!([{"id":"cli-fixture","kind":"chat_completions","base_url":format!("http://127.0.0.1:{}/v1",provider.port),"api_key_env":"HARNESS_CLI_FIXTURE_KEY","models":["cli-mock"]}]);
+        for tier in ["low", "med", "high", "xhigh"] {
+            cfg["tiers"][tier] = json!({"primary":{"provider_id":"cli-fixture","model_id":"cli-mock","default_thinking":"off"},"fallback":null});
+        }
+        cfg["decision_api"]["api_key_env"] = json!("HARNESS_CLI_NO_DECISION_KEY");
+        cfg["decision_api"]["endpoint"] =
+            json!(format!("http://127.0.0.1:{}/unused", provider.port));
+        cfg["decision_api"]["prefetch_mode"] = json!("local");
+        std::fs::write(dir.path().join("config.json"), cfg.to_string()).unwrap();
+        // Complete migrations before serve starts; avoid competing first-open migrations.
+        let store = Store::open(StoreConfig::new(dir.path().join("data"))).unwrap();
+        let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
+        let server = Process(
+            Command::new(env!("CARGO_BIN_EXE_harness"))
+                .args([
+                    "serve",
+                    "--no-open",
+                    "--port",
+                    &port.to_string(),
+                    "--config",
+                ])
+                .arg(dir.path().join("config.json"))
+                .arg("--auth-dir")
+                .arg(dir.path().join("auth"))
+                .arg("--data-dir")
+                .arg(dir.path().join("data"))
+                .env("HARNESS_CLI_FIXTURE_KEY", "fixture-only")
+                .env_remove("HARNESS_CLI_NO_DECISION_KEY")
+                .stdout(Stdio::null())
+                .stderr(log)
+                .spawn()
+                .unwrap(),
+        );
+        let mut fixture = Self {
+            token: dir.path().join("cli-token"),
+            url: format!("http://127.0.0.1:{port}"),
+            store,
+            dir,
+            server,
+            _provider: provider,
+            counter: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(60);
+        while TcpStream::connect(("127.0.0.1", port)).is_err() {
+            assert!(
+                Instant::now() < deadline && fixture.server.0.try_wait().unwrap().is_none(),
+                "serve startup: {}",
+                std::fs::read_to_string(fixture.dir.path().join("serve.log")).unwrap()
+            );
+            thread::sleep(Duration::from_millis(30));
+        }
+        fixture
+    }
+    fn code(&self) -> String {
+        let auth = Auth::new(self.store.clone());
+        auth.create_pair_short(
+            &auth.local_admin().unwrap(),
+            vec![
+                DeviceScope::Read,
+                DeviceScope::Send,
+                DeviceScope::Exec,
+                DeviceScope::Manage,
+                DeviceScope::Approve,
+            ],
+            300,
+            now_ms(),
+        )
+        .unwrap()
+        .0
+    }
+    fn cli(&mut self, args: &[&str], stdin: &str) -> (i32, String, String) {
+        self.counter += 1;
+        let out = self.dir.path().join(format!("out-{}", self.counter));
+        let err = self.dir.path().join(format!("err-{}", self.counter));
+        let mut child = Process(
+            Command::new(env!("CARGO_BIN_EXE_harness"))
+                .args(args)
+                .arg("--url")
+                .arg(&self.url)
+                .env("HARNESS_CLI_TOKEN_FILE", &self.token)
+                .current_dir(self.dir.path())
+                .stdin(Stdio::piped())
+                .stdout(std::fs::File::create(&out).unwrap())
+                .stderr(std::fs::File::create(&err).unwrap())
+                .spawn()
+                .unwrap(),
+        );
+        child
+            .0
+            .stdin
+            .take()
+            .unwrap()
+            .write_all(stdin.as_bytes())
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(45);
+        let status = loop {
+            if let Some(s) = child.0.try_wait().unwrap() {
+                break s;
+            }
+            assert!(
+                Instant::now() < deadline,
+                "CLI timeout: {}\nserve: {}\nevents: {:?}",
+                std::fs::read_to_string(&err).unwrap(),
+                std::fs::read_to_string(self.dir.path().join("serve.log")).unwrap(),
+                self.store
+                    .read_with(|c| {
+                        let mut q = c.prepare(
+                            "SELECT type,payload_json FROM event ORDER BY gseq DESC LIMIT 8",
+                        )?;
+                        let rows = q
+                            .query_map([], |r| {
+                                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+                            })?
+                            .collect::<std::result::Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    })
+                    .unwrap()
+            );
+            thread::sleep(Duration::from_millis(20));
+        };
+        (
+            status.code().unwrap_or(-1),
+            std::fs::read_to_string(out).unwrap(),
+            std::fs::read_to_string(err).unwrap(),
+        )
+    }
+    fn devices(&self) -> u64 {
+        self.store
+            .read_with(|c| {
+                Ok(
+                    c.query_row("SELECT count(*) FROM device WHERE label='CLI'", [], |r| {
+                        r.get(0)
+                    })?,
+                )
+            })
+            .unwrap()
+    }
+    async fn setup(&self) {
+        // Test administration uses the temporary daemon's own master key, never the production one.
+        let key = std::fs::read_to_string(self.dir.path().join("auth/auth.key")).unwrap();
+        let mut rpc = TestRpc::connect(&self.url, &key).await;
+        rpc.call(
+            "features.set",
+            json!({"scope":"machine","preset":"balanced"}),
+        )
+        .await;
+    }
+    async fn session(&self, workspace: &Path) -> String {
+        let saved: Value =
+            serde_json::from_str(&std::fs::read_to_string(&self.token).unwrap()).unwrap();
+        let mut rpc = TestRpc::connect(&self.url, saved["token"].as_str().unwrap()).await;
+        rpc.call("session.create",json!({"workspace_path":workspace,"title":"approval fixture","features_override":{"tool_surface_mode":"classic_tools","enable_rationale":false,"enable_prefetch":false}})).await["session_id"].as_str().unwrap().into()
+    }
+}
+struct TestRpc {
+    ws: tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >,
+    id: u64,
+    notifications: std::collections::VecDeque<Value>,
+}
+impl TestRpc {
+    async fn connect(url: &str, key: &str) -> Self {
+        use tokio_tungstenite::tungstenite::client::IntoClientRequest;
+        let mut request = format!("{}/rpc", url.replacen("http", "ws", 1))
+            .into_client_request()
+            .unwrap();
+        request
+            .headers_mut()
+            .insert("Authorization", format!("Bearer {key}").parse().unwrap());
+        request
+            .headers_mut()
+            .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+        let mut rpc = Self {
+            ws,
+            id: 0,
+            notifications: Default::default(),
+        };
+        rpc.call("initialize",json!({"client":{"name":"fixture","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":[],"client_instance_id":"cli-test"})).await;
+        rpc
+    }
+    async fn call(&mut self, method: &str, mut params: Value) -> Value {
+        self.id += 1;
+        params["command"] =
+            json!({"id":format!("fixture-{}-{}",self.id,now_ms()),"created_at_ms":now_ms()});
+        if matches!(
+            method,
+            "initialize" | "event.subscribe" | "session.list" | "session.get" | "message.content"
+        ) {
+            params.as_object_mut().unwrap().remove("command");
+        }
+        self.ws
+            .send(tokio_tungstenite::tungstenite::Message::Text(
+                json!({"jsonrpc":"2.0","id":self.id.to_string(),"method":method,"params":params})
+                    .to_string()
+                    .into(),
+            ))
+            .await
+            .unwrap();
+        loop {
+            let frame = self.ws.next().await.unwrap().unwrap();
+            if let tokio_tungstenite::tungstenite::Message::Text(text) = frame {
+                let v: Value = serde_json::from_str(&text).unwrap();
+                if v["id"] == self.id.to_string() {
+                    assert!(v.get("error").is_none(), "{method}: {v}");
+                    return v["result"].clone();
+                }
+                self.notifications.push_back(v);
+            }
+        }
+    }
+}
+include!("support/client_sync.rs");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn real_serve_cli_roundtrip_and_demo() {
+    let mut f = Fixture::start();
+    f.setup().await;
+    let code = f.code();
+    let result = f.cli(&["run", "OUTPUT_TEST"], &format!("{code}\n"));
+    println!("$ harness run OUTPUT_TEST\n{}[exit {}]", result.1, result.0);
+    assert_eq!(result.0, 0, "{}", result.2);
+    assert_eq!(result.1, "hello from mock\n");
+    assert_eq!(f.devices(), 1);
+    let unmapped:u64=f.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM event r WHERE r.type='run.started' AND NOT EXISTS(SELECT 1 FROM event i WHERE i.stream_id=r.stream_id AND i.type='input.enqueued' AND json_extract(i.payload_json,'$.input_id')=json_extract(r.payload_json,'$.input_ids[0]'))",[],|r|r.get(0))?)).unwrap();
+    assert_eq!(
+        unmapped, 0,
+        "turn.send acceptance must correlate with run.started"
+    );
+    let credential = std::fs::read(&f.token).unwrap();
+    let result = f.cli(&["run", "JSON_TEST", "--json"], "");
+    println!("$ harness run JSON_TEST --json");
+    assert_eq!(result.0, 0, "{}", result.2);
+    let events: Vec<Value> = result
+        .1
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert!(events
+        .iter()
+        .any(|v| v["params"]["type"] == "run.finished"
+            && v["params"]["data"]["status"] == "succeeded"));
+    assert!(events.iter().any(|v| v["method"] == "stream.snapshot"));
+    for event in events
+        .iter()
+        .filter(|v| v["params"]["type"] == "run.finished")
+    {
+        println!("{event}");
+    }
+    println!("[exit {}]", result.0);
+    assert_eq!(std::fs::read(&f.token).unwrap(), credential);
+    assert_eq!(f.devices(), 1);
+    let result = f.cli(&["run", "LONG_TEST"], "");
+    assert_eq!(result.0, 0, "{}", result.2);
+    assert_eq!(result.1.trim_end().len(), 45000);
+    let long_sid = result
+        .2
+        .lines()
+        .find_map(|line| line.strip_prefix("Session: "))
+        .unwrap()
+        .to_owned();
+    let history = f.cli(&["chat", "--session", &long_sid], "/exit\n");
+    assert_eq!(history.0, 0, "{}", history.2);
+    assert!(
+        history.1.contains(&"L".repeat(45000)),
+        "baseline must retrieve complete deferred message content"
+    );
+    let result = f.cli(&["run", "FAIL_TEST"], "");
+    println!("$ harness run FAIL_TEST\n{}[exit {}]", result.2, result.0);
+    assert_eq!(result.0, 1);
+    let failed_json = f.cli(&["run", "FAIL_TEST", "--json"], "");
+    assert_eq!(failed_json.0, 1);
+    assert!(failed_json
+        .1
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .any(
+            |e| e["params"]["type"] == "run.finished" && e["params"]["data"]["status"] == "failed"
+        ));
+    for choice in ["once", "always", "reject", ""] {
+        let ws = f.dir.path().join(format!("ws-{choice}"));
+        std::fs::create_dir(&ws).unwrap();
+        let sid = f.session(&ws).await;
+        let result = f.cli(
+            &["run", "APPROVE_TEST", "--session", &sid],
+            &format!("{choice}\n"),
+        );
+        println!(
+            "$ harness run APPROVE_TEST --session <temporary>  # {choice:?}\n{}{}[exit {}]",
+            result.2, result.1, result.0
+        );
+        assert_eq!(
+            result.0,
+            if choice == "reject" || choice.is_empty() {
+                3
+            } else {
+                0
+            },
+            "{}",
+            result.2
+        );
+        assert_eq!(
+            ws.join("approved.txt").exists(),
+            choice == "once" || choice == "always"
+        );
+        if choice == "always" {
+            let again = f.cli(&["run", "APPROVE_TEST AGAIN", "--session", &sid], "");
+            assert_eq!(again.0, 0, "{}", again.2);
+            assert!(!again.2.contains("[approval:"));
+        }
+    }
+    let cwd = f.dir.path().to_string_lossy().into_owned();
+    let result = f.cli(&["chat", "--new", "--cwd", &cwd], "CHAT_TEST\n/exit\n");
+    println!(
+        "$ harness chat --new --cwd <temporary>\n{}{}[exit {}]",
+        result.2, result.1, result.0
+    );
+    assert_eq!(result.0, 0, "{}", result.2);
+    assert!(result.1.contains("hello from mock"));
+    assert_eq!(result.2.matches("[thinking]").count(), 1);
+    let result = f.cli(&["sessions"], "");
+    println!("$ harness sessions\n{}[exit {}]", result.1, result.0);
+    assert_eq!(result.0, 0);
+    assert!(result.1.contains("CLI"));
+    assert_eq!(f.devices(), 1);
+    let result = f.cli(&["run", "NO_SUCH_SESSION", "--session", "missing"], "");
+    assert_eq!(result.0, 1);
+    let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+        .args(["run"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(2));
+    let auth = Auth::new(f.store.clone());
+    let device: String = f
+        .store
+        .read_with(
+            |c| Ok(c.query_row("SELECT id FROM device WHERE label='CLI'", [], |r| r.get(0))?),
+        )
+        .unwrap();
+    auth.revoke(&auth.local_admin().unwrap(), &device, now_ms())
+        .unwrap();
+    assert_eq!(f.cli(&["sessions"], "").0, 1);
+    assert_eq!(
+        f.devices(),
+        1,
+        "revocation must not silently register another device"
+    );
+    // Fixture Drop kills/waits for serve and joins provider; TempDir removes all test data.
+}
