@@ -23,6 +23,10 @@ use harness_types::{HarnessFeatures, RejectionCode};
 use serde_json::json;
 use tempfile::TempDir;
 
+#[cfg(windows)]
+#[path = "support/windows_job_fixture.rs"]
+mod windows_job_fixture;
+
 struct TestFixture {
     _temp: TempDir,
     workspace_root: PathBuf,
@@ -311,10 +315,7 @@ fn cancel_and_timeout_race_kills_tree_cleanly() {
     // 2. 运行中取消与超时并发竞态：多次循环在接近超时窗口同时触发 cancel，均不得挂起或留孤儿。
     for round in 0..3 {
         let gc_file = fx.workspace_root.join(format!("race_gc_{round}.pid"));
-        let cmd_str = format!(
-            "powershell -NoProfile -NonInteractive -Command \"Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait\"",
-            gc_file.display()
-        );
+        let cmd_str = windows_job_fixture::command(&gc_file);
         let cancel = CancelToken::new();
         let cancel_bg = cancel.clone();
         let gc_file_bg = gc_file.clone();
