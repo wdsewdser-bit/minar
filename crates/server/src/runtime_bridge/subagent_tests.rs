@@ -791,3 +791,85 @@ async fn anti_slump_brief_includes_files_named_by_failed_commands() {
     assert!(brief.contains("step_one.js"), "{brief}");
     assert!(brief.contains("STEP_ONE_FAIL"), "the referenced file excerpt must reach the subagent: {brief}");
 }
+
+
+fn tiered_bindings(low: &str, med: &str) -> Vec<harness_types::TierBindingInfo> {
+    [
+        (Tier::Low, low, ThinkingLevel::Off),
+        (Tier::Med, med, ThinkingLevel::Medium),
+        (Tier::High, "model-high", ThinkingLevel::High),
+        (Tier::XHigh, "model-high", ThinkingLevel::XHigh),
+    ]
+    .into_iter()
+    .map(|(tier, model, th)| harness_types::TierBindingInfo {
+        tier,
+        primary: harness_types::TierBindingTarget {
+            provider_id: harness_types::ProviderId::new("tiered"),
+            model_id: model.into(),
+            default_thinking: th,
+        },
+        fallback: None,
+    })
+    .collect()
+}
+
+fn machine_model(f: &Fixture, tier: &str) -> String {
+    let tier = tier.to_owned();
+    f.service
+        .store
+        .read_with(move |c| Ok(c.query_row("SELECT primary_model_id FROM tier_binding WHERE scope='machine' AND owner_id='default' AND tier=?1", [tier], |r| r.get(0))?))
+        .unwrap()
+}
+
+/// 回归（8787，6bb9ad0）：DB 首次播种后 config.json 把 med 改成别的模型，防滑坡子代理必须用 config 的 med，
+/// 而不是 DB 里旧的（等于内置默认的）med；界面改过、config 没变的档位不被覆盖。
+/// Regression: after the DB was seeded, a config.json med edit must drive the anti-slump subagent;
+/// tiers changed via tier.set with an unchanged config are kept.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_follows_user_config_med_over_stale_db_binding() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    // DB 现状：med=model-med（等于内置默认）；low 被界面改成 model-ui-low。
+    f.service
+        .tier_set(&f.admin, command("ui-low", json!({"scope":"machine","tier":"low","primary":{"provider_id":"tiered","model_id":"model-ui-low","default_thinking":"off"}})))
+        .await
+        .unwrap();
+    let builtin = tiered_bindings("model-low", "model-med");
+    *f.service.default_bindings.lock().unwrap() = tiered_bindings("model-low", "model-user-med");
+    assert_eq!(f.service.sync_config_tiers(&builtin).unwrap(), vec![Tier::Med]);
+    assert_eq!(machine_model(&f, "med"), "model-user-med");
+    assert_eq!(machine_model(&f, "low"), "model-ui-low", "UI-set tier with unchanged config must survive");
+
+    let mut runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        f._dir.path().join("data/workspaces/isolated"),
+        f.service.store.clone(),
+        Arc::new(Mutex::new(HarnessFeatures {
+            enable_anti_slump: true,
+            anti_slump_mode: harness_types::features::AntiSlumpMode::Subagent,
+            enable_rationale: false,
+            ..Default::default()
+        })),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        Arc::clone(&f.service.permissions),
+    );
+    runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+    runner.on_turn_context("config med regression".into(), Tier::Low);
+    provider.push_med(vec![ModelEvent::TextDelta { text: "DIAG_USER_MED".into() }]);
+    let cancel = CancellationToken::new();
+    runner.execute(CallId::new("cm-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), cancel.clone()).await;
+    runner.execute(CallId::new("cm-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), cancel).await;
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["tier"], "med");
+    assert_eq!(started[0]["model"], "model-user-med");
+
+    // 之后界面再改 med，config 不变时重启（再次同步）不得覆盖。
+    f.service
+        .tier_set(&f.admin, command("ui-med", json!({"scope":"machine","tier":"med","primary":{"provider_id":"tiered","model_id":"model-high","default_thinking":"medium"}})))
+        .await
+        .unwrap();
+    assert!(f.service.sync_config_tiers(&builtin).unwrap().is_empty());
+    assert_eq!(machine_model(&f, "med"), "model-high");
+}

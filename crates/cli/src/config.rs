@@ -136,6 +136,11 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// 内置默认档位，作为 config 档位同步的基线 / Builtin tier defaults, baseline for config tier sync.
+    pub fn builtin_tier_bindings() -> Vec<harness_types::TierBindingInfo> {
+        Self::default().to_tier_bindings()
+    }
+
     /// 显式保存监听地址，保留其他配置与未知字段 / Explicitly save listeners, preserving other and unknown fields.
     pub fn save_lan(path: &Path, addresses: &[Ipv4Addr]) -> Result<(), Box<dyn std::error::Error>> {
         let mut value = if path.is_file() { serde_json::from_str::<serde_json::Value>(&std::fs::read_to_string(path)?)? }

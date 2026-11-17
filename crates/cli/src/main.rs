@@ -124,6 +124,11 @@ async fn main() -> Result<(), Box<dyn Error>> {
         registry,
         cfg.to_tier_bindings(),
     )?);
+    // config.json 改过的档位覆盖 DB 缓存 / Apply tier edits made in config.json over the DB cache.
+    let synced = runtime.sync_config_tiers(&AppConfig::builtin_tier_bindings())?;
+    if !synced.is_empty() {
+        eprintln!("config.json tier bindings applied: {synced:?}");
+    }
     let runtime_for_shutdown = Arc::clone(&runtime);
     server = server
         .with_runtime(runtime)
