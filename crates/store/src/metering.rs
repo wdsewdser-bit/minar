@@ -1,0 +1,192 @@
+//! Cost ledger helpers. Call inside the owning write transaction; errors must propagate.
+use crate::{Store, StoreError};
+use harness_types::{PreparedRequest, TokenUsage};
+use rusqlite::{params, Transaction};
+use serde_json::{json, Value};
+use std::time::{SystemTime, UNIX_EPOCH};
+
+fn now_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_else(|e| {
+            eprintln!("metering clock is before Unix epoch: {e}");
+            std::time::Duration::ZERO
+        })
+        .as_millis() as i64
+}
+
+/// Request identity is stable across updates/replay; no tool.state/prefetch mirrors are billed.
+pub fn record_usage_in_tx(
+    tx: &Transaction<'_>,
+    run: &str,
+    key: &str,
+    purpose: &str,
+    provider: &str,
+    model: &str,
+    quota: &str,
+    usage: Option<&TokenUsage>,
+    at: i64,
+) -> Result<(), StoreError> {
+    let integer = |n: u64| n.min(i64::MAX as u64) as i64;
+    tx.execute(
+        "INSERT INTO usage(id,run_id,request_key,quota_bucket_id,source,input_uncached,cache_write_5m,cache_write_1h,cache_read,output_total,reasoning_output_subset,native_json,cost_policy_json,finalized_at_ms,purpose,provider_id,model_id,cache_write_total)
+         VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,'{}',?13,?14,?15,?16,?17)
+         ON CONFLICT(run_id,request_key) DO UPDATE SET source=excluded.source,input_uncached=excluded.input_uncached,cache_write_5m=excluded.cache_write_5m,cache_write_1h=excluded.cache_write_1h,cache_read=excluded.cache_read,output_total=excluded.output_total,reasoning_output_subset=excluded.reasoning_output_subset,native_json=excluded.native_json,finalized_at_ms=excluded.finalized_at_ms,model_id=excluded.model_id,cache_write_total=excluded.cache_write_total,quota_bucket_id=excluded.quota_bucket_id",
+        params![format!("usage:{run}:{key}"),run,key,usage.and_then(|u|u.quota_bucket_id.as_ref()).map(|q|q.as_str()).unwrap_or(quota),if usage.is_some(){"reported"}else{"unknown"},
+            usage.map(|u|integer(u.input_tokens)),usage.and_then(|u|u.cache_write_5m_tokens).map(integer),usage.and_then(|u|u.cache_write_1h_tokens).map(integer),
+            usage.map(|u|integer(u.cache_read_tokens)),usage.map(|u|integer(u.output_tokens)),usage.and_then(|u|u.reasoning_tokens).map(integer),
+            json!({"usage":usage,"provider":provider,"model":model,"purpose":purpose}).to_string(),at,purpose,provider,model,
+            usage.filter(|u|u.cache_write_known).map(|u|integer(u.cache_write_tokens))],
+    )?;
+    Ok(())
+}
+
+/// Project lifecycle events atomically with their durable event (also accepts legacy minimal payloads).
+pub fn project_event_in_tx(
+    tx: &Transaction<'_>,
+    sid: &str,
+    kind: &str,
+    run: Option<&str>,
+    p: &Value,
+    at: i64,
+) -> Result<(), StoreError> {
+    if kind == "run.started" {
+        let Some(rid) = run.or_else(|| p["run_id"].as_str()) else {
+            eprintln!(
+                "metering legacy run.started for {sid} has no run id; cannot attribute usage"
+            );
+            return Ok(());
+        };
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+            SELECT ?1,id,epoch_no,COALESCE(?3,active_tier),COALESCE(?4,backend_id),COALESCE(?5,model_id),COALESCE(?6,'off'),'running',?7,?8,?9 FROM session WHERE id=?2
+            ON CONFLICT(id) DO NOTHING",
+            params![rid,sid,p["tier"].as_str(),p["backend"].as_str(),p["model"].as_str(),p["thinking"].as_str(),p["budget_ref"].to_string(),p["authorization_ref"].to_string(),at])?;
+    } else if kind == "run.finished" {
+        if let Some(rid) = run.or_else(|| p["run_id"].as_str()) {
+            tx.execute(
+                "UPDATE run SET state=?2,ended_at_ms=?3 WHERE id=?1",
+                params![rid, p["status"].as_str().unwrap_or("uncertain"), at],
+            )?;
+            // A failed/cancelled turn before provider launch still has an explicit unknown row.
+            let identity: Option<(String, String)> = {
+                let mut q=tx.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1)")?;
+                let mut rows = q.query([rid])?;
+                rows.next()?
+                    .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))
+                    .transpose()?
+            };
+            if let Some((provider, model)) = identity {
+                record_usage_in_tx(
+                    tx,
+                    rid,
+                    "unstarted",
+                    "main",
+                    &provider,
+                    &model,
+                    "unknown",
+                    None,
+                    at,
+                )?;
+            }
+        }
+    } else if matches!(kind, "subagent.completed" | "subagent.failed") {
+        let call = p["call_id"]
+            .as_str()
+            .ok_or_else(|| StoreError::InvalidArgument("subagent missing call_id".into()))?;
+        let request_key = p["usage_request_key"].as_str().unwrap_or(call);
+        let rid = format!("{sid}:subagent:{request_key}");
+        let purpose = if p["trigger"] == "prefetch" {
+            "prefetch"
+        } else {
+            "subagent"
+        };
+        let provider = p["provider"].as_str().unwrap_or("unknown");
+        let model = p["actual_model"]
+            .as_str()
+            .or_else(|| p["model"].as_str())
+            .unwrap_or("unknown");
+        let usage = if p["usage"].is_null() {
+            None
+        } else {
+            Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?)
+        };
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms)
+            SELECT ?1,id,epoch_no,COALESCE(?3,'low'),?4,?5,'off',?6,'{}','{}',?7,?8 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",
+            params![rid,sid,p["tier"].as_str(),provider,model,if kind=="subagent.completed"{"succeeded"}else{"failed"},at.saturating_sub(p["duration_ms"].as_i64().unwrap_or(0)),at])?;
+        record_usage_in_tx(
+            tx,
+            &rid,
+            request_key,
+            purpose,
+            provider,
+            model,
+            "subagent",
+            usage.as_ref(),
+            at,
+        )?;
+    }
+    Ok(())
+}
+
+/// Owns the request snapshot even if the stream errors, is cancelled, or its future is dropped.
+/// An unknown row is inserted before launch; Drop finalizes the latest observed counters.
+pub struct RequestMeter {
+    store: Option<std::sync::Arc<Store>>,
+    request: PreparedRequest,
+    pub usage: Option<TokenUsage>,
+    pub actual_model: Option<String>,
+}
+impl RequestMeter {
+    pub fn new(
+        store: Option<std::sync::Arc<Store>>,
+        request: &PreparedRequest,
+        epoch: u64,
+    ) -> Self {
+        let meter = Self {
+            store,
+            request: request.clone(),
+            usage: None,
+            actual_model: None,
+        };
+        if let Some(store) = &meter.store {
+            let req = request.clone();
+            if let Err(e)=store.write_with(move |tx,_| {
+                let p=json!({"tier":req.tier,"backend":req.provider_id,"model":req.model_id,"thinking":req.thinking});
+                project_event_in_tx(tx,req.session_id.as_str(),"run.started",Some(req.run_id.as_str()),&p,now_ms())?;
+                tx.execute("UPDATE run SET epoch_no=?2 WHERE id=?1",params![req.run_id.as_str(),epoch as i64])?;
+                record_usage_in_tx(tx,req.run_id.as_str(),req.step_id.as_str(),"main",req.provider_id.as_str(),&req.model_id,req.quota_bucket_id.as_str(),None,now_ms())
+            }) {eprintln!("metering request start failed for {}: {e}",request.run_id.as_str());}
+        }
+        meter
+    }
+}
+impl Drop for RequestMeter {
+    fn drop(&mut self) {
+        if let Some(store) = &self.store {
+            let req = self.request.clone();
+            let usage = self.usage.clone();
+            let model = self
+                .actual_model
+                .clone()
+                .unwrap_or_else(|| req.model_id.clone());
+            if let Err(e) = store.write_with(move |tx, _| {
+                record_usage_in_tx(
+                    tx,
+                    req.run_id.as_str(),
+                    req.step_id.as_str(),
+                    "main",
+                    req.provider_id.as_str(),
+                    &model,
+                    req.quota_bucket_id.as_str(),
+                    usage.as_ref(),
+                    now_ms(),
+                )
+            }) {
+                eprintln!(
+                    "metering request finalize failed for {}: {e}",
+                    self.request.run_id.as_str()
+                );
+            }
+        }
+    }
+}

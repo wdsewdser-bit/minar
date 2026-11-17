@@ -360,6 +360,12 @@ anchor line 2
     assert!(completed[0]["duration_ms"].as_u64().is_some());
     assert!(completed[0]["summary"].as_str().unwrap_or("").contains("SUBAGENT_DIAGNOSIS: fix exit code"));
     assert!(completed[0]["usage"]["input_tokens"].as_u64().is_some());
+    f.service.store.read_with(|c| {
+        let (count,model,input)=c.query_row("SELECT count(*),model_id,sum(input_uncached) FROM usage WHERE purpose='subagent'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,String>(1)?,r.get::<_,u64>(2)?)))?;
+        assert_eq!(count,1); assert_eq!(model,"model-med");
+        assert_eq!(input,completed[0]["usage"]["input_tokens"].as_u64().unwrap());
+        Ok(())
+    }).unwrap();
     assert!(completed[0]["trigger_reason"].as_str().unwrap_or("").contains("BASH_NON_ZERO_EXIT"));
 
     let tool_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();

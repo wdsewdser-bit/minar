@@ -22,6 +22,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 4,
     sql: include_str!("../migrations/0004_claude_model_ids.sql"),
+}, Migration {
+    version: 5,
+    sql: include_str!("../migrations/0005_metering.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

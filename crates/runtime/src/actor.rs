@@ -2010,7 +2010,7 @@ where
 
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel));
+        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no()));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
@@ -2929,6 +2929,14 @@ where
             .map(|q| q.input_id.clone())
             .collect();
 
+        if let Some(store) = &self.store {
+            let sid = self.session_id.to_string();
+            let rid = turn.run_id.to_string();
+            let payload = serde_json::json!({"status": status});
+            if let Err(e) = store.write_with(move |tx, _| harness_store::metering::project_event_in_tx(tx, &sid, "run.finished", Some(&rid), &payload, now_unix_ms_actor())) {
+                eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+            }
+        }
         turn.events.push(PersistentEvent::RunFinished {
             run_id: turn.run_id.clone(),
             status,
@@ -3673,7 +3681,10 @@ async fn execute_backend_step<B: RuntimeBackend>(
     backend: Arc<B>,
     req: PreparedRequest,
     cancel: CancellationToken,
+    store: Option<Arc<Store>>,
+    epoch: u64,
 ) -> Result<StepModelOutput, ProviderError> {
+    let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
     if cancel.is_cancelled() {
         return Err(ProviderError::Cancelled);
     }
@@ -3701,7 +3712,10 @@ async fn execute_backend_step<B: RuntimeBackend>(
         match next_item {
             Some(Ok(ModelEvent::TextDelta { text: chunk })) => text.push_str(&chunk),
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
-            Some(Ok(ModelEvent::NativeItemCaptured { item })) => native_items.push(item),
+            Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
+                if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
+                native_items.push(item);
+            }
             Some(Ok(ModelEvent::Usage { usage })) => {
                 last_usage = Some(match last_usage.take() {
                     None => usage,
@@ -3726,6 +3740,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
                         quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
+                meter.usage = last_usage.clone();
             }
             Some(Ok(ModelEvent::ToolCall {
                 call_id,
