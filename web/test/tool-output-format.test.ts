@@ -12,3 +12,14 @@ test("普通 JSON 缩进显示，纯文本原样", () => {
   assert.equal(formatToolOutput('{"ok":true}'), '{\n  "ok": true\n}');
   assert.equal(formatToolOutput("hello"), "hello");
 });
+
+test("截断的读文件 JSON 优先恢复带行号正文，包括未闭合的字符串", () => {
+  const raw = JSON.stringify({content:"plain", numbered_content:'1: a\r\n2: "b"\n3: \\n literal'}).slice(0,-2);
+  assert.equal(formatToolOutput(raw), '1: a\n2: "b"\n3: \\n literal');
+  assert.equal(formatToolOutput('{"content":"one\\r\\ntwo","start_line":'), "one\ntwo");
+});
+
+test("无法提取正文字段时，截断 JSON 仍反转义换行与引号", () => {
+  const raw = '{"message":"one\\r\\n\\"two\\"\\n\\"content\\":\\"fake';
+  assert.equal(formatToolOutput(raw), '{"message":"one\n"two"\n"content":"fake');
+});
