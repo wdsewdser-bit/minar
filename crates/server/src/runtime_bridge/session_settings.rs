@@ -1,0 +1,947 @@
+//! Tier, feature, and per-session model settings and updates.
+
+use super::*;
+
+impl RuntimeService {
+    pub(super) fn seed_tiers_if_empty(&self) -> Result<()> {
+        let count: i64 = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT COUNT(*) FROM tier_binding WHERE scope='machine' AND owner_id='default'",
+                [],
+                |r| r.get(0),
+            )?)
+        })?;
+        let workbuddy_ready = self.registry.catalog_list()["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p["provider_id"] == "workbuddy"));
+        if workbuddy_ready {
+            self.store.write_with(|tx,_| {
+                let done:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_workbuddy_low_v18')",[],|r|r.get(0))?;
+                if !done {
+                    let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('provider',primary_provider_id,'model',primary_model_id)),'[]') FROM tier_binding WHERE tier='low'",[],|r|r.get(0))?;
+                    tx.execute("INSERT INTO meta VALUES ('w16d_workbuddy_low_v18',?1)",[backup])?;
+                    tx.execute("UPDATE tier_binding SET primary_provider_id='workbuddy',primary_model_id='deepseek-v4.1-flash',default_thinking='off',fallback_provider_id=NULL,fallback_model_id=NULL,fallback_thinking=NULL WHERE scope='machine' AND owner_id='default' AND tier='low' AND primary_provider_id='command' AND primary_model_id='deepseek/deepseek-v4.1-flash' AND default_thinking='off' AND fallback_provider_id IS NULL AND fallback_model_id IS NULL AND fallback_thinking IS NULL",[])?;
+                }
+                Ok(())
+            })?;
+        }
+        let catalog_ready = self.registry.catalog_list()["items"]
+            .as_array()
+            .is_some_and(|items| items.iter().any(|p| p["provider_id"] == "command"));
+        let migrated:bool=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='w16d_machine_tiers' AND value_json='17')",[],|r|r.get(0))?))?;
+        let migrate = catalog_ready && !migrated;
+        if count > 0 && !migrate {
+            return Ok(());
+        }
+        let bindings = self.default_bindings.lock().expect("tiers").clone();
+        let now = auth::now_ms();
+        self.store.write_with(move |tx, _| {
+            if migrate {
+                // 保存旧档位快照再迁移，避免 DB 缓存盖住已迁移的 config.json / Back up bindings before migration so DB cache cannot mask migrated config.
+                let backup:String=tx.query_row("SELECT COALESCE(json_group_array(json_object('scope',scope,'owner_id',owner_id,'tier',tier,'primary_provider_id',primary_provider_id,'primary_model_id',primary_model_id,'default_thinking',default_thinking,'fallback_provider_id',fallback_provider_id,'fallback_model_id',fallback_model_id,'fallback_thinking',fallback_thinking)), '[]') FROM tier_binding WHERE scope='machine' AND owner_id='default'",[],|r|r.get(0))?;
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers_backup',?1) ON CONFLICT(key) DO NOTHING",[backup])?;
+                // Preserve user bindings; fill only missing tiers below.
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('w16d_machine_tiers','17') ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[])?;
+            }
+            for binding in &bindings {
+                tx.execute(
+                    "INSERT OR IGNORE INTO tier_binding (
+                        scope, owner_id, tier, primary_provider_id, primary_model_id,
+                        default_thinking, fallback_provider_id, fallback_model_id,
+                        fallback_thinking, updated_at_ms
+                    ) VALUES ('machine', 'default', ?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                    (
+                        tier_to_str(binding.tier),
+                        binding.primary.provider_id.as_str(),
+                        &binding.primary.model_id,
+                        thinking_to_str(binding.primary.default_thinking),
+                        binding.fallback.as_ref().map(|f| f.provider_id.as_str()),
+                        binding.fallback.as_ref().map(|f| f.model_id.as_str()),
+                        binding
+                            .fallback
+                            .as_ref()
+                            .map(|f| thinking_to_str(f.default_thinking)),
+                        now,
+                    ),
+                )?;
+                if migrate {tx.execute("UPDATE tier_binding SET primary_provider_id=?1,primary_model_id=?2,default_thinking=?3,fallback_provider_id=?4,fallback_model_id=?5,fallback_thinking=?6 WHERE scope='project' AND tier=?7 AND (primary_provider_id='workbuddy' OR fallback_provider_id='workbuddy')",(binding.primary.provider_id.as_str(),&binding.primary.model_id,thinking_to_str(binding.primary.default_thinking),binding.fallback.as_ref().map(|f|f.provider_id.as_str()),binding.fallback.as_ref().map(|f|f.model_id.as_str()),binding.fallback.as_ref().map(|f|thinking_to_str(f.default_thinking)),tier_to_str(binding.tier)))?;}
+            }
+            Ok(())
+        })?;
+        Ok(())
+    }
+
+    pub(crate) fn load_tier_config(
+        &self,
+        session_id: &str,
+        baseline_tier: Tier,
+        workspace_id: Option<&str>,
+    ) -> Result<TierRouterConfig> {
+        let base_bindings = self.default_bindings.lock().expect("tiers").clone();
+        let ws = workspace_id.map(str::to_owned);
+        let rows: Vec<(
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        )> = self.store.read_with(move |c| {
+            let mut out = Vec::new();
+            let mut q = c.prepare(
+                "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+                        fallback_provider_id, fallback_model_id, fallback_thinking
+                 FROM tier_binding WHERE scope='machine' AND owner_id='default'",
+            )?;
+            let mut r = q.query([])?;
+            while let Some(row) = r.next()? {
+                out.push((
+                    row.get(0)?,
+                    row.get(1)?,
+                    row.get(2)?,
+                    row.get(3)?,
+                    row.get(4)?,
+                    row.get(5)?,
+                    row.get(6)?,
+                ));
+            }
+            if let Some(ws_id) = ws {
+                let mut qp = c.prepare(
+                    "SELECT tier, primary_provider_id, primary_model_id, default_thinking,
+                            fallback_provider_id, fallback_model_id, fallback_thinking
+                     FROM tier_binding WHERE scope='project' AND owner_id=?1",
+                )?;
+                let mut rp = qp.query([ws_id])?;
+                while let Some(row) = rp.next()? {
+                    out.push((
+                        row.get(0)?,
+                        row.get(1)?,
+                        row.get(2)?,
+                        row.get(3)?,
+                        row.get(4)?,
+                        row.get(5)?,
+                        row.get(6)?,
+                    ));
+                }
+            }
+            Ok(out)
+        })?;
+
+        let mut map: BTreeMap<Tier, TierBindingInfo> =
+            base_bindings.into_iter().map(|b| (b.tier, b)).collect();
+        for (tier_s, p_prov, p_mod, p_th, f_prov, f_mod, f_th) in rows {
+            let primary = TierBindingTarget {
+                provider_id: ProviderId::new(p_prov),
+                model_id: p_mod,
+                default_thinking: parse_thinking(&p_th)?,
+            };
+            let fallback = match (f_prov, f_mod, f_th) {
+                (Some(fp), Some(fm), Some(ft)) => Some(TierBindingTarget {
+                    provider_id: ProviderId::new(fp),
+                    model_id: fm,
+                    default_thinking: parse_thinking(&ft)?,
+                }),
+                _ => None,
+            };
+            let tier = parse_tier(&tier_s)?;
+            map.insert(
+                tier,
+                TierBindingInfo {
+                    tier,
+                    primary,
+                    fallback,
+                },
+            );
+        }
+        Ok(TierRouterConfig {
+            session_id: SessionId::new(session_id),
+            baseline_tier,
+            tier_bindings: map.into_values().collect(),
+            enabled_pool: self.registry.available_models(),
+        })
+    }
+
+    pub(super) fn load_features(&self, scope: &str, owner_id: &str) -> Result<HarnessFeatures> {
+        if scope == "session" {
+            let s: Option<String> = self.store.read_with(|c| {
+                let mut q = c.prepare("SELECT features_json FROM session WHERE id=?1")?;
+                let mut r = q.query([owner_id])?;
+                Ok(if let Some(row) = r.next()? {
+                    Some(row.get(0)?)
+                } else {
+                    None
+                })
+            })?;
+            let json_str = s.ok_or_else(Error::not_found)?;
+            return Ok(serde_json::from_str(&json_str)?);
+        }
+        let s: Option<String> = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT json_extract(body_json, '$.features') FROM config_entry WHERE scope=?1 AND owner_id=?2",
+            )?;
+            let mut r = q.query((scope, owner_id))?;
+            Ok(if let Some(row) = r.next()? {
+                row.get(0)?
+            } else {
+                None
+            })
+        })?;
+        match s {
+            Some(j) => Ok(serde_json::from_str(&j)?),
+            None => Ok(HarnessFeatures::ultra_saver()),
+        }
+    }
+
+    pub(super) fn session_selector(
+        &self,
+        session_id: &str,
+        tier: Tier,
+        patch: Option<&Value>,
+    ) -> Result<harness_types::ModelSelector> {
+        let settings: String = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT settings_json FROM session WHERE id=?1",
+                [session_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        let mut settings: Value = serde_json::from_str(&settings)?;
+        if let Some(patch) = patch {
+            for key in ["explicit_model", "thinking"] {
+                if let Some(value) = patch.get(key) {
+                    settings[key] = value.clone();
+                }
+            }
+        }
+        parse_session_selector(&settings, tier)
+    }
+
+    pub fn tier_list(&self) -> Result<Value> {
+        let cfg = self.load_tier_config("_list", Tier::Med, None)?;
+        let mut tiers = serde_json::to_value(cfg.tier_bindings)?;
+        for tier in tiers.as_array_mut().into_iter().flatten() {
+            for key in ["primary", "fallback"] {
+                if let Some(id) = tier[key]["provider_id"].as_str().map(str::to_owned) {
+                    tier[key]["selection_status"] = json!(self.registry.selection_status(&id));
+                }
+            }
+        }
+        Ok(json!({"tiers":tiers,"available_models":cfg.enabled_pool}))
+    }
+
+    pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {
+        let _guard = self.update_gate.lock().await;
+        let cmd = parse_idempotent_command(device, "tier.set", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
+        let scope = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| *s == "machine" || *s == "project")
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let owner_id = if scope == "machine" {
+            "default".to_owned()
+        } else {
+            params
+                .get("id")
+                .or_else(|| params.get("owner_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(Error::invalid)?
+                .to_owned()
+        };
+        let tier_s = params
+            .get("tier")
+            .and_then(Value::as_str)
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let _tier = parse_tier(&tier_s)?;
+        let primary: TierBindingTarget =
+            serde_json::from_value(params.get("primary").cloned().ok_or_else(Error::invalid)?)?;
+        let fallback: Option<TierBindingTarget> = params
+            .get("fallback")
+            .filter(|v| !v.is_null())
+            .cloned()
+            .map(serde_json::from_value)
+            .transpose()?;
+
+        for target in std::iter::once(&primary).chain(fallback.iter()) {
+            if self.registry.provider_deleted(target.provider_id.as_str()) {
+                return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
+            }
+            if !self
+                .registry
+                .model_enabled(target.provider_id.as_str(), &target.model_id)
+            {
+                return Err(Error::rpc(-32017, "MODEL_DISABLED"));
+            }
+        }
+        let now = auth::now_ms();
+        let p_prov = primary.provider_id.as_str().to_owned();
+        let p_mod = primary.model_id.clone();
+        let p_th = thinking_to_str(primary.default_thinking).to_owned();
+        let f_prov = fallback.as_ref().map(|f| f.provider_id.as_str().to_owned());
+        let f_mod = fallback.as_ref().map(|f| f.model_id.clone());
+        let f_th = fallback
+            .as_ref()
+            .map(|f| thinking_to_str(f.default_thinking).to_owned());
+
+        let acceptance = json!({ "revision": now.to_string() });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+        let sc = scope.clone();
+        let oid = owner_id.clone();
+        let tier_col = tier_s.clone();
+
+        let out = self.store.write_with(move |tx, _| {
+            if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                return Ok(prev);
+            }
+            tx.execute(
+                "INSERT INTO tier_binding (
+                    scope, owner_id, tier, primary_provider_id, primary_model_id,
+                    default_thinking, fallback_provider_id, fallback_model_id,
+                    fallback_thinking, updated_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                 ON CONFLICT(scope, owner_id, tier) DO UPDATE SET
+                    primary_provider_id = excluded.primary_provider_id,
+                    primary_model_id = excluded.primary_model_id,
+                    default_thinking = excluded.default_thinking,
+                    fallback_provider_id = excluded.fallback_provider_id,
+                    fallback_model_id = excluded.fallback_model_id,
+                    fallback_thinking = excluded.fallback_thinking,
+                    updated_at_ms = excluded.updated_at_ms",
+                (
+                    &sc, &oid, &tier_col, &p_prov, &p_mod, &p_th, &f_prov, &f_mod, &f_th, now,
+                ),
+            )?;
+            let gseq: u64 = tx.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [],
+                |r| r.get(0),
+            )?;
+            insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+            Ok(acceptance)
+        })?;
+
+        // 按作用域与继承关系刷新受影响存活 Actor 的完整四档绑定表
+        // Refresh full 4-tier bindings for affected active SessionActors respecting scope inheritance.
+        let targets: Vec<(String, String, SessionActorHandle)> = {
+            let map = self.sessions.lock().expect("sessions");
+            map.iter()
+                .filter(|(_, st)| scope == "machine" || st.workspace_id == owner_id)
+                .map(|(sid, st)| (sid.clone(), st.workspace_id.clone(), st.handle.clone()))
+                .collect()
+        };
+        for (sid, ws_id, handle) in targets {
+            if let Ok(snap) = handle.snapshot().await {
+                if let Ok(cfg) = self.load_tier_config(&sid, snap.baseline.tier, Some(&ws_id)) {
+                    // 刷新绑定后按会话持久选择（explicit_model/thinking）重新解析，避免被档位默认值覆盖。
+                    // Re-apply the session's persisted selector after refreshing bindings so explicit
+                    // model/thinking survive an unrelated tier rebinding.
+                    let applied = match handle
+                        .refresh_tier_bindings(cfg.tier_bindings, cfg.enabled_pool)
+                        .await
+                    {
+                        Ok(()) => match self.session_selector(&sid, snap.baseline.tier, None) {
+                            Ok(selector) => handle
+                                .update_baseline(selector)
+                                .await
+                                .map_err(|e| e.to_string()),
+                            Err(e) => Err(e.to_string()),
+                        },
+                        Err(e) => Err(e.to_string()),
+                    };
+                    if let Err(e) = applied {
+                        record_runtime_error(&self.dispatcher, &sid, None, "tier.set.apply", &e);
+                        self.sessions.lock().expect("sessions").remove(&sid);
+                    }
+                }
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub fn features_get(&self, params: Value) -> Result<Value> {
+        let scope = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "machine" | "project" | "session"))
+            .unwrap_or("machine");
+        let owner_id = if scope == "machine" {
+            "default"
+        } else {
+            params
+                .get("id")
+                .and_then(Value::as_str)
+                .ok_or_else(Error::invalid)?
+        };
+        let features = self.load_features(scope, owner_id)?;
+        let active_preset = features.matching_preset();
+        Ok(json!({
+            "features": features,
+            "active_preset": active_preset,
+        }))
+    }
+
+    pub async fn features_set(&self, device: &Device, params: Value) -> Result<Value> {
+        let scope = params
+            .get("scope")
+            .and_then(Value::as_str)
+            .filter(|s| matches!(*s, "machine" | "project" | "session"))
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        if scope == "session" {
+            device.require(harness_types::DeviceScope::Send)?;
+        } else {
+            device.require(harness_types::DeviceScope::Manage)?;
+        }
+        let cmd = parse_idempotent_command(device, "features.set", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
+        let owner_id = if scope == "machine" {
+            "default".to_owned()
+        } else {
+            params
+                .get("id")
+                .or_else(|| params.get("owner_id"))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(Error::invalid)?
+                .to_owned()
+        };
+
+        let mut features = self.load_features(&scope, &owner_id)?;
+        let initial_browser = features.enable_browser;
+        if let Some(preset_val) = params.get("preset").filter(|v| !v.is_null()) {
+            let preset: FeaturePreset = serde_json::from_value(preset_val.clone())?;
+            features = HarnessFeatures::from_preset(preset);
+        }
+        if let Some(patch_val) = params.get("patch").filter(|v| !v.is_null()) {
+            let patch: HarnessFeaturesPatch = serde_json::from_value(patch_val.clone())?;
+            features.apply_patch(&patch);
+        }
+
+        let now = auth::now_ms();
+        let acceptance = json!({
+            "revision": now.to_string(),
+            "next_epoch_required": false,
+        });
+        let acceptance_str = serde_json::to_string(&acceptance)?;
+        let cmd_clone = cmd.clone();
+
+        if scope == "session" {
+            browser::validate_feature_change(initial_browser, &features)?;
+        }
+        let out = if scope == "session" {
+            let sid = owner_id.clone();
+            let f_str = serde_json::to_string(&features)?;
+            let f_val = serde_json::to_value(&features)?;
+            let evt_id = format!("evt_{}", auth::random_secret()?);
+            let payload_str = serde_json::to_string(&json!({
+                "session_id": sid,
+                "patch": { "features": f_val },
+                "revision_reason": "features.set",
+            }))?;
+            self.dispatcher.commit(move |store| {
+                store
+                    .write_with(move |tx, _| {
+                        if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                            return Ok(prev);
+                        }
+                        let current_seq: i64 = tx.query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )?;
+                        let next_seq = current_seq + 1;
+                        tx.execute(
+                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                            (next_seq, &sid),
+                        )?;
+                        tx.execute(
+                            "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (&f_str, now, &sid),
+                        )?;
+                        tx.execute(
+                            "INSERT INTO event (
+                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                             ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                            (&evt_id, &sid, next_seq, now, &payload_str),
+                        )?;
+                        let gseq = tx.last_insert_rowid() as u64;
+                        insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                        Ok(acceptance)
+                    })
+                    .map_err(Error::from)
+            })?
+        } else {
+            let sc = scope.clone();
+            let oid = owner_id.clone();
+            let f_val = serde_json::to_value(&features)?;
+            self.store.write_with(move |tx, _| {
+                if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                    return Ok(prev);
+                }
+                let existing: Option<String> = tx
+                    .query_row(
+                        "SELECT body_json FROM config_entry WHERE scope=?1 AND owner_id=?2",
+                        (&sc, &oid),
+                        |r| r.get(0),
+                    )
+                    .ok();
+                let mut body: Value = existing
+                    .and_then(|s| serde_json::from_str(&s).ok())
+                    .unwrap_or_else(|| json!({}));
+                if let Some(obj) = body.as_object_mut() {
+                    obj.insert("features".to_owned(), f_val);
+                }
+                let body_str = serde_json::to_string(&body)?;
+                tx.execute(
+                    "INSERT INTO config_entry (scope, owner_id, revision, body_json)
+                     VALUES (?1, ?2, 1, ?3)
+                     ON CONFLICT(scope, owner_id) DO UPDATE SET
+                        revision = config_entry.revision + 1,
+                        body_json = excluded.body_json",
+                    (&sc, &oid, &body_str),
+                )?;
+                let gseq: u64 = tx.query_row(
+                    "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                    [],
+                    |r| r.get(0),
+                )?;
+                insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                Ok(acceptance)
+            })?
+        };
+
+        if scope == "session" {
+            let actor_opt = {
+                let map = self.sessions.lock().expect("sessions");
+                map.get(&owner_id).map(|st| {
+                    *st.features.lock().expect("features") = features.clone();
+                    st.handle.clone()
+                })
+            };
+            if let Some(h) = actor_opt {
+                let _ = h.update_features(features).await;
+            }
+        }
+
+        Ok(out)
+    }
+
+    pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
+        let _update_guard = self.update_gate.lock().await;
+        let cmd = parse_idempotent_command(device, "session.update", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let expected_seq = params
+            .get("expected_seq")
+            .and_then(Value::as_str)
+            .map(decimal)
+            .transpose()?
+            .ok_or_else(Error::invalid)?;
+        let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
+        let mut selection = patch
+            .get("auto_tier_selection")
+            .cloned()
+            .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
+            .transpose()?
+            .or_else(|| auto_selection::load(&self.store, &session_id))
+            .ok_or_else(Error::invalid)?;
+        // Concrete selector changes explicitly lock that dimension and remember its fallback baseline.
+        if let Some(t) = patch.get("baseline_tier").and_then(Value::as_str) {
+            selection.tier_auto = false;
+            selection.effort_auto = false;
+            selection.baseline_tier = parse_tier(t)?;
+        }
+        if let Some(e) = patch.get("thinking").and_then(Value::as_str) {
+            selection.effort_auto = false;
+            selection.tier_auto = false;
+            selection.baseline_effort = parse_thinking(e)?;
+        }
+        if patch.get("explicit_model").is_some_and(|v| !v.is_null()) {
+            selection.tier_auto = false;
+        }
+        patch["auto_tier_selection"] = serde_json::to_value(&selection)?;
+        let selection_json = serde_json::to_string(&selection)?;
+        let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
+
+        // 检查未装配字段：凡不支持的字段直接返回 -32007，不伪造 session.changed
+        // Reject unimplemented patch keys with -32007 instead of emitting a fake session.changed event.
+        for key in patch_obj.keys() {
+            if !matches!(
+                key.as_str(),
+                "title"
+                    | "baseline_tier"
+                    | "explicit_model"
+                    | "thinking"
+                    | "features_patch"
+                    | "policy_id"
+                    | "archived"
+                    | "auto_tier_selection"
+            ) {
+                return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
+            }
+        }
+
+        let handle = self.ensure_session(&session_id)?;
+        let now = auth::now_ms();
+
+        let title_upd = patch_obj
+            .get("title")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let tier_upd = patch_obj
+            .get("baseline_tier")
+            .and_then(Value::as_str)
+            .map(|s| parse_tier(s).map(|t| (s.to_owned(), t)))
+            .transpose()?;
+        let explicit_model = patch_obj
+            .get("explicit_model")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let thinking_upd = patch_obj
+            .get("thinking")
+            .and_then(Value::as_str)
+            .map(parse_thinking)
+            .transpose()?;
+        let features_upd = if let Some(fp) = patch_obj.get("features_patch") {
+            let mut f = self.load_features("session", &session_id)?;
+            let parsed: HarnessFeaturesPatch = serde_json::from_value(fp.clone())?;
+            let initial_browser = f.enable_browser;
+            f.apply_patch(&parsed);
+            browser::validate_feature_change(initial_browser, &f)?;
+            Some(f)
+        } else {
+            None
+        };
+        let policy_upd = patch_obj
+            .get("policy_id")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let baseline: String = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT baseline_tier FROM session WHERE id=?1",
+                [&session_id],
+                |r| r.get(0),
+            )?)
+        })?;
+        let tier = tier_upd
+            .as_ref()
+            .map(|(_, t)| *t)
+            .unwrap_or(parse_tier(&baseline)?);
+        let selector = self.session_selector(&session_id, tier, Some(&patch))?;
+        let workspace_id = self.sessions.lock().expect("sessions")[&session_id]
+            .workspace_id
+            .clone();
+        let mut validation_router =
+            TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
+                .map_err(|_| Error::invalid())?;
+        validation_router
+            .update_baseline(selector.clone())
+            .map_err(|_| Error::invalid())?;
+        let settings_str = serde_json::to_string(&selector)?;
+        let selected = validation_router.baseline().clone();
+        if self
+            .registry
+            .provider_deleted(selected.provider_id.as_str())
+        {
+            return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
+        }
+        let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
+        if archived_upd == Some(true) {
+            if self
+                .pending_submissions
+                .lock()
+                .expect("pending")
+                .get(&session_id)
+                .copied()
+                .unwrap_or(0)
+                > 0
+            {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+            let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
+            if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+        }
+
+        // 先在单写事务内做 expected_seq CAS 校验 + 落盘更新 + session.changed + command_dedupe
+        // Check expected_seq CAS, apply DB updates, insert session.changed, and record dedupe atomically.
+        let sid = session_id.clone();
+        let evt_id = format!("evt_{}", auth::random_secret()?);
+        let payload_str = serde_json::to_string(&json!({
+            "session_id": sid,
+            "patch": patch,
+            "revision_reason": "session.update",
+        }))?;
+        let f_str_opt = features_upd
+            .as_ref()
+            .map(|f| serde_json::to_string(f))
+            .transpose()?;
+        let t_upd_str = tier_upd.as_ref().map(|(s, _)| s.clone());
+        let title_clone = title_upd.clone();
+        let policy_clone = policy_upd.clone();
+        let cmd_clone = cmd.clone();
+
+        let out = self.dispatcher.commit(move |store| {
+            store
+                .write_with(move |tx, _| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok(prev);
+                    }
+                    let actual_seq: Option<i64> = tx
+                        .query_row(
+                            "SELECT last_seq FROM stream WHERE id = ?1",
+                            [&sid],
+                            |r| r.get(0),
+                        )
+                        .ok();
+                    let Some(actual_seq_i64) = actual_seq else {
+                        return Err(harness_store::StoreError::NotFound {
+                            entity: "session",
+                            id: sid,
+                        });
+                    };
+                    let actual_seq = actual_seq_i64 as u64;
+                    if actual_seq != expected_seq {
+                        return Err(harness_store::StoreError::RevisionConflict {
+                            stream_id: sid,
+                            expected_seq,
+                            actual_seq,
+                        });
+                    }
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                    tx.execute("UPDATE session SET settings_json=?1, model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                        (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
+                    if let Some(t) = &title_clone {
+                        tx.execute(
+                            "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
+                            (t, now, &sid),
+                        )?;
+                    }
+                    if let Some(bt) = &t_upd_str {
+                        tx.execute(
+                            "UPDATE session SET baseline_tier=?1, active_tier=CASE WHEN state='idle' THEN ?1 ELSE active_tier END, updated_at_ms=?2 WHERE id=?3",
+                            (bt, now, &sid),
+                        )?;
+                    }
+                    if let Some(fs) = &f_str_opt {
+                        tx.execute(
+                            "UPDATE session SET features_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (fs, now, &sid),
+                        )?;
+                    }
+                    if let Some(pid) = &policy_clone {
+                        let pjson = serde_json::to_string(&json!({"policy_id": pid}))?;
+                        tx.execute(
+                            "UPDATE session SET policy_json=?1, updated_at_ms=?2 WHERE id=?3",
+                            (&pjson, now, &sid),
+                        )?;
+                    }
+                    if let Some(arch) = archived_upd {
+                        if arch {
+                            let has_active_run: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM run WHERE session_id = ?1 AND state IN ('starting','running','gated','stopping'))",
+                                [&sid],
+                                |r| r.get(0),
+                            )?;
+                            if has_active_run {
+                                return Err(harness_store::StoreError::SessionBusy { session_id: sid });
+                            }
+                        }
+                        let st = if arch { "archived" } else { "idle" };
+                        tx.execute(
+                            "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
+                            (st, now, &sid),
+                        )?;
+                    }
+                    let next_seq = actual_seq + 1;
+                    tx.execute(
+                        "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                        (next_seq as i64, &sid),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event (
+                            event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                         ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                        (&evt_id, &sid, next_seq as i64, now, &payload_str),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    let acceptance = json!({
+                        "seq": next_seq.to_string(),
+                        "effective_at": "next_turn",
+                        "next_epoch_required": false,
+                    });
+                    let acceptance_str = serde_json::to_string(&acceptance)?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    Ok(acceptance)
+                })
+                .map_err(Error::from)
+        })?;
+
+        // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
+        if tier_upd.is_some()
+            || explicit_model.is_some()
+            || thinking_upd.is_some()
+            || patch_obj.contains_key("explicit_model")
+            || patch_obj.contains_key("thinking")
+        {
+            if let Err(e) = handle.update_baseline(selector).await {
+                record_runtime_error(
+                    &self.dispatcher,
+                    &session_id,
+                    None,
+                    "session.update.apply",
+                    &e.to_string(),
+                );
+                self.sessions.lock().expect("sessions").remove(&session_id);
+                return Err(Error::internal());
+            }
+        }
+        if let Some(f) = features_upd {
+            {
+                let map = self.sessions.lock().expect("sessions");
+                if let Some(st) = map.get(&session_id) {
+                    *st.features.lock().expect("features") = f.clone();
+                }
+            }
+            if let Err(e) = handle.update_features(f).await {
+                record_runtime_error(
+                    &self.dispatcher,
+                    &session_id,
+                    None,
+                    "session.update.features",
+                    &e.to_string(),
+                );
+                self.sessions.lock().expect("sessions").remove(&session_id);
+                return Err(Error::internal());
+            }
+        }
+        if let Some(pid) = policy_upd {
+            let map = self.sessions.lock().expect("sessions");
+            if let Some(st) = map.get(&session_id) {
+                *st.policy_id.lock().expect("policy") = pid;
+            }
+        }
+        if archived_upd == Some(true) {
+            self.registry.agy_mcp().unregister_session(&session_id);
+            if let Some(agy) = self.registry.agy_bridge() {
+                agy.close_session(&session_id);
+            }
+            if let Some(claude) = self.registry.claude_bridge() {
+                claude.close_session(&session_id);
+            }
+        } else if archived_upd == Some(false) {
+            // 取消归档：MCP 凭证在归档时被注销，而 Actor 仍在 sessions 中，
+            // 若不重新注册，下一回合会在 session_env 处报 "MCP session not registered"。
+            // Un-archiving must re-register the MCP credentials (or rebuild the runtime state),
+            // otherwise the next turn cannot even start AGY.
+            let live = {
+                let sessions = self.sessions.lock().expect("sessions");
+                sessions
+                    .get(&session_id)
+                    .map(|st| (st.workspace_root.clone(), Arc::clone(&st.tool_runner)))
+            };
+            match live {
+                Some((workspace_root, tool_runner)) => {
+                    self.registry.agy_mcp().register_session(
+                        &session_id,
+                        workspace_root,
+                        tool_runner,
+                    );
+                    self.registry.agy_mcp().set_browser_enabled(
+                        &session_id,
+                        self.load_features("session", &session_id)?.enable_browser,
+                    );
+                }
+                None => {
+                    // 运行态已被销毁：走完整初始化（会重新注册 MCP）。
+                    let _ = self.ensure_session(&session_id)?;
+                }
+            }
+        }
+
+        Ok(out)
+    }
+}
+
+pub(super) fn parse_session_selector(
+    value: &Value,
+    tier: Tier,
+) -> Result<harness_types::ModelSelector> {
+    let explicit_model = match value.get("explicit_model") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
+        _ => return Err(Error::invalid()),
+    };
+    let thinking = match value.get("thinking") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(parse_thinking(s)?),
+        _ => return Err(Error::invalid()),
+    };
+    Ok(harness_types::ModelSelector {
+        tier: Some(tier),
+        explicit_model,
+        thinking,
+        duration: harness_types::OverrideDuration::Pinned,
+    })
+}
+
+pub(super) fn parse_tier(s: &str) -> Result<Tier> {
+    match s {
+        "low" => Ok(Tier::Low),
+        "med" => Ok(Tier::Med),
+        "high" => Ok(Tier::High),
+        "xhigh" => Ok(Tier::XHigh),
+        _ => Err(Error::invalid()),
+    }
+}
+
+pub(super) fn tier_to_str(t: Tier) -> &'static str {
+    match t {
+        Tier::Low => "low",
+        Tier::Med => "med",
+        Tier::High => "high",
+        Tier::XHigh => "xhigh",
+    }
+}
+
+pub(super) fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
+    match s {
+        "off" => Ok(ThinkingLevel::Off),
+        "low" => Ok(ThinkingLevel::Low),
+        "medium" => Ok(ThinkingLevel::Medium),
+        "high" => Ok(ThinkingLevel::High),
+        "xhigh" => Ok(ThinkingLevel::XHigh),
+        _ => Err(Error::invalid()),
+    }
+}
+
+pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
+    match t {
+        ThinkingLevel::Off => "off",
+        ThinkingLevel::Low => "low",
+        ThinkingLevel::Medium => "medium",
+        ThinkingLevel::High => "high",
+        ThinkingLevel::XHigh => "xhigh",
+    }
+}
