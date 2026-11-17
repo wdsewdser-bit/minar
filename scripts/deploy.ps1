@@ -177,6 +177,47 @@ function StopOwned($Owner) {
         Start-Sleep -Milliseconds 200
     }
 }
+function GetUserPath() { return [Environment]::GetEnvironmentVariable('Path','User') }
+function SetUserPath([string]$Value) {
+    [Environment]::SetEnvironmentVariable('Path',$Value,'User')
+    # Notify Explorer/new terminals without touching the machine PATH.
+    if (-not ('HarnessEnvironmentBroadcast' -as [type])) {
+        Add-Type -TypeDefinition 'using System;using System.Runtime.InteropServices;public static class HarnessEnvironmentBroadcast{[DllImport("user32.dll",CharSet=CharSet.Unicode,SetLastError=true)]public static extern IntPtr SendMessageTimeout(IntPtr h,uint m,UIntPtr w,string l,uint f,uint t,out UIntPtr r);}'
+    }
+    $result=[UIntPtr]::Zero
+    [void][HarnessEnvironmentBroadcast]::SendMessageTimeout([IntPtr]0xffff,0x1a,[UIntPtr]::Zero,'Environment',2,1000,[ref]$result)
+}
+function InstallCli($Desc, [string]$Bin = (Join-Path $env:USERPROFILE '.harness/bin')) {
+    $destination=Join-Path $Bin 'harness.exe'
+    if ($DryRun) { Log "DRY RUN CLI: copy $($Desc.exe) -> $destination; rename occupied executable first; append bin to USER Path only if absent (deploy and rollback)"; return }
+    New-Item -ItemType Directory -Path $Bin -Force | Out-Null
+    $staged=Join-Path $Bin ("harness.$RunId.$([Guid]::NewGuid().ToString('N')).tmp")
+    Copy-Item -LiteralPath $Desc.exe -Destination $staged
+    $old=$null
+    try {
+        if (Test-Path -LiteralPath $destination) {
+            # Windows permits renaming an in-use executable while refusing to overwrite it.
+            $old="$destination.$RunId.$([Guid]::NewGuid().ToString('N')).previous"
+            Move-Item -LiteralPath $destination -Destination $old
+        }
+        Move-Item -LiteralPath $staged -Destination $destination
+    } catch {
+        if ($old -and !(Test-Path -LiteralPath $destination)) { Move-Item -LiteralPath $old -Destination $destination }
+        throw
+    }
+    $userPath=GetUserPath
+    $normalized=[IO.Path]::GetFullPath($Bin).TrimEnd('\','/')
+    $present=$false
+    foreach ($part in ($userPath -split ';')) {
+        $part=$part.Trim().Trim('"')
+        if ($part) { try { if ([IO.Path]::GetFullPath([Environment]::ExpandEnvironmentVariables($part)).TrimEnd('\','/') -ieq $normalized) { $present=$true } } catch {} }
+    }
+    if (!$present) {
+        $updated=if ([string]::IsNullOrEmpty($userPath)) {$Bin} else {$userPath.TrimEnd(';')+';'+$Bin}
+        SetUserPath $updated
+    }
+    Log "CLI installed: $destination (User PATH; open a new terminal to use harness)"
+}
 function StartRelease($Desc) {
     if (@(Listeners).Count -gt 0) { throw "Port $Port became occupied; refusing to start" }
     CheckBridge $Desc.working_dir
@@ -238,6 +279,8 @@ try {
         Log "Plan: build/reuse release -> bridge check -> pre-stop backup -> verify/stop port owner -> static backup -> start hidden (--no-open) -> HTTP/log/bridge smoke -> commit state"
         Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; delete nothing."
         if ($Rollback) { Log "Rollback target=$($Target.release)" }
+        $plannedExe=if ($Rollback) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
+        InstallCli ([pscustomobject]@{exe=$plannedExe})
         exit 0
     }
     New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
@@ -278,6 +321,7 @@ try {
     Log "Quiescent data/config/auth backup complete: $Backup/stopped"
     $NewProcess = StartRelease $Target
     Smoke $NewProcess $Target
+    InstallCli $Target
     JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
     try { Retention } catch { Log "Retention listing failed (service is healthy): $_" }
@@ -294,6 +338,7 @@ try {
                 Log "Automatic rollback: $($Previous.release); reason: $reason"
                 $restored = StartRelease $Previous
                 Smoke $restored $Previous
+                InstallCli $Previous
                 # Preserve the old previous slot; failed target never becomes a valid rollback target.
                 $oldPrevious = $null
                 if ($state) { $oldPrevious = $state.previous }

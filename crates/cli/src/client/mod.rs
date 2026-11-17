@@ -3,6 +3,7 @@ mod auth;
 mod bootstrap;
 mod chat;
 mod rpc;
+pub mod tui;
 use chat::chat;
 use rpc::Rpc;
 use serde_json::{json, Value};
@@ -15,7 +16,7 @@ use std::{
 use tokio::sync::mpsc;
 type Result<T> = std::result::Result<T, Error>;
 #[derive(Debug)]
-struct Error {
+pub struct Error {
     code: i32,
     message: String,
 }
@@ -50,6 +51,7 @@ impl From<std::io::Error> for Error {
     }
 }
 const USAGE: &str = "Harness CLI
+  harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
   harness serve [server options]
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
   harness run \"prompt\" [--session ID] [--json] [--url URL]
@@ -74,8 +76,8 @@ struct Options {
 }
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
-        let command = command.ok_or_else(|| Error::usage(USAGE))?;
-        if !matches!(command.as_str(), "chat" | "run" | "sessions") {
+        let command = command.unwrap_or_else(|| "tui".into());
+        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions") {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
@@ -102,7 +104,9 @@ impl Options {
                     return Err(Error::usage("Duplicate option"));
                 }
                 match arg.as_str() {
-                    "--new" if options.command == "chat" => options.new = true,
+                    "--new" if matches!(options.command.as_str(), "chat" | "tui") => {
+                        options.new = true
+                    }
                     "--json" if options.command == "run" => options.json = true,
                     "--no-autostart" => options.no_autostart = true,
                     "--url" | "--session" | "--cwd" => {
@@ -115,7 +119,7 @@ impl Options {
                             "--session" if options.command != "sessions" => {
                                 options.session = Some(value)
                             }
-                            "--cwd" if options.command == "chat" => {
+                            "--cwd" if matches!(options.command.as_str(), "chat" | "tui") => {
                                 options.cwd = Some(value.into())
                             }
                             _ => return Err(Error::usage("Option not supported for this command")),
@@ -143,6 +147,7 @@ impl Options {
 struct Input {
     lines: mpsc::Receiver<String>,
     eof: bool,
+    auth_reader: Option<mpsc::Sender<String>>,
 }
 impl Input {
     fn start() -> Self {
@@ -155,9 +160,33 @@ impl Input {
                 }
             }
         });
-        Self { lines, eof: false }
+        Self {
+            lines,
+            eof: false,
+            auth_reader: None,
+        }
+    }
+    fn auth_only() -> Self {
+        let (sender, lines) = mpsc::channel(1);
+        Self {
+            lines,
+            eof: false,
+            auth_reader: Some(sender),
+        }
     }
     async fn recv(&mut self) -> Option<String> {
+        if let Some(sender) = self.auth_reader.take() {
+            std::thread::spawn(move || {
+                let mut line = String::new();
+                if std::io::stdin()
+                    .read_line(&mut line)
+                    .ok()
+                    .is_some_and(|n| n > 0)
+                {
+                    let _ = sender.blocking_send(line);
+                }
+            });
+        }
         let line = self.lines.recv().await;
         self.eof |= line.is_none();
         line
@@ -180,7 +209,11 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     }
     let result = async {
         let options = Options::parse(command, args)?;
-        let mut input = Input::start();
+        let mut input = if options.command == "tui" {
+            Input::auth_only()
+        } else {
+            Input::start()
+        };
         bootstrap::ensure_server(&options.url, options.no_autostart).await?;
         let token = auth::credential(&options.url, &mut input, false).await?;
         let mut rpc = match Rpc::connect(&options.url, &token).await {
@@ -198,6 +231,9 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
             }
             Err(error) => return Err(error),
         };
+        if options.command == "tui" {
+            return tui::terminal(rpc, options.session, options.new, options.cwd).await;
+        }
         execute(options, &mut rpc, &mut input).await
     }
     .await;
@@ -446,6 +482,8 @@ mod tests {
     }
     #[test]
     fn arguments() {
+        assert_eq!(Options::parse(None, vec![]).unwrap().command, "tui");
+        assert_eq!(parse("tui", &["--new"]).unwrap().command, "tui");
         assert!(parse("run", &["hello", "--json"]).unwrap().json);
         for (cmd, args) in [
             ("run", vec![]),

@@ -28,6 +28,8 @@ test('DryRun plans deployment without creating even its home/release directories
   const r = run('dry', ['-DryRun']);
   assert.equal(r.p.status, 0, r.output);
   assert.match(r.output, /DRY RUN/);
+  assert.match(r.output, /DRY RUN CLI:.*harness.exe/);
+  assert.match(r.output, /USER Path only/);
   assert.equal(existsSync(r.home), false);
   assert.equal(existsSync(r.releases), false);
 });
@@ -49,6 +51,17 @@ test('Rollback requires the expected previous commit, even in DryRun', () => {
   assert.equal(readFileSync(f,'utf8'),state);
   assert.equal(existsSync(path.join(home,'deploy-history.jsonl')),false);
 });
+test('Rollback DryRun also plans CLI/PATH repointing without modifying state or user PATH', () => {
+  const home=path.join(root,'rollback-plan','home');mkdirSync(home,{recursive:true});
+  const exe=path.join(root,'rollback-plan','old-release','harness.exe');
+  const state=JSON.stringify({current:{commit:'1'.repeat(40)},previous:{commit,exe,release:path.dirname(exe)}});
+  const file=path.join(home,'deploy-state-18899.json');writeFileSync(file,state);
+  const result=run('rollback-plan',['-Rollback','-DryRun']);
+  assert.equal(result.p.status,0,result.output);assert.match(result.output,/Rollback target=/);
+  assert.ok(result.output.includes(exe));assert.match(result.output,/DRY RUN CLI:/);
+  assert.equal(readFileSync(file,'utf8'),state);assert.equal(existsSync(path.join(home,'deploy-history.jsonl')),false);
+});
+
 test('Missing mandatory commit exits without an interactive prompt', () => {
   const p = spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-File',script],{encoding:'utf8',timeout:10000,windowsHide:true});
   assert.ifError(p.error);
@@ -98,6 +111,24 @@ function isolatedFunctionCheck(name, setup, expression, expected) {
   assert.equal(p.status,0,p.stdout+p.stderr);
   assert.match(p.stdout,/Safe rejection verified/);
 }
+test('CLI install stages binary, renames old file, and modifies only mocked user PATH without duplicates', () => {
+  const source=readFileSync(script,'utf8');
+  const func=source.slice(source.indexOf('function InstallCli('),source.indexOf('function StartRelease('));
+  const bin=path.join(root,'cli-install','bin');mkdirSync(bin,{recursive:true});
+  const exe=path.join(root,'cli-install','release.exe');writeFileSync(exe,'new executable');
+  writeFileSync(path.join(bin,'harness.exe'),'old locked executable placeholder');
+  const quote=s=>"'"+s.replaceAll("'","''")+"'";
+  const code="$ErrorActionPreference='Stop';$DryRun=$false;$RunId='test';$script:user='existing-user-dir';$script:sets=0;function Log($m){};function GetUserPath{return $script:user};function SetUserPath($v){$script:user=$v;$script:sets++};"+func+
+    '\nInstallCli ([pscustomobject]@{exe='+quote(exe)+'}) '+quote(bin)+';InstallCli ([pscustomobject]@{exe='+quote(exe)+'}) '+quote(bin)+
+    ';if($script:sets -ne 1){throw "duplicate PATH update"};if($script:user -ne '+quote('existing-user-dir;'+bin)+'){throw "wrong user PATH"}';
+  const p=spawnSync('powershell.exe',['-NoProfile','-NonInteractive','-EncodedCommand',Buffer.from(code,'utf16le').toString('base64')],{cwd:repo,encoding:'utf8',timeout:15000,windowsHide:true});
+  assert.ifError(p.error);assert.equal(p.status,0,p.stdout+p.stderr);
+  assert.equal(readFileSync(path.join(bin,'harness.exe'),'utf8'),'new executable');
+  assert.ok(readdirSync(bin).some(f=>f.endsWith('.previous')));
+  assert.match(source,/Smoke \$NewProcess \$Target\s+InstallCli \$Target/);
+  assert.match(source,/Smoke \$restored \$Previous\s+InstallCli \$Previous/);
+});
+
 test('Port with multiple owners is refused before process inspection', () => {
   isolatedFunctionCheck('InspectCurrent',"function Listeners { @([pscustomobject]@{OwningProcess=101},[pscustomobject]@{OwningProcess=102}) }; function Get-CimInstance { throw 'must not inspect' }",'InspectCurrent $null','multiple owners');
 });

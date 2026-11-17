@@ -1,0 +1,267 @@
+//! Terminal-independent event projection; the same baseline/event/live-block contract as chat/web.
+use serde_json::Value;
+use std::collections::{BTreeMap, HashSet};
+#[derive(Clone, Debug, Default)]
+pub struct Row {
+    pub id: String,
+    pub kind: String,
+    pub text: String,
+    pub reasoning: String,
+    pub finalized: bool,
+}
+#[derive(Clone, Debug, Default)]
+pub struct Session {
+    pub id: String,
+    pub title: String,
+    pub model: String,
+    pub thinking: String,
+    pub tier: String,
+    pub archived: bool,
+    pub run: Option<String>,
+    pub rows: Vec<Row>,
+    pub approvals: BTreeMap<String, Value>,
+    pub texts: BTreeMap<String, String>,
+}
+#[derive(Default)]
+pub struct State {
+    pub sessions: BTreeMap<String, Session>,
+    pub order: Vec<String>,
+    pub selected: Option<String>,
+    pub input: String,
+    pub notice: String,
+    pub connected: bool,
+    pub show_thinking: bool,
+    pub scroll: u16,
+    pub chooser: Option<Choice>,
+    pub seen: HashSet<String>,
+    pub synced: bool,
+}
+#[derive(Clone)]
+pub struct Choice {
+    pub title: String,
+    pub field: String,
+    pub items: Vec<(String, String)>,
+    pub selected: usize,
+}
+impl State {
+    pub fn current(&self) -> Option<&Session> {
+        self.selected.as_ref().and_then(|id| self.sessions.get(id))
+    }
+    pub fn directory(&mut self, list: &Value) {
+        self.order.clear();
+        for item in list["items"].as_array().into_iter().flatten() {
+            let id = s(item, "session_id");
+            self.order.push(id.clone());
+            let session = self.sessions.entry(id.clone()).or_default();
+            session.id = id;
+            session.title = s(item, "title");
+            session.model = s(item, "model");
+            session.tier = s(item, "baseline_tier");
+            session.archived = item["archived"] == true;
+        }
+        if self
+            .selected
+            .as_ref()
+            .is_none_or(|id| !self.order.contains(id))
+        {
+            self.selected = self.order.first().cloned();
+        }
+    }
+    pub fn event(&mut self, event: &Value) {
+        let id = s(event, "event_id");
+        if !id.is_empty() && !self.seen.insert(id) {
+            return;
+        }
+        let sid = s(event, "stream_id");
+        if sid == "global" {
+            return;
+        }
+        let session = self.sessions.entry(sid.clone()).or_insert_with(|| Session {
+            id: sid,
+            ..Default::default()
+        });
+        let d = &event["data"];
+        match event["type"].as_str().unwrap_or("") {
+            "session.created" => {
+                session.title = s(d, "title");
+                session.model = s(d, "model");
+                session.thinking = s(d, "thinking");
+                session.tier = s(d, "baseline_tier");
+            }
+            "session.changed" => {
+                let patch = &d["patch"];
+                for (field, target) in [
+                    ("title", &mut session.title),
+                    ("thinking", &mut session.thinking),
+                    ("baseline_tier", &mut session.tier),
+                ] {
+                    if let Some(text) = patch[field].as_str() {
+                        *target = text.into();
+                    }
+                }
+                if let Some(model) = patch["explicit_model"].as_str() {
+                    session.model = model.into();
+                }
+                if let Some(archived) = patch["archived"].as_bool() {
+                    session.archived = archived;
+                }
+            }
+            "input.enqueued" => {
+                upsert(
+                    session,
+                    &s(d, "message_id"),
+                    "user",
+                    &s(d, "text"),
+                    "",
+                    true,
+                );
+            }
+            "message.finalized" if d["role"] == "assistant" => {
+                assistant(
+                    session,
+                    &s(d, "message_id"),
+                    &s(d, "text"),
+                    &s(d, "reasoning"),
+                    true,
+                );
+            }
+            "run.started" => {
+                session.run = Some(s(d, "run_id"));
+                session.model = s(d, "model");
+                session.thinking = s(d, "thinking");
+                session.tier = s(d, "tier");
+            }
+            "run.finished" => {
+                if session.run.as_deref()
+                    == event["run_id"].as_str().or_else(|| d["run_id"].as_str())
+                {
+                    session.run = None;
+                }
+            }
+            "tool.state" => {
+                let text = format!("{} [{}]", s(d, "name"), s(d, "state"));
+                upsert(
+                    session,
+                    &format!("tool:{}", s(d, "call_id")),
+                    "tool",
+                    &text,
+                    "",
+                    false,
+                );
+            }
+            "permission.requested" => {
+                session.approvals.insert(s(d, "permission_id"), d.clone());
+            }
+            "permission.resolved" => {
+                session.approvals.remove(&s(d, "permission_id"));
+            }
+            _ => {}
+        }
+    }
+    pub fn live(&mut self, block: &Value) {
+        let sid = s(block, "session_id");
+        let session = self.sessions.entry(sid.clone()).or_insert_with(|| Session {
+            id: sid,
+            ..Default::default()
+        });
+        let id = s(block, "message_id");
+        if session
+            .rows
+            .iter()
+            .any(|r| (r.id == id || r.id.starts_with(&format!("{id}:part:"))) && r.finalized)
+        {
+            return;
+        }
+        assistant(
+            session,
+            &id,
+            &s(block, "text"),
+            &s(block, "reasoning"),
+            false,
+        );
+    }
+    pub fn select(&mut self, offset: isize) {
+        if self.order.is_empty() {
+            return;
+        }
+        let current = self
+            .order
+            .iter()
+            .position(|id| Some(id) == self.selected.as_ref())
+            .unwrap_or(0);
+        self.selected = Some(
+            self.order[(current as isize + offset).rem_euclid(self.order.len() as isize) as usize]
+                .clone(),
+        );
+        self.scroll = 0;
+    }
+}
+fn assistant(session: &mut Session, id: &str, text: &str, reasoning: &str, finalized: bool) {
+    let previous = session.texts.get(id).cloned().unwrap_or_default();
+    let delta = text.strip_prefix(&previous).unwrap_or(text);
+    let prefix = format!("{id}:part:");
+    if !delta.is_empty() || !session.rows.iter().any(|r| r.id == id) {
+        if let Some(last) = session
+            .rows
+            .last_mut()
+            .filter(|r| r.kind == "assistant" && (r.id == id || r.id.starts_with(&prefix)))
+        {
+            last.text.push_str(delta);
+        } else {
+            let row_id = if session.rows.iter().any(|r| r.id == id) {
+                format!("{prefix}{}", session.rows.len())
+            } else {
+                id.into()
+            };
+            session.rows.push(Row {
+                id: row_id,
+                kind: "assistant".into(),
+                text: delta.into(),
+                reasoning: String::new(),
+                finalized: false,
+            });
+        }
+    }
+    if let Some(first) = session.rows.iter_mut().find(|r| r.id == id) {
+        if !reasoning.is_empty() {
+            first.reasoning = reasoning.into();
+        }
+    }
+    if finalized {
+        for row in session
+            .rows
+            .iter_mut()
+            .filter(|r| r.id == id || r.id.starts_with(&prefix))
+        {
+            row.finalized = true;
+        }
+    }
+    session.texts.insert(id.into(), text.into());
+}
+fn upsert(
+    session: &mut Session,
+    id: &str,
+    kind: &str,
+    text: &str,
+    reasoning: &str,
+    finalized: bool,
+) {
+    if let Some(row) = session.rows.iter_mut().find(|r| r.id == id) {
+        row.text = text.into();
+        if !reasoning.is_empty() {
+            row.reasoning = reasoning.into();
+        }
+        row.finalized |= finalized;
+    } else {
+        session.rows.push(Row {
+            id: id.into(),
+            kind: kind.into(),
+            text: text.into(),
+            reasoning: reasoning.into(),
+            finalized,
+        });
+    }
+}
+pub(super) fn s(value: &Value, key: &str) -> String {
+    value[key].as_str().unwrap_or("").to_owned()
+}
