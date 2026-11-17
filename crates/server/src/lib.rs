@@ -157,7 +157,8 @@ impl Server {
         self.router_with(true)
     }
     fn router_with(self, lan: bool) -> Router {
-        let router = Router::new()
+        let local_routes = if lan { Router::new() } else { Router::new().route("/auth/local/cli", post(local_cli)) };
+        let router = Router::new().merge(local_routes)
             .route(
                 "/healthz",
                 get(|| async { Json(json!({"ok":true,"protocol_major":1,"backend_commit":env!("HARNESS_BUILD_COMMIT")})) }),
@@ -387,6 +388,24 @@ fn local_browser_response(headers: &HeaderMap, grant: auth::PairGrant, token: &s
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalConsume { token: String }
+/// Native local login is never exposed by the LAN router and never trusts forwarding headers.
+async fn local_cli(
+    State(server): State<Server>, Extension(ingress): Extension<Ingress>, headers: HeaderMap,
+) -> Result<Response> {
+    let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
+    let local_origin = format!("http://{host}");
+    let origin = auth::single(&headers, "origin")?;
+    if ingress.lan || !server.allowlist.local_origin_allowed(origin.unwrap_or(&local_origin), host) {
+        return Err(Error::forbidden());
+    }
+    // Origin-less native calls are allowed; browser requests still need same-origin evidence.
+    if auth::single(&headers, "sec-fetch-site")?.is_some_and(|s| s != "same-origin" && s != "none") {
+        return Err(Error::forbidden());
+    }
+    let (mut grant, token) = server.auth.login_local_cli(auth::now_ms())?;
+    grant.token = Some(token);
+    Ok(Json(grant).into_response())
+}
 async fn local_browser(
     State(server): State<Server>, Extension(ingress): Extension<Ingress>, headers: HeaderMap,
 ) -> Result<Response> {

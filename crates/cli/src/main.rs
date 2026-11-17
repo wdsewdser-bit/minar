@@ -19,13 +19,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
         let code = harness_cli::client::entry(command, args.collect()).await;
         std::process::exit(code);
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .map(PathBuf::from)
-        .ok_or("home unavailable")?;
-    let mut port = 8787;
-    let mut data = home.join(".harness/data");
-    let mut auth_dir = home.join(".harness");
+    let home = harness_cli::paths::harness_home()?;
+    let mut port = harness_cli::paths::default_port()?;
+    let mut data = home.join("data");
+    let mut auth_dir = home;
     let mut config_path: Option<PathBuf> = None;
     let mut web_dist_override: Option<PathBuf> = None;
     let mut hosts = Vec::new();

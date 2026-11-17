@@ -33,7 +33,10 @@ impl Drop for Rpc {
 }
 impl Rpc {
     pub async fn connect(url: &str, token: &str) -> Result<Self> {
-        let ws = format!("{}/rpc", url.replacen("http", "ws", 1));
+        let ws = format!(
+            "{}/rpc",
+            super::auth::transport_url(url).replacen("http", "ws", 1)
+        );
         let mut request = ws
             .into_client_request()
             .map_err(|_| Error::client("Invalid WebSocket URL"))?;
@@ -46,9 +49,20 @@ impl Rpc {
         request
             .headers_mut()
             .insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
-        let (socket, response) = tokio::time::timeout(Duration::from_secs(15), connect_async(request)).await
-            .map_err(|_| Error::client("Connection timed out"))?
-            .map_err(|_| Error::client("Cannot connect/authenticate; check serve, URL and saved token (revoked tokens require explicit re-pairing)"))?;
+        let (socket, response) =
+            tokio::time::timeout(Duration::from_secs(15), connect_async(request))
+                .await
+                .map_err(|_| Error::client("Connection timed out"))?
+                .map_err(|error| match error {
+                    tokio_tungstenite::tungstenite::Error::Http(response)
+                        if matches!(response.status().as_u16(), 401 | 403) =>
+                    {
+                        Error::client("LOCAL_AUTH_REQUIRED")
+                    }
+                    _ => Error::client(
+                        "Cannot connect/authenticate; check serve, URL and saved token",
+                    ),
+                })?;
         if response
             .headers()
             .get("Sec-WebSocket-Protocol")

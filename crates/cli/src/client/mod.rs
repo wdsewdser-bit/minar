@@ -1,5 +1,6 @@
 //! Thin terminal client. No provider, store or runtime is instantiated here.
 mod auth;
+mod bootstrap;
 mod chat;
 mod rpc;
 use chat::chat;
@@ -54,7 +55,9 @@ const USAGE: &str = "Harness CLI
   harness run \"prompt\" [--session ID] [--json] [--url URL]
   harness sessions [--url URL]
 URL: --url > HARNESS_URL > http://127.0.0.1:8787
-Auth: one-time device pairing code on first use; ~/.harness/cli-token
+Auth: automatic local login; remote addresses require a pairing code.
+Local serve starts automatically when absent; --no-autostart disables this.
+Home: HARNESS_HOME or ~/.harness; default port: HARNESS_PORT or 8787
 Approval: once / always / reject (1 / 2 / 3). EOF rejects.
 Ctrl+C: stop current turn; again exits. /exit leaves chat.
 Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
@@ -66,6 +69,7 @@ struct Options {
     new: bool,
     cwd: Option<PathBuf>,
     json: bool,
+    no_autostart: bool,
     url: String,
 }
 impl Options {
@@ -81,7 +85,9 @@ impl Options {
             new: false,
             cwd: None,
             json: false,
-            url: std::env::var("HARNESS_URL").unwrap_or_else(|_| "http://127.0.0.1:8787".into()),
+            no_autostart: false,
+            url: std::env::var("HARNESS_URL")
+                .unwrap_or(crate::paths::default_url().map_err(Error::usage)?),
         };
         let mut args = args.into_iter();
         let mut seen = HashSet::new();
@@ -98,6 +104,7 @@ impl Options {
                 match arg.as_str() {
                     "--new" if options.command == "chat" => options.new = true,
                     "--json" if options.command == "run" => options.json = true,
+                    "--no-autostart" => options.no_autostart = true,
                     "--url" | "--session" | "--cwd" => {
                         let value = args
                             .next()
@@ -174,8 +181,23 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     let result = async {
         let options = Options::parse(command, args)?;
         let mut input = Input::start();
-        let token = auth::credential(&options.url, &mut input).await?;
-        let mut rpc = Rpc::connect(&options.url, &token).await?;
+        bootstrap::ensure_server(&options.url, options.no_autostart).await?;
+        let token = auth::credential(&options.url, &mut input, false).await?;
+        let mut rpc = match Rpc::connect(&options.url, &token).await {
+            Ok(rpc) => rpc,
+            Err(error)
+                if auth::is_loopback(&options.url) && error.message == "LOCAL_AUTH_REQUIRED" =>
+            {
+                let renewed = auth::credential(&options.url, &mut input, true).await?;
+                Rpc::connect(&options.url, &renewed).await?
+            }
+            Err(error) if error.message == "LOCAL_AUTH_REQUIRED" => {
+                return Err(Error::client(
+                    "Saved remote token is invalid; move its credential file aside and pair again",
+                ))
+            }
+            Err(error) => return Err(error),
+        };
         execute(options, &mut rpc, &mut input).await
     }
     .await;
