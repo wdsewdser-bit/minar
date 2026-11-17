@@ -1187,6 +1187,7 @@ export function App() {
                     onFocus={() => warmDecision()}
                     sendUnsupported={isUnsupported("turn.send")}
                     running={running()}
+                    delivery={delivery()}
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}

@@ -647,7 +647,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
    ========================================================================= */
 @media (hover: none), (pointer: coarse) {
   .hover-ops { display: none; }
-  .touch-ops { display: inline-grid; width: 44px; height: 36px; color: var(--mute); }
+  .touch-ops { display: inline-grid; width: 44px; height: 44px; color: var(--mute); }
   .row-more { opacity: 1; width: 44px; height: 44px; }
   .ledger-item .reveal { opacity: 1; }
   .menu-item { min-height: 44px; }
@@ -684,7 +684,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   .composer { border-radius: 16px; }
   .composer-bar { align-items: center; }
   .controls { display: none; }
-  .mobile-summary { display: inline-flex; flex: 1; min-width: 0; height: 40px; padding: 0 10px; color: var(--sub); }
+  .mobile-summary { display: inline-flex; flex: 1; min-width: 0; height: 44px; padding: 0 10px; color: var(--sub); }
   .mobile-summary .truncate { flex: 1; text-align: left; }
   .send-btn { width: 44px; height: 44px; border-radius: 12px; }
   .stop-btn { height: 44px; padding: 0 12px; }

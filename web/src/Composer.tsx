@@ -146,6 +146,7 @@ export function Composer(props: {
   onFocus: () => void;
   sendUnsupported: boolean;
   running: boolean;
+  delivery: "queue" | "steer";
   stopping: boolean;
   stopUnsupported: boolean;
   onStop: () => void;
@@ -178,7 +179,7 @@ export function Composer(props: {
         ref={area}
         rows={1}
         aria-label="消息输入框"
-        placeholder={props.running ? "回合运行中，发送将按“运行中发送”方式处理" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
+        placeholder={props.running ? props.delivery === "steer" ? "回合运行中，发送的消息会插话到当前回合" : "回合运行中，发送的消息会排队到下一回合" : coarse ? "输入消息" : "输入消息，Enter 发送，Shift+Enter 换行"}
         value={props.text}
         onInput={(e) => { props.onText(e.currentTarget.value); grow(); }}
         onFocus={props.onFocus}
