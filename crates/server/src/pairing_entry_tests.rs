@@ -193,3 +193,38 @@ async fn local_browser_identity_never_restores_revoked_or_expired_devices_or_byp
     let duplicate = format!("{new_browser}; {new_browser}");
     assert!(!browser_login(&server, "/auth/local/browser", Some(&duplicate), json!({}), false).await.status().is_success());
 }
+#[tokio::test]
+async fn local_cli_login_reuses_device_rotates_token_and_rejects_lan_and_cross_site() {
+    use tower::ServiceExt;
+    use http_body_util::BodyExt;
+    use axum::http::Request;
+    let (_dir,server)=fixture();
+    server.auth.bootstrap(&auth::random_secret().unwrap(),auth::now_ms()).unwrap();
+    async fn request(server:&Server,lan:bool,origin:Option<&str>,site:Option<&str>)->Response {
+        let mut request=Request::post("/auth/local/cli").header("Host","127.0.0.1:8787");
+        if let Some(origin)=origin{request=request.header("Origin",origin);}
+        if let Some(site)=site{request=request.header("Sec-Fetch-Site",site);}
+        let router=if lan{server.clone().router_lan()}else{server.clone().router()};
+        router.oneshot(request.body(axum::body::Body::empty()).unwrap()).await.unwrap()
+    }
+    let response=request(&server,false,None,None).await;
+    assert_eq!(response.status(),StatusCode::OK);
+    let first:Value=serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    let old=first["token"].as_str().unwrap();
+    let device=server.auth.by_token(old,auth::now_ms()).unwrap();assert_eq!(device.label,"CLI");
+    let mut watcher=server.auth.watch(&device);
+    let response=request(&server,false,Some("http://127.0.0.1:8787"),Some("same-origin")).await;
+    assert_eq!(response.status(),StatusCode::OK);
+    let second:Value=serde_json::from_slice(&response.into_body().collect().await.unwrap().to_bytes()).unwrap();
+    assert_eq!(first["device_id"],second["device_id"]);assert_ne!(first["token"],second["token"]);
+    assert!(server.auth.by_token(old,auth::now_ms()).is_err());
+    assert!(server.auth.by_token(second["token"].as_str().unwrap(),auth::now_ms()).is_ok());
+    assert!(*watcher.borrow_and_update());
+    let count:u64=server.auth.store.read_with(|c|Ok(c.query_row("SELECT count(*) FROM device WHERE label='CLI'",[],|r|r.get(0))?)).unwrap();assert_eq!(count,1);
+    for(lan,origin,site)in [(true,None,None),(true,Some("http://127.0.0.1:8787"),None),(false,Some("https://evil.example"),None),(false,None,Some("cross-site"))] {
+        assert!(!request(&server,lan,origin,site).await.status().is_success());
+    }
+    // A revoked identity is not resurrected; the next local login establishes one new active identity.
+    server.auth.revoke(&server.auth.local_admin().unwrap(),device.id.as_str(),auth::now_ms()).unwrap();
+    let (replacement,_)=server.auth.login_local_cli(auth::now_ms()).unwrap();assert_ne!(replacement.device_id,device.id);
+}

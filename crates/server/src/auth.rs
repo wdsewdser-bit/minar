@@ -394,6 +394,40 @@ impl Auth {
         }
         Ok((PairGrant { device_id: id, scopes: ALL_SCOPES.to_vec(), expires_at_ms: None, token: None }, token, browser))
     }
+    /// A daemon has one active local CLI identity. The caller must enforce loopback ingress.
+    /// As with browser login, rotate credentials, invalidate old connections, and never resurrect revocations.
+    pub fn login_local_cli(&self, at: i64) -> Result<(PairGrant, String)> {
+        let actor = self.local_admin()?;
+        actor.require(DeviceScope::Manage)?;
+        self.current(&actor, at)?;
+        if ALL_SCOPES.iter().any(|scope| !actor.scopes.contains(scope)) { return Err(Error::forbidden()); }
+        let replacement = format!("cli_{}", random_secret()?);
+        let token = random_secret()?;
+        let hash = digest(TOKEN_DOMAIN, &token);
+        let event_id = random_secret()?;
+        let (id, reused) = self.store.write_with(move |tx, _| {
+            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
+            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            let mut q = tx.prepare("SELECT d.id FROM meta m JOIN device d ON d.id=json_extract(m.value_json,'$') WHERE m.key='local_cli_device' AND d.client_kind='native' AND d.revoked_at_ms IS NULL AND (d.expires_at_ms IS NULL OR d.expires_at_ms>?1)")?;
+            let mut rows = q.query([at])?;
+            let existing = if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None };
+            drop(rows); drop(q);
+            let reused = existing.is_some();
+            let id = existing.unwrap_or(replacement);
+            if reused {
+                tx.execute("UPDATE device SET token_hash=?2,auth_revision=auth_revision+1,last_seen_at_ms=?3 WHERE id=?1", (&id, &hash, at))?;
+            } else {
+                tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms,last_seen_at_ms) VALUES (?1,'CLI','native',?2,?3,?4,?4)", (&id, &hash, serde_json::to_string(&ALL_SCOPES)?, at))?;
+                tx.execute("INSERT INTO meta(key,value_json) VALUES ('local_cli_device',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", [serde_json::to_string(&id)?])?;
+            }
+            device_event!(tx, event_id, &id, if reused { "reauthenticated" } else { "paired" }, ALL_SCOPES, at);
+            Ok((id, reused))
+        })?;
+        if reused {
+            if let Some(sender) = self.connections.lock().expect("connection registry").remove(&id) { sender.send_replace(true); }
+        }
+        Ok((PairGrant { device_id: id, scopes: ALL_SCOPES.to_vec(), expires_at_ms: None, token: None }, token))
+    }
     /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
     pub fn renew_cookie(&self, headers: &HeaderMap, at: i64) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
