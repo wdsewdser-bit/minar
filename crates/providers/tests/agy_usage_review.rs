@@ -54,7 +54,7 @@ impl AgyCommandRunner for Hanging {
         self.calls.fetch_add(1, Ordering::SeqCst);
         run_usage_command(
             || {
-                let mut c = std::process::Command::new("node");
+                let mut c = harness_process::command("node");
                 c.arg(&self.script).arg(&self.marker);
                 c
             },
@@ -180,7 +180,7 @@ async fn orphaned_child_cannot_outlive_usage_completion() {
     let worker = tokio::task::spawn_blocking(move || {
         run_usage_command(
             || {
-                let mut c = std::process::Command::new("node");
+                let mut c = harness_process::command("node");
                 c.arg(&path).arg(&output);
                 c
             },

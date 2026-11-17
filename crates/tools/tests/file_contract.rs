@@ -1177,7 +1177,7 @@ fn create_dir_link_or_junction(link: &Path, target: &Path) -> Result<(), String>
         match std::os::windows::fs::symlink_dir(target, link) {
             Ok(()) => Ok(()),
             Err(_) => {
-                let status = std::process::Command::new("cmd")
+                let status = harness_process::command("cmd")
                     .args([
                         "/C",
                         "mklink",
@@ -1594,13 +1594,13 @@ fn preflight_tool_runner_timeout_and_dash_prefixed_filename_handling() {
     // 2. 子进程超时必须 kill 并返回 TimedOut（对应 Tier 1 Skipped）。
     #[cfg(windows)]
     let slow_cmd = {
-        let mut c = std::process::Command::new("ping");
+        let mut c = harness_process::command("ping");
         c.args(["-n", "6", "127.0.0.1"]);
         c
     };
     #[cfg(not(windows))]
     let slow_cmd = {
-        let mut c = std::process::Command::new("sleep");
+        let mut c = harness_process::command("sleep");
         c.arg("5");
         c
     };
@@ -2029,13 +2029,13 @@ fn round3_preflight_subprocess_timeout_killed_and_marked_skipped() {
         ) -> SyntaxToolOutcome {
             #[cfg(windows)]
             let mut cmd = {
-                let mut c = std::process::Command::new("ping");
+                let mut c = harness_process::command("ping");
                 c.args(["-n", "6", "127.0.0.1"]);
                 c
             };
             #[cfg(not(windows))]
             let mut cmd = {
-                let mut c = std::process::Command::new("sleep");
+                let mut c = harness_process::command("sleep");
                 c.arg("5");
                 c
             };
@@ -2438,7 +2438,7 @@ fn r2_write_child_process(){
 fn r2_writes_survive_service_process_restart_without_event_id_conflict(){
     let f=TestFixture::new();let store=f.open_store();let mut gateway=ToolGateway::new(f.workspace_root.clone(),store,HarnessFeatures::vanilla_classic());let(ws,sid)=gateway.bootstrap_session().unwrap();drop(gateway);
     for content in ["first","second"] {
-        let result=std::process::Command::new(std::env::current_exe().unwrap()).args(["--exact","r2_write_child_process","--nocapture"]).env("HARNESS_R2_CHILD_ROOT",f._tmp.path()).env("HARNESS_R2_WS",ws.as_str()).env("HARNESS_R2_SID",sid.as_str()).env("HARNESS_R2_CONTENT",content).output().unwrap();
+        let result=harness_process::command(std::env::current_exe().unwrap()).args(["--exact","r2_write_child_process","--nocapture"]).env("HARNESS_R2_CHILD_ROOT",f._tmp.path()).env("HARNESS_R2_WS",ws.as_str()).env("HARNESS_R2_SID",sid.as_str()).env("HARNESS_R2_CONTENT",content).output().unwrap();
         assert!(result.status.success(),"{}",String::from_utf8_lossy(&result.stderr));
     }
     assert_eq!(f.read_disk("restart.txt"),b"second");let store=f.open_store();let rows:i64=store.read_with(|c|Ok(c.query_row("SELECT COUNT(*) FROM file_change",[],|r|r.get(0))?)).unwrap();assert_eq!(rows,2);
@@ -2472,7 +2472,7 @@ fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
     drop(store);
     for round in 0..4 {
         // A fresh process opens and closes the very same database on every allocation.
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
+        let output = harness_process::command(std::env::current_exe().unwrap())
             .args(["--exact", "r2_write_child_process", "--nocapture"])
             .env("HARNESS_R2_CHILD_ROOT", f._tmp.path())
             .env("HARNESS_R2_WS", ws.as_str()).env("HARNESS_R2_SID", sid.as_str())

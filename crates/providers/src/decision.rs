@@ -119,7 +119,7 @@ impl DecisionConfig {
         let prefix=if self.api_key_env.is_empty(){"GEMINI_API_KEY"}else{&self.api_key_env};
         #[cfg(windows)] {
             let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};$v=[Environment]::GetEnvironmentVariable($n,'User');if([string]::IsNullOrWhiteSpace($v)){{continue}};$a+=,$v}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-            if let Ok(out)=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){
+            if let Ok(out)=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){
                 if out.status.success(){if let Ok(found)=serde_json::from_slice::<Vec<String>>(&out.stdout){keys.extend(found);}}
             }
         }
@@ -131,10 +131,10 @@ impl DecisionConfig {
 /// Only ciphertext crosses the persistence boundary; plaintext travels on stdin, never command arguments.
 pub fn protect_key(value:&str, encrypt:bool) -> Result<String,String> {
     #[cfg(windows)] {
-        use std::{io::Write, process::{Command,Stdio}};
+        use std::{io::Write, process::Stdio};
         let script=if encrypt { "$v=[Console]::In.ReadToEnd();$s=ConvertTo-SecureString -String $v -AsPlainText -Force;[Console]::Write((ConvertFrom-SecureString $s))" }
         else { "$s=ConvertTo-SecureString ([Console]::In.ReadToEnd());$p=[Runtime.InteropServices.Marshal]::SecureStringToBSTR($s);try{[Console]::Write([Runtime.InteropServices.Marshal]::PtrToStringBSTR($p))}finally{[Runtime.InteropServices.Marshal]::ZeroFreeBSTR($p)}" };
-        let mut child=Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
+        let mut child=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",script]).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn().map_err(|_|"密钥加密存储不可用")?;
         child.stdin.take().ok_or("密钥加密存储不可用")?.write_all(value.as_bytes()).map_err(|_|"密钥加密存储不可用")?;
         let out=child.wait_with_output().map_err(|_|"密钥加密存储不可用")?;
         if !out.status.success(){return Err("密钥加密存储不可用".into());}

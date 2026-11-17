@@ -14,13 +14,13 @@ impl Drop for AutoHome {
             assert!(pid.chars().all(|c| c.is_ascii_digit()));
             #[cfg(windows)]
             {
-                let _ = Command::new("taskkill.exe")
+                let _ = harness_process::command("taskkill.exe")
                     .args(["/PID", pid, "/T", "/F"])
                     .output();
             }
             #[cfg(unix)]
             {
-                let _ = Command::new("kill").args(["-TERM", pid]).output();
+                let _ = harness_process::command("kill").args(["-TERM", pid]).output();
             }
             let deadline = Instant::now() + Duration::from_secs(10);
             while TcpStream::connect(("127.0.0.1", self.port)).is_ok() && Instant::now() < deadline
@@ -35,7 +35,7 @@ impl AutoHome {
         let out = self.dir.path().join("command.out");
         let err = self.dir.path().join("command.err");
         let mut child = Process(
-            Command::new(env!("CARGO_BIN_EXE_harness"))
+            harness_process::command(env!("CARGO_BIN_EXE_harness"))
                 .args(args)
                 .env("HARNESS_HOME", self.dir.path())
                 .env("HARNESS_PORT", self.port.to_string())

@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     net::{Ipv4Addr, TcpListener, TcpStream},
     path::PathBuf,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio_tungstenite::{
@@ -275,7 +275,7 @@ async fn w16c_cookie_saved_address_browser_and_missing_interface() {
     std::fs::write(auth_dir.join("config.json"), serde_json::to_string(&cfg).unwrap()).unwrap();
     let spawn = |extra: &[&str], log_name: &str| {
         let log = std::fs::File::create(dir.path().join(log_name)).unwrap();
-        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
+        let mut command = harness_process::command(env!("CARGO_BIN_EXE_harness"));
         command.args(["serve", "--port", &port.to_string(), "--auth-dir"]).arg(&auth_dir)
             .arg("--data-dir").arg(&data_dir).args(extra).stdout(Stdio::null()).stderr(Stdio::from(log));
         ChildGuard(command.spawn().unwrap())
@@ -370,7 +370,7 @@ async fn lan_pair_resume_and_revoke_over_the_real_binary() {
     let host = format!("{lan_ip}:{port}");
     let origin = format!("http://{lan_ip}:{port}");
     let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_harness"))
+        harness_process::command(env!("CARGO_BIN_EXE_harness"))
             .args(["serve", "--no-open", "--port", &port.to_string()])
             .arg("--auth-dir")
             .arg(&auth_dir)

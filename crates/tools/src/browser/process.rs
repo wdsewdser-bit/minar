@@ -2,7 +2,7 @@
 use super::Result;
 use std::{
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::Duration,
 };
 
@@ -36,7 +36,7 @@ impl Process {
         if port.exists() {
             std::fs::remove_file(port).map_err(|e| e.to_string())?;
         }
-        let mut cmd = Command::new(executable()?);
+        let mut cmd = harness_process::command(executable()?);
         cmd.arg(format!("--user-data-dir={}", profile.display()))
             .args([
                 "--remote-debugging-port=0",

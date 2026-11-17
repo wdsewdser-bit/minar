@@ -9,7 +9,7 @@ use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
     path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
         Arc,
@@ -204,7 +204,7 @@ impl Fixture {
         let store = Store::open(StoreConfig::new(dir.path().join("data"))).unwrap();
         let log = std::fs::File::create(dir.path().join("serve.log")).unwrap();
         let server = Process(
-            Command::new(env!("CARGO_BIN_EXE_harness"))
+            harness_process::command(env!("CARGO_BIN_EXE_harness"))
                 .args([
                     "serve",
                     "--no-open",
@@ -266,7 +266,7 @@ impl Fixture {
         let out = self.dir.path().join(format!("out-{}", self.counter));
         let err = self.dir.path().join(format!("err-{}", self.counter));
         let mut child = Process(
-            Command::new(env!("CARGO_BIN_EXE_harness"))
+            harness_process::command(env!("CARGO_BIN_EXE_harness"))
                 .args(args)
                 .arg("--url")
                 .arg(&self.url)
@@ -521,7 +521,7 @@ async fn real_serve_cli_roundtrip_and_demo() {
     assert_eq!(f.devices(), 1);
     let result = f.cli(&["run", "NO_SUCH_SESSION", "--session", "missing"], "");
     assert_eq!(result.0, 1);
-    let out = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
         .args(["run"])
         .output()
         .unwrap();

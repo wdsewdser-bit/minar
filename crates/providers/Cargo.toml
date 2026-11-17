@@ -9,6 +9,7 @@ default = []
 chatgpt-experimental = ["dep:keyring"]
 
 [dependencies]
+harness-process = { path = "../process" }
 base64 = "0.22"
 getrandom = "0.2"
 sha2 = { version = "0.10", default-features = false }

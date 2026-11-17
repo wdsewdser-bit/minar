@@ -1,7 +1,7 @@
 //! Native fixture avoids conflating nested PowerShell cold-start latency with tree cleanup.
 use std::{
     path::Path,
-    process::{Command, Stdio},
+    process::Stdio,
     time::Duration,
 };
 pub(super) fn command(pid: &Path) -> String {
@@ -24,7 +24,7 @@ fn native_process_tree() {
         std::fs::write(path, std::process::id().to_string()).unwrap();
         std::thread::sleep(Duration::from_secs(60));
     } else {
-        let mut child = Command::new(std::env::current_exe().unwrap())
+        let mut child = harness_process::command(std::env::current_exe().unwrap())
             .args([
                 "--exact",
                 "windows_job_fixture::native_process_tree",
@@ -44,7 +44,7 @@ fn native_process_tree() {
 fn timeout_before_fixture_ready_is_not_a_tree_cleanup_failure() {
     let dir = tempfile::TempDir::new().unwrap();
     let path = dir.path().join("not-ready.pid");
-    let mut cmd = Command::new(std::env::current_exe().unwrap());
+    let mut cmd = harness_process::command(std::env::current_exe().unwrap());
     cmd.args([
         "--exact",
         "windows_job_fixture::native_process_tree",

@@ -745,7 +745,7 @@ impl RunCodeRunner {
         self.clear_dead_process();
 
         let script_path = resolve_runner_script(self.config.runner_script.as_deref())?;
-        let mut cmd = Command::new(&self.config.node_binary);
+        let mut cmd = harness_process::command(&self.config.node_binary);
         cmd.arg(&script_path)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())

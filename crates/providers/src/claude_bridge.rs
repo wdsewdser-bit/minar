@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::path::{Path, PathBuf};
 use std::pin::Pin;
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::task::{Context, Poll};
@@ -1168,11 +1168,8 @@ fn classify_claude_error(msg: &str, retryable_default: bool) -> ProviderError {
 pub fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
+        let _ = harness_process::command("taskkill")
             .args(["/T", "/F", "/PID", &pid.to_string()])
-            .creation_flags(CREATE_NO_WINDOW)
             .stdin(Stdio::null())
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1180,7 +1177,7 @@ pub fn kill_process_tree(pid: u32) {
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
+        let _ = harness_process::command("kill")
             .args(["-9", &pid.to_string()])
             .stdin(Stdio::null())
             .stdout(Stdio::null())
@@ -1231,7 +1228,7 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
         ));
         // Node 桥接进程同样放进 kill-on-close Job Object（其内部 claude 子进程一并纳入）。
         let build_cmd = || {
-            let mut cmd = Command::new(node_bin);
+            let mut cmd = harness_process::command(node_bin);
             cmd.arg(&cleaned_script);
             for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {cmd.env_remove(key);}
             if cwd.is_dir() {
