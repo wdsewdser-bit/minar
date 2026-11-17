@@ -62,13 +62,14 @@ impl std::ops::Deref for CleanTempDir {
 impl Drop for CleanTempDir {
     fn drop(&mut self) {
         if let Some(dir) = self.0.take() {
-            for _ in 0..40 {
-                if std::fs::remove_dir_all(dir.path()).is_ok() {
-                    break;
+            let path = dir.path().to_owned();
+            if let Err(error) = dir.close() {
+                if std::thread::panicking() {
+                    eprintln!("could not close runtime fixture {path:?}: {error}");
+                } else {
+                    panic!("could not close runtime fixture {path:?}: {error}");
                 }
-                std::thread::sleep(Duration::from_millis(5));
             }
-            let _ = dir.close();
         }
     }
 }
@@ -81,32 +82,23 @@ pub(super) struct Fixture {
 }
 impl Drop for Fixture {
     fn drop(&mut self) {
-        let extra: Vec<_> = std::mem::take(&mut *self.restarts.lock().unwrap());
         if let Ok(rt) = tokio::runtime::Handle::try_current() {
             if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
-                tokio::task::block_in_place(|| {
-                    rt.block_on(async {
-                        self.service.shutdown().await;
-                        for svc in extra {
-                            svc.shutdown().await;
-                        }
-                        for _ in 0..4 {
-                            tokio::task::yield_now().await;
-                        }
-                    });
-                });
-                return;
+                tokio::task::block_in_place(|| rt.block_on(self.shutdown()));
             }
-        }
-        self.service.sessions.lock().expect("sessions").clear();
-        self.service.registry.agy_mcp.shutdown();
-        for svc in extra {
-            svc.sessions.lock().expect("sessions").clear();
-            svc.registry.agy_mcp.shutdown();
         }
     }
 }
 impl Fixture {
+    // Current-thread tests that start sessions must await this before dropping the fixture.
+    pub(super) async fn shutdown(&self) {
+        let extra = std::mem::take(&mut *self.restarts.lock().unwrap());
+        self.service.shutdown().await;
+        for svc in extra {
+            svc.shutdown().await;
+        }
+    }
+
     pub(super) fn new() -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StoreConfig::new(dir.path().join("data"));
@@ -1852,7 +1844,7 @@ async fn restart_resumes_persisted_agy_conversation() {
 
     // 模拟进程重启：全新 registry + 全新 AgyBridge（内存为空），同一个 store。
     let registry2 = Arc::new(ProviderRegistry::new(f.service.dispatcher.clone()));
-    let _service2 = RuntimeService::new(
+    let service2 = RuntimeService::new(
         f.service.store.clone(),
         f.service.dispatcher.clone(),
         Arc::clone(&registry2),
@@ -1899,6 +1891,7 @@ async fn restart_resumes_persisted_agy_conversation() {
             .any(|w| w["message"].as_str().unwrap_or_default().contains("BACKEND_CONTEXT_RESET")),
         "expected BACKEND_CONTEXT_RESET warning, got {warnings:?}"
     );
+    service2.shutdown().await;
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2032,6 +2025,14 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
         assert!(start.elapsed() < Duration::from_secs(5), "turn did not stop");
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
+    // The bridge exits before the server's detached turn task commits its result.
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("server did not finalize the interrupted turn");
 }
 
 // Both interrupt and steer use this exact await/fallback path. The controlled

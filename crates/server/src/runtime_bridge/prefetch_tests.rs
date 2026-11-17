@@ -138,7 +138,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert_eq!(main_blocks.len(), 1);
     assert!(bridge.claude_session_id(&sid).is_none());
     assert!(f.events(&sid,"message.finalized").is_empty());
-    bridge.shutdown(Duration::from_millis(100)).await;
+    bridge.shutdown(Duration::from_secs(2)).await;
 }
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
@@ -167,7 +167,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     assert!(matches!(decision,PrefetchDecision::Prefetch{slices} if slices[0].path=="source.rs"));
     assert!(bridge.claude_session_id(&sid).is_none(),"classifier must not mutate the main native session");
     assert!(f.events(&sid,"message.finalized").is_empty());
-    bridge.shutdown(Duration::from_millis(100)).await;
+    bridge.shutdown(Duration::from_secs(2)).await;
 }
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {

@@ -387,9 +387,17 @@ fn record_disk_and_store_write(
         .expect("complete applied file_change");
 }
 
-#[tokio::test]
-async fn three_way_revert_context_only_files_only_and_both_preserve_invariants() {
+#[test]
+fn three_way_revert_context_only_files_only_and_both_preserve_invariants() {
     let tmp = TempDir::new().unwrap();
+    let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap();
+    rt.block_on(assert_three_way_revert(&tmp));
+    // Even on assertion failure, Tokio drops its actor before TempDir is dropped.
+    drop(rt);
+    tmp.close().expect("actor and store released the rewind fixture");
+}
+
+async fn assert_three_way_revert(tmp: &TempDir) {
     let ws_root = tmp.path().join("workspace");
     fs::create_dir_all(&ws_root).unwrap();
     let session_id = SessionId("sess-three-way".to_string());

@@ -1342,7 +1342,7 @@ struct BridgeProcessClient {
     kill_fn: Arc<dyn Fn() + Send + Sync>,
     closed: Arc<AtomicBool>,
     req_seq: AtomicU64,
-    terminated: AtomicBool,
+    terminated: Mutex<bool>,
 }
 
 impl BridgeProcessClient {
@@ -1359,7 +1359,7 @@ impl BridgeProcessClient {
             kill_fn: spawned.kill,
             closed: Arc::clone(&closed),
             req_seq: AtomicU64::new(1),
-            terminated: AtomicBool::new(false),
+            terminated: Mutex::new(false),
         });
 
         let stdout = spawned.stdout;
@@ -1537,8 +1537,11 @@ impl BridgeProcessClient {
 
     fn kill(&self) {
         self.closed.store(true, Ordering::Release);
-        if !self.terminated.swap(true, Ordering::AcqRel) {
+        // A second caller must wait for the first kill-and-reap, not just its start.
+        let mut terminated = self.terminated.lock().expect("process termination");
+        if !*terminated {
             (self.kill_fn)();
+            *terminated = true;
         }
     }
 }
@@ -1702,6 +1705,7 @@ pub struct ClaudeBridge {
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClaudeSessionEntry>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
+    closing: Mutex<tokio::task::JoinSet<()>>,
 }
 
 impl ClaudeBridge {
@@ -1725,6 +1729,7 @@ impl ClaudeBridge {
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            closing: Mutex::new(tokio::task::JoinSet::new()),
         }
     }
 
@@ -2127,19 +2132,17 @@ impl ClaudeBridge {
     /// 服务退出时关闭全部桥接进程与临时 MCP 配置，等待完成（带超时），再强杀残留进程。
     /// Close every bridge process on service exit, bounded by `timeout`, then force-kill leftovers.
     pub async fn shutdown(&self, timeout: Duration) -> usize {
-        let sids: Vec<String> = self
-            .sessions
-            .lock()
-            .expect("sessions")
-            .keys()
-            .cloned()
-            .collect();
-        for sid in &sids {
-            self.signal_session_cancel(sid);
-        }
-        let entries: Vec<Arc<tokio::sync::Mutex<ClaudeSessionEntry>>> = {
+        let deadline = tokio::time::Instant::now() + timeout;
+        let (mut closing, entries) = {
+            // Snapshot both sets under the same lock as close_session.
+            let mut closing = self.closing.lock().expect("closing sessions");
+            let sids: Vec<_> = self.sessions.lock().expect("sessions").keys().cloned().collect();
+            for sid in &sids {
+                self.signal_session_cancel(sid);
+            }
             let mut map = self.sessions.lock().expect("sessions");
-            sids.iter().filter_map(|sid| map.remove(sid)).collect()
+            let entries: Vec<_> = sids.iter().filter_map(|sid| map.remove(sid)).collect();
+            (std::mem::take(&mut *closing), entries)
         };
         let count = entries.len();
         let rpc_timeout = self.config.shutdown_timeout;
@@ -2163,7 +2166,7 @@ impl ClaudeBridge {
             }
             clients
         };
-        match tokio::time::timeout(timeout, graceful).await {
+        match tokio::time::timeout_at(deadline, graceful).await {
             Ok(clients) => {
                 for client in &clients {
                     client.kill();
@@ -2172,26 +2175,43 @@ impl ClaudeBridge {
             // 超时：entries 在超时的 future 内被丢弃，Drop 会强杀进程并清理临时文件。
             Err(_) => {}
         }
+        // A prior close_session may have removed a still-running child from sessions.
+        if tokio::time::timeout_at(deadline, async {
+            while closing.join_next().await.is_some() {}
+        })
+        .await
+        .is_err()
+        {
+            // A cancelled turn can still own its closed session entry. Force-reap
+            // its child even if aborting the close task does not drop that entry.
+            let clients: Vec<_> = self.active_turns.lock().expect("active_turns")
+                .values().filter_map(|turn| turn.process.clone()).collect();
+            for client in clients {
+                client.kill();
+            }
+            closing.shutdown().await;
+        }
         count
     }
 
     /// 关闭并清理会话进程与临时 MCP 配置 / Close session process and clean up temp files.
     pub fn close_session(&self, session_id: &str) {
+        let mut closing = self.closing.lock().expect("closing sessions");
+        while closing.try_join_next().is_some() {}
         self.signal_session_cancel(session_id);
         let removed = self.sessions.lock().expect("sessions").remove(session_id);
         if let Some(entry) = removed {
             let shutdown_timeout = self.config.shutdown_timeout;
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
-                rt.spawn(async move {
+                closing.spawn_on(async move {
                     let mut g = entry.lock().await;
-                    if let Some(proc_client) = g.process.take() {
+                    if let Some(proc_client) = g.process.as_ref() {
                         let _ = proc_client
                             .call_rpc("shutdown", json!({ "reason": "session_closed" }), shutdown_timeout)
                             .await;
-                        proc_client.kill();
                     }
                     g.cleanup_process_and_files();
-                });
+                }, &rt);
             } else if let Ok(mut g) = entry.try_lock() {
                 g.cleanup_process_and_files();
             }
@@ -3038,7 +3058,7 @@ mod review_tests {
             kill_fn: Arc::new(|| {}),
             closed: Arc::new(AtomicBool::new(false)),
             req_seq: AtomicU64::new(1),
-            terminated: AtomicBool::new(false),
+            terminated: Mutex::new(false),
         };
         let (old, _rx) = client.install_turn_channel().unwrap();
         assert!(client.install_turn_channel().is_err());

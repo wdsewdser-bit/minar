@@ -1183,8 +1183,23 @@ fn live_revision_boundaries_and_private_management_events() {
 }
 
 // 慢探针只占后台工作者，不占 WS select 循环 / A slow probe occupies a worker, never the WS select loop.
-#[tokio::test(flavor="multi_thread",worker_threads=2)]
-async fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
+#[test]
+fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
+    let mut f = Fixture::new();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    rt.block_on(assert_usage_refresh_does_not_block(&mut f));
+    // Let the runtime join the detached turn and connection tasks before removing the store.
+    drop(rt);
+    let Fixture { server, _dir, .. } = f;
+    drop(server);
+    _dir.close().expect("usage test released its store");
+}
+
+async fn assert_usage_refresh_does_not_block(f: &mut Fixture) {
     use harness_providers::agy_bridge::{AgyBridge,AgyBridgeConfig,AgyCommandRunner,SpawnedAgyTurn};
     use harness_server::runtime_bridge::{ProviderRegistry,ProviderEntry,RuntimeService};
     use harness_types::{ProviderError,ProviderId,Tier,ThinkingLevel,TierBindingInfo,TierBindingTarget};
@@ -1213,7 +1228,6 @@ async fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
             Box::pin(async {Ok(Box::pin(futures_util::stream::pending()) as harness_providers::ModelStream)})
         }
     }
-    let mut f=Fixture::new();
     let runner=Arc::new(Slow(AtomicUsize::new(0)));
     let registry=Arc::new(ProviderRegistry::new(f.server.dispatcher.clone()));
     registry.set_agy_bridge(Arc::new(AgyBridge::with_runner(AgyBridgeConfig {agents_dir:None,auto_register_mcp:false,..Default::default()},runner.clone())));
@@ -1227,7 +1241,7 @@ async fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
     tokio::time::timeout(Duration::from_secs(3),async {while !model_started.load(Ordering::SeqCst){tokio::task::yield_now().await;}}).await.unwrap();
     let run_id=f.server.auth.store.list_events(&sid,0,1000).unwrap().into_iter().find(|e|e.event_type=="run.started").unwrap().payload_json["run_id"].as_str().unwrap().to_owned();
     f.server=f.server.clone().with_runtime(runtime.clone());
-    let running=Running::start(&f).await;
+    let running=Running::start(f).await;
     let mut ws=running.connect(Some(&f.token),None,true).await.unwrap();initialize(&mut ws).await;
     call(&mut ws,"sub","event.subscribe",json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await;
     loop {if recv(&mut ws).await["method"]=="subscription.synced" {break;}}
