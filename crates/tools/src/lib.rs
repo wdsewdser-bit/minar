@@ -1,6 +1,7 @@
 //! harness-tools：宿主文件工具网关、两阶段 BLAKE3 快照日志与批次静默预检（W04）。
 //! harness-tools: host file tool gateway, two-phase BLAKE3 snapshot journal, and batch silent preflight (W04).
 
+pub mod browser;
 pub mod daemon;
 pub mod exec;
 pub mod files;

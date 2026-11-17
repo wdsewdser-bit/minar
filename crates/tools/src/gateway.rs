@@ -138,6 +138,7 @@ pub struct ToolGateway {
     jobs: JobRegistry,
     daemons: DaemonManager,
     attachment_session: Option<String>,
+    browser: crate::browser::BrowserSession,
 }
 
 impl ToolGateway {
@@ -168,6 +169,7 @@ impl ToolGateway {
         Self {
             workspace_root,
             store: store.clone(),
+            browser: crate::browser::BrowserService::global().session(features.enable_browser),
             features,
             journal: ChangeJournal::new(store),
             checker,
@@ -201,6 +203,10 @@ impl ToolGateway {
     }
 
     /// 返回工作区根目录 / Return workspace root path.
+    /// Clone before waiting on browser I/O; callers must release the gateway mutex.
+    pub fn browser(&self) -> crate::browser::BrowserSession { self.browser.clone() }
+    pub fn browser_store(&self) -> Store { self.store.clone() }
+
     pub fn workspace_root(&self) -> &Path {
         &self.workspace_root
     }
@@ -737,6 +743,7 @@ impl ToolGateway {
             ));
         }
         match name {
+            "browser" | "h.browser" => self.browser.call(args, Some(self.store.clone()), cancel),
             "read" | "h.read" => {
                 #[derive(Deserialize)]
                 struct Args {

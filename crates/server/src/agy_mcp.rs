@@ -18,7 +18,7 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 
-const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs"];
+const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser"];
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
@@ -26,6 +26,7 @@ struct SessionMcpRegistration {
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
     readonly: bool,
+    browser_enabled: bool,
     disable_subagent: bool,
     allow_session_logs: bool,
     turn_cancel: Arc<Mutex<CancellationToken>>,
@@ -131,6 +132,7 @@ impl AgyMcpServer {
                 workspace_root,
                 tool_runner,
                 readonly: false,
+                browser_enabled: true,
                 disable_subagent: false,
                 allow_session_logs: false,
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
@@ -153,6 +155,12 @@ impl AgyMcpServer {
     }
 
     /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
+    pub fn browser_enabled(&self, session_id: &str) -> bool {
+        self.inner.sessions.lock().expect("mcp_sessions").get(session_id).is_some_and(|r| r.browser_enabled && !r.readonly)
+    }
+    pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
+    }
     pub fn set_readonly(&self, session_id: &str, readonly: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.readonly = readonly;
@@ -284,6 +292,7 @@ async fn handle_mcp_tool(
     };
 
     if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
+        || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && !reg.allow_session_logs)
         || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob" | "session_logs"))
         || (reg.disable_subagent && req.tool == "subagent")

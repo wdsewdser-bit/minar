@@ -5,6 +5,11 @@ edition.workspace = true
 license.workspace = true
 
 [dependencies]
+base64 = "0.22"
+futures-util = { version = "0.3", features = ["sink"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio-tungstenite = "0.29"
+url = "2"
 getrandom = "0.2"
 blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 harness-store = { path = "../store" }

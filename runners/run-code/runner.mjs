@@ -425,6 +425,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     daemon_stop: function daemon_stop(id) {
       return invokeHost("h.daemon_stop", { id });
     },
+    browser: function browser(steps) {
+      return invokeHost("h.browser", { steps });
+    },
     mcp_list: function mcp_list() {
       return unsupported("h.mcp_list", "MCP client subsystem is not wired yet");
     },

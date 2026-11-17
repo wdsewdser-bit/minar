@@ -141,6 +141,19 @@ class RunnerHarness {
   }
 }
 
+test("h.browser is a thin JSON host callback without Node capability exposure", async (t) => {
+  const runner = new RunnerHarness(async (msg) => {
+    assert.equal(msg.tool, "h.browser");
+    assert.deepEqual(msg.args, { steps: [{ action: "open", url: "about:blank" }] });
+    return { completed: [{ step: 0 }], error: null };
+  });
+  t.after(() => runner.close());
+  await runner.ready();
+  const result = await runner.exec("browser", 'return await h.browser([{action:"open",url:"about:blank"}]);');
+  assert.equal(result.ok, true);
+  assert.deepEqual(result.value, { completed: [{ step: 0 }], error: null });
+});
+
 test("warm runner wakeup latency and persistent reuse", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());

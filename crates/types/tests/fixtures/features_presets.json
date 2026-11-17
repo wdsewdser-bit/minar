@@ -1,5 +1,6 @@
 {
   "ultra_saver": {
+    "enable_browser": true,
     "enable_prefetch": true,
     "enable_rationale": true,
     "enable_rewind_squash": true,
@@ -13,6 +14,7 @@
     "tool_surface_mode": "compact_2"
   },
   "balanced": {
+    "enable_browser": true,
     "enable_prefetch": false,
     "enable_rationale": false,
     "enable_rewind_squash": true,
@@ -26,6 +28,7 @@
     "tool_surface_mode": "classic_tools"
   },
   "vanilla_classic": {
+    "enable_browser": true,
     "enable_prefetch": false,
     "enable_rationale": false,
     "enable_rewind_squash": false,

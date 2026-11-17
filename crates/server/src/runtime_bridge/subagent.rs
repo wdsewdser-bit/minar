@@ -651,9 +651,11 @@ impl SessionToolRunner {
                 child.slump_context = Default::default();
                 child.rationale_repairs = Default::default();
                 child.observations = Default::default();
+                child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled());
                 let mut features = child.features.lock().expect("features").clone();
                 features.enable_anti_slump = false;
                 features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
+                features.enable_browser = child.browser.enabled();
                 child.features = Arc::new(Mutex::new(features.clone()));
                 let schema = if readonly {
                     build_readonly_subagent_schema(features.enable_rationale)
@@ -669,6 +671,7 @@ impl SessionToolRunner {
                     .agy_mcp()
                     .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
                 registry.agy_mcp().set_readonly(&child_id, readonly);
+                registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
                 registry.agy_mcp().set_allow_session_logs(&child_id, readonly);
                 registry.agy_mcp().set_disable_subagent(&child_id, true);
                 registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
@@ -887,6 +890,7 @@ impl SessionToolRunner {
                 readonly,
                 disable_subagent: true,
                 allow_session_logs: readonly,
+                disable_browser: readonly || !self.browser.enabled(),
                 on_turn_tool_cancel: None,
             });
             let mut stream = bridge
@@ -940,6 +944,7 @@ impl SessionToolRunner {
                 rationale_schema_legacy: false,
                 readonly,
                 allow_session_logs: readonly,
+                disable_browser: readonly || !self.browser.enabled(),
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
             };
