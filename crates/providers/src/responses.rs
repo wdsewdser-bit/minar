@@ -348,6 +348,12 @@ fn convert_responses_messages(
                         Block::SystemSquash { summary, .. } => {
                             content.push(json!({ "type": "input_text", "text": summary }));
                         }
+                        Block::HarnessNote { source, text } => {
+                            content.push(json!({
+                                "type": "input_text",
+                                "text": harness_types::format_harness_note(source, text),
+                            }));
+                        }
                         Block::ToolResult { call_id, content: out, .. } => {
                             if !content.is_empty() {
                                 items.push(json!({
@@ -433,7 +439,8 @@ fn convert_responses_messages(
                         | Block::ToolResult { .. }
                         | Block::Image { .. }
                         | Block::PrefetchedContext { .. }
-                        | Block::SystemSquash { .. } => {}
+                        | Block::SystemSquash { .. }
+                        | Block::HarnessNote { .. } => {}
                     }
                 }
                 if !assistant_content.is_empty() {

@@ -786,7 +786,10 @@ fn render_pinned_message(msg: &Message) -> Option<String> {
                     parts.push(summary.trim().to_string());
                 }
             }
-            Block::Reasoning { .. } | Block::ToolResult { .. } | Block::PrefetchedContext { .. } => {}
+            Block::Reasoning { .. }
+            | Block::ToolResult { .. }
+            | Block::PrefetchedContext { .. }
+            | Block::HarnessNote { .. } => {}
         }
     }
     for n in &msg.extracted_notes {
@@ -1111,7 +1114,10 @@ fn skeletonize_message(msg: &Message, _features: &HarnessFeatures) -> Option<Str
         match block {
             // 100% 剥离机器载荷：thinking、tool_result 原始输出、预取切片
             // Strip machine payloads: thinking, raw tool_result, prefetched slices.
-            Block::Reasoning { .. } | Block::ToolResult { .. } | Block::PrefetchedContext { .. } => {}
+            Block::Reasoning { .. }
+            | Block::ToolResult { .. }
+            | Block::PrefetchedContext { .. }
+            | Block::HarnessNote { .. } => {}
             Block::Text { text } => {
                 let normalized = normalize_newlines(text);
                 // Pin 消息永不脱水长代码块；非 Pin 助手消息按 15 行阈值脱水

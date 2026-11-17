@@ -464,6 +464,12 @@ fn convert_chat_messages(
                         Block::SystemSquash { summary, .. } => {
                             parts.push(json!({ "type": "text", "text": summary }));
                         }
+                        Block::HarnessNote { source, text } => {
+                            parts.push(json!({
+                                "type": "text",
+                                "text": harness_types::format_harness_note(source, text),
+                            }));
+                        }
                         Block::ToolResult { call_id, content, .. } => {
                             tool_results.push(json!({
                                 "role": "tool",

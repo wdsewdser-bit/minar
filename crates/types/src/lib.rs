@@ -16,7 +16,7 @@ pub use backend::{
 };
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 pub use events::{
-    BlobRef, Block, EphemeralNotification, EventEnvelope, Message, NativeItem, NoteTag,
+    format_harness_note, BlobRef, Block, EphemeralNotification, EventEnvelope, Message, NativeItem, NoteTag,
     PersistentEvent, PrefetchedSlice, Provenance, Role, PERSISTENT_EVENT_TYPES,
 };
 pub use features::{

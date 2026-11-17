@@ -949,7 +949,11 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             assert!(reqs.iter().any(|req| req.tier == Tier::Med && req.model_id == "model-a" && req.run_id.as_str().contains("subagent")), "subagent must use med tier");
                             let main_last = reqs.iter().filter(|req| !req.run_id.as_str().contains("subagent")).last().unwrap();
                             assert_eq!(main_last.model_id, "model-low");
-                            assert!(tool_outputs(main_last).join("\n").contains("ANTI-SLUMP SUBAGENT"));
+                            let tool_out = tool_outputs(main_last).join("\n");
+                            assert!(!tool_out.contains("ANTI-SLUMP SUBAGENT"));
+                            assert!(!tool_out.contains("subagent advice: check exit code"));
+                            let tail = main_last.messages.last().expect("tail message");
+                            assert!(matches!(tail.blocks.last(), Some(harness_types::Block::HarnessNote { source, text }) if source == "harness_runtime" && text.contains("subagent advice: check exit code")));
                         } else {
                             assert!(reqs.iter().all(|req| req.model_id == "model-low"));
                             assert!(tool_outputs(reqs.last().unwrap()).join("\n").contains("ANTI-SLUMP"));

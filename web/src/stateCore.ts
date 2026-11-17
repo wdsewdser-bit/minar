@@ -440,6 +440,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     case "message.finalized": {
       const messageId = String(d.message_id ?? "");
       const role = String(d.role ?? "assistant");
+      if (role === "harness_note") break;
       const live = next.liveBlocks[messageId];
       const text =
         typeof d.text === "string"

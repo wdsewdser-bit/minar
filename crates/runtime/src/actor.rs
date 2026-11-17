@@ -130,6 +130,9 @@ pub struct ToolExecResult {
     /// 有序内部结果：None 成功重置，Some 失败。/ Ordered inner outcomes: None resets on success, Some records failure.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub slump_outcomes: Vec<Option<SlumpSignal>>,
+    /// Harness 运行时补充通告（独立通道注入，不混入工具输出）。/ Harness runtime notes injected outside tool results.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub harness_notes: Vec<(String, String)>,
 }
 
 impl ToolExecResult {
@@ -144,7 +147,14 @@ impl ToolExecResult {
             preflight_status: None,
             slump_signal: None,
             slump_outcomes: Vec::new(),
+            harness_notes: Vec::new(),
         }
+    }
+
+    /// 附加一条 Harness 运行时通告，在工具结果之后独立注入。/ Attach a Harness runtime note injected after tool results.
+    pub fn with_harness_note(mut self, source: impl Into<String>, text: impl Into<String>) -> Self {
+        self.harness_notes.push((source.into(), text.into()));
+        self
     }
 
     /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
@@ -2064,6 +2074,7 @@ where
                 }
 
                 let mut tool_result_blocks = Vec::with_capacity(executed.len());
+                let mut harness_note_blocks = Vec::new();
                 for (tc, mut res) in executed {
                     if tc.input.get("squash_transaction").and_then(Value::as_bool) == Some(true) {
                         turn.explicit_squash_requested = true;
@@ -2096,6 +2107,11 @@ where
                     }
 
                     let escalation_record = self.observe_tool_slump(&mut turn, &tc.name, &mut res);
+                    for (source, text) in std::mem::take(&mut res.harness_notes) {
+                        if !text.trim().is_empty() {
+                            harness_note_blocks.push(Block::HarnessNote { source, text });
+                        }
+                    }
 
                     turn.tool_outputs.push(ToolOutputRecord {
                         call_id: tc.call_id.clone(),
@@ -2115,6 +2131,14 @@ where
                 let tool_msg =
                     self.make_message(Role::Tool, tool_result_blocks, Provenance::CoreSynthetic);
                 turn.messages.push(tool_msg);
+                if !harness_note_blocks.is_empty() {
+                    let note_msg = self.make_message(
+                        Role::User,
+                        harness_note_blocks,
+                        Provenance::CoreSynthetic,
+                    );
+                    turn.messages.push(note_msg);
+                }
 
                 if turn.steps_executed >= self.max_steps_per_turn {
                     self.finish_turn(

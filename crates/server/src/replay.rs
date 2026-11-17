@@ -397,6 +397,9 @@ impl Dispatcher {
                             event["data"]["reasoning"] = json!(message.blocks.iter().filter_map(|b|if let harness_types::Block::Reasoning{text,..}=b {Some(text.as_str())}else{None}).collect::<Vec<_>>().join("\n"));
                             if let harness_types::Provenance::Model{model_id,..}=&message.source {event["data"]["selected_model"]=json!(model_id);}
                             if let Some(model)=message.native_items.iter().rev().find(|i|i.kind=="actual_model").and_then(|i|i.payload["model"].as_str()) {event["data"]["actual_model"]=json!(model);}
+                            if message.source == harness_types::Provenance::CoreSynthetic && !message.blocks.is_empty() && message.blocks.iter().all(|b| matches!(b, harness_types::Block::HarnessNote { .. })) {
+                                event["data"]["role"] = json!("harness_note");
+                            }
                             let text = message.blocks.iter().filter_map(|b| match b { harness_types::Block::Text {text} => Some(text.as_str()), harness_types::Block::SystemSquash {summary,..} => Some(summary.as_str()), _ => None }).collect::<Vec<_>>().join("\n");
                             if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
                                 let sid=event["stream_id"].as_str().unwrap_or("");

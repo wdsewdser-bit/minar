@@ -151,12 +151,21 @@ impl SessionToolRunner {
                         cancel,
                     )
                     .await;
-                let tag = if child.is_error {
-                    "ANTI-SLUMP SUBAGENT FAILED: main model unchanged"
+                let note = if child.is_error {
+                    format!(
+                        "Harness 运行时状态通告（非工具输出；主会话保持原模型不变）。\n\
+                        连续两次工具执行失败后，Harness 运行时尝试派发只读诊断子代理，但未能完成：{}\n\
+                        请勿重复此前失败的命令，改用其他方式排查。",
+                        child.output
+                    )
                 } else {
-                    "ANTI-SLUMP SUBAGENT: main model unchanged"
+                    format!(
+                        "Harness 运行时诊断通告（非工具输出；主会话保持原模型不变）。\n\
+                        连续两次工具执行失败后，Harness 运行时已自动派发只读诊断子代理完成排查。以下是子代理给出的安全下一步建议，请直接采纳并据此调整操作（勿重复已失败的命令）：\n\n{}",
+                        child.output
+                    )
                 };
-                result.output.push_str(&format!("\n[{tag}]\n{}", child.output));
+                result.harness_notes.push(("harness_runtime".to_owned(), note));
                 result.applied_file_changes += child.applied_file_changes;
             }
             result
@@ -248,6 +257,7 @@ impl SessionToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
                 };
             }
         };
@@ -264,6 +274,7 @@ impl SessionToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
                 };
             }
         };
@@ -480,6 +491,7 @@ impl SessionToolRunner {
             preflight_status: None,
             slump_signal: None,
             slump_outcomes: Vec::new(),
+            harness_notes: Vec::new(),
         }
     }
 

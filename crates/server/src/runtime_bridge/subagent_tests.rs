@@ -310,10 +310,39 @@ anchor line 2
     assert!(brief_text.contains("anchor line 1"));
     assert!(brief_text.contains("前面失败的做法不要重试"));
 
-    // Main step 3 received injected subagent conclusion.
-    let step3_msgs = serde_json::to_string(&main_reqs[2].messages).unwrap();
-    assert!(step3_msgs.contains("ANTI-SLUMP SUBAGENT: main model unchanged"));
-    assert!(step3_msgs.contains("SUBAGENT_DIAGNOSIS: fix exit code"));
+    // Main step 3 received subagent conclusion via HarnessNote at the tail, NOT inside ToolResult.
+    let tool_results_text: String = main_reqs[2]
+        .messages
+        .iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b {
+            harness_types::Block::ToolResult { content, .. } => Some(content.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(!tool_results_text.contains("SUBAGENT_DIAGNOSIS"), "subagent conclusion must not be mixed into ToolResult");
+    assert!(!tool_results_text.contains("ANTI-SLUMP"), "legacy anti-slump tag must not appear in ToolResult");
+
+    let tail_msg = main_reqs[2].messages.last().expect("tail message");
+    assert_eq!(tail_msg.source, harness_types::Provenance::CoreSynthetic);
+    assert!(matches!(main_reqs[2].messages.get(main_reqs[2].messages.len() - 2).map(|m| m.role), Some(Role::Tool)));
+    let note_text = tail_msg
+        .blocks
+        .iter()
+        .find_map(|b| match b {
+            harness_types::Block::HarnessNote { source, text } if source == "harness_runtime" => Some(text.as_str()),
+            _ => None,
+        })
+        .expect("tail message must contain Block::HarnessNote from harness_runtime");
+    assert!(note_text.contains("Harness 运行时"), "must attribute to Harness runtime: {note_text}");
+    assert!(note_text.contains("SUBAGENT_DIAGNOSIS: fix exit code"));
+    for forbidden in ["思考", "reasoning", "推理", "ANTI-SLUMP SUBAGENT"] {
+        assert!(!note_text.to_lowercase().contains(&forbidden.to_lowercase()), "forbidden wording {forbidden} in {note_text}");
+    }
+    // Earlier cached prefix messages remain untouched.
+    let prefix_len = main_reqs[1].messages.len();
+    assert_eq!(&main_reqs[2].messages[..prefix_len], &main_reqs[1].messages[..]);
 
     // Events persisted in SQLite.
     let started = f.events(&sid, "subagent.started");
@@ -398,8 +427,12 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     assert!(r1.is_error);
     let r2 = runner_arc.execute(CallId::new("auto-to-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), runner_cancel).await;
     assert!(r2.is_error);
-    assert!(r2.output.contains("ANTI-SLUMP SUBAGENT FAILED"), "{}", r2.output);
-    assert!(r2.output.contains("deadline exceeded"), "{}", r2.output);
+    assert!(!r2.output.contains("ANTI-SLUMP SUBAGENT"), "{}", r2.output);
+    assert!(!r2.output.contains("deadline exceeded"), "{}", r2.output);
+    assert_eq!(r2.harness_notes.len(), 1);
+    assert_eq!(r2.harness_notes[0].0, "harness_runtime");
+    assert!(r2.harness_notes[0].1.contains("Harness 运行时"), "{}", r2.harness_notes[0].1);
+    assert!(r2.harness_notes[0].1.contains("deadline exceeded"), "{}", r2.harness_notes[0].1);
     assert!(hung_flag.load(Ordering::SeqCst));
     let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
     assert_eq!(sub_states.len(), 1);
@@ -619,4 +652,93 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     assert_eq!(started[0]["provider"], "cb");
     assert_eq!(started[0]["model"], "claude-med");
     bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+
+#[test]
+fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_prefixes() {
+    use harness_providers::{anthropic::{AnthropicConfig, AnthropicProvider}, chat_completions::{ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider}, RequestProvider};
+    let sys = vec!["static-layer-1".to_owned(), "static-layer-2".to_owned()];
+    let tools_schema = json!({"mode": "classic_tools", "tools": [{"name": "bash", "description": "run", "parameters": {"type": "object", "properties": {"cmd": {"type": "string"}}, "required": ["cmd"]}}]});
+    let mk_msg = |id: &str, seq: u64, role: Role, blocks: Vec<Block>| harness_types::Message {
+        id: harness_types::MessageId::new(id),
+        seq,
+        role,
+        blocks,
+        extracted_notes: vec![],
+        skeletal_summary: String::new(),
+        canonical_bytes_ref: None,
+        source: harness_types::Provenance::CoreSynthetic,
+        is_pinned: false,
+        complete: seq < 3,
+        native_items: vec![],
+    };
+    let base_msgs = vec![
+        mk_msg("u1", 1, Role::User, vec![Block::Text { text: "turn 1".into() }]),
+        mk_msg("a1", 2, Role::Assistant, vec![Block::ToolUse { call_id: CallId::new("c1"), name: "bash".into(), input: json!({"cmd": "exit 1"}), rationale: None }]),
+        mk_msg("t1", 3, Role::Tool, vec![Block::ToolResult { call_id: CallId::new("c1"), content: "exit 1".into(), is_error: true, artifact_ref: None }]),
+    ];
+    let mut with_note_msgs = base_msgs.clone();
+    with_note_msgs.push(mk_msg(
+        "n1",
+        4,
+        Role::User,
+        vec![Block::HarnessNote {
+            source: "harness_runtime".into(),
+            text: "Harness 运行时诊断通告：改用 python3 测试。".into(),
+        }],
+    ));
+
+    let mk_req = |msgs| PreparedRequest {
+        session_id: SessionId::new("s1"),
+        run_id: RunId::new("r1"),
+        step_id: StepId::new("st1"),
+        provider_id: ProviderId::new("p1"),
+        model_id: "claude-sonnet-5-5".into(),
+        tier: Tier::Med,
+        thinking: ThinkingLevel::Off,
+        quota_bucket_id: QuotaBucketId::new("q1"),
+        system_layers: sys.clone(),
+        messages: msgs,
+        tools_schema: tools_schema.clone(),
+        max_output_tokens: 1024,
+    };
+
+    let anth = AnthropicProvider::new(AnthropicConfig {
+        api_key: Some("sk-test".into()),
+        ..Default::default()
+    });
+    let w_base = anth.prepare(mk_req(base_msgs.clone())).unwrap();
+    let w_note = anth.prepare(mk_req(with_note_msgs.clone())).unwrap();
+    assert_eq!(w_base.payload["system"], w_note.payload["system"], "Anthropic system prefix must remain identical");
+    assert_eq!(w_base.payload["tools"], w_note.payload["tools"], "Anthropic tools prefix must remain identical");
+    assert_eq!(harness_providers::anthropic::count_cache_breakpoints(&w_base.payload), harness_providers::anthropic::count_cache_breakpoints(&w_note.payload));
+    let anth_last = w_note.payload["messages"].as_array().unwrap().last().unwrap();
+    let anth_last_blocks = anth_last["content"].as_array().unwrap();
+    assert_eq!(anth_last_blocks[0]["type"], "tool_result");
+    assert_eq!(anth_last_blocks[0]["content"], "exit 1");
+    assert_eq!(anth_last_blocks[1]["type"], "text");
+    assert!(anth_last_blocks[1]["text"].as_str().unwrap().contains("<harness_note source=\"harness_runtime\">"));
+
+    let chat = ChatCompletionsProvider::new(ChatCompletionsConfig {
+        dialect: ChatCompletionsDialect::DeepSeek,
+        base_url: "http://127.0.0.1:8788/v1".into(),
+        api_key: Some("sk-test".into()),
+        cache_ttl_secs: 300,
+        strip_historical_thinking: false,
+        stream_include_usage: true,
+        default_quota_bucket_id: QuotaBucketId::new("q1"),
+        retry_policy: Default::default(),
+        http_timeouts: Default::default(),
+    });
+    let mut r_chat = mk_req(with_note_msgs);
+    r_chat.model_id = "deepseek-v4.1-flash".into();
+    let w_chat = chat.prepare(r_chat).unwrap();
+    let msgs = w_chat.payload["messages"].as_array().unwrap();
+    let tool_msg = &msgs[msgs.len() - 2];
+    let tail_msg = &msgs[msgs.len() - 1];
+    assert_eq!(tool_msg["role"], "tool");
+    assert_eq!(tool_msg["content"], "exit 1");
+    assert_eq!(tail_msg["role"], "user");
+    assert!(tail_msg["content"].as_str().unwrap().contains("<harness_note source=\"harness_runtime\">"));
 }

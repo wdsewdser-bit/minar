@@ -489,7 +489,7 @@ fn is_real_user_message(msg: &Message) -> bool {
         && msg
             .blocks
             .iter()
-            .any(|b| !matches!(b, Block::ToolResult { .. }))
+            .any(|b| !matches!(b, Block::ToolResult { .. } | Block::HarnessNote { .. }))
 }
 
 fn convert_anthropic_messages(
@@ -609,6 +609,12 @@ fn convert_anthropic_messages(
                 }
                 Block::SystemSquash { summary, .. } => {
                     blocks_out.push(json!({ "type": "text", "text": summary }));
+                }
+                Block::HarnessNote { source, text } => {
+                    blocks_out.push(json!({
+                        "type": "text",
+                        "text": harness_types::format_harness_note(source, text),
+                    }));
                 }
             }
         }

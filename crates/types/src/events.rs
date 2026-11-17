@@ -117,6 +117,15 @@ pub enum Block {
         summary: String,
         squashed_through_seq: u64,
     },
+    HarnessNote {
+        source: String,
+        text: String,
+    },
+}
+
+/// Format a Harness runtime note block for model consumption without mixing into tool outputs.
+pub fn format_harness_note(source: &str, text: &str) -> String {
+    format!("<harness_note source=\"{source}\">\n{text}\n</harness_note>")
 }
 
 /// 消息来源溯源 / Message provenance metadata.

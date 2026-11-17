@@ -85,6 +85,16 @@ pub(crate) fn normalize_message(msg: &Message) -> Message {
                     changed = true;
                 }
             }
+            Block::HarnessNote { source, text } => {
+                if source.contains('\r') {
+                    *source = normalize_newlines(source);
+                    changed = true;
+                }
+                if text.contains('\r') {
+                    *text = normalize_newlines(text);
+                    changed = true;
+                }
+            }
             Block::ToolUse { rationale, .. } => {
                 if let Some(r) = rationale {
                     if r.contains('\r') {
@@ -237,5 +247,6 @@ pub fn estimate_block_tokens(block: &Block) -> u64 {
             })
             .sum(),
         Block::SystemSquash { summary, .. } => estimate_tokens(summary) + 8,
+        Block::HarnessNote { source, text } => estimate_tokens(source) + estimate_tokens(text) + 8,
     }
 }

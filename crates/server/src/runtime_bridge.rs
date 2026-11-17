@@ -1664,7 +1664,7 @@ fn rationale_retry_result(retryable: bool) -> ToolExecResult {
             }
         }).to_string(),
         is_error:true, applied_file_changes:0, squash_requested:false,
-        tracked_op_succeeded:false, preflight_status:None, slump_signal:None, slump_outcomes:Vec::new(),
+        tracked_op_succeeded:false, preflight_status:None, slump_signal:None, slump_outcomes:Vec::new(), harness_notes:Vec::new(),
     }
 }
 
@@ -1700,6 +1700,7 @@ impl ToolRunner for SessionToolRunner {
                 result.preflight_status = None;
                 result.slump_signal = None;
                 result.slump_outcomes.clear();
+                result.harness_notes.clear();
                 return Box::pin(async move { result });
             }
             // Reserve the one repair before awaiting. Concurrent/late repeats never execute twice.
@@ -1794,6 +1795,7 @@ impl SessionToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
                 };
             }
 
@@ -1829,6 +1831,7 @@ impl SessionToolRunner {
                         preflight_status: None,
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     };
                 };
                 let squash_transaction = input
@@ -1975,6 +1978,7 @@ impl SessionToolRunner {
                                     preflight_status: pf_status,
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
+                                    harness_notes: Vec::new(),
                                 }
                             }
                             Ok(outcome) => {
@@ -2014,6 +2018,7 @@ impl SessionToolRunner {
                                     preflight_status: pf_status,
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
+                                    harness_notes: Vec::new(),
                                 }
                             }
                             Err(err) => {
@@ -2045,6 +2050,7 @@ impl SessionToolRunner {
                                     preflight_status: pf_status,
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
+                                    harness_notes: Vec::new(),
                                 }
                             }
                         }
@@ -2077,6 +2083,7 @@ impl SessionToolRunner {
                             preflight_status: None,
                             slump_signal: None,
                             slump_outcomes: Vec::new(),
+                            harness_notes: Vec::new(),
                         }
                     }
                 };
@@ -2110,6 +2117,7 @@ impl SessionToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
                 };
             }
 
@@ -2146,6 +2154,7 @@ impl SessionToolRunner {
                         preflight_status: None,
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     };
                 }
 
@@ -2167,6 +2176,7 @@ impl SessionToolRunner {
                         preflight_status: None,
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     };
                 };
 
@@ -2182,6 +2192,7 @@ impl SessionToolRunner {
                             preflight_status: None,
                             slump_signal: None,
                             slump_outcomes: Vec::new(),
+                            harness_notes: Vec::new(),
                         };
                     }
                     _ = tokio::time::sleep_until(deadline) => {
@@ -2217,6 +2228,7 @@ impl SessionToolRunner {
                         preflight_status: None,
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     };
                 }
             }
@@ -2311,6 +2323,7 @@ impl SessionToolRunner {
                         preflight_status: pf_status,
                         slump_signal,
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     }
                 }
                 Err(err) => {
@@ -2343,6 +2356,7 @@ impl SessionToolRunner {
                         preflight_status: None,
                         slump_signal: err.rejection_code().and_then(harness_runtime::SlumpSignal::from_rejection_code),
                         slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(),
                     }
                 }
             }
@@ -4783,6 +4797,7 @@ fn message_text(m: &Message) -> String {
         Block::Text { text } => Some(text.clone()),
         Block::SystemSquash { summary, .. } => Some(summary.clone()),
         Block::PrefetchedContext { slices } => Some(slices.iter().map(|s|format!("<prefetched_slice path=\"{}\" lines=\"{}-{}\" rev=\"{}\">\n{}\n</prefetched_slice>",s.path,s.start_line,s.end_line,s.rev_short,s.verbatim_lines)).collect::<Vec<_>>().join("\n")),
+        Block::HarnessNote { source, text } => Some(harness_types::format_harness_note(source, text)),
         _ => None,
     }).collect::<Vec<_>>().join("\n")
 }

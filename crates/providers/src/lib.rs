@@ -275,7 +275,7 @@ pub(crate) fn active_turn_start_index(messages: &[Message]) -> usize {
             m.role == Role::User
                 && m.blocks
                     .iter()
-                    .any(|b| !matches!(b, Block::ToolResult { .. }))
+                    .any(|b| !matches!(b, Block::ToolResult { .. } | Block::HarnessNote { .. }))
         })
         .unwrap_or(0)
 }
