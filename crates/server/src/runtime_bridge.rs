@@ -5803,6 +5803,10 @@ fn append_internal_event(
                      ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
                     (&evt_id, &sid, next_seq, &etype, at_ms, &rid, &payload_str),
                 )?;
+                if let Err(e) = harness_store::metering::project_event_in_tx(tx, &sid, &etype, rid.as_deref(), &payload, at_ms) {
+                    eprintln!("metering {etype} transaction failed for {sid}: {e}");
+                    return Err(e);
+                }
                 if etype == "run.started" {
                     tx.execute("UPDATE session SET state='running',active_tier=COALESCE(json_extract(?3,'$.tier'),active_tier),updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid,&payload_str))?;
                 } else if etype == "run.finished" {
@@ -5965,6 +5969,8 @@ mod w11_review_tests;
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
+#[cfg(test)]
+mod metering_tests;
 #[cfg(test)]
 #[path="decision_settings_tests.rs"]
 mod decision_settings_tests;

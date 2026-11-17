@@ -10,14 +10,20 @@ fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs() {
     let f=Fixture::new(); let sid=f.create();
-    let permission=abandon(&f,&sid,"old-run");
     append_internal_event(&f.service.dispatcher,&sid,"run.started",Some("done"),json!({"run_id":"done"}),None,auth::now_ms()).unwrap();
     append_internal_event(&f.service.dispatcher,&sid,"run.finished",Some("done"),json!({"status":"succeeded"}),None,auth::now_ms()).unwrap();
+    // The durable run table enforces one active parent run per session.
+    let permission=abandon(&f,&sid,"old-run");
     let restored=f.restart();
     let finished=f.events(&sid,"run.finished");
     assert_eq!(finished.len(),2);
     assert_eq!(finished[1]["status"],"cancelled");
     assert_eq!(finished[1]["reason"],"宿主重启中断，可重试");
+    f.service.store.read_with(|c| {
+        assert_eq!(c.query_row("SELECT state FROM run WHERE id='old-run'", [], |r| r.get::<_,String>(0))?, "cancelled");
+        assert_eq!(c.query_row("SELECT count(*) FROM usage WHERE run_id IN ('old-run','done') AND source='unknown'", [], |r| r.get::<_,i64>(0))?, 2);
+        Ok(())
+    }).unwrap();
     let resolved=f.events(&sid,"permission.resolved");
     assert_eq!(resolved.len(),1); assert_eq!(resolved[0]["permission_id"],permission);
     let seq=f.seq(&sid); let _again=f.restart(); assert_eq!(seq,f.seq(&sid));

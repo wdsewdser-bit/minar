@@ -36,6 +36,7 @@ struct SubagentPartialState {
     completed_texts: Vec<String>,
     tool_findings: Vec<String>,
     usage: Option<TokenUsage>,
+    actual_model: Option<String>,
 }
 
 impl SubagentPartialState {
@@ -71,6 +72,13 @@ impl SubagentPartialState {
                 acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
                 acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
                 acc.cache_write_tokens = acc.cache_write_tokens.saturating_add(u.cache_write_tokens);
+                acc.cache_write_known = acc.cache_write_known && u.cache_write_known;
+                acc.cache_write_5m_tokens = match (acc.cache_write_5m_tokens, u.cache_write_5m_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)), _ => None,
+                };
+                acc.cache_write_1h_tokens = match (acc.cache_write_1h_tokens, u.cache_write_1h_tokens) {
+                    (Some(a), Some(b)) => Some(a.saturating_add(b)), _ => None,
+                };
                 acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
                     (Some(a), Some(b)) => Some(a.saturating_add(b)),
                     (Some(a), None) => Some(a),
@@ -587,6 +595,8 @@ impl SessionToolRunner {
 
         let mut total_changes = 0usize;
         let mut usage_out: Option<TokenUsage> = None;
+        let mut actual_model: Option<String> = None;
+        let mut usage_request_key = call_id.to_string();
         let mut resolved_provider: Option<String> = None;
         let mut resolved_model: Option<String> = None;
         let mut timed_out = false;
@@ -622,8 +632,13 @@ impl SessionToolRunner {
                 let child_id = format!(
                     "{}-subagent-{}",
                     self.session_id,
-                    auth::random_secret().unwrap_or_else(|_| call_id.to_string())
+                    auth::random_secret().unwrap_or_else(|e| {
+                        eprintln!("subagent invocation id generation failed for {call_id}: {e}");
+                        format!("{}-{}", call_id, auth::now_ms())
+                    })
                 );
+                // Provider tool call IDs may repeat across turns; the child invocation is unique.
+                usage_request_key = child_id.clone();
                 let child_cancel = cancel.child_token();
                 let guard = ChildGuard {
                     registry: registry.clone(),
@@ -734,6 +749,7 @@ impl SessionToolRunner {
                     total_changes += work_changes;
                 }
                 usage_out = partial_state.lock().expect("partial").usage.clone();
+                actual_model = partial_state.lock().expect("partial").actual_model.clone();
                 drop(guard);
                 outcome
             } else {
@@ -773,6 +789,8 @@ impl SessionToolRunner {
                 "summary": summary,
                 "error": error_reason,
                 "usage": usage_out,
+                "actual_model": actual_model,
+                "usage_request_key": usage_request_key,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
@@ -802,6 +820,8 @@ impl SessionToolRunner {
                 "output_truncated": out_truncated,
                 "error": error_reason,
                 "usage": usage_out,
+                "actual_model": actual_model,
+                "usage_request_key": usage_request_key,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
@@ -890,6 +910,9 @@ impl SessionToolRunner {
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
                     }
+                    BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
+                        partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
+                    }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
                         partial_state.lock().expect("partial").add_usage(usage);
                     }
@@ -940,6 +963,9 @@ impl SessionToolRunner {
                         }
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
+                    }
+                    BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
+                        partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
                     }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
                         partial_state.lock().expect("partial").add_usage(usage);
@@ -1013,6 +1039,9 @@ impl SessionToolRunner {
                             name,
                             input,
                         } => calls.push((call_id, name, input)),
+                        ModelEvent::NativeItemCaptured { item } if item.kind == "actual_model" => {
+                            partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
+                        }
                         ModelEvent::Usage { usage } => {
                             partial_state.lock().expect("partial").add_usage(usage);
                         }

@@ -384,11 +384,11 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
                 input_tokens: 100,
                 output_tokens: 20,
                 cache_read_tokens: 0,
-                cache_write_tokens: 0,
+                cache_write_tokens: 15,
                 reasoning_tokens: None,
-                cache_write_known: false,
-                cache_write_5m_tokens: None,
-                cache_write_1h_tokens: None,
+                cache_write_known: true,
+                cache_write_5m_tokens: Some(5),
+                cache_write_1h_tokens: Some(10),
                 quota_bucket_id: None,
             },
         },
@@ -402,11 +402,11 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
                 input_tokens: 150,
                 output_tokens: 35,
                 cache_read_tokens: 0,
-                cache_write_tokens: 0,
+                cache_write_tokens: 15,
                 reasoning_tokens: None,
-                cache_write_known: false,
-                cache_write_5m_tokens: None,
-                cache_write_1h_tokens: None,
+                cache_write_known: true,
+                cache_write_5m_tokens: Some(5),
+                cache_write_1h_tokens: Some(10),
                 quota_bucket_id: None,
             },
         },
@@ -462,6 +462,11 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     assert!(!meta.timed_out);
     assert_eq!(meta.token_usage.as_ref().unwrap().input_tokens, 250);
     assert_eq!(meta.token_usage.as_ref().unwrap().output_tokens, 55);
+    f.service.store.read_with(|c| {
+        assert_eq!(c.query_row("SELECT count(*),sum(input_uncached),sum(output_total),sum(cache_write_total),sum(cache_write_5m),sum(cache_write_1h) FROM usage WHERE purpose='prefetch'",[],|r|Ok((r.get::<_,i64>(0)?,r.get::<_,i64>(1)?,r.get::<_,i64>(2)?,r.get::<_,i64>(3)?,r.get::<_,i64>(4)?,r.get::<_,i64>(5)?)))?,(1,250,55,30,10,20));
+        assert_eq!(c.query_row("SELECT count(*) FROM usage WHERE purpose='main'",[],|r|r.get::<_,i64>(0))?,0);
+        Ok(())
+    }).unwrap();
 
     // Verify subagent request only exposed readonly tools (read/grep/glob/session_logs) and tier=low.
     let sub_reqs = f.model.requests.lock().unwrap();
