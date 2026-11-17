@@ -17,12 +17,14 @@ export function DecisionSettings(props: { load: () => Promise<Settings>; save: (
   };
   return <section class="card" aria-label="决策 API">
     <h3>决策 API / Shared decision backend</h3>
-    <p class="muted">可选共享后端，默认不使用。启用 Gemini 后，会把用户消息、账本与代码片段发送给 Google Gemini；请确认允许这些数据外发。</p>
+    <p class="muted">可选共享后端，默认不使用。启用 Gemini 预取或提前停止续跑后，会把相关用户消息、回合末回答（预取还含账本与代码片段）发送给 Google Gemini；请确认允许这些数据外发。</p>
     <Show when={settings()}>{s => <>
       <label>预取分流后端<select aria-label="预取分流后端" value={s().prefetch_backend} onChange={e => patch({ prefetch_backend: e.currentTarget.value as Settings["prefetch_backend"] })}>
         <option value="low">low 档模型（默认）</option><option value="gemini">Gemini 决策 API</option>
       </select></label>
-      <Show when={s().prefetch_backend === "gemini"}>
+      <label><input type="checkbox" aria-label="提前停止自动续跑" checked={s().early_stop ?? false} onChange={e => patch({early_stop:e.currentTarget.checked})}/>提前停止时自动续跑一次（默认关闭；需要用户信息时不续跑）</label>
+      <Show when={s().early_stop}><label>续跑阈值（至少 0.85）<input aria-label="自动续跑概率阈值" type="number" min="0.85" max="1" step="0.01" value={s().early_stop_threshold ?? 0.9} onInput={e => patch({early_stop_threshold:Number(e.currentTarget.value)})}/></label><label>回合末决策超时（毫秒）<input aria-label="回合末决策超时" type="number" min="100" max="8000" step="100" value={s().early_stop_timeout_ms ?? 6000} onInput={e => patch({early_stop_timeout_ms:Number(e.currentTarget.value)})}/></label></Show>
+      <Show when={s().prefetch_backend === "gemini" || s().early_stop}>
         <p>密钥：{s().configured ? "已配置" : "未配置"}（不回显明文）</p>
         <label>环境变量名<input aria-label="决策密钥环境变量" value={s().api_key_env} placeholder="GEMINI_API_KEY" onInput={e => patch({ api_key_env: e.currentTarget.value })} /></label>
         <label>或设置多个新 key（每行一个，仅加密保存；保存后不回显）<textarea aria-label="决策 API 新密钥" style="-webkit-text-security: disc" autocomplete="off" value={key()} onInput={e => setKey(e.currentTarget.value)} /></label>

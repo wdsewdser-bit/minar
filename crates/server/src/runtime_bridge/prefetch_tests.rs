@@ -1,4 +1,17 @@
 use super::*;
+
+#[test]
+fn timing_reports_resolved_path_instead_of_configured_agent_mode() {
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::LocalNote { slices: vec![] }), "gemini", "agent"), "local");
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Prefetch { slices: vec![] }), "gemini", "local"), "local");
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Pass), "gemini", "agent"), "pass");
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Skipped { reason: "no files".into() }), "gemini", "agent"), "skipped");
+    assert_eq!(resolved_prefetch_path(&Err("offline".into()), "gemini", "agent"), "fallback");
+    assert_eq!(resolved_prefetch_path(&Ok(PrefetchDecision::Prefetch { slices: vec![] }), "low", "low"), "fallback");
+    let t = serde_json::to_value(PrefetchStageTimings { prefetch_mode: "agent".into(), resolved_path: "local".into(), ..Default::default() }).unwrap();
+    assert_eq!(t["prefetch_mode"], "agent");
+    assert_eq!(t["resolved_path"], "local");
+}
 use super::w11_review_tests::Fixture;
 
 #[tokio::test(flavor="multi_thread", worker_threads=2)]

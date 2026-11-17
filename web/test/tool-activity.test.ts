@@ -41,6 +41,13 @@ test("subagent.completed event updates card state and separates trigger from con
   const conclusionIdx=html.indexOf("subagent-conclusion");
   assert.ok(triggerIdx>=0&&conclusionIdx>triggerIdx);
 });
+test("pass decisions have one quiet collapsed replayable timeline entry",()=>{
+ const event={type:"prefetch.timing",data:{input_id:"i1",action:"pass",decision_api_ms:321}};
+ assert.equal(toolActivity([event,event]).length,1);
+ const html=renderToString(()=>ToolActivity({events:[event]}));
+ assert.match(html,/预取 · 不需要 · 决策 321ms/);assert.match(html,/prefetch-pass/);assert(!html.includes(" open"));assert(!html.includes("跳过调查"));
+ assert.equal(toolActivity([{...event,data:{...event.data,action:"prefetch"}}]).length,0);
+});
 test("prefetch uses its own trigger label",()=>{const html=renderToString(()=>ToolActivity({events:[{type:"subagent.started",data:{call_id:"prefetch",automatic:true,trigger:"prefetch",trigger_reason:"decision API"}}]}));assert.match(html,/预取调查/);assert(!html.includes("防滑坡"));});
 test("prefetch local/agent progress is replayable, timed and only active agents are skippable",()=>{
  const e=(data:Record<string,unknown>)=>({type:"prefetch.progress",data:{call_id:"p",...data}});
