@@ -298,7 +298,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                 let mut methods = vec!["event.subscribe","session.events","message.content","device.pair.create","device.list","device.revoke"];
                                 if server.runtime.is_some() {
                                     methods.extend_from_slice(&[
-                                        "session.create","session.list","session.get","session.update","session.revert","session.compact",
+                                        "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
                                         "turn.send","turn.interrupt","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
                                         "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set",
@@ -438,6 +438,14 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
         },
         "session.update" => match &server.runtime {
             Some(rt) => rt.session_update(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.archive" => match &server.runtime {
+            Some(rt) => rt.session_archive(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "session.delete" => match &server.runtime {
+            Some(rt) => rt.session_delete(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "turn.send" => match &server.runtime {

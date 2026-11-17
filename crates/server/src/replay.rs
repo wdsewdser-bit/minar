@@ -193,6 +193,10 @@ impl Dispatcher {
     /// 让订阅了 global 的其他设备（手机）知道要补订阅这个会话。同一会话只写一次。
     /// Session directory event: besides the session's own stream, mirror a session.listed into
     /// global so other devices (phones) subscribed to global learn about the new session. Idempotent.
+    pub fn remove_session_live(&self, session_id: &str) {
+        let mut state = self.state.lock().expect("dispatcher");
+        state.live.retain(|_, b| b.session_id != session_id);
+    }
     pub fn publish_session_listed(&self, session_id: &str, title: &str, at_ms: i64) -> Result<()> {
         if session_id.is_empty() || session_id == "global" {
             return Err(Error::invalid());

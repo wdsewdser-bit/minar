@@ -2958,18 +2958,26 @@ impl RuntimeService {
 
         let items = self.store.read_with(move |c| {
             let mut q = c.prepare(
-                "SELECT id, workspace_id, title, baseline_tier, active_tier, backend_id, model_id, state, created_at_ms, updated_at_ms
-                 FROM session
-                 WHERE state <> 'deleted'
-                   AND (?1 IS NULL OR workspace_id = ?1)
-                   AND (?2 IS NULL OR (?2 = 1 AND state = 'archived') OR (?2 = 0 AND state <> 'archived'))
-                 ORDER BY updated_at_ms DESC, id DESC
+                "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
+                        s.created_at_ms, s.updated_at_ms, st.last_seq,
+                        COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
+                        COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq
+                 FROM session s
+                 JOIN stream st ON st.id = s.id
+                 WHERE s.state <> 'deleted'
+                   AND (?1 IS NULL OR s.workspace_id = ?1)
+                   AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
+                 ORDER BY last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
                  LIMIT ?3",
             )?;
             let arch_flag: Option<i64> = archived.map(|b| if b { 1 } else { 0 });
             let mut rows = q.query((workspace_id, arch_flag, limit as i64))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
+                let state: String = r.get(7)?;
+                let seq: i64 = r.get(10)?;
+                let last_active_at_ms: i64 = r.get(11)?;
+                let last_event_gseq: i64 = r.get(12)?;
                 out.push(json!({
                     "session_id": r.get::<_, String>(0)?,
                     "workspace_id": r.get::<_, String>(1)?,
@@ -2978,9 +2986,13 @@ impl RuntimeService {
                     "active_tier": r.get::<_, String>(4)?,
                     "backend": r.get::<_, String>(5)?,
                     "model": r.get::<_, String>(6)?,
-                    "state": r.get::<_, String>(7)?,
+                    "archived": state == "archived",
+                    "state": state,
+                    "seq": seq.to_string(),
                     "created_at_ms": r.get::<_, i64>(8)?,
                     "updated_at_ms": r.get::<_, i64>(9)?,
+                    "last_active_at_ms": last_active_at_ms,
+                    "last_event_gseq": last_event_gseq.to_string(),
                 }));
             }
             Ok(out)
@@ -3013,13 +3025,15 @@ impl RuntimeService {
             .read_with(move |c| {
                 let mut q = c.prepare(
                     "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
-                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id')
+                            s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id'),
+                            COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms
                      FROM session s JOIN stream st ON st.id = s.id
                      WHERE s.id = ?1 AND s.state <> 'deleted'",
                 )?;
                 let mut r = q.query([&sid_q])?;
                 Ok(if let Some(row) = r.next()? {
                     let features: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
+                    let state: String = row.get(9)?;
                     let last_seq: i64 = row.get(12)?;
                     Some(json!({
                         "summary": {
@@ -3033,9 +3047,11 @@ impl RuntimeService {
                             "policy_id": row.get::<_,Option<String>>(13)?.unwrap_or_else(||"default".into()),
                             "thinking": row.get::<_, String>(7)?,
                             "features": features,
-                            "state": row.get::<_, String>(9)?,
+                            "archived": state == "archived",
+                            "state": state,
                             "created_at_ms": row.get::<_, i64>(10)?,
                             "updated_at_ms": row.get::<_, i64>(11)?,
+                            "last_active_at_ms": row.get::<_, i64>(14)?,
                         },
                         "view_revision": last_seq.to_string(),
                     }))
@@ -3539,6 +3555,15 @@ impl RuntimeService {
         let settings_str = serde_json::to_string(&selector)?;
         let selected = validation_router.baseline().clone();
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
+        if archived_upd == Some(true) {
+            if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+            let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
+            if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+        }
 
         // 先在单写事务内做 expected_seq CAS 校验 + 落盘更新 + session.changed + command_dedupe
         // Check expected_seq CAS, apply DB updates, insert session.changed, and record dedupe atomically.
@@ -3613,6 +3638,16 @@ impl RuntimeService {
                         )?;
                     }
                     if let Some(arch) = archived_upd {
+                        if arch {
+                            let has_active_run: bool = tx.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM run WHERE session_id = ?1 AND state IN ('starting','running','gated','stopping'))",
+                                [&sid],
+                                |r| r.get(0),
+                            )?;
+                            if has_active_run {
+                                return Err(harness_store::StoreError::SessionBusy { session_id: sid });
+                            }
+                        }
                         let st = if arch { "archived" } else { "idle" };
                         tx.execute(
                             "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
@@ -3703,6 +3738,141 @@ impl RuntimeService {
                 }
             }
         }
+
+        Ok(out)
+    }
+
+    pub async fn session_archive(&self, device: &Device, params: Value) -> Result<Value> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .ok_or_else(Error::invalid)?;
+        let expected_seq = params
+            .get("expected_seq")
+            .and_then(Value::as_str)
+            .ok_or_else(Error::invalid)?;
+        let archived = params
+            .get("archived")
+            .and_then(Value::as_bool)
+            .ok_or_else(Error::invalid)?;
+        let command = params.get("command").cloned().ok_or_else(Error::invalid)?;
+        self.session_update(
+            device,
+            json!({
+                "command": command,
+                "session_id": session_id,
+                "expected_seq": expected_seq,
+                "patch": { "archived": archived }
+            }),
+        )
+        .await
+    }
+
+    pub async fn session_delete(&self, device: &Device, params: Value) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let _update_guard = self.update_gate.lock().await;
+        let cmd = parse_idempotent_command(device, "session.delete", &params)?;
+        if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+            return Ok(replayed);
+        }
+
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "global")
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let expected_seq = params
+            .get("expected_seq")
+            .map(|v| v.as_str().ok_or_else(Error::invalid).and_then(decimal))
+            .transpose()?;
+
+        if self
+            .pending_submissions
+            .lock()
+            .expect("pending")
+            .get(&session_id)
+            .copied()
+            .unwrap_or(0)
+            > 0
+        {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+
+        let live_handle = {
+            let map = self.sessions.lock().expect("sessions");
+            map.get(&session_id).map(|st| st.handle.clone())
+        };
+        if let Some(handle) = &live_handle {
+            let snap = handle.snapshot().await.map_err(runtime_rpc_error)?;
+            if snap.state != harness_runtime::SessionActorState::Idle || snap.pending_turns > 0 {
+                return Err(Error::rpc(-32006, "SESSION_BUSY"));
+            }
+        }
+
+        let sid = session_id.clone();
+        let cmd_clone = cmd.clone();
+        let now = auth::now_ms();
+        let evt_id = format!("evt_{}", auth::random_secret()?);
+
+        let (out, blob_files) = self.dispatcher.commit(move |store| {
+            store
+                .write_with(move |tx, root_dir| {
+                    if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
+                        return Ok((prev, Vec::new()));
+                    }
+                    let del = harness_store::delete_session_in_tx(
+                        tx,
+                        root_dir,
+                        &sid,
+                        expected_seq,
+                    )?;
+                    tx.execute(
+                        "UPDATE stream SET last_seq = last_seq + 1 WHERE id = 'global'",
+                        [],
+                    )?;
+                    let g_seq: i64 = tx.query_row(
+                        "SELECT last_seq FROM stream WHERE id = 'global'",
+                        [],
+                        |r| r.get(0),
+                    )?;
+                    let payload = json!({ "session_id": sid }).to_string();
+                    tx.execute(
+                        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                         VALUES (?1,'global',?2,'session.deleted',1,?3,?4)",
+                        (&evt_id, g_seq, now, &payload),
+                    )?;
+                    let gseq = tx.last_insert_rowid() as u64;
+                    let acceptance = json!({
+                        "session_id": sid,
+                        "deleted": true,
+                        "seq": del.prior_seq.to_string(),
+                        "deleted_blobs": del.deleted_blobs,
+                    });
+                    let acceptance_str = serde_json::to_string(&acceptance)?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
+                    Ok((acceptance, del.blob_files_to_delete))
+                })
+                .map_err(Error::from)
+        })?;
+
+        // 事务已提交：清理内存中的 Actor、MCP、Bridge 会话、活块以及无引用的外部 blob 文件。
+        let removed_state = {
+            let mut map = self.sessions.lock().expect("sessions");
+            map.remove(&session_id)
+        };
+        if let Some(st) = removed_state {
+            let _ = st.handle.shutdown().await;
+        }
+        self.registry.agy_mcp().unregister_session(&session_id);
+        if let Some(agy) = self.registry.agy_bridge() {
+            agy.close_session(&session_id);
+        }
+        if let Some(claude) = self.registry.claude_bridge() {
+            claude.close_session(&session_id);
+        }
+        self.dispatcher.remove_session_live(&session_id);
+        harness_store::remove_blob_files(&blob_files);
 
         Ok(out)
     }
@@ -4751,6 +4921,8 @@ mod model_pool_tests;
 mod prefetch_tests;
 #[cfg(test)]
 mod native_tool_tests;
+#[cfg(test)]
+mod session_list_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

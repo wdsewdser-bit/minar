@@ -1,0 +1,276 @@
+use super::*;
+use super::w11_review_tests::{command, Fixture};
+use harness_types::DeviceScope;
+
+fn create_named(f: &Fixture, cmd_id: &str, title: &str) -> String {
+    f.service
+        .session_create(
+            &f.admin,
+            command(cmd_id, json!({"workspace_id": "isolated", "title": title})),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+fn list_ids(svc: &RuntimeService, params: Value) -> Vec<String> {
+    svc.session_list(params).unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|item| item["session_id"].as_str().unwrap().to_owned())
+        .collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_sorts_by_last_event_time_and_reorders_on_activity() {
+    let f = Fixture::new();
+    let s1 = create_named(&f, "create-s1", "First");
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    let s2 = create_named(&f, "create-s2", "Second");
+
+    // Newly created s2 must appear at the top.
+    let initial = f.service.session_list(json!({})).unwrap();
+    let items = initial["items"].as_array().unwrap();
+    assert_eq!(items[0]["session_id"], s2);
+    assert_eq!(items[1]["session_id"], s1);
+    let s1_initial_active = items[1]["last_active_at_ms"].as_i64().unwrap();
+    assert!(items[0]["last_active_at_ms"].as_i64().unwrap() >= s1_initial_active);
+
+    // Send a turn on s1; both user message and turn completion advance s1's last_active_at_ms to top.
+    tokio::time::sleep(Duration::from_millis(5)).await;
+    f.model
+        .scripts
+        .lock()
+        .unwrap()
+        .push_back(vec![ModelEvent::TextDelta { text: "reply".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "send-s1",
+                json!({"session_id": s1, "skip_prefetch": true, "content": [{"type": "text", "text": "hello"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&s1).await;
+
+    let after = f.service.session_list(json!({})).unwrap();
+    let after_items = after["items"].as_array().unwrap();
+    assert_eq!(after_items[0]["session_id"], s1, "s1 must move to top after activity");
+    assert_eq!(after_items[1]["session_id"], s2);
+    assert!(after_items[0]["last_active_at_ms"].as_i64().unwrap() > s1_initial_active);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn archive_and_unarchive_persist_across_restart() {
+    let f = Fixture::new();
+    let s1 = create_named(&f, "arch-create-1", "Keep");
+    let s2 = create_named(&f, "arch-create-2", "Archive Me");
+
+    // Archive s2 via session.archive.
+    f.service
+        .session_archive(
+            &f.admin,
+            command(
+                "arch-s2",
+                json!({"session_id": s2, "expected_seq": f.seq(&s2), "archived": true}),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(list_ids(&f.service, json!({"archived": false})), vec![s1.clone()]);
+    assert_eq!(list_ids(&f.service, json!({"archived": true})), vec![s2.clone()]);
+
+    // Reopen Store + RuntimeService on same data dir to verify persistence across restart.
+    let data_dir = f.service.store.root_dir().to_path_buf();
+    let reopened_store = Store::open(harness_store::StoreConfig::new(data_dir)).unwrap();
+    let reopened_disp = Dispatcher::new(reopened_store.clone()).unwrap();
+    let restarted = RuntimeService::new(
+        reopened_store,
+        reopened_disp,
+        f.service.registry.clone(),
+        f.service.default_bindings.lock().unwrap().clone(),
+    )
+    .unwrap();
+
+    assert_eq!(list_ids(&restarted, json!({"archived": false})), vec![s1.clone()]);
+    assert_eq!(list_ids(&restarted, json!({"archived": true})), vec![s2.clone()]);
+    let archived_item = restarted.session_list(json!({"archived": true})).unwrap()["items"][0].clone();
+    assert_eq!(archived_item["archived"], true);
+
+    // Unarchive s2 on restarted service.
+    let s2_seq = archived_item["seq"].as_str().unwrap().to_owned();
+    restarted
+        .session_archive(
+            &f.admin,
+            command(
+                "unarch-s2",
+                json!({"session_id": s2, "expected_seq": s2_seq, "archived": false}),
+            ),
+        )
+        .await
+        .unwrap();
+
+    assert_eq!(list_ids(&restarted, json!({"archived": true})), Vec::<String>::new());
+    let active = list_ids(&restarted, json!({"archived": false}));
+    assert_eq!(active, vec![s2, s1]);
+    restarted.store.shutdown().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
+    let f = Fixture::new();
+    let s1 = create_named(&f, "del-create-1", "Active Turn");
+    let s2 = create_named(&f, "del-create-2", "Survivor");
+
+    // Pause a turn mid-flight so s1 is actively running.
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(Arc::clone(&gate));
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::TextDelta { text: "step1".into() },
+        ModelEvent::TextDelta { text: "step2".into() },
+    ]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "run-s1",
+                json!({"session_id": s1, "skip_prefetch": true, "content": [{"type": "text", "text": "work"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+
+    // Wait until first delta is emitted and stream is parked on gate.notified().
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let live = f.service.registry.run_live_states.lock().unwrap().values().any(|st| {
+                st.lock().unwrap().text.contains("step1")
+            });
+            if live { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    // Deleting while running must be rejected with SESSION_BUSY (-32006).
+    let busy_err = f
+        .service
+        .session_delete(
+            &f.admin,
+            command(
+                "del-while-running",
+                json!({"session_id": s1, "expected_seq": f.seq(&s1)}),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(busy_err.code, -32006);
+    assert_eq!(busy_err.message, "SESSION_BUSY");
+
+    // Archiving while running must also be rejected with SESSION_BUSY (-32006).
+    let arch_busy = f
+        .service
+        .session_archive(
+            &f.admin,
+            command(
+                "arch-while-running",
+                json!({"session_id": s1, "expected_seq": f.seq(&s1), "archived": true}),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(arch_busy.code, -32006);
+
+    // Stop the turn first, then verify deletion succeeds.
+    let run_id = f.events(&s1, "run.started")[0]["run_id"].clone();
+    f.service
+        .turn_interrupt(
+            &f.admin,
+            command(
+                "stop-s1",
+                json!({"session_id": s1, "run_id": run_id, "reason": "user_stop"}),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&s1, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    gate.notify_waiters();
+
+    // Non-manage device must be rejected with FORBIDDEN (-32002).
+    let reader = Device {
+        id: "dev-reader".into(),
+        label: "phone".into(),
+        scopes: vec![DeviceScope::Read, DeviceScope::Send],
+        auth_revision: 1,
+        created_at_ms: 1000,
+        expires_at_ms: None,
+        revoked_at_ms: None,
+    };
+    let forbidden = f
+        .service
+        .session_delete(
+            &reader,
+            command(
+                "del-no-manage",
+                json!({"session_id": s1, "expected_seq": f.seq(&s1)}),
+            ),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(forbidden.code, -32002);
+
+    // Now admin deletes s1.
+    let del_cmd = command(
+        "del-s1-ok",
+        json!({"session_id": s1, "expected_seq": f.seq(&s1)}),
+    );
+    let res = f.service.session_delete(&f.admin, del_cmd.clone()).await.unwrap();
+    assert_eq!(res["deleted"], true);
+    assert_eq!(res["session_id"], s1);
+
+    // Idempotent retry with same command_id returns the exact same result without error.
+    let retry = f.service.session_delete(&f.admin, del_cmd).await.unwrap();
+    assert_eq!(retry, res);
+
+    // Only s2 remains in session list, and ZERO orphans exist for s1.
+    assert_eq!(list_ids(&f.service, json!({})), vec![s2.clone()]);
+    let sid_check = s1.clone();
+    f.service
+        .store
+        .read_with(|c| {
+            for (name, sql) in [
+                ("session", "SELECT COUNT(*) FROM session WHERE id=?1"),
+                ("stream", "SELECT COUNT(*) FROM stream WHERE id=?1"),
+                ("event", "SELECT COUNT(*) FROM event WHERE stream_id=?1"),
+                ("message", "SELECT COUNT(*) FROM message WHERE session_id=?1"),
+                ("checkpoint", "SELECT COUNT(*) FROM checkpoint WHERE session_id=?1"),
+                ("run", "SELECT COUNT(*) FROM run WHERE session_id=?1"),
+                ("inbox", "SELECT COUNT(*) FROM inbox WHERE session_id=?1"),
+                ("global listed", "SELECT COUNT(*) FROM event WHERE stream_id='global' AND type='session.listed' AND json_extract(payload_json,'$.session_id')=?1"),
+            ] {
+                let cnt: i64 = c.query_row(sql, [&sid_check], |r| r.get(0))?;
+                assert_eq!(cnt, 0, "orphan remained in {name}");
+            }
+            let deleted_evts: i64 = c.query_row(
+                "SELECT COUNT(*) FROM event WHERE stream_id='global' AND type='session.deleted' AND json_extract(payload_json,'$.session_id')=?1",
+                [&sid_check],
+                |r| r.get(0),
+            )?;
+            assert_eq!(deleted_evts, 1, "global session.deleted must be emitted");
+            Ok(())
+        })
+        .unwrap();
+}

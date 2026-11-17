@@ -452,6 +452,8 @@ pub struct SessionSummary {
     pub archived: bool,
     pub seq: String,
     pub updated_at_ms: i64,
+    #[serde(default)]
+    pub last_active_at_ms: i64,
 }
 
 /// session.create 参数 / Parameters for session.create.

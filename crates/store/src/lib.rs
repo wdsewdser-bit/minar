@@ -3,6 +3,7 @@
 pub mod blobs;
 pub mod migrate;
 pub mod message_cleanup;
+pub mod session_cleanup;
 pub mod queries;
 pub mod writer;
 
@@ -11,6 +12,7 @@ use thiserror::Error;
 
 pub use blobs::{BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
+pub use session_cleanup::{delete_session_in_tx, remove_blob_files, DeleteSessionResult};
 pub use queries::{
     EventRecord, FileChangeRecord, MessageRecord, MessageSearchHit, RevertPlanQueryResult,
     SearchMessagesQuery,
@@ -40,6 +42,10 @@ pub enum StoreError {
     NotFound {
         entity: &'static str,
         id: String,
+    },
+    #[error("session is busy: {session_id}")]
+    SessionBusy {
+        session_id: String,
     },
     #[error("migration version {version} checksum mismatch: expected {expected}, found {actual}")]
     MigrationChecksumMismatch {
@@ -74,6 +80,7 @@ impl StoreError {
             Self::RevisionConflict { .. } => RpcErrorCode::RevisionConflict,
             Self::CommandConflict { .. } => RpcErrorCode::CommandConflict,
             Self::NotFound { .. } => RpcErrorCode::NotFound,
+            Self::SessionBusy { .. } => RpcErrorCode::Busy,
             Self::StorageFull { .. } => RpcErrorCode::StorageFull,
             Self::InvalidArgument(_) => RpcErrorCode::InvalidParams,
             Self::MigrationChecksumMismatch { .. }
