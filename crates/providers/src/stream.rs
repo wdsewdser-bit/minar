@@ -448,9 +448,16 @@ impl HttpTransportError {
 
 /// 基于 `reqwest`（`rustls-tls`）的默认生产 HTTP SSE 传输实现（含连接超时配置）。
 /// Default HTTP SSE transport backed by `reqwest` (`rustls-tls`) with explicit connect timeout.
-#[derive(Clone, Debug)]
+type HeaderObserver = Arc<dyn Fn(&reqwest::header::HeaderMap) + Send + Sync>;
+#[derive(Clone)]
 pub struct ReqwestTransport {
     client: reqwest::Client,
+    header_observer: Option<HeaderObserver>,
+}
+impl std::fmt::Debug for ReqwestTransport {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("ReqwestTransport")
+    }
 }
 
 impl Default for ReqwestTransport {
@@ -471,15 +478,27 @@ impl ReqwestTransport {
             .connect_timeout(timeouts.connect_timeout)
             .build()
             .expect("reqwest rustls client builder should succeed");
-        Self { client }
+        Self {
+            client,
+            header_observer: None,
+        }
     }
 
     /// 使用自定义 `reqwest::Client` 构建传输实例 / Construct with a preconfigured `reqwest::Client`.
     pub fn with_client(client: reqwest::Client) -> Self {
-        Self { client }
+        Self {
+            client,
+            header_observer: None,
+        }
     }
 }
 
+impl ReqwestTransport {
+    pub fn with_header_observer(mut self, observer: HeaderObserver) -> Self {
+        self.header_observer = Some(observer);
+        self
+    }
+}
 impl HttpTransport for ReqwestTransport {
     fn post_sse(
         &self,
@@ -487,6 +506,7 @@ impl HttpTransport for ReqwestTransport {
         cancel: CancellationToken,
     ) -> BoxFuture<Result<HttpSseResponse, HttpTransportError>> {
         let client = self.client.clone();
+        let observer = self.header_observer.clone();
         Box::pin(async move {
             if cancel.is_cancelled() {
                 return Err(HttpTransportError::Cancelled);
@@ -512,6 +532,9 @@ impl HttpTransport for ReqwestTransport {
                 })?,
             };
 
+            if let Some(observe) = observer {
+                observe(resp.headers());
+            }
             let status = resp.status().as_u16();
             if !resp.status().is_success() {
                 let retry_after = resp
