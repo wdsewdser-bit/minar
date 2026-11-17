@@ -1,7 +1,7 @@
 //! 已绑定入口回归测试 / Bound-entry regression tests.
 use super::*;
 
-fn fixture() -> (Server, tempfile::TempDir) {
+fn fixture() -> (tempfile::TempDir, Server) {
     let dir = tempfile::tempdir().unwrap();
     let mut config = harness_store::StoreConfig::new(dir.path().join("data"));
     config.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
@@ -9,12 +9,12 @@ fn fixture() -> (Server, tempfile::TempDir) {
     let allowlist = Allowlist::new(vec!["127.0.0.1:8787".into()], vec!["http://127.0.0.1:8787".into()]).unwrap();
     let server = Server::new(store, allowlist).unwrap();
     *server.lan_entries.write().unwrap() = vec![None, None];
-    (server, dir)
+    (dir, server)
 }
 
 #[tokio::test]
 async fn first_unavailable_second_bound_pair_link_uses_second() {
-    let (server, _dir) = fixture();
+    let (_dir, server) = fixture();
     // 占用端口确保首项绑定失败，不依赖本机网卡 / Reserve a port for deterministic bind failure without relying on NICs.
     let occupied = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     assert!(tokio::net::TcpListener::bind(occupied.local_addr().unwrap()).await.is_err());
@@ -30,7 +30,7 @@ async fn first_unavailable_second_bound_pair_link_uses_second() {
 
 #[tokio::test]
 async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
-    let (server, _dir) = fixture();
+    let (_dir, server) = fixture();
     let first = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let second = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     for listener in [&first, &second] {
@@ -46,7 +46,7 @@ async fn both_unavailable_pair_entry_is_explicitly_not_ready() {
 async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
     use axum::{body::Body,http::Request};
     use tower::ServiceExt;
-    let (mut server,_dir)=fixture();
+    let (_dir,mut server)=fixture();
     let mut hosts=Vec::new(); let mut origins=Vec::new();
     Allowlist::add_loopback(8787,&mut hosts,&mut origins);
     server.allowlist=Allowlist::new(hosts,origins).unwrap();
@@ -74,7 +74,7 @@ async fn r2_loopback_browser_login_requires_listener_origin_host_and_post() {
 async fn r2_browser_cookie_names_isolate_two_ports_even_in_same_store() {
     use axum::{body::Body,http::Request};
     use tower::ServiceExt;
-    let (server,_dir)=fixture();
+    let (_dir,server)=fixture();
     server.auth.bootstrap(&auth::random_secret().unwrap(),auth::now_ms()).unwrap();
     let mut cookies=Vec::new();
     for port in [18801,18803] {
