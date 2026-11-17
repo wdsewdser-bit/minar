@@ -13,6 +13,27 @@ pub struct Catalog {
     auth_failures:Mutex<BTreeMap<String,Value>>,
 }
 impl ProviderRegistry {
+    pub(crate) fn delete_catalog_provider(&self,id:&str)->Result<()> {
+        let _save=self.catalog.save_lock.lock().unwrap();
+        let mut specs=self.catalog.specs.lock().unwrap();
+        let p=specs.get(id).cloned().ok_or_else(Error::not_found)?;
+        // References and selections are deliberately retained; a tombstone prevents fallback.
+        let path=self.catalog.path.lock().unwrap().clone().ok_or_else(Error::internal)?;
+        let mut value:Value=serde_json::from_slice(&std::fs::read(&path).map_err(|_|Error::internal())?)?;
+        value["providers"]=json!(specs.values().filter(|p|p.id!=id).collect::<Vec<_>>());
+        let tmp=path.with_extension("json.provider-delete-tmp");
+        std::fs::write(&tmp,serde_json::to_vec_pretty(&value)?).map_err(|_|Error::internal())?;
+        // Remove stored user credentials, not any upstream OAuth account/subscription login.
+        if !p.api_key_env.is_empty() && !specs.values().any(|other|other.id!=id && other.api_key_env==p.api_key_env) {
+            harness_providers::catalog::delete_user_key(&p.api_key_env).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
+        }
+        let key=format!("provider_deleted:{id}");let auth_key=format!("provider_auth:{id}");
+        self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT OR REPLACE INTO meta(key,value_json) VALUES(?1,'true')",[key])?;tx.execute("DELETE FROM meta WHERE key=?1",[auth_key])?;Ok(())})?;
+        std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
+        specs.remove(id);self.catalog.states.lock().unwrap().remove(id);self.catalog.auth_failures.lock().unwrap().remove(id);
+        Ok(())
+    }
+
     pub fn configure_catalog(&self,path:PathBuf,specs:Vec<ProviderConfig>){
         *self.catalog.path.lock().unwrap()=Some(path);
         *self.catalog.specs.lock().unwrap()=specs.into_iter().map(|p|(p.id.clone(),p)).collect();

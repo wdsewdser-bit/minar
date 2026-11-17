@@ -426,6 +426,7 @@ impl ProviderRegistry {
     }
 
     pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
+        if self.provider_deleted(id) { return None; }
         self.providers.lock().expect("providers").get(id).cloned()
     }
 
@@ -438,7 +439,7 @@ impl ProviderRegistry {
             .collect()
     }
 
-    pub fn available_models(&self) -> Vec<ModelPoolItem> {
+    pub(crate) fn all_available_models(&self) -> Vec<ModelPoolItem> {
         let map = self.providers.lock().expect("providers").clone();
         let mut items = Vec::new();
         for entry in map.values() {
@@ -655,6 +656,7 @@ impl RuntimeBackend for ProviderRegistry {
         mut request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        if self.provider_deleted(request.provider_id.as_str()) {return Box::pin(async {Err(ProviderError::Transport{message:"供应商已删除，请重新选择 / PROVIDER_DELETED_RESELECT".into(),retryable:false})});}
         let mut fallback_reason=None;
         if self.catalog_available(request.provider_id.as_str())==Some(false) {
             if let Some(store)=self.store(){
@@ -2967,6 +2969,9 @@ pub struct RuntimeService {
 
 mod recovery;
 mod config_tiers;
+mod data_controls;
+#[cfg(test)]
+mod data_controls_tests;
 
 impl RuntimeService {
     pub fn new(
@@ -3887,6 +3892,7 @@ impl RuntimeService {
             })).collect::<Vec<_>>());
         }
 
+        if let Some(id)=resp["summary"]["backend"].as_str().map(str::to_owned) {resp["summary"]["selection_status"]=json!(self.registry.selection_status(&id));}
         resp["auto_tier_selection"]=json!(auto_selection::load(&self.store,&session_id));
         resp["summary"]["auto_tier_selection"]=resp["auto_tier_selection"].clone();
         Ok(resp)
@@ -3978,13 +3984,13 @@ impl RuntimeService {
 
     pub fn tier_list(&self) -> Result<Value> {
         let cfg = self.load_tier_config("_list", Tier::Med, None)?;
-        Ok(json!({
-            "tiers": cfg.tier_bindings,
-            "available_models": cfg.enabled_pool,
-        }))
+        let mut tiers=serde_json::to_value(cfg.tier_bindings)?;
+        for tier in tiers.as_array_mut().into_iter().flatten() {for key in ["primary","fallback"] {if let Some(id)=tier[key]["provider_id"].as_str().map(str::to_owned) {tier[key]["selection_status"]=json!(self.registry.selection_status(&id));}}}
+        Ok(json!({"tiers":tiers,"available_models":cfg.enabled_pool}))
     }
 
     pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {
+        let _guard=self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "tier.set", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -4023,6 +4029,10 @@ impl RuntimeService {
             .map(serde_json::from_value)
             .transpose()?;
 
+        for target in std::iter::once(&primary).chain(fallback.iter()) {
+            if self.registry.provider_deleted(target.provider_id.as_str()) {return Err(Error::rpc(-32016,"PROVIDER_DELETED_RESELECT"));}
+            if !self.registry.model_enabled(target.provider_id.as_str(),&target.model_id) {return Err(Error::rpc(-32017,"MODEL_DISABLED"));}
+        }
         let now = auth::now_ms();
         let p_prov = primary.provider_id.as_str().to_owned();
         let p_mod = primary.model_id.clone();
@@ -4735,6 +4745,7 @@ impl RuntimeService {
             .transpose()?;
 
         let handle = self.ensure_session(&session_id)?;
+        self.validate_selected_provider(&handle,&session_id,tier_ov,model_ov.as_deref()).await?;
         let attachment_delivery=crate::attachments::validate_model(self,&handle,&session_id,tier_ov,model_ov.as_deref(),&blocks).await?;
         let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
@@ -5474,10 +5485,12 @@ impl RuntimeService {
         let filter_provider = params.get("provider_id").and_then(Value::as_str);
         let items: Vec<Value> = self
             .registry
-            .available_models()
+            .all_available_models()
             .into_iter()
+            .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
+            .filter(|m| params["include_disabled"].as_bool()==Some(true) || self.registry.model_enabled(m.provider_id.as_str(),&m.model_id))
             .filter(|m| filter_provider.is_none_or(|p| m.provider_id.as_str() == p))
-            .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+            .map(|m| {let enabled=self.registry.model_enabled(m.provider_id.as_str(),&m.model_id); let mut v=serde_json::to_value(m).unwrap_or(Value::Null);v["enabled"]=json!(enabled);v})
             .collect();
         json!({
             "items": items,

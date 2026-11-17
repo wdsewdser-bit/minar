@@ -12,6 +12,18 @@ impl ProviderRegistry {
         }));
     }
     pub fn decision_get(&self)->Value {self.decision.public_state()}
+    pub fn decision_key_delete(&self,device:&Device,params:Value)->Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let id=params["key_id"].as_str().ok_or_else(Error::invalid)?;
+        if let Some(name)=id.strip_prefix("env:") {
+            let prefix=self.decision.config().api_key_env;
+            if !(name==prefix || (1..=32).any(|i|name==format!("{prefix}_{i}"))) {return Err(Error::invalid());}
+            harness_providers::catalog::delete_user_key(name).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
+            self.decision.configure(self.decision.config());
+            return Ok(self.decision_get());
+        }
+        self.decision_set(device,json!({"config":{},"delete_saved_key_id":id}))
+    }
     pub fn decision_set(&self,device:&Device,params:Value)->Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
         let current=self.decision.config();
@@ -35,6 +47,11 @@ impl ProviderRegistry {
             let keys:Vec<_>=key.lines().map(str::trim).filter(|s|!s.is_empty()).collect();
             if keys.len()>32{return Err(Error::invalid());}
             config.api_keys_encrypted=keys.into_iter().map(|key|protect_key(key,true).map_err(|_|Error::rpc(-32000,"密钥加密存储不可用，请使用环境变量引用"))).collect::<Result<Vec<_>>>()?;
+        }
+        if let Some(id)=params["delete_saved_key_id"].as_str() {
+            let before=config.api_keys_encrypted.len();
+            config.api_keys_encrypted.retain(|cipher|format!("saved:{}",blake3::hash(cipher.as_bytes()).to_hex())!=id);
+            if config.api_keys_encrypted.len()==before {return Err(Error::not_found());}
         }
         if !config.valid(){return Err(Error::invalid());}
         {
