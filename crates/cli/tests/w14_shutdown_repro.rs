@@ -11,7 +11,7 @@ use std::{
     collections::BTreeMap,
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 
@@ -116,7 +116,7 @@ async fn rpc_call(ws: &mut WsConn, id: &str, method: &str, params: Value) -> Val
 /// 用 PowerShell 列出全部进程的 (pid, ppid, commandline)。
 fn snapshot_processes() -> BTreeMap<u32, (u32, String)> {
     let script = r#"Get-CimInstance Win32_Process | ForEach-Object { "$($_.ProcessId)|$($_.ParentProcessId)|$($_.CommandLine)" }"#;
-    let out = Command::new("powershell")
+    let out = harness_process::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", script])
         .output()
         .expect("powershell");
@@ -153,7 +153,7 @@ fn is_alive(pid: u32) -> bool {
     let script = format!(
         "if (Get-Process -Id {pid} -ErrorAction SilentlyContinue) {{ exit 0 }} else {{ exit 1 }}"
     );
-    Command::new("powershell")
+    harness_process::command("powershell")
         .args(["-NoProfile", "-NonInteractive", "-Command", &script])
         .status()
         .map(|s| s.success())
@@ -204,7 +204,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
         .port();
     let log_path = root.join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
-    let mut serve = Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut serve = harness_process::command(env!("CARGO_BIN_EXE_harness"))
         .arg("serve")
         .arg("--no-open")
         .args(["--port", &port.to_string()])
@@ -355,7 +355,7 @@ async fn serve_shutdown_leaves_no_orphan_bridge_processes() {
     }
 
     // 只强杀 serve 本身（不带 /T）：桥接子进程必须由 Job Object 兜底清理，而不是靠 taskkill /T。
-    let killed = Command::new("taskkill")
+    let killed = harness_process::command("taskkill")
         .args(["/PID", &serve_pid.to_string(), "/F"])
         .status()
         .expect("taskkill");

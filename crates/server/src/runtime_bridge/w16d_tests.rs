@@ -190,7 +190,7 @@ async fn r2_repeated_text_distinct_commands_with_concurrent_writes_persist_once(
     let child_sid = sid.clone();
     let writes = tokio::task::spawn_blocking(move || {
         (0..2).map(|round| {
-            let output = std::process::Command::new(std::env::current_exe().unwrap())
+            let output = harness_process::command(std::env::current_exe().unwrap())
                 .args(["--exact", "runtime_bridge::w16d_tests::r2_repeated_input_concurrent_write_child", "--nocapture"])
                 .env("HARNESS_R2_COMBINED_ROOT", &root)
                 .env("HARNESS_R2_COMBINED_SID", &child_sid)

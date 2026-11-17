@@ -2,15 +2,10 @@
 use super::{auth, Error, Result};
 use std::{
     fs,
-    process::{Command, Stdio},
+    process::Stdio,
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
-// CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP：给 serve 一个隐藏控制台，子进程继承它而不各自弹窗。
-// DETACHED_PROCESS 会让 CREATE_NO_WINDOW 失效，serve 的控制台子进程（git、agy 等）就会新开可见窗口。
-// Hidden console for serve so console children inherit it; DETACHED_PROCESS would void CREATE_NO_WINDOW.
-#[cfg(windows)]
-const BACKGROUND_CREATION_FLAGS: u32 = 0x08000000 | 0x00000200;
 struct Lock(std::path::PathBuf);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -57,7 +52,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 .create(true)
                 .append(true)
                 .open(home.join("logs/cli-serve.err"))?;
-            let mut command = Command::new(std::env::current_exe()?);
+            let mut command = harness_process::command(std::env::current_exe()?);
             command
                 .args(["serve", "--no-open"])
                 .stdin(Stdio::null())
@@ -65,9 +60,7 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 .stderr(err);
             #[cfg(windows)]
             {
-                use std::os::windows::process::CommandExt;
-                // CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP (no DETACHED_PROCESS).
-                command.creation_flags(BACKGROUND_CREATION_FLAGS);
+                harness_process::set_windows_flags(&mut command, harness_process::CREATE_NEW_PROCESS_GROUP);
             }
             #[cfg(unix)]
             {
@@ -142,20 +135,6 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    #[cfg(windows)]
-    #[test]
-    fn background_serve_never_allocates_a_console() {
-        use windows_sys::Win32::System::Threading::{
-            CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
-        };
-        assert_eq!(
-            BACKGROUND_CREATION_FLAGS,
-            CREATE_NO_WINDOW | CREATE_NEW_PROCESS_GROUP
-        );
-        assert_eq!(BACKGROUND_CREATION_FLAGS & CREATE_NEW_CONSOLE, 0);
-        // DETACHED_PROCESS 会让 CREATE_NO_WINDOW 失效 / DETACHED_PROCESS voids CREATE_NO_WINDOW.
-        assert_eq!(BACKGROUND_CREATION_FLAGS & DETACHED_PROCESS, 0);
-    }
     #[test]
     fn local_hosts_only() {
         for u in [

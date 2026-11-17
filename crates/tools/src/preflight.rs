@@ -426,7 +426,7 @@ fn run_node_check_deadline(file_path: &Path, deadline: Instant) -> SyntaxToolOut
         return SyntaxToolOutcome::Skipped;
     }
     let safe_path = safe_cli_path_arg(file_path);
-    let mut cmd = Command::new("node");
+    let mut cmd = harness_process::command("node");
     cmd.arg("--check").arg("--").arg(safe_path);
 
     match run_command_with_deadline(cmd, None, deadline) {
@@ -466,7 +466,7 @@ fn run_rustfmt_syntax_check_deadline(
 
     // 经 stdin 喂源码，不传磁盘文件路径，彻底避免 rustfmt 因 mod xxx; 找不到子模块或参数注入报错。
     // Feed source via stdin (never pass file path) so unresolved mod xxx never triggers false failures.
-    let mut cmd = Command::new("rustfmt");
+    let mut cmd = harness_process::command("rustfmt");
     cmd.args(["--edition", edition.as_str(), "--emit", "stdout"]);
 
     match run_command_with_deadline(cmd, Some(&bytes), deadline) {

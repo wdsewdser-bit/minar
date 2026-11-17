@@ -1,5 +1,5 @@
-use std::{path::PathBuf,process::Command};
-fn git(args:&[&str])->Option<String>{let out=Command::new("git").args(args).output().ok()?;out.status.success().then(||String::from_utf8_lossy(&out.stdout).trim().to_owned())}
+use std::path::PathBuf;
+fn git(args:&[&str])->Option<String>{let out=harness_process::command("git").args(args).output().ok()?;out.status.success().then(||String::from_utf8_lossy(&out.stdout).trim().to_owned())}
 fn main(){
  let mut revision=git(&["rev-parse","HEAD"]).unwrap_or_else(||"unknown".into());
  if git(&["status","--porcelain","--untracked-files=no"]).is_some_and(|s|!s.is_empty()){revision.push_str("-dirty");}

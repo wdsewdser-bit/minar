@@ -8,7 +8,7 @@ use std::{
     net::Ipv4Addr,
     net::{TcpListener, TcpStream},
     pin::Pin,
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     sync::{Arc, Mutex},
     task::{Context, Poll},
     time::Duration,
@@ -1682,7 +1682,7 @@ impl Drop for ServeGuard {
     fn drop(&mut self) {
         #[cfg(windows)]
         {
-            let status = Command::new("taskkill")
+            let status = harness_process::command("taskkill")
                 .args(["/PID", &self.0.id().to_string(), "/T", "/F"])
                 .stdout(Stdio::null())
                 .stderr(Stdio::null())
@@ -1817,7 +1817,7 @@ async fn live_backend(kind: &str, model: &str) {
     let ip = harness_server::lan::primary_lan_address().expect("private LAN IPv4 required");
     let auth = root.path().join("auth");
     let mut guard = ServeGuard(
-        Command::new(env!("CARGO_BIN_EXE_harness"))
+        harness_process::command(env!("CARGO_BIN_EXE_harness"))
             .args([
                 "serve",
                 "--no-open",

@@ -231,7 +231,7 @@ pub(crate) fn build_shell_command(
                         "cmd.exe single-line command cannot contain raw newlines; use PowerShell shell or && chaining".to_owned(),
                     ));
                 }
-                let mut c = Command::new("cmd.exe");
+                let mut c = harness_process::command("cmd.exe");
                 c.raw_arg(format!("/D /S /C \"chcp 65001 >nul & {cmd_str}\""));
                 c
             }
@@ -244,7 +244,7 @@ pub(crate) fn build_shell_command(
             }
         }
         BashShell::PowerShell => {
-            let mut c = Command::new(if cfg!(windows) {
+            let mut c = harness_process::command(if cfg!(windows) {
                 "powershell.exe"
             } else {
                 "pwsh"
@@ -254,7 +254,7 @@ pub(crate) fn build_shell_command(
             c
         }
         BashShell::Sh | BashShell::Auto => {
-            let mut c = Command::new("sh");
+            let mut c = harness_process::command("sh");
             c.args(["-c", cmd_str]);
             c
         }

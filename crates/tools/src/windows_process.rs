@@ -210,7 +210,6 @@ mod win_impl {
     use super::*;
     use std::mem::{size_of, zeroed};
     use std::os::windows::io::AsRawHandle;
-    use std::os::windows::process::CommandExt;
     use std::ptr;
 
     use windows_sys::Win32::Foundation::{
@@ -230,7 +229,7 @@ mod win_impl {
     };
     use windows_sys::Win32::System::Threading::{
         CreateEventW, GetExitCodeProcess, OpenProcess, OpenThread, ResumeThread, SetEvent,
-        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject, CREATE_NO_WINDOW,
+        TerminateProcess, WaitForMultipleObjects, WaitForSingleObject,
         CREATE_SUSPENDED, INFINITE, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_SYNCHRONIZE,
         PROCESS_TERMINATE, THREAD_SUSPEND_RESUME,
     };
@@ -656,7 +655,7 @@ mod win_impl {
         hooks: &ProcessControlHooks,
     ) -> io::Result<SpawnTreeOutcome> {
         let job = Arc::new(JobObject::new()?);
-        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        harness_process::set_windows_flags(cmd, CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
         let pid = child.id();
         let proc_handle = child.as_raw_handle() as usize;
@@ -696,7 +695,7 @@ mod win_impl {
 
     /// 兼容原有 API：要求必须成功加入 Job Object（失败时清理挂起进程并返回错误）。
     pub fn spawn_in_job(cmd: &mut Command, job: &JobObject) -> io::Result<Child> {
-        cmd.creation_flags(CREATE_SUSPENDED | CREATE_NO_WINDOW);
+        harness_process::set_windows_flags(cmd, CREATE_SUSPENDED);
         let mut child = cmd.spawn()?;
         let pid = child.id();
         let proc_handle = child.as_raw_handle() as HANDLE;

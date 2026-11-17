@@ -1,6 +1,6 @@
 // Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
-import { spawn } from 'node:child_process';
+import { spawnHidden } from './child-process.mjs';
 import { validPrompt } from './user-content.mjs';
 import { usageWindows, rateLimitWindow, mergeWindows } from './quota.mjs';
 import crypto from 'node:crypto';
@@ -321,17 +321,15 @@ export function buildCliArgs(overrides = {}) {
 
 function defaultCliSpawn(executable, args, options = {}) {
   assertDirectExecutable(executable);
-  return spawn(executable, args, {
+  return spawnHidden(executable, args, {
     ...options,
     shell: false,
-    windowsHide: true,
   });
 }
 
 function defaultTaskkillSpawn(pid) {
-  return spawn('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
+  return spawnHidden('taskkill.exe', ['/PID', String(pid), '/T', '/F'], {
     shell: false,
-    windowsHide: true,
     stdio: 'ignore',
   });
 }

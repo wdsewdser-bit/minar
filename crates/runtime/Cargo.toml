@@ -20,5 +20,6 @@ tokio = { version = "1", features = ["macros", "rt", "sync", "time"] }
 tokio-util = { version = "0.7", default-features = false }
 
 [dev-dependencies]
+harness-process = { path = "../process" }
 tempfile = "3"
 tokio = { version = "1", features = ["test-util"] }

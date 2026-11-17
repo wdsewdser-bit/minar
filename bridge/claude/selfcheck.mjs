@@ -1,6 +1,6 @@
 // 启动自检：用 require.resolve/import.meta.resolve 定位 SDK、禁止 cmd.exe 拼接、shim 解析失败不阻断 SDK。
 // Startup self-check: locate SDK via require.resolve/import.meta.resolve, forbid cmd.exe, non-fatal shim fallback for SDK.
-import { execFile } from 'node:child_process';
+import { execFileHidden } from './child-process.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -107,10 +107,10 @@ export function defaultCliRunner(executable, args, options = {}) {
       return;
     }
 
-    const child = execFile(
+    const child = execFileHidden(
       executable,
       args,
-      { timeout: timeoutMs, windowsHide: true, encoding: 'utf8', env, cwd, maxBuffer: 1024 * 1024 },
+      { timeout: timeoutMs, encoding: 'utf8', env, cwd, maxBuffer: 1024 * 1024 },
       (err, stdout, stderr) => {
         resolve({
           code: err ? (typeof err.code === 'number' ? err.code : 1) : 0,

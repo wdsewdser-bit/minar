@@ -9,6 +9,7 @@ name = "harness"
 path = "src/main.rs"
 
 [dependencies]
+harness-process = { path = "../process" }
 ratatui = { workspace = true }
 crossterm = { workspace = true }
 futures-util = { version = "0.3", features = ["sink"] }

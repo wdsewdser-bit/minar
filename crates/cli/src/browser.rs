@@ -1,5 +1,5 @@
 //! 默认浏览器打开：URL 由固定回环地址和十六进制令牌构成 / Default browser launcher: fixed loopback URL and hex token only.
-use std::{io, process::{Command, Stdio}};
+use std::{io, process::Stdio};
 
 /// 不接受任意 URL，避免命令行注入 / Never accept arbitrary URLs; prevent command-line injection.
 pub fn local_url(port: u16, token: &str) -> io::Result<String> {
@@ -24,7 +24,7 @@ pub fn launcher(url: &str) -> (&'static str, Vec<String>) {
 pub fn open_local(port: u16, token: &str) -> io::Result<()> {
     let url = local_url(port, token)?;
     let (program, args) = launcher(&url);
-    Command::new(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+    harness_process::command(program).args(args).stdin(Stdio::null()).stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
     Ok(())
 }
 #[cfg(test)]

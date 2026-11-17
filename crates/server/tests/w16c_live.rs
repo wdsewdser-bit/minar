@@ -2,10 +2,10 @@
 use harness_server::{auth::{self, Allowlist}, Server};
 use harness_store::{Store, StoreConfig};
 use serde_json::json;
-use std::{io::Write, net::Ipv4Addr, process::{Command, Stdio}, time::Duration};
+use std::{io::Write, net::Ipv4Addr, process::Stdio, time::Duration};
 
 fn curl(origin: &str, path: &str, body: &str, cookie: Option<&str>, request_origin: &str) -> String {
-    let mut command = Command::new(if cfg!(windows) { "curl.exe" } else { "curl" });
+    let mut command = harness_process::command(if cfg!(windows) { "curl.exe" } else { "curl" });
     command.args(["--noproxy", "*", "--silent", "--show-error", "--max-time", "5", "--include",
         "--header", &format!("Origin: {request_origin}"), "--header", "Content-Type: application/json"]);
     if let Some(cookie) = cookie { command.args(["--header", &format!("Cookie: {cookie}")]); }

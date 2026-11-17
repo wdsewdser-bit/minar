@@ -6,7 +6,7 @@
 use std::fs;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Stdio;
 use std::sync::{Arc, Barrier, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
@@ -74,7 +74,7 @@ impl Drop for PidCleanupGuard {
             if is_process_alive(pid) {
                 #[cfg(windows)]
                 {
-                    let _ = Command::new("taskkill")
+                    let _ = harness_process::command("taskkill")
                         .args(["/F", "/T", "/PID", &pid.to_string()])
                         .output();
                 }
@@ -192,7 +192,7 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
 
     // 1. W04 遗留项验证：run_command_with_timeout 超时必须通过 Job Object 杀死孙进程。
     let pf_gc_pid_file = fx.workspace_root.join("preflight_gc.pid");
-    let mut cmd = Command::new("powershell.exe");
+    let mut cmd = harness_process::command("powershell.exe");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
@@ -1097,7 +1097,7 @@ fn r1_item4_resume_thread_failure_kills_and_reaps_child() {
     );
 
     // 1. 直接验证 spawn_tree_with_hooks 在 ResumeThread 失败时返回 Err 且中止挂起子进程。
-    let mut raw_cmd = Command::new("powershell.exe");
+    let mut raw_cmd = harness_process::command("powershell.exe");
     raw_cmd
         .args(["-NoProfile", "-NonInteractive", "-Command", &ps_cmd])
         .stdin(Stdio::null())

@@ -21,7 +21,7 @@ pub fn user_key(name: &str) -> Option<String> {
     #[cfg(windows)]
     {
         if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') { return None; }
-        if let Ok(out) = std::process::Command::new("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output() {
+        if let Ok(out) = harness_process::command("powershell.exe").args(["-NoProfile", "-NonInteractive", "-Command", &format!("[Console]::Write([Environment]::GetEnvironmentVariable('{name}','User'))")]).output() {
             if out.status.success() { if let Ok(v)=String::from_utf8(out.stdout) {if !v.trim().is_empty() { return Some(v); }} }
         }
     }
@@ -34,7 +34,7 @@ pub fn user_key_names(prefix:&str)->Vec<String> {
     let mut names=Vec::new();
     #[cfg(windows)] {
         let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};if(-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n,'User'))){{$a+=,$n}}}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
-        if let Ok(out)=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){if out.status.success(){names=serde_json::from_slice(&out.stdout).unwrap_or_default();}}
+        if let Ok(out)=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){if out.status.success(){names=serde_json::from_slice(&out.stdout).unwrap_or_default();}}
     }
     for i in 1..=32 {let n=if i==1{prefix.into()}else{format!("{prefix}_{i}")};if std::env::var(&n).ok().is_some_and(|v|!v.trim().is_empty()) && !names.contains(&n){names.push(n);}}
     names
@@ -43,7 +43,7 @@ pub fn user_key_names(prefix:&str)->Vec<String> {
 pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
     if name.is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') {return Err("invalid key reference".into());}
     #[cfg(windows)] {
-        let status=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
+        let status=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
         if !status.success(){return Err("credential deletion failed".into());}
     }
     std::env::remove_var(name);Ok(())
@@ -64,7 +64,7 @@ pub fn models_url(p: &ProviderConfig) -> String {
 }
 
 fn cli(program: &str, args: &[&str]) -> Result<String,String> {
-    let mut cmd = if cfg!(windows) {let mut c=std::process::Command::new("cmd.exe");c.args(["/D","/C",program]);c} else {std::process::Command::new(program)};
+    let mut cmd = if cfg!(windows) {let mut c=harness_process::command("cmd.exe");c.args(["/D","/C",program]);c} else {harness_process::command(program)};
     let out=cmd.args(args).output().map_err(|_|format!("找不到 {program} CLI / CLI not installed"))?;
     if !out.status.success() { return Err(format!("{program} 未登录或命令失败，请运行 {program} {} / Login or CLI check failed",if program=="claude" {"auth login"} else {"login"})); }
     String::from_utf8(out.stdout).map_err(|_|"CLI 输出不是 UTF-8 / Invalid CLI output".into())
@@ -89,7 +89,7 @@ pub fn discovered_claude_models(raw:&Value)->Vec<String> {
 }
 async fn claude_models() -> Result<(Vec<String>,Value),String> {
     let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
-    let mut command=tokio::process::Command::new("node");
+    let mut command=tokio::process::Command::from(harness_process::command("node"));
     command.arg(script).kill_on_drop(true);
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
     for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {command.env_remove(key);}
@@ -119,7 +119,7 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
     let checked=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
     if p.kind=="agy" {
-        let mut command=tokio::process::Command::new(crate::agy_bridge::resolve_agy_bin(None));
+        let mut command=tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));
         command.arg("--version").kill_on_drop(true);
         let output=tokio::time::timeout(Duration::from_secs(5),command.output()).await;
         let timed_out=output.is_err();let version_ok=output.as_ref().ok().and_then(|r|r.as_ref().ok()).is_some_and(|o|o.status.success());
@@ -216,10 +216,10 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
  #[cfg(windows)]
  #[test] fn e_reimported_user_key_wins_over_inherited_process_key() {
     let name=format!("HARNESS_E_KEY_RELOAD_TEST_{}",std::process::id());
-    struct Reset(String);impl Drop for Reset {fn drop(&mut self){let _=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{}',$null,'User')",self.0)]).output();std::env::remove_var(&self.0);}}
+    struct Reset(String);impl Drop for Reset {fn drop(&mut self){let _=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{}',$null,'User')",self.0)]).output();std::env::remove_var(&self.0);}}
     let _reset=Reset(name.clone());std::env::set_var(&name,"inherited-old-test-key");
     for value in ["imported-first-test-key","imported-second-test-key"] {
-        let output=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}','{value}','User')")]).output().unwrap();assert!(output.status.success());
+        let output=harness_process::command("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}','{value}','User')")]).output().unwrap();assert!(output.status.success());
         assert_eq!(user_key(&name).as_deref(),Some(value));
     }
  }

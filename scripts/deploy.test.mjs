@@ -30,6 +30,8 @@ test('DryRun plans deployment without creating even its home/release directories
   assert.match(r.output, /DRY RUN/);
   assert.match(r.output, /DRY RUN CLI:.*harness.exe/);
   assert.match(r.output, /USER Path only/);
+  assert.match(r.output, /online SQLite and file backup -> verify\/stop owner -> start hidden/);
+  assert.match(r.output, /healthz\/session\.list\/decision\.get\/cache\.keepalive\.get smoke/);
   assert.equal(existsSync(r.home), false);
   assert.equal(existsSync(r.releases), false);
 });
@@ -125,13 +127,13 @@ test('CLI install stages binary, renames old file, and modifies only mocked user
   assert.ifError(p.error);assert.equal(p.status,0,p.stdout+p.stderr);
   assert.equal(readFileSync(path.join(bin,'harness.exe'),'utf8'),'new executable');
   assert.ok(readdirSync(bin).some(f=>f.endsWith('.previous')));
-  assert.match(source,/Smoke \$NewProcess \$Target\s+InstallCli \$Target/);
-  assert.match(source,/Smoke \$restored \$Previous\s+InstallCli \$Previous/);
+  assert.match(source,/Smoke \$NewProcess\s+InstallCli \$Target/);
+  assert.match(source,/Smoke \$restored\s+InstallCli \$Previous/);
 });
 
 test('Port with multiple owners is refused before process inspection', () => {
-  isolatedFunctionCheck('InspectCurrent',"function Listeners { @([pscustomobject]@{OwningProcess=101},[pscustomobject]@{OwningProcess=102}) }; function Get-CimInstance { throw 'must not inspect' }",'InspectCurrent $null','multiple owners');
+  isolatedFunctionCheck('InspectCurrent',"function Get-HarnessListenerIds { @(101,102) }; function Get-CimInstance { throw 'must not inspect' }",'InspectCurrent $null','multiple owners');
 });
 test('A non-Harness owner is never adopted or stopped', () => {
-  isolatedFunctionCheck('InspectCurrent',"function Listeners { @([pscustomobject]@{OwningProcess=101}) }; function Get-CimInstance { param($ClassName,$Filter); [pscustomobject]@{Name='node.exe';ProcessId=101} }",'InspectCurrent $null','not an inspectable harness.exe');
+  isolatedFunctionCheck('InspectCurrent',"function Get-HarnessListenerIds { @(101) }; function Get-CimInstance { param($ClassName,$Filter); [pscustomobject]@{Name='node.exe';ProcessId=101} }",'InspectCurrent $null','not an inspectable harness.exe');
 });

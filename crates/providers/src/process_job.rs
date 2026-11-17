@@ -29,8 +29,6 @@ fn shared_job() -> Option<Arc<harness_tools::JobObject>> {
 pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child> {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
         if let Some(job) = shared_job() {
             let mut cmd = build();
             match harness_tools::spawn_in_job(&mut cmd, &job) {
@@ -40,9 +38,7 @@ pub(crate) fn spawn_child(build: impl Fn() -> Command) -> std::io::Result<Child>
                 ),
             }
         }
-        let mut cmd = build();
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd.spawn()
+        build().spawn()
     }
     #[cfg(not(windows))]
     {

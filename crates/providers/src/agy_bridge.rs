@@ -1073,18 +1073,15 @@ impl AgyStreamParser {
 pub fn kill_process_tree(pid: u32) {
     #[cfg(windows)]
     {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let _ = Command::new("taskkill")
+        let _ = harness_process::command("taskkill")
             .args(["/PID", &pid.to_string(), "/T", "/F"])
-            .creation_flags(CREATE_NO_WINDOW)
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
     }
     #[cfg(not(windows))]
     {
-        let _ = Command::new("kill")
+        let _ = harness_process::command("kill")
             .args(["-TERM", &pid.to_string()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
@@ -1151,7 +1148,7 @@ pub fn run_usage_command(build: impl Fn() -> Command, cancel: &CancellationToken
         if job.terminate(1).is_ok() {return;}
         // Unix 也按独立进程组终止，覆盖父进程先退出的情形 / Kill the Unix process group even when its root has exited.
         #[cfg(unix)]
-        { let _=Command::new("kill").args(["-KILL", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
+        { let _=harness_process::command("kill").args(["-KILL", "--", &format!("-{pid}")]).stdout(Stdio::null()).stderr(Stdio::null()).status(); }
         kill_process_tree(pid);
     };
     let status=loop {
@@ -1183,7 +1180,7 @@ pub struct SystemAgyCommandRunner;
 
 impl AgyCommandRunner for SystemAgyCommandRunner {
     fn version(&self, agy_bin: &Path) -> Result<String, ProviderError> {
-        run_usage_command(|| {let mut cmd=Command::new(agy_bin);cmd.arg("--version");cmd}, &CancellationToken::new(),Duration::from_secs(10))
+        run_usage_command(|| {let mut cmd=harness_process::command(agy_bin);cmd.arg("--version");cmd}, &CancellationToken::new(),Duration::from_secs(10))
     }
 
     fn usage(&self, agy_bin: &Path) -> Result<String, ProviderError> {
@@ -1192,14 +1189,14 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
 
     fn usage_controlled(&self, agy_bin: &Path, cancel: &CancellationToken, timeout: Duration) -> Result<String, ProviderError> {
         run_usage_command(|| {
-            let mut cmd=Command::new(agy_bin);
+            let mut cmd=harness_process::command(agy_bin);
             cmd.args(["--print=/usage", "--output-format", "json"]);
             cmd
         }, cancel, timeout)
     }
 
     fn mcp_add(&self, agy_bin: &Path, script_path: &str) -> Result<(), ProviderError> {
-        run_usage_command(|| {let mut cmd=Command::new(agy_bin);cmd.args(["mcp","add",HARNESS_MCP_SERVER_NAME,"node",script_path]);cmd}, &CancellationToken::new(),Duration::from_secs(10)).map(|_|())
+        run_usage_command(|| {let mut cmd=harness_process::command(agy_bin);cmd.args(["mcp","add",HARNESS_MCP_SERVER_NAME,"node",script_path]);cmd}, &CancellationToken::new(),Duration::from_secs(10)).map(|_|())
     }
 
     fn spawn_turn(
@@ -1212,7 +1209,7 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     ) -> Result<SpawnedAgyTurn, ProviderError> {
         // 子进程统一在 kill-on-close Job Object 内启动：即使服务被强杀也由 OS 清理整棵进程树。
         let build_cmd = || {
-            let mut cmd = Command::new(agy_bin);
+            let mut cmd = harness_process::command(agy_bin);
             cmd.args(args)
                 .current_dir(cwd)
                 .stdin(Stdio::piped())

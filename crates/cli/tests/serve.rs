@@ -2,7 +2,7 @@
 use std::{
     io::{Read, Write},
     net::{TcpListener, TcpStream},
-    process::{Child, Command, Stdio},
+    process::{Child, Stdio},
     time::{Duration, Instant},
 };
 struct ChildGuard(Child);
@@ -23,7 +23,7 @@ fn serve_binds_loopback_and_uses_supplied_directories() {
         .unwrap()
         .port();
     let mut child = ChildGuard(
-        Command::new(env!("CARGO_BIN_EXE_harness"))
+        harness_process::command(env!("CARGO_BIN_EXE_harness"))
             .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
             .arg(&auth)
             .arg("--data-dir")
@@ -69,7 +69,7 @@ fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
     harness_cli::config::AppConfig::save_lan(&auth.join("config.json"), &["10.255.255.254".parse().unwrap()]).unwrap();
     let log_path = dir.path().join("serve.log");
     let log = std::fs::File::create(&log_path).unwrap();
-    let mut child = ChildGuard(Command::new(env!("CARGO_BIN_EXE_harness"))
+    let mut child = ChildGuard(harness_process::command(env!("CARGO_BIN_EXE_harness"))
         .args(["serve", "--no-open", "--port", &port.to_string(), "--auth-dir"])
         .arg(&auth).arg("--data-dir").arg(dir.path().join("data"))
         .stdout(Stdio::null()).stderr(Stdio::from(log)).spawn().unwrap());
@@ -94,7 +94,7 @@ fn saved_lan_without_cli_override_and_no_open_survives_missing_interface() {
 }
 #[test]
 fn invalid_subcommand_and_zero_port_do_not_create_auth_files() {
-    assert!(!Command::new(env!("CARGO_BIN_EXE_harness"))
+    assert!(!harness_process::command(env!("CARGO_BIN_EXE_harness"))
         .arg("unknown")
         .output()
         .unwrap()
@@ -102,7 +102,7 @@ fn invalid_subcommand_and_zero_port_do_not_create_auth_files() {
         .success());
     let dir = tempfile::tempdir().unwrap();
     let auth = dir.path().join("not-created");
-    assert!(!Command::new(env!("CARGO_BIN_EXE_harness"))
+    assert!(!harness_process::command(env!("CARGO_BIN_EXE_harness"))
         .args(["serve", "--port", "0", "--auth-dir"])
         .arg(&auth)
         .output()

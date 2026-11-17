@@ -309,7 +309,7 @@ async fn recursive_candidate_collection_supports_git_nested_session_files_and_ca
     let f = Fixture::new();
     let dir = f._dir.path();
     let run_git = |args: &[&str]| {
-        let out = std::process::Command::new("git")
+        let out = harness_process::command("git")
             .arg("-C")
             .arg(dir)
             .args(args)

@@ -496,7 +496,7 @@ async fn symlink_or_junction_escape_is_rejected() {
     // Windows junctions need no symlink privilege, so this boundary is never skipped.
     #[cfg(windows)]
     {
-        let output = std::process::Command::new("cmd")
+        let output = harness_process::command("cmd")
             .args(["/d", "/c", "mklink", "/J"])
             .arg(&link)
             .arg(outside.path())

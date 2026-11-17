@@ -98,12 +98,7 @@ impl Interactive {
     fn start(f: &Fixture, args: &[&str], tag: &str) -> Self {
         let out = f.dir.path().join(format!("{tag}.out"));
         let err = f.dir.path().join(format!("{tag}.err"));
-        let mut command = Command::new(env!("CARGO_BIN_EXE_harness"));
-        #[cfg(windows)]
-        {
-            use std::os::windows::process::CommandExt;
-            command.creation_flags(0x08000000); // CREATE_NO_WINDOW; never launch a desktop terminal.
-        }
+        let mut command = harness_process::command(env!("CARGO_BIN_EXE_harness"));
         let process = Process(
             command
                 .args(args)
