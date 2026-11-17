@@ -68,7 +68,8 @@ impl Rpc {
                         let Ok(value) = serde_json::from_str::<Value>(&text) else {
                             break;
                         };
-                        if let Some(id) = value["id"].as_u64() {
+                        if let Some(id) = value["id"].as_str().and_then(|id| id.parse::<u64>().ok())
+                        {
                             if let Some(reply) = reader_pending.lock().unwrap().remove(&id) {
                                 let result = if value.get("error").is_some() {
                                     let code = value["error"]["code"].as_i64().unwrap_or(0);
@@ -107,7 +108,7 @@ impl Rpc {
         let result = async {
             self.sink
                 .send(Message::Text(
-                    json!({"jsonrpc":"2.0","id":id,"method":method,"params":params})
+                    json!({"jsonrpc":"2.0","id":id.to_string(),"method":method,"params":params})
                         .to_string()
                         .into(),
                 ))
