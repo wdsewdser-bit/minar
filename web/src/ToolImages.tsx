@@ -1,10 +1,6 @@
 import {For,Show,createSignal} from "solid-js";
 import "./tool-images.css";
-export interface ToolPreview {url:string;width:number;height:number}
-export function toolPreviews(value:unknown):ToolPreview[]{
- if(!Array.isArray(value))return [];
- return value.filter((v):v is ToolPreview=>!!v&&typeof v==="object"&&typeof v.url==="string"&&/^\/api\/sessions\/[^/]+\/attachments\/att_tool_[a-f0-9]{64}$/.test(v.url)&&typeof v.width==="number"&&typeof v.height==="number");
-}
+import {toolPreviews,type ToolPreview} from "./toolImageCore.ts";
 export function ToolImages(props:{images:unknown}){
  const [selected,setSelected]=createSignal<ToolPreview|null>(null);
  return <><div class="tool-image-thumbs"><For each={toolPreviews(props.images)}>{image=><button type="button" class="tool-image-thumb" aria-label={"放大截图 "+image.width+"×"+image.height} onClick={()=>setSelected(image)}><img src={image.url} alt="工具截图" loading="lazy"/><span>{image.width}×{image.height}</span></button>}</For></div>

@@ -1,6 +1,9 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
+#[path="cases/tool_images.rs"]
+mod tool_image_cases;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
