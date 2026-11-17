@@ -11,13 +11,13 @@ use harness_server::{
 };
 use harness_store::{Store, StoreConfig};
 
-const USAGE: &str = "usage: harness serve [--port N] [--data-dir PATH] [--auth-dir PATH] [--config PATH] [--web-dist PATH] [--host HOST:PORT] [--origin SCHEME://HOST:PORT] [--lan] [--lan-address IPV4] [--save-lan] [--no-open]";
-
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn Error>> {
     let mut args = std::env::args().skip(1);
-    if args.next().as_deref() != Some("serve") {
-        return Err(USAGE.into());
+    let command = args.next();
+    if command.as_deref() != Some("serve") {
+        let code = harness_cli::client::entry(command, args.collect()).await;
+        std::process::exit(code);
     }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))
