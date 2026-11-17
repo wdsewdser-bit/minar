@@ -763,3 +763,31 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     assert_eq!(tail_msg["role"], "user");
     assert!(tail_msg["content"].as_str().unwrap().contains("<harness_note source=\"harness_runtime\">"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_slump_brief_includes_files_named_by_failed_commands() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::write(ws.join("step_one.js"), "console.error('STEP_ONE_FAIL');process.exit(7);\n").unwrap();
+    // 该文件从未被主会话读取，file_workset 里没有它；只能从失败命令里定位。
+    // The file is never read by the main session, so only the failed command names it.
+    provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node step_one.js"})));
+    provider.push_low(tool_call_events("f2", "bash", json!({"cmd": "node step_two.js"})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "main-after-note".into() }]);
+    provider.push_med(vec![ModelEvent::TextDelta { text: "SUBAGENT_SAW_FILES".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command("t-files", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "run the two scripts"}]})),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    let reqs = provider.take_requests();
+    let sub: Vec<_> = reqs.iter().filter(|r| r.run_id.as_str().contains("subagent")).collect();
+    assert_eq!(sub.len(), 1, "one subagent consultation expected");
+    let brief = serde_json::to_string(&sub[0].messages).unwrap();
+    assert!(brief.contains("Files referenced by the failed operations"), "{brief}");
+    assert!(brief.contains("step_one.js"), "{brief}");
+    assert!(brief.contains("STEP_ONE_FAIL"), "the referenced file excerpt must reach the subagent: {brief}");
+}

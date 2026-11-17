@@ -141,11 +141,17 @@ impl SessionToolRunner {
                     labels.join(" → ")
                 );
                 let files = runner.workset_anchors();
+                // 失败命令里点名的文件也要给到子代理：只靠 file_workset 时，纯 bash 失败的回合常常一个锚点都没有，
+                // 子代理只能复述两个失败标记，主模型就会抱怨"不存在可采纳的结论"。
+                // Files named by the failed commands are added too: a bash-only failure turn often has an
+                // empty file_workset, and a brief without anchors yields a conclusion made of failure labels.
+                let referenced = runner.failure_file_anchors(&failures);
                 let brief = format!(
-                    "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
+                    "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
                     bounded(&request, 6000),
                     failures.join("\n\n"),
-                    files
+                    files,
+                    referenced
                 );
                 let child = runner
                     .execute_subagent(
@@ -216,6 +222,56 @@ impl SessionToolRunner {
                     .join("\n"))
             })
             .unwrap_or_else(|_| "No recorded workset files.".into())
+    }
+
+    /// 从失败调用的参数里挑出源码文件名，附上有界摘录作为子代理锚点。
+    /// Pick source files named in the failed calls and attach bounded excerpts as subagent anchors.
+    fn failure_file_anchors(&self, failures: &[String]) -> String {
+        const SOURCE_EXTENSIONS: [&str; 12] = [
+            "rs", "ts", "tsx", "js", "mjs", "cjs", "py", "json", "toml", "md", "txt", "sh",
+        ];
+        let mut seen = std::collections::BTreeSet::new();
+        let mut sections = Vec::new();
+        for detail in failures {
+            let Some(arguments) = detail.lines().find_map(|line| line.strip_prefix("Arguments: ")) else {
+                continue;
+            };
+            for token in arguments.split(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '/' | '\\' | '-'))) {
+                if sections.len() >= 4 {
+                    break;
+                }
+                let token = token.trim();
+                if token.chars().count() < 3 || token.chars().count() > 200 || token.contains("..") {
+                    continue;
+                }
+                let Some(extension) = token.rsplit_once('.').map(|(_, extension)| extension.to_ascii_lowercase()) else {
+                    continue;
+                };
+                if !SOURCE_EXTENSIONS.contains(&extension.as_str()) || !seen.insert(token.to_ascii_lowercase()) {
+                    continue;
+                }
+                let Ok(read) = harness_tools::files::read_file(
+                    &self.workspace_root,
+                    token,
+                    harness_tools::files::ReadOptions {
+                        start: Some(1),
+                        end: Some(40),
+                        ..Default::default()
+                    },
+                ) else {
+                    continue;
+                };
+                sections.push(format!("{token} rev={}\n{}", read.rev_short, bounded(&read.content, 1600)));
+            }
+        }
+        if sections.is_empty() {
+            String::new()
+        } else {
+            format!(
+                "\nFiles referenced by the failed operations:\n{}",
+                sections.join("\n")
+            )
+        }
     }
 
     fn file_anchors_from_input(&self, input: &Value) -> String {
