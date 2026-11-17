@@ -226,7 +226,7 @@ export function forwardToolCall(endpoint, token, payload) {
             const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
             const isError = typeof data.is_error === 'boolean' ? data.is_error : !data.ok;
             resolve({
-              content: [{ type: 'text', text }],
+              content: Array.isArray(data.content) ? data.content : [{ type: 'text', text }],
               isError,
             });
             return;

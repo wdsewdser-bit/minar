@@ -470,11 +470,11 @@ fn convert_chat_messages(
                                 "text": harness_types::format_harness_note(source, text),
                             }));
                         }
-                        Block::ToolResult { call_id, content, .. } => {
+                        Block::ToolResult { call_id, content, images, .. } => {
                             tool_results.push(json!({
                                 "role": "tool",
                                 "tool_call_id": call_id.as_str(),
-                                "content": content,
+                                "content": crate::tool_images::fallback(content,images),
                             }));
                         }
                         Block::Reasoning { .. } | Block::ToolUse { .. } => {}
@@ -502,11 +502,11 @@ fn convert_chat_messages(
             }
             Role::Tool => {
                 for block in &msg.blocks {
-                    if let Block::ToolResult { call_id, content, .. } = block {
+                    if let Block::ToolResult { call_id, content, images, .. } = block {
                         out.push(json!({
                             "role": "tool",
                             "tool_call_id": call_id.as_str(),
-                            "content": content,
+                            "content": crate::tool_images::fallback(content,images),
                         }));
                     }
                 }

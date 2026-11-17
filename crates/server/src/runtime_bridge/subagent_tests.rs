@@ -710,7 +710,7 @@ fn harness_note_block_stays_out_of_tool_output_and_preserves_anthropic_and_chat_
     let base_msgs = vec![
         mk_msg("u1", 1, Role::User, vec![Block::Text { text: "turn 1".into() }]),
         mk_msg("a1", 2, Role::Assistant, vec![Block::ToolUse { call_id: CallId::new("c1"), name: "bash".into(), input: json!({"cmd": "exit 1"}), rationale: None }]),
-        mk_msg("t1", 3, Role::Tool, vec![Block::ToolResult { call_id: CallId::new("c1"), content: "exit 1".into(), is_error: true, artifact_ref: None }]),
+        mk_msg("t1", 3, Role::Tool, vec![Block::ToolResult { call_id: CallId::new("c1"), content: "exit 1".into(), is_error: true, images: Vec::new(), artifact_ref: None }]),
     ];
     let mut with_note_msgs = base_msgs.clone();
     with_note_msgs.push(mk_msg(

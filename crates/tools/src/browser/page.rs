@@ -322,6 +322,7 @@ impl Browser {
         s: &Value,
         allowed: &HashSet<String>,
         store: Option<&Store>,
+        images: &std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
     ) -> Result<Value> {
         let action = str_arg(s, "action")?;
         if action == "show_window" {
@@ -524,7 +525,7 @@ impl Browser {
                 }
                 self.snapshot(&id, &json!({})).await?
             }
-            "screenshot" => self.screenshot(&id, s, store).await?,
+            "screenshot" => self.screenshot(&id, s, store, images).await?,
             "console" | "network" => {
                 let enabled = s["enabled"].as_bool().unwrap_or(true);
                 if action == "network" {
@@ -562,7 +563,7 @@ impl Browser {
         let popups = self.popups(owner, allowed).await?;
         Ok(json!({"tab":id,"data":result,"new_tabs":popups}))
     }
-    async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>) -> Result<Value> {
+    async fn screenshot(&self, id: &str, s: &Value, store: Option<&Store>, images:&std::sync::Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>) -> Result<Value> {
         let sid = &self.pages[id].sid;
         let scope = s["scope"].as_str().unwrap_or("viewport");
         let rect=match scope{
@@ -609,8 +610,9 @@ impl Browser {
             })
             .transpose()?;
         let (width, height) = image_dimensions(&bytes).ok_or("Invalid screenshot dimensions")?;
+        if let Some(blob)=blob.as_ref(){images.lock().unwrap().push(harness_types::ToolImage{blob:blob.clone(),path:path.to_string_lossy().into_owned(),width,height});}
         Ok(
-            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"model_visible":false,"note":"Saved image; current string-only tool result cannot deliver vision blocks. No base64 is included."}),
+            json!({"path":path,"width":width,"height":height,"blob":blob,"media_type":format!("image/{format}"),"note":"Screenshot saved. Image is delivered separately when the selected backend supports vision; otherwise a model-invisible placeholder is returned. No base64 is included."}),
         )
     }
 }

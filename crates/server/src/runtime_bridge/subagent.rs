@@ -259,6 +259,7 @@ impl SessionToolRunner {
             let mut result = runner
                 .execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone())
                 .await;
+            crate::runtime_bridge::tool_images::retain(&runner,&call_id,&name,&mut result);
             if name == "subagent" {
                 return result;
             }
@@ -502,7 +503,8 @@ impl SessionToolRunner {
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
                 return (ToolExecResult {
-                    output,
+                    images: Vec::new(),
+output,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -519,7 +521,8 @@ impl SessionToolRunner {
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
                 return (ToolExecResult {
-                    output,
+                    images: Vec::new(),
+output,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -833,7 +836,8 @@ impl SessionToolRunner {
             finished_at,
         );
         (ToolExecResult {
-            output: bounded(&output, 24000),
+            images: Vec::new(),
+output: bounded(&output, 24000),
             is_error,
             applied_file_changes: total_changes,
             squash_requested: false,
@@ -1099,7 +1103,8 @@ impl SessionToolRunner {
                             ));
                     let result = if !allowed {
                         ToolExecResult {
-                            is_error: true,
+                            images: Vec::new(),
+is_error: true,
                             ..ToolExecResult::ok_readonly("subagent tool not allowed")
                         }
                     } else {
@@ -1118,7 +1123,7 @@ impl SessionToolRunner {
                         call_id: id,
                         content: result.output,
                         is_error: result.is_error,
-                        artifact_ref: None,
+                        images: Vec::new(), artifact_ref: None,
                     });
                 }
                 let mut tool_msg = messages[0].clone();
