@@ -354,7 +354,6 @@ struct ActiveSessionState {
 }
 
 /// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
-
 pub struct RuntimeService {
     pub store: Store,
     pub dispatcher: Dispatcher,
