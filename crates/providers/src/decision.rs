@@ -126,7 +126,7 @@ fn quota_fields(value:&Value, daily:&mut bool, delay_ms:&mut i64) {
     }
 }
 #[derive(Default)]
-pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Mutex<Option<AuditSink>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>, config_gen:Arc<std::sync::atomic::AtomicU64>, client:Mutex<Option<reqwest::Client>> }
+pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Mutex<Option<AuditSink>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>, config_gen:Arc<std::sync::atomic::AtomicU64>, key_refreshing:Arc<std::sync::atomic::AtomicBool>, client:Mutex<Option<reqwest::Client>> }
 impl DecisionBackend {
     pub fn config(&self)->DecisionConfig {self.config.lock().expect("decision config").clone()}
     pub fn configure(&self,config:DecisionConfig) {
@@ -150,6 +150,23 @@ impl DecisionBackend {
         }
     }
     fn cached_keys(&self)->Option<Vec<String>> {let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);self.key_cache.lock().expect("key cache").as_ref().filter(|(g,at,_)|*g==gen && at.elapsed()<Duration::from_secs(60)).map(|(_,_,keys)|keys.clone())}
+    /// 缓存过期（同一配置代）时先返回旧密钥，同时后台刷新一次；读密钥要起 PowerShell（约 300ms），
+    /// 回合间隔超过 60 秒时原来每轮都同步等这一下。
+    /// Stale keys of the current config generation are returned at once while one background refresh
+    /// runs; the lookup spawns PowerShell (~300ms), which previously blocked every turn spaced >60s apart.
+    fn stale_keys_refreshing(&self,config:&DecisionConfig)->Option<Vec<String>> {
+        use std::sync::atomic::Ordering;
+        let gen=self.config_gen.load(Ordering::SeqCst);
+        let keys=self.key_cache.lock().expect("key cache").as_ref().filter(|(g,_,_)|*g==gen).map(|(_,_,keys)|keys.clone())?;
+        if !self.key_refreshing.swap(true,Ordering::SeqCst) {
+            let (cache,gen_ref,flag,config)=(Arc::clone(&self.key_cache),Arc::clone(&self.config_gen),Arc::clone(&self.key_refreshing),config.clone());
+            match tokio::runtime::Handle::try_current() {
+                Ok(rt)=>{rt.spawn_blocking(move||{let keys=config.keys();if gen_ref.load(Ordering::SeqCst)==gen{*cache.lock().expect("key cache")=Some((gen,Instant::now(),keys));}flag.store(false,Ordering::SeqCst);});}
+                Err(_)=>flag.store(false,Ordering::SeqCst),
+            }
+        }
+        Some(keys)
+    }
     pub fn public_state(&self)->Value {
         let config=self.config();
         let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
@@ -192,7 +209,7 @@ impl DecisionBackend {
         let key_config=config.clone();
         let key_start=Instant::now();
         let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
-        let keys=if let Some(keys)=self.cached_keys(){keys}else{let keys=tokio::task::spawn_blocking(move||key_config.keys()).await.unwrap_or_default();if self.config_gen.load(std::sync::atomic::Ordering::SeqCst)==gen{*self.key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}keys};
+        let keys=if let Some(keys)=self.cached_keys(){keys}else if let Some(keys)=self.stale_keys_refreshing(&key_config){keys}else{let keys=tokio::task::spawn_blocking(move||key_config.keys()).await.unwrap_or_default();if self.config_gen.load(std::sync::atomic::Ordering::SeqCst)==gen{*self.key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}keys};
         guard.audit.key_lookup_ms=key_start.elapsed().as_millis() as u64;
         if keys.is_empty(){return self.unavailable("未配置 key / 决策 API 未配置");}
         let client={let mut cached=self.client.lock().expect("decision client");if cached.is_none(){*cached=match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build(){Ok(c)=>Some(c),Err(_)=>return self.unavailable("决策连接不可用")};}cached.as_ref().expect("HTTP client").clone()};
@@ -290,6 +307,33 @@ impl DecisionBackend {
 
 #[cfg(test)]
 mod tests {
+    /// 回归（8787 key_lookup_ms≈300）：缓存过期后不再同步读密钥，先用旧值并后台刷新。
+    /// Regression: a stale cache returns old keys immediately and refreshes in the background.
+    #[tokio::test]
+    async fn stale_key_cache_is_served_immediately_and_refreshed_in_background() {
+        let backend = super::DecisionBackend::default();
+        let mut config = super::DecisionConfig::default();
+        config.api_key_env = "HARNESS_TEST_UNSET_DECISION_KEY".into();
+        let gen = backend.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let old = std::time::Instant::now().checked_sub(std::time::Duration::from_secs(120)).unwrap();
+        *backend.key_cache.lock().unwrap() = Some((gen, old, vec!["stale-key".into()]));
+        assert!(backend.cached_keys().is_none(), "fresh path must treat it as expired");
+        let t = std::time::Instant::now();
+        assert_eq!(backend.stale_keys_refreshing(&config), Some(vec!["stale-key".to_owned()]));
+        assert!(t.elapsed() < std::time::Duration::from_millis(50), "must not block on lookup");
+        for _ in 0..100 {
+            if !backend.key_refreshing.load(std::sync::atomic::Ordering::SeqCst) { break; }
+            tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+        }
+        let (g, at, keys) = backend.key_cache.lock().unwrap().clone().unwrap();
+        assert_eq!(g, gen);
+        assert!(at.elapsed() < std::time::Duration::from_secs(60), "background refresh must restamp the cache");
+        assert!(!keys.contains(&"stale-key".to_owned()));
+        // 换配置代后旧缓存不可用 / A new config generation never serves the old cache.
+        backend.config_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        assert!(backend.stale_keys_refreshing(&config).is_none());
+    }
+
     use super::*;
     #[test]
     fn pacific_reset_uses_dst_rules_not_a_fixed_utc_offset() {

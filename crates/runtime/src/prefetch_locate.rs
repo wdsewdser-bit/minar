@@ -167,14 +167,14 @@ fn windows(lines: &[&str], terms: &[LocateTerm]) -> Vec<Window> {
         return Vec::new();
     }
     let normalized: Vec<String> = terms.iter().map(|t| t.text.to_ascii_lowercase()).collect();
-    // (行号, 词条下标) / (1-based line, term index)
-    let mut hits: Vec<(usize, usize)> = Vec::new();
+    // 每个词条命中的行（1 起）/ Lines (1-based) matched by each term.
+    let mut term_hits: Vec<Vec<usize>> = vec![Vec::new(); terms.len()];
     for (index, line) in lines.iter().enumerate() {
-        if let Some(term) = match_line(line, terms, &normalized) {
-            hits.push((index + 1, term));
+        for term in matching_terms(line, terms, &normalized) {
+            term_hits[term].push(index + 1);
         }
     }
-    if hits.is_empty() {
+    if term_hits.iter().all(Vec::is_empty) {
         let end = total.min(FALLBACK_HEAD_LINES);
         return vec![Window {
             start: 1,
@@ -187,69 +187,105 @@ fn windows(lines: &[&str], terms: &[LocateTerm]) -> Vec<Window> {
             },
         }];
     }
-    // 合并相邻/重叠窗口 / Merge overlapping or touching windows.
-    struct Group {
-        start: usize,
-        end: usize,
-        hits: Vec<usize>,
-        term: usize,
-    }
-    let mut groups: Vec<Group> = Vec::new();
-    for (line, term) in hits {
-        let start = line.saturating_sub(CONTEXT_LINES).max(1);
-        let end = (line + CONTEXT_LINES).min(total);
-        match groups.last_mut() {
-            Some(group) if start <= group.end => {
-                group.end = group.end.max(end);
-                group.hits.push(line);
-            }
-            _ => groups.push(Group {
-                start,
-                end,
-                hits: vec![line],
-                term,
-            }),
+    // 稀有词条先拿窗口：命中行数少的优先，同频时用户词条先于账本锚点，再按出现顺序。
+    // 例：文件名词干出现在每行注释里时，只出现一次的目标函数名仍排第一。
+    // Rarer terms claim windows first (fewer matched lines, then user before anchor, then order),
+    // so a file-name stem repeated in every comment cannot starve a once-only identifier.
+    let mut order: Vec<usize> = (0..terms.len()).filter(|i| !term_hits[*i].is_empty()).collect();
+    order.sort_by_key(|i| (term_hits[*i].len(), terms[*i].anchor, *i));
+    // 命中行数相同的词条同一批处理，彼此的窗口照常合并。
+    // Terms with the same hit count form one tier so their windows still merge.
+    let mut tiers: Vec<Vec<usize>> = Vec::new();
+    for i in order {
+        match tiers.last_mut() {
+            Some(tier) if term_hits[tier[0]].len() == term_hits[i].len() => tier.push(i),
+            _ => tiers.push(vec![i]),
         }
     }
+    let mut covered: Vec<(usize, usize)> = Vec::new();
     let mut out = Vec::new();
-    for group in groups {
-        let mut start = group.start;
-        while start <= group.end {
-            let end = (start + MAX_WINDOW_LINES - 1).min(group.end);
-            let focus = group
-                .hits
-                .iter()
-                .copied()
-                .find(|line| *line >= start && *line <= end)
-                .unwrap_or(start);
-            let term = &terms[group.term];
-            out.push(Window {
-                start,
-                end,
-                focus,
-                reason: bounded_reason(term),
-            });
-            start = end + 1;
+    for tier in tiers {
+        // (行, 词条)；同一行取本批里排在前面的词条 / (line, term); the tier's earlier term wins a line.
+        let mut hits: Vec<(usize, usize)> = Vec::new();
+        for term in &tier {
+            for line in &term_hits[*term] {
+                if !covered.iter().any(|(s, e)| s <= line && line <= e) && !hits.iter().any(|(l, _)| l == line) {
+                    hits.push((*line, *term));
+                }
+            }
         }
+        hits.sort();
+        // 合并相邻/重叠窗口 / Merge overlapping or touching windows.
+        let mut groups: Vec<(usize, usize, Vec<usize>, usize)> = Vec::new();
+        for (line, term) in hits {
+            let start = line.saturating_sub(CONTEXT_LINES).max(1);
+            let end = (line + CONTEXT_LINES).min(total);
+            match groups.last_mut() {
+                Some(group) if start <= group.1 => {
+                    group.1 = group.1.max(end);
+                    group.2.push(line);
+                }
+                _ => groups.push((start, end, vec![line], term)),
+            }
+        }
+        let mut claimed = Vec::new();
+        for (group_start, group_end, group_hits, term_index) in groups {
+            for (seg_start, seg_end) in uncovered(group_start, group_end, &covered) {
+                let mut start = seg_start;
+                while start <= seg_end {
+                    let end = (start + MAX_WINDOW_LINES - 1).min(seg_end);
+                    let focus = group_hits
+                        .iter()
+                        .copied()
+                        .find(|line| *line >= start && *line <= end)
+                        .unwrap_or(start);
+                    out.push(Window {
+                        start,
+                        end,
+                        focus,
+                        reason: bounded_reason(&terms[term_index]),
+                    });
+                    claimed.push((start, end));
+                    start = end + 1;
+                }
+            }
+        }
+        covered.extend(claimed);
     }
     out
 }
 
-fn match_line(line: &str, terms: &[LocateTerm], normalized: &[String]) -> Option<usize> {
-    for (index, term) in terms.iter().enumerate() {
-        if line.contains(&term.text) {
-            return Some(index);
+/// [start,end] 去掉已被更稀有词条占用的区间后剩下的段。
+/// Segments of [start,end] not already claimed by rarer terms.
+fn uncovered(start: usize, end: usize, covered: &[(usize, usize)]) -> Vec<(usize, usize)> {
+    let mut taken: Vec<(usize, usize)> = covered
+        .iter()
+        .copied()
+        .filter(|(s, e)| *s <= end && *e >= start)
+        .collect();
+    taken.sort();
+    let mut out = Vec::new();
+    let mut cursor = start;
+    for (s, e) in taken {
+        if s > cursor {
+            out.push((cursor, s - 1));
         }
+        cursor = cursor.max(e + 1);
     }
-    if line.is_ascii() {
-        let lowered = line.to_ascii_lowercase();
-        for (index, norm) in normalized.iter().enumerate() {
-            if lowered.contains(norm.as_str()) {
-                return Some(index);
-            }
-        }
+    if cursor <= end {
+        out.push((cursor, end));
     }
-    None
+    out
+}
+
+fn matching_terms(line: &str, terms: &[LocateTerm], normalized: &[String]) -> Vec<usize> {
+    let lowered = line.is_ascii().then(|| line.to_ascii_lowercase());
+    (0..terms.len())
+        .filter(|i| {
+            line.contains(&terms[*i].text)
+                || lowered.as_deref().is_some_and(|l| l.contains(normalized[*i].as_str()))
+        })
+        .collect()
 }
 
 fn bounded_reason(term: &LocateTerm) -> String {

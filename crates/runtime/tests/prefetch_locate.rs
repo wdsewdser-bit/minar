@@ -207,3 +207,32 @@ fn unknown_candidate_is_skipped_with_diagnostics() {
     assert_eq!(diagnostics.len(), 1);
     assert!(locate_file("x.rs", "", &terms("x", "")).is_empty());
 }
+
+/// 回归（8787 测试 B）：文件名词干在每行注释里都出现时，只出现一次的目标函数名必须先拿到窗口。
+/// Regression: a file-name stem in every comment line must not starve the once-only identifier.
+#[test]
+fn rare_identifier_beats_dense_file_stem() {
+    let dir = TempDir::new().unwrap();
+    let content = (1..=600)
+        .map(|line| {
+            if line == 480 {
+                "fn settle_timeout_window(budget: u64) -> u64 { budget - 1 } // scheduler".to_owned()
+            } else {
+                format!("// filler line {line}: scheduler bookkeeping")
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    write(&dir, "scheduler.rs", &content);
+    let (slices, _) = locate_in_workspace(
+        Path::new(dir.path()),
+        &["scheduler.rs".to_owned()],
+        "scheduler.rs 里 settle_timeout_window 有个差一错误，帮我找出来",
+        "",
+    );
+    assert!(contains(&slices, 480), "{slices:?}");
+    assert!(slices[0].start_line <= 470 && slices[0].end_line >= 490, "rare hit first with context: {slices:?}");
+    assert!(slices[0].reason.contains("settle_timeout_window"), "{}", slices[0].reason);
+    let used: u32 = slices.iter().map(|s| s.end_line - s.start_line + 1).sum();
+    assert!(used <= MAX_FILE_LINES as u32, "{slices:?}");
+}
