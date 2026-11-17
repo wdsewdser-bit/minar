@@ -350,8 +350,20 @@ anchor line 2
     assert_eq!(started[0]["tier"], "med");
     assert_eq!(started[0]["model"], "model-med");
     assert_eq!(started[0]["automatic"], true);
+    assert!(started[0]["trigger_reason"].as_str().unwrap_or("").contains("BASH_NON_ZERO_EXIT"));
+
+    let completed = f.events(&sid, "subagent.completed");
+    assert_eq!(completed.len(), 1);
+    assert_eq!(completed[0]["tier"], "med");
+    assert_eq!(completed[0]["model"], "model-med");
+    assert_eq!(completed[0]["automatic"], true);
+    assert!(completed[0]["duration_ms"].as_u64().is_some());
+    assert!(completed[0]["summary"].as_str().unwrap_or("").contains("SUBAGENT_DIAGNOSIS: fix exit code"));
+    assert!(completed[0]["usage"]["input_tokens"].as_u64().is_some());
+    assert!(completed[0]["trigger_reason"].as_str().unwrap_or("").contains("BASH_NON_ZERO_EXIT"));
+
     let tool_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
-    assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med"));
+    assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med" && e["summary"].is_string()));
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -376,6 +388,12 @@ async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
 
     let run_fin = f.events(&sid, "run.finished");
     assert_eq!(run_fin[0]["status"], "succeeded");
+    let failed = f.events(&sid, "subagent.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0]["duration_ms"].as_u64().is_some());
+    assert!(failed[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
+    assert!(failed[0]["summary"].is_null());
+
     let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
     assert_eq!(sub_states.len(), 1);
     assert!(sub_states[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
@@ -434,6 +452,9 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
     assert!(r2.harness_notes[0].1.contains("Harness 运行时"), "{}", r2.harness_notes[0].1);
     assert!(r2.harness_notes[0].1.contains("deadline exceeded"), "{}", r2.harness_notes[0].1);
     assert!(hung_flag.load(Ordering::SeqCst));
+    let failed = f.events(&sid, "subagent.failed");
+    assert_eq!(failed.len(), 1);
+    assert!(failed[0]["error"].as_str().unwrap().contains("deadline exceeded"));
     let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
     assert_eq!(sub_states.len(), 1);
     assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));

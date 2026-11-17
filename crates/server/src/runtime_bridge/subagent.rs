@@ -7,7 +7,7 @@ use harness_types::TokenUsage;
 pub(super) struct SlumpContext {
     pub user_input: String,
     pub tier: Tier,
-    pub failures: Vec<String>,
+    pub failures: Vec<(String, String)>,
     pub consulted: bool,
 }
 
@@ -112,12 +112,13 @@ impl SessionToolRunner {
                 };
                 for outcome in outcomes {
                     if let Some(signal) = outcome {
-                        context.failures.push(format!(
-                            "Tool: {name}\nArguments: {}\nFailure: {}\nOutput excerpt:\n{}",
+                        let label = signal.label().to_owned();
+                        let detail = format!(
+                            "Tool: {name}\nArguments: {}\nFailure: {label}\nOutput excerpt:\n{}",
                             bounded(&input.to_string(), 2000),
-                            signal.label(),
                             bounded(&result.output, 2500)
-                        ));
+                        );
+                        context.failures.push((label, detail));
                     } else {
                         context.failures.clear();
                     }
@@ -127,11 +128,18 @@ impl SessionToolRunner {
                 } else {
                     context.consulted = true;
                     let start = context.failures.len().saturating_sub(2);
-                    let recent: Vec<String> = context.failures.drain(..).skip(start).collect();
+                    let recent: Vec<(String, String)> = context.failures.drain(..).skip(start).collect();
                     Some((context.user_input.clone(), recent))
                 }
             };
-            if let Some((request, failures)) = automatic {
+            if let Some((request, recent)) = automatic {
+                let labels: Vec<String> = recent.iter().map(|(l, _)| l.clone()).collect();
+                let failures: Vec<String> = recent.into_iter().map(|(_, d)| d).collect();
+                let trigger_reason = format!(
+                    "连续 {} 次工具失败：{}",
+                    labels.len(),
+                    labels.join(" → ")
+                );
                 let files = runner.workset_anchors();
                 let brief = format!(
                     "Original user request:\n{}\nConsecutive failed tool operations (recorded by Harness):\n{}\nRelevant workset files and anchors:\n{}\n前面失败的做法不要重试。Do not repeat the failed operations above. Diagnose the blockage and return a concrete safe next step. This is an advisory consultation; do not perform writes or execute commands.",
@@ -144,6 +152,7 @@ impl SessionToolRunner {
                         CallId::new(format!("{}-anti-slump", call_id.as_str())),
                         json!({
                             "brief": brief,
+                            "trigger_reason": trigger_reason,
                             "tier": "med",
                             "allow_write": false,
                             "automatic": true
@@ -294,6 +303,17 @@ impl SessionToolRunner {
         let automatic = input["automatic"].as_bool() == Some(true);
         let readonly = automatic || input["allow_write"].as_bool() == Some(false);
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
+        let trigger_reason = input
+            .get("trigger_reason")
+            .and_then(Value::as_str)
+            .map(str::to_owned)
+            .or_else(|| {
+                if automatic {
+                    Some("连续工具失败自动触发只读诊断".to_owned())
+                } else {
+                    rationale_opt.clone()
+                }
+            });
         let started = std::time::Instant::now();
 
         append_observed_event(
@@ -307,6 +327,7 @@ impl SessionToolRunner {
                 "state": "running",
                 "effect_class": if readonly { "read" } else { "exec" },
                 "rationale": rationale_opt,
+                "trigger_reason": trigger_reason,
                 "tier": tier,
                 "readonly": readonly,
                 "automatic": automatic,
@@ -406,6 +427,7 @@ impl SessionToolRunner {
                         "child_id": child_id,
                         "readonly": readonly,
                         "automatic": automatic,
+                        "trigger_reason": trigger_reason,
                     }),
                     None,
                     auth::now_ms(),
@@ -457,7 +479,31 @@ impl SessionToolRunner {
                 Some(reason),
             ),
         };
+        let duration_ms = started.elapsed().as_millis() as u64;
+        let summary = (!is_error).then(|| bounded(&output, 2000));
         let out_truncated = output.chars().count() > 16000;
+        let finished_at = auth::now_ms();
+        append_observed_event(
+            &self.dispatcher,
+            &self.session_id,
+            if is_error { "subagent.failed" } else { "subagent.completed" },
+            None,
+            json!({
+                "call_id": call_id,
+                "tier": tier,
+                "provider": resolved_provider,
+                "model": resolved_model,
+                "readonly": readonly,
+                "automatic": automatic,
+                "trigger_reason": trigger_reason,
+                "duration_ms": duration_ms,
+                "summary": summary,
+                "error": error_reason,
+                "usage": usage_out,
+            }),
+            None,
+            finished_at,
+        );
         append_observed_event(
             &self.dispatcher,
             &self.session_id,
@@ -473,14 +519,16 @@ impl SessionToolRunner {
                 "model": resolved_model,
                 "readonly": readonly,
                 "automatic": automatic,
-                "duration_ms": started.elapsed().as_millis() as u64,
+                "trigger_reason": trigger_reason,
+                "duration_ms": duration_ms,
+                "summary": summary,
                 "output": bounded(&output, 16000),
                 "output_truncated": out_truncated,
                 "error": error_reason,
                 "usage": usage_out,
             }),
             None,
-            auth::now_ms(),
+            finished_at,
         );
         ToolExecResult {
             output: bounded(&output, 24000),

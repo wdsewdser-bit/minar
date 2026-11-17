@@ -4,10 +4,18 @@ import type {DurableEvent} from "./types.ts";
 export function toolActivity(events:DurableEvent[]) {
   const calls=new Map<string,Record<string,unknown>>();
   for(const e of events) {
-    if((e.type==="tool.state"||e.type==="subagent.started")&&typeof e.data.call_id==="string") {
+    if(
+      (e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
+      &&typeof e.data.call_id==="string"
+    ) {
+      const extra=
+        e.type==="subagent.started"?{name:"subagent"}
+        :e.type==="subagent.completed"?{name:"subagent",state:"completed"}
+        :e.type==="subagent.failed"?{name:"subagent",state:"failed"}
+        :{};
       calls.set(e.data.call_id,{
         ...calls.get(e.data.call_id),
-        ...(e.type==="subagent.started"?{name:"subagent"}:{}),
+        ...extra,
         ...e.data,
       });
     }
@@ -23,15 +31,48 @@ function subagentSummary(tool:Record<string,unknown>):string {
   return `${parts.join(" · ")} · ${String(tool.state??"running")}`;
 }
 
+function usageLabel(usage:unknown):string|null {
+  if(!usage||typeof usage!=="object")return null;
+  const u=usage as Record<string,unknown>;
+  const input=typeof u.input_tokens==="number"?u.input_tokens:null;
+  const output=typeof u.output_tokens==="number"?u.output_tokens:null;
+  if(input===null&&output===null)return null;
+  return `用量 / Usage: in ${input??0} · out ${output??0}`;
+}
+
 export function ToolActivity(props:{events:DurableEvent[]}) {
   return <section aria-label="工具调用 / Tool activity"><For each={toolActivity(props.events)}>{tool=>{
     const isSubagent=tool.name==="subagent";
+    const isFailed=tool.state==="failed";
+    const conclusion=isFailed?(tool.error??tool.output):(tool.output??tool.summary??tool.error);
+    const usageText=isSubagent?usageLabel(tool.usage):null;
     return <details class={isSubagent?"tool-card subagent-card":"tool-card"} open={isSubagent}>
       <summary>{isSubagent?subagentSummary(tool):`${String(tool.name??"tool")} · ${String(tool.state??"running")}`}</summary>
-      <Show when={tool.rationale}><p>{String(tool.rationale)}</p></Show>
-      <Show when={isSubagent&&tool.brief}><pre>{String(tool.brief)}</pre></Show>
-      <Show when={isSubagent&&typeof tool.duration_ms==="number"}><p>{`耗时 / Duration: ${String(tool.duration_ms)} ms`}</p></Show>
-      <pre>{String(tool.output??tool.error??"等待工具结果 / Waiting for result")}</pre>
+      <Show when={!isSubagent&&tool.rationale}><p>{String(tool.rationale)}</p></Show>
+      <Show when={isSubagent&&(tool.trigger_reason||tool.brief)}>
+        <div class="subagent-section subagent-trigger">
+          <strong>触发原因 / Trigger</strong>
+          <Show when={tool.trigger_reason}><p>{String(tool.trigger_reason)}</p></Show>
+          <Show when={tool.brief}>
+            <details>
+              <summary>任务输入 / Task brief</summary>
+              <pre>{String(tool.brief)}</pre>
+            </details>
+          </Show>
+        </div>
+      </Show>
+      <Show when={isSubagent&&(typeof tool.duration_ms==="number"||usageText)}>
+        <p class="subagent-meta">
+          <Show when={typeof tool.duration_ms==="number"}><span>{`耗时 / Duration: ${String(tool.duration_ms)} ms`}</span></Show>
+          <Show when={usageText}><span>{typeof tool.duration_ms==="number"?` · ${usageText}`:usageText}</span></Show>
+        </p>
+      </Show>
+      <Show when={isSubagent} fallback={<pre>{String(tool.output??tool.error??"等待工具结果 / Waiting for result")}</pre>}>
+        <div class="subagent-section subagent-conclusion">
+          <strong>{isFailed?"失败原因 / Failure":"子代理结论 / Conclusion"}</strong>
+          <pre>{String(conclusion??"等待子代理结论 / Waiting for subagent conclusion")}</pre>
+        </div>
+      </Show>
       <Show when={tool.output_truncated}><p>显示摘要，完整输出保存在工具记录中 / Preview truncated</p></Show>
     </details>;
   }}</For></section>;
