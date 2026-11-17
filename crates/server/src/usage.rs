@@ -4,6 +4,7 @@ use harness_providers::agy_bridge::AgyQuotaSnapshot;
 use serde_json::{json, Value};
 
 pub fn get(registry: &ProviderRegistry) -> Value {
+    registry.chatgpt.request_usage();
     let cache = registry.agy_bridge().map(|bridge| bridge.cached_usage());
     let mut result = report(cache.as_ref().and_then(|c| c.snapshot.as_ref()));
     if let Some(at) = cache.as_ref().and_then(|c| c.observed_at_ms) {
@@ -21,6 +22,10 @@ pub fn get(registry: &ProviderRegistry) -> Value {
     }
     result["stale"] = json!(cache.as_ref().is_none_or(|c| c.stale));
     result["refreshing"] = json!(cache.as_ref().is_some_and(|c| c.refreshing));
+    let quota=registry.chatgpt.quota.lock().unwrap().clone();
+    let stale=quota.observed_at_ms.is_none_or(|at|crate::auth::now_ms().saturating_sub(at)>300_000);
+    result["quota_buckets"].as_array_mut().unwrap().push(json!({"quota_bucket_id":"chatgpt:subscription","provider_id":"chatgpt","label":"ChatGPT","windows":quota.windows,"observed_at_ms":quota.observed_at_ms,"stale":stale,"unavailable_reason":if quota.observed_at_ms.is_none(){Some("尚未取得 ChatGPT 响应额度")}else{None}}));
+    result["unknown_fields"]["chatgpt"]=json!(quota.windows.is_empty());
     result
 }
 

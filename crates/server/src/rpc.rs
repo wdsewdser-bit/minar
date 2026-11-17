@@ -301,7 +301,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
                                         "turn.send","turn.interrupt","prefetch.skip","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm",
+                                        "chatgpt.status","chatgpt.login","chatgpt.import","chatgpt.logout","provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm",
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -341,7 +341,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
     // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
     let scope = match known.as_str() {
-        "decision.set" | "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+        "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" | "decision.set" | "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
         | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
             DeviceScope::Manage
         }
@@ -490,6 +490,10 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         "features.set" => match &server.runtime {
             Some(rt) => rt.features_set(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" => match &server.runtime {
+            Some(rt) => rt.chatgpt_command(device,method,params).await,
+            None => Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED")),
         },
         "usage.get" => match &server.runtime {
             Some(rt) => rt.usage_get(params),

@@ -10,7 +10,7 @@ blake3 = { version = "1", default-features = false, features = ["std", "pure"] }
 getrandom = "0.2"
 futures-util = { version = "0.3" }
 harness-context = { path = "../context" }
-harness-providers = { path = "../providers" }
+harness-providers = { path = "../providers", features = ["chatgpt-experimental"] }
 harness-runtime = { path = "../runtime" }
 harness-store = { path = "../store" }
 harness-tools = { path = "../tools" }

@@ -351,6 +351,7 @@ impl Stream for AgyModelStreamAdapter {
 }
 
 pub struct ProviderRegistry {
+    pub(crate) chatgpt: Arc<harness_providers::chatgpt::session::ChatGptSession>,
     pub(crate) catalog: Arc<crate::provider_catalog::Catalog>,
     pub(crate) decision: Arc<harness_providers::decision::DecisionBackend>,
     providers: Mutex<BTreeMap<String, ProviderEntry>>,
@@ -368,6 +369,7 @@ pub struct ProviderRegistry {
 impl ProviderRegistry {
     pub fn new(dispatcher: Dispatcher) -> Self {
         Self {
+            chatgpt: Default::default(),
             catalog: Default::default(),
             decision: Default::default(),
             providers: Mutex::new(BTreeMap::new()),
@@ -5462,7 +5464,7 @@ impl RuntimeService {
         json!({ "items": items })
     }
 
-    async fn refresh_catalog_sessions(&self)->Result<()> {
+    pub(crate) async fn refresh_catalog_sessions(&self)->Result<()> {
         let sessions:Vec<_>=self.sessions.lock().expect("sessions").iter().map(|(sid,s)|(sid.clone(),s.workspace_id.clone(),s.handle.clone())).collect();
         for(sid,ws,handle) in sessions {let snap=handle.snapshot().await.map_err(|_|Error::internal())?;let cfg=self.load_tier_config(&sid,snap.baseline.tier,Some(&ws))?;handle.refresh_tier_bindings(cfg.tier_bindings,cfg.enabled_pool).await.map_err(|_|Error::internal())?;}
         Ok(())
@@ -6189,6 +6191,8 @@ mod review_feature_signal_tests {
         assert!(gateway_slump_signal("read",Ok(&failed)).is_none());
     }
 }
+#[cfg(test)]
+mod chatgpt_tests;
 #[cfg(test)]
 mod w11_review_tests;
 #[path="runtime_bridge/browser.rs"]
