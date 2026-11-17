@@ -1,4 +1,5 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
+import {formatToolOutput} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
@@ -145,7 +146,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>setFoldOpen(foldId(),e.currentTarget.open)}>
       <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{`${elapsed()} ms`}</span></Show></summary>
       <Show when={isPrefetch()} fallback={<div class="fold-body">
-      <Show when={!isSubagent()&&tool().rationale}><p>{String(tool().rationale)}</p></Show>
+      <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
         <div class="subagent-section subagent-trigger">
           <strong>触发原因</strong>
@@ -164,7 +165,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
           <Show when={usageText()}><span>{typeof tool().duration_ms==="number"?` · ${usageText()}`:usageText()}</span></Show>
         </p>
       </Show>
-      <Show when={isSubagent()} fallback={<pre>{String(tool().output??tool().error??"等待工具结果")}</pre>}>
+      <Show when={isSubagent()} fallback={<pre>{tool().output!=null?formatToolOutput(tool().output):String(tool().error??"等待工具结果")}</pre>}>
         <div class="subagent-section subagent-conclusion">
           <strong>{isFailed()?"失败原因":"子代理结论"}</strong>
           <pre>{String(conclusion()??"等待子代理结论")}</pre>
