@@ -19,6 +19,7 @@ function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
   }
   if(e.type==="prefetch.progress"){
     const phase=String(d.phase??"local");const phases={...(cur.phases as Record<string,Rec>)};phases[phase]={...phases[phase],...d};
+    if(d.stages)cur.stages=d.stages;
     Object.assign(cur,{phases,phase,state:d.state??"running",skippable:d.skippable,started_at_ms:d.started_at_ms??cur.started_at_ms,duration_ms:d.duration_ms??cur.duration_ms,call_id:d.call_id??cur.call_id,rationale:d.rationale??cur.rationale});
   }
   if(e.type==="prefetch.completed"||e.type==="prefetch.timeout"){
@@ -82,7 +83,36 @@ function firstLine(value:unknown):string {
   return line.length>90?line.slice(0,90)+"…":line;
 }
 
-const PATH_LABELS:Record<string,string>={local:"本地定位",subagent:"只读调查",pass:"不需要",skipped:"已跳过",fallback:"回退主对话"};
+const PATH_LABELS:Record<string,string>={local:"本地定位",subagent:"只读调查",pass:"未注入",skipped:"已跳过",fallback:"回退主对话"};
+const COST_SKIP_CODES=new Set(["main_not_dearer","non_positive_net","unknown_price"]);
+const stagesFor=(tool:Rec)=>((tool.final as Rec|undefined)?.stages??tool.stages) as Rec|undefined;
+const phaseMap=(tool:Rec)=>(tool.phases as Record<string,Rec>|undefined)??{};
+// Old events put a cost skip on the local phase. Treat it as an agent skip on replay.
+function legacyCostSkip(tool:Rec):Rec|undefined{
+  const local=phaseMap(tool).local;
+  return local?.state==="skipped"&&COST_SKIP_CODES.has(String(local.reason_code??local.reason))?local:undefined;
+}
+const hitLabel=(count:number)=>count===0?"未命中":`命中 ${count} 段`;
+function prefetchStages(tool:Rec):{label:string;text:string}[]{
+  const stages=stagesFor(tool), phases=phaseMap(tool), legacy=legacyCostSkip(tool);
+  const rows:{label:string;text:string}[]=[];
+  if(typeof stages?.exact_slices==="number"||legacy){
+    rows.push({label:"精确定位",text:hitLabel(typeof stages?.exact_slices==="number"?stages.exact_slices:0)});
+  }else if(phases.exact||phases.local){
+    const p=phases.exact??phases.local;
+    rows.push({label:"精确定位",text:[stateLabel(p.state),typeof p.duration_ms==="number"?`${p.duration_ms} ms`:null].filter(Boolean).join(" · ")});
+  }
+  if(typeof stages?.ranked_slices==="number") rows.push({label:"排名定位",text:hitLabel(stages.ranked_slices)});
+  if(COST_SKIP_CODES.has(String(stages?.subagent_cost_reason))){
+    rows.push({label:"子代理",text:`因成本跳过（${stages!.subagent_cost_reason}）`});
+  }else if(legacy){
+    rows.push({label:"子代理",text:`因成本跳过（${prefetchReasonLabel(legacy)}）`});
+  }else if(phases.agent){
+    const p=phases.agent;
+    rows.push({label:"子代理",text:[stateLabel(p.state),prefetchReasonLabel(p),typeof p.duration_ms==="number"?`${p.duration_ms} ms`:null].filter(Boolean).join(" · ")});
+  }
+  return rows;
+}
 /** 预取一行摘要：权威终态优先，阶段只在运行中显示 / Authoritative outcome wins; phases only while running. */
 export function prefetchSummary(tool:Rec):string{
   const final=tool.final as Rec|undefined;const ms=typeof tool.decision_api_ms==="number"&&tool.decision_api_ms>0?` · 决策 ${tool.decision_api_ms}ms`:"";
@@ -90,16 +120,20 @@ export function prefetchSummary(tool:Rec):string{
     const slices=Array.isArray(final.slices)?final.slices.length:0;
     if(final.timeout)return "超时，继续主对话"+ms;
     if(final.action==="prefetch")return (slices?`已注入 ${slices} 段代码`:"证据已就绪")+ms;
-    if(final.action==="pass")return "不需要"+ms;
+    if(final.action==="pass"){
+      if(typeof stagesFor(tool)?.exact_slices==="number"||legacyCostSkip(tool)||final.reason_code==="no_evidence")return "未注入预取证据"+ms;
+      return "不需要"+ms;
+    }
     return (prefetchReasonLabel(final)??"已跳过")+ms;
   }
-  return `${tool.phase==="agent"?"子代理调查":"本地定位"} · ${stateLabel(tool.state)}`;
+  const stage=prefetchStages(tool).at(-1);
+  return stage?`${tool.phase==="agent"&&tool.state==="running"?"子代理调查":stage.label} · ${stage.text}`:`精确定位 · ${stateLabel(tool.state)}`;
 }
 
 function PrefetchBody(props:{tool:Rec}){
   const final=()=>props.tool.final as Rec|undefined;
   const slices=()=>(Array.isArray(final()?.slices)?final()!.slices as Rec[]:[]);
-  const phases=()=>Object.entries((props.tool.phases as Record<string,Rec>)??{});
+  const stages=()=>prefetchStages(props.tool);
   const cost=()=>props.tool.cost as Rec|undefined;
   return <div class="fold-body prefetch-body">
     <Show when={slices().length>0} fallback={<p class="muted">{final()?(final()!.action==="prefetch"?"证据已注入，未列出代码段":"没有注入代码"):"定位中…"}</p>}>
@@ -108,7 +142,7 @@ function PrefetchBody(props:{tool:Rec}){
       </ul>
     </Show>
     <dl class="facts">
-      <For each={phases()}>{([phase,p])=><><dt>{phase==="agent"?"只读调查":"本地定位"}</dt><dd>{stateLabel(p.state)}<Show when={prefetchReasonLabel(p)}>{" · "+prefetchReasonLabel(p)}</Show><Show when={typeof p.duration_ms==="number"}>{` · ${p.duration_ms} ms`}</Show></dd></>}</For>
+      <For each={stages()}>{stage=><><dt>{stage.label}</dt><dd>{stage.text}</dd></>}</For>
       <Show when={final()}><dt>结论</dt><dd>{prefetchSummary({...props.tool,decision_api_ms:undefined})}</dd></Show>
       <Show when={typeof props.tool.resolved_path==="string"}><dt>路径</dt><dd>{PATH_LABELS[String(props.tool.resolved_path)]??"其他"}</dd></Show>
       <Show when={cost()&&prefetchReasonLabel(cost())}><dt>成本判断</dt><dd>{prefetchReasonLabel(cost())}</dd></Show>

@@ -56,7 +56,8 @@ test("prefetch phases and the authoritative outcome merge into one card without 
   assert.equal(toolActivity(events).length, 1);
   const html = renderToString(() => ToolActivity({ events }));
   const text = visible(html);
-  assert.match(text, /预取 不需要 · 决策 40ms/);
+  assert.match(text, /预取 未注入预取证据 · 决策 40ms/);
+  assert.match(text, /精确定位 未命中 子代理 因成本跳过/);
   assert.match(text, /主模型不比子代理贵/);
   assert(!html.includes("main_not_dearer"));
   assert(!/本地定位 · 完成/.test(text));
@@ -65,6 +66,19 @@ test("prefetch phases and the authoritative outcome merge into one card without 
   assert.match(visible(injected), /src\/a\.rs 第 3–9 行/);
   assert.equal(prefetchReasonLabel({ reason: "rule:something new" }), "已跳过");
   assert.equal(prefetchReasonLabel({ reason_code: "unknown_price" }), "缺少价格数据");
+});
+
+test("prefetch completion independently describes exact misses, ranked hits and cost skips", () => {
+  const stages = {exact_slices: 0, ranked_slices: 2, subagent_cost_reason: "main_not_dearer"};
+  const events = [ev(1, "prefetch.completed", { input_id: "i1", action: "prefetch", stages, slices: [
+    {path: "src/a.rs", start_line: 3, end_line: 5}, {path: "src/b.rs", start_line: 2, end_line: 4},
+  ] })];
+  const text = visible(renderToString(() => ToolActivity({events})));
+  assert.match(text, /精确定位 未命中 排名定位 命中 2 段 子代理 因成本跳过（main_not_dearer）/);
+  assert.match(text, /结论 已注入 2 段代码/);
+  assert(!text.includes("不需要"));
+  const negative = [ev(1, "prefetch.completed", {input_id: "i2", action: "pass", reason_code: "not_needed"})];
+  assert.match(visible(renderToString(() => ToolActivity({events: negative}))), /结论 不需要/);
 });
 
 test("context ring never draws a fake percentage when the window is unknown", () => {
