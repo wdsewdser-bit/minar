@@ -22,6 +22,35 @@ pub(super) async fn mock(code:u16,delay:u64,probability:f64)->(String,Arc<Atomic
     let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();let endpoint=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
     let task=tokio::spawn(async move{axum::serve(listener,router).await.unwrap();});(endpoint,count,seen,task)
 }
+#[tokio::test]
+async fn early_stop_uses_shared_yes_no_with_all_exclusions_and_fails_closed() {
+    let (endpoint,count,seen,task)=mock(200,0,0.91).await;
+    let backend=DecisionBackend::default();
+    let mut cfg=config(endpoint);cfg.prefetch_backend="low".into();
+    assert_eq!(cfg.early_stop_threshold,0.9);
+    let mut invalid=cfg.clone();invalid.early_stop_threshold=0.84;assert!(!invalid.valid());
+    invalid.early_stop_threshold=0.95;assert!(invalid.valid());
+    backend.configure(cfg.clone());
+    assert!(matches!(backend.early_stop("s".into(),"fix and test","next test; continue?").await,DecisionResult::Unavailable(_)));
+    assert_eq!(count.load(Ordering::SeqCst),0);
+    cfg.early_stop=true;backend.configure(cfg);
+    assert!(matches!(backend.early_stop("s".into(),"fix and test","next test; continue?").await,DecisionResult::Available(p) if p==0.91));
+    assert_eq!(count.load(Ordering::SeqCst),1);
+    let body=seen.lock().unwrap().clone();
+    assert_eq!(body["questions"].as_object().unwrap().len(),1);
+    assert_eq!(body["questions"]["q"]["type"],"noul");
+    let instructions=body["questions"]["q"]["instructions"].as_str().unwrap();
+    for exclusion in ["credentials/passwords", "product choice", "requested plan", "cancellation", "If unsure answer no"] { assert!(instructions.contains(exclusion)); }
+    assert!(body["input"].as_str().unwrap().contains("terminal_assistant_text"));
+    task.abort();
+    let (endpoint,_,_,task)=mock(503,0,0.99).await;
+    backend.configure(DecisionConfig {early_stop:true,..config(endpoint)});
+    assert!(matches!(backend.early_stop("s".into(),"work","remaining").await,DecisionResult::Unavailable(_)));
+    task.abort();
+    backend.configure(DecisionConfig {early_stop:true,api_key_env:"HARNESS_EARLY_STOP_ABSENT_TEST_KEY".into(),..Default::default()});
+    assert!(matches!(backend.early_stop("s".into(),"work","remaining").await,DecisionResult::Unavailable(_)));
+}
+
 pub(super) fn config(endpoint:String)->DecisionConfig {
     let name="HARNESS_DECISION_FIXTURE_KEY";std::env::set_var(name,"decision-fixture-not-a-secret");
     DecisionConfig{endpoint,api_key_env:name.into(),prefetch_backend:"gemini".into(),timeout_ms:500,..Default::default()}
@@ -81,9 +110,9 @@ async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext
     f.service.registry.configure_catalog(path.clone(),vec![]);
     let mut guest=f.admin.clone();guest.scopes=vec![harness_types::DeviceScope::Read];
     assert!(f.service.registry.decision_set(&guest,json!({"config":{"prefetch_backend":"gemini"}})).is_err());
-    let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"gemini","api_key_env":"HARNESS_DECISION_MISSING_KEY_UNSET","prefetch_threshold":0.7}})).unwrap();
+    let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"gemini","api_key_env":"HARNESS_DECISION_MISSING_KEY_UNSET","prefetch_threshold":0.7,"early_stop":true,"early_stop_threshold":0.95,"early_stop_timeout_ms":7000}})).unwrap();
     assert_eq!(state["configured"],false);assert!(state["reason"].as_str().unwrap().contains("未配置"));
-    let saved:Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();assert_eq!(saved["custom"],"keep");assert_eq!(saved["decision_api"]["prefetch_threshold"],0.7);assert!(path.with_extension("json.bak-decision-settings").exists());
+    let saved:Value=serde_json::from_slice(&std::fs::read(&path).unwrap()).unwrap();assert_eq!(saved["decision_api"]["early_stop_threshold"],0.95);assert_eq!(state["early_stop_timeout_ms"],7000);assert_eq!(saved["decision_api"]["early_stop"],true);assert_eq!(state["early_stop"],true);assert_eq!(saved["custom"],"keep");assert_eq!(saved["decision_api"]["prefetch_threshold"],0.7);assert!(path.with_extension("json.bak-decision-settings").exists());
     let restart=DecisionBackend::default();restart.configure(serde_json::from_value(saved["decision_api"].clone()).unwrap());assert_eq!(restart.public_state()["prefetch_backend"],"gemini");
     #[cfg(windows)] {
         let plaintext="local-fixture-key-for-encryption-test";

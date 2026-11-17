@@ -20,7 +20,7 @@ impl ProviderRegistry {
         let has_mode = patch.contains_key("prefetch_mode");
         let has_locate = patch.contains_key("prefetch_locate");
         for (key,value) in patch {
-            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"|"prefetch_next"|"prefetch_cost_gate"|"prefetch_prices"){return Err(Error::invalid());}
+            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"|"prefetch_next"|"early_stop"|"early_stop_threshold"|"early_stop_timeout_ms"|"prefetch_cost_gate"|"prefetch_prices"){return Err(Error::invalid());}
             saved[key]=value.clone();
         }
         let mut config:DecisionConfig=serde_json::from_value(saved)?;

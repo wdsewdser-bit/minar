@@ -2,6 +2,14 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { DECISION_WARM_INTERVAL_MS, decisionNotice, decisionPatch, makeDecisionWarmer, type DecisionSettings } from "../src/decisionCore.ts";
 const base: DecisionSettings = { api_key_env: "GEMINI_API_KEY", prefetch_backend: "low", prefetch_mode: "agent", prefetch_subagent_timeout_ms: 30000, prefetch_locate: "local", prefetch_threshold: 0.5, relevance_threshold: 0.5, max_files: 4, timeout_ms: 2000, configured: false, reason: "未配置 key" };
+test("early stop is opt-in and independent of prefetch; unavailable API warns",()=>{
+ assert.equal(decisionPatch(base).early_stop,false);
+ assert.equal(decisionPatch(base).early_stop_threshold,0.9);
+ assert.equal(decisionPatch({...base,early_stop_threshold:0.95}).early_stop_threshold,0.95);
+ assert.equal(decisionPatch(base).early_stop_timeout_ms,6000);
+ assert.equal(decisionPatch({...base,early_stop:true}).early_stop,true);
+ assert.match(decisionNotice({...base,early_stop:true})!,/未配置/);
+});
 test("default low backend never warns about an optional missing key", () => assert.equal(decisionNotice(base), null));
 test("selected decision backend reports missing, invalid and successful key states", () => {
   assert.match(decisionNotice({ ...base, prefetch_backend: "gemini" })!, /未配置/);

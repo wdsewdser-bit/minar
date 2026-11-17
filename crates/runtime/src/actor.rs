@@ -41,6 +41,8 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
+use crate::early_stop::{EarlyStopContext, EarlyStopDecision, CONTINUE_NOTE};
+
 use crate::cache_guard::{
     CacheDowngradeEvent, CacheInvalidationGuard, CapabilityDowngradeStore, Clock, SystemClock,
 };
@@ -105,6 +107,15 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 
     /// Persist routing changes before the next complete turn starts executing.
     fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent]) -> Result<(), RuntimeError> { Ok(()) }
+
+    /// Disabled by default; semantic classification belongs to the shared host decision backend.
+    fn early_stop_enabled(&self) -> bool { false }
+    fn early_stop_threshold(&self) -> f64 { harness_types::early_stop::DEFAULT_THRESHOLD }
+    fn decide_early_stop(&self, _context: EarlyStopContext) -> BoxFuture<EarlyStopDecision> {
+        Box::pin(async { EarlyStopDecision::unavailable("unconfigured") })
+    }
+    /// Host persists an event with run/step keys matching usage. Never changes routing.
+    fn record_early_stop(&self, _context: &EarlyStopContext, _decision: &EarlyStopDecision, _resumed: bool, _reason: &str) {}
 
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
@@ -1166,6 +1177,7 @@ struct StepModelOutput {
     reasoning_text: String,
     tool_calls: Vec<CollectedToolCall>,
     last_usage: Option<TokenUsage>,
+    finished_normally: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1176,6 +1188,7 @@ struct CollectedToolCall {
 }
 
 enum InFlightPhase {
+    DecidingEarlyStop(JoinHandle<(EarlyStopContext, EarlyStopDecision)>),
     RunningStep(JoinHandle<Result<StepModelOutput, ProviderError>>),
     RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
 }
@@ -1212,6 +1225,7 @@ struct ActiveTurn {
     events: Vec<PersistentEvent>,
     slump_borrowed: bool,
     slump_fallback_used: bool,
+    early_stop_resumed: bool,
 }
 
 struct SessionActor<B, T> {
@@ -1326,6 +1340,10 @@ where
         let converge = async {
             if let Some(phase) = phase.as_mut() {
                 match phase {
+                    InFlightPhase::DecidingEarlyStop(h) => {
+                        h.abort();
+                        let _ = h.await;
+                    }
                     InFlightPhase::RunningStep(h) => {
                         h.abort();
                         let _ = h.await;
@@ -1803,6 +1821,7 @@ where
             events: initial_events,
             slump_borrowed,
             slump_fallback_used: false,
+            early_stop_resumed: false,
         };
 
         if let Err(error) = self.backend.on_turn_start(&self.session_id, &turn.run_id, &turn.events) {
@@ -2016,6 +2035,30 @@ where
 
     async fn on_inflight_completed(&mut self, mut turn: ActiveTurn, res: InFlightDone) {
         match res {
+            InFlightDone::EarlyStop(context, decision) => {
+                let reason = if turn.cancel.is_cancelled() { "cancelled" }
+                    else if !self.pending_turns.is_empty() { "user_interrupted" }
+                    else if turn.early_stop_resumed { "resume_limit" }
+                    else if turn.steps_executed >= self.max_steps_per_turn { "step_limit" }
+                    else { decision.reason.as_str() };
+                let resumed = !turn.cancel.is_cancelled() && self.pending_turns.is_empty()
+                    && !turn.early_stop_resumed && turn.steps_executed < self.max_steps_per_turn && harness_types::early_stop::has_continuation_signal(&context.final_text)
+                    && decision.should_resume(self.backend.early_stop_threshold());
+                self.backend.record_early_stop(&context, &decision, resumed, reason);
+                if resumed {
+                    turn.early_stop_resumed = true;
+                    turn.messages.push(self.make_message(Role::User, vec![Block::HarnessNote {
+                        source: "early_stop".into(), text: CONTINUE_NOTE.into(),
+                    }], Provenance::CoreSynthetic));
+                    self.state = SessionActorState::Running;
+                    self.launch_next_step(&mut turn);
+                    self.active_turn = Some(turn);
+                } else {
+                    let status = if turn.cancel.is_cancelled() { RunStatus::Cancelled } else { RunStatus::Succeeded };
+                    self.finish_turn(turn, status, None);
+                }
+            }
+            InFlightDone::EarlyStopPanicked => self.finish_turn(turn, RunStatus::Succeeded, None),
             InFlightDone::Step(step_res) => {
                 turn.steps_executed += 1;
 
@@ -2262,7 +2305,13 @@ where
         }
 
         if output.tool_calls.is_empty() {
-            if self.tower_engine.is_some()
+            let early_stop = self.backend.early_stop_enabled();
+            let context = EarlyStopContext {
+                session_id: self.session_id.clone(), run_id: turn.run_id.clone(),
+                step_id: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
+                user_input: turn.request.user_input.clone(), final_text: output.text.clone(),
+            };
+            if (self.tower_engine.is_some() || early_stop)
                 && (!output.text.is_empty() || !output.reasoning_text.is_empty())
             {
                 let mut blocks = Vec::new();
@@ -2287,6 +2336,34 @@ where
                 );
                 assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
+            }
+            if early_stop {
+                let blocked = if turn.early_stop_resumed { Some("resume_limit") }
+                    else if !output.finished_normally { Some("non_normal_finish") }
+                    else if context.final_text.trim().is_empty() { Some("empty_text") }
+                    else if !harness_types::early_stop::has_continuation_signal(&context.final_text) { Some("no_continuation_structure") }
+                    else if !self.pending_turns.is_empty() { Some("user_interrupted") }
+                    else if turn.steps_executed >= self.max_steps_per_turn { Some("step_limit") }
+                    else { None };
+                if let Some(reason) = blocked {
+                    self.backend.record_early_stop(&context, &EarlyStopDecision::unavailable(reason), false, reason);
+                } else {
+                    let backend = Arc::clone(&self.backend);
+                    let cancel = turn.cancel.child_token();
+                    turn.phase = InFlightPhase::DecidingEarlyStop(tokio::spawn(async move {
+                        let started = std::time::Instant::now();
+                        let mut decision = tokio::select! {
+                            biased;
+                            _ = cancel.cancelled() => EarlyStopDecision::unavailable("cancelled"),
+                            result = tokio::time::timeout(Duration::from_secs(10), backend.decide_early_stop(context.clone())) =>
+                                result.unwrap_or_else(|_| EarlyStopDecision::unavailable("decision_timeout")),
+                        };
+                        decision.duration_ms = started.elapsed().as_millis() as u64;
+                        (context, decision)
+                    }));
+                    self.active_turn = Some(turn);
+                    return;
+                }
             }
             self.finish_turn(turn, RunStatus::Succeeded, None);
             return;
@@ -3603,6 +3680,8 @@ where
 }
 
 enum InFlightDone {
+    EarlyStop(EarlyStopContext, EarlyStopDecision),
+    EarlyStopPanicked,
     Step(Result<StepModelOutput, ProviderError>),
     Tools(Vec<(CollectedToolCall, ToolExecResult)>),
     ToolsPanicked(String),
@@ -3610,6 +3689,10 @@ enum InFlightDone {
 
 async fn poll_inflight(phase: &mut InFlightPhase) -> InFlightDone {
     match phase {
+        InFlightPhase::DecidingEarlyStop(handle) => match handle.await {
+            Ok((context, decision)) => InFlightDone::EarlyStop(context, decision),
+            Err(_) => InFlightDone::EarlyStopPanicked,
+        },
         InFlightPhase::RunningStep(handle) => match handle.await {
             Ok(res) => InFlightDone::Step(res),
             Err(join_err) => InFlightDone::Step(Err(ProviderError::Transport {
@@ -3701,6 +3784,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let mut native_items = Vec::new();
     let mut tool_calls = Vec::new();
     let mut last_usage: Option<TokenUsage> = None;
+    let mut finished_normally = false;
 
     loop {
         let next_item = tokio::select! {
@@ -3753,7 +3837,11 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     input,
                 });
             }
-            Some(Ok(ModelEvent::Finished { .. })) | None => break,
+            Some(Ok(ModelEvent::Finished { finish_reason, .. })) => {
+                finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
+                break;
+            }
+            None => break,
             Some(Err(err)) => return Err(err),
         }
     }
@@ -3767,6 +3855,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
         reasoning_text,
         tool_calls,
         last_usage,
+        finished_normally,
     })
 }
 

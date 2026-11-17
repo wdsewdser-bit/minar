@@ -520,6 +520,28 @@ fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
 impl RuntimeBackend for SessionBackend {
+    fn early_stop_enabled(&self) -> bool { self.registry.decision.config().early_stop }
+    fn early_stop_threshold(&self) -> f64 { self.registry.decision.config().early_stop_threshold }
+    fn decide_early_stop(&self, context: harness_runtime::early_stop::EarlyStopContext) -> BoxFuture<harness_runtime::early_stop::EarlyStopDecision> {
+        let registry = Arc::clone(&self.registry);
+        Box::pin(async move {
+            match registry.decision.early_stop(context.session_id.0, &context.user_input, &context.final_text).await {
+                harness_providers::decision::DecisionResult::Available(probability) => harness_runtime::early_stop::EarlyStopDecision {
+                    probability: Some(probability), reason: if probability >= registry.decision.config().early_stop_threshold { "unfinished_without_required_input" } else { "below_threshold_or_requires_user_input" }.into(), duration_ms: 0,
+                },
+                harness_providers::decision::DecisionResult::Unavailable(reason) => harness_runtime::early_stop::EarlyStopDecision::unavailable(reason),
+            }
+        })
+    }
+    fn record_early_stop(&self, context: &harness_runtime::early_stop::EarlyStopContext, decision: &harness_runtime::early_stop::EarlyStopDecision, resumed: bool, reason: &str) {
+        let next = context.step_id.0.rsplit_once("-step-").and_then(|(prefix,n)| n.parse::<usize>().ok().map(|n|format!("{prefix}-step-{}",n+1)));
+        append_observed_event(&self.registry.dispatcher, context.session_id.as_str(), "early_stop.decision", Some(context.run_id.as_str()), json!({
+            "run_id":context.run_id, "step_id":context.step_id, "request_key":context.step_id,
+            "continuation_request_key":if resumed { next } else { None },
+            "probability":decision.probability, "threshold":self.early_stop_threshold(), "structural_signal":harness_types::early_stop::has_continuation_signal(&context.final_text), "resumed":resumed, "reason":reason, "duration_ms":decision.duration_ms,
+            "backend":"gemini", "decision_model":self.registry.decision.config().model,
+        }), None, auth::now_ms());
+    }
     fn on_turn_start(&self, session: &SessionId, run: &RunId, events: &[PersistentEvent]) -> std::result::Result<(),RuntimeError> {
         for event in events {
             if matches!(event,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED") {

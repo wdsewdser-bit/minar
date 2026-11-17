@@ -5,6 +5,7 @@
 //! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
 
 pub mod actor;
+pub mod early_stop;
 pub mod cache_guard;
 pub mod fake;
 pub mod policy;
