@@ -106,9 +106,12 @@ test("read-rpc: pass card retains phase, reason, timing and path without merging
   const prefetch = cards(render("read-rpc"), "prefetch-card");
   assert.equal(prefetch.length, 3);
   const text = visible(prefetch[0]);
-  assert.match(text, /本地定位 已跳过 · 主模型不比子代理贵，预取不省钱 · 77 ms/);
-  assert.match(text, /结论 不需要/);
-  assert.match(text, /路径 不需要/);
+  assert.match(text, /预取 未注入预取证据 · 决策 1772ms 77 ms/);
+  assert.match(text, /精确定位 未命中/);
+  assert.match(text, /子代理 因成本跳过（主模型不比子代理贵，预取不省钱）/);
+  assert.match(text, /结论 未注入预取证据/);
+  assert.match(text, /路径 未注入/);
+  assert.doesNotMatch(text, /已跳过|不需要/);
   assert.match(text, /成本判断 主模型不比子代理贵，预取不省钱/);
   assert.match(text, /决策耗时 1772 ms/);
 });
