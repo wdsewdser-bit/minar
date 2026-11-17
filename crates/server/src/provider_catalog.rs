@@ -39,7 +39,7 @@ impl ProviderRegistry {
         *self.catalog.specs.lock().unwrap()=specs.into_iter().map(|p|(p.id.clone(),p)).collect();
     }
     pub(crate) fn runtime_model_ids(&self,id:&str,kind:&str,configured:&[String],discovered:&[String])->Vec<String> {
-        if !kind.starts_with("claude") && kind!="agy" {return discovered.to_vec();}
+        let _=kind; // Configured and already-used models survive incomplete discovery for every provider.
         let mut ids:std::collections::BTreeSet<String>=configured.iter().chain(discovered).cloned().collect();
         if let Some(store)=self.store() {
             if let Ok(saved)=store.read_with(|c|{
@@ -99,6 +99,7 @@ impl ProviderRegistry {
             std::fs::write(&path,serde_json::to_string_pretty(&value)?).map_err(|_|Error::internal())?;
             *self.catalog.specs.lock().unwrap()=providers;
         }
+        if let Some(store)=self.store() {let key=format!("provider_deleted:{}",p.id);store.write_with(move|tx,_|{tx.execute("DELETE FROM meta WHERE key=?1",[key])?;Ok(())})?;}
         // 添加后立即检测与拉取，不等待首条消息失败 / Check and discover immediately, before the first message.
         self.check_provider(&p.id).await
     }

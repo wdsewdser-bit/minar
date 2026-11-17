@@ -13,10 +13,25 @@ pub fn get(registry: &ProviderRegistry) -> Value {
             }
         }
     }
+    let claude=registry.claude_bridge().map(|b|b.cached_usage());
+    if let Some(bucket)=result["quota_buckets"].as_array_mut().and_then(|b|b.iter_mut().find(|b|b["provider_id"]=="claude-bridge")) {
+        if let Some(cache)=&claude {bucket["windows"]=cache["windows"].clone();bucket["observed_at_ms"]=cache["observed_at_ms"].clone();bucket["stale"]=cache["stale"].clone();}
+    }
+    result["unknown_fields"]["claude"]=json!(claude.as_ref().is_none_or(|c|c["windows"].as_array().is_none_or(|a|a.is_empty())));
+    result["quota_buckets"].as_array_mut().unwrap().push(json!({"quota_bucket_id":"gpt:subscription","provider_id":"chatgpt","provider_class":"gpt","label":"GPT 订阅","windows":[],"five_hour":{"used_percent":null,"reset_at_ms":null,"observed_at_ms":null},"weekly":{"used_percent":null,"reset_at_ms":null,"observed_at_ms":null},"observed_at_ms":null,"stale":true,"unavailable_reason":"暂无数据"}));
     let reason=unavailable_reason(cache.as_ref().and_then(|c|c.error.as_deref()));
     for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
         if bucket["windows"].as_array().is_none_or(|w|w.is_empty()) {
-            bucket["unavailable_reason"]=json!(if bucket["provider_id"]=="agy" {reason} else {"Claude SDK 未提供订阅额度接口"});
+            bucket["unavailable_reason"]=json!(if bucket["provider_id"]=="agy" {reason} else if bucket["provider_id"]=="chatgpt" {"暂无数据"} else {"尚未取得订阅额度，请在 Claude 会话后刷新"});
+        }
+    }
+    for bucket in result["quota_buckets"].as_array_mut().into_iter().flatten() {
+        bucket["provider_class"]=json!(if bucket["provider_id"]=="agy"{"agy"}else if bucket["provider_id"]=="chatgpt"{"gpt"}else{"claude-bridge"});
+        for (field,id) in [("five_hour","five_hour"),("weekly","seven_day")] {
+            if bucket.get(field).is_none() {
+                let window=bucket["windows"].as_array().into_iter().flatten().find(|w|w["id"]==id).cloned();
+                bucket[field]=window.unwrap_or_else(||json!({"used_percent":null,"reset_at_ms":null,"observed_at_ms":null}));
+            }
         }
     }
     result["stale"] = json!(cache.as_ref().is_none_or(|c| c.stale));
@@ -24,6 +39,9 @@ pub fn get(registry: &ProviderRegistry) -> Value {
     result
 }
 
+pub(crate) fn provider_class(kind:&str)->&'static str {
+    match kind {"claude"|"claude-bridge"=>"claude-bridge","chatgpt"|"codex"|"gpt"=>"gpt","agy"=>"agy",_=>"custom_api"}
+}
 fn unavailable_reason(error:Option<&str>)->&'static str {
     match error.map(str::to_lowercase) {
         Some(e) if e.contains("timeout")||e.contains("timed out")||e.contains("deadline")=>"额度查询超时",

@@ -23,7 +23,7 @@ impl RuntimeService {
         let enabled=params["enabled"].as_bool().ok_or_else(Error::invalid)?;
         if !self.registry.all_available_models().iter().any(|m|m.provider_id.as_str()==provider && m.model_id==model) {return Err(Error::not_found());}
         let bound=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM tier_binding WHERE (primary_provider_id=?1 AND primary_model_id=?2) OR (fallback_provider_id=?1 AND fallback_model_id=?2))",(provider,model),|r|r.get::<_,bool>(0))?))?;
-        if !enabled && bound {return Err(Error::rpc(-32015,"MODEL_TIER_BOUND"));}
+        if !enabled && bound {return Err(Error::rpc(-32019,"MODEL_TIER_BOUND"));}
         let key=format!("model_enabled:{provider}/{model}");
         self.store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,enabled.to_string()))?;Ok(())})?;
         self.refresh_catalog_sessions().await?;
@@ -37,6 +37,7 @@ impl RuntimeService {
         let handles:Vec<_>=self.sessions.lock().unwrap().values().map(|s|s.handle.clone()).collect();
         for handle in handles {let snap=handle.snapshot().await.map_err(runtime_rpc_error)?; if snap.state!=harness_runtime::SessionActorState::Idle || snap.pending_turns>0 {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}}
         if self.pending_submissions.lock().unwrap().values().any(|n|*n>0) {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}
+        if self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE state='running')",[],|r|r.get::<_,bool>(0))?))? {return Err(Error::rpc(-32006,"PROVIDER_BUSY"));}
         let refs=self.store.read_with(|c|{
             let mut out=Vec::new();
             let mut q=c.prepare("SELECT scope,owner_id,tier,primary_provider_id,fallback_provider_id FROM tier_binding WHERE primary_provider_id=?1 OR fallback_provider_id=?1 ORDER BY scope,owner_id,tier")?;
@@ -54,7 +55,7 @@ impl RuntimeService {
         let mut provider=handle.snapshot().await.map_err(runtime_rpc_error)?.active.provider_id.to_string();
         if let Some(tier)=tier {if let Some(b)=self.load_tier_config(sid,tier,None)?.tier_bindings.iter().find(|b|b.tier==tier){provider=b.primary.provider_id.to_string();}}
         if let Some((p,_))=model.and_then(|m|m.split_once('/')) {provider=p.into();}
-        if self.registry.provider_deleted(&provider) {return Err(Error::rpc(-32016,"PROVIDER_DELETED_RESELECT"));}
+        if self.registry.provider_deleted(&provider) {return Err(Error::rpc(-32019,"PROVIDER_DELETED_RESELECT"));}
         Ok(())
     }
 }

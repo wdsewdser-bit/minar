@@ -401,7 +401,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
                 .auth
                 .store
                 .list_events(session, after, limit as u32)?;
-            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"data":e.payload_json})).collect();
+            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
             let through = server
                 .auth
                 .store
@@ -492,7 +492,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "usage.get" => match &server.runtime {
-            Some(rt) => rt.usage_get(params),
+            Some(rt) => {if let Some(bridge)=rt.registry.claude_bridge(){bridge.refresh_usage().await;} rt.usage_get(params)},
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "model.set_enabled" => match &server.runtime {Some(rt)=>rt.model_set_enabled(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
