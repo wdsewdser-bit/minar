@@ -329,6 +329,8 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
   padding: var(--s2) var(--s5); font-size: var(--fs-sm); border-bottom: 1px solid var(--line); background: var(--panel);
 }
 .banner > .icon, .banner > .spinner { margin-top: 2px; color: var(--sub); }
+/* 转圈本身是 span，不能被下面的 .banner > span 撑满整行 / Keep the spinner from stretching like text spans. */
+.banner > .spinner { flex: none; width: 12px; height: 12px; }
 .banner.warn { background: var(--warn-soft); }
 .banner.warn > .icon { color: var(--warn-text); }
 .banner.info { color: var(--sub); }
