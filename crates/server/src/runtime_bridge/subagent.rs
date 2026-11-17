@@ -274,7 +274,11 @@ impl SessionToolRunner {
         } else {
             format!("{brief_base}{extra_anchors}")
         };
-        let timeout_ms = input["timeout_ms"].as_u64().unwrap_or(60_000).clamp(100, 120_000);
+        let mut timeout_ms = input["timeout_ms"].as_u64().unwrap_or(60_000).clamp(100, 120_000);
+        #[cfg(test)]
+        if let Some(ov) = *self.subagent_timeout_override_ms.lock().expect("timeout override") {
+            timeout_ms = ov.clamp(100, 120_000);
+        }
         let automatic = input["automatic"].as_bool() == Some(true);
         let readonly = automatic || input["allow_write"].as_bool() == Some(false);
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
@@ -410,12 +414,19 @@ impl SessionToolRunner {
                     &mut total_changes,
                     &mut usage_out,
                 );
+                let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
+                tokio::pin!(work);
+                tokio::pin!(sleep);
                 let outcome = tokio::select! {
-                    _ = cancel.cancelled() => Err("子代理已取消 / cancelled".into()),
-                    r = tokio::time::timeout(Duration::from_millis(timeout_ms), work) => match r {
-                        Ok(r) => r,
-                        Err(_) => Err("子代理超时 / deadline exceeded".into()),
+                    _ = cancel.cancelled() => {
+                        child_cancel.cancel();
+                        Err("子代理已取消 / cancelled".into())
                     }
+                    _ = &mut sleep => {
+                        child_cancel.cancel();
+                        Err("子代理超时 / deadline exceeded".into())
+                    }
+                    r = &mut work => r,
                 };
                 drop(guard);
                 outcome

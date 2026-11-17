@@ -1,0 +1,622 @@
+use super::*;
+use super::w11_review_tests::{Fixture, command};
+use harness_providers::{ClaudeBridge, ClaudeBridgeConfig};
+use harness_types::{TokenUsage, WireRequest};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+enum ScriptAction {
+    Events(Vec<ModelEvent>),
+    Error(ProviderError),
+    Hang(Arc<AtomicBool>),
+}
+
+#[derive(Default)]
+struct RecordingSubagentProvider {
+    requests: Mutex<Vec<PreparedRequest>>,
+    low_scripts: Mutex<VecDeque<ScriptAction>>,
+    med_scripts: Mutex<VecDeque<ScriptAction>>,
+    high_scripts: Mutex<VecDeque<ScriptAction>>,
+    last_main_prefix: Mutex<Option<(String, Vec<String>, Value)>>,
+    main_cache_reads: Mutex<Vec<(String, String, u64)>>,
+}
+
+impl RecordingSubagentProvider {
+    fn push_low(&self, events: Vec<ModelEvent>) {
+        self.low_scripts.lock().unwrap().push_back(ScriptAction::Events(events));
+    }
+    fn push_med(&self, events: Vec<ModelEvent>) {
+        self.med_scripts.lock().unwrap().push_back(ScriptAction::Events(events));
+    }
+    fn push_med_error(&self, err: ProviderError) {
+        self.med_scripts.lock().unwrap().push_back(ScriptAction::Error(err));
+    }
+    fn push_med_hang(&self, cancelled_flag: Arc<AtomicBool>) {
+        self.med_scripts.lock().unwrap().push_back(ScriptAction::Hang(cancelled_flag));
+    }
+    fn push_high(&self, events: Vec<ModelEvent>) {
+        self.high_scripts.lock().unwrap().push_back(ScriptAction::Events(events));
+    }
+    fn take_requests(&self) -> Vec<PreparedRequest> {
+        std::mem::take(&mut *self.requests.lock().unwrap())
+    }
+}
+
+impl RequestProvider for RecordingSubagentProvider {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities::native_api(200_000)
+    }
+
+    fn prepare(&self, request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+        let is_subagent = request.run_id.as_str().contains("subagent");
+        let cache_read = if !is_subagent {
+            let mut prev = self.last_main_prefix.lock().unwrap();
+            let cur = (
+                request.model_id.clone(),
+                request.system_layers.clone(),
+                request.tools_schema.clone(),
+            );
+            let hit = prev.as_ref().is_some_and(|p| *p == cur);
+            if prev.is_none() || !hit {
+                *prev = Some(cur);
+            }
+            let cr = if hit { 1200 } else { 0 };
+            self.main_cache_reads.lock().unwrap().push((
+                request.run_id.as_str().to_owned(),
+                request.model_id.clone(),
+                cr,
+            ));
+            cr
+        } else {
+            0
+        };
+        self.requests.lock().unwrap().push(request.clone());
+        Ok(WireRequest {
+            request_key: format!("{}:{}:{}", tier_to_str(request.tier), request.run_id.as_str(), cache_read),
+            provider_id: request.provider_id,
+            model_id: request.model_id,
+            wire_hash: cache_read.to_string(),
+            payload: json!({"tier": request.tier, "cache_read": cache_read}),
+        })
+    }
+
+    fn start(
+        &self,
+        wire: WireRequest,
+        cancel: CancellationToken,
+    ) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
+        let tier = wire.request_key.split(':').next().unwrap_or("low");
+        let cache_read: u64 = wire.wire_hash.parse().unwrap_or(0);
+        let action = match tier {
+            "med" => self.med_scripts.lock().unwrap().pop_front(),
+            "high" => self.high_scripts.lock().unwrap().pop_front(),
+            _ => self.low_scripts.lock().unwrap().pop_front(),
+        }
+        .unwrap_or_else(|| ScriptAction::Events(vec![ModelEvent::TextDelta { text: "default-ok".into() }]));
+
+        Box::pin(async move {
+            match action {
+                ScriptAction::Error(err) => Err(err),
+                ScriptAction::Hang(flag) => {
+                    struct CancelFlagGuard(CancellationToken, Arc<AtomicBool>);
+                    impl Drop for CancelFlagGuard {
+                        fn drop(&mut self) {
+
+                            if self.0.is_cancelled() {
+                                self.1.store(true, Ordering::SeqCst);
+                            }
+                        }
+                    }
+                    let guard = CancelFlagGuard(cancel.clone(), flag.clone());
+                    let s = futures_util::stream::unfold(Some((cancel, flag, guard)), |state| async move {
+                        let (c, f, _g) = state?;
+                        c.cancelled().await;
+                        f.store(true, Ordering::SeqCst);
+                        None::<(std::result::Result<ModelEvent, ProviderError>, Option<(CancellationToken, Arc<AtomicBool>, CancelFlagGuard)>)>
+                    });
+                    Ok(Box::pin(s) as harness_providers::ModelStream)
+                }
+                ScriptAction::Events(mut events) => {
+                    events.push(ModelEvent::Usage {
+                        usage: TokenUsage {
+                            input_tokens: 1500,
+                            output_tokens: 40,
+                            cache_read_tokens: cache_read,
+                            cache_write_tokens: if cache_read == 0 { 1200 } else { 0 },
+                            reasoning_tokens: None,
+                            cache_write_known: true,
+                            cache_write_5m_tokens: None,
+                            cache_write_1h_tokens: None,
+                            quota_bucket_id: None,
+                        },
+                    });
+                    events.push(ModelEvent::Finished {
+                        finish_reason: "stop".into(),
+                        native_finish_reason: None,
+                    });
+                    let s = futures_util::stream::iter(events.into_iter().map(Ok));
+                    Ok(Box::pin(s) as harness_providers::ModelStream)
+                }
+            }
+        })
+    }
+}
+
+async fn setup_tiered_fixture(policy_id: &str) -> (Fixture, Arc<RecordingSubagentProvider>, String) {
+    let f = Fixture::new();
+    let provider = Arc::new(RecordingSubagentProvider::default());
+    f.service.registry.register(ProviderEntry {
+        id: "tiered".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["model-low".into(), "model-med".into(), "model-high".into()],
+        has_key: true,
+        provider: Some(provider.clone()),
+    });
+    for (tier_s, model, thinking) in [
+        ("low", "model-low", ThinkingLevel::Off),
+        ("med", "model-med", ThinkingLevel::Medium),
+        ("high", "model-high", ThinkingLevel::High),
+        ("xhigh", "model-high", ThinkingLevel::XHigh),
+    ] {
+        f.service
+            .tier_set(
+                &f.admin,
+                command(
+                    &format!("tier-set-{tier_s}"),
+                    json!({
+                        "scope": "machine",
+                        "tier": tier_s,
+                        "primary": {
+                            "provider_id": "tiered",
+                            "model_id": model,
+                            "default_thinking": thinking,
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-tiered",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": policy_id,
+                    "features_override": {
+                        "enable_anti_slump": true,
+                        "anti_slump_mode": "subagent",
+                        "enable_rationale": false,
+                        "enable_prefetch": false,
+                        "tool_surface_mode": "classic_tools"
+                    }
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    (f, provider, sid)
+}
+
+fn tool_call_events(id: &str, name: &str, input: Value) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::ToolCall {
+            call_id: CallId::new(id),
+            name: name.into(),
+            input,
+        },
+        ModelEvent::Finished {
+            finish_reason: "tool_calls".into(),
+            native_finish_reason: None,
+        },
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_slump_subagent_success_preserves_main_cache_read_and_uses_med_model() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::write(ws.join("target.txt"), "anchor line 1
+anchor line 2
+").unwrap();
+
+    // Seed file_workset for this session so workset anchors appear in TaskBrief.
+    f.service.store.write_with({
+        let sid = sid.clone();
+        move |tx, _| {
+            tx.execute(
+                "INSERT INTO file_workset (workspace_id, session_id, path_key, path_display, current_blob_hash, rev_short, last_touched_seq, is_hot, is_pinned, updated_at_ms) VALUES ('isolated', ?1, 'target.txt', 'target.txt', '0000000000000000', '00000000', 1, 1, 0, 1000)",
+                [&sid],
+            )?;
+            Ok(())
+        }
+    }).unwrap();
+
+    // Turn 1: two consecutive bash failures on low tier -> triggers med subagent -> main continues on low.
+    provider.push_low(tool_call_events("b1", "bash", json!({"cmd": "node -e \"console.error('FIRST_FAIL'); process.exit(7)\""})));
+    provider.push_low(tool_call_events("b2", "bash", json!({"cmd": "node -e \"console.error('SECOND_FAIL'); process.exit(9)\""})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "main-recovered-turn1".into() }]);
+
+    // Med subagent reads target.txt then returns advice.
+    provider.push_med(tool_call_events("sub-r1", "read", json!({"path": "target.txt"})));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "SUBAGENT_DIAGNOSIS: fix exit code".into() }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "t1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "ORIGINAL_USER_REQUEST_FIX_BUILD"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+
+    // Turn 2: same main session continues on low; a single failure must NOT re-trigger subagent.
+    provider.push_low(tool_call_events("b3", "bash", json!({"cmd": "node -e \"process.exit(5)\""})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "main-turn2-done".into() }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "t2",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "continue work"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let reqs = provider.take_requests();
+    let main_reqs: Vec<_> = reqs.iter().filter(|r| !r.run_id.as_str().contains("subagent")).collect();
+    let sub_reqs: Vec<_> = reqs.iter().filter(|r| r.run_id.as_str().contains("subagent")).collect();
+
+    // Main session never changed model or prefix.
+    assert!(main_reqs.iter().all(|r| r.tier == Tier::Low && r.model_id == "model-low"));
+    let sys0 = &main_reqs[0].system_layers;
+    let tools0 = &main_reqs[0].tools_schema;
+    assert!(main_reqs.iter().all(|r| &r.system_layers == sys0 && &r.tools_schema == tools0));
+
+    // Verify cache_read > 0 across main steps and turns (no model/prefix switch, no cache downgrade).
+    let cache_reads = provider.main_cache_reads.lock().unwrap().clone();
+    assert_eq!(cache_reads.len(), 5, "expected 3 steps in turn 1 + 2 steps in turn 2: {cache_reads:?}");
+    assert_eq!(cache_reads[0].2, 0); // cold start step 0
+    assert!(cache_reads.iter().skip(1).all(|(_, m, cr)| m == "model-low" && *cr > 0), "all subsequent main steps/turns must keep cache_read > 0: {cache_reads:?}");
+    assert!(f.events(&sid, "provider.warning").iter().all(|w| w["code"] != "CACHE_DOWNGRADE"));
+
+    // Subagent ran once using med tier (model-med) with full Harness-built TaskBrief.
+    assert_eq!(sub_reqs.len(), 2);
+    assert!(sub_reqs.iter().all(|r| r.tier == Tier::Med && r.model_id == "model-med"));
+    let brief_text = serde_json::to_string(&sub_reqs[0].messages).unwrap();
+    assert!(brief_text.contains("ORIGINAL_USER_REQUEST_FIX_BUILD"));
+    assert!(brief_text.contains("FIRST_FAIL"));
+    assert!(brief_text.contains("SECOND_FAIL"));
+    assert!(brief_text.contains("target.txt"));
+    assert!(brief_text.contains("anchor line 1"));
+    assert!(brief_text.contains("前面失败的做法不要重试"));
+
+    // Main step 3 received injected subagent conclusion.
+    let step3_msgs = serde_json::to_string(&main_reqs[2].messages).unwrap();
+    assert!(step3_msgs.contains("ANTI-SLUMP SUBAGENT: main model unchanged"));
+    assert!(step3_msgs.contains("SUBAGENT_DIAGNOSIS: fix exit code"));
+
+    // Events persisted in SQLite.
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["tier"], "med");
+    assert_eq!(started[0]["model"], "model-med");
+    assert_eq!(started[0]["automatic"], true);
+    let tool_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
+    assert!(tool_states.iter().any(|e| e["state"] == "completed" && e["model"] == "model-med"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_slump_subagent_failure_persists_reason_and_main_continues() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    provider.push_low(tool_call_events("f1", "bash", json!({"cmd": "node -e \"process.exit(2)\""})));
+    provider.push_low(tool_call_events("f2", "bash", json!({"cmd": "node -e \"process.exit(3)\""})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "main-continued-after-refusal".into() }]);
+    provider.push_med_error(ProviderError::Protocol {
+        message: "Sonnet 5.5 safeguards flagged / Details: [reasoning_extraction]".into(),
+    });
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command("t-fail", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "fix build"}]})),
+        )
+        .await
+        .unwrap();
+    let fin = f.finalized(&sid).await;
+    assert_eq!(fin["text"], "main-continued-after-refusal");
+
+    let run_fin = f.events(&sid, "run.finished");
+    assert_eq!(run_fin[0]["status"], "succeeded");
+    let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
+    assert_eq!(sub_states.len(), 1);
+    assert!(sub_states[0]["error"].as_str().unwrap().contains("reasoning_extraction"));
+    assert!(sub_states[0]["output"].as_str().unwrap().contains("子代理失败，主会话保持原模型继续"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    f.service
+        .turn_send(&f.admin, command("seed-t", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "warm"}]})))
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    // Set short subagent timeout on the active SessionToolRunner for test speed.
+    {
+        let map = f.service.sessions.lock().unwrap();
+        let runner = &map[&sid].tool_runner;
+        // Trigger through SessionToolRunner's override via a second session or direct downcast?
+        // Instead, invoke via explicit timeout_ms or configure via sessions map? Note tool_runner is Arc<dyn ToolRunner>.
+        let _ = runner;
+    }
+    // Use SessionToolRunner directly to verify automatic anti-slump timeout end-to-end as well.
+    let runner_cancel = CancellationToken::new();
+    let runner_arc = {
+        let mut runner = SessionToolRunner::new(
+            sid.clone(),
+            "isolated".into(),
+            f._dir.path().join("data/workspaces/isolated"),
+            f.service.store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures {
+                enable_anti_slump: true,
+                anti_slump_mode: harness_types::features::AntiSlumpMode::Subagent,
+                enable_rationale: false,
+                ..Default::default()
+            })),
+            Arc::new(Mutex::new("auto_approve".into())),
+            f.service.dispatcher.clone(),
+            Arc::clone(&f.service.permissions),
+        );
+        runner.subagent_registry = Some(Arc::downgrade(&f.service.registry));
+        *runner.subagent_timeout_override_ms.lock().unwrap() = Some(150);
+        runner.on_turn_context("auto timeout test".into(), Tier::Low);
+        runner
+    };
+    let hung_flag = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(hung_flag.clone());
+    let r1 = runner_arc.execute(CallId::new("auto-to-1"), "bash".into(), json!({"cmd": "node -e \"process.exit(4)\""}), runner_cancel.clone()).await;
+    assert!(r1.is_error);
+    let r2 = runner_arc.execute(CallId::new("auto-to-2"), "bash".into(), json!({"cmd": "node -e \"process.exit(5)\""}), runner_cancel).await;
+    assert!(r2.is_error);
+    assert!(r2.output.contains("ANTI-SLUMP SUBAGENT FAILED"), "{}", r2.output);
+    assert!(r2.output.contains("deadline exceeded"), "{}", r2.output);
+    assert!(hung_flag.load(Ordering::SeqCst));
+    let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent" && e["state"] == "failed").collect();
+    assert_eq!(sub_states.len(), 1);
+    assert!(sub_states[0]["error"].as_str().unwrap().contains("deadline exceeded"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
+    let (f, provider, sid) = setup_tiered_fixture("ask").await;
+
+    // 1. Timeout case
+    let hung_cancelled = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(hung_cancelled.clone());
+    provider.push_low(tool_call_events("to-1", "subagent", json!({"brief": "check slow thing", "timeout_ms": 150})));
+    // 2. Explicit tier=high + allow_write=true -> must trigger parent permission request on write!
+    provider.push_high(tool_call_events("child-w", "write", json!({"path": "sub.txt", "content": "from-high-subagent"})));
+    provider.push_high(vec![ModelEvent::TextDelta { text: "wrote sub.txt".into() }]);
+    provider.push_low(tool_call_events("hi-1", "subagent", json!({"brief": "write file", "tier": "high", "allow_write": true})));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command("t-perm", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "run subagents"}]})),
+        )
+        .await
+        .unwrap();
+
+    // Wait for permission.requested from child write and reject it (verifying parent policy applies!).
+    let perm_id = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(ev) = f.events(&sid, "permission.requested").into_iter().next() {
+                break ev["permission_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.service
+        .permission_reply(
+            &f.admin,
+            command("perm-reject", json!({"permission_id": perm_id, "decision": "reject"})),
+        )
+        .unwrap();
+
+    let fin = f.finalized(&sid).await;
+    assert_eq!(fin["text"], "parent-done");
+    assert!(hung_cancelled.load(Ordering::SeqCst), "timed-out subagent must cancel child");
+    assert!(!f._dir.path().join("data/workspaces/isolated/sub.txt").exists(), "rejected parent permission must prevent child write");
+
+    let sub_states: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "subagent").collect();
+    assert!(sub_states.iter().any(|e| e["call_id"] == "to-1" && e["state"] == "failed" && e["error"].as_str().unwrap().contains("deadline exceeded")));
+    assert!(sub_states.iter().any(|e| e["call_id"] == "hi-1" && e["state"] == "completed" && e["tier"] == "high" && e["model"] == "model-high"));
+
+    // 3. Parent turn cancellation cancels running subagent cleanly.
+    let cancel_flag = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(cancel_flag.clone());
+    provider.push_low(tool_call_events("can-1", "subagent", json!({"brief": "long wait", "timeout_ms": 30000})));
+    f.service
+        .turn_send(
+            &f.admin,
+            command("t-cancel", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "cancel test"}]})),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while !f.events(&sid, "subagent.started").iter().any(|e| e["call_id"] == "can-1") {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let active_run = f.events(&sid, "run.started").last().unwrap()["run_id"].as_str().unwrap().to_owned();
+    f.service
+        .turn_interrupt(&f.admin, command("cancel-turn", json!({"session_id": sid, "run_id": active_run, "reason": "user_stop"})))
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(cancel_flag.load(Ordering::SeqCst), "cancelling parent turn must cancel child subagent");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_subagent_path_works_end_to_end() {
+    let f = Fixture::new();
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("clue.txt"), "CLUE_42").unwrap();
+    let script = f._dir.path().join("claude-subagent-mock.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import readline from 'node:readline';
+const emit = (x) => console.log(JSON.stringify(x));
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
+    return;
+  }
+  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
+  if (r.op !== 'send_turn') return;
+  const env = Object.values(p.mcp_servers)[0].env;
+  if (p.model === 'claude-low') {
+    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { brief: 'inspect clue.txt', allow_write: false } }),
+    });
+    const out = await res.json();
+    const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-parent', is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  } else {
+    if (env.HARNESS_READONLY !== 'true' || env.HARNESS_DISABLE_SUBAGENT !== 'true') {
+      throw new Error('child MCP env missing readonly/disable_subagent');
+    }
+    const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'cb-child-r', tool: 'read', arguments: { path: 'clue.txt' } }),
+    });
+    const readJson = await readRes.json();
+    const blockedWrite = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'cb-child-w', tool: 'write', arguments: { path: 'nope.txt', content: 'x' } }),
+    });
+    if (blockedWrite.status !== 400) throw new Error('readonly child write must be blocked at MCP boundary');
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child', uuid: 'u2', message: { content: [{ type: 'text', text: 'CHILD_FOUND:' + readJson.output }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child', is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "cb".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://cb".into(),
+        models: vec!["claude-low".into(), "claude-med".into()],
+        has_key: true,
+        provider: None,
+    });
+    for (tier_s, model, thinking) in [
+        ("low", "claude-low", ThinkingLevel::Off),
+        ("med", "claude-med", ThinkingLevel::Medium),
+    ] {
+        f.service
+            .tier_set(
+                &f.admin,
+                command(
+                    &format!("cb-tier-{tier_s}"),
+                    json!({
+                        "scope": "machine",
+                        "tier": tier_s,
+                        "primary": {
+                            "provider_id": "cb",
+                            "model_id": model,
+                            "default_thinking": thinking,
+                        }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "cb-create",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command("cb-turn", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "delegate via claude-bridge"}]})),
+        )
+        .await
+        .unwrap();
+    let fin = f.finalized(&sid).await;
+    let text = fin["text"].as_str().unwrap();
+    assert!(text.contains("PARENT_GOT:CHILD_FOUND:"), "{text}");
+    assert!(text.contains("CLUE_42"), "{text}");
+
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["provider"], "cb");
+    assert_eq!(started[0]["model"], "claude-med");
+    bridge.shutdown(Duration::from_secs(2)).await;
+}

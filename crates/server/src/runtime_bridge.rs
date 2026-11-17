@@ -1337,6 +1337,8 @@ pub struct SessionToolRunner {
     workspace_root: PathBuf,
     store: Store,
     slump_context: Arc<Mutex<subagent::SlumpContext>>,
+    #[cfg(test)]
+    subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }
 
 impl SessionToolRunner {
@@ -1368,6 +1370,8 @@ impl SessionToolRunner {
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None, workspace_root, store,
             slump_context: Default::default(),
+            #[cfg(test)]
+            subagent_timeout_override_ms: Arc::new(Mutex::new(None)),
         }
     }
 }
@@ -4724,6 +4728,8 @@ mod review_feature_signal_tests {
 mod w11_review_tests;
 #[path="runtime_bridge/subagent.rs"]
 mod subagent;
+#[cfg(test)]
+mod subagent_tests;
 #[cfg(test)]
 #[path="decision_settings_tests.rs"]
 mod decision_settings_tests;
