@@ -299,7 +299,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                 if server.runtime.is_some() {
                                     methods.extend_from_slice(&[
                                         "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
-                                        "turn.send","turn.interrupt","permission.reply",
+                                        "turn.send","turn.interrupt","prefetch.skip","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
                                         "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm",
                                     ]);
@@ -350,7 +350,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         }
         "permission.reply" => DeviceScope::Approve,
         "session.create" | "session.update" | "session.revert" | "session.compact"
-        | "session.archive" | "turn.send" | "turn.interrupt" | "input.cancel" | "features.set"
+        | "session.archive" | "turn.send" | "turn.interrupt" | "prefetch.skip" | "input.cancel" | "features.set"
         | "pin.toggle" | "job.cancel" | "ledger.update" => DeviceScope::Send,
         _ => DeviceScope::Read,
     };
@@ -461,6 +461,10 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         },
         "turn.send" => match &server.runtime {
             Some(rt) => rt.turn_send(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        },
+        "prefetch.skip" => match &server.runtime {
+            Some(rt) => rt.prefetch_skip(device, params),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "turn.interrupt" => match &server.runtime {

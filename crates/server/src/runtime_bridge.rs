@@ -362,6 +362,7 @@ pub struct ProviderRegistry {
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
+    prefetch_controls: Arc<Mutex<HashMap<String,(String,CancellationToken)>>> ,
 }
 
 impl ProviderRegistry {
@@ -376,6 +377,7 @@ impl ProviderRegistry {
             claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             store: Mutex::new(None),
+            prefetch_controls: Default::default(),
         }
     }
 
@@ -940,7 +942,11 @@ struct PrefetchStageTimings {
     subagent_timed_out: bool,
     subagent_partial: bool,
     action: String,
+    input_id: String,
+    main_model: String,
 }
+
+mod prefetch_next;
 
 struct ProviderPrefetchModel {
     registry: Arc<ProviderRegistry>,
@@ -1087,7 +1093,7 @@ impl ProviderPrefetchModel {
             t.backend = config.prefetch_backend.clone();
             t.prefetch_mode = mode.clone();
         }
-        if config.prefetch_backend!="gemini"{return self.decide_low(prompt).await;}
+        if config.prefetch_backend!="gemini"{return if config.prefetch_next { Ok(PrefetchDecision::Pass) } else { self.decide_low(prompt).await };}
         let input=format!(
             "Current user request:
 {}
@@ -1117,6 +1123,7 @@ Hot files:
         let decision=match dec_res {
             DecisionResult::Available(d)=>d,
             DecisionResult::Unavailable(_)=>{
+                if config.prefetch_next { return Ok(PrefetchDecision::Pass); }
                 return match mode.as_str() {
                     "local" => self.run_local_locate(&prompt, prompt.hot_files.iter().take(config.max_files).map(|f| f.path.clone()).collect()),
                     "low" => self.decide_low(prompt).await,
@@ -1128,8 +1135,29 @@ Hot files:
         if decision.prefetch_probability<config.prefetch_threshold{return Ok(PrefetchDecision::Pass);}
         let mut ranked:Vec<_>=prompt.hot_files.iter().enumerate().filter_map(|(i,f)|decision.file_scores.get(&format!("file_{i}")).filter(|s|**s>=config.relevance_threshold).map(|s|(*s,i,f.clone()))).collect();
         ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
-        if ranked.is_empty(){return Ok(PrefetchDecision::Pass);}
+        if ranked.is_empty() && !config.prefetch_next {return Ok(PrefetchDecision::Pass);}
         let _ = anchors;
+        let mut progress = if config.prefetch_next { Some(prefetch_next::Progress::new(self)) } else { None };
+        if config.prefetch_next {
+            let all: Vec<String> = prompt.hot_files.iter().map(|f|f.path.clone()).collect();
+            let mut exact = harness_runtime::prefetch_precise::locate(&self.workspace_root,&all,&prompt.user_text);
+            if exact.is_empty() { exact=prefetch_stack_seeds(&[prompt.user_text.clone()],&all); }
+            if exact.is_empty() { exact=prefetch_stack_seeds(&prompt.recent_tool_outputs,&all); }
+            if !exact.is_empty() && decision.multi_hop_probability.is_some_and(|p|p<0.5) {
+                if let Some(p)=&mut progress {p.finish("completed","precise_local");}
+                return Ok(PrefetchDecision::LocalNote { slices:exact });
+            }
+            let main = self.timings.lock().expect("timings").main_model.clone();
+            let child = format!("{}/{}",prompt.target.provider_id,prompt.target.model_id);
+            let estimate = harness_providers::prefetch_cost::estimate(&config.prefetch_prices,&main,&child,decision.prefetch_probability);
+            append_observed_event(&self.registry.dispatcher,&self.session_id,"prefetch.cost_estimate",None,json!({"main_model":main,"child_model":child,"gate_enabled":config.prefetch_cost_gate,"estimate":estimate}),None,auth::now_ms());
+            if (config.prefetch_cost_gate && !estimate.allowed) || mode != "agent" {
+                if let Some(p)=&mut progress {p.finish("completed",estimate.reason);}
+                // Same-price models may still receive exact local evidence, never fuzzy head fallback.
+                return if exact.is_empty() {Ok(PrefetchDecision::Pass)} else {Ok(PrefetchDecision::LocalNote {slices:exact})};
+            }
+            if let Some(p)=&mut progress {p.agent();}
+        }
         if mode == "low" { return self.decide_low(prompt).await; }
         let candidates: Vec<String> = ranked.iter().take(config.max_files).map(|(_, _, f)| f.path.clone()).collect();
         if mode == "local" {
@@ -1194,9 +1222,15 @@ Hot files:
                     "automatic": true,
                     "timeout_ms": config.prefetch_subagent_timeout_ms,
                 }),
-                CancellationToken::new(),
+                progress.as_ref().map(|p|p.cancel.clone()).unwrap_or_default(),
             )
             .await;
+        if config.prefetch_next { append_observed_event(&self.registry.dispatcher,&self.session_id,"prefetch.child_link",None,json!({"input_id":self.timings.lock().expect("timings").input_id,"run_id":meta.request_key}),None,auth::now_ms()); }
+        if let Some(p)=&mut progress {
+            let skipped=p.cancel.is_cancelled();
+            p.finish(if skipped {"skipped"} else {"completed"},if meta.timed_out {"timeout"} else {"agent_finished"});
+            if skipped {return Ok(PrefetchDecision::Pass);}
+        }
         {
             let mut t = self.timings.lock().expect("timings");
             t.subagent_duration_ms = meta.duration_ms;
@@ -4719,6 +4753,15 @@ impl RuntimeService {
             let store = self.store.clone();
             let registry = Arc::clone(&self.registry);
             let tier_cfg = self.load_tier_config(&session_id, Tier::Med, Some(&workspace_id))?;
+            // Read the actual active target; never assume main == med or change the main router.
+            let snapshot = handle.snapshot().await.map_err(|_|Error::internal())?;
+            let mut main_price_key=format!("{}/{}",snapshot.active.provider_id,snapshot.active.model_id);
+            if let Some(sel)=&override_sel {
+                if let Some(model)=&sel.explicit_model { main_price_key=if model.contains('/') {model.clone()} else {String::new()}; }
+                else if let Some(tier)=sel.tier {
+                    if let Ok(r)=TierRouter::new(self.load_tier_config(&session_id,tier,Some(&workspace_id))?) { main_price_key=format!("{}/{}",r.active().provider_id,r.active().model_id); }
+                }
+            }
             let sid = session_id.clone();
             let inp_id = input_id.clone();
             let features = self.load_features("session", &session_id)?;
@@ -4730,7 +4773,7 @@ impl RuntimeService {
                 // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
                 // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
                 let pf_total_start = std::time::Instant::now();
-                let timings = Arc::new(Mutex::new(PrefetchStageTimings::default()));
+                let timings = Arc::new(Mutex::new(PrefetchStageTimings { input_id: inp_id.clone(), main_model: main_price_key, ..Default::default() }));
                 let prefetcher = SmartSlicePrefetcher::new(
                     Arc::new(ProviderPrefetchModel {
                         registry: Arc::clone(&registry),
@@ -4868,6 +4911,7 @@ impl RuntimeService {
                     append_observed_event(&dispatcher,&sid,"provider.warning",None,json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),None,auth::now_ms());
                 }
                 let run_id_str = outcome.run_id.as_str().to_owned();
+                if registry.decision.config().prefetch_next { append_observed_event(&dispatcher,&sid,"prefetch.turn_link",None,json!({"input_id":inp_id,"run_id":run_id_str}),None,auth::now_ms()); }
                 // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
                 // Turn end: drain this turn's observations and write the verdict event.
                 if !outcome_slices.is_empty() || prefetch_agent_meta.is_some() {
@@ -5990,6 +6034,8 @@ mod workbuddy_migration_tests;
 mod model_pool_tests;
 #[cfg(test)]
 mod prefetch_tests;
+#[cfg(test)]
+mod prefetch_next_tests;
 #[cfg(test)]
 mod native_tool_tests;
 #[cfg(test)]

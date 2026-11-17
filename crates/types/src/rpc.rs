@@ -183,6 +183,8 @@ pub enum RpcMethod {
     TurnSend,
     #[serde(rename = "turn.interrupt")]
     TurnInterrupt,
+    #[serde(rename = "prefetch.skip")]
+    PrefetchSkip,
     #[serde(rename = "input.cancel")]
     InputCancel,
     #[serde(rename = "permission.reply")]
@@ -273,6 +275,7 @@ impl RpcMethod {
         Self::SessionDelete,
         Self::TurnSend,
         Self::TurnInterrupt,
+        Self::PrefetchSkip,
         Self::InputCancel,
         Self::PermissionReply,
         Self::TierList,
@@ -327,6 +330,7 @@ impl RpcMethod {
             Self::SessionDelete => "session.delete",
             Self::TurnSend => "turn.send",
             Self::TurnInterrupt => "turn.interrupt",
+            Self::PrefetchSkip => "prefetch.skip",
             Self::InputCancel => "input.cancel",
             Self::PermissionReply => "permission.reply",
             Self::TierList => "tier.list",

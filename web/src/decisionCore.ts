@@ -3,6 +3,9 @@ export interface DecisionSettings {
   prefetch_backend: "low" | "gemini";
   prefetch_mode: "agent" | "local" | "low";
   prefetch_subagent_timeout_ms: number;
+  prefetch_next?: boolean;
+  prefetch_cost_gate?: boolean;
+  prefetch_prices?: Record<string, {input:number; output:number; cache_read:number; cache_write_5m:number; cache_write_1h:number}>;
   prefetch_locate: "local" | "low";
   prefetch_threshold: number;
   relevance_threshold: number;
@@ -39,6 +42,8 @@ export function decisionNotice(settings: DecisionSettings): string | null {
 export function decisionPatch(s: DecisionSettings) {
   return { api_key_env: s.api_key_env, prefetch_backend: s.prefetch_backend,
     prefetch_mode: s.prefetch_mode, prefetch_subagent_timeout_ms: s.prefetch_subagent_timeout_ms,
+    prefetch_next: s.prefetch_next ?? false, prefetch_cost_gate: s.prefetch_cost_gate ?? true,
+    ...(s.prefetch_prices ? {prefetch_prices:s.prefetch_prices} : {}),
     prefetch_threshold: s.prefetch_threshold, relevance_threshold: s.relevance_threshold,
     max_files: s.max_files, timeout_ms: s.timeout_ms, prefetch_locate: s.prefetch_locate };
 }

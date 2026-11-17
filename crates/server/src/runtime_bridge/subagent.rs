@@ -25,6 +25,7 @@ impl Default for SlumpContext {
 #[derive(Clone, Debug, Default)]
 pub(super) struct SubagentRunMeta {
     pub duration_ms: u64,
+    pub request_key: String,
     pub usage: Option<TokenUsage>,
     pub timed_out: bool,
     pub partial: bool,
@@ -839,6 +840,7 @@ impl SessionToolRunner {
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
         }, SubagentRunMeta {
+            request_key: usage_request_key,
             duration_ms,
             usage: usage_out,
             timed_out,

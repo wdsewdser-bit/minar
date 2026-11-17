@@ -87,6 +87,7 @@ pub enum PrefetchDecision {
     Skipped { reason: String },
     Pass,
     Prefetch { slices: Vec<SliceCoordinate> },
+    LocalNote { slices: Vec<SliceCoordinate> },
     AgentNote(PrefetchAgentResult),
 }
 
@@ -263,6 +264,7 @@ impl SmartSlicePrefetcher {
             };
             let mut diagnostics = vec![];
             let mut agent_result: Option<PrefetchAgentResult> = None;
+            let mut local_note = false;
             let coords = match decision {
                 Ok(PrefetchDecision::Skipped { reason }) => return Err(reason),
                 Ok(PrefetchDecision::Pass) => vec![],
@@ -271,6 +273,7 @@ impl SmartSlicePrefetcher {
                     .generate_slices(prompt, slices)
                     .await
                     .map_err(|_| "prefetch slice generation failed; continuing turn".to_owned())?,
+                Ok(PrefetchDecision::LocalNote { slices }) => { local_note=true; slices },
                 Ok(PrefetchDecision::AgentNote(res)) => {
                     agent_result = Some(res);
                     vec![]
@@ -334,6 +337,10 @@ impl SmartSlicePrefetcher {
                     .map_err(|_| "source reader failed".to_owned())?;
             diagnostics.extend(rejected);
             let outcome_slices = slices.clone();
+            if local_note {
+                let notes=if slices.is_empty(){vec![]}else{vec![("harness_runtime".into(),windows::format_local_note(&slices))]};
+                return Ok((vec![],outcome_slices,notes,None,vision,diagnostics));
+            }
             Ok::<_, String>((slices, outcome_slices, vec![], None, vision, diagnostics))
         };
         let (action, slices, outcome_slices, harness_notes, agent_meta, vision, diagnostics) =

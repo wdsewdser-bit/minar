@@ -452,7 +452,8 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 49);
+    assert_eq!(RpcMethod::ALL.len(), 50);
+    assert!(method_strs.contains("prefetch.skip"));
     assert!(method_strs.contains("decision.get"));
     assert!(method_strs.contains("decision.set"));
     assert!(method_strs.contains("decision.warm"));

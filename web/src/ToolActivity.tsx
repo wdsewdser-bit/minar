@@ -1,15 +1,15 @@
-import {For,Show} from "solid-js";
+import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
 import type {DurableEvent} from "./types.ts";
 
 export function toolActivity(events:DurableEvent[]) {
   const calls=new Map<string,Record<string,unknown>>();
   for(const e of events) {
     if(
-      (e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
+      (e.type==="prefetch.progress"||e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
       &&typeof e.data.call_id==="string"
     ) {
       const extra=
-        e.type==="subagent.started"?{name:"subagent"}
+        e.type==="prefetch.progress"?{name:"prefetch"}:e.type==="subagent.started"?{name:"subagent"}
         :e.type==="subagent.completed"?{name:"subagent",state:"completed"}
         :e.type==="subagent.failed"?{name:"subagent",state:"failed"}
         :{};
@@ -40,14 +40,19 @@ function usageLabel(usage:unknown):string|null {
   return `用量 / Usage: in ${input??0} · out ${output??0}`;
 }
 
-export function ToolActivity(props:{events:DurableEvent[]}) {
+export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>}) {
+  const [now,setNow]=createSignal(Date.now());
+  onMount(()=>{const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
+  const [skipError,setSkipError]=createSignal("");
   return <section aria-label="工具调用 / Tool activity"><For each={toolActivity(props.events)}>{tool=>{
     const isSubagent=tool.name==="subagent";
+    const isPrefetch=tool.name==="prefetch";
     const isFailed=tool.state==="failed";
     const conclusion=isFailed?(tool.error??tool.output):(tool.output??tool.summary??tool.error);
     const usageText=isSubagent?usageLabel(tool.usage):null;
     return <details class={isSubagent?"tool-card subagent-card":"tool-card"} open={isSubagent}>
-      <summary>{isSubagent?subagentSummary(tool):`${String(tool.name??"tool")} · ${String(tool.state??"running")}`}</summary>
+      <summary>{isPrefetch?`预取 · ${tool.phase==="agent"?"子代理调查":"本地定位"} · ${String(tool.state)} · ${tool.state==="running"?Math.max(Number(tool.duration_ms??0),now()-Number(tool.started_at_ms??now())):Number(tool.duration_ms??0)} ms`:isSubagent?subagentSummary(tool):`${String(tool.name??"tool")} · ${String(tool.state??"running")}`}</summary>
+      <Show when={isPrefetch&&tool.skippable===true&&props.onSkipPrefetch}><button type="button" onClick={()=>void props.onSkipPrefetch!(String(tool.call_id)).catch(()=>setSkipError("跳过失败，请重试"))}>跳过调查，继续本轮</button><Show when={skipError()}><p role="alert">{skipError()}</p></Show></Show>
       <Show when={!isSubagent&&tool.rationale}><p>{String(tool.rationale)}</p></Show>
       <Show when={isSubagent&&(tool.trigger_reason||tool.brief)}>
         <div class="subagent-section subagent-trigger">
@@ -67,7 +72,7 @@ export function ToolActivity(props:{events:DurableEvent[]}) {
           <Show when={usageText}><span>{typeof tool.duration_ms==="number"?` · ${usageText}`:usageText}</span></Show>
         </p>
       </Show>
-      <Show when={isSubagent} fallback={<pre>{String(tool.output??tool.error??"等待工具结果 / Waiting for result")}</pre>}>
+      <Show when={isSubagent} fallback={<pre>{String(isPrefetch?(tool.reason??"定位中"):tool.output??tool.error??"等待工具结果 / Waiting for result")}</pre>}>
         <div class="subagent-section subagent-conclusion">
           <strong>{isFailed?"失败原因 / Failure":"子代理结论 / Conclusion"}</strong>
           <pre>{String(conclusion??"等待子代理结论 / Waiting for subagent conclusion")}</pre>

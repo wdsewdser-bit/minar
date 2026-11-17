@@ -42,3 +42,10 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.ok(triggerIdx>=0&&conclusionIdx>triggerIdx);
 });
 test("prefetch uses its own trigger label",()=>{const html=renderToString(()=>ToolActivity({events:[{type:"subagent.started",data:{call_id:"prefetch",automatic:true,trigger:"prefetch",trigger_reason:"decision API"}}]}));assert.match(html,/预取调查/);assert(!html.includes("防滑坡"));});
+test("prefetch local/agent progress is replayable, timed and only active agents are skippable",()=>{
+ const e=(data:Record<string,unknown>)=>({type:"prefetch.progress",data:{call_id:"p",...data}});
+ const local=renderToString(()=>ToolActivity({events:[e({phase:"local",state:"completed",duration_ms:12})]}));assert.match(local,/本地定位/);assert.match(local,/12 ms/);assert(!local.includes("跳过调查"));
+ const agent=renderToString(()=>ToolActivity({events:[e({phase:"agent",state:"running",skippable:true,duration_ms:18})],onSkipPrefetch:async()=>{}}));assert.match(agent,/子代理调查/);assert.match(agent,/跳过调查，继续本轮/);
+ const done=[e({phase:"agent",state:"running",skippable:true}),e({phase:"agent",state:"skipped",skippable:false,duration_ms:25})];assert.equal(toolActivity(done).length,1);const html=renderToString(()=>ToolActivity({events:done,onSkipPrefetch:async()=>{}}));assert.match(html,/25 ms/);assert(!html.includes("跳过调查"));
+});
+test("grep preview is the actual output prefix, not a relevance-selected source row",()=>{const output=JSON.stringify({matches:[{path:"src/scheduler.rs",line:480,text:"settle_timeout_window",after:[{line:481,text:"helper_481"}]}]});const html=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"g",name:"grep",state:"completed",output}}]}));assert.match(html,/settle_timeout_window/);assert.match(html,/helper_481/);assert(html.indexOf("settle_timeout_window")<html.indexOf("helper_481"));});
