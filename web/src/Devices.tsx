@@ -8,6 +8,7 @@ import {
   formatCountdown,
   formatPairCode,
   isRevoked,
+  groupLocalBrowsers,
   pairRemainingMs,
   type DeviceRow,
   type PairInfo,
@@ -38,6 +39,8 @@ export function Devices(props: DevicesProps) {
   const [nowMs, setNowMs] = createSignal(Date.now());
   const [confirmId, setConfirmId] = createSignal<string | null>(null);
   const [result, setResult] = createSignal("");
+
+  const groupedDevices = createMemo(() => groupLocalBrowsers(devices()));
 
   const remaining = createMemo(() => pairRemainingMs(pair()?.expires_at_ms ?? null, nowMs()));
   const expired = createMemo(() => pair() !== null && remaining() <= 0);
@@ -115,6 +118,27 @@ export function Devices(props: DevicesProps) {
     }
   }
 
+  const renderDevice = (device: DeviceRow) => (
+    <div class={isRevoked(device) ? "row device-row revoked" : "row device-row"}>
+      <div class="row-l">
+        <div><strong>{device.label}</strong> <span class="mono muted">{device.id.slice(0, 8)}</span></div>
+        <div class="row-d">权限：{describeScopes(device.scopes)} · 创建：{formatTime(device.created_at_ms)} · 最近使用：{formatTime(device.last_seen_ms)}</div>
+        <Show when={isRevoked(device)}><span class="tag warn">已撤销</span></Show>
+      </div>
+      {/* auth.key 对应的根设备不能被撤销 / The root device bound to auth.key cannot be revoked. */}
+      <Show when={device.id !== ROOT_DEVICE_ID} fallback={<span class="tag">根设备，不可撤销</span>}>
+        <button
+          type="button"
+          class={confirmId() === device.id ? "btn-danger btn-sm" : "btn-danger-ghost btn-sm"}
+          disabled={!props.connected || isRevoked(device) || busy() === device.id}
+          onClick={() => void handleRevoke(device.id)}
+        >
+          {busy() === device.id ? "撤销中…" : confirmId() === device.id ? "确认撤销" : "撤销"}
+        </button>
+      </Show>
+    </div>
+  );
+
   const lanHint = "手机入口未就绪：未开启 LAN 或网卡尚未就绪。电脑可继续使用；下次启动加 --lan 或 --lan-address 私网IP --save-lan。仅限可信局域网/VPN，勿开放公网端口。";
 
   return (
@@ -161,28 +185,13 @@ export function Devices(props: DevicesProps) {
       </div>
       <Show when={result()}><p class="muted" role="status">{result()}</p></Show>
       <div class="card">
-        <For each={devices()} fallback={<p class="empty-hint pad">暂无设备</p>}>
-          {(device) => (
-            <div class={isRevoked(device) ? "row device-row revoked" : "row device-row"}>
-              <div class="row-l">
-                <div><strong>{device.label}</strong> <span class="mono muted">{device.id.slice(0, 8)}</span></div>
-                <div class="row-d">权限：{describeScopes(device.scopes)} · 创建：{formatTime(device.created_at_ms)}</div>
-                <Show when={isRevoked(device)}><span class="tag warn">已撤销</span></Show>
-              </div>
-              {/* auth.key 对应的根设备不能被撤销 / The root device bound to auth.key cannot be revoked. */}
-              <Show when={device.id !== ROOT_DEVICE_ID} fallback={<span class="tag">根设备，不可撤销</span>}>
-                <button
-                  type="button"
-                  class={confirmId() === device.id ? "btn-danger btn-sm" : "btn-danger-ghost btn-sm"}
-                  disabled={!props.connected || isRevoked(device) || busy() === device.id}
-                  onClick={() => void handleRevoke(device.id)}
-                >
-                  {busy() === device.id ? "撤销中…" : confirmId() === device.id ? "确认撤销" : "撤销"}
-                </button>
-              </Show>
-            </div>
-          )}
-        </For>
+        <For each={groupedDevices().visible} fallback={<p class="empty-hint pad">暂无设备</p>}>{renderDevice}</For>
+        <Show when={groupedDevices().older.length > 0}>
+          <details>
+            <summary class="pad">同名旧本机记录（{groupedDevices().older.length}）</summary>
+            <For each={groupedDevices().older}>{renderDevice}</For>
+          </details>
+        </Show>
       </div>
     </div>
   );

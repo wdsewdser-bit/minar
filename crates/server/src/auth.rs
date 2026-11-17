@@ -226,14 +226,23 @@ pub fn single<'a>(h: &'a HeaderMap, key: &str) -> Result<Option<&'a str>> {
     }
     Ok(first)
 }
+pub fn browser_cookie_name(h: &HeaderMap) -> Result<String> {
+    Ok(cookie_name(h)?.replacen("harness_session_", "harness_browser_", 1))
+}
+pub fn browser_cookie(h: &HeaderMap) -> Result<Option<String>> {
+    named_cookie(h, &browser_cookie_name(h)?)
+}
 fn cookie(h: &HeaderMap) -> Result<Option<String>> {
+    named_cookie(h, &cookie_name(h)?)
+}
+fn named_cookie(h: &HeaderMap, name: &str) -> Result<Option<String>> {
     let Some(raw) = single(h, "cookie")? else {
         return Ok(None);
     };
     let mut found = None;
     for piece in raw.split(';') {
         if let Some((k, v)) = piece.trim().split_once('=') {
-            if k == cookie_name(h)? {
+            if k == name {
                 if found.is_some() {
                     return Err(Error::unauthenticated());
                 }
@@ -334,7 +343,7 @@ impl Auth {
         Ok(token)
     }
     /// 入口由监听器决定，拒绝远程请求时不消费令牌 / Listener decides ingress; remote rejection does not burn the token.
-    pub fn consume_local_login(&self, token: &str, loopback: bool, at: i64) -> Result<(PairGrant, String)> {
+    pub fn consume_local_login(&self, token: &str, loopback: bool, browser: Option<&str>, at: i64) -> Result<(PairGrant, String, String)> {
         if !loopback || !valid_secret(token) { return Err(Error::unauthenticated()); }
         {
             let mut pending = self.local_login.lock().map_err(|_| Error::internal())?;
@@ -342,16 +351,50 @@ impl Auth {
             if !valid { return Err(Error::unauthenticated()); }
             *pending = None;
         }
+        self.login_local_browser(browser, at)
+    }
+    /// 标识不是登录凭据：调用方仍须验证真实回环入口 / The identifier is not a credential; callers must enforce loopback ingress.
+    pub fn login_local_browser(&self, browser: Option<&str>, at: i64) -> Result<(PairGrant, String, String)> {
         let actor = self.local_admin()?;
-        let (code, _) = self.create_pair(&actor, ALL_SCOPES.to_vec(), 1, at)?;
-        self.consume(&code, "Local browser", "web", true, at)
+        actor.require(DeviceScope::Manage)?;
+        self.current(&actor, at)?;
+        if ALL_SCOPES.iter().any(|scope| !actor.scopes.contains(scope)) { return Err(Error::forbidden()); }
+        let browser = match browser.filter(|b| valid_secret(b)) {
+            Some(b) => b.to_owned(),
+            None => random_secret()?,
+        };
+        let replacement = random_secret()?;
+        let token = random_secret()?;
+        let token_hash = digest(TOKEN_DOMAIN, &token);
+        let event_id = random_secret()?;
+        let (id, browser, reused) = self.store.write_with(move |tx, _| {
+            let valid: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND auth_revision=?2 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?3))", (&actor.id, actor.auth_revision, at), |r| r.get(0))?;
+            if !valid { return Err(StoreError::InvalidArgument("administrator authorization changed".into())); }
+            let id = digest(b"harness.local-browser.v1\0", &browser);
+            // 撤销/过期只允许新建身份，绝不清除原记录的撤销标记 / Never resurrect a revoked or expired identity.
+            let reusable: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1 AND revoked_at_ms IS NULL AND (expires_at_ms IS NULL OR expires_at_ms>?2))", (&id, at), |r| r.get(0))?;
+            let exists: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM device WHERE id=?1)", [&id], |r| r.get(0))?;
+            let (id, browser) = if exists && !reusable {
+                (digest(b"harness.local-browser.v1\0", &replacement), replacement)
+            } else { (id, browser) };
+            let scopes = serde_json::to_string(&ALL_SCOPES)?;
+            if reusable {
+                tx.execute("UPDATE device SET token_hash=?2,auth_revision=auth_revision+1,last_seen_at_ms=?3 WHERE id=?1", (&id, token_hash, at))?;
+            } else {
+                tx.execute("INSERT INTO device(id,label,client_kind,token_hash,scopes_json,created_at_ms,last_seen_at_ms) VALUES (?1,'Local browser','web',?2,?3,?4,?4)", (&id, token_hash, scopes, at))?;
+            }
+            device_event!(tx, event_id, &id, if reusable { "reauthenticated" } else { "paired" }, ALL_SCOPES, at);
+            Ok((id, browser, reusable))
+        })?;
+        // 旧令牌和已连接会话一并失效 / Invalidate the old token and connected sessions together.
+        if reused {
+            if let Some(sender) = self.connections.lock().expect("connection registry").remove(&id) {
+                sender.send_replace(true);
+            }
+        }
+        Ok((PairGrant { device_id: id, scopes: ALL_SCOPES.to_vec(), expires_at_ms: None, token: None }, token, browser))
     }
     /// 每设备每天至多续期一次，持久化节流跨重启生效 / Persisted per-device daily throttle survives restarts.
-    pub fn login_local_browser(&self, at: i64) -> Result<(PairGrant, String)> {
-        let actor = self.local_admin()?;
-        let (code, _) = self.create_pair(&actor, ALL_SCOPES.to_vec(), 1, at)?;
-        self.consume(&code, "Local browser", "web", true, at)
-    }
     pub fn renew_cookie(&self, headers: &HeaderMap, at: i64) -> Result<Option<String>> {
         let token = cookie(headers)?.ok_or_else(Error::unauthenticated)?;
         let device = self.cookie_session(headers, at)?;

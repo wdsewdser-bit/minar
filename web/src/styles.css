@@ -292,6 +292,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
   display: flex; align-items: center; gap: 10px; width: 100%; text-align: left;
   padding: 7px 10px; border-radius: var(--r1); color: var(--sub); font-size: var(--fs-sm);
 }
+.logout-divider { border: 0; border-top: 1px solid var(--line); width: 100%; margin: 6px 0; }
 .nav-item:hover:not(:disabled) { background: var(--hover); color: var(--text); }
 .nav-item.on { background: var(--hover); color: var(--text); }
 .back-link { margin: var(--s1) var(--s2); width: auto; }

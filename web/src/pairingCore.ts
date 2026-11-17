@@ -88,6 +88,15 @@ export function isRevoked(device: DeviceRow): boolean {
   return device.revoked_at_ms !== null && device.revoked_at_ms !== undefined;
 }
 
+/** 同名旧本机记录只折叠，不删除；展开后仍可逐个撤销 / Collapse, never delete, older local browser records. */
+export function groupLocalBrowsers(devices: DeviceRow[]): { visible: DeviceRow[]; older: DeviceRow[] } {
+  const locals = devices.filter((d) => d.label === "Local browser").sort((a, b) =>
+    (b.last_seen_ms ?? b.created_at_ms) - (a.last_seen_ms ?? a.created_at_ms));
+  const older = locals.slice(1);
+  const hidden = new Set(older.map((d) => d.id));
+  return { visible: devices.filter((d) => !hidden.has(d.id)), older };
+}
+
 export function describeScopes(scopes: string[]): string {
   const names: Record<string, string> = {
     read: "读",

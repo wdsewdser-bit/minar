@@ -2,7 +2,7 @@ import { For, Show, createMemo, createSignal } from "solid-js";
 import { shortWorkspaceLabel } from "./state.tsx";
 import type { SessionView } from "./types.ts";
 import { activityGroup, filterSessions, relativeTime, type SessionFilter } from "./uiCore.ts";
-import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
+import { Dialog, Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 export interface SessionPanelProps {
   parts: { active: SessionView[]; archived: SessionView[] };
@@ -140,6 +140,7 @@ export function GlobalActions(props: {
   onPairing: () => void;
   onLogout: () => void;
 }) {
+  const [confirmLogout, setConfirmLogout] = createSignal(false);
   return (
     <nav class="global-actions" aria-label="全局">
       <button type="button" class="nav-item" onClick={props.onSettings}><Icon name="gear" /><span>设置</span></button>
@@ -148,7 +149,16 @@ export function GlobalActions(props: {
         <button type="button" class="nav-item" title="手机扫码配对" onClick={props.onPairing}><Icon name="phone" /><span>手机配对</span></button>
       </Show>
       <Show when={props.hasAuth}>
-        <button type="button" class="nav-item" disabled={!props.ready} title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"} onClick={props.onLogout}><Icon name="logout" /><span>注销</span></button>
+        <hr class="logout-divider" />
+        <button type="button" class="nav-item" disabled={!props.ready} title={!props.ready ? "先配对或等待重新连接" : "注销并断开连接"} onClick={() => setConfirmLogout(true)}><Icon name="logout" /><span>注销</span></button>
+        <Show when={confirmLogout()}>
+          <Dialog title="确认注销？" onClose={() => setConfirmLogout(false)} footer={<>
+            <button type="button" class="btn-ghost" onClick={() => setConfirmLogout(false)}>取消</button>
+            <button type="button" class="btn-danger" disabled={!props.ready} onClick={() => { setConfirmLogout(false); props.onLogout(); }}>确认注销</button>
+          </>}>
+            <p>注销会撤销当前设备的登录凭据并断开连接。再次使用需要重新登录或配对。</p>
+          </Dialog>
+        </Show>
       </Show>
     </nav>
   );

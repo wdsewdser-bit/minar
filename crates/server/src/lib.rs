@@ -368,6 +368,15 @@ fn session_cookie(headers: &HeaderMap, token: &str, secure: bool) -> Result<head
     format!("{name}={token}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{secure}", auth::COOKIE_MAX_AGE)
         .parse().map_err(|_| Error::internal())
 }
+fn local_browser_response(headers: &HeaderMap, grant: auth::PairGrant, token: &str, browser: &str) -> Result<Response> {
+    let secure = auth::single(headers, "origin")?.is_some_and(|o| o.starts_with("https://"));
+    let mut response = Json(grant).into_response();
+    response.headers_mut().insert(header::SET_COOKIE, session_cookie(headers, token, secure)?);
+    response.headers_mut().append(header::SET_COOKIE,
+        format!("{}={browser}; Path=/; HttpOnly; SameSite=Strict; Max-Age={}{}", auth::browser_cookie_name(headers)?, auth::COOKIE_MAX_AGE, if secure { "; Secure" } else { "" })
+            .parse().map_err(|_| Error::internal())?);
+    Ok(response)
+}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct LocalConsume { token: String }
@@ -377,10 +386,9 @@ async fn local_browser(
     let origin = auth::single(&headers, "origin")?.ok_or_else(Error::forbidden)?;
     let host = auth::single(&headers, "host")?.ok_or_else(Error::forbidden)?;
     if ingress.lan || !server.allowlist.local_origin_allowed(origin, host) { return Err(Error::forbidden()); }
-    let (grant, token) = server.auth.login_local_browser(auth::now_ms())?;
-    let mut response = Json(grant).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&headers, &token, false)?);
-    Ok(response)
+    let browser = auth::browser_cookie(&headers)?;
+    let (grant, token, browser) = server.auth.login_local_browser(browser.as_deref(), auth::now_ms())?;
+    local_browser_response(&headers, grant, &token, &browser)
 }
 async fn consume_local(
     State(server): State<Server>,
@@ -392,10 +400,9 @@ async fn consume_local(
     let Json(input) = input.map_err(|_| Error::invalid())?;
     let origin = server.allowlist.check(&headers)?;
     let local = !ingress.lan && origin.as_deref().is_some_and(auth::is_loopback_origin);
-    let (grant, token) = server.auth.consume_local_login(&input.token, local, auth::now_ms())?;
-    let mut response = Json(grant).into_response();
-    response.headers_mut().insert(header::SET_COOKIE, session_cookie(&headers, &token, origin.is_some_and(|o| o.starts_with("https://")))?);
-    Ok(response)
+    let browser = auth::browser_cookie(&headers)?;
+    let (grant, token, browser) = server.auth.consume_local_login(&input.token, local, browser.as_deref(), auth::now_ms())?;
+    local_browser_response(&headers, grant, &token, &browser)
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]

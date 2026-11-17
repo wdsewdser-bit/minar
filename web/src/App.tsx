@@ -902,7 +902,7 @@ export function App() {
     if (!s) return "未选择会话";
     const t = currentTarget();
     const tier = autoConfig()?.auto_tier && autoConfig()?.auto_tier_mode === "tier" && selection().tier_auto ? "自动" : s.baseline_tier;
-    return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考${selection().effort_auto && autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
+    return `${tier} · ${t.model_id ? shortModel(t.model_id) : "未选模型"} · 思考：${selection().effort_auto && autoConfig()?.auto_tier ? "自动" : thinkingLabel(t.default_thinking)}`;
   };
 
   const titleDetails = (): Array<[string, any]> => {

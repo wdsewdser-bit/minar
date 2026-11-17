@@ -42,7 +42,7 @@ export function DecisionSection(props: {
             <h3 class="group-h">自动选档</h3>
             <div class="card">
               <div class="row">
-                <div class="row-l"><div>自动决策</div><div class="row-d">默认关闭；仅在会话选择器设为“自动”时生效</div></div>
+                <div class="row-l"><div>自动决策</div><div class="row-d">默认关闭；仅在会话选择器设为“自动”时生效。开启并保存后，会话的档位或思考选择器里会出现“自动”项。</div></div>
                 <Toggle label="自动选档" checked={s().auto_tier ?? false} onChange={(v) => props.patch({ auto_tier: v })} />
               </div>
               <Show when={s().auto_tier}>
