@@ -852,7 +852,7 @@ impl RuntimeBackend for ProviderRegistry {
                 request.model_id=harness_providers::catalog::agy_model(&request.model_id,request.thinking);
                 if request.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::Image { .. })) {
                     append_observed_event(&dispatcher, &session_id, "provider.warning", Some(&run_id_ev),
-                        json!({"code":"AGY_IMAGES_SKIPPED", "message":"AGY 图片已跳过以保护本地会话上限 / Images skipped to protect AGY local data limit"}), None, auth::now_ms());
+                        json!({"code":"AGY_IMAGES_SKIPPED", "message":"图片未送达：AGY 已跳过图片以保护本地会话上限 / Images skipped to protect AGY local data limit"}), None, auth::now_ms());
                 }
                 let agy = agy_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "agy_bridge".to_owned(),
