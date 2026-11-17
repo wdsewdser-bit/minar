@@ -36,6 +36,8 @@ class Scrubbing(unittest.TestCase):
             self.assertNotIn(value, clean)
         self.assertIn('&keep=yes', clean)
         self.assertIn('https://[REDACTED]@example.test', clean)
+        self.assertEqual(scrub.text('Cookie: name="secret 1"; second=secret2\nnext line'), 'Cookie: [REDACTED]\nnext line')
+        self.assertEqual(scrub.text('https://private-userinfo@internal/'), 'https://[REDACTED]@internal/')
 
     def test_workspace_containment_not_prefix_and_no_relative_false_positive(self):
         scrub = mod.Scrubber(r'D:\Repo Name')

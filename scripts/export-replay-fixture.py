@@ -25,8 +25,8 @@ KNOWN = re.compile(
     r"-----BEGIN (?:[A-Z0-9 ]+ )?PRIVATE KEY-----[\s\S]*?-----END (?:[A-Z0-9 ]+ )?PRIVATE KEY-----"
     r"|\b(?:sk-(?:ant-)?[A-Za-z0-9_-]{12,}|(?:gh[pousr]_|github_pat_|hf_|AIza|xox[baprs]-)[A-Za-z0-9_-]{12,}"
     r"|(?:AKIA|ASIA)[A-Z0-9]{16}|eyJ[\w-]+\.[\w-]+\.[\w-]+)\b", re.I)
-USERINFO = re.compile(r"(?<=://)[^\s/@:]+:[^\s/@]+(?=@)")
-HEADER = re.compile(r"(?im)\b((?:authorization|proxy-authorization|set-cookie|cookie)\s*:\s*)[^\r\n\"'\x60]+")
+USERINFO = re.compile(r"(?<=://)[^\s/@]+(?=@)")
+HEADER = re.compile(r"(?im)\b((?:authorization|proxy-authorization|set-cookie|cookie)[ \t]*:[ \t]*)[^\r\n]+")
 AUTH = re.compile(r"(?i)\b((?:bearer|basic)[ \t]+)[A-Za-z0-9._~+/-]+=*")
 ASSIGN = re.compile(r"(?i)(?<![\w.-])(" + SECRET_NAME + r"[\"']?\s*[:=]\s*)(\"(?:\\.|[^\"\\])*\"|'[^'\r\n]*'|[^\s,;\"'\x60<>&)}\]]+)")
 DATA_URI = re.compile(r"data:[\w.+/-]+(?:;[\w=.+-]+)*;base64,[A-Za-z0-9+/=_-]+", re.I)
