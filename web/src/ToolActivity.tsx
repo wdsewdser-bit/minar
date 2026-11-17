@@ -4,6 +4,10 @@ import type {DurableEvent} from "./types.ts";
 export function toolActivity(events:DurableEvent[]) {
   const calls=new Map<string,Record<string,unknown>>();
   for(const e of events) {
+    if(e.type==="prefetch.timing"&&e.data.action==="pass") {
+      const id=`prefetch-pass-${String(e.data.input_id??e.gseq)}`;
+      calls.set(id,{name:"prefetch",phase:"pass",state:"completed",decision_api_ms:e.data.decision_api_ms});
+    }
     if(
       (e.type==="prefetch.progress"||e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
       &&typeof e.data.call_id==="string"
@@ -48,6 +52,7 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
     const isSubagent=tool.name==="subagent";
     const isPrefetch=tool.name==="prefetch";
     const isFailed=tool.state==="failed";
+    if(isPrefetch&&tool.phase==="pass") return <details class="tool-card prefetch-pass" style={{color:"var(--muted, #888)"}}><summary>{`预取 · 不需要 · 决策 ${Number(tool.decision_api_ms??0)}ms`}</summary></details>;
     const conclusion=isFailed?(tool.error??tool.output):(tool.output??tool.summary??tool.error);
     const usageText=isSubagent?usageLabel(tool.usage):null;
     return <details class={isSubagent?"tool-card subagent-card":"tool-card"} open={isSubagent}>

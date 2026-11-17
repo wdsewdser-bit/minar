@@ -202,6 +202,8 @@ pub struct FileOutcome {
     pub verdict: Verdict,
     /// 最终回答是否引用了切片内的行号 / Final answer cited a line inside a slice.
     pub line_reference: bool,
+    /// Final answer quotes a meaningful source line (ignoring whitespace).
+    pub code_quote: bool,
     /// 工具入参命中的切片标识符（最多 5 个）/ Slice identifiers found in tool inputs (max 5).
     pub identifier_hits: Vec<String>,
 }
@@ -470,7 +472,29 @@ fn cites_line_in_slices(text: &str, path: &str, slices: &[SliceSpan]) -> bool {
             }
         }
     }
+    let lower = text.to_ascii_lowercase();
+    for (idx, _) in lower.char_indices() {
+        let rest = &lower[idx..];
+        let number = if let Some(rest) = rest.strip_prefix('第') {
+            let rest = rest.trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if rest[digits.len()..].trim_start().starts_with('行') { digits.parse::<u32>().ok() } else { None }
+        } else if (idx == 0 || !lower[..idx].chars().next_back().is_some_and(|c| c.is_alphanumeric() || c == '_'))
+            && rest.starts_with("line") && rest[4..].starts_with(char::is_whitespace) {
+            let rest = rest[4..].trim_start();
+            let digits: String = rest.chars().take_while(char::is_ascii_digit).collect();
+            if rest[digits.len()..].chars().next().is_some_and(|c| c.is_alphanumeric() || c == '_') { None } else { digits.parse::<u32>().ok() }
+        } else { None };
+        if number.is_some_and(|line| slices.iter().any(|s| s.start_line <= line && line <= s.end_line)) { return true; }
+    }
     false
+}
+
+fn compact(text: &str) -> String { text.chars().filter(|c| !c.is_whitespace()).collect() }
+
+fn quotes_code_line(text: &str, lines: &[String]) -> bool {
+    let answer = compact(text);
+    lines.iter().any(|line| answer.contains(line))
 }
 
 /// 切片标识符里在工具入参中出现过的那些（最多保留 5 个）。
@@ -491,6 +515,7 @@ struct FileGroup {
     path: String,
     slices: Vec<SliceSpan>,
     identifiers: Vec<String>,
+    code_lines: Vec<String>,
 }
 
 /// 对照注入切片与本回合行为，产出判定报告；纯函数，不读写磁盘。
@@ -510,6 +535,7 @@ pub fn classify(
                 path: slice.path.clone(),
                 slices: Vec::new(),
                 identifiers: Vec::new(),
+                code_lines: Vec::new(),
             }
         });
         group.slices.push(SliceSpan {
@@ -519,6 +545,15 @@ pub fn classify(
         // 切片正文在注入时留存，这里抽标识符；同一文件多个切片取并集。
         // Slice bodies are kept at injection time; identifiers are unioned per file.
         group.identifiers.extend(identifiers(&slice.verbatim_lines));
+        group.code_lines.extend(slice.verbatim_lines.lines().filter_map(|line| {
+            let trimmed = line.trim();
+            let code = compact(line);
+            // Exclude blank lines, comments, delimiters and trivial keyword-only lines.
+            (code.len() >= 8 && code.chars().filter(|c| c.is_alphanumeric()).count() >= 4
+                && !trimmed.starts_with(['/', '#', '*'])
+                && code.chars().any(|c| "=();.[]:".contains(c)))
+                .then_some(code)
+        }));
     }
     let mut report = OutcomeReport::default();
     for key in &order {
@@ -536,6 +571,7 @@ pub fn classify(
             whole_file_reads: file_reads.iter().filter(|r| r.is_whole_file()).count(),
             verdict: Verdict::Unused,
             line_reference: false,
+            code_quote: false,
             identifier_hits: Vec::new(),
         };
         outcome.verdict = if file_reads.is_empty() {
@@ -544,7 +580,8 @@ pub fn classify(
             outcome.line_reference =
                 cites_line_in_slices(signals.final_text, &group.path, &group.slices);
             outcome.identifier_hits = identifier_hits(&group.identifiers, signals.tool_inputs);
-            if outcome.line_reference || !outcome.identifier_hits.is_empty() {
+            outcome.code_quote = quotes_code_line(signals.final_text, &group.code_lines);
+            if outcome.line_reference || outcome.code_quote || !outcome.identifier_hits.is_empty() {
                 Verdict::CoveredUsed
             } else {
                 Verdict::Unused
@@ -653,6 +690,26 @@ mod tests {
             report.counts,
             Counts { covered: 1, covered_used: 1, unused: 0, redundant: 0, miss: 0, miss_file: 0 }
         );
+    }
+
+    #[test]
+    fn natural_line_references_and_verbatim_code_but_not_names_or_trivia() {
+        for text in ["问题在第 478 行。", "See line 478.", "LINE 520", "第440行"] {
+            let report = classify(&[scheduler()], &[], TurnSignals { final_text: text, tool_inputs: "" });
+            assert_eq!(report.files[0].verdict, Verdict::CoveredUsed, "{text}");
+            assert!(report.files[0].line_reference);
+        }
+        let report = classify(&[scheduler()], &[], TurnSignals { final_text: "原因是 let budget=RateLimiterBudget::load(&config);", tool_inputs: "" });
+        assert_eq!(report.files[0].verdict, Verdict::CoveredUsed);
+        assert!(report.files[0].code_quote);
+        for text in ["scheduler.rs needs a fix", "第 778 行", "line 439", "outline 478", "line 478abc", "}", "fn"] {
+            let report = classify(&[scheduler()], &[], TurnSignals { final_text: text, tool_inputs: "" });
+            assert_eq!(report.files[0].verdict, Verdict::Unused, "{text}");
+        }
+        for body in ["", "}", "// meaningful comment();", "# comment = four", "return;"] {
+            let report = classify(&[slice("a.rs", 1, 2, body)], &[], TurnSignals { final_text: body, tool_inputs: "" });
+            assert_eq!(report.files[0].verdict, Verdict::Unused, "{body}");
+        }
     }
 
     #[test]

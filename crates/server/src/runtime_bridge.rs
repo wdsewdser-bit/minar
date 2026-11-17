@@ -938,12 +938,24 @@ struct PrefetchStageTimings {
     total_ms: u64,
     backend: String,
     prefetch_mode: String,
+    resolved_path: String,
     subagent_duration_ms: u64,
     subagent_timed_out: bool,
     subagent_partial: bool,
     action: String,
     input_id: String,
     main_model: String,
+}
+
+fn resolved_prefetch_path(result: &std::result::Result<PrefetchDecision, String>, backend: &str, mode: &str) -> &'static str {
+    match result {
+        Ok(PrefetchDecision::Pass) => "pass",
+        Ok(PrefetchDecision::Skipped { .. }) => "skipped",
+        Ok(PrefetchDecision::AgentNote(_)) => "subagent",
+        Ok(PrefetchDecision::LocalNote { .. }) => "local",
+        Ok(PrefetchDecision::Prefetch { .. }) if backend == "gemini" && mode != "low" => "local",
+        _ => "fallback", // legacy low-model path or failed decision
+    }
 }
 
 mod prefetch_next;
@@ -1123,6 +1135,7 @@ Hot files:
         let decision=match dec_res {
             DecisionResult::Available(d)=>d,
             DecisionResult::Unavailable(_)=>{
+                self.timings.lock().expect("timings").resolved_path = "fallback".into();
                 if config.prefetch_next { return Ok(PrefetchDecision::Pass); }
                 return match mode.as_str() {
                     "local" => self.run_local_locate(&prompt, prompt.hot_files.iter().take(config.max_files).map(|f| f.path.clone()).collect()),
@@ -1302,7 +1315,14 @@ impl PrefetchModel for ProviderPrefetchModel {
     }
     fn decide(&self, prompt:PrefetchPrompt)->harness_runtime::prefetch::PrefetchFuture<std::result::Result<PrefetchDecision,String>> {
         let model=Self{registry:self.registry.clone(),session_id:self.session_id.clone(),workspace_root:self.workspace_root.clone(),timings:Arc::clone(&self.timings),tool_runner:self.tool_runner.clone()};
-        Box::pin(async move { model.decision_or_low(prompt).await })
+        Box::pin(async move {
+            let result = model.decision_or_low(prompt).await;
+            let mut t = model.timings.lock().expect("timings");
+            if t.resolved_path.is_empty() {
+                t.resolved_path = resolved_prefetch_path(&result, &t.backend, &t.prefetch_mode).into();
+            }
+            result
+        })
     }
 }
 impl ProviderPrefetchModel {
@@ -4831,6 +4851,7 @@ impl RuntimeService {
                         t.materialize_ms = run_ms.saturating_sub(t.rules_ms + t.decision_api_ms + t.low_locate_ms + t.locate_ms + t.subagent_duration_ms);
                         t.total_ms = pf_total_start.elapsed().as_millis() as u64;
                         t.action = format!("{:?}", pre_out.action).to_lowercase();
+                        if t.resolved_path.is_empty() { t.resolved_path = if t.action == "skipped" { "skipped" } else { "fallback" }.into(); }
                         append_observed_event(
                             &dispatcher,
                             &sid,
