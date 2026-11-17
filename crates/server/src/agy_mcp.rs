@@ -22,6 +22,8 @@ const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "b
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
+    image_store: Option<harness_store::Store>,
+    vision: bool,
     token: String,
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
@@ -128,6 +130,8 @@ impl AgyMcpServer {
         sessions.insert(
             session_id.to_owned(),
             SessionMcpRegistration {
+                image_store: None,
+                vision: false,
                 token: token.clone(),
                 workspace_root,
                 tool_runner,
@@ -158,6 +162,7 @@ impl AgyMcpServer {
     pub fn browser_enabled(&self, session_id: &str) -> bool {
         self.inner.sessions.lock().expect("mcp_sessions").get(session_id).is_some_and(|r| r.browser_enabled && !r.readonly)
     }
+    pub fn set_image_delivery(&self,session:&str,store:Option<harness_store::Store>,vision:bool){if let Some(reg)=self.inner.sessions.lock().expect("sessions").get_mut(session){reg.image_store=store;reg.vision=vision;}}
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
     }
@@ -324,6 +329,7 @@ async fn handle_mcp_tool(
         .tool_runner
         .execute(call_id.clone(), req.tool.clone(), args, cancel)
         .await;
+    let content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
     reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
 
     (
@@ -332,6 +338,7 @@ async fn handle_mcp_tool(
             "ok": !exec_res.is_error,
             "is_error": exec_res.is_error,
             "output": exec_res.output,
+            "content": content,
         })),
     )
 }
@@ -353,6 +360,7 @@ mod tests {
         ) -> BoxFuture<ToolExecResult> {
             Box::pin(async move {
                 ToolExecResult {
+                    images: Vec::new(),
                     output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
                     is_error: false,
                     applied_file_changes: 0,

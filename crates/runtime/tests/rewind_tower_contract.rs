@@ -1124,6 +1124,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
     let tools = Arc::new(ScriptedToolRunner::new(vec![
         ToolExecResult::ok_readonly("match at actor.rs:1"),
         ToolExecResult {
+            images: Vec::new(),
             output: "patched src/lib.rs with syntax error".to_string(),
             is_error: false,
             applied_file_changes: 1,
@@ -2021,6 +2022,7 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
         ],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
+        images: Vec::new(),
         output: "compile failed".to_string(),
         is_error: false,
         applied_file_changes: 1,
@@ -2703,6 +2705,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         ],
     ));
     let tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
+        images: Vec::new(),
         output: "applied".to_string(),
         is_error: false,
         applied_file_changes: 1,
@@ -2787,6 +2790,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         ],
     ));
     let mem_tools = Arc::new(ScriptedToolRunner::new(vec![ToolExecResult {
+        images: Vec::new(),
         output: "applied".into(),
         is_error: false,
         applied_file_changes: 1,

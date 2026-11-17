@@ -4,6 +4,9 @@ use super::auth::{AuthError, TokenSet};
 pub trait TokenKeyring: Send + Sync + 'static {
     fn load(&self) -> Result<Option<TokenSet>, AuthError>;
     fn store(&self, tokens: &TokenSet) -> Result<(), AuthError>;
+    fn delete(&self) -> Result<(), AuthError> {
+        Err(AuthError::KeyringUnavailable)
+    }
 }
 /// 不支持的平台或未启用实验特性时安全失败。
 /// Fail closed on unsupported platforms or when the experimental feature is off.
@@ -30,6 +33,19 @@ impl OsTokenKeyring {
     }
 }
 impl TokenKeyring for OsTokenKeyring {
+    fn delete(&self) -> Result<(), AuthError> {
+        #[cfg(all(windows, feature = "chatgpt-experimental"))]
+        {
+            match self.entry.delete_credential() {
+                Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                Err(_) => Err(AuthError::KeyringUnavailable),
+            }
+        }
+        #[cfg(not(all(windows, feature = "chatgpt-experimental")))]
+        {
+            Err(AuthError::Disabled)
+        }
+    }
     fn load(&self) -> Result<Option<TokenSet>, AuthError> {
         #[cfg(all(windows, feature = "chatgpt-experimental"))]
         {

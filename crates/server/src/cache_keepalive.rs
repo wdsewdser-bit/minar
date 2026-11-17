@@ -19,20 +19,12 @@ pub(crate) struct ChildBaseline {
     pub started: tokio::time::Instant,
     pub usage: Option<TokenUsage>,
 }
-#[derive(Clone)]
-pub(crate) struct AgyBaseline {
-    pub model: String,
-    pub cwd: String,
-    pub system: Vec<String>,
-    pub mcp: Option<harness_providers::AgyMcpSessionEnv>,
-}
 pub(crate) struct State {
     pub children: Mutex<HashMap<String, ChildBaseline>>,
     pub child_parents: Mutex<HashMap<String, String>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
     pub settings: Mutex<Settings>,
     pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
-    pub agy: Mutex<HashMap<String, AgyBaseline>>,
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
     pub claude_verified: std::sync::atomic::AtomicBool,
@@ -42,7 +34,6 @@ impl Default for State {
         Self {
             settings: Default::default(),
             native: Default::default(),
-            agy: Default::default(),
             status: Default::default(),
             subagents: Default::default(),
             children: Default::default(),
@@ -246,7 +237,7 @@ impl ProviderRegistry {
                     })
                     .unwrap_or(settings.subagent_max_idle_keepalives);
                 let reason = keeper.reason(&p, false, registry.keeper_quota(&b.request));
-                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|crate::auth::now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64))}else{None}}));
+                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|crate::auth::now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64))}else{None}}));
                 if reason.is_some() {
                     break;
                 }
@@ -269,7 +260,6 @@ impl ProviderRegistry {
                     b.close_session(&id);
                 }
                 r.cache_keepalive.native.lock().expect("native").remove(&id);
-                r.cache_keepalive.agy.lock().expect("agy").remove(&id);
                 r.cache_keepalive
                     .child_parents
                     .lock()
@@ -332,6 +322,14 @@ impl ProviderRegistry {
             .lock()
             .expect("cache settings")
             .resolve(req.provider_id.as_str(), &req.model_id, kind, explicit);
+        if kind == "chatgpt" {
+            p.cache_metrics_note=Some("cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知".into());
+        }
+        if kind == "agy" {
+            p.enabled = false;
+            p.blocked_reason =
+                Some("AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答".into());
+        }
         if kind.starts_with("claude") && !matches!(p.ttl_secs, 0 | 300 | 3600) {
             p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
         }
@@ -399,12 +397,13 @@ impl ProviderRegistry {
             .iter()
             .filter(|b| {
                 b["provider_id"] == req.provider_id.as_str()
-                    || (kind == "agy" && b["id"].as_str().is_some_and(|s| s.starts_with("agy:")))
+                    || b["provider_class"] == crate::usage::provider_class(&kind)
             })
             .flat_map(|b| b["windows"].as_array().into_iter().flatten())
             .filter(|w| {
                 w["kind"] == "five_hour"
                     || w["window_seconds"] == 18000
+                    || w["window_minutes"] == 300
                     || w["id"].as_str().is_some_and(|id| id.contains("5h"))
             })
             .filter_map(|w| w["used_percent"].as_f64())
@@ -435,14 +434,7 @@ impl ProviderRegistry {
             .get(req.session_id.as_str())
             .cloned();
         let claude = self.claude_bridge();
-        let agy = self.agy_bridge();
-        let agy_baseline = self
-            .cache_keepalive
-            .agy
-            .lock()
-            .expect("cache agy")
-            .get(req.session_id.as_str())
-            .cloned();
+
         let dispatcher = self.dispatcher.clone();
         Box::pin(async move {
             let started = crate::auth::now_ms();
@@ -450,7 +442,6 @@ impl ProviderRegistry {
             let mut usage = None;
             let mut cost = None;
             let mut output_limit = None;
-            let mut agy_hit = None;
             let work = async {
                 if !p.enabled || p.blocked_reason.is_some() {
                     return Err(ProviderError::Protocol {
@@ -458,6 +449,11 @@ impl ProviderRegistry {
                             .blocked_reason
                             .clone()
                             .unwrap_or_else(|| "disabled".into()),
+                    });
+                }
+                if kind == "agy" {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: "AGY 不支持已验证的无历史续期，已停用保活".into(),
                     });
                 }
                 if kind.starts_with("claude") {
@@ -471,25 +467,6 @@ impl ProviderRegistry {
                     usage = Some(u);
                     cost = c;
                     output_limit = cap;
-                } else if kind == "agy" {
-                    let b = agy_baseline.ok_or_else(|| ProviderError::Protocol {
-                        message: "AGY no exact baseline".into(),
-                    })?;
-                    let (u, h) = agy
-                        .ok_or_else(|| ProviderError::Protocol {
-                            message: "AGY unavailable".into(),
-                        })?
-                        .cache_keepalive(
-                            req.session_id.as_str().into(),
-                            b.model,
-                            b.cwd,
-                            b.system,
-                            b.mcp,
-                            cancel.clone(),
-                        )
-                        .await?;
-                    usage = u;
-                    agy_hit = h;
                 } else {
                     let (provider, mut wire) = native.ok_or_else(|| ProviderError::Protocol {
                         message: "No exact native request baseline".into(),
@@ -499,7 +476,12 @@ impl ProviderRegistry {
                             message: "Backend changed: awaiting real request".into(),
                         });
                     }
-                    limit_output(&mut wire.payload);
+                    if kind == "chatgpt" {
+                        wire.payload["max_output_tokens"] = json!(1);
+                        wire.payload["store"] = json!(false);
+                    } else {
+                        limit_output(&mut wire.payload);
+                    }
                     output_limit = wire
                         .payload
                         .get("max_output_tokens")
@@ -525,12 +507,8 @@ impl ProviderRegistry {
                     })
                 }
             };
-            let hit = if kind == "agy" {
-                agy_hit
-            } else {
-                Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0))
-            };
-            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
+            let hit = Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0));
+            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
             crate::runtime_bridge::append_observed_event(
                 &dispatcher,
                 parent.as_deref().unwrap_or(req.session_id.as_str()),

@@ -12,7 +12,8 @@ fn cfg()->SessionActorConfig {let mut f=HarnessFeatures::ultra_saver();f.anti_sl
 #[tokio::test]
 async fn native_escalation_waits_for_next_turn_and_failed_borrow_falls_back_once(){
  let b=Arc::new(Backend{fake:FakeBackend::default(),results:Mutex::new(vec![])});
- for n in 0..2 {b.results.lock().unwrap().push((CallId::new(n.to_string()),"bash".into(),ToolExecResult{is_error:true,slump_signal:Some(harness_runtime::SlumpSignal::BashNonZeroExit{exit_code:3}),..ToolExecResult::ok_readonly("exit 3")}));}
+ for n in 0..2 {b.results.lock().unwrap().push((CallId::new(n.to_string()),"bash".into(),ToolExecResult{images: Vec::new(),
+is_error:true,slump_signal:Some(harness_runtime::SlumpSignal::BashNonZeroExit{exit_code:3}),..ToolExecResult::ok_readonly("exit 3")}));}
  b.fake.push_scripts([FakeStepScript::text("two failures"),FakeStepScript::error(ProviderError::Protocol{message:"simulated med failure reasoning_extraction".into()}),FakeStepScript::text("low fallback succeeded"),FakeStepScript::text("normal low")]);
  let actor=SessionActorHandle::spawn(cfg(),b.clone(),Arc::new(FakeToolRunner::new())).unwrap();
  let first=actor.submit_turn(harness_runtime::TurnRequest::new("fail twice")).await.unwrap();assert_eq!(first.effective_target.tier,Tier::Low);assert_eq!(b.fake.recorded_requests().len(),1);

@@ -37,6 +37,7 @@ export function autoThinkingReason(p:ProviderStatus|undefined,model:string):stri
  return thinkingChoices(p,model).length>1?null:"当前模型不支持可调思考强度";
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string): ThinkingLevel[] {
+  if (p?.kind === "chatgpt") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(level => p.thinking_capabilities?.[model]?.effort_levels?.includes(level));
   if (p?.kind === "agy") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(t => p.models.includes(family(model) + "-" + t));
   if (/deepseek/i.test(model)) return ["off", "high"];
   if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus/.test(model) ? ["off","low","medium","high","xhigh"] : ["off","low","medium","high"];

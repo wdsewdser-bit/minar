@@ -1,4 +1,4 @@
-import type {QuotaBucketStatus} from "./types.ts";
+import type {QuotaBucketStatus, QuotaWindow} from "./types.ts";
 export function formatCountdown(ms: number | null): string {
   if (ms === null) return "暂不可用：尚无缓存活动";
   if (ms <= 0) return "缓存已过期";
@@ -6,6 +6,14 @@ export function formatCountdown(ms: number | null): string {
   const min = Math.floor(totalSec / 60);
   const sec = totalSec % 60;
   return `${String(min).padStart(2, "0")}:${String(sec).padStart(2, "0")}`;
+}
+
+export function quotaWindowLabel(window: QuotaWindow): string {
+  const minutes = window.window_minutes;
+  if (typeof minutes !== "number" || !Number.isFinite(minutes) || minutes <= 0) return window.id;
+  if (minutes % 1440 === 0) return `${minutes / 1440} 天`;
+  if (minutes % 60 === 0) return `${minutes / 60} 小时`;
+  return `${minutes} 分钟`;
 }
 
 export function formatQuotaPool(qb: QuotaBucketStatus): string {

@@ -1,0 +1,96 @@
+//! Built-in direct subscription provider. All credential actions require manage scope.
+use crate::{
+    auth::Device,
+    runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService},
+    Error, Result,
+};
+use harness_providers::chatgpt::native;
+use serde_json::{json, Value};
+use std::sync::Arc;
+impl ProviderRegistry {
+    pub async fn check_chatgpt(&self) -> Value {
+        let status = self.chatgpt.status().await;
+        let logged_in = status.as_ref().is_ok_and(|s| s["logged_in"] == true);
+        let discovery = if logged_in {
+            self.chatgpt.discover().await
+        } else {
+            Err(harness_providers::chatgpt::AuthError::LoginRequired)
+        };
+        if logged_in {
+            self.chatgpt.request_usage();
+        }
+        let models = self.chatgpt.models();
+        let available = logged_in && discovery.is_ok();
+        let reason = if available {
+            "ChatGPT 已登录，模型已从订阅端点获取".into()
+        } else {
+            discovery
+                .err()
+                .map(|e| e.to_string())
+                .or_else(|| status.as_ref().err().map(|e| e.to_string()))
+                .unwrap_or_else(|| "ChatGPT login required".into())
+        };
+        let resolver = self.store().map(|s| {
+            Arc::new(crate::image_resolver::StoreImageResolver(s))
+                as Arc<dyn harness_providers::ImageResolver>
+        });
+        self.register(ProviderEntry {
+            id: "chatgpt".into(),
+            kind: "chatgpt".into(),
+            base_url: native::BASE_URL.into(),
+            models: models.clone(),
+            has_key: logged_in,
+            provider: Some(self.chatgpt.provider(resolver)),
+        });
+        let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","checked_at_ms":crate::auth::now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
+        self.catalog.set_chatgpt_state(state.clone());
+        state
+    }
+}
+impl RuntimeService {
+    pub async fn chatgpt_command(
+        &self,
+        device: &Device,
+        method: &str,
+        params: Value,
+    ) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let session = &self.registry.chatgpt;
+        let result = match method {
+            "chatgpt.status" => session.status().await,
+            "chatgpt.login" => match params["method"].as_str().unwrap_or("browser") {
+                "browser" => session.browser_begin().await,
+                "device" => session.device_begin().await,
+                _ => return Err(Error::invalid()),
+            },
+            "chatgpt.import" => session
+                .import_codex()
+                .await
+                .map(|_| json!({"imported":true})),
+            "chatgpt.logout" => session.logout().await.map(|_| json!({"logged_in":false})),
+            _ => return Err(Error::invalid()),
+        }
+        .map_err(|e| match e {
+            harness_providers::chatgpt::AuthError::KeyringUnavailable => {
+                Error::rpc(-32007, "CHATGPT_KEYRING_UNAVAILABLE")
+            }
+            harness_providers::chatgpt::AuthError::InvalidConfig => {
+                Error::rpc(-32602, "CHATGPT_CALLBACK_PORT_BUSY_USE_DEVICE_LOGIN")
+            }
+            harness_providers::chatgpt::AuthError::InvalidTokens => {
+                Error::rpc(-32007, "CHATGPT_INVALID_CREDENTIALS")
+            }
+            _ => Error::rpc(-32007, "CHATGPT_LOGIN_FAILED"),
+        })?;
+        if method == "chatgpt.import"
+            || method == "chatgpt.logout"
+            || method == "chatgpt.status"
+                && result["logged_in"] == true
+                && self.registry.chatgpt.models().is_empty()
+        {
+            self.registry.check_chatgpt().await;
+            self.refresh_catalog_sessions().await?;
+        }
+        Ok(result)
+    }
+}

@@ -94,9 +94,9 @@ pub(super) fn call_sync(
         async_cancel.cancelled().await;
         sync.cancel();
     });
-    let result = host.browser.call(args, Some(host.store.clone()), Some(c));
+    let result = host.browser.call_with_images(args, Some(host.store.clone()), Some(c));
     watcher.abort();
-    result
+    result.map(|result|{host.images.extend(result.images);result.value})
 }
 
 pub(super) async fn execute(
@@ -125,12 +125,13 @@ pub(super) async fn execute(
     let c = CancelToken::new();
     let worker_cancel = c.clone();
     let mut task =
-        tokio::task::spawn_blocking(move || browser.call(args, Some(store), Some(worker_cancel)));
+        tokio::task::spawn_blocking(move || browser.call_with_images(args, Some(store), Some(worker_cancel)));
     let result = tokio::select! {r=&mut task=>r,_=cancel.cancelled()=>{c.cancel();task.await}};
     let result = match result {
         Ok(Ok(v)) => {
-            let mut out = ToolExecResult::ok_readonly(v.to_string());
-            out.is_error = !v["error"].is_null();
+            let mut out = ToolExecResult::ok_readonly(v.value.to_string());
+            out.images=v.images;
+            out.is_error = !v.value["error"].is_null();
             out
         }
         Ok(Err(e)) => failure(e.to_string()),
@@ -270,6 +271,7 @@ mod tests {
         let _shutdown = Shutdown(service.clone());
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
+            images: Vec::new(),
             session_id: sid,
             call_id: "browser-host".into(),
             policy: runner.policy_id.clone(),

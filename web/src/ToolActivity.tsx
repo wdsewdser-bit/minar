@@ -1,4 +1,5 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
+import {ToolImages} from "./ToolImages.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import type {DurableEvent} from "./types.ts";
 
@@ -113,6 +114,7 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
           <pre>{String(conclusion??"等待子代理结论")}</pre>
         </div>
       </Show>
+      <ToolImages images={tool.images}/>
       <Show when={tool.output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
       </div>
     </details>

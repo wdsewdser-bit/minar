@@ -3,6 +3,8 @@
 
 pub mod backend;
 pub mod browser;
+pub mod tool_images;
+pub use tool_images::ToolImage;
 pub mod errors;
 pub mod events;
 pub mod early_stop;

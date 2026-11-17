@@ -205,12 +205,26 @@ pub enum RpcMethod {
     DaemonControl,
     #[serde(rename = "model.list")]
     ModelList,
+    #[serde(rename = "model.set_enabled")]
+    ModelSetEnabled,
+    #[serde(rename = "provider.delete")]
+    ProviderDelete,
+    #[serde(rename = "decision.key.delete")]
+    DecisionKeyDelete,
     #[serde(rename = "provider.save")]
     ProviderSave,
     #[serde(rename = "provider.check")]
     ProviderCheck,
     #[serde(rename = "provider.list")]
     ProviderList,
+    #[serde(rename = "chatgpt.status")]
+    ChatGptStatus,
+    #[serde(rename = "chatgpt.login")]
+    ChatGptLogin,
+    #[serde(rename = "chatgpt.import")]
+    ChatGptImport,
+    #[serde(rename = "chatgpt.logout")]
+    ChatGptLogout,
     #[serde(rename = "decision.get")]
     DecisionGet,
     #[serde(rename = "decision.set")]
@@ -218,6 +232,10 @@ pub enum RpcMethod {
     /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.
     #[serde(rename = "decision.warm")]
     DecisionWarm,
+    #[serde(rename = "cache.keepalive.get")]
+    CacheKeepaliveGet,
+    #[serde(rename = "cache.keepalive.set")]
+    CacheKeepaliveSet,
     #[serde(rename = "auth.login.start")]
     AuthLoginStart,
     #[serde(rename = "auth.login.submit")]
@@ -286,12 +304,21 @@ impl RpcMethod {
         Self::DaemonList,
         Self::DaemonControl,
         Self::ModelList,
+        Self::ModelSetEnabled,
+        Self::ProviderDelete,
+        Self::DecisionKeyDelete,
         Self::ProviderSave,
         Self::ProviderCheck,
         Self::ProviderList,
+        Self::ChatGptStatus,
+        Self::ChatGptLogin,
+        Self::ChatGptImport,
+        Self::ChatGptLogout,
         Self::DecisionGet,
         Self::DecisionSet,
         Self::DecisionWarm,
+        Self::CacheKeepaliveGet,
+        Self::CacheKeepaliveSet,
         Self::AuthLoginStart,
         Self::AuthLoginSubmit,
         Self::AuthLoginCancel,
@@ -341,12 +368,21 @@ impl RpcMethod {
             Self::DaemonList => "daemon.list",
             Self::DaemonControl => "daemon.control",
             Self::ModelList => "model.list",
+            Self::ModelSetEnabled => "model.set_enabled",
+            Self::ProviderDelete => "provider.delete",
+            Self::DecisionKeyDelete => "decision.key.delete",
             Self::ProviderSave => "provider.save",
             Self::ProviderCheck => "provider.check",
             Self::ProviderList => "provider.list",
+            Self::ChatGptStatus => "chatgpt.status",
+            Self::ChatGptLogin => "chatgpt.login",
+            Self::ChatGptImport => "chatgpt.import",
+            Self::ChatGptLogout => "chatgpt.logout",
             Self::DecisionGet => "decision.get",
             Self::DecisionSet => "decision.set",
             Self::DecisionWarm => "decision.warm",
+            Self::CacheKeepaliveGet => "cache.keepalive.get",
+            Self::CacheKeepaliveSet => "cache.keepalive.set",
             Self::AuthLoginStart => "auth.login.start",
             Self::AuthLoginSubmit => "auth.login.submit",
             Self::AuthLoginCancel => "auth.login.cancel",

@@ -23,7 +23,7 @@ impl Default for Settings {
     fn default() -> Self {
         Self {
             enabled: true,
-            max_idle_keepalives: 3,
+            max_idle_keepalives: 1,
             min_prefix_tokens: 1024,
             max_consecutive_failures: 3,
             max_rate_limit_percent: 90,
@@ -111,6 +111,7 @@ impl Settings {
             max_failures: self.max_consecutive_failures,
             quota_limit: self.max_rate_limit_percent,
             blocked_reason: None,
+            cache_metrics_note: None,
         }
     }
 }
@@ -131,6 +132,7 @@ pub struct Policy {
     pub max_failures: u32,
     pub quota_limit: u8,
     pub blocked_reason: Option<String>,
+    pub cache_metrics_note: Option<String>,
 }
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
@@ -174,11 +176,11 @@ impl Keeper {
         self.require_hit = false;
     }
     pub fn reason(&self, p: &Policy, running: bool, quota: Option<f64>) -> Option<String> {
-        if !p.enabled {
-            return Some("disabled".into());
-        }
         if let Some(r) = &p.blocked_reason {
             return Some(r.clone());
+        }
+        if !p.enabled {
+            return Some("disabled".into());
         }
         if let Some(r) = &self.paused {
             return Some(r.clone());
@@ -243,7 +245,9 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn failed_probe_does_not_extend_expiry() {
-        let p = Settings::default().resolve("a", "m", "anthropic", None);
+        let mut settings = Settings::default();
+        settings.max_idle_keepalives = 3;
+        let p = settings.resolve("a", "m", "anthropic", None);
         let mut k = Keeper::default();
         let start = Instant::now();
         k.baseline(start, 8000, 0);
@@ -297,7 +301,9 @@ mod tests {
     }
     #[tokio::test(start_paused = true)]
     async fn mock_timeline() {
-        let p = Settings::default().resolve("a", "m", "anthropic", None);
+        let mut settings = Settings::default();
+        settings.max_idle_keepalives = 3;
+        let p = settings.resolve("a", "m", "anthropic", None);
         let mut k = Keeper::default();
         k.baseline(Instant::now(), 0, 2000);
         let mut calls = 0;
@@ -356,6 +362,7 @@ mod tests {
     #[tokio::test(start_paused = true)]
     async fn hour_failures_and_small_prefix() {
         let mut s = Settings::default();
+        s.max_idle_keepalives = 3;
         s.providers.insert("a".into(), 3600);
         let p = s.resolve("a", "m", "claude", None);
         let mut k = Keeper::default();

@@ -1,6 +1,9 @@
 //! harness-runtime 契约测试（W05）。
 //! Contract test suite for harness-runtime (W05).
 
+#[path="cases/tool_images.rs"]
+mod tool_image_cases;
+
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -591,6 +594,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     // 连续两次失败：第 1 次 STALE_REVISION，第 2 次 ANCHOR_MISMATCH（或 h.bash 非零退出）
     tools.push_results([
         ToolExecResult {
+            images: Vec::new(),
             output: "stale rev a1b2c3d4".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -602,6 +606,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "exit code 1: cargo test failed".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -913,6 +918,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
     // Turn 2: 再次从 Low 起步 -> 2 次连续失败 -> 再次触发提档 Med -> Idle 归还 Low。
     tools.push_results([
         ToolExecResult {
+            images: Vec::new(),
             output: "stale 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -924,6 +930,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "anchor 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -935,6 +942,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "bash fail 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -946,6 +954,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "bash fail 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
@@ -992,6 +1001,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     let tools_a = Arc::new(FakeToolRunner::new());
     tools_a.push_results([
         ToolExecResult {
+            images: Vec::new(),
             output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
@@ -1004,6 +1014,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
         },
         ToolExecResult::ok_readonly("file contents"),
         ToolExecResult {
+            images: Vec::new(),
             output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
@@ -1043,6 +1054,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     let tools_b = Arc::new(FakeToolRunner::new());
     tools_b.push_results([
         ToolExecResult {
+            images: Vec::new(),
             output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
@@ -1054,6 +1066,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "edit applied".into(),
             is_error: false,
             applied_file_changes: 1,
@@ -1065,6 +1078,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             harness_notes: Vec::new(),
         },
         ToolExecResult {
+            images: Vec::new(),
             output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
@@ -2352,6 +2366,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 Box::pin(async move {
                     if idx < 2 {
                         ToolExecResult {
+                            images: Vec::new(),
                             output: "bash fail".into(),
                             is_error: true,
                             applied_file_changes: 0,
@@ -2440,6 +2455,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                 Box::pin(async move {
                     if idx < 2 {
                         ToolExecResult {
+                            images: Vec::new(),
                             output: "bash fail".into(),
                             is_error: true,
                             applied_file_changes: 0,
@@ -2730,6 +2746,7 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
     ]);
 
     let fail_sig = || ToolExecResult {
+        images: Vec::new(),
         output: "run_code bash failed".into(),
         is_error: true,
         applied_file_changes: 0,
@@ -3018,6 +3035,7 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     ]);
     let tools_shadow = Arc::new(FakeToolRunner::new());
     let fail = || ToolExecResult {
+        images: Vec::new(),
         output: "fail".into(),
         is_error: true,
         applied_file_changes: 0,

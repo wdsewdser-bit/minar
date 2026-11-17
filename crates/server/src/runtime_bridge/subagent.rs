@@ -263,6 +263,7 @@ impl SessionToolRunner {
             let mut result = runner
                 .execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone())
                 .await;
+            crate::runtime_bridge::tool_images::retain(&runner,&call_id,&name,&mut result);
             if name == "subagent" {
                 return result;
             }
@@ -506,7 +507,8 @@ impl SessionToolRunner {
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
                 return (ToolExecResult {
-                    output,
+                    images: Vec::new(),
+output,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -523,7 +525,8 @@ impl SessionToolRunner {
             Err(reason) => {
                 let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
                 return (ToolExecResult {
-                    output,
+                    images: Vec::new(),
+output,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -840,6 +843,7 @@ impl SessionToolRunner {
             finished_at,
         );
         (ToolExecResult {
+            images: Vec::new(),
             output: bounded(&output, 24000),
             is_error,
             applied_file_changes: total_changes,
@@ -960,7 +964,7 @@ impl SessionToolRunner {
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
             };
-            registry.cache_keepalive.agy.lock().expect("cache agy").insert(child_id.clone(),crate::cache_keepalive::AgyBaseline{model:agy_model.to_owned(),cwd:self.workspace_root.to_string_lossy().into_owned(),system:system.clone(),mcp:Some(mcp_env.clone())});
+
             let mut stream = agy
                 .run_turn(
                     &child_id,
@@ -1119,7 +1123,8 @@ impl SessionToolRunner {
                             ));
                     let result = if !allowed {
                         ToolExecResult {
-                            is_error: true,
+                            images: Vec::new(),
+is_error: true,
                             ..ToolExecResult::ok_readonly("subagent tool not allowed")
                         }
                     } else {
@@ -1138,6 +1143,7 @@ impl SessionToolRunner {
                         call_id: id,
                         content: result.output,
                         is_error: result.is_error,
+                        images: Vec::new(),
                         artifact_ref: None,
                     });
                 }

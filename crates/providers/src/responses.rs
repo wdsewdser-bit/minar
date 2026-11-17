@@ -354,7 +354,7 @@ fn convert_responses_messages(
                                 "text": harness_types::format_harness_note(source, text),
                             }));
                         }
-                        Block::ToolResult { call_id, content: out, .. } => {
+                        Block::ToolResult { call_id, content: out, images, .. } => {
                             if !content.is_empty() {
                                 items.push(json!({
                                     "type": "message",
@@ -365,7 +365,7 @@ fn convert_responses_messages(
                             items.push(json!({
                                 "type": "function_call_output",
                                 "call_id": call_id.as_str(),
-                                "output": out,
+                                "output": crate::tool_images::responses(out,images,image_resolver)?,
                             }));
                         }
                         Block::Reasoning { .. } | Block::ToolUse { .. } => {}
@@ -381,11 +381,11 @@ fn convert_responses_messages(
             }
             Role::Tool => {
                 for block in &msg.blocks {
-                    if let Block::ToolResult { call_id, content, .. } = block {
+                    if let Block::ToolResult { call_id, content, images, .. } = block {
                         items.push(json!({
                             "type": "function_call_output",
                             "call_id": call_id.as_str(),
-                            "output": content,
+                            "output": crate::tool_images::responses(content,images,image_resolver)?,
                         }));
                     }
                 }

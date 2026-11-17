@@ -8,6 +8,7 @@ pub mod agy_usage;
 pub mod claude_bridge;
 pub mod catalog;
 pub mod decision;
+mod tool_images;
 pub mod anthropic;
 pub mod capabilities;
 pub mod auto_effort;

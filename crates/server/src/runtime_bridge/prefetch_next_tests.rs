@@ -126,6 +126,7 @@ async fn same_price_multi_hop_no_code_and_missing_api_never_spend_child_tokens()
         assert!(matches!(r, PrefetchDecision::Pass));
         assert!(f.events(&sid, "subagent.started").is_empty());
         if !pass && !missing {
+            let progress=f.events(&sid,"prefetch.progress");assert_eq!(progress.last().unwrap()["state"],"skipped");assert_eq!(progress.last().unwrap()["input_id"],"next");
             assert_eq!(
                 f.events(&sid, "prefetch.cost_estimate")[0]["estimate"]["reason"],
                 "main_not_dearer"

@@ -440,7 +440,7 @@ export function App() {
     return Math.max(0, base - (nowMs() - obs));
   });
 
-  const quotaOrder = ["agy:gemini", "agy:argon", "claude:weekly"];
+  const quotaOrder = ["agy:gemini", "agy:argon", "claude:weekly", "gpt:subscription"];
 
   /** 消费一次性凭据；片段入口已在调用前清除秘密。/ Consume one-shot credentials; fragment ingress clears secrets before calling. */
   const pairWith = async (raw: string, local = false): Promise<boolean> => {
@@ -1125,6 +1125,7 @@ export function App() {
                 section={settingsSection()}
                 onSection={setSettingsSection}
                 providers={providers()}
+                chatgptAction={async (method, params = {}) => { const value = await client.call<Record<string, unknown>>(method, params); if (method !== "chatgpt.login") await refreshProviders(); return value; }}
                 onRecheck={async (id) => { await client.call("provider.check", { provider_id: id }); await refreshProviders(); }}
                 onSaveProvider={async (provider) => {
                   await client.call("provider.save", { provider });

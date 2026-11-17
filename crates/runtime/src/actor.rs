@@ -6,6 +6,9 @@
 //! - 回合结束时（无论成功、失败或取消）100% 调用 `TierRouter::on_turn_finished` 归还临时借调档位，
 //!   并在 `Succeeded` 路径按 `evaluate_idle_squash_policy` 保护只读探查热缓存。
 
+#[path="tool_image_history.rs"]
+mod tool_image_history;
+
 use std::collections::{BTreeSet, VecDeque};
 use std::future::{poll_fn, Future};
 use std::path::PathBuf;
@@ -141,6 +144,8 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 /// 工具执行输出摘要 / Outcome of executing a single host tool call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolExecResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub images: Vec<harness_types::ToolImage>,
     pub output: String,
     pub is_error: bool,
     pub applied_file_changes: usize,
@@ -163,6 +168,7 @@ impl ToolExecResult {
     /// 构造成功的只读工具结果 / Construct a successful read-only tool result.
     pub fn ok_readonly(output: impl Into<String>) -> Self {
         Self {
+            images: Vec::new(),
             output: output.into(),
             is_error: false,
             applied_file_changes: 0,
@@ -1366,7 +1372,7 @@ where
         let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
         let reason=self.cache_keeper.reason(&p,running,self.backend.cache_keepalive_quota(req));
         let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((crate::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64)).max(0));
-        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-(t.elapsed().as_millis() as i64)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-(t.elapsed().as_millis() as i64)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
     async fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
@@ -2218,7 +2224,8 @@ where
                         let msg = err.to_string();
                         let completed = self.backend.take_completed_tools(&self.session_id);
                         let safe_to_retry = completed.is_empty() && turn.tool_outputs.is_empty() && turn.applied_file_changes == 0 && turn.steps_executed == 1;
-                        for (_,name,mut result) in completed {
+                        for (call,name,mut result) in completed {
+                            self.archive_tool_images(&mut turn,call,&name,&result);
                             turn.applied_file_changes += result.applied_file_changes;
                             if let Some(status) = result.preflight_status { turn.preflight_status = Some(status); }
                             self.observe_tool_slump(&mut turn,&name,&mut result);
@@ -2319,6 +2326,7 @@ where
                             call_id: tc.call_id,
                             content: out_text,
                             is_error: is_err,
+                            images: Vec::new(),
                             artifact_ref: None,
                         });
                         continue;
@@ -2350,6 +2358,7 @@ where
                         call_id: tc.call_id,
                         content: res.output,
                         is_error: res.is_error,
+                        images: res.images,
                         artifact_ref: None,
                     });
                 }
@@ -2446,7 +2455,8 @@ where
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
-        for (_, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+        for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
+            self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
             if let Some(status) = res.preflight_status { turn.preflight_status = Some(status); }

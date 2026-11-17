@@ -44,7 +44,8 @@ pub fn native_images(
     }
     for m in &messages[first..=last] {
         for b in &m.blocks {
-            if let Block::Image { blob, .. } = b {
+            let refs:Vec<&BlobRef>=match b{Block::Image{blob,..}=>vec![blob],Block::ToolResult{images,..} if restore_history=>images.iter().map(|i|&i.blob).collect(),_=>vec![]};
+            for blob in refs {
                 let store = store.ok_or_else(|| ProviderError::Protocol {
                     message: "image store unavailable".into(),
                 })?;

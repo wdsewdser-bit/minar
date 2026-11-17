@@ -59,8 +59,10 @@ export function relativeTime(atMs: number | undefined, nowMs: number): string {
 export function worstQuotaPercent(buckets: Array<{ windows: Array<{ used_percent?: number }> } | undefined>): number | null {
   let worst: number | null = null;
   for (const bucket of buckets) {
-    const used = bucket?.windows[0]?.used_percent;
-    if (typeof used === "number" && Number.isFinite(used)) worst = worst === null ? used : Math.max(worst, used);
+    for (const window of bucket?.windows ?? []) {
+      const used = window.used_percent;
+      if (typeof used === "number" && Number.isFinite(used)) worst = worst === null ? used : Math.max(worst, used);
+    }
   }
   return worst;
 }

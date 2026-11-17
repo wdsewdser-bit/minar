@@ -1,7 +1,7 @@
 use super::w11_review_tests::Fixture;
 use super::*;
 use harness_runtime::cache_keepalive::Settings;
-use harness_types::TokenUsage;
+use harness_types::{TokenUsage, WireRequest};
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_settings_persist_and_reject_unknown_fields() {
     let f = Fixture::new();
@@ -96,13 +96,13 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         .unwrap();
 }
 #[tokio::test(start_paused = true)]
-async fn child_custom_agy_id_estimates_prefix_and_pauses_when_ttl_changes() {
+async fn child_custom_provider_pauses_when_ttl_changes() {
     let f = Fixture::new();
     let parent = f.create();
     let registry = &f.service.registry;
     registry.register(ProviderEntry {
         id: "account-agy".into(),
-        kind: "agy".into(),
+        kind: "responses".into(),
         base_url: "cli://mock".into(),
         models: vec!["4h".into()],
         has_key: true,
@@ -132,7 +132,7 @@ async fn child_custom_agy_id_estimates_prefix_and_pauses_when_ttl_changes() {
     registry.child_cache_usage(
         child,
         &TokenUsage {
-            input_tokens: 8000,
+            cache_read_tokens: 8000,
             ..Default::default()
         },
     );
@@ -156,9 +156,138 @@ async fn child_custom_agy_id_estimates_prefix_and_pauses_when_ttl_changes() {
     );
     registry.stop_child_keepers();
 }
+fn probe_request(sid: &str, provider: &str) -> PreparedRequest {
+    PreparedRequest {
+        session_id: SessionId::new(sid),
+        run_id: RunId::new("keeper-r"),
+        step_id: harness_types::StepId::new("keeper-s"),
+        provider_id: ProviderId::new(provider),
+        model_id: "gpt-test".into(),
+        tier: Tier::Low,
+        thinking: ThinkingLevel::High,
+        quota_bucket_id: harness_types::QuotaBucketId::new("chatgpt:subscription"),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!({}),
+        max_output_tokens: 100,
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_is_disabled_and_never_launches_probe_even_when_configured() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.registry.register(ProviderEntry {
+        id: "my-agy".into(),
+        kind: "agy".into(),
+        base_url: "cli://mock".into(),
+        models: vec![],
+        has_key: true,
+        provider: None,
+    });
+    f.service
+        .registry
+        .cache_keepalive_set(
+            &f.admin,
+            json!({"config":{"enabled":true,"providers":{"my-agy":300}}}),
+        )
+        .unwrap();
+    let req = probe_request(&sid, "my-agy");
+    let p = f.service.registry.keeper_policy(&req);
+    assert!(!p.enabled);
+    assert!(p.blocked_reason.as_deref().unwrap().contains("AGY"));
+    let result = f
+        .service
+        .registry
+        .keeper_probe(req, CancellationToken::new())
+        .await;
+    assert!(result.unwrap_err().to_string().contains("已停用保活"));
+}
+struct KeeperRecorder(Mutex<Vec<WireRequest>>);
+impl RequestProvider for KeeperRecorder {
+    fn capabilities(&self) -> RequestCapabilities {
+        RequestCapabilities::native_api(3600)
+    }
+    fn prepare(&self, _: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+        unreachable!()
+    }
+    fn start(
+        &self,
+        w: WireRequest,
+        _: CancellationToken,
+    ) -> harness_providers::BoxFuture<
+        std::result::Result<harness_providers::ModelStream, ProviderError>,
+    > {
+        self.0.lock().unwrap().push(w);
+        Box::pin(async {
+            Ok(Box::pin(futures_util::stream::iter(vec![
+                Ok(ModelEvent::TextDelta {
+                    text: "discard me".into(),
+                }),
+                Ok(ModelEvent::Usage {
+                    usage: TokenUsage {
+                        cache_read_tokens: 8000,
+                        output_tokens: 1,
+                        ..Default::default()
+                    },
+                }),
+            ])) as harness_providers::ModelStream)
+        })
+    }
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn builtin_chatgpt_replays_complete_prefix_one_token_without_history() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let recorder = Arc::new(KeeperRecorder(Mutex::new(vec![])));
+    f.service.registry.register(ProviderEntry {
+        id: "chatgpt".into(),
+        kind: "chatgpt".into(),
+        base_url: "https://chatgpt.com/backend-api/codex/responses".into(),
+        models: vec![],
+        has_key: true,
+        provider: Some(recorder.clone()),
+    });
+    let req = probe_request(&sid, "chatgpt");
+    let p = f.service.registry.keeper_policy(&req);
+    assert_eq!(p.ttl_secs, 3600);
+    assert_eq!(p.max_idle, 1);
+    assert!(p.cache_metrics_note.unwrap().contains("cache_write"));
+    let payload = json!({"model":"gpt-test","instructions":"stable system","input":[{"role":"user","content":"first turn"},{"role":"assistant","content":"first answer"},{"role":"user","content":"latest question"}],"tools":[{"type":"function","name":"read","parameters":{"type":"object"}}],"reasoning":{"effort":"high"},"store":false,"prompt_cache_key":"stable-routing"});
+    let wire = WireRequest {
+        request_key: "stable-request-key".into(),
+        provider_id: ProviderId::new("chatgpt"),
+        model_id: "gpt-test".into(),
+        wire_hash: "identity".into(),
+        payload: payload.clone(),
+    };
+    f.service
+        .registry
+        .cache_keepalive
+        .native
+        .lock()
+        .unwrap()
+        .insert(sid.clone(), (recorder.clone(), wire));
+    let before = f.events(&sid, "message.created").len();
+    let probe = f
+        .service
+        .registry
+        .keeper_probe(req, CancellationToken::new())
+        .await
+        .unwrap();
+    assert_eq!(probe.hit, Some(true));
+    let sent = recorder.0.lock().unwrap()[0].payload.clone();
+    assert_eq!(sent["max_output_tokens"], 1);
+    let mut expected = payload;
+    expected["max_output_tokens"] = json!(1);
+    assert_eq!(sent, expected);
+    assert_eq!(f.events(&sid, "message.created").len(), before);
+    assert_eq!(f.events(&sid, "cache.keepalive").len(), 1);
+}
 #[test]
 fn override_defaults_fixed_count() {
     let mut s = Settings::default();
+    assert_eq!(s.max_idle_keepalives, 1);
+    assert_eq!(s.subagent_max_idle_keepalives, 1);
     s.providers.insert("test".into(), 300);
     s.models
         .entry("test".into())

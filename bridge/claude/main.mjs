@@ -149,6 +149,9 @@ export function createBridgeServer({
           break;
         }
 
+        case 'usage':
+          await sendResponse(id, await session.queryUsage());
+          break;
         case 'status':
         case 'capabilities':
           await sendResponse(id, session.getStatus());

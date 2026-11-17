@@ -301,7 +301,8 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
                                         "turn.send","turn.interrupt","prefetch.skip","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm","cache.keepalive.get","cache.keepalive.set",
+                                        "chatgpt.status","chatgpt.login","chatgpt.import","chatgpt.logout","provider.list","provider.save","provider.check","provider.delete","model.list","model.set_enabled","decision.key.delete","usage.get","decision.get","decision.set","decision.warm","cache.keepalive.get","cache.keepalive.set",
+
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -341,7 +342,8 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
     // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
     let scope = match known.as_str() {
-        "cache.keepalive.set" | "decision.set" | "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+        "cache.keepalive.set" | "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" | "decision.set" | "decision.key.delete" | "provider.save" | "provider.check" | "provider.delete" | "model.set_enabled" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+
         | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
             DeviceScope::Manage
         }
@@ -401,7 +403,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
                 .auth
                 .store
                 .list_events(session, after, limit as u32)?;
-            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"data":e.payload_json})).collect();
+            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
             let through = server
                 .auth
                 .store
@@ -491,12 +493,20 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
             Some(rt) => rt.features_set(device, params).await,
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
+        "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" => match &server.runtime {
+            Some(rt) => rt.chatgpt_command(device,method,params).await,
+            None => Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED")),
+        },
         "usage.get" => match &server.runtime {
-            Some(rt) => rt.usage_get(params),
+            Some(rt) => {if let Some(bridge)=rt.registry.claude_bridge(){bridge.refresh_usage().await;} rt.usage_get(params)},
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "cache.keepalive.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.cache_keepalive_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "cache.keepalive.set" => match &server.runtime {Some(rt)=>rt.registry.cache_keepalive_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        "model.set_enabled" => match &server.runtime {Some(rt)=>rt.model_set_enabled(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        "provider.delete" => match &server.runtime {Some(rt)=>rt.provider_delete(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        "decision.key.delete" => match &server.runtime {Some(rt)=>rt.registry.decision_key_delete(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+
         "decision.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.decision_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "decision.set" => match &server.runtime {Some(rt)=>rt.registry.decision_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         // 前端聚焦输入框时触发：只做节流后的异步预热，立即返回 / Focus-triggered, throttled, async warm-up.

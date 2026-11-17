@@ -128,8 +128,8 @@ struct ActiveBatch {
 
 /// 宿主工具统一网关（W04）/ Unified host tool gateway (W04).
 pub struct ToolGateway {
-    workspace_root: PathBuf,
-    store: Store,
+    pub(crate) workspace_root: PathBuf,
+    pub(crate) store: Store,
     features: HarnessFeatures,
     journal: ChangeJournal,
     checker: Arc<dyn PreflightChecker>,
@@ -137,7 +137,7 @@ pub struct ToolGateway {
     active_batch: Option<ActiveBatch>,
     jobs: JobRegistry,
     daemons: DaemonManager,
-    attachment_session: Option<String>,
+    pub(crate) attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
 }
 

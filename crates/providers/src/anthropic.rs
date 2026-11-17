@@ -580,11 +580,11 @@ fn convert_anthropic_messages(
                         "input": input,
                     }));
                 }
-                Block::ToolResult { call_id, content, is_error, .. } => {
+                Block::ToolResult { call_id, content, is_error, images, .. } => {
                     blocks_out.push(json!({
                         "type": "tool_result",
                         "tool_use_id": call_id.as_str(),
-                        "content": content,
+                        "content": crate::tool_images::anthropic(content,images,image_resolver)?,
                         "is_error": is_error,
                     }));
                 }
