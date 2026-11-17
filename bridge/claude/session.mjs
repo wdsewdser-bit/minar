@@ -213,6 +213,9 @@ export function buildSdkOptions(overrides = {}) {
     ...rest,
   };
 
+  // Harness explicitly pins TTL; a parent Code process may force 5m for its own requests.
+  // Keep the real turn and ephemeral fork on the same requested cache tier.
+  if (opts.env.CLAUDE_CODE_PROMPT_CACHE_TTL === '1h') opts.env.FORCE_PROMPT_CACHING_5M = '0';
   if (model !== undefined && model !== null) opts.model = model;
   if (systemPrompt !== undefined && systemPrompt !== null) opts.systemPrompt = systemPrompt;
   if (effort !== undefined && effort !== null) opts.effort = effort;
