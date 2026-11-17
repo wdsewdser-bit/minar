@@ -274,3 +274,104 @@ async fn running_session_cannot_be_deleted_and_delete_leaves_no_orphans() {
         })
         .unwrap();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_create_validates_explicit_workspace_path_and_lists_workspaces() {
+    let f = Fixture::new();
+    let custom_dir = f._dir.path().join("custom-project");
+    std::fs::create_dir_all(&custom_dir).unwrap();
+    let file_path = f._dir.path().join("not-a-dir.txt");
+    std::fs::write(&file_path, b"hello").unwrap();
+
+    // Non-existent path must be rejected.
+    let missing_dir = f._dir.path().join("does-not-exist");
+    let err_missing = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-missing",
+                json!({
+                    "workspace_id": missing_dir.to_string_lossy(),
+                    "workspace_path": missing_dir.to_string_lossy(),
+                    "title": "Bad"
+                }),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(err_missing.code, -32602);
+    assert_eq!(err_missing.message, "WORKSPACE_PATH_INVALID");
+
+    // File path (not directory) must be rejected.
+    let err_file = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-file",
+                json!({
+                    "workspace_id": file_path.to_string_lossy(),
+                    "workspace_path": file_path.to_string_lossy(),
+                }),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(err_file.code, -32602);
+    assert_eq!(err_file.message, "WORKSPACE_PATH_INVALID");
+
+    // Parent traversal must be rejected.
+    let err_parent = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-parent",
+                json!({
+                    "workspace_id": "../escape",
+                    "workspace_path": "../escape",
+                }),
+            ),
+        )
+        .unwrap_err();
+    assert_eq!(err_parent.code, -32602);
+
+    // Valid existing directory succeeds and appears in session.list workspaces.
+    let ok1 = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-ok-1",
+                json!({
+                    "workspace_id": custom_dir.to_string_lossy(),
+                    "workspace_path": custom_dir.to_string_lossy(),
+                    "title": "Custom WS"
+                }),
+            ),
+        )
+        .unwrap();
+    let ws1 = ok1["workspace_id"].as_str().unwrap().to_owned();
+
+    // Reusing the same path with forward slashes reuses the same workspace cleanly without UNIQUE(path_key) error.
+    let slash_variant = custom_dir.to_string_lossy().replace('\\', "/");
+    let ok2 = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-ok-2",
+                json!({
+                    "workspace_id": slash_variant,
+                    "workspace_path": slash_variant,
+                    "title": "Custom WS 2"
+                }),
+            ),
+        )
+        .unwrap();
+    assert_eq!(ok2["workspace_id"].as_str().unwrap(), ws1);
+
+    let list = f.service.session_list(json!({})).unwrap();
+    let workspaces = list["workspaces"].as_array().unwrap();
+    assert!(workspaces.iter().any(|w| w["workspace_id"] == "default"));
+    assert!(workspaces.iter().any(|w| w["workspace_id"] == ws1));
+}

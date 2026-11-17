@@ -2633,6 +2633,38 @@ impl RuntimeService {
         }
     }
 
+    fn display_workspace_path(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        #[cfg(windows)]
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return stripped.to_owned();
+            }
+        }
+        s.into_owned()
+    }
+
+    /// 校验并解析显式工作目录路径（绝不自动创建不存在的目录）。
+    fn validate_explicit_workspace_dir(raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        let raw_path = Path::new(trimmed);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        let canonical = std::fs::canonicalize(raw_path)
+            .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
+        if !canonical.is_dir() {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        Ok(canonical)
+    }
+
     /// 校验并解析工作区路径，确保沙箱根目录合法（拒绝越界、非法或不存在的显式路径）。
     /// Validate and canonicalize workspace path so tool sandbox boundaries are strictly enforced.
     fn resolve_workspace_path(&self, workspace_id: &str) -> Result<PathBuf> {
@@ -2650,19 +2682,12 @@ impl RuntimeService {
             })
         })? {
             let p = PathBuf::from(&existing_path);
-            let canonical = std::fs::canonicalize(&p).map_err(|_| Error::invalid())?;
+            let canonical = std::fs::canonicalize(&p)
+                .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
             if !canonical.is_dir() {
-                return Err(Error::invalid());
+                return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
             }
             return Ok(canonical);
-        }
-
-        let raw_path = Path::new(workspace_id);
-        if raw_path
-            .components()
-            .any(|c| matches!(c, Component::ParentDir))
-        {
-            return Err(Error::invalid());
         }
 
         let looks_like_fs_path = workspace_id.contains('/')
@@ -2671,12 +2696,15 @@ impl RuntimeService {
             || workspace_id.starts_with('.');
 
         if looks_like_fs_path {
-            let canonical = std::fs::canonicalize(raw_path).map_err(|_| Error::invalid())?;
-            if !canonical.is_dir() {
+            Self::validate_explicit_workspace_dir(workspace_id)
+        } else {
+            let raw_path = Path::new(workspace_id);
+            if raw_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
                 return Err(Error::invalid());
             }
-            Ok(canonical)
-        } else {
             // 符号工作区 ID 映射到数据目录下的独立隔离目录，防止暴露进程 cwd
             // Map symbolic workspace slug to an isolated directory under data_dir/workspaces.
             let isolated = self.workspaces_base_dir.join(workspace_id);
@@ -2816,15 +2844,36 @@ impl RuntimeService {
             return Ok(replayed);
         }
 
-        let workspace_id = params
-            .get("workspace_id")
+        let explicit_ws_path = params
+            .get("workspace_path")
             .and_then(Value::as_str)
+            .map(str::trim)
             .filter(|s| !s.is_empty())
-            .ok_or_else(Error::invalid)?
-            .to_owned();
-        let workspace_root = self.resolve_workspace_path(&workspace_id)?;
-        let ws_display = workspace_root.to_string_lossy().into_owned();
-        let ws_key = ws_display.to_lowercase();
+            .map(str::to_owned);
+        let (requested_ws_id, workspace_root) = if let Some(ref wp) = explicit_ws_path {
+            let root = Self::validate_explicit_workspace_dir(wp)?;
+            (Self::display_workspace_path(&root), root)
+        } else {
+            let ws_id = params
+                .get("workspace_id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .ok_or_else(Error::invalid)?
+                .to_owned();
+            let root = self.resolve_workspace_path(&ws_id)?;
+            (ws_id, root)
+        };
+        let ws_display = Self::display_workspace_path(&workspace_root);
+        let ws_key = workspace_root.to_string_lossy().to_lowercase();
+        let ws_key_q = ws_key.clone();
+        let req_id_q = requested_ws_id.clone();
+        let existing_ws_id: Option<String> = self.store.read_with(move |c| {
+            let mut q = c.prepare("SELECT id FROM workspace WHERE path_key = ?1 OR id = ?2 LIMIT 1")?;
+            let mut rows = q.query((&ws_key_q, &req_id_q))?;
+            Ok(if let Some(r) = rows.next()? { Some(r.get(0)?) } else { None })
+        })?;
+        let workspace_id = existing_ws_id.unwrap_or(requested_ws_id);
 
         let title = params
             .get("title")
@@ -2870,6 +2919,7 @@ impl RuntimeService {
         let created_payload = serde_json::to_string(&json!({
             "session_id": session_id,
             "workspace_id": workspace_id,
+            "workspace_path": ws_display,
             "title": title,
             "baseline_tier": baseline_tier_str,
             "active_tier": baseline_tier_str,
@@ -2882,6 +2932,8 @@ impl RuntimeService {
         }))?;
         let acceptance = json!({
             "session_id": session_id,
+            "workspace_id": workspace_id,
+            "workspace_path": ws_display,
             "seq": "1",
             "operation_id": operation_id,
         });
@@ -2956,14 +3008,16 @@ impl RuntimeService {
             .map(str::to_owned);
         let archived = params.get("archived").and_then(Value::as_bool);
 
-        let items = self.store.read_with(move |c| {
+        let default_ws_display = Self::display_workspace_path(&self.workspaces_base_dir.join("default"));
+        let (items, workspaces) = self.store.read_with(move |c| {
             let mut q = c.prepare(
-                "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
+                "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
                         s.created_at_ms, s.updated_at_ms, st.last_seq,
                         COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
                         COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq
                  FROM session s
                  JOIN stream st ON st.id = s.id
+                 LEFT JOIN workspace w ON w.id = s.workspace_id
                  WHERE s.state <> 'deleted'
                    AND (?1 IS NULL OR s.workspace_id = ?1)
                    AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
@@ -2974,30 +3028,68 @@ impl RuntimeService {
             let mut rows = q.query((workspace_id, arch_flag, limit as i64))?;
             let mut out = Vec::new();
             while let Some(r) = rows.next()? {
-                let state: String = r.get(7)?;
-                let seq: i64 = r.get(10)?;
-                let last_active_at_ms: i64 = r.get(11)?;
-                let last_event_gseq: i64 = r.get(12)?;
+                let ws_id: String = r.get(1)?;
+                let ws_path_raw: Option<String> = r.get(2)?;
+                let ws_path = ws_path_raw
+                    .map(|p| Self::display_workspace_path(Path::new(&p)))
+                    .unwrap_or_else(|| ws_id.clone());
+                let state: String = r.get(8)?;
+                let seq: i64 = r.get(11)?;
+                let last_active_at_ms: i64 = r.get(12)?;
+                let last_event_gseq: i64 = r.get(13)?;
                 out.push(json!({
                     "session_id": r.get::<_, String>(0)?,
-                    "workspace_id": r.get::<_, String>(1)?,
-                    "title": r.get::<_, String>(2)?,
-                    "baseline_tier": r.get::<_, String>(3)?,
-                    "active_tier": r.get::<_, String>(4)?,
-                    "backend": r.get::<_, String>(5)?,
-                    "model": r.get::<_, String>(6)?,
+                    "workspace_id": ws_id,
+                    "workspace_path": ws_path,
+                    "title": r.get::<_, String>(3)?,
+                    "baseline_tier": r.get::<_, String>(4)?,
+                    "active_tier": r.get::<_, String>(5)?,
+                    "backend": r.get::<_, String>(6)?,
+                    "model": r.get::<_, String>(7)?,
                     "archived": state == "archived",
                     "state": state,
                     "seq": seq.to_string(),
-                    "created_at_ms": r.get::<_, i64>(8)?,
-                    "updated_at_ms": r.get::<_, i64>(9)?,
+                    "created_at_ms": r.get::<_, i64>(9)?,
+                    "updated_at_ms": r.get::<_, i64>(10)?,
                     "last_active_at_ms": last_active_at_ms,
                     "last_event_gseq": last_event_gseq.to_string(),
                 }));
             }
-            Ok(out)
+
+            let mut wq = c.prepare(
+                "SELECT id, path_display, created_at_ms
+                 FROM workspace
+                 ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at_ms DESC, id ASC",
+            )?;
+            let mut wrows = wq.query([])?;
+            let mut ws_list = Vec::new();
+            let mut has_default = false;
+            while let Some(r) = wrows.next()? {
+                let id: String = r.get(0)?;
+                let path_raw: String = r.get(1)?;
+                if id == "default" {
+                    has_default = true;
+                }
+                ws_list.push(json!({
+                    "workspace_id": id,
+                    "path_display": Self::display_workspace_path(Path::new(&path_raw)),
+                    "created_at_ms": r.get::<_, i64>(2)?,
+                }));
+            }
+            if !has_default {
+                ws_list.insert(
+                    0,
+                    json!({
+                        "workspace_id": "default",
+                        "path_display": default_ws_display,
+                        "created_at_ms": 0,
+                    }),
+                );
+            }
+
+            Ok((out, ws_list))
         })?;
-        Ok(json!({ "items": items }))
+        Ok(json!({ "items": items, "workspaces": workspaces }))
     }
 
     pub fn session_get(&self, params: Value) -> Result<Value> {
