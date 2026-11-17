@@ -7,6 +7,7 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 struct Runner {
+    cache_read: Mutex<Option<u64>>,
     calls: Mutex<Vec<(Vec<String>, String, Vec<(String, String)>)>>,
 }
 impl AgyCommandRunner for Runner {
@@ -39,7 +40,11 @@ impl AgyCommandRunner for Runner {
         let (tx, rx) = tokio::sync::mpsc::unbounded_channel();
         tx.send(json!({"event":"init","conversation_id":id}).to_string())
             .unwrap();
-        tx.send(json!({"event":"result","result":{"status":"SUCCESS","conversation_id":id,"usage":{"input_tokens":4,"output_tokens":1,"cache_read_tokens":8000}}}).to_string()).unwrap();
+        let mut result = json!({"event":"result","result":{"status":"SUCCESS","conversation_id":id,"usage":{"input_tokens":4,"output_tokens":1}}});
+        if let Some(n) = *self.cache_read.lock().unwrap() {
+            result["result"]["usage"]["cache_read_tokens"] = json!(n);
+        }
+        tx.send(result.to_string()).unwrap();
         drop(tx);
         Ok(SpawnedAgyTurn {
             pid: 1,
@@ -75,6 +80,7 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
     drop(db);
     let before = std::fs::read(&src).unwrap();
     let runner = Arc::new(Runner {
+        cache_read: Mutex::new(Some(8000)),
         calls: Mutex::new(vec![]),
     });
     let b = AgyBridge::with_runner(
@@ -121,6 +127,21 @@ async fn fork_replays_same_agent_settings_env_and_removes_copy() {
         .await
         .unwrap();
     assert_eq!(p.1, Some(true));
+    for (reported, expected) in [(Some(0), Some(false)), (None, None)] {
+        *runner.cache_read.lock().unwrap() = reported;
+        let probe = b
+            .cache_keepalive(
+                sid.into(),
+                "gemini-4-hydrogen-low".into(),
+                root.to_string_lossy().into_owned(),
+                vec!["same system".into()],
+                None,
+                CancellationToken::new(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(probe.1, expected);
+    }
     assert_eq!(std::fs::read(&src).unwrap(), before);
     assert_eq!(std::fs::read_dir(&conv).unwrap().count(), 1);
     assert_eq!(

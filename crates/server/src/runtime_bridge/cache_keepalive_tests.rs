@@ -95,6 +95,67 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         })
         .unwrap();
 }
+#[tokio::test(start_paused = true)]
+async fn child_custom_agy_id_estimates_prefix_and_pauses_when_ttl_changes() {
+    let f = Fixture::new();
+    let parent = f.create();
+    let registry = &f.service.registry;
+    registry.register(ProviderEntry {
+        id: "account-agy".into(),
+        kind: "agy".into(),
+        base_url: "cli://mock".into(),
+        models: vec!["4h".into()],
+        has_key: true,
+        provider: None,
+    });
+    let child = "test-child";
+    registry
+        .cache_keepalive
+        .child_parents
+        .lock()
+        .unwrap()
+        .insert(child.into(), parent);
+    registry.child_cache_start(PreparedRequest {
+        session_id: SessionId::new(child),
+        run_id: RunId::new("r"),
+        step_id: harness_types::StepId::new("s"),
+        provider_id: ProviderId::new("account-agy"),
+        model_id: "4h".into(),
+        tier: Tier::Low,
+        thinking: ThinkingLevel::Off,
+        quota_bucket_id: harness_types::QuotaBucketId::new("agy:gemini"),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!({}),
+        max_output_tokens: 1,
+    });
+    registry.child_cache_usage(
+        child,
+        &TokenUsage {
+            input_tokens: 8000,
+            ..Default::default()
+        },
+    );
+    assert!(registry.finish_child_cache(child));
+    tokio::task::yield_now().await;
+    let status = registry.cache_keepalive.status.lock().unwrap()[child].clone();
+    assert!(status["reason"].is_null(), "{status}");
+    assert_eq!(status["max_idle_keepalives"], 1);
+    registry
+        .cache_keepalive
+        .settings
+        .lock()
+        .unwrap()
+        .providers
+        .insert("account-agy".into(), 3600);
+    tokio::time::advance(Duration::from_secs(1)).await;
+    tokio::task::yield_now().await;
+    assert_eq!(
+        registry.cache_keepalive.status.lock().unwrap()[child]["reason"],
+        "ttl_configuration_changed"
+    );
+    registry.stop_child_keepers();
+}
 #[test]
 fn override_defaults_fixed_count() {
     let mut s = Settings::default();

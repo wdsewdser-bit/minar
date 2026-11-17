@@ -1685,14 +1685,14 @@ impl AgyBridge {
             let mut process=tokio::time::timeout(Duration::from_secs(10),rx).await.map_err(|_|ProviderError::Protocol{message:"AGY fork spawn deadline".into()})?.map_err(|e|ProviderError::Protocol{message:e.to_string()})??;
             let mut guard=ProbeProcessGuard{pid:process.pid,kill:process.kill_fn,armed:true};
             let mut parser=AgyStreamParser::new(model,launch.version,config.brain_dir.clone());parser.conversation_id=Some(fork.id.clone());
-            let deadline=tokio::time::sleep(Duration::from_secs(55));tokio::pin!(deadline);let mut usage=None;let mut error=None;
-            loop {tokio::select!{line=process.stdout_lines.recv()=>match line{Some(line)=>for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}}
+            let deadline=tokio::time::sleep(Duration::from_secs(55));tokio::pin!(deadline);let mut usage=None;let mut error=None;let mut cache_metric_reported=false;
+            loop {tokio::select!{line=process.stdout_lines.recv()=>match line{Some(line)=>{if let Ok(raw)=serde_json::from_str::<Value>(&line){cache_metric_reported|=raw.pointer("/result/usage/cache_read_tokens").and_then(Value::as_u64).is_some();}for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}}
             let exit=tokio::task::spawn_blocking(move||{let code=process.wait_handle.join().ok().flatten();let stderr=process.stderr_handle.join().unwrap_or_default();(code,stderr)}).await.map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
             guard.armed=false;
             for e in parser.finish_on_exit(exit.0, error.is_some(), &exit.1) {if let Err(e)=e{error=Some(e);}}
             fork.verify()?;fork.cleanup()?;
             if let Some(e)=error{return Err(ProviderError::Protocol{message:format!("{e}; source_hash_unchanged=true; fork_removed=true")});}
-            let hit=usage.as_ref().and_then(|u|if u.cache_read_tokens>0 {Some(true)}else{None});Ok((usage,hit))
+            let hit=usage.as_ref().and_then(|u|if u.cache_read_tokens>0 || cache_metric_reported {Some(u.cache_read_tokens>0)}else{None});Ok((usage,hit))
         })
     }
 

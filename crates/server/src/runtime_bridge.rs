@@ -6227,6 +6227,9 @@ mod metering_tests;
 #[path="runtime_bridge/cache_keepalive_tests.rs"]
 mod cache_keepalive_tests;
 #[cfg(test)]
+#[path="runtime_bridge/cache_keepalive_off_tests.rs"]
+mod cache_keepalive_off_tests;
+#[cfg(test)]
 #[path="decision_settings_tests.rs"]
 mod decision_settings_tests;
 #[cfg(test)]

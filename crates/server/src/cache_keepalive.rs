@@ -197,7 +197,11 @@ impl ProviderRegistry {
         let Some(u) = b.usage else {
             return false;
         };
-        if !self.keeper_policy(&b.request).enabled {
+        let baseline_policy = self.keeper_policy(&b.request);
+        let estimate_prefix = self
+            .get_provider(b.request.provider_id.as_str())
+            .is_some_and(|p| p.kind == "agy");
+        if !baseline_policy.enabled {
             return false;
         }
         let weak = Arc::downgrade(self);
@@ -213,17 +217,16 @@ impl ProviderRegistry {
                 b.started,
                 u.cache_read_tokens,
                 u.cache_write_tokens
-                    .max(if b.request.provider_id.as_str() == "agy" {
-                        u.input_tokens
-                    } else {
-                        0
-                    }),
+                    .max(if estimate_prefix { u.input_tokens } else { 0 }),
             );
             loop {
                 let Some(registry) = weak.upgrade() else {
                     break;
                 };
                 let mut p = registry.keeper_policy(&b.request);
+                if p.ttl_secs != baseline_policy.ttl_secs || p.enabled != baseline_policy.enabled {
+                    keeper.pause("ttl_configuration_changed");
+                }
                 let settings = registry
                     .cache_keepalive
                     .settings
@@ -349,6 +352,28 @@ impl ProviderRegistry {
             if !matches!(p.ttl_secs, 0 | 300 | 3600) {
                 p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
             }
+        }
+        // Off disables protection, not the provider's normal prompt cache. Unsupported
+        // wire TTLs also retain the real provider default while the keeper stays blocked.
+        let explicit_protocol = entry
+            .as_ref()
+            .and_then(|e| e.provider.as_ref())
+            .is_some_and(|v| v.capabilities().supports_explicit_cache_breakpoints);
+        if p.ttl_secs == 0
+            || ((kind.starts_with("claude") || explicit_protocol)
+                && !matches!(p.ttl_secs, 300 | 3600))
+        {
+            p.ttl_secs = explicit.unwrap_or(
+                if matches!(
+                    kind,
+                    "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"
+                ) {
+                    3600
+                } else {
+                    300
+                },
+            );
+            p.ttl_source = "default".into();
         }
         p
     }
