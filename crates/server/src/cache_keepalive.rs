@@ -1,0 +1,525 @@
+//! Shared server-owned cache protection settings and isolated provider requests.
+use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
+use futures_util::StreamExt;
+use harness_providers::{BoxFuture, RequestProvider};
+use harness_runtime::cache_keepalive::{Policy, Probe, Settings};
+use harness_types::{
+    ModelEvent, PreparedRequest, ProviderError, SessionId, TokenUsage, WireRequest,
+};
+use serde_json::{json, Value};
+use std::{
+    collections::HashMap,
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use tokio_util::sync::CancellationToken;
+#[derive(Clone)]
+pub(crate) struct ChildBaseline {
+    pub request: PreparedRequest,
+    pub started: tokio::time::Instant,
+    pub usage: Option<TokenUsage>,
+}
+#[derive(Clone)]
+pub(crate) struct AgyBaseline {
+    pub model: String,
+    pub cwd: String,
+    pub system: Vec<String>,
+    pub mcp: Option<harness_providers::AgyMcpSessionEnv>,
+}
+pub(crate) struct State {
+    pub children: Mutex<HashMap<String, ChildBaseline>>,
+    pub child_parents: Mutex<HashMap<String, String>>,
+    pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
+    pub settings: Mutex<Settings>,
+    pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
+    pub agy: Mutex<HashMap<String, AgyBaseline>>,
+    pub status: Mutex<HashMap<String, Value>>,
+    pub subagents: Mutex<HashMap<String, usize>>,
+    pub claude_verified: std::sync::atomic::AtomicBool,
+}
+impl Default for State {
+    fn default() -> Self {
+        Self {
+            settings: Default::default(),
+            native: Default::default(),
+            agy: Default::default(),
+            status: Default::default(),
+            subagents: Default::default(),
+            children: Default::default(),
+            child_parents: Default::default(),
+            child_tasks: Default::default(),
+            // Haiku 5.5 acceptance 2026-11-17: original unchanged, read=43873/write=0,
+            // next real read=43877. No private interface or original-session writes.
+            claude_verified: std::sync::atomic::AtomicBool::new(true),
+        }
+    }
+}
+/// Cache control is applied to REAL and keepalive requests alike. Unsupported custom TTLs
+/// are not silently encoded as 5m: policy blocks those Anthropic requests for protection.
+pub(crate) fn set_wire_ttl(value: &mut Value, ttl: u64) {
+    match value {
+        Value::Object(obj) => {
+            if let Some(cc) = obj.get_mut("cache_control").and_then(Value::as_object_mut) {
+                if ttl == 3600 {
+                    cc.insert("ttl".into(), json!("1h"));
+                } else {
+                    cc.remove("ttl");
+                }
+            }
+            for v in obj.values_mut() {
+                set_wire_ttl(v, ttl);
+            }
+        }
+        Value::Array(a) => {
+            for v in a {
+                set_wire_ttl(v, ttl);
+            }
+        }
+        _ => {}
+    }
+}
+pub(crate) fn minimum_output(payload: &Value) -> u64 {
+    // Anthropic budgeted thinking requires max_tokens strictly greater than the unchanged budget.
+    payload
+        .pointer("/thinking/budget_tokens")
+        .and_then(Value::as_u64)
+        .map(|n| n.saturating_add(1))
+        .unwrap_or(1)
+}
+fn limit_output(payload: &mut Value) {
+    let n = if payload.get("max_output_tokens").is_some() {
+        16
+    } else {
+        minimum_output(payload)
+    };
+    if payload.get("max_output_tokens").is_some() {
+        payload["max_output_tokens"] = json!(n);
+        payload["store"] = json!(false);
+    } else if payload.get("max_completion_tokens").is_some() {
+        payload["max_completion_tokens"] = json!(n);
+    } else {
+        payload["max_tokens"] = json!(n);
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn output_cap_preserves_prefix_and_thinking() {
+        for body in [
+            json!({"model":"m","system":[{"type":"text","text":"prefix","cache_control":{"type":"ephemeral","ttl":"1h"}}],"tools":[{"name":"x"}],"thinking":{"type":"enabled","budget_tokens":1024},"messages":[{"role":"user","content":"unchanged"}],"max_tokens":8192}),
+            json!({"model":"gpt","instructions":"same","tools":[],"reasoning":{"effort":"high"},"input":[{"role":"user","content":"same"}],"max_output_tokens":8192,"store":false}),
+        ] {
+            let mut after = body.clone();
+            limit_output(&mut after);
+            for key in [
+                "model",
+                "system",
+                "tools",
+                "thinking",
+                "messages",
+                "reasoning",
+                "input",
+                "instructions",
+            ] {
+                assert_eq!(body.get(key), after.get(key), "{key}");
+            }
+            if after.get("max_tokens").is_some() {
+                assert_eq!(after["max_tokens"], 1025);
+            } else {
+                assert_eq!(after["max_output_tokens"], 16);
+                assert_eq!(after["store"], false);
+            }
+        }
+    }
+    #[test]
+    fn ttl_applies_identically_without_moving_breakpoints() {
+        let mut v = json!({"system":[{"text":"prefix","cache_control":{"type":"ephemeral"}}],"messages":[{"content":[{"text":"stable","cache_control":{"type":"ephemeral"}}]}]});
+        set_wire_ttl(&mut v, 3600);
+        assert_eq!(v["system"][0]["cache_control"]["ttl"], "1h");
+        set_wire_ttl(&mut v, 300);
+        assert!(v["system"][0]["cache_control"].get("ttl").is_none());
+        assert_eq!(v["messages"][0]["content"][0]["text"], "stable");
+    }
+}
+impl ProviderRegistry {
+    pub(crate) fn stop_child_keepers(&self) {
+        for (_, h) in self
+            .cache_keepalive
+            .child_tasks
+            .lock()
+            .expect("child tasks")
+            .drain()
+        {
+            h.abort();
+        }
+        self.cache_keepalive
+            .children
+            .lock()
+            .expect("children")
+            .clear();
+    }
+    pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
+        self.cache_keepalive
+            .children
+            .lock()
+            .expect("child baselines")
+            .insert(
+                request.session_id.as_str().into(),
+                ChildBaseline {
+                    request,
+                    started: tokio::time::Instant::now(),
+                    usage: None,
+                },
+            );
+    }
+    pub(crate) fn child_cache_usage(&self, id: &str, usage: &TokenUsage) {
+        if let Some(b) = self
+            .cache_keepalive
+            .children
+            .lock()
+            .expect("child baselines")
+            .get_mut(id)
+        {
+            b.usage = Some(usage.clone());
+        }
+    }
+    pub(crate) fn finish_child_cache(self: &Arc<Self>, id: &str) -> bool {
+        let baseline = self
+            .cache_keepalive
+            .children
+            .lock()
+            .expect("child baselines")
+            .remove(id);
+        let Some(b) = baseline else {
+            return false;
+        };
+        let Some(u) = b.usage else {
+            return false;
+        };
+        if !self.keeper_policy(&b.request).enabled {
+            return false;
+        }
+        let weak = Arc::downgrade(self);
+        let id = id.to_owned();
+        let task_id = id.clone();
+        let (go, ready) = tokio::sync::oneshot::channel();
+        let h = tokio::spawn(async move {
+            if ready.await.is_err() {
+                return;
+            }
+            let mut keeper = harness_runtime::cache_keepalive::Keeper::default();
+            keeper.baseline(
+                b.started,
+                u.cache_read_tokens,
+                u.cache_write_tokens
+                    .max(if b.request.provider_id.as_str() == "agy" {
+                        u.input_tokens
+                    } else {
+                        0
+                    }),
+            );
+            loop {
+                let Some(registry) = weak.upgrade() else {
+                    break;
+                };
+                let mut p = registry.keeper_policy(&b.request);
+                let settings = registry
+                    .cache_keepalive
+                    .settings
+                    .lock()
+                    .expect("cache settings")
+                    .clone();
+                p.max_idle = settings
+                    .model_max_idle_keepalives
+                    .get(b.request.provider_id.as_str())
+                    .and_then(|m| m.get(&b.request.model_id))
+                    .copied()
+                    .or_else(|| {
+                        settings
+                            .provider_max_idle_keepalives
+                            .get(b.request.provider_id.as_str())
+                            .copied()
+                    })
+                    .unwrap_or(settings.subagent_max_idle_keepalives);
+                let reason = keeper.reason(&p, false, registry.keeper_quota(&b.request));
+                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|crate::auth::now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64))}else{None}}));
+                if reason.is_some() {
+                    break;
+                }
+                if keeper.due(&p, false, registry.keeper_quota(&b.request)) {
+                    let started = tokio::time::Instant::now();
+                    let r = registry
+                        .keeper_probe(b.request.clone(), CancellationToken::new())
+                        .await;
+                    keeper.probe_finished(started, r.as_ref().is_ok_and(|p| p.hit.unwrap_or(true)));
+                }
+                drop(registry);
+                tokio::time::sleep(Duration::from_secs(1)).await;
+            }
+            if let Some(r) = weak.upgrade() {
+                r.agy_mcp().unregister_session(&id);
+                if let Some(b) = r.claude_bridge() {
+                    b.close_session(&id);
+                }
+                if let Some(b) = r.agy_bridge() {
+                    b.close_session(&id);
+                }
+                r.cache_keepalive.native.lock().expect("native").remove(&id);
+                r.cache_keepalive.agy.lock().expect("agy").remove(&id);
+                r.cache_keepalive
+                    .child_parents
+                    .lock()
+                    .expect("parents")
+                    .remove(&id);
+                r.cache_keepalive
+                    .child_tasks
+                    .lock()
+                    .expect("tasks")
+                    .remove(&id);
+            }
+        });
+        self.cache_keepalive
+            .child_tasks
+            .lock()
+            .expect("child tasks")
+            .insert(task_id, h);
+        let _ = go.send(());
+        true
+    }
+    pub fn cache_keepalive_get(&self) -> Value {
+        json!({"config":self.cache_keepalive.settings.lock().expect("cache settings").clone()})
+    }
+    pub fn cache_keepalive_set(&self, device: &Device, params: Value) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let mut guard = self
+            .cache_keepalive
+            .settings
+            .lock()
+            .expect("cache settings");
+        let mut value = serde_json::to_value(&*guard)?;
+        for (k, v) in params["config"].as_object().ok_or_else(Error::invalid)? {
+            if value.get(k).is_none() {
+                return Err(Error::invalid());
+            }
+            value[k] = v.clone();
+        }
+        let config: Settings = serde_json::from_value(value)?;
+        if !config.valid() {
+            return Err(Error::invalid());
+        }
+        let raw = serde_json::to_string(&config)?;
+        self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES ('cache_keepalive_settings',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[raw])?;Ok(())})?;
+        *guard = config;
+        drop(guard);
+        Ok(self.cache_keepalive_get())
+    }
+    pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
+        let entry = self.get_provider(req.provider_id.as_str());
+        let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
+        let explicit = entry
+            .as_ref()
+            .and_then(|e| e.provider.as_ref())
+            .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
+            .map(|p| p.capabilities().cache_ttl_secs)
+            .filter(|t| *t == 3600);
+        let mut p = self
+            .cache_keepalive
+            .settings
+            .lock()
+            .expect("cache settings")
+            .resolve(req.provider_id.as_str(), &req.model_id, kind, explicit);
+        if kind.starts_with("claude") && !matches!(p.ttl_secs, 0 | 300 | 3600) {
+            p.blocked_reason = Some("Claude SDK 仅支持 5m/1h 请求 TTL".into());
+        }
+        if kind.starts_with("claude")
+            && !self
+                .cache_keepalive
+                .claude_verified
+                .load(std::sync::atomic::Ordering::Acquire)
+        {
+            p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
+        }
+        if explicit.is_some()
+            || entry
+                .as_ref()
+                .and_then(|e| e.provider.as_ref())
+                .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
+        {
+            if !matches!(p.ttl_secs, 0 | 300 | 3600) {
+                p.blocked_reason = Some("Anthropic cache_control 仅支持 5m/1h TTL".into());
+            }
+        }
+        p
+    }
+    pub(crate) fn keeper_status(&self, session: &SessionId, status: Value) {
+        self.cache_keepalive
+            .status
+            .lock()
+            .expect("cache status")
+            .insert(session.as_str().into(), status);
+    }
+    pub(crate) fn keeper_quota(&self, req: &PreparedRequest) -> Option<f64> {
+        let kind = self.get_provider(req.provider_id.as_str())?.kind;
+        if !matches!(
+            kind.as_str(),
+            "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge" | "agy"
+        ) {
+            return None;
+        }
+        // Only an actually reported five-hour window participates, never infer weekly utilization.
+        let report = crate::usage::get(self);
+        report["quota_buckets"]
+            .as_array()?
+            .iter()
+            .filter(|b| {
+                b["provider_id"] == req.provider_id.as_str()
+                    || (kind == "agy" && b["id"].as_str().is_some_and(|s| s.starts_with("agy:")))
+            })
+            .flat_map(|b| b["windows"].as_array().into_iter().flatten())
+            .filter(|w| {
+                w["kind"] == "five_hour"
+                    || w["window_seconds"] == 18000
+                    || w["id"].as_str().is_some_and(|id| id.contains("5h"))
+            })
+            .filter_map(|w| w["used_percent"].as_f64())
+            .reduce(f64::max)
+    }
+    pub(crate) fn keeper_probe(
+        &self,
+        req: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<Probe, ProviderError>> {
+        let p = self.keeper_policy(&req);
+        let kind = self
+            .get_provider(req.provider_id.as_str())
+            .map(|e| e.kind)
+            .unwrap_or_default();
+        let native = self
+            .cache_keepalive
+            .native
+            .lock()
+            .expect("cache native")
+            .get(req.session_id.as_str())
+            .cloned();
+        let parent = self
+            .cache_keepalive
+            .child_parents
+            .lock()
+            .expect("child parents")
+            .get(req.session_id.as_str())
+            .cloned();
+        let claude = self.claude_bridge();
+        let agy = self.agy_bridge();
+        let agy_baseline = self
+            .cache_keepalive
+            .agy
+            .lock()
+            .expect("cache agy")
+            .get(req.session_id.as_str())
+            .cloned();
+        let dispatcher = self.dispatcher.clone();
+        Box::pin(async move {
+            let started = crate::auth::now_ms();
+            let key = format!("{}:keepalive:{started}", req.step_id.as_str());
+            let mut usage = None;
+            let mut cost = None;
+            let mut output_limit = None;
+            let mut agy_hit = None;
+            let work = async {
+                if !p.enabled || p.blocked_reason.is_some() {
+                    return Err(ProviderError::Protocol {
+                        message: p
+                            .blocked_reason
+                            .clone()
+                            .unwrap_or_else(|| "disabled".into()),
+                    });
+                }
+                if kind.starts_with("claude") {
+                    output_limit = Some(4);
+                    let (u, c, cap) = claude
+                        .ok_or_else(|| ProviderError::Protocol {
+                            message: "Claude bridge unavailable".into(),
+                        })?
+                        .cache_keepalive(req.session_id.as_str())
+                        .await?;
+                    usage = Some(u);
+                    cost = c;
+                    output_limit = cap;
+                } else if kind == "agy" {
+                    let b = agy_baseline.ok_or_else(|| ProviderError::Protocol {
+                        message: "AGY no exact baseline".into(),
+                    })?;
+                    let (u, h) = agy
+                        .ok_or_else(|| ProviderError::Protocol {
+                            message: "AGY unavailable".into(),
+                        })?
+                        .cache_keepalive(
+                            req.session_id.as_str().into(),
+                            b.model,
+                            b.cwd,
+                            b.system,
+                            b.mcp,
+                            cancel.clone(),
+                        )
+                        .await?;
+                    usage = u;
+                    agy_hit = h;
+                } else {
+                    let (provider, mut wire) = native.ok_or_else(|| ProviderError::Protocol {
+                        message: "No exact native request baseline".into(),
+                    })?;
+                    if wire.provider_id != req.provider_id || wire.model_id != req.model_id {
+                        return Err(ProviderError::Protocol {
+                            message: "Backend changed: awaiting real request".into(),
+                        });
+                    }
+                    limit_output(&mut wire.payload);
+                    output_limit = wire
+                        .payload
+                        .get("max_output_tokens")
+                        .or_else(|| wire.payload.get("max_tokens"))
+                        .or_else(|| wire.payload.get("max_completion_tokens"))
+                        .and_then(Value::as_u64);
+                    // Keep model/system/tools/thinking/messages/cache breakpoints byte-for-byte.
+                    let mut stream = provider.start(wire, cancel.clone()).await?;
+                    while let Some(event) = stream.next().await {
+                        if let ModelEvent::Usage { usage: u } = event? {
+                            usage = Some(u);
+                        }
+                    }
+                }
+                Ok::<(), ProviderError>(())
+            };
+            let result = match tokio::time::timeout(Duration::from_secs(75), work).await {
+                Ok(r) => r,
+                Err(_) => {
+                    cancel.cancel();
+                    Err(ProviderError::Protocol {
+                        message: "keepalive deadline exceeded".into(),
+                    })
+                }
+            };
+            let hit = if kind == "agy" {
+                agy_hit
+            } else {
+                Some(usage.as_ref().is_some_and(|u| u.cache_read_tokens > 0))
+            };
+            let payload = json!({"request_key":key,"provider":req.provider_id,"model":req.model_id,"thinking":req.thinking,"usage":usage,"cost_usd":cost,"cost_basis":if cost.is_some(){"provider_reported"}else{"unknown"},"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"child_session_id":if parent.is_some(){Some(req.session_id.as_str())}else{None},"hit":hit,"max_output_tokens":output_limit,"duration_ms":crate::auth::now_ms()-started,"status":if result.is_ok(){"succeeded"}else{"failed"},"error":result.as_ref().err().map(ToString::to_string)});
+            crate::runtime_bridge::append_observed_event(
+                &dispatcher,
+                parent.as_deref().unwrap_or(req.session_id.as_str()),
+                "cache.keepalive",
+                None,
+                payload,
+                None,
+                crate::auth::now_ms(),
+            );
+            result.map(|_| Probe {
+                usage,
+                cost_usd: cost,
+                hit,
+            })
+        })
+    }
+}

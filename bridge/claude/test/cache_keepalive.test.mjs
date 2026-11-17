@@ -1,0 +1,25 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { ClaudeBridgeSession } from '../session.mjs';
+const check=async()=>({sdk:{available:true,version:'0.3.325',resume_session_at_supported:true},cli:{available:false},rewind_available:true,preferred_transport:'sdk',can_tail_strip_thinking:false,warnings:[]});
+const sid='11111111-1111-4111-8111-111111111111';
+function messages() {return [{type:'system',subtype:'init',session_id:sid},{type:'assistant',uuid:'a1',session_id:sid,message:{role:'assistant',content:[{type:'text',text:'OK'}],usage:{input_tokens:1,cache_read_input_tokens:2048,cache_creation_input_tokens:0,output_tokens:1}}},{type:'result',subtype:'success',session_id:sid,is_error:false,result:'OK',usage:{input_tokens:1,cache_read_input_tokens:2048,cache_creation_input_tokens:0,output_tokens:1},total_cost_usd:0.0002}];}
+test('ephemeral fork reuses real options, preserves identity and emits no session messages',async()=>{
+ const calls=[],events=[];
+ const s=new ClaudeBridgeSession({selfCheckRunner:check,emitEvent:e=>events.push(e),sdkQuery:args=>{calls.push(args);return (async function*(){yield* messages();})();}});
+ await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5',system_prompt:'stable-prefix',mcp_servers:{}});
+ const t=await s.sendTurn({prompt:'baseline',effort:'high',max_thinking_tokens:1024});await t.completion;
+ const before=events.length, summary=structuredClone(s.lastTurnSummary), id=s.sessionId;
+ const result=await s.cacheKeepalive();
+ assert.equal(result.usage.cache_read_input_tokens,2048);assert.equal(events.length,before);assert.deepEqual(s.lastTurnSummary,summary);assert.equal(s.sessionId,id);
+ const [real,fork]=calls.map(c=>c.options);
+ for(const k of ['cwd','systemPrompt','model','effort','maxThinkingTokens','tools','allowedTools','mcpServers','extraArgs','settingSources']) assert.deepEqual(fork[k],real[k],k);
+ assert.equal(fork.resume,id);assert.equal(fork.forkSession,true);assert.equal(fork.persistSession,false);assert.equal(fork.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'1025');
+ await s.stop();
+});
+test('real turn waits for fork to drain and never runs concurrently',async()=>{
+ let release,entered;const waiting=new Promise(r=>release=r),ready=new Promise(r=>entered=r);let calls=0,probing=false;
+ const s=new ClaudeBridgeSession({selfCheckRunner:check,sdkQuery:({options})=>(async function*(){calls++;if(options.forkSession){probing=true;entered();await waiting;probing=false;}else assert.equal(probing,false);yield*messages();})()});
+ await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5'});await(await s.sendTurn({prompt:'baseline'})).completion;
+ const probe=s.cacheKeepalive();await ready;const next=s.sendTurn({prompt:'real next'});await Promise.resolve();assert.equal(calls,2);await assert.rejects(s.cacheKeepalive(),/already running/);release();await probe;await(await next).completion;assert.equal(calls,3);await s.stop();
+});

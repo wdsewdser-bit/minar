@@ -3,6 +3,7 @@
 
 pub mod prefetch_cost;
 pub mod agy_bridge;
+pub mod agy_fork;
 pub mod agy_usage;
 pub mod claude_bridge;
 pub mod catalog;

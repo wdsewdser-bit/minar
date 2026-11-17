@@ -353,6 +353,7 @@ impl Stream for AgyModelStreamAdapter {
 pub struct ProviderRegistry {
     pub(crate) catalog: Arc<crate::provider_catalog::Catalog>,
     pub(crate) decision: Arc<harness_providers::decision::DecisionBackend>,
+    pub(crate) cache_keepalive: Arc<crate::cache_keepalive::State>,
     providers: Mutex<BTreeMap<String, ProviderEntry>>,
     pub(crate) dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
@@ -370,6 +371,7 @@ impl ProviderRegistry {
         Self {
             catalog: Default::default(),
             decision: Default::default(),
+            cache_keepalive: Default::default(),
             providers: Mutex::new(BTreeMap::new()),
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
@@ -413,6 +415,8 @@ impl ProviderRegistry {
             let value=serde_json::to_string(states).map_err(|_|"key state serialization".to_owned())?;
             state_store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES ('decision_key_state',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[value])?;Ok(())}).map_err(|_|"key state persistence".to_owned())
         }));
+        let keeper=store.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key='cache_keepalive_settings'",[],|r|r.get::<_,String>(0)).ok())).ok().flatten().and_then(|s|serde_json::from_str::<harness_runtime::cache_keepalive::Settings>(&s).ok()).filter(|s|s.valid()).unwrap_or_default();
+        *self.cache_keepalive.settings.lock().expect("cache settings")=keeper;
         *self.store.lock().expect("registry_store") = Some(store);
     }
 
@@ -520,6 +524,10 @@ fn checkpoint_native_ref(store: &Store, sid: &str, checkpoint: &str) -> Option<(
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
 impl RuntimeBackend for SessionBackend {
+    fn cache_keepalive_policy(&self,r:&PreparedRequest)->Option<harness_runtime::cache_keepalive::Policy>{Some(self.registry.keeper_policy(r))}
+    fn cache_keepalive_quota(&self,r:&PreparedRequest)->Option<f64>{self.registry.keeper_quota(r)}
+    fn cache_keepalive(&self,r:PreparedRequest,c:CancellationToken)->BoxFuture<std::result::Result<harness_runtime::cache_keepalive::Probe,ProviderError>>{self.registry.keeper_probe(r,c)}
+    fn cache_keepalive_status(&self,s:&SessionId,v:Value){self.registry.keeper_status(s,v);}
     fn early_stop_enabled(&self) -> bool { self.registry.decision.config().early_stop }
     fn early_stop_threshold(&self) -> f64 { self.registry.decision.config().early_stop_threshold }
     fn decide_early_stop(&self, context: harness_runtime::early_stop::EarlyStopContext) -> BoxFuture<harness_runtime::early_stop::EarlyStopDecision> {
@@ -679,12 +687,14 @@ impl RuntimeBackend for ProviderRegistry {
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
         let catalog=Arc::clone(&self.catalog);
+        let keeper=Arc::clone(&self.cache_keepalive);
+        let keeper_policy=self.keeper_policy(&request);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
-            let cache_ttl_secs=entry.provider.as_ref().map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300});
+            let cache_ttl_secs=keeper_policy.ttl_secs;
             let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs});
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
@@ -808,6 +818,7 @@ impl RuntimeBackend for ProviderRegistry {
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                opts.cache_ttl_secs=if matches!(keeper_policy.ttl_secs,300|3600){Some(keeper_policy.ttl_secs)}else{None};
                 opts.image_content=native_user_prompt(resume_store.as_ref(),&request.messages,reset || transition.is_some() || (resume_ref.is_none() && claude.claude_session_id(&session_id).is_none()))?;
                 if let Some(store) = resume_store.as_ref() {
                     let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_,String>(0))?)).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
@@ -916,6 +927,7 @@ impl RuntimeBackend for ProviderRegistry {
                     }
                 }
                 append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id_ev),json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"}),None,auth::now_ms());
+                keeper.agy.lock().expect("cache agy").insert(session_id.clone(),crate::cache_keepalive::AgyBaseline{model:request.model_id.clone(),cwd:ws_root.to_string_lossy().into_owned(),system:request.system_layers.clone(),mcp:Some(mcp_env.clone())});
                 let stream = agy
                     .run_turn(
                         &session_id,
@@ -972,7 +984,10 @@ impl RuntimeBackend for ProviderRegistry {
                     });
                 }
             }
-            let wire = provider.prepare(request)?;
+            let mut wire = provider.prepare(request)?;
+            if matches!(keeper_policy.ttl_secs,300|3600) {crate::cache_keepalive::set_wire_ttl(&mut wire.payload,keeper_policy.ttl_secs);}
+            if wire.payload.get("max_output_tokens").is_some(){wire.payload["store"]=json!(false);}
+            keeper.native.lock().expect("cache native").insert(session_id.clone(),(provider.clone(),wire.clone()));
             let fingerprint=catalog.fingerprint(&entry.id);
             let inner=match provider.start(wire,cancel).await {Ok(stream)=>stream,Err(error)=>{catalog.observe(&entry.id,&fingerprint,&Err(error.clone()),resume_store.as_ref(),&dispatcher,&session_id);return Err(error);}};
             let inner:ModelStream=Box::pin(crate::provider_catalog::HealthStream{inner,catalog,provider_id:entry.id,fingerprint,store:resume_store,dispatcher:dispatcher.clone(),session_id:session_id.clone()});
@@ -2168,6 +2183,10 @@ fn rationale_retry_result(retryable: bool) -> ToolExecResult {
 }
 
 impl ToolRunner for SessionToolRunner {
+    fn has_background_work(&self)->bool {
+        let gateway=self.gateway.lock().expect("gateway");
+        gateway.jobs().list().iter().any(|j|!j.state.is_terminal()) || gateway.daemon_list().iter().any(|d|matches!(d.state,harness_types::events::DaemonState::Running)) || self.subagent_registry.as_ref().and_then(|r|r.upgrade()).is_some_and(|r|r.cache_keepalive.subagents.lock().expect("subagents").get(&self.session_id).copied().unwrap_or(0)>0)
+    }
     fn on_turn_start(&self) {
         self.rationale_repairs.lock().expect("rationale repairs").clear();
         self.slump_context.lock().expect("slump context").consulted=false;
@@ -3002,6 +3021,7 @@ impl RuntimeService {
     /// 返回 (agy 会话数, claude 会话数)。
     /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub async fn shutdown(&self) {
+        self.registry.stop_child_keepers();
         let handles: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
             map.drain().map(|(_, st)| st.handle).collect()
@@ -5434,13 +5454,17 @@ impl RuntimeService {
     pub fn usage_get(&self, params: Value) -> Result<Value> {
         let mut result=crate::usage::get(&self.registry);
         result["cache_ttl_remaining_ms"]=Value::Null;
+        result["cache_keepalive"]=params["session_id"].as_str().and_then(|sid|self.registry.cache_keepalive.status.lock().expect("cache status").get(sid).cloned()).unwrap_or_else(||json!({"state":"stopped","reason":"awaiting_baseline"}));
         if let Some(sid)=params["session_id"].as_str() {
+            let children=self.registry.cache_keepalive.child_parents.lock().expect("child parents").iter().filter(|(_,p)|p.as_str()==sid).map(|(id,_)|id.clone()).collect::<Vec<_>>();
+            result["cache_keepalive_subagents"]=json!(children.into_iter().map(|id|json!({"child_session_id":id,"status":self.registry.cache_keepalive.status.lock().expect("cache status").get(&id).cloned()})).collect::<Vec<_>>());
             let context=harness_runtime::reconstruct_session_context_from_events(&self.store,&SessionId::new(sid)).map_err(runtime_rpc_error)?;
             let record:Option<String>=self.store.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("cache_activity:{sid}")])?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})})?;
             if let Some(record)=record.and_then(|r|serde_json::from_str::<Value>(&r).ok()).filter(|r|r["at_ms"].as_i64()==context.last_cache_activity_ms && context.last_cache_activity_ms.is_some()) {
                 if let Some(expires)=record["expires_at_ms"].as_i64() {result["cache_ttl_remaining_ms"]=json!((expires-auth::now_ms()).max(0));result["cache_backend"]=record["provider_id"].clone();}
             }
         }
+        if let Some(expires)=result["cache_keepalive"]["expires_at_ms"].as_i64(){result["cache_ttl_remaining_ms"]=json!((expires-auth::now_ms()).max(0));}
         Ok(result)
     }
     pub fn provider_list(&self) -> Value {
@@ -6199,6 +6223,9 @@ mod subagent;
 mod subagent_tests;
 #[cfg(test)]
 mod metering_tests;
+#[cfg(test)]
+#[path="runtime_bridge/cache_keepalive_tests.rs"]
+mod cache_keepalive_tests;
 #[cfg(test)]
 #[path="decision_settings_tests.rs"]
 mod decision_settings_tests;

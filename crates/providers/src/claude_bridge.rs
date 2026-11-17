@@ -123,6 +123,7 @@ pub struct ClaudeTurnOptions {
     pub streaming_input: bool,
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
     pub enable_thinking_tail_strip: Option<bool>,
+    pub cache_ttl_secs:Option<u64>,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -138,6 +139,7 @@ impl Default for ClaudeTurnOptions {
             mcp_env: None,
             streaming_input: true,
             enable_thinking_tail_strip: None,
+            cache_ttl_secs:None,
         }
     }
 }
@@ -2187,6 +2189,18 @@ impl ClaudeBridge {
 
     /// 带完整选项启动 Claude 回合（支持显式 `resume_session_at` / `use_safe_anchor` 闪回）。
     #[allow(clippy::too_many_arguments)]
+    /// Ephemeral SDK fork. Shares the real-turn start gate; never changes native refs or emits model messages.
+    pub fn cache_keepalive(&self, session_id: &str) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
+        let entry=self.sessions.lock().expect("sessions").get(session_id).cloned();
+        Box::pin(async move {
+            let entry=entry.ok_or_else(||ProviderError::Protocol{message:"keepalive has no live SDK baseline".into()})?;
+            let gate=entry.lock().await.start_gate.clone(); let _lock=gate.lock().await;
+            let client=entry.lock().await.process.clone().ok_or_else(||ProviderError::Protocol{message:"keepalive bridge closed".into()})?;
+            let value=client.call_rpc("cache_keepalive",json!({"timeout_ms":60000}),Duration::from_secs(70)).await?;
+            Ok((parse_claude_usage(&value["usage"],&QuotaBucketId::new("claude:weekly")),value["cost_usd"].as_f64(),value["max_output_tokens"].as_u64()))
+        })
+    }
+
     pub fn run_turn_with_options(
         &self,
         session_id: impl Into<String>,
@@ -2439,6 +2453,7 @@ impl ClaudeBridge {
                 turn_params["prompt"]=json!(content);
                 turn_params["streaming_input"]=json!(true);
             }
+            if let Some(ttl)=options.cache_ttl_secs {turn_params["env"]=json!({"CLAUDE_CODE_PROMPT_CACHE_TTL":if ttl==3600{"1h"}else{"5m"}});}
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }

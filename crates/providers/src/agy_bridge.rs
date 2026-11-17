@@ -1320,7 +1320,12 @@ impl Stream for ChannelBackendStream {
 }
 
 /// AGY 官方 CLI 订阅桥接控制器 / Official `agy` CLI bridge controller.
+#[derive(Clone)]
+struct AgyLaunch {args:Vec<String>,cwd:PathBuf,env:Vec<(String,String)>,version:String}
+struct ProbeProcessGuard {pid:u32,kill:Box<dyn Fn(u32)+Send+Sync>,armed:bool}
+impl Drop for ProbeProcessGuard {fn drop(&mut self){if self.armed{(self.kill)(self.pid);}}}
 pub struct AgyBridge {
+    keepalive_launches:Arc<Mutex<HashMap<String,AgyLaunch>>>,
     config: AgyBridgeConfig,
     runner: Arc<dyn AgyCommandRunner>,
     usage_probe: Arc<crate::agy_usage::UsageProbe>,
@@ -1345,6 +1350,7 @@ impl AgyBridge {
         Self {
             config,
             runner,
+            keepalive_launches:Default::default(),
             usage_probe,
             agy_version: Mutex::new(None),
             mcp_checked: Mutex::new(false),
@@ -1615,6 +1621,7 @@ impl AgyBridge {
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
         self.sessions.lock().expect("sessions").remove(session_id);
+        self.keepalive_launches.lock().expect("keepalive launches").remove(session_id);
         if let Some(dir) = self.config.agents_dir.as_deref() {
             let _ = remove_session_agent(dir, session_id);
         }
@@ -1659,6 +1666,36 @@ impl AgyBridge {
         entry
     }
 
+    /// Replay an isolated local SQLite fork with the SAME agent/model/system/MCP options.
+    /// The caller serializes this with real turns. Only the disposable bridge sees the fork ID.
+    pub fn cache_keepalive(&self, session_id:String, model:String, _cwd:String, _system:Vec<String>, _mcp:Option<AgyMcpSessionEnv>, cancel:CancellationToken)->BoxFuture<Result<(Option<TokenUsage>,Option<bool>),ProviderError>> {
+        let conv=self.session_conversation_id(&session_id);let config=self.config.clone();let runner=self.runner.clone();
+        let launch=self.keepalive_launches.lock().expect("keepalive launches").get(&session_id).cloned();
+        Box::pin(async move {
+            let mut launch=launch.ok_or_else(||ProviderError::Protocol{message:"AGY exact launch baseline missing".into()})?;
+            let root=config.brain_dir.as_ref().and_then(|r|r.parent()).ok_or_else(||ProviderError::Protocol{message:"AGY storage unavailable".into()})?.join("conversations");
+            let conv=conv.ok_or_else(||ProviderError::Protocol{message:"AGY no conversation baseline".into()})?;
+            let fork=crate::agy_fork::Fork::create(&root,&conv)?;
+            if let Some(i)=launch.args.iter().position(|a|a=="--conversation") {launch.args[i+1]=fork.id.clone();}else{launch.args.extend(["--conversation".into(),fork.id.clone()]);}
+            // The original agent file, settings, MCP environment and model are untouched.
+            let bin=resolve_agy_bin(config.agy_bin.as_deref());let args=launch.args;let cwd=launch.cwd;let env=launch.env;
+            let input=encode_stdin_user_message("[缓存保活] 只回复 OK");
+            let (tx,rx)=tokio::sync::oneshot::channel();
+            tokio::task::spawn_blocking(move||{let r=runner.spawn_turn(&bin,&args,&cwd,&input,&env);if let Err(Ok(p))=tx.send(r){(p.kill_fn)(p.pid);}});
+            let mut process=tokio::time::timeout(Duration::from_secs(10),rx).await.map_err(|_|ProviderError::Protocol{message:"AGY fork spawn deadline".into()})?.map_err(|e|ProviderError::Protocol{message:e.to_string()})??;
+            let mut guard=ProbeProcessGuard{pid:process.pid,kill:process.kill_fn,armed:true};
+            let mut parser=AgyStreamParser::new(model,launch.version,config.brain_dir.clone());parser.conversation_id=Some(fork.id.clone());
+            let deadline=tokio::time::sleep(Duration::from_secs(55));tokio::pin!(deadline);let mut usage=None;let mut error=None;
+            loop {tokio::select!{line=process.stdout_lines.recv()=>match line{Some(line)=>for e in parser.feed_line(&line){match e{Ok(BackendEvent::Model(ModelEvent::Usage{usage:u}))=>usage=Some(u),Err(e)=>error=Some(e),_=>{}}},None=>break},_=&mut deadline=>{error=Some(ProviderError::Protocol{message:"AGY fork deadline exceeded".into()});(guard.kill)(guard.pid);break;},_=cancel.cancelled()=>{error=Some(ProviderError::Cancelled);(guard.kill)(guard.pid);break;}}}
+            let exit=tokio::task::spawn_blocking(move||{let code=process.wait_handle.join().ok().flatten();let stderr=process.stderr_handle.join().unwrap_or_default();(code,stderr)}).await.map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
+            guard.armed=false;
+            for e in parser.finish_on_exit(exit.0, error.is_some(), &exit.1) {if let Err(e)=e{error=Some(e);}}
+            fork.verify()?;fork.cleanup()?;
+            if let Some(e)=error{return Err(ProviderError::Protocol{message:format!("{e}; source_hash_unchanged=true; fork_removed=true")});}
+            let hit=usage.as_ref().and_then(|u|if u.cache_read_tokens>0 {Some(true)}else{None});Ok((usage,hit))
+        })
+    }
+
     /// 启动单个 AGY 回合（自动管理 agent.md、stdin prompt、429 刷新 /usage 与退避、Steer/Cancel 宽限杀树）。
     #[allow(clippy::too_many_arguments)]
     pub fn run_turn(
@@ -1682,6 +1719,7 @@ impl AgyBridge {
         let concurrency = Arc::clone(&self.concurrency);
         let active_turns = Arc::clone(&self.active_turns);
         let live_pids = Arc::clone(&self.live_pids);
+        let keepalive_launches=Arc::clone(&self.keepalive_launches);
         let usage_probe = Arc::clone(&self.usage_probe);
 
         let agy_version = self.cached_version();
@@ -1833,6 +1871,7 @@ impl AgyBridge {
                         }
                     };
 
+                    keepalive_launches.lock().expect("keepalive launches").insert(session_id.clone(),AgyLaunch{args:args.clone(),cwd:cwd.clone(),env:env_vars.clone(),version:agy_version.clone()});
                     let mut parser = AgyStreamParser::new(model_id.clone(),agy_version.clone(),config.brain_dir.clone());
                     parser.conversation_id=current_conv.clone();
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.

@@ -123,6 +123,13 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// Host persists an event with run/step keys matching usage. Never changes routing.
     fn record_early_stop(&self, _context: &EarlyStopContext, _decision: &EarlyStopDecision, _resumed: bool, _reason: &str) {}
 
+    fn cache_keepalive_policy(&self, _request:&PreparedRequest)->Option<crate::cache_keepalive::Policy> {None}
+    fn cache_keepalive_quota(&self, _request:&PreparedRequest)->Option<f64> {None}
+    fn cache_keepalive(&self, _request:PreparedRequest, _cancel:CancellationToken)->BoxFuture<Result<crate::cache_keepalive::Probe,ProviderError>> {
+        Box::pin(async {Err(ProviderError::Protocol{message:"cache keepalive unsupported".into()})})
+    }
+    fn cache_keepalive_status(&self, _session:&SessionId, _status:Value) {}
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -188,6 +195,7 @@ impl ToolExecResult {
 pub trait ToolRunner: Send + Sync + 'static {
     /// Reset per-logical-call parameter repair budgets at a complete turn boundary.
     fn on_turn_start(&self) {}
+    fn has_background_work(&self)->bool {false}
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     fn execute(
         &self,
@@ -881,6 +889,7 @@ impl SessionActorHandle {
             tier_history: Default::default(),
             auto_slump_protection,
             pending_slump,
+            cache_keeper:Default::default(), cache_request:None, cache_policy:None,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self {
@@ -1295,6 +1304,9 @@ struct SessionActor<B, T> {
     tier_history: harness_types::auto_tier::TierHistory,
     auto_slump_protection:u8,
     pending_slump: bool,
+    cache_keeper:crate::cache_keepalive::Keeper,
+    cache_request:Option<(PreparedRequest,tokio::time::Instant)>,
+    cache_policy:Option<crate::cache_keepalive::Policy>,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -1307,7 +1319,11 @@ where
 
         loop {
             match self.active_turn.take() {
-                None => match rx.recv().await {
+                None => match tokio::select! {biased; cmd=rx.recv()=>cmd,
+                    _=tokio::time::sleep(Duration::from_secs(1)), if self.cache_request.is_some()=>{
+                        self.tick_cache_keepalive().await; continue;
+                    }
+                } {
                     Some(cmd) => {
                         if let Some(sr) = self.handle_command(cmd).await {
                             shutdown_reply = sr;
@@ -1343,6 +1359,30 @@ where
         if let Some(tx) = shutdown_reply {
             let _ = tx.send(());
         }
+    }
+
+    fn publish_cache_status(&self,running:bool) {
+        let Some((req,_))=&self.cache_request else{return;};
+        let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
+        let reason=self.cache_keeper.reason(&p,running,self.backend.cache_keepalive_quota(req));
+        let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((crate::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64)).max(0));
+        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-(t.elapsed().as_millis() as i64)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+    }
+    async fn tick_cache_keepalive(&mut self) {
+        self.cache_keeper.background(self.tools.has_background_work());
+        let Some((req,_))=self.cache_request.clone() else{return;};
+        let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
+        if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.cache_keeper.pause("ttl_configuration_changed");}
+        self.cache_policy=Some(p.clone());
+        if self.cache_keeper.due(&p,false,self.backend.cache_keepalive_quota(&req)) {
+            let start=tokio::time::Instant::now();
+            // Actor owns this await: user commands queue; no real request can race the probe.
+            let result=self.backend.cache_keepalive(req,CancellationToken::new()).await;
+            let hit=result.as_ref().is_ok_and(|r|r.hit.unwrap_or(true));
+            self.cache_keeper.probe_finished(start,hit);
+            if hit {self.last_cache_activity_ms=Some(self.clock.now_ms()-start.elapsed().as_millis() as i64);}
+        }
+        self.publish_cache_status(false);
     }
 
     async fn shutdown_and_drain(&mut self, rx: &mut mpsc::Receiver<ActorCommand>) {
@@ -1419,6 +1459,8 @@ where
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
+                self.cache_keeper.pause("configuration_changed");
+                self.publish_cache_status(self.active_turn.is_some());
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 if self.active_turn.is_some() {
                     match selector.duration {
@@ -1479,6 +1521,8 @@ where
                 None
             }
             ActorCommand::UpdateBaseline { selector, reply } => {
+                self.cache_keeper.pause("configuration_changed");
+                self.publish_cache_status(self.active_turn.is_some());
                 let res = self
                     .tier_router
                     .update_baseline(selector)
@@ -1497,6 +1541,8 @@ where
                 None
             }
             ActorCommand::NotifyContextCompacted { reply } => {
+                self.cache_keeper.pause("configuration_changed");
+                self.publish_cache_status(self.active_turn.is_some());
                 self.tier_router.notify_all_context_compacted();
                 let _ = reply.send(Ok(()));
                 None
@@ -1544,6 +1590,8 @@ where
                 enabled_pool,
                 reply,
             } => {
+                self.cache_keeper.pause("configuration_changed");
+                self.publish_cache_status(self.active_turn.is_some());
                 let res = self
                     .tier_router
                     .refresh_bindings(tier_bindings, enabled_pool)
@@ -2035,6 +2083,7 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
+                             self.cache_keeper.pause("context_changed");
                             self.last_canonical_input_usage = None;
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -2115,6 +2164,12 @@ where
             max_output_tokens: turn.request.max_output_tokens,
         };
 
+        let policy=self.backend.cache_keepalive_policy(&req);
+        if self.cache_request.as_ref().is_some_and(|(r,_)|r.provider_id!=req.provider_id || r.model_id!=req.model_id || r.thinking!=req.thinking) { self.cache_keeper.pause("model_or_effort_changed"); }
+        self.cache_keeper.started=None;self.cache_keeper.count=0;self.cache_keeper.failures=0;
+        self.cache_policy=policy;
+        self.cache_request=Some((req.clone(),tokio::time::Instant::now()));
+        self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
         let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no()));
@@ -2185,6 +2240,9 @@ where
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
+                        if let (Some((_,started)),Some(usage))=(&self.cache_request,&output.last_usage) {
+                            self.cache_keeper.baseline(*started,usage.cache_read_tokens,if self.backend.tier_cache_provider_kind(&self.cache_request.as_ref().expect("request").0.provider_id)=="agy" {usage.cache_write_tokens.max(usage.input_tokens)}else{usage.cache_write_tokens});
+                        }
                         self.last_cache_activity_ms = Some(self.clock.now_ms());
                         turn.last_usage = output.last_usage.clone().or(turn.last_usage.take());
                         if turn.step_routing_mode != RoutingMode::ShadowConsultAndInject {
@@ -3061,6 +3119,7 @@ where
                             self.cumulative_tx_exploration_tokens = 0;
                             self.cumulative_tx_thinking_tokens = 0;
                             self.last_cache_activity_ms = None;
+                             self.cache_keeper.pause("context_changed");
                             self.last_canonical_input_usage = None;
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
@@ -3116,6 +3175,8 @@ where
         });
 
         self.state = SessionActorState::Idle;
+        self.cache_keeper.background(self.tools.has_background_work());
+        self.publish_cache_status(false);
 
         let epoch_no = self.current_epoch_no();
         let prefix_blake3 = turn
@@ -3281,6 +3342,7 @@ where
                     self.cumulative_tx_exploration_tokens = 0;
                     self.cumulative_tx_thinking_tokens = 0;
                     self.last_cache_activity_ms = None;
+                             self.cache_keeper.pause("context_changed");
                     self.last_canonical_input_usage = None;
                     if let (Some(engine), Some(ts)) =
                         (self.tower_engine.as_mut(), outcome.tower_state.clone())
@@ -3623,6 +3685,7 @@ where
                 self.cumulative_tx_exploration_tokens = 0;
                 self.cumulative_tx_thinking_tokens = 0;
                 self.last_cache_activity_ms = None;
+                             self.cache_keeper.pause("context_changed");
                 self.last_canonical_input_usage = None;
                 self.estimated_window_tokens = 0;
                 self.window_usage_source = WindowUsageSource::LocalEstimated;

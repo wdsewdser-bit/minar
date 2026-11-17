@@ -89,6 +89,14 @@ pub fn project_event_in_tx(
                 )?;
             }
         }
+    } else if kind=="cache.keepalive" {
+        let key=p["request_key"].as_str().ok_or_else(||StoreError::InvalidArgument("keepalive missing key".into()))?;
+        let rid=format!("{sid}:keepalive:{key}");
+        let provider=p["provider"].as_str().unwrap_or("unknown");let model=p["model"].as_str().unwrap_or("unknown");
+        let usage=if p["usage"].is_null(){None}else{Some(serde_json::from_value::<TokenUsage>(p["usage"].clone())?)};
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms,ended_at_ms) SELECT ?1,id,epoch_no,active_tier,?3,?4,?8,?5,'{}','{}',?6,?7 FROM session WHERE id=?2 ON CONFLICT(id) DO NOTHING",params![rid,sid,provider,model,p["status"].as_str().unwrap_or("failed"),at-p["duration_ms"].as_i64().unwrap_or(0),at,p["thinking"].as_str().unwrap_or("off")])?;
+        record_usage_in_tx(tx,&rid,key,"cache_keepalive",provider,model,"unknown",usage.as_ref(),at)?;
+        tx.execute("UPDATE usage SET native_json=?3,cost_policy_json=?4 WHERE run_id=?1 AND request_key=?2",params![rid,key,p.to_string(),json!({"cost_usd":p["cost_usd"],"basis":p["cost_basis"]}).to_string()])?;
     } else if matches!(kind, "subagent.completed" | "subagent.failed") {
         let call = p["call_id"]
             .as_str()

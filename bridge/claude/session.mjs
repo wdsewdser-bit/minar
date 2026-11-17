@@ -400,6 +400,10 @@ export class ClaudeBridgeSession {
 
   #emitEvent;
   #sdkQuery;
+  #lastSdkOptions = null;
+  #lastSdkCost = 0;
+  #lastSdkModelUsage = {};
+  #probePromise = null;
   #sdkQueryLoader;
   #sdkModuleLoader;
   #sdkInspector;
@@ -626,7 +630,53 @@ export class ClaudeBridgeSession {
     }
   }
 
+  async cacheKeepalive({ timeout_ms = 60000 } = {}) {
+    if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
+    if (this.state !== SessionState.IDLE || this.#activeReader || !this.#lastSdkOptions || !this.sessionId) {
+      throw new BridgeError('KEEPALIVE_NO_BASELINE', 'An idle completed SDK turn is required');
+    }
+    const run = async () => {
+      const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
+      const abortController = new AbortController();
+      // No new configuration path: same real-turn options; only isolation and lifecycle differ.
+      const options = { ...this.#lastSdkOptions, resume: this.sessionId,
+        forkSession: true, persistSession: false, abortController,
+        env: { ...this.#lastSdkOptions.env, CLAUDE_CODE_MAX_OUTPUT_TOKENS: String(Math.max(4, (this.#lastSdkOptions.maxThinkingTokens ?? 0) + 1)) } };
+      const timer = setTimeout(() => abortController.abort(), Math.min(120000, Math.max(1000, timeout_ms)));
+      let q;
+      try {
+        q = queryFn({ prompt: 'Reply with OK only.', options });
+        let usage = null, cost = null, result = null;
+        let truncated = false;
+        try {
+          for await (const msg of q) {
+            if (msg?.type === 'assistant' && msg.message?.usage) usage = msg.message.usage;
+            if (msg?.type === 'result') { result = msg; cost = typeof msg.total_cost_usd === 'number' ? Math.max(0, msg.total_cost_usd - this.#lastSdkCost) : null; usage = msg.usage ?? usage; }
+          }
+        } catch (err) {
+          // SDK turns max_tokens termination into an exception at a one-token cap.
+          // A reported assistant usage proves the request completed; never retry it.
+          if (usage && /response exceeded the \d+ output token maximum/.test(err.message)) truncated = true;
+          else throw err;
+        }
+        if ((!result || result.is_error) && !truncated) throw new BridgeError('KEEPALIVE_FAILED', 'Ephemeral query failed or ended without result');
+        // Never feed these messages through #handleStreamMessage: no session ID, anchors, or UI history changes.
+        const modelUsage = {};
+        for (const [model, current] of Object.entries(result?.modelUsage ?? {})) {
+          const previous = this.#lastSdkModelUsage[model] ?? {};
+          modelUsage[model] = Object.fromEntries(Object.entries(current).map(([k,v]) => [k, typeof v === 'number' && (/^(inputTokens|outputTokens|thinkingTokens|cacheReadInputTokens|cacheCreationInputTokens|cacheCreationEphemeral5mInputTokens|cacheCreationEphemeral1hInputTokens|costUSD|webSearchRequests)$/.test(k)) ? Math.max(0,v-(previous[k]??0)) : v]));
+        }
+        return { usage, cost_usd: cost, model_usage: modelUsage, output_truncated: truncated,
+          max_output_tokens: Number(options.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS) };
+      } finally { clearTimeout(timer); q?.close?.(); }
+    };
+    this.#probePromise = run();
+    try { return await this.#probePromise; } finally { this.#probePromise = null; }
+  }
+
   async sendTurn(params = {}) {
+    // A real turn waits for the ephemeral fork to completely drain.
+    if (this.#probePromise) await this.#probePromise.catch(() => {});
     if (this.#activeReader) {
       throw new BridgeError('READER_ALREADY_ACTIVE', 'Single stream reader already active');
     }
@@ -891,6 +941,8 @@ export class ClaudeBridgeSession {
       },
     });
 
+    // Keep the exact options produced by the real-turn builder, including MCP and thinking.
+    this.#lastSdkOptions = { ...sdkOptions };
     const promptArg = p.streamingInput ? inputQueue : p.prompt;
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
@@ -915,6 +967,8 @@ export class ClaudeBridgeSession {
       }
       this.#handleStreamMessage(msg);
       if (msg?.type === 'result') {
+        this.#lastSdkCost = msg.total_cost_usd ?? 0;
+        this.#lastSdkModelUsage = msg.modelUsage ?? {};
         inputQueue.end();
       }
     }

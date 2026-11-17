@@ -11,6 +11,7 @@ pub mod runtime_bridge;
 pub mod prefetch_outcome;
 pub mod provider_catalog;
 mod decision_settings;
+mod cache_keepalive;
 use auth::{Allowlist, Auth};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},

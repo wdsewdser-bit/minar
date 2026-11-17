@@ -54,6 +54,7 @@ const USAGE: &str = "Harness CLI
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
   harness run \"prompt\" [--session ID] [--json] [--url URL]
   harness sessions [--url URL]
+  harness cache-keepalive [JSON_PATCH] [--url URL] [--no-autostart]
 URL: --url > HARNESS_URL > http://127.0.0.1:8787
 Auth: automatic local login; remote addresses require a pairing code.
 Local serve starts automatically when absent; --no-autostart disables this.
@@ -75,7 +76,7 @@ struct Options {
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.ok_or_else(|| Error::usage(USAGE))?;
-        if !matches!(command.as_str(), "chat" | "run" | "sessions") {
+        if !matches!(command.as_str(), "chat" | "run" | "sessions" | "cache-keepalive") {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
@@ -123,7 +124,7 @@ impl Options {
                     }
                     _ => return Err(Error::usage("Unknown option; use harness --help")),
                 }
-            } else if options.command == "run" && options.prompt.is_none() {
+            } else if matches!(options.command.as_str(),"run"|"cache-keepalive") && options.prompt.is_none() {
                 options.prompt = Some(arg);
             } else {
                 return Err(Error::usage("Unexpected argument"));
@@ -221,6 +222,13 @@ fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
 async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
+    if options.command=="cache-keepalive" {
+        let value=if let Some(raw)=options.prompt {
+            let config:Value=serde_json::from_str(&raw).map_err(|_|Error::usage("cache-keepalive expects a JSON settings patch"))?;
+            rpc.call("cache.keepalive.set",json!({"config":config})).await?
+        } else {rpc.call("cache.keepalive.get",json!({})).await?};
+        println!("{}",serde_json::to_string_pretty(&value).map_err(|e|Error::client(e.to_string()))?);return Ok(0);
+    }
     if options.command == "sessions" {
         let list = rpc.call("session.list", json!({"limit":500})).await?;
         println!("SESSION	STATE	ARCHIVED	LAST ACTIVE (ms)	TITLE	WORKSPACE");

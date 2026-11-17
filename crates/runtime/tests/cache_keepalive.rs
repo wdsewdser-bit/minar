@@ -1,0 +1,250 @@
+use harness_runtime::{
+    actor::{BoxFuture, ModelStream},
+    cache_keepalive::*,
+    *,
+};
+use harness_types::*;
+use std::{
+    sync::{
+        atomic::{AtomicBool, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
+use tokio::sync::Notify;
+use tokio_util::sync::CancellationToken;
+fn test_router_config(baseline_tier: Tier) -> TierRouterConfig {
+    let agy = ProviderId("agy".to_string());
+    let claude = ProviderId("claude".to_string());
+    TierRouterConfig {
+        session_id: SessionId("sess-test".to_string()),
+        baseline_tier,
+        tier_bindings: vec![
+            TierBindingInfo {
+                tier: Tier::Low,
+                primary: TierBindingTarget {
+                    provider_id: agy.clone(),
+                    model_id: "gemini-flash".to_string(),
+                    default_thinking: ThinkingLevel::Off,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::Med,
+                primary: TierBindingTarget {
+                    provider_id: agy.clone(),
+                    model_id: "4h".to_string(),
+                    default_thinking: ThinkingLevel::Medium,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::High,
+                primary: TierBindingTarget {
+                    provider_id: claude.clone(),
+                    model_id: "opus".to_string(),
+                    default_thinking: ThinkingLevel::High,
+                },
+                fallback: None,
+            },
+            TierBindingInfo {
+                tier: Tier::XHigh,
+                primary: TierBindingTarget {
+                    provider_id: claude.clone(),
+                    model_id: "fable".to_string(),
+                    default_thinking: ThinkingLevel::XHigh,
+                },
+                fallback: None,
+            },
+        ],
+        enabled_pool: vec![
+            ModelPoolItem {
+                provider_id: agy.clone(),
+                model_id: "gemini-flash".to_string(),
+                alias: "agy/flash".to_string(),
+                default_thinking: ThinkingLevel::Off,
+                supports_vision: false,
+                context_window: 128_000,
+                max_output_tokens: 8_192,
+            },
+            ModelPoolItem {
+                provider_id: agy,
+                model_id: "4h".to_string(),
+                alias: "agy/4h".to_string(),
+                default_thinking: ThinkingLevel::Medium,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+            },
+            ModelPoolItem {
+                provider_id: claude.clone(),
+                model_id: "opus".to_string(),
+                alias: "claude/opus".to_string(),
+                default_thinking: ThinkingLevel::High,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 16_384,
+            },
+            ModelPoolItem {
+                provider_id: claude,
+                model_id: "fable".to_string(),
+                alias: "claude/fable".to_string(),
+                default_thinking: ThinkingLevel::XHigh,
+                supports_vision: true,
+                context_window: 200_000,
+                max_output_tokens: 32_768,
+            },
+        ],
+    }
+}
+struct Mock {
+    fake: FakeBackend,
+    probes: Arc<AtomicUsize>,
+    gate: Arc<Notify>,
+    started: Arc<Notify>,
+    hold: Arc<AtomicBool>,
+    limit: u32,
+}
+impl Mock {
+    fn new(limit: u32) -> Self {
+        Self {
+            fake: FakeBackend::default(),
+            probes: Arc::new(AtomicUsize::new(0)),
+            gate: Arc::new(Notify::new()),
+            started: Arc::new(Notify::new()),
+            hold: Arc::new(AtomicBool::new(false)),
+            limit,
+        }
+    }
+}
+impl RuntimeBackend for Mock {
+    fn capabilities(&self) -> RequestCapabilities {
+        self.fake.capabilities()
+    }
+    fn run_step(
+        &self,
+        r: PreparedRequest,
+        c: CancellationToken,
+    ) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        self.fake.run_step(r, c)
+    }
+    fn cache_keepalive_policy(&self, _: &PreparedRequest) -> Option<Policy> {
+        let mut s = Settings::default();
+        s.max_idle_keepalives = self.limit;
+        Some(s.resolve("mock", "m", "anthropic", None))
+    }
+    fn cache_keepalive(
+        &self,
+        _: PreparedRequest,
+        _: CancellationToken,
+    ) -> BoxFuture<Result<Probe, ProviderError>> {
+        let n = self.probes.clone();
+        let g = self.gate.clone();
+        let started = self.started.clone();
+        let hold = self.hold.clone();
+        Box::pin(async move {
+            n.fetch_add(1, Ordering::SeqCst);
+            started.notify_one();
+            if hold.load(Ordering::SeqCst) {
+                g.notified().await;
+            }
+            Ok(Probe {
+                hit: Some(true),
+                ..Default::default()
+            })
+        })
+    }
+}
+fn spawn(b: Arc<Mock>) -> SessionActorHandle {
+    SessionActorHandle::spawn(
+        SessionActorConfig::new(
+            SessionId::new("cache-test"),
+            HarnessFeatures::ultra_saver(),
+            test_router_config(Tier::Low),
+        ),
+        b,
+        Arc::new(FakeToolRunner::new()),
+    )
+    .unwrap()
+}
+async fn advance(a: &SessionActorHandle, secs: u64) {
+    tokio::time::advance(Duration::from_secs(secs)).await;
+    tokio::task::yield_now().await;
+    a.snapshot().await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn actor_threshold_limit_reset_and_compaction() {
+    let b = Arc::new(Mock::new(1));
+    b.fake
+        .push_scripts((0..3).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
+    let a = spawn(b.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+    advance(&a, 244).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 0);
+    advance(&a, 1).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 1);
+    a.submit_turn(TurnRequest::new("real again")).await.unwrap();
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 2);
+    a.notify_context_compacted().await.unwrap();
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 2);
+    a.shutdown().await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn no_probe_during_turn_or_after_ttl() {
+    let b = Arc::new(Mock::new(3));
+    let entered = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    b.fake.push_script(
+        FakeStepScript::text_with_cache_read("OK", 8000)
+            .with_barriers(entered.clone(), release.clone()),
+    );
+    let a = spawn(b.clone());
+    let done = a
+        .submit_turn_channel(TurnRequest::new("running"))
+        .await
+        .unwrap();
+    entered.notified().await;
+    advance(&a, 301).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 0);
+    release.notify_one();
+    done.await.unwrap().unwrap();
+    advance(&a, 1).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 0);
+    a.shutdown().await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn real_request_waits_for_probe() {
+    let b = Arc::new(Mock::new(3));
+    b.hold.store(true, Ordering::SeqCst);
+    b.fake
+        .push_scripts((0..2).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
+    let a = spawn(b.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+    tokio::time::advance(Duration::from_secs(245)).await;
+    b.started.notified().await;
+    let mut next = a
+        .submit_turn_channel(TurnRequest::new("queued"))
+        .await
+        .unwrap();
+    assert!(next.try_recv().is_err());
+    assert_eq!(b.fake.recorded_requests().len(), 1);
+    b.gate.notify_one();
+    next.await.unwrap().unwrap();
+    assert_eq!(b.fake.recorded_requests().len(), 2);
+    a.shutdown().await.unwrap();
+}
+#[tokio::test(start_paused = true)]
+async fn zero_never_sends() {
+    let b = Arc::new(Mock::new(0));
+    b.fake
+        .push_script(FakeStepScript::text_with_cache_read("OK", 8000));
+    let a = spawn(b.clone());
+    a.submit_turn(TurnRequest::new("real")).await.unwrap();
+    advance(&a, 245).await;
+    assert_eq!(b.probes.load(Ordering::SeqCst), 0);
+    a.shutdown().await.unwrap();
+}

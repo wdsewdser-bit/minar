@@ -154,6 +154,11 @@ export function createBridgeServer({
           await sendResponse(id, session.getStatus());
           break;
 
+        case 'cache_keepalive': {
+          await sendResponse(id, await session.cacheKeepalive(params));
+          break;
+        }
+
         case 'send_turn':
         case 'rewind': {
           const turnHandle = await session.sendTurn(op === 'rewind' ? { ...params, use_safe_anchor: true } : params);

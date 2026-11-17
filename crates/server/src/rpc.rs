@@ -301,7 +301,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
                                         "turn.send","turn.interrupt","prefetch.skip","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm",
+                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm","cache.keepalive.get","cache.keepalive.set",
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -341,7 +341,7 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
         .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
     // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
     let scope = match known.as_str() {
-        "decision.set" | "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
+        "cache.keepalive.set" | "decision.set" | "provider.save" | "provider.check" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
         | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
             DeviceScope::Manage
         }
@@ -495,6 +495,8 @@ pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, par
             Some(rt) => rt.usage_get(params),
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
+        "cache.keepalive.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.cache_keepalive_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        "cache.keepalive.set" => match &server.runtime {Some(rt)=>rt.registry.cache_keepalive_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "decision.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.decision_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "decision.set" => match &server.runtime {Some(rt)=>rt.registry.decision_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         // 前端聚焦输入框时触发：只做节流后的异步预热，立即返回 / Focus-triggered, throttled, async warm-up.

@@ -209,11 +209,15 @@ struct ChildGuard {
     registry: Arc<ProviderRegistry>,
     id: String,
     cancel: CancellationToken,
+    parent_id:String,
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.cancel.cancel();
+        if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
+        if self.registry.finish_child_cache(&self.id){return;}
+        self.registry.cache_keepalive.child_parents.lock().expect("child parents").remove(&self.id);
         self.registry.agy_mcp().unregister_session(&self.id);
         if let Some(b) = self.registry.claude_bridge() {
             b.close_session(&self.id);
@@ -641,7 +645,10 @@ impl SessionToolRunner {
                 // Provider tool call IDs may repeat across turns; the child invocation is unique.
                 usage_request_key = child_id.clone();
                 let child_cancel = cancel.child_token();
+                *registry.cache_keepalive.subagents.lock().expect("subagents").entry(self.session_id.clone()).or_default()+=1;
+                registry.cache_keepalive.child_parents.lock().expect("child parents").insert(child_id.clone(),self.session_id.clone());
                 let guard = ChildGuard {
+                    parent_id:self.session_id.clone(),
                     registry: registry.clone(),
                     id: child_id.clone(),
                     cancel: child_cancel.clone(),
@@ -875,6 +882,8 @@ impl SessionToolRunner {
             "Handle only the self-contained TaskBrief. Return concise findings, evidence and a safe next step. Never repeat operations marked failed. Follow the parent session permission policy. Tool rationale is an operation purpose, at least 15 non-whitespace characters when enabled."
                 .to_owned(),
         ];
+        let cache_request=PreparedRequest{session_id:SessionId::new(&child_id),run_id:RunId::new(&child_id),step_id:StepId::new("subagent-last"),provider_id:ProviderId::new(&provider_id),model_id:model_id.clone(),tier,thinking,quota_bucket_id:QuotaBucketId::new("subagent"),system_layers:system.clone(),messages:Vec::new(),tools_schema:schema.clone(),max_output_tokens:2048};
+        registry.child_cache_start(cache_request);
         if entry.kind.starts_with("claude") {
             let bridge = registry
                 .claude_bridge()
@@ -882,6 +891,8 @@ impl SessionToolRunner {
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let mut options = ClaudeTurnOptions::with_thinking(thinking);
             options.enable_thinking_tail_strip = Some(false);
+            let ttl=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request).ttl_secs;
+            options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};
             options.mcp_env = Some(ClaudeMcpSessionEnv {
                 endpoint,
                 token,
@@ -920,6 +931,7 @@ impl SessionToolRunner {
                         partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
                     }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
+                        registry.child_cache_usage(&child_id,&usage);
                         partial_state.lock().expect("partial").add_usage(usage);
                     }
                     _ => {}
@@ -948,6 +960,7 @@ impl SessionToolRunner {
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
             };
+            registry.cache_keepalive.agy.lock().expect("cache agy").insert(child_id.clone(),crate::cache_keepalive::AgyBaseline{model:agy_model.to_owned(),cwd:self.workspace_root.to_string_lossy().into_owned(),system:system.clone(),mcp:Some(mcp_env.clone())});
             let mut stream = agy
                 .run_turn(
                     &child_id,
@@ -975,6 +988,7 @@ impl SessionToolRunner {
                         partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
                     }
                     BackendEvent::Model(ModelEvent::Usage { usage }) => {
+                        registry.child_cache_usage(&child_id,&usage);
                         partial_state.lock().expect("partial").add_usage(usage);
                     }
                     _ => {}
@@ -1025,7 +1039,12 @@ impl SessionToolRunner {
                     tools_schema: step_schema,
                     max_output_tokens: 2048,
                 };
-                let wire = provider.prepare(request).map_err(|e| e.to_string())?;
+                let policy=registry.keeper_policy(&request);
+                registry.child_cache_start(request.clone());
+                let mut wire = provider.prepare(request).map_err(|e| e.to_string())?;
+                if matches!(policy.ttl_secs,300|3600){crate::cache_keepalive::set_wire_ttl(&mut wire.payload,policy.ttl_secs);}
+                if wire.payload.get("max_output_tokens").is_some(){wire.payload["store"]=json!(false);}
+                registry.cache_keepalive.native.lock().expect("cache native").insert(child_id.clone(),(provider.clone(),wire.clone()));
                 let mut stream = provider
                     .start(wire, cancel.clone())
                     .await
@@ -1050,7 +1069,8 @@ impl SessionToolRunner {
                             partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
                         }
                         ModelEvent::Usage { usage } => {
-                            partial_state.lock().expect("partial").add_usage(usage);
+                            registry.child_cache_usage(&child_id,&usage);
+                        partial_state.lock().expect("partial").add_usage(usage);
                         }
                         _ => {}
                     }

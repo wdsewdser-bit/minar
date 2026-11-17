@@ -527,6 +527,7 @@ dependencies = [
  "harness-types",
  "keyring",
  "reqwest",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2",
