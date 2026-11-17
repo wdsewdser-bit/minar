@@ -526,6 +526,11 @@ export class HarnessRpcClient {
     this.subscribedSessions = this.subscribedSessions.filter((id) => !dropSet.has(id));
   }
 
+  listModels(providerId?:string,includeDisabled=false) {return this.call<{items:import("./types.ts").ModelPoolItem[]}>("model.list",{provider_id:providerId,include_disabled:includeDisabled});}
+  setModelEnabled(providerId:string,modelId:string,enabled:boolean) {return this.call("model.set_enabled",{provider_id:providerId,model_id:modelId,enabled});}
+  deleteProvider(providerId:string,force=false) {return this.call<import("./types.ts").ProviderDeleteResult>("provider.delete",{provider_id:providerId,force});}
+  deleteDecisionKey(keyId:string) {return this.call("decision.key.delete",{key_id:keyId});}
+  usage(sessionId:string) {return this.call<import("./types.ts").UsageResult>("usage.get",{session_id:sessionId});}
   call<T = unknown>(method: string, params: Record<string, unknown> = {}): Promise<T> {
     if (!this.ws || this.ws.readyState !== 1) {
       return Promise.reject(new Error("WebSocket is not open"));

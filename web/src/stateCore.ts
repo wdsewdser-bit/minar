@@ -34,6 +34,15 @@ export function isMethodUnsupported(
   return false;
 }
 
+export function orderedTurnParts(events:DurableEvent[]):Array<{seq:string;kind:"text"|"reasoning"|"tool";message_id?:string;call_id?:string;text?:string;data:Record<string,unknown>}> {
+  const tools=new Map<string,DurableEvent>();const result:Array<{seq:string;kind:"text"|"reasoning"|"tool";message_id?:string;call_id?:string;text?:string;data:Record<string,unknown>}>=[];
+  for (const e of [...events].sort((a,b)=>compareDecimal(a.seq,b.seq))) {
+    if(e.type==="message.part")result.push({seq:e.seq,kind:e.data.kind as "text"|"reasoning",message_id:String(e.data.message_id),text:String(e.data.text??""),data:e.data});
+    if(e.type==="tool.state") {const id=String(e.data.call_id);const first=tools.get(id);tools.set(id,e);if(!first)result.push({seq:e.seq,kind:"tool",call_id:id,data:e.data});else {const part=result.find(p=>p.call_id===id);if(part)part.data=e.data;}}
+  }
+  return result;
+}
+export function currentQuotaBuckets(usage:import("./types.ts").UsageResult) {const ids=new Set(usage.current_provider?.quota_bucket_ids??[]);return usage.quota_buckets.filter(b=>ids.has(b.quota_bucket_id));}
 export function compareDecimal(a: string, b: string): number {
   const ba = BigInt(a || "0");
   const bb = BigInt(b || "0");
@@ -401,6 +410,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       };
       break;
     }
+    case "context.usage": {
+      next={...next,contextUsage:d as unknown as import("./types.ts").ContextUsage};
+      break;
+    }
     case "input.enqueued": {
       // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
       // Titles come only from the server session field; input events never derive titles locally.
@@ -475,6 +488,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           role: live?.role ?? role,
           text,
           reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
+          thinkingStatus:d.thinking_status as import("./types.ts").ThinkingStatus | undefined,
+          parts:Array.isArray(d.parts)?d.parts:undefined,
+          orderSource:d.order_source as TimelineMessage["orderSource"],
+          attachments:Array.isArray(d.attachments)?d.attachments:undefined,
           rawThinkingTokens: typeof d.raw_thinking_tokens === "number" ? d.raw_thinking_tokens : undefined,
           backend: typeof d.backend === "string" ? d.backend : undefined,
           actualModel: typeof d.actual_model === "string" ? d.actual_model : undefined,
@@ -579,6 +596,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
             attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
             attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
+            thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
             text: String(data.text ?? ""), contentDeferred: data.content_deferred === true, finalized: true,
             seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
