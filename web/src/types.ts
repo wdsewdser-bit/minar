@@ -110,6 +110,8 @@ export interface SnapshotChunk {
 }
 
 export interface TimelineMessage {
+  attachments?: import("./attachmentsCore.ts").UploadedAttachment[];
+  attachmentDelivery?: string;
   rawThinkingTokens?: number;
   backend?: string;
   reasoning?: string;

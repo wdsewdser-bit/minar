@@ -405,7 +405,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
       // Titles come only from the server session field; input events never derive titles locally.
       const id=String(d.message_id ?? d.input_id ?? "");
-      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true})};
+      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
       break;
     }
     case "run.started": {

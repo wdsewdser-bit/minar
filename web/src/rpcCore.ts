@@ -768,6 +768,7 @@ export async function sendComposerDraft(
     session_id: string;
     expected_seq: string;
     text: string;
+    attachments?: string[];
     delivery: "queue" | "steer";
     tier_override?: import("./types.ts").Tier;
     model_override?: string;
@@ -775,11 +776,12 @@ export async function sendComposerDraft(
   onClear: () => void,
 ): Promise<boolean> {
   const trimmed = params.text.trim();
-  if (!trimmed) return false;
+  if (!trimmed && !params.attachments?.length) return false;
   await client.mutate("turn.send", {
     session_id: params.session_id,
     expected_seq: params.expected_seq,
-    content: [{ type: "text", text: trimmed }],
+    content: trimmed ? [{ type: "text", text: trimmed }] : [],
+    ...(params.attachments?.length ? {attachments:params.attachments} : {}),
     delivery: params.delivery,
     ...(params.tier_override ? {tier_override:params.tier_override} : {}),
     ...(params.model_override ? {model_override:params.model_override} : {}),
