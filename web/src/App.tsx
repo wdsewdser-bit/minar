@@ -11,6 +11,7 @@ import { ToolActivity } from "./ToolActivity.tsx";
 import { followTimeline } from "./followScroll.ts";
 import {buildWarning,webCommit} from "./buildVersion.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
+import { makeDecisionWarmer } from "./decisionCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
   HarnessRpcClient,
@@ -192,6 +193,9 @@ export function App() {
       dispatch({ type: "capability.unsupported", method });
     },
   });
+
+  // 输入框聚焦时预热决策后端连接池（前端 30s 节流）/ Warm the decision pool on composer focus (30s client throttle).
+  const warmDecision = makeDecisionWarmer(() => client.call("decision.warm", {}));
 
   /** 重连成功后对一次会话目录，补上离线期间新建的会话并同步归档/排序状态与工作区列表 / Reconcile directory and workspaces. */
   async function refreshSessionDirectory(): Promise<void> {
@@ -1209,6 +1213,7 @@ export function App() {
                 placeholder="输入指令 / Type message..."
                 value={composerText()}
                 onInput={(e) => setComposerText(e.currentTarget.value)}
+                onFocus={() => warmDecision()}
               />
               <button
                 type="submit"

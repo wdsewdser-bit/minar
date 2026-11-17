@@ -213,6 +213,9 @@ pub enum RpcMethod {
     DecisionGet,
     #[serde(rename = "decision.set")]
     DecisionSet,
+    /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.
+    #[serde(rename = "decision.warm")]
+    DecisionWarm,
     #[serde(rename = "auth.login.start")]
     AuthLoginStart,
     #[serde(rename = "auth.login.submit")]
@@ -285,6 +288,7 @@ impl RpcMethod {
         Self::ProviderList,
         Self::DecisionGet,
         Self::DecisionSet,
+        Self::DecisionWarm,
         Self::AuthLoginStart,
         Self::AuthLoginSubmit,
         Self::AuthLoginCancel,
@@ -338,6 +342,7 @@ impl RpcMethod {
             Self::ProviderList => "provider.list",
             Self::DecisionGet => "decision.get",
             Self::DecisionSet => "decision.set",
+            Self::DecisionWarm => "decision.warm",
             Self::AuthLoginStart => "auth.login.start",
             Self::AuthLoginSubmit => "auth.login.submit",
             Self::AuthLoginCancel => "auth.login.cancel",

@@ -301,7 +301,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                                         "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
                                         "turn.send","turn.interrupt","permission.reply",
                                         "tier.list","tier.set","features.get","features.set",
-                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set",
+                                        "provider.list","provider.save","provider.check","model.list","usage.get","decision.get","decision.set","decision.warm",
                                     ]);
                                 }
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
@@ -310,6 +310,12 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                     }
                 }else if method=="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}
                 else if method=="event.subscribe" {
+                    // 订阅会话（打开会话）时预热决策连接 / Subscribing to sessions opens them: warm the pool.
+                    if let Some(rt)=&server.runtime {
+                        if params.get("session_ids").and_then(Value::as_array).is_some_and(|ids|ids.iter().filter_map(Value::as_str).any(|id|id!="global")) {
+                            rt.registry.decision.warm();
+                        }
+                    }
                     let replay=serde_json::from_value::<Subscribe>(params.clone()).map_err(Error::from).and_then(|r|server.dispatcher.begin(&device,r));
                     match replay {Ok(replay)=>{
                         if !send(&mut socket,response(json!(id),Ok(replay.acceptance)),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
@@ -328,7 +334,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
         }
     }
 }
-async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
+pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
     let known = RpcMethod::ALL
         .iter()
         .find(|m| m.as_str() == method)
@@ -429,7 +435,12 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "session.get" => match &server.runtime {
-            Some(rt) => rt.session_get(params),
+            Some(rt) => {
+                // 打开会话后预热决策连接（异步、节流）/ Opening a session warms the decision pool (async, throttled).
+                let result = rt.session_get(params)?;
+                rt.registry.decision.warm();
+                Ok(result)
+            }
             None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
         },
         "session.revert" | "session.compact" => match &server.runtime {
@@ -482,6 +493,8 @@ async fn dispatch(server: &Server, device: &Device, method: &str, params: Value)
         },
         "decision.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.decision_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "decision.set" => match &server.runtime {Some(rt)=>rt.registry.decision_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
+        // 前端聚焦输入框时触发：只做节流后的异步预热，立即返回 / Focus-triggered, throttled, async warm-up.
+        "decision.warm" => match &server.runtime {Some(rt)=>{rt.registry.decision.warm();Ok(json!({"ok":true}))},None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "provider.save" => match &server.runtime {Some(rt)=>rt.provider_save(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "provider.check" => match &server.runtime {Some(rt)=>rt.provider_check(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
         "provider.list" => match &server.runtime {

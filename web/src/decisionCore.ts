@@ -10,6 +10,26 @@ export interface DecisionSettings {
   configured: boolean;
   reason: string | null;
 }
+/** 决策后端预连接的前端节流窗口 / Client-side warm-up throttle window. */
+export const DECISION_WARM_INTERVAL_MS = 30_000;
+
+/** 输入框聚焦时预热决策后端：节流到每窗口一次，失败静默，绝不阻塞发送。
+ *  Warm the decision backend on composer focus: once per window, silent on failure, never blocks sending. */
+export function makeDecisionWarmer(
+  warm: () => Promise<unknown>,
+  intervalMs = DECISION_WARM_INTERVAL_MS,
+  now: () => number = () => Date.now(),
+): () => boolean {
+  let last = Number.NEGATIVE_INFINITY;
+  return () => {
+    const at = now();
+    if (at - last < intervalMs) return false;
+    last = at;
+    void warm().catch(() => {});
+    return true;
+  };
+}
+
 export function decisionNotice(settings: DecisionSettings): string | null {
   if (settings.prefetch_backend !== "gemini") return null;
   return settings.reason ?? (settings.configured ? null : "未配置 key / 决策 API 未配置");

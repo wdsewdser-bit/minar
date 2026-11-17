@@ -4,6 +4,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 pub const ENDPOINT: &str = "https://generativelanguage.googleapis.com/v1beta/decisions";
+/// 预热节流窗口：同一后端 N 秒内只预热一次 / One warm-up per backend per throttle window.
+pub const WARM_INTERVAL: Duration = Duration::from_secs(30);
+/// 连接池空闲保活需长于节流窗口，预热建立的连接才能跨回合复用 / Idle keep-alive outlives the warm window.
+pub const POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(90);
+/// TCP keepalive 探测间隔 / TCP keepalive probe interval.
+pub const TCP_KEEPALIVE: Duration = Duration::from_secs(60);
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct DecisionConfig {
@@ -126,7 +132,7 @@ fn quota_fields(value:&Value, daily:&mut bool, delay_ms:&mut i64) {
     }
 }
 #[derive(Default)]
-pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Mutex<Option<AuditSink>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>, config_gen:Arc<std::sync::atomic::AtomicU64>, key_refreshing:Arc<std::sync::atomic::AtomicBool>, client:Mutex<Option<reqwest::Client>> }
+pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Arc<Mutex<Option<AuditSink>>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>, config_gen:Arc<std::sync::atomic::AtomicU64>, key_refreshing:Arc<std::sync::atomic::AtomicBool>, client:Arc<Mutex<Option<reqwest::Client>>>, warm_at:Arc<Mutex<Option<Instant>>> }
 impl DecisionBackend {
     pub fn config(&self)->DecisionConfig {self.config.lock().expect("decision config").clone()}
     pub fn configure(&self,config:DecisionConfig) {
@@ -182,6 +188,28 @@ impl DecisionBackend {
     fn unavailable<T>(&self,reason:&str)->DecisionResult<T> { *self.reason.lock().expect("decision status")=Some(reason.into()); DecisionResult::Unavailable(reason.into()) }
     pub fn set_key_state_store(&self,states:KeyStates,sink:StateSink){*self.states.lock().expect("key states")=states;*self.state_sink.lock().expect("state sink")=Some(sink);}
     pub fn set_audit_sink(&self,sink:AuditSink){*self.sink.lock().expect("decision audit")=Some(sink);}
+    /// 决策 API 共用的连接池：90 秒空闲保活 + TCP keepalive，预热建立的连接才能跨回合复用。
+    /// Shared pool with a 90s idle timeout and TCP keepalive so a pre-warmed socket survives between turns.
+    fn http_client(&self)->Option<reqwest::Client> {let mut cached=self.client.lock().expect("decision client");if cached.is_none(){*cached=build_client();}cached.clone()}
+    /// 预热决策 API 的连接池，供下一次真实决策直接复用（8787 冷连接约 1s、热连接约 0.56s）。
+    /// 不阻塞调用方：节流后 spawn 异步任务；未启用、配置无效或无可用密钥时什么都不做。
+    /// Warm the decision connection pool. Never blocks: the work is spawned as a task after throttling,
+    /// and a disabled backend, invalid config or missing keys do nothing at all.
+    pub fn warm(&self){let _=self.warm_spawn();}
+    /// 测试可等待的预热入口 / Warm-up entry point whose task the tests can await.
+    fn warm_spawn(&self)->Option<tokio::task::JoinHandle<()>> {
+        let config=self.config();
+        // 决策后端默认关闭（prefetch_backend=low）：预热是空操作 / Disabled by default: a no-op.
+        if config.prefetch_backend!="gemini" || !config.valid() {return None;}
+        {
+            let now=Instant::now();
+            let mut last=self.warm_at.lock().expect("decision warm throttle");
+            if last.is_some_and(|at|now.saturating_duration_since(at)<WARM_INTERVAL) {return None;}
+            *last=Some(now);
+        }
+        let runtime=tokio::runtime::Handle::try_current().ok()?;
+        Some(runtime.spawn(warm_connection(config,Arc::clone(&self.client),Arc::clone(&self.key_cache),Arc::clone(&self.config_gen),Arc::clone(&self.sink))))
+    }
     async fn request(&self,input:String,questions:Value)->DecisionResult<Value> {
         self.request_audited(input,questions,None).await
     }
@@ -212,7 +240,7 @@ impl DecisionBackend {
         let keys=if let Some(keys)=self.cached_keys(){keys}else if let Some(keys)=self.stale_keys_refreshing(&key_config){keys}else{let keys=tokio::task::spawn_blocking(move||key_config.keys()).await.unwrap_or_default();if self.config_gen.load(std::sync::atomic::Ordering::SeqCst)==gen{*self.key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}keys};
         guard.audit.key_lookup_ms=key_start.elapsed().as_millis() as u64;
         if keys.is_empty(){return self.unavailable("未配置 key / 决策 API 未配置");}
-        let client={let mut cached=self.client.lock().expect("decision client");if cached.is_none(){*cached=match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build(){Ok(c)=>Some(c),Err(_)=>return self.unavailable("决策连接不可用")};}cached.as_ref().expect("HTTP client").clone()};
+        let client=match self.http_client(){Some(client)=>client,None=>return self.unavailable("决策连接不可用")};
         let body=json!({"model":config.model,"input":input,"questions":questions}).to_string();
         let mut attempts=0;
         for (index,key) in keys.iter().enumerate() {
@@ -305,6 +333,47 @@ impl DecisionBackend {
     }
 }
 
+/// 预热共用的 HTTP 连接池 / HTTP pool shared by warm-up and real decisions.
+fn build_client()->Option<reqwest::Client> {
+    reqwest::Client::builder().redirect(reqwest::redirect::Policy::none())
+        .pool_idle_timeout(POOL_IDLE_TIMEOUT).tcp_keepalive(TCP_KEEPALIVE).build().ok()
+}
+/// 预热只打决策 API 同一 host 的根路径：不调用生成接口，不消耗模型额度。
+/// Warm-up hits the bare origin of the decision host: no generation endpoint, no model quota.
+fn warm_url(endpoint:&str)->Option<String> {
+    let url=reqwest::Url::parse(endpoint).ok()?;
+    let host=url.host_str()?;
+    let port=url.port().map(|port|format!(":{port}")).unwrap_or_default();
+    Some(format!("{}://{host}{port}/",url.scheme()))
+}
+/// 预热结果写入审计事件（phase="warm"），失败静默但留痕 / Warm results become audit events.
+fn warm_audit(sink:&Mutex<Option<AuditSink>>,result:Value,reason:Option<String>,duration_ms:u64) {
+    if let Some(sink)=sink.lock().expect("decision audit").as_ref() {
+        sink(DecisionAudit{session_id:None,backend:"gemini",duration_ms,key_lookup_ms:0,http_ms:duration_ms,result,fallback:false,reason,key_index:None,key_suffix:None,rotated:false,phase:"warm"});
+    }
+}
+async fn warm_connection(config:DecisionConfig,client:Arc<Mutex<Option<reqwest::Client>>>,key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>,config_gen:Arc<std::sync::atomic::AtomicU64>,sink:Arc<Mutex<Option<AuditSink>>>) {
+    use std::sync::atomic::Ordering;
+    let gen=config_gen.load(Ordering::SeqCst);
+    let cached=key_cache.lock().expect("key cache").as_ref().filter(|(g,at,_)|*g==gen && at.elapsed()<Duration::from_secs(60)).map(|(_,_,keys)|keys.clone());
+    let keys=match cached {Some(keys)=>keys,None=>{
+        let lookup=config.clone();
+        let keys=tokio::task::spawn_blocking(move||lookup.keys()).await.unwrap_or_default();
+        if config_gen.load(Ordering::SeqCst)==gen {*key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}
+        keys
+    }};
+    // 密钥不可用时什么都不做 / No usable key means no request at all.
+    if keys.is_empty() {return;}
+    let Some(url)=warm_url(&config.endpoint) else {return;};
+    let client={let mut cached=client.lock().expect("decision client");if cached.is_none(){*cached=build_client();}cached.clone()};
+    let Some(client)=client else {warm_audit(&sink,json!({"status":"unavailable"}),Some("决策连接不可用".into()),0);return;};
+    let started=Instant::now();
+    match client.head(&url).timeout(Duration::from_millis(config.timeout_ms.clamp(200,1500))).send().await {
+        Ok(response)=>{let ms=started.elapsed().as_millis() as u64;warm_audit(&sink,json!({"status":"warm","http_status":response.status().as_u16()}),None,ms);}
+        Err(error)=>{let ms=started.elapsed().as_millis() as u64;warm_audit(&sink,json!({"status":"unavailable"}),Some(if error.is_timeout(){"预热超时 / warm timeout".into()}else{"预热连接失败 / warm connection failed".into()}),ms);}
+    }
+}
+
 #[cfg(test)]
 mod tests {
     /// 回归（8787 key_lookup_ms≈300）：缓存过期后不再同步读密钥，先用旧值并后台刷新。
@@ -394,6 +463,39 @@ mod tests {
         let bad=backend.decide_turn("s1".into(),"inspect".into(),[("file_3".into(),"f3".into())].into(),BTreeMap::new()).await;
         let _=task2.await;
         assert!(matches!(bad,DecisionResult::Unavailable(_)));
+    }
+
+    /// 预热节流：连续触发只发一次请求；后端关闭（默认 low）时不发任何请求。
+    /// Warm-up throttle: repeated triggers send one request; a disabled backend sends none.
+    #[tokio::test]
+    async fn warm_up_is_throttled_and_never_runs_when_the_backend_is_disabled() {
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        async fn counting_server()->(String,Arc<AtomicUsize>,tokio::task::JoinHandle<()>) {
+            use tokio::io::{AsyncReadExt,AsyncWriteExt};
+            let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+            let url=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
+            let hits=Arc::new(AtomicUsize::new(0));let counter=hits.clone();
+            let task=tokio::spawn(async move{loop{let Ok((mut sock,_))=listener.accept().await else{break;};counter.fetch_add(1,Ordering::SeqCst);
+                tokio::spawn(async move{let mut buf=[0u8;2048];let _=sock.read(&mut buf).await;let _=sock.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n").await;});}});
+            (url,hits,task)
+        }
+        let (endpoint,hits,task)=counting_server().await;
+        let enabled=DecisionBackend::default();
+        *enabled.config.lock().unwrap()=DecisionConfig{endpoint:endpoint.clone(),api_key_env:"HARNESS_DECISION_WARM_UNIT_KEY".into(),prefetch_backend:"gemini".into(),timeout_ms:500,..Default::default()};
+        let gen=enabled.config_gen.load(Ordering::SeqCst);
+        *enabled.key_cache.lock().unwrap()=Some((gen,Instant::now(),vec!["warm-unit-key".into()]));
+        enabled.warm_spawn().expect("enabled backend warms once").await.unwrap();
+        assert_eq!(hits.load(Ordering::SeqCst),1,"the warm request must reach the decision host once");
+        for _ in 0..4 {assert!(enabled.warm_spawn().is_none(),"calls inside the throttle window must not spawn another warm-up");}
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst),1,"throttled calls must not open a second connection");
+        let disabled=DecisionBackend::default();
+        *disabled.config.lock().unwrap()=DecisionConfig{endpoint,api_key_env:"HARNESS_DECISION_WARM_UNIT_KEY".into(),timeout_ms:500,..Default::default()};
+        *disabled.key_cache.lock().unwrap()=Some((gen,Instant::now(),vec!["warm-unit-key".into()]));
+        assert!(disabled.warm_spawn().is_none(),"a disabled decision backend must not warm");
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(hits.load(Ordering::SeqCst),1,"a disabled backend must never issue a request");
+        task.abort();
     }
 }
 
