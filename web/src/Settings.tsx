@@ -1,9 +1,13 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show, createEffect, createMemo, createSignal, onMount, type JSX } from "solid-js";
 import { ModelChoice } from "./ModelChoice.tsx";
-import { DecisionSettings } from "./DecisionSettings.tsx";
-import type { DecisionSettings as DecisionConfig } from "./decisionCore.ts";
+import { DecisionSection } from "./DecisionSettings.tsx";
+import { ProvidersSection, EMPTY_PROVIDER_DRAFT } from "./Providers.tsx";
+import { Devices, type DevicesProps } from "./Devices.tsx";
+import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
+import { describeScopes } from "./pairingCore.ts";
+import { langPref, setLangPref, setThemePref, themePref, type ThemePref } from "./prefs.ts";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -14,239 +18,438 @@ import {
   detectPreset,
   updateTierBinding,
 } from "./settingsCore.ts";
-import type {
-  FeaturePreset,
-  HarnessFeatures,
-  ModelPoolItem,
-  ThinkingLevel,
-  Tier,
-  TierBindingInfo,
-  TierBindingTarget,
-} from "./types.ts";
+import {
+  featureSaveRequest,
+  runSaveItems,
+  sameBinding,
+  summarizeSave,
+  validateProviderDraft,
+  type ProviderDraft,
+  type SaveItem,
+  type SaveResult,
+} from "./settingsSave.ts";
+import type { FeaturePreset, HarnessFeatures, ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import { Icon, Toggle } from "./ui.tsx";
+
+export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "devices" | "appearance";
+export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
+  ["features", "功能与预设"],
+  ["tiers", "模型档位"],
+  ["decision", "决策 API"],
+  ["providers", "供应商与账户"],
+  ["devices", "手机与设备"],
+  ["appearance", "外观与语言"],
+];
+
+/** 九个开关的中文说明；原始 key 只在“高级”里显示 / Chinese descriptions; raw keys live under Advanced. */
+const FLAG_DESC: Record<string, string> = {
+  enable_prefetch: "回答前先定位相关源码切片，减少主模型自己读文件",
+  enable_rationale: "要求模型给出简短理由，并结晶冗长的思考",
+  enable_rewind_squash: "回退时把检查点之间的微事务折叠成摘要",
+  enable_thinking_tail_strip: "回合空闲后剥离末尾的思考块，缩短上下文",
+  enable_silent_preflight: "批量操作前做两层静默预检",
+  enable_skeletal_handoff: "上下文约 15k 时抽骨换窗，历史进入章节塔",
+  enable_inline_notes: "从回复正文的 <note> 中流式提取账本笔记",
+  enable_anti_slump: "low 档模型表现下滑时启用防滑坡保护",
+  enable_bash_compress: "bash 退出码为 0 时静默折叠日志",
+};
 
 export interface SettingsProps {
+  section: SettingsSection;
+  onSection: (s: SettingsSection) => void;
   loadDecision?: () => Promise<DecisionConfig>;
   saveDecision?: (config: Partial<DecisionConfig>, key?: string) => Promise<DecisionConfig>;
   tiers: TierBindingInfo[];
   providers: ProviderStatus[];
-  onConfigure: () => void;
-  onRecheck: (id:string) => Promise<void>;
+  onRecheck: (id: string) => Promise<void>;
+  onSaveProvider: (provider: Record<string, unknown>) => Promise<string>;
   availableModels: ModelPoolItem[];
   features: HarnessFeatures;
   activePreset: FeaturePreset | null;
   advertisedMethods?: string[];
   unsupportedMethods: Record<string, boolean>;
   onSaveTier: (scope: "machine" | "project", binding: TierBindingInfo) => Promise<void>;
-  onApplyPreset: (preset: FeaturePreset, features: HarnessFeatures) => Promise<void>;
-  onToggleFeature: (patch: Partial<HarnessFeatures>, nextFeatures: HarnessFeatures) => Promise<void>;
-  onClose?: () => void;
+  onSaveFeatures: (req: { kind: "preset"; preset: FeaturePreset } | { kind: "patch"; patch: Partial<HarnessFeatures> }, next: HarnessFeatures) => Promise<void>;
+  onDirtyChange?: (dirty: boolean) => void;
+  devices: DevicesProps & { canManage: boolean; deviceId?: string; scopes: string[] };
+  runStrip?: JSX.Element;
 }
 
+/**
+ * 设置外壳：左侧分区导航 + 底部吸附保存条 / Settings shell with section nav and a sticky save bar.
+ * 所有配置先改草稿；切分区不丢草稿；保存逐接口执行并逐项报告 / Drafts survive section switches.
+ */
 export function Settings(props: SettingsProps) {
   const [scope, setScope] = createSignal<"machine" | "project">("machine");
-  const [savingKey, setSavingKey] = createSignal<string | null>(null);
-  const [feedback, setFeedback] = createSignal<string | null>(null);
+  const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
+  const [featureDraft, setFeatureDraft] = createSignal<HarnessFeatures | null>(null);
+  const [presetDraft, setPresetDraft] = createSignal<FeaturePreset | null>(null);
+  const [decisionSaved, setDecisionSaved] = createSignal<DecisionConfig>();
+  const [decisionDraft, setDecisionDraft] = createSignal<DecisionConfig>();
+  const [decisionKey, setDecisionKey] = createSignal("");
+  const [decisionError, setDecisionError] = createSignal("");
+  const [decisionBusy, setDecisionBusy] = createSignal(false);
+  const [providerDraft, setProviderDraft] = createSignal<ProviderDraft>({ ...EMPTY_PROVIDER_DRAFT });
+  const [checkBusy, setCheckBusy] = createSignal("");
+  const [checkError, setCheckError] = createSignal("");
+  const [saving, setSaving] = createSignal(false);
+  const [results, setResults] = createSignal<SaveResult[]>([]);
 
-  const tierUnavailable = () =>
-    isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
-  const featuresUnavailable = () =>
-    isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
+  const tierUnavailable = () => isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "tier.set");
+  const featuresUnavailable = () => isMethodUnsupported(props.advertisedMethods ?? [], props.unsupportedMethods, "features.set");
 
-  const handleTargetChange = async (tier: Tier, role: "primary" | "fallback", target: TierBindingTarget) => {
-    const next = updateTierBinding(props.tiers, tier, role, target).find(t=>t.tier===tier)!;
-    setSavingKey("tier:"+tier);setFeedback(null);
-    try {await props.onSaveTier(scope(),next);setFeedback("已保存 / Saved: "+tier);}catch(e){setFeedback(e instanceof Error?e.message:String(e));}finally{setSavingKey(null);}
+  const loadDecision = async () => {
+    if (!props.loadDecision) return;
+    setDecisionBusy(true);
+    try {
+      const s = await props.loadDecision();
+      setDecisionSaved(s);
+      setDecisionDraft({ ...s });
+      setDecisionError("");
+    } catch {
+      setDecisionError("当前后端不支持决策设置");
+    } finally {
+      setDecisionBusy(false);
+    }
+  };
+  onMount(() => void loadDecision());
+
+  // ---- 草稿与脏项 / drafts and dirty items ----
+  const savedBinding = (tier: Tier): TierBindingInfo =>
+    props.tiers.find((t) => t.tier === tier) ?? {
+      tier,
+      primary: { provider_id: "agy", model_id: "gemini-4-hydrogen-high", default_thinking: "medium" as ThinkingLevel },
+      fallback: null,
+    };
+  const binding = (tier: Tier) => tierDrafts()[tier] ?? savedBinding(tier);
+  const editTier = (tier: Tier, role: "primary" | "fallback", target: TierBindingTarget | null) => {
+    const base = TIER_ORDER.map((t) => binding(t));
+    const next = updateTierBinding(base, tier, role, target).find((t) => t.tier === tier)!;
+    setTierDrafts((d) => ({ ...d, [tier]: next }));
+  };
+  const dirtyTiers = createMemo(() => TIER_ORDER.filter((t) => tierDrafts()[t] && !sameBinding(tierDrafts()[t], savedBinding(t))));
+  const features = () => featureDraft() ?? props.features;
+  const featureReq = createMemo(() => (featureDraft() ? featureSaveRequest(props.features, featureDraft()!, presetDraft()) : null));
+  const decisionDirty = createMemo(() => {
+    const d = decisionDraft();
+    const s = decisionSaved();
+    if (!d || !s) return false;
+    return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
+  });
+  const providerDirty = createMemo(() => {
+    const d = providerDraft();
+    if (!d.id.trim() && !d.url.trim() && !d.keyEnv.trim()) return false;
+    const existing = props.providers.find((p) => p.provider_id === d.id);
+    return !existing || existing.base_url !== d.url || existing.api_key_env !== d.keyEnv || existing.kind !== d.kind;
+  });
+  const scopeLabel = () => (scope() === "machine" ? "本机" : "项目");
+  const dirtyLabels = createMemo(() => [
+    ...(decisionDirty() ? ["决策 API"] : []),
+    ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
+    ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
+    ...(providerDirty() ? [`供应商 ${providerDraft().id || "（未填 ID）"}`] : []),
+  ]);
+  createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0));
+
+  const discard = () => {
+    setTierDrafts({});
+    setFeatureDraft(null);
+    setPresetDraft(null);
+    const s = decisionSaved();
+    if (s) setDecisionDraft({ ...s });
+    setDecisionKey("");
+    setProviderDraft({ ...EMPTY_PROVIDER_DRAFT });
+    setResults([]);
   };
 
-  const handleClearFallback = async (tier: Tier) => {
-    const nextTiers = updateTierBinding(props.tiers, tier, "fallback", null);
-    const nextBinding = nextTiers.find((t) => t.tier === tier)!;
-    setSavingKey(`tier:${tier}`);
+  const save = async () => {
+    if (saving()) return;
+    const items: SaveItem[] = [];
+    if (decisionDirty() && props.saveDecision) {
+      const draft = decisionDraft()!;
+      items.push({
+        key: "decision",
+        label: "决策 API",
+        run: async () => {
+          const secret = decisionKey();
+          setDecisionKey("");
+          const s = await props.saveDecision!(decisionPatch(draft), secret.trim() ? secret : undefined);
+          setDecisionSaved(s);
+          setDecisionDraft({ ...s });
+        },
+        describeError: () => "保存失败，请检查连接或改用环境变量引用（已清空输入的密钥，需重新填写）",
+      });
+    }
+    const targetScope = scope();
+    for (const tier of dirtyTiers()) {
+      const next = tierDrafts()[tier]!;
+      items.push({
+        key: `tier:${tier}`,
+        label: `档位 ${tier}（${targetScope === "machine" ? "本机" : "项目"}）`,
+        run: async () => {
+          await props.onSaveTier(targetScope, next);
+          setTierDrafts((d) => { const n = { ...d }; delete n[tier]; return n; });
+        },
+      });
+    }
+    const req = featureReq();
+    if (req && featureDraft()) {
+      const next = featureDraft()!;
+      items.push({
+        key: "features",
+        label: req.kind === "preset" ? "功能预设" : "功能开关",
+        run: async () => {
+          await props.onSaveFeatures(req, next);
+          setFeatureDraft(null);
+          setPresetDraft(null);
+        },
+      });
+    }
+    if (providerDirty()) {
+      const d = providerDraft();
+      items.push({
+        key: "provider",
+        label: `供应商 ${d.id || "（未填 ID）"}`,
+        run: async () => {
+          const invalid = validateProviderDraft(d);
+          if (invalid) throw new Error(invalid);
+          const note = await props.onSaveProvider({ id: d.id, kind: d.kind, base_url: d.url, api_key_env: d.keyEnv, models: props.providers.find((p) => p.provider_id === d.id)?.models ?? [] });
+          setProviderDraft({ ...EMPTY_PROVIDER_DRAFT });
+          return note;
+        },
+      });
+    }
+    if (items.length === 0) return;
+    setSaving(true);
     try {
-      await props.onSaveTier(scope(), nextBinding);
-      setFeedback(`已清除备选 / Cleared fallback: ${tier}`);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setResults(await runSaveItems(items));
     } finally {
-      setSavingKey(null);
+      setSaving(false);
     }
   };
 
-  const handlePresetClick = async (preset: FeaturePreset) => {
-    const nextFeatures = applyPreset(preset);
-    setSavingKey(`preset:${preset}`);
-    setFeedback(null);
+  const refreshDecision = () => {
+    if (decisionDirty() && !window.confirm("决策 API 有未保存的改动，刷新会用服务端配置覆盖草稿。继续？")) return;
+    setDecisionKey("");
+    void loadDecision();
+  };
+
+  const recheck = async (id: string) => {
+    setCheckBusy(id);
+    setCheckError("");
     try {
-      await props.onApplyPreset(preset, nextFeatures);
-      setFeedback(`已应用预设 / Applied preset: ${preset}`);
+      await props.onRecheck(id);
     } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
+      setCheckError(err instanceof Error ? err.message : String(err));
     } finally {
-      setSavingKey(null);
+      setCheckBusy("");
     }
   };
 
-  const handleFlagToggle = async (key: keyof HarnessFeatures, value: boolean | string) => {
-    const patch = { [key]: value } as Partial<HarnessFeatures>;
-    const nextFeatures: HarnessFeatures = { ...props.features, ...patch };
-    setSavingKey(`flag:${String(key)}`);
-    setFeedback(null);
-    try {
-      await props.onToggleFeature(patch, nextFeatures);
-    } catch (err) {
-      setFeedback(err instanceof Error ? err.message : String(err));
-    } finally {
-      setSavingKey(null);
-    }
-  };
-
-  const currentPreset = () => props.activePreset ?? detectPreset(props.features);
+  const summary = () => summarizeSave(results());
+  const currentPreset = () => presetDraft() ?? (featureDraft() ? detectPreset(featureDraft()!) : props.activePreset ?? detectPreset(props.features));
+  const sectionTitle = () => SETTINGS_SECTIONS.find(([id]) => id === props.section)?.[1] ?? "";
 
   return (
-    <section class="settings-panel" aria-label="Settings / 设置">
-      <div class="panel-header">
-        <div>
-          <h2>设置 / Settings</h2>
-          <p class="muted">四档位模型改绑 & 全功能模块化开关 / 4-Tier Bindings & Feature Flags</p>
-        </div>
-        <Show when={props.onClose}>
-          <button type="button" class="btn-secondary" onClick={() => props.onClose?.()}>
-            返回 / Back
-          </button>
-        </Show>
-      </div>
+    <div class="settings">
+      <nav class="settings-nav" aria-label="设置分区">
+        <For each={SETTINGS_SECTIONS}>
+          {([id, label]) => (
+            <button type="button" class={props.section === id ? "nav-item on" : "nav-item"} aria-current={props.section === id ? "page" : undefined} onClick={() => props.onSection(id)}>
+              <span>{label}</span>
+              <Show when={(id === "tiers" && dirtyTiers().length > 0) || (id === "features" && !!featureReq()) || (id === "decision" && decisionDirty()) || (id === "providers" && providerDirty())}>
+                <span class="dirty-dot" aria-label="有未保存改动" />
+              </Show>
+            </button>
+          )}
+        </For>
+      </nav>
+      <div class="settings-body">
+        <div class="settings-scroll">
+          <div class="settings-inner">
+            {props.runStrip}
+            <h2>{sectionTitle()}</h2>
 
-      <Show when={props.loadDecision && props.saveDecision}><DecisionSettings load={props.loadDecision!} save={props.saveDecision!} /></Show>
-      <Show when={feedback() }>
-        <div class="notice-banner" role="status">
-          {feedback()}
-        </div>
-      </Show>
+            <Show when={props.section === "features"}>
+              <p class="lead">先选预设，再按需微调。改动先进入草稿，点底部“保存”才生效。</p>
+              <Show when={featuresUnavailable()}><p class="inline-alert">当前服务不支持修改功能开关（features.set 不可用）</p></Show>
+              <div class="presets">
+                <For each={PRESET_META}>
+                  {(preset) => (
+                    <button
+                      type="button"
+                      class={currentPreset() === preset.id ? "preset on" : "preset"}
+                      aria-pressed={currentPreset() === preset.id}
+                      disabled={featuresUnavailable()}
+                      onClick={() => { setFeatureDraft(applyPreset(preset.id)); setPresetDraft(preset.id); }}
+                    >
+                      <b>{preset.zh}</b>
+                      <span>{preset.descZh}</span>
+                    </button>
+                  )}
+                </For>
+              </div>
+              <Show when={presetDraft() && featureReq()?.kind === "preset"}><p class="muted">已在草稿里应用预设“{PRESET_META.find((p) => p.id === presetDraft())?.zh}”，保存后生效。</p></Show>
+              <div class="card">
+                <For each={FEATURE_FLAGS_META}>
+                  {(flag) => (
+                    <div class="row">
+                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{FLAG_DESC[flag.key] ?? ""}</div></div>
+                      <Toggle label={flag.zh} disabled={featuresUnavailable()} checked={Boolean(features()[flag.key])} onChange={(v) => { setFeatureDraft({ ...features(), [flag.key]: v }); setPresetDraft(null); }} />
+                    </div>
+                  )}
+                </For>
+                <div class="row">
+                  <div class="row-l"><div>防滑坡模式</div><div class="row-d">low 档表现下滑时如何接手</div></div>
+                  <select aria-label="防滑坡模式" disabled={featuresUnavailable()} value={features().anti_slump_mode ?? "subagent"} onChange={(e) => { setFeatureDraft({ ...features(), anti_slump_mode: e.currentTarget.value as HarnessFeatures["anti_slump_mode"] }); setPresetDraft(null); }}>
+                    <option value="subagent">派 med 子代理接手，不换主模型</option>
+                    <option value="borrow">旧版：下一回合临时升到 med 档</option>
+                  </select>
+                </div>
+                <div class="row">
+                  <div class="row-l"><div>工具面模式</div><div class="row-d">提供给模型的工具集合</div></div>
+                  <select aria-label="工具面模式" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(e) => { setFeatureDraft({ ...features(), tool_surface_mode: e.currentTarget.value as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}>
+                    <option value="compact_2">极限双工具</option>
+                    <option value="classic_tools">经典 8 工具</option>
+                  </select>
+                </div>
+              </div>
+              <details class="advanced">
+                <summary>高级：内部标志名</summary>
+                <dl class="facts mono">
+                  <For each={FEATURE_FLAGS_META}>{(flag) => <><dt>{flag.key}</dt><dd>{String(Boolean(features()[flag.key]))}</dd></>}</For>
+                  <dt>anti_slump_mode</dt><dd>{features().anti_slump_mode ?? "subagent"}</dd>
+                  <dt>tool_surface_mode</dt><dd>{features().tool_surface_mode}</dd>
+                  <dt>active_preset</dt><dd>{props.activePreset ?? detectPreset(props.features) ?? "—"}</dd>
+                </dl>
+              </details>
+            </Show>
 
-      <div class="card">
-        <div class="card-header">
-          <h3>四档位模型绑定 / Four-Tier Model Bindings</h3>
-          <div class="row-gap">
-            <label class="muted">作用域 / Scope:</label>
-            <select
-              value={scope()}
-              onChange={(e) => setScope(e.currentTarget.value as "machine" | "project")}
-            >
-              <option value="machine">machine (机器级)</option>
-              <option value="project">project (项目级)</option>
-            </select>
-            <Show when={tierUnavailable()}>
-              <span class="badge-warn">tier.set 不可用 / Unavailable (CAPABILITY_UNSUPPORTED)</span>
+            <Show when={props.section === "tiers"}>
+              <p class="lead">四个档位各绑定一个主模型和可选备选模型。会话里选“自动”时，按任务难度在档位之间切换。</p>
+              <div class="card">
+                <div class="row">
+                  <div class="row-l"><div>保存目标</div><div class="row-d">切换不会丢草稿，只改变保存写到哪里</div></div>
+                  <select aria-label="作用范围" value={scope()} onChange={(e) => setScope(e.currentTarget.value as "machine" | "project")}>
+                    <option value="machine">本机（所有项目）</option>
+                    <option value="project">当前项目</option>
+                  </select>
+                </div>
+              </div>
+              <Show when={tierUnavailable()}><p class="inline-alert">当前服务不支持修改档位（tier.set 不可用）</p></Show>
+              <div class="tier-grid">
+                <For each={TIER_ORDER}>
+                  {(tier) => (
+                    <div class="card tier-card" data-tier={tier}>
+                      <div class="tier-head">
+                        <strong>{TIER_LABELS[tier].zh}</strong>
+                        <Show when={dirtyTiers().includes(tier)}><span class="tag ac">未保存</span></Show>
+                      </div>
+                      <div class="tier-row">
+                        <span class="tier-k">主模型</span>
+                        <div class="tier-v"><ModelChoice target={binding(tier).primary} providers={props.providers} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "primary", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} /></div>
+                      </div>
+                      <div class="tier-row">
+                        <span class="tier-k">备选</span>
+                        <div class="tier-v">
+                          <Show
+                            when={binding(tier).fallback}
+                            fallback={
+                              <button type="button" class="btn-link" disabled={tierUnavailable() || saving() || !props.providers.some((p) => p.available)} onClick={() => { const p = props.providers.find((x) => x.available); if (p) editTier(tier, "fallback", { provider_id: p.provider_id, model_id: p.models[0] ?? "", default_thinking: "off" }); }}>
+                                <Icon name="plus" size={14} /> 添加备选
+                              </button>
+                            }
+                          >
+                            {(fb) => (
+                              <>
+                                <ModelChoice target={fb()} providers={props.providers} disabled={tierUnavailable() || saving()} onChange={(t) => editTier(tier, "fallback", t)} onConfigure={() => props.onSection("providers")} onRecheck={props.onRecheck} />
+                                <button type="button" class="btn-ghost btn-sm" disabled={tierUnavailable() || saving()} onClick={() => editTier(tier, "fallback", null)}>清除备选</button>
+                              </>
+                            )}
+                          </Show>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </For>
+              </div>
+            </Show>
+
+            <Show when={props.section === "decision"}>
+              <Show when={props.loadDecision} fallback={<p class="muted">当前连接不提供决策设置。</p>}>
+                <DecisionSection
+                  settings={decisionDraft()}
+                  loadError={decisionError()}
+                  keyText={decisionKey()}
+                  onKey={setDecisionKey}
+                  patch={(v) => setDecisionDraft((s) => (s ? { ...s, ...v } : s))}
+                  onRefresh={refreshDecision}
+                  busy={decisionBusy() || saving()}
+                />
+              </Show>
+            </Show>
+
+            <Show when={props.section === "providers"}>
+              <ProvidersSection items={props.providers} draft={providerDraft()} onDraft={setProviderDraft} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} />
+            </Show>
+
+            <Show when={props.section === "devices"}>
+              <h3 class="group-h">当前设备</h3>
+              <div class="card">
+                <div class="row"><div class="row-l"><div>设备 ID</div></div><span class="mono">{props.devices.deviceId ? props.devices.deviceId.slice(0, 8) : "—"}</span></div>
+                <div class="row"><div class="row-l"><div>权限</div></div><span>{describeScopes(props.devices.scopes)}</span></div>
+                <div class="row"><div class="row-l"><div>连接</div></div><span>{props.devices.connected ? "已连接" : "未连接"}</span></div>
+              </div>
+              <Show when={props.devices.canManage} fallback={<p class="muted">当前设备没有管理（manage）权限，不能生成配对码或撤销设备。</p>}>
+                <Devices {...props.devices} />
+              </Show>
+            </Show>
+
+            <Show when={props.section === "appearance"}>
+              <p class="lead">外观偏好只保存在这台设备的浏览器里，立即生效，不需要保存。</p>
+              <div class="card">
+                <div class="row">
+                  <div class="row-l"><div>主题</div></div>
+                  <div class="segmented" role="radiogroup" aria-label="主题">
+                    <For each={[["dark", "深色"], ["light", "浅色"], ["system", "跟随系统"]] as Array<[ThemePref, string]>}>
+                      {([id, label]) => <button type="button" role="radio" aria-checked={themePref() === id} class={themePref() === id ? "on" : ""} onClick={() => setThemePref(id)}>{label}</button>}
+                    </For>
+                  </div>
+                </div>
+                <div class="row">
+                  <div class="row-l"><div>语言</div><div class="row-d">目前只提供中文界面；English 尚未实现，选项为占位</div></div>
+                  <select aria-label="界面语言" value={langPref()} onChange={(e) => setLangPref(e.currentTarget.value as "zh" | "en")}>
+                    <option value="zh">中文</option>
+                    <option value="en" disabled>English（暂未提供）</option>
+                  </select>
+                </div>
+              </div>
             </Show>
           </div>
         </div>
 
-        <div class="tier-grid">
-          <For each={TIER_ORDER}>
-            {(tierName) => {
-              const binding = () =>
-                props.tiers.find((t) => t.tier === tierName) ?? {
-                  tier: tierName,
-                  primary: { provider_id: "agy", model_id: "gemini-4-hydrogen-high", default_thinking: "medium" as ThinkingLevel },
-                  fallback: null,
-                };
-              return (
-                <div class="tier-card" data-tier={tierName}>
-                  <div class="tier-title">
-                    <strong>{TIER_LABELS[tierName].zh}</strong>
-                    <span class="muted">{TIER_LABELS[tierName].en}</span>
-                    <Show when={savingKey() === `tier:${tierName}`}>
-                      <span class="muted">保存中...</span>
-                    </Show>
-                  </div>
-
-                  <div class="tier-row"><span class="role-label">主 / Primary</span>
-                    <ModelChoice target={binding().primary} providers={props.providers} disabled={tierUnavailable() || !!savingKey()} onChange={t=>void handleTargetChange(tierName,"primary",t)} onConfigure={props.onConfigure} onRecheck={props.onRecheck}/>
-                  </div>
-                  <div class="tier-row"><span class="role-label">备 / Fallback</span>
-                    <Show when={binding().fallback} fallback={<button disabled={!!savingKey() || !props.providers.some(p=>p.available)} onClick={()=>{const p=props.providers.find(p=>p.available);if(p)void handleTargetChange(tierName,"fallback",{provider_id:p.provider_id,model_id:p.models[0]??"",default_thinking:"off"});}}>添加备选 / Add fallback</button>}>
-                      {fb=><><ModelChoice target={fb()} providers={props.providers} disabled={tierUnavailable() || !!savingKey()} onChange={t=>void handleTargetChange(tierName,"fallback",t)} onConfigure={props.onConfigure} onRecheck={props.onRecheck}/><button onClick={()=>void handleClearFallback(tierName)}>清除 / Clear</button></>}
-                    </Show>
-                  </div>
-                </div>
-              );
-            }}
-          </For>
+        <div class={`savebar tone-${saving() ? "saving" : summary().tone}`} role="region" aria-label="保存">
+          <div class="savebar-msg" role="status">
+            <Show when={!saving()} fallback={<span>正在保存…</span>}>
+              <Show when={dirtyLabels().length > 0} fallback={<span class="muted">{results().length > 0 ? "" : "没有未保存的改动"}</span>}>
+                <span>有 {dirtyLabels().length} 项未保存：{dirtyLabels().join("、")}</span>
+              </Show>
+              <Show when={results().length > 0}>
+                <span class={`save-summary ${summary().tone}`}>{summary().text}</span>
+                <details class="save-details">
+                  <summary>逐项结果</summary>
+                  <ul>
+                    <For each={results()}>{(r) => <li class={r.ok ? "ok" : "fail"}><Icon name={r.ok ? "check" : "alert"} size={13} /> {r.label}：{r.message}</li>}</For>
+                  </ul>
+                </details>
+              </Show>
+            </Show>
+          </div>
+          <button type="button" class="btn-secondary btn-sm" disabled={saving() || dirtyLabels().length === 0} onClick={discard}>放弃</button>
+          <button type="button" class="btn-primary btn-sm" disabled={saving() || dirtyLabels().length === 0} onClick={() => void save()}>保存</button>
         </div>
       </div>
-
-      <div class="card">
-        <div class="card-header">
-          <h3>全功能开关与一键预设 / Feature Flags & Presets</h3>
-          <Show when={featuresUnavailable()}>
-            <span class="badge-warn">features.set 不可用 / Unavailable (CAPABILITY_UNSUPPORTED)</span>
-          </Show>
-        </div>
-
-        <div class="preset-row">
-          <For each={PRESET_META}>
-            {(preset) => (
-              <button
-                type="button"
-                class={currentPreset() === preset.id ? "preset-btn active" : "preset-btn"}
-                disabled={featuresUnavailable()}
-                onClick={() => handlePresetClick(preset.id)}
-              >
-                <strong>{preset.zh} / {preset.en}</strong>
-                <span class="muted">{preset.descZh}</span>
-              </button>
-            )}
-          </For>
-        </div>
-
-        <div class="flags-grid">
-          <For each={FEATURE_FLAGS_META}>
-            {(flag) => (
-              <label class="flag-item">
-                <input
-                  type="checkbox"
-                  disabled={featuresUnavailable()}
-                  checked={Boolean(props.features[flag.key])}
-                  onChange={(e) => handleFlagToggle(flag.key, e.currentTarget.checked)}
-                />
-                <span>
-                  <strong>{flag.zh}</strong>
-                  <small class="muted"> {flag.en} ({flag.key})</small>
-                </span>
-              </label>
-            )}
-          </For>
-
-          <div class="flag-item">
-            <span>
-              <strong>防滑坡模式 / Anti-Slump Mode:</strong>
-            </span>
-            <select
-              disabled={featuresUnavailable()}
-              value={props.features.anti_slump_mode ?? "subagent"}
-              onChange={(e) => handleFlagToggle("anti_slump_mode", e.currentTarget.value)}
-            >
-              <option value="subagent">subagent (派发 med 子代理，不换主模型)</option>
-              <option value="borrow">borrow (旧版：下一回合临时升 med 档)</option>
-            </select>
-          </div>
-
-          <div class="flag-item">
-            <span>
-              <strong>工具面模式 / Tool Surface Mode:</strong>
-            </span>
-            <select
-              disabled={featuresUnavailable()}
-              value={props.features.tool_surface_mode}
-              onChange={(e) => handleFlagToggle("tool_surface_mode", e.currentTarget.value)}
-            >
-              <option value="compact_2">compact_2 (极限双工具)</option>
-              <option value="classic_tools">classic_tools (经典 8 工具)</option>
-            </select>
-          </div>
-        </div>
-      </div>
-    </section>
+    </div>
   );
 }
 

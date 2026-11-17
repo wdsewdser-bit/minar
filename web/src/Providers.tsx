@@ -1,26 +1,101 @@
-import { For, Show, createSignal } from "solid-js";
+import { For, Show } from "solid-js";
 import type { ProviderStatus } from "./providerCore.ts";
-export function Providers(props:{items:ProviderStatus[]; onCheck:(id:string)=>Promise<void>; onSave:(p:Record<string,unknown>)=>Promise<void>; onClose:()=>void}) {
- const [id,setId]=createSignal("");const [url,setUrl]=createSignal("");const [key,setKey]=createSignal("");const [kind,setKind]=createSignal("chat_completions");const [busy,setBusy]=createSignal("");const [error,setError]=createSignal("");
- const run=async(id:string,fn:()=>Promise<void>)=>{setBusy(id);setError("");try{await fn();}catch(e){setError(e instanceof Error?e.message:String(e));}finally{setBusy("");}};
- return <section class="settings-panel" aria-label="供应商 / 账户"><div class="panel-header"><h2>供应商 / 账户 · Providers / Accounts</h2><button onClick={props.onClose}>返回 / Back</button></div>
- <p>原生 API 直连上游，不经过 CPA。密钥只保存环境变量名。/ Native APIs connect directly; only key variable names are stored.</p>
- <Show when={error()}><div role="alert">{error()}</div></Show>
- <For each={props.items}>{p=><article class="card"><h3>{p.provider_id} · {p.conversation_status==="ready"?"可对话 / Chat verified":p.available?"可连通 · 对话待验证 / Reachable · Chat unverified":"不可用 / Unavailable"}</h3><p>{p.reason}</p><p>{p.base_url}</p><p>检测 / Checked: {p.checked_at_ms?new Date(p.checked_at_ms).toLocaleString():"检测中 / Checking"}</p>
- <Show when={p.api_key_env}><p>{p.api_key_env} · {p.key_set?"已设置 / Set":"未设置 / Missing"}</p></Show>
- <Show when={p.kind==="agy" || p.kind.startsWith("claude")}><p>{p.account ?? "账户未知 / Account unknown"}</p><p>请在电脑终端登录 / Log in on desktop: <code>{p.kind==="agy"?"agy login":"claude auth login"}</code>；退出 / Logout: <code>{p.kind==="agy"?"agy logout":"claude auth logout"}</code>，然后重新检测 / then recheck.</p></Show>
- <p>模型来源 / Models: {p.models_source==="fallback"?"回退列表 / Fallback list":p.models_source} · {p.models.join(", ")}</p>
- <Show when={p.models_supplemental?.length}><p>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</p></Show>
- <p>连通性 / Connectivity: {p.connectivity ?? "unchecked"} · 对话 / Chat: {p.conversation_status ?? "unverified"}</p>
- <Show when={p.last_error}><details><summary>对话失败原因 / Conversation error</summary><pre>{p.last_error}</pre></details></Show>
- <Show when={p.models_error}><details><summary>拉取详情 / Discovery details</summary><pre>{p.models_error}</pre></details></Show>
- <button disabled={!!busy()} onClick={()=>void run(p.provider_id,()=>props.onCheck(p.provider_id))}>{busy()===p.provider_id?"检测中 / Checking":"重新检测 / Recheck"}</button>
- <Show when={p.api_key_env}><button disabled={!!busy()} onClick={()=>{setId(p.provider_id);setUrl(p.base_url);setKey(p.api_key_env);setKind(p.kind);}}>编辑 / Edit</button></Show>
- </article>}</For>
- <form class="card" onSubmit={e=>{e.preventDefault();void run("save",()=>props.onSave({id:id(),kind:kind(),base_url:url(),api_key_env:key(),models:props.items.find(p=>p.provider_id===id())?.models ?? []}));}}><h3>添加 / 编辑原生 API · Add / Edit native API</h3>
- <label>供应商 ID / Provider ID<input required value={id()} onInput={e=>setId(e.currentTarget.value)} pattern="[A-Za-z0-9_-]+"/></label>
- <label>地址 / URL<input required type="url" value={url()} onInput={e=>setUrl(e.currentTarget.value)}/></label>
- <label>密钥环境变量名（不是密钥值）/ Key environment variable name<input required value={key()} onInput={e=>setKey(e.currentTarget.value)} pattern="[A-Za-z0-9_]+"/></label>
- <label>协议 / Protocol<select value={kind()} onChange={e=>setKind(e.currentTarget.value)}><option value="chat_completions">OpenAI chat</option><option value="responses">OpenAI responses</option><option value="deepseek">DeepSeek</option><option value="anthropic">Anthropic</option></select></label>
- <button disabled={!!busy()} type="submit">保存并检测、拉取模型 / Save, check & discover</button></form></section>;
+import type { ProviderDraft } from "./settingsSave.ts";
+import { Icon } from "./ui.tsx";
+import { zhOnly } from "./prefs.ts";
+
+const CONNECTIVITY: Record<string, string> = { unchecked: "未检测", reachable: "可连通", unreachable: "不可连通" };
+const CONVERSATION: Record<string, string> = { unverified: "待验证", ready: "已验证", auth_invalid: "认证无效", unavailable: "不可用" };
+const SOURCE: Record<string, string> = { fallback: "回退列表", discovered: "已发现", sdk: "SDK", config: "配置" };
+
+export const EMPTY_PROVIDER_DRAFT: ProviderDraft = { id: "", url: "", keyEnv: "", kind: "chat_completions" };
+
+/**
+ * 供应商分区：状态卡即时重检；原生 API 表单只填草稿，保存走底部保存条 /
+ * Provider cards recheck immediately; the native API form edits a draft saved via the save bar.
+ */
+export function ProvidersSection(props: {
+  items: ProviderStatus[];
+  draft: ProviderDraft;
+  onDraft: (d: ProviderDraft) => void;
+  onRecheck: (id: string) => void;
+  busyId: string;
+  checkError: string;
+}) {
+  const status = (p: ProviderStatus) =>
+    p.conversation_status === "ready" ? ["ok", "可对话"] : p.available ? ["ac", "可连通 · 对话待验证"] : ["warn", "不可用"];
+  return (
+    <>
+      <div class="note-box">原生 API 直连上游，不经过 CPA。这里只保存密钥所在的环境变量名，不保存密钥值。</div>
+      <Show when={props.checkError}><p class="inline-alert" role="alert">检测失败：{props.checkError}</p></Show>
+      <div class="provider-list">
+        <For each={props.items} fallback={<p class="empty-hint">尚未取得供应商列表</p>}>
+          {(p) => (
+            <article class="card provider-card">
+              <div class="provider-head">
+                <div class="provider-name">
+                  <strong>{p.provider_id}</strong>
+                  <span class={`tag ${status(p)[0]}`}>{status(p)[1]}</span>
+                </div>
+                <div class="provider-ops">
+                  <button type="button" class="btn-secondary btn-sm" disabled={!!props.busyId} onClick={() => props.onRecheck(p.provider_id)}>
+                    <Icon name="refresh" size={14} />{props.busyId === p.provider_id ? "检测中…" : "重新检测"}
+                  </button>
+                  <Show when={p.api_key_env}>
+                    <button type="button" class="btn-ghost btn-sm" disabled={!!props.busyId} onClick={() => props.onDraft({ id: p.provider_id, url: p.base_url, keyEnv: p.api_key_env, kind: p.kind })}>编辑</button>
+                  </Show>
+                </div>
+              </div>
+              <p class="provider-reason">{zhOnly(p.reason)}</p>
+              <dl class="facts">
+                <dt>地址</dt><dd class="mono wrap">{p.base_url || "—"}</dd>
+                <dt>检测时间</dt><dd>{p.checked_at_ms ? new Date(p.checked_at_ms).toLocaleString("zh-CN") : "检测中"}</dd>
+                <dt>连通性</dt><dd>{CONNECTIVITY[p.connectivity ?? "unchecked"] ?? p.connectivity} · 对话 {CONVERSATION[p.conversation_status ?? "unverified"] ?? p.conversation_status}</dd>
+                <Show when={p.api_key_env}><dt>密钥变量</dt><dd><span class="mono">{p.api_key_env}</span> · {p.key_set ? "已设置" : <span class="warn-text">未设置</span>}</dd></Show>
+                <Show when={p.kind === "agy" || p.kind.startsWith("claude")}>
+                  <dt>账户</dt><dd>{p.account ?? "账户未知"}</dd>
+                  <dt>登录</dt>
+                  <dd>请在电脑终端登录：<code>{p.kind === "agy" ? "agy login" : "claude auth login"}</code>；退出：<code>{p.kind === "agy" ? "agy logout" : "claude auth logout"}</code>，然后重新检测。</dd>
+                </Show>
+                <dt>模型来源</dt><dd>{SOURCE[p.models_source] ?? p.models_source}</dd>
+                <dt>模型</dt><dd class="mono wrap">{p.models.join(", ") || "—"}</dd>
+                <Show when={p.models_supplemental?.length}><dt>补充</dt><dd>{p.models_supplemental?.join(", ")}：列表未收录，按已知可用加入</dd></Show>
+              </dl>
+              <Show when={p.last_error}><details class="raw"><summary>对话失败原因</summary><pre>{p.last_error}</pre></details></Show>
+              <Show when={p.models_error}><details class="raw"><summary>模型拉取详情</summary><pre>{p.models_error}</pre></details></Show>
+            </article>
+          )}
+        </For>
+      </div>
+
+      <h3 class="group-h">添加 / 编辑原生 API</h3>
+      <div class="card">
+        <div class="row">
+          <div class="row-l"><div>供应商 ID</div><div class="row-d">字母、数字、下划线或连字符；与已有 ID 相同即为编辑</div></div>
+          <input aria-label="供应商 ID" value={props.draft.id} onInput={(e) => props.onDraft({ ...props.draft, id: e.currentTarget.value })} />
+        </div>
+        <div class="row">
+          <div class="row-l"><div>地址</div></div>
+          <input aria-label="供应商地址" type="url" placeholder="https://api.example.com/v1" value={props.draft.url} onInput={(e) => props.onDraft({ ...props.draft, url: e.currentTarget.value })} />
+        </div>
+        <div class="row">
+          <div class="row-l"><div>密钥环境变量名</div><div class="row-d">填变量名，不是密钥值</div></div>
+          <input aria-label="密钥环境变量名" placeholder="MY_API_KEY" value={props.draft.keyEnv} onInput={(e) => props.onDraft({ ...props.draft, keyEnv: e.currentTarget.value })} />
+        </div>
+        <div class="row">
+          <div class="row-l"><div>协议</div></div>
+          <select aria-label="协议" value={props.draft.kind} onChange={(e) => props.onDraft({ ...props.draft, kind: e.currentTarget.value })}>
+            <option value="chat_completions">OpenAI chat</option>
+            <option value="responses">OpenAI responses</option>
+            <option value="deepseek">DeepSeek</option>
+            <option value="anthropic">Anthropic</option>
+          </select>
+        </div>
+        <div class="row">
+          <span class="muted">保存后会检测连通性并拉取模型列表，结果在保存条里逐项报告。</span>
+          <button type="button" class="btn-ghost btn-sm" onClick={() => props.onDraft({ ...EMPTY_PROVIDER_DRAFT })}>清空表单</button>
+        </div>
+      </div>
+    </>
+  );
 }

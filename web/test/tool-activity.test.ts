@@ -1,8 +1,10 @@
 import test,{after} from "node:test";import assert from "node:assert/strict";import {createServer} from "vite";import solid from "vite-plugin-solid";import {renderToString} from "solid-js/web";
 import {toolEventsForMessage} from "../src/toolTimeline.ts";
 import type {DurableEvent} from "../src/types.ts";
+/** 去掉标签后的可见文本，断言不依赖具体 DOM 结构 / Visible text without tags. */
+const text=(html:string)=>html.replace(/<!--.*?-->/g,"").replace(/<[^>]+>/g," ").replace(/\s+/g," ");
 const vite=await createServer({configFile:false,plugins:[solid({ssr:true})],server:{middlewareMode:true},appType:"custom"});after(()=>vite.close());const {ToolActivity,toolActivity}=await vite.ssrLoadModule("/src/ToolActivity.tsx");
-test("native bridge tool lifecycle produces one safe card with output, also on replay",()=>{const events=[{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"running",rationale:"中文命令"}},{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"completed",output:"中文输出<script>bad</script>"}}];assert.equal(toolActivity(events).length,1);const html=renderToString(()=>ToolActivity({events}));assert.match(html,/bash/);assert.match(html,/中文输出/);assert.match(html,/completed/);assert(!html.includes("<script>"));assert.match(html,/中文命令/);});
+test("native bridge tool lifecycle produces one safe card with output, also on replay",()=>{const events=[{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"running",rationale:"中文命令"}},{type:"tool.state",data:{call_id:"native-1",name:"bash",state:"completed",output:"中文输出<script>bad</script>"}}];assert.equal(toolActivity(events).length,1);const html=renderToString(()=>ToolActivity({events}));assert.match(html,/bash/);assert.match(html,/中文输出/);assert.match(html,/完成/);assert(!html.includes("<script>"));assert.match(html,/中文命令/);});
 test("subagent card renders tier, model, automatic tag and separated trigger vs failure reason",()=>{
   const events=[
     {type:"tool.state",data:{call_id:"sub-1",name:"subagent",state:"running",tier:"med",automatic:true,trigger_reason:"连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT",brief:"Original user request: fix build"}},
@@ -17,8 +19,10 @@ test("subagent card renders tier, model, automatic tag and separated trigger vs 
   assert.match(html,/subagent-card/);
   assert.match(html,/claude-sonnet-5-5/);
   assert.match(html,/防滑坡/);
-  assert.match(html,/触发原因 \/ Trigger/);
-  assert.match(html,/失败原因 \/ Failure/);
+  assert.match(html,/触发原因/);
+  assert.match(html,/失败原因/);
+  assert(!/<details[^>]*\sopen/.test(html),"subagent card is collapsed to one line by default");
+  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 · 失败/);
   assert.match(html,/reasoning_extraction/);
   assert.match(html,/42 ms/);
 });
@@ -32,13 +36,13 @@ test("subagent.completed event updates card state and separates trigger from con
   assert.equal(items.length,1);
   assert.equal(items[0].state,"completed");
   const html=renderToString(()=>ToolActivity({events}));
-  assert.match(html,/subagent · med · claude-sonnet-5-5 · 防滑坡 · completed/);
-  assert.match(html,/触发原因 \/ Trigger/);
+  assert.match(text(html),/子代理 med · claude-sonnet-5-5 · 防滑坡 · 完成/);
+  assert.match(html,/触发原因/);
   assert.match(html,/连续 2 次工具失败：BASH_NON_ZERO_EXIT → BASH_NON_ZERO_EXIT/);
-  assert.match(html,/子代理结论 \/ Conclusion/);
+  assert.match(html,/子代理结论/);
   assert.match(html,/Use python3 instead of node./);
   assert.match(html,/1234 ms/);
-  assert.match(html,/in 500 · out 60/);
+  assert.match(html,/输入 500 · 输出 60/);
   const triggerIdx=html.indexOf("subagent-trigger");
   const conclusionIdx=html.indexOf("subagent-conclusion");
   assert.ok(triggerIdx>=0&&conclusionIdx>triggerIdx);
@@ -47,7 +51,7 @@ test("pass decisions have one quiet collapsed replayable timeline entry",()=>{
  const event={type:"prefetch.timing",data:{input_id:"i1",action:"pass",decision_api_ms:321}};
  assert.equal(toolActivity([event,event]).length,1);
  const html=renderToString(()=>ToolActivity({events:[event]}));
- assert.match(html,/预取 · 不需要 · 决策 321ms/);assert.match(html,/prefetch-pass/);assert(!html.includes(" open"));assert(!html.includes("跳过调查"));
+ assert.match(text(html),/预取 不需要 · 决策 321ms/);assert.match(html,/prefetch-pass/);assert(!html.includes(" open"));assert(!html.includes("跳过调查"));
  assert.equal(toolActivity([{...event,data:{...event.data,action:"prefetch"}}]).length,0);
 });
 test("prefetch uses its own trigger label",()=>{const html=renderToString(()=>ToolActivity({events:[{type:"subagent.started",data:{call_id:"prefetch",automatic:true,trigger:"prefetch",trigger_reason:"decision API"}}]}));assert.match(html,/预取调查/);assert(!html.includes("防滑坡"));});
@@ -63,7 +67,7 @@ test("no-tool pass turn survives message filtering and renders on live and rever
  const events=[e(1,"input.enqueued",{message_id:"u1",input_id:"i1"}),e(2,"run.started",{}),e(3,"input.enqueued",{message_id:"u2",input_id:"i2"}),e(4,"prefetch.timing",{input_id:"i1",action:"pass",decision_api_ms:630}),e(5,"message.created",{role:"assistant",text:"一句回答"})];
  for(const source of [events,[...events].reverse()]){
   const filtered=toolEventsForMessage(source,"u1");assert.equal(filtered.length,1);
-  assert.match(renderToString(()=>ToolActivity({events:filtered})),/预取 · 不需要 · 决策 630ms/);
+  assert.match(text(renderToString(()=>ToolActivity({events:filtered}))),/预取 不需要 · 决策 630ms/);
   assert.equal(toolEventsForMessage(source,"u2").length,0);
  }
 });
