@@ -1,0 +1,135 @@
+import test, { after } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync, readdirSync } from "node:fs";
+import { createServer, type Plugin } from "vite";
+import solid from "vite-plugin-solid";
+import { renderToString } from "solid-js/web";
+import { replaySession, type ReplayFixture } from "./replay/replay.ts";
+import { eventsByTurn, turnFlow } from "../src/turnCore.ts";
+
+// Opt-in negative control, scoped to this Vite module graph. Deliberately bypass
+// formatting at the actual card call site without editing a production file.
+const rawReadMutation: Plugin = {
+  name: "replay-raw-read-negative-control",
+  enforce: "pre",
+  transform(source, id) {
+    if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
+    const call = "formatToolOutput(tool().output)";
+    assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
+    return source.replace(call, '(tool().name === "read" ? String(tool().output) : ' + call + ')');
+  },
+};
+const vite = await createServer({
+  configFile: false,
+  plugins: [...(process.env.HARNESS_REPLAY_RAW_READ === "1" ? [rawReadMutation] : []), solid({ ssr: true })],
+  server: { middlewareMode: true, hmr: false, watch: null },
+  appType: "custom",
+});
+after(() => vite.close());
+const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
+
+const fixtureDir = new URL("./fixtures/replay/", import.meta.url);
+const sessions = new Map(readdirSync(fixtureDir).filter((name) => name.endsWith(".json")).map((file) => {
+  const fixture = JSON.parse(readFileSync(new URL(file, fixtureDir), "utf8")) as ReplayFixture;
+  return [file.slice(0, -5), { fixture, session: replaySession(fixture) }];
+}));
+const get = (name: string) => {
+  const entry = sessions.get(name);
+  assert.ok(entry, "Missing " + name);
+  return entry;
+};
+const render = (name: string) => renderToString(() => ReplayTimeline({ session: get(name).session }))
+  .replace(/<!--[\s\S]*?-->/g, "");
+const cards = (html: string, cls: string) => [...html.matchAll(/<details\b[^>]*class="([^"]*)"[^>]*>[\s\S]*?<\/details>/g)]
+  .filter((match) => match[1].split(/\s+/).includes(cls)).map((match) => match[0]);
+const visible = (html: string) => html.replace(/<[^>]+>/g, " ").replace(/\s+/g, " ");
+
+for (const [name, { fixture, session }] of sessions) {
+  test(name + ": replays the whole stream through the reducer and renders messages", () => {
+    assert.equal(session.session_id, fixture.stream_id);
+    assert.deepEqual(session.events.map((e) => e.event_id), fixture.events.map((e) => e.event_id));
+    assert.equal(session.lastEventGseq, fixture.events.at(-1)?.gseq);
+    assert.match(render(name), /class="msg msg-user/);
+  });
+}
+
+test("read-rpc: renders numbered source, not raw JSON", () => {
+  const { fixture, session } = get("read-rpc");
+  assert.ok(fixture.stream_id.startsWith("ses_f97b500e"));
+  const raw = String(session.events.find((e) => e.type === "tool.state" && e.data.state === "completed" && e.data.name === "read")?.data.output);
+  // Protect the negative control from a fixture edited into already-formatted text.
+  assert.ok(raw.includes("blake3") && raw.includes("\\r\\n"), "expected the real JSON wire shape");
+  const read = cards(render("read-rpc"), "tool-card").find((card) => /<span class="k">read<\/span>/.test(card));
+  assert.ok(read, "read card not rendered");
+  const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
+  assert.ok(pre, "no expanded-body output in read card");
+  const rawMarkers = ["blake3", "\\r\\n"].filter((marker) => pre.includes(marker));
+  assert.equal(rawMarkers.join(", "), "", "read card leaked raw JSON markers");
+  assert.match(pre, /rpc\.rs · 第 1–30 行/);
+  assert.match(pre, /^1: /m);
+  assert.match(pre, /^30:/m);
+});
+
+test("read-rpc: first durable tool occupies its seq slot in the reply", () => {
+  const { session } = get("read-rpc");
+  const firstUser = session.messages.find((m) => m.role === "user");
+  assert.ok(firstUser);
+  const events = eventsByTurn(session.events).get(firstUser.message_id);
+  assert.ok(events);
+  const flow = turnFlow(events);
+  assert.deepEqual(flow.slice(0, 3).map((segment) => segment.kind), ["tool", "reasoning", "text"]);
+  assert.equal(flow[0].key, "12"); // first read state; completion at seq 13 must not add another row
+  assert.equal(flow[1].key, "14");
+  const first = render("read-rpc").split('class="msg msg-assistant turn-flow"')[1].split("</article>")[0];
+  const tool = first.indexOf('class="flow-tool"');
+  const thinking = first.indexOf('class="fold thinking-fold"');
+  const text = first.indexOf('class="msg-body"');
+  assert.ok(tool >= 0 && tool < thinking && thinking < text, "read → thinking → text must appear in seq order in the reply");
+  assert.equal(first.match(/class="flow-tool"/g)?.length, 1);
+});
+
+test("prefetch-local: one card retains outcome, timings and each source slice", () => {
+  const prefetch = cards(render("prefetch-local"), "prefetch-card");
+  assert.equal(prefetch.length, 1);
+  const text = visible(prefetch[0]);
+  assert.match(text, /已注入 2 段代码/);
+  assert.match(text, /890 ms/);
+  assert.match(text, /结论 已注入 2 段代码/);
+  // Legacy timing events lack input_id/call_id. Don't invent an association:
+  // current cards show total runtime, not the unlinked historical API timing.
+  assert.ok(get("prefetch-local").session.events.some((e) => e.type === "prefetch.timing" && e.data.decision_api_ms === 885 && !e.data.input_id));
+  assert.match(text, /scheduler\.rs 第 440–520 行/);
+  assert.match(text, /scheduler\.rs 第 1–99 行/);
+});
+
+test("read-rpc: pass card retains phase, reason, timing and path without merging turns", () => {
+  const prefetch = cards(render("read-rpc"), "prefetch-card");
+  assert.equal(prefetch.length, 3);
+  const text = visible(prefetch[0]);
+  assert.match(text, /本地定位 已跳过 · 主模型不比子代理贵，预取不省钱 · 77 ms/);
+  assert.match(text, /结论 不需要/);
+  assert.match(text, /路径 不需要/);
+  assert.match(text, /成本判断 主模型不比子代理贵，预取不省钱/);
+  assert.match(text, /决策耗时 1772 ms/);
+});
+
+test("prefetch-subagent: renders the actual subagent and its injected slice", () => {
+  const html = render("prefetch-subagent");
+  assert.equal(cards(html, "subagent-card").length, 1);
+  assert.match(visible(html), /子代理结论/);
+  assert.match(visible(html), /src\/scheduler\.rs 第 440–440 行/);
+});
+
+test("bash-failure: two failed calls retain diagnostic output and the last call succeeds", () => {
+  const bash = cards(render("bash-failure"), "tool-card").filter((card) => /<span class="k">bash<\/span>/.test(card));
+  assert.equal(bash.length, 3);
+  assert.ok(bash.slice(0, 2).every((card) => /is-failed/.test(card) && /<pre\b[^>]*>[^<]+/.test(card)));
+  assert.match(visible(bash[2]), /bash 完成/);
+});
+
+test("attachments: the actual image and text metadata produce separate attachment UI", () => {
+  const html = render("attachments");
+  assert.match(html, /class="att image"[^>]*title="red-blue\.png"/);
+  assert.match(html, /<img[^>]*alt="red-blue\.png"/);
+  assert.match(html, /class="att file"[^>]*download="hello-attach-42\.txt"/);
+});
