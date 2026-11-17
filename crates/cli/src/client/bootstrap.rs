@@ -6,6 +6,9 @@ use std::{
     time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
+// Explicitly preserve all three flags: never allocate a console for background serve.
+#[cfg(windows)]
+const BACKGROUND_CREATION_FLAGS: u32 = 0x08000000 | 0x00000008 | 0x00000200;
 struct Lock(std::path::PathBuf);
 impl Drop for Lock {
     fn drop(&mut self) {
@@ -61,8 +64,8 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
             #[cfg(windows)]
             {
                 use std::os::windows::process::CommandExt;
-                // DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP, no inherited console lifetime.
-                command.creation_flags(0x00000008 | 0x00000200);
+                // CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP.
+                command.creation_flags(BACKGROUND_CREATION_FLAGS);
             }
             #[cfg(unix)]
             {
@@ -137,6 +140,18 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(windows)]
+    #[test]
+    fn background_serve_never_allocates_a_console() {
+        use windows_sys::Win32::System::Threading::{
+            CREATE_NEW_CONSOLE, CREATE_NEW_PROCESS_GROUP, CREATE_NO_WINDOW, DETACHED_PROCESS,
+        };
+        assert_eq!(
+            BACKGROUND_CREATION_FLAGS,
+            CREATE_NO_WINDOW | DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP
+        );
+        assert_eq!(BACKGROUND_CREATION_FLAGS & CREATE_NEW_CONSOLE, 0);
+    }
     #[test]
     fn local_hosts_only() {
         for u in [
