@@ -405,6 +405,7 @@ impl TestRpc {
     }
 }
 include!("support/client_sync.rs");
+include!("support/local_cli.rs");
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_serve_cli_roundtrip_and_demo() {
@@ -533,11 +534,11 @@ async fn real_serve_cli_roundtrip_and_demo() {
         .unwrap();
     auth.revoke(&auth.local_admin().unwrap(), &device, now_ms())
         .unwrap();
-    assert_eq!(f.cli(&["sessions"], "").0, 1);
+    assert_eq!(f.cli(&["sessions"], "").0, 0);
     assert_eq!(
         f.devices(),
-        1,
-        "revocation must not silently register another device"
+        2,
+        "local revoked token must reauthenticate (never resurrect revoked device)"
     );
     // Fixture Drop kills/waits for serve and joins provider; TempDir removes all test data.
 }
