@@ -1,0 +1,66 @@
+//! Event replay and message content reads.
+
+use harness_types::{DeviceScope::*, RpcMethod::*};
+
+use super::registry::Route;
+use crate::{Error, Result};
+use serde_json::{json, Value};
+
+pub(super) const ROUTES: &[Route] = &[
+    Route::core(
+        SessionEvents,
+        Read,
+        handler!(|server, _, _, params| {
+            let session = params
+                .get("session_id")
+                .and_then(Value::as_str)
+                .ok_or_else(Error::invalid)?;
+            if session == "global" {
+                return Err(Error::invalid());
+            }
+            let after = params
+                .get("after_seq")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(Error::invalid)
+                        .and_then(crate::replay::decimal)
+                })
+                .transpose()?
+                .unwrap_or(0);
+            let before = params
+                .get("before_seq")
+                .map(|v| {
+                    v.as_str()
+                        .ok_or_else(Error::invalid)
+                        .and_then(crate::replay::decimal)
+                })
+                .transpose()?;
+            let limit = params
+                .get("limit")
+                .map(|v| v.as_u64().ok_or_else(Error::invalid))
+                .transpose()?
+                .unwrap_or(100);
+            if limit == 0 || limit > 500 {
+                return Err(Error::invalid());
+            }
+            let events = server
+                .auth
+                .store
+                .list_events(session, after, limit as u32)?;
+            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
+            let through = server
+                .auth
+                .store
+                .get_stream_last_seq(session)?
+                .ok_or_else(Error::not_found)?;
+            Ok(
+                json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
+            )
+        }),
+    ),
+    Route::core(
+        MessageContent,
+        Read,
+        handler!(|server, _, _, params| server.dispatcher.message_content(params)),
+    ),
+];

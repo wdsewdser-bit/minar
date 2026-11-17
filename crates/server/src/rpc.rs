@@ -13,36 +13,37 @@ use axum::{
     response::Response,
 };
 use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
-use harness_types::{DeviceScope, InitializeParams, RpcMethod};
+use harness_types::InitializeParams;
 use serde_json::{json, Value};
-use std::{collections::HashMap, sync::Mutex, time::Duration};
+use std::time::Duration;
+
+macro_rules! handler {
+    (|$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
+        |$server, $device, $method, $params| Box::pin(async move { $body })
+    };
+}
+
+mod catalog;
+mod decision;
+mod devices;
+mod keepalive;
+mod metering;
+mod registry;
+mod replay;
+mod sessions;
+mod settings;
+mod transport;
+mod turns;
+mod unwired;
+
+pub(crate) use registry::dispatch;
 
 // SPEC 没有分配关闭码，采用保守的应用码 / SPEC assigns no close codes; use conservative application codes.
 pub const CLOSE_UNAUTHENTICATED: u16 = 4401;
 pub const CLOSE_PROTOCOL: u16 = 4400;
 pub const CLOSE_RESET: u16 = 4411;
-struct Cached {
-    hash: String,
-    result: Value,
-    at: i64,
-}
-fn canonical(value: &Value) -> Value {
-    match value {
-        Value::Object(map) => {
-            let mut keys: Vec<_> = map.keys().collect();
-            keys.sort();
-            Value::Object(
-                keys.into_iter()
-                    .map(|k| (k.clone(), canonical(&map[k])))
-                    .collect(),
-            )
-        }
-        Value::Array(items) => Value::Array(items.iter().map(canonical).collect()),
-        _ => value.clone(),
-    }
-}
 pub struct RpcService {
-    cache: Mutex<HashMap<(String, String), Cached>>,
+    device_commands: devices::CommandCache,
     pub instance_id: String,
 }
 impl Default for RpcService {
@@ -53,103 +54,9 @@ impl Default for RpcService {
 impl RpcService {
     pub fn new() -> Self {
         Self {
-            cache: Mutex::default(),
+            device_commands: Default::default(),
             instance_id: auth::random_secret().expect("OS entropy unavailable"),
         }
-    }
-    fn mutation(
-        &self,
-        server: &Server,
-        device: &Device,
-        method: &str,
-        params: Value,
-    ) -> Result<Value> {
-        let command = params.get("command").ok_or_else(Error::invalid)?;
-        let id = command
-            .get("id")
-            .and_then(Value::as_str)
-            .filter(|s| !s.is_empty() && s.len() <= 256)
-            .ok_or_else(Error::invalid)?;
-        let at = command
-            .get("created_at_ms")
-            .and_then(Value::as_i64)
-            .ok_or_else(Error::invalid)?;
-        let now = auth::now_ms();
-        if at > now + 60_000 || at < now - 24 * 3600 * 1000 {
-            return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
-        }
-        let hash =
-            blake3::hash(serde_json::to_string(&canonical(&json!([method, params])))?.as_bytes())
-                .to_hex()
-                .to_string();
-        let key = (device.id.clone(), id.to_owned());
-        let mut cache = self.cache.lock().expect("RPC commands");
-        if let Some(c) = cache.get(&key) {
-            if c.hash != hash {
-                return Err(Error::rpc(-32009, "COMMAND_CONFLICT"));
-            }
-            return Ok(c.result.clone());
-        }
-        let old=server.auth.store.read_with(|c| {
-            let mut q=c.prepare("SELECT params_hash,accepted_result_json FROM command_dedupe WHERE device_id=?1 AND command_id=?2")?;let mut rows=q.query((&device.id,id))?;
-            Ok(if let Some(r)=rows.next()? {Some((r.get::<_,String>(0)?,r.get::<_,String>(1)?))}else{None})
-        })?;
-        if let Some((old, result)) = old {
-            if old != hash {
-                return Err(Error::rpc(-32009, "COMMAND_CONFLICT"));
-            }
-            if method == "device.pair.create" {
-                return Err(Error::rpc(-32010, "COMMAND_EXPIRED"));
-            }
-            return Ok(serde_json::from_str(&result)?);
-        }
-        let record = auth::RecordedCommand {
-            device_id: device.id.clone(),
-            id: id.to_owned(),
-            method: method.to_owned(),
-            hash: hash.clone(),
-            at: now,
-        };
-        let result = match method {
-            "device.pair.create" => {
-                let scopes = serde_json::from_value(
-                    params.get("scopes").cloned().ok_or_else(Error::invalid)?,
-                )?;
-                let ttl = params
-                    .get("ttl_seconds")
-                    .and_then(Value::as_i64)
-                    .ok_or_else(Error::invalid)?;
-                let (code, expires) = server
-                    .auth
-                    .create_pair_short_recorded(device, scopes, ttl, now, Some(record))?;
-                // 手输短码 8 位 40 bit，一次性且短期；URL 片段不进请求行与日志 / 8-char one-shot code; the URL fragment never reaches the request line or logs.
-                server.phone_pair_info(&code, expires)
-            }
-            "device.revoke" => {
-                let id = params
-                    .get("device_id")
-                    .and_then(Value::as_str)
-                    .ok_or_else(Error::invalid)?;
-                server.auth.revoke_recorded(device, id, now, Some(record))?;
-                json!({"revoked":true})
-            }
-            _ => return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        };
-        cache.retain(|_, c| now.saturating_sub(c.at) < 300_000);
-        if cache.len() >= 4096 {
-            if let Some(key) = cache.keys().next().cloned() {
-                cache.remove(&key);
-            }
-        }
-        cache.insert(
-            key,
-            Cached {
-                hash,
-                result: result.clone(),
-                at: now,
-            },
-        );
-        Ok(result)
     }
 }
 pub async fn upgrade(
@@ -295,16 +202,7 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                         match serde_json::from_value::<InitializeParams>(params.clone()) {
                             Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
                                 initialized=true;
-                                let mut methods = vec!["event.subscribe","session.events","message.content","device.pair.create","device.list","device.revoke"];
-                                if server.runtime.is_some() {
-                                    methods.extend_from_slice(&[
-                                        "session.create","session.list","session.get","session.update","session.archive","session.delete","session.revert","session.compact",
-                                        "turn.send","turn.interrupt","prefetch.skip","permission.reply",
-                                        "tier.list","tier.set","features.get","features.set",
-                                        "chatgpt.status","chatgpt.login","chatgpt.import","chatgpt.logout","provider.list","provider.save","provider.check","provider.delete","model.list","model.set_enabled","decision.key.delete","usage.get","decision.get","decision.set","decision.warm","cache.keepalive.get","cache.keepalive.set",
-
-                                    ]);
-                                }
+                                let methods = registry::advertised_methods(server.runtime.is_some());
                                 Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true},"log_epoch":server.dispatcher.log_epoch}))
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
@@ -333,194 +231,5 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                 if !send(&mut socket,response(json!(id),result),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
             }
         }
-    }
-}
-pub(crate) async fn dispatch(server: &Server, device: &Device, method: &str, params: Value) -> Result<Value> {
-    let known = RpcMethod::ALL
-        .iter()
-        .find(|m| m.as_str() == method)
-        .ok_or_else(|| Error::rpc(-32601, "METHOD_NOT_FOUND"))?;
-    // 未装配的业务方法先做 scope 检查，再确定性拒绝，不伪造成功 / Unwired business methods check scope then fail deterministically, never fake success.
-    let scope = match known.as_str() {
-        "cache.keepalive.set" | "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" | "decision.set" | "decision.key.delete" | "provider.save" | "provider.check" | "provider.delete" | "model.set_enabled" | "device.pair.create" | "device.list" | "device.revoke" | "tier.set" | "config.set"
-
-        | "auth.login.start" | "auth.login.submit" | "auth.login.cancel" | "session.delete" => {
-            DeviceScope::Manage
-        }
-        "workspace.restore.plan" | "workspace.restore.apply" | "daemon.control" => {
-            DeviceScope::Exec
-        }
-        "permission.reply" => DeviceScope::Approve,
-        "session.create" | "session.update" | "session.revert" | "session.compact"
-        | "session.archive" | "turn.send" | "turn.interrupt" | "prefetch.skip" | "input.cancel" | "features.set"
-        | "pin.toggle" | "job.cancel" | "ledger.update" => DeviceScope::Send,
-        _ => DeviceScope::Read,
-    };
-    device.require(scope)?;
-    match method {
-        "device.pair.create" | "device.revoke" => {
-            server.rpc.mutation(server, device, method, params)
-        }
-        "device.list" => {
-            let items=server.auth.store.read_with(|c|{let mut q=c.prepare("SELECT id,label,scopes_json,created_at_ms,last_seen_at_ms,revoked_at_ms FROM device ORDER BY id")?;let mut rows=q.query([])?;let mut out=Vec::new();while let Some(r)=rows.next()? {out.push(json!({"id":r.get::<_,String>(0)?,"label":r.get::<_,String>(1)?,"scopes":serde_json::from_str::<Value>(&r.get::<_,String>(2)?)?,"created_at_ms":r.get::<_,i64>(3)?,"last_seen_ms":r.get::<_,Option<i64>>(4)?,"revoked_at_ms":r.get::<_,Option<i64>>(5)?}));}Ok(out)})?;
-            Ok(json!({"items":items}))
-        }
-        "message.content" => server.dispatcher.message_content(params),
-        "session.events" => {
-            let session = params
-                .get("session_id")
-                .and_then(Value::as_str)
-                .ok_or_else(Error::invalid)?;
-            if session == "global" {
-                return Err(Error::invalid());
-            }
-            let after = params
-                .get("after_seq")
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(Error::invalid)
-                        .and_then(crate::replay::decimal)
-                })
-                .transpose()?
-                .unwrap_or(0);
-            let before = params
-                .get("before_seq")
-                .map(|v| {
-                    v.as_str()
-                        .ok_or_else(Error::invalid)
-                        .and_then(crate::replay::decimal)
-                })
-                .transpose()?;
-            let limit = params
-                .get("limit")
-                .map(|v| v.as_u64().ok_or_else(Error::invalid))
-                .transpose()?
-                .unwrap_or(100);
-            if limit == 0 || limit > 500 {
-                return Err(Error::invalid());
-            }
-            let events = server
-                .auth
-                .store
-                .list_events(session, after, limit as u32)?;
-            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
-            let through = server
-                .auth
-                .store
-                .get_stream_last_seq(session)?
-                .ok_or_else(Error::not_found)?;
-            Ok(
-                json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
-            )
-        }
-        "session.create" => match &server.runtime {
-            Some(rt) => {
-                let title = params
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .unwrap_or("New Session")
-                    .to_owned();
-                let result = rt.session_create(device, params)?;
-                if let Some(sid) = result.get("session_id").and_then(Value::as_str) {
-                    // 目录事件写失败不影响建会话；重连后的 session.list 仍能补齐
-                    // A failed directory event never fails the create; reconnect reconciliation still covers it.
-                    let _ = server
-                        .dispatcher
-                        .publish_session_listed(sid, &title, auth::now_ms());
-                }
-                Ok(result)
-            }
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.list" => match &server.runtime {
-            Some(rt) => rt.session_list(params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.get" => match &server.runtime {
-            Some(rt) => {
-                // 打开会话后预热决策连接（异步、节流）/ Opening a session warms the decision pool (async, throttled).
-                let result = rt.session_get(params)?;
-                rt.registry.decision.warm();
-                Ok(result)
-            }
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.revert" | "session.compact" => match &server.runtime {
-            Some(rt) => rt.session_context_mutate(device, known.as_str(), params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.update" => match &server.runtime {
-            Some(rt) => rt.session_update(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.archive" => match &server.runtime {
-            Some(rt) => rt.session_archive(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "session.delete" => match &server.runtime {
-            Some(rt) => rt.session_delete(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "turn.send" => match &server.runtime {
-            Some(rt) => rt.turn_send(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "prefetch.skip" => match &server.runtime {
-            Some(rt) => rt.prefetch_skip(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "turn.interrupt" => match &server.runtime {
-            Some(rt) => rt.turn_interrupt(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "permission.reply" => match &server.runtime {
-            Some(rt) => rt.permission_reply(device, params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "tier.list" => match &server.runtime {
-            Some(rt) => rt.tier_list(),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "tier.set" => match &server.runtime {
-            Some(rt) => rt.tier_set(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "features.get" => match &server.runtime {
-            Some(rt) => rt.features_get(params),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "features.set" => match &server.runtime {
-            Some(rt) => rt.features_set(device, params).await,
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "chatgpt.status" | "chatgpt.login" | "chatgpt.import" | "chatgpt.logout" => match &server.runtime {
-            Some(rt) => rt.chatgpt_command(device,method,params).await,
-            None => Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED")),
-        },
-        "usage.get" => match &server.runtime {
-            Some(rt) => {if let Some(bridge)=rt.registry.claude_bridge(){bridge.refresh_usage().await;} rt.usage_get(params)},
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "cache.keepalive.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.cache_keepalive_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "cache.keepalive.set" => match &server.runtime {Some(rt)=>rt.registry.cache_keepalive_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "model.set_enabled" => match &server.runtime {Some(rt)=>rt.model_set_enabled(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "provider.delete" => match &server.runtime {Some(rt)=>rt.provider_delete(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "decision.key.delete" => match &server.runtime {Some(rt)=>rt.registry.decision_key_delete(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-
-        "decision.get" => match &server.runtime {Some(rt)=>Ok(rt.registry.decision_get()),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "decision.set" => match &server.runtime {Some(rt)=>rt.registry.decision_set(device,params),None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        // 前端聚焦输入框时触发：只做节流后的异步预热，立即返回 / Focus-triggered, throttled, async warm-up.
-        "decision.warm" => match &server.runtime {Some(rt)=>{rt.registry.decision.warm();Ok(json!({"ok":true}))},None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "provider.save" => match &server.runtime {Some(rt)=>rt.provider_save(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "provider.check" => match &server.runtime {Some(rt)=>rt.provider_check(device,params).await,None=>Err(Error::rpc(-32007,"CAPABILITY_UNSUPPORTED"))},
-        "provider.list" => match &server.runtime {
-            Some(rt) => Ok(rt.provider_list()),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        "model.list" => match &server.runtime {
-            Some(rt) => Ok(rt.model_list(params)),
-            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
-        },
-        _ => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
     }
 }

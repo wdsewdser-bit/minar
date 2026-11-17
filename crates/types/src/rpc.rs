@@ -8,8 +8,8 @@ use crate::events::{Block, EffectiveAt, InputDeliveryMode, PinTargetKind, QuotaW
 use crate::features::{FeaturePreset, HarnessFeatures, HarnessFeaturesPatch};
 use crate::ids::{
     CheckpointId, ClientInstanceId, CommandId, DaemonId, DeviceId, EpochId, InputId, JobId,
-    OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, ServerInstanceId,
-    SessionId, WorkspaceId,
+    OperationId, PermissionId, PolicyId, ProviderId, QuotaBucketId, ServerInstanceId, SessionId,
+    WorkspaceId,
 };
 use crate::tiers::{OverrideDuration, ThinkingLevel, Tier, TierBindingTarget};
 
@@ -151,259 +151,88 @@ pub struct MutationHeader {
     pub expected_seq: Option<String>,
 }
 
-/// SPEC 1.3 全部公开 RPC 方法清单 / Complete list of SPEC 1.3 RPC methods.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
-pub enum RpcMethod {
-    #[serde(rename = "initialize")]
-    Initialize,
-    #[serde(rename = "event.subscribe")]
-    EventSubscribe,
-    #[serde(rename = "session.list")]
-    SessionList,
-    #[serde(rename = "session.create")]
-    SessionCreate,
-    #[serde(rename = "session.get")]
-    SessionGet,
-    #[serde(rename = "session.events")]
-    SessionEvents,
-    /// 大正文分块只读读取 / Read large message bodies in bounded chunks.
-    #[serde(rename = "message.content")]
-    MessageContent,
-    #[serde(rename = "session.update")]
-    SessionUpdate,
-    #[serde(rename = "session.revert")]
-    SessionRevert,
-    #[serde(rename = "session.compact")]
-    SessionCompact,
-    #[serde(rename = "session.archive")]
-    SessionArchive,
-    #[serde(rename = "session.delete")]
-    SessionDelete,
-    #[serde(rename = "turn.send")]
-    TurnSend,
-    #[serde(rename = "turn.interrupt")]
-    TurnInterrupt,
-    #[serde(rename = "prefetch.skip")]
-    PrefetchSkip,
-    #[serde(rename = "input.cancel")]
-    InputCancel,
-    #[serde(rename = "permission.reply")]
-    PermissionReply,
-    #[serde(rename = "tier.list")]
-    TierList,
-    #[serde(rename = "tier.set")]
-    TierSet,
-    #[serde(rename = "features.get")]
-    FeaturesGet,
-    #[serde(rename = "features.set")]
-    FeaturesSet,
-    #[serde(rename = "pin.toggle")]
-    PinToggle,
-    #[serde(rename = "daemon.list")]
-    DaemonList,
-    #[serde(rename = "daemon.control")]
-    DaemonControl,
-    #[serde(rename = "model.list")]
-    ModelList,
-    #[serde(rename = "model.set_enabled")]
-    ModelSetEnabled,
-    #[serde(rename = "provider.delete")]
-    ProviderDelete,
-    #[serde(rename = "decision.key.delete")]
-    DecisionKeyDelete,
-    #[serde(rename = "provider.save")]
-    ProviderSave,
-    #[serde(rename = "provider.check")]
-    ProviderCheck,
-    #[serde(rename = "provider.list")]
-    ProviderList,
-    #[serde(rename = "chatgpt.status")]
-    ChatGptStatus,
-    #[serde(rename = "chatgpt.login")]
-    ChatGptLogin,
-    #[serde(rename = "chatgpt.import")]
-    ChatGptImport,
-    #[serde(rename = "chatgpt.logout")]
-    ChatGptLogout,
-    #[serde(rename = "decision.get")]
-    DecisionGet,
-    #[serde(rename = "decision.set")]
-    DecisionSet,
-    /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.
-    #[serde(rename = "decision.warm")]
-    DecisionWarm,
-    #[serde(rename = "cache.keepalive.get")]
-    CacheKeepaliveGet,
-    #[serde(rename = "cache.keepalive.set")]
-    CacheKeepaliveSet,
-    #[serde(rename = "auth.login.start")]
-    AuthLoginStart,
-    #[serde(rename = "auth.login.submit")]
-    AuthLoginSubmit,
-    #[serde(rename = "auth.login.cancel")]
-    AuthLoginCancel,
-    #[serde(rename = "auth.status")]
-    AuthStatus,
-    #[serde(rename = "config.get")]
-    ConfigGet,
-    #[serde(rename = "config.set")]
-    ConfigSet,
-    #[serde(rename = "device.pair.create")]
-    DevicePairCreate,
-    #[serde(rename = "device.list")]
-    DeviceList,
-    #[serde(rename = "device.revoke")]
-    DeviceRevoke,
-    #[serde(rename = "job.list")]
-    JobList,
-    #[serde(rename = "job.get")]
-    JobGet,
-    #[serde(rename = "job.cancel")]
-    JobCancel,
-    #[serde(rename = "artifact.get")]
-    ArtifactGet,
-    #[serde(rename = "history.search")]
-    HistorySearch,
-    #[serde(rename = "ledger.get")]
-    LedgerGet,
-    #[serde(rename = "ledger.update")]
-    LedgerUpdate,
-    #[serde(rename = "workspace.restore.plan")]
-    WorkspaceRestorePlan,
-    #[serde(rename = "workspace.restore.apply")]
-    WorkspaceRestoreApply,
-    #[serde(rename = "usage.get")]
-    UsageGet,
+macro_rules! rpc_methods {
+    ($( $(#[$meta:meta])* $variant:ident => $method:literal, )*) => {
+        /// SPEC 1.3 全部公开 RPC 方法清单 / Complete list of SPEC 1.3 RPC methods.
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
+        pub enum RpcMethod {
+            $( $(#[$meta])* #[serde(rename = $method)] $variant, )*
+        }
+
+        impl RpcMethod {
+            /// 全部 RPC 方法列表 / Complete list of RPC methods.
+            pub const ALL: &'static [Self] = &[$(Self::$variant),*];
+
+            /// 返回点分方法名 / Return the canonical dotted method string.
+            pub const fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $method),* }
+            }
+        }
+    };
 }
 
-impl RpcMethod {
-    /// 全部 RPC 方法列表 / Complete list of RPC methods.
-    pub const ALL: &'static [RpcMethod] = &[
-        Self::Initialize,
-        Self::EventSubscribe,
-        Self::SessionList,
-        Self::SessionCreate,
-        Self::SessionGet,
-        Self::SessionEvents,
-        Self::MessageContent,
-        Self::SessionUpdate,
-        Self::SessionRevert,
-        Self::SessionCompact,
-        Self::SessionArchive,
-        Self::SessionDelete,
-        Self::TurnSend,
-        Self::TurnInterrupt,
-        Self::PrefetchSkip,
-        Self::InputCancel,
-        Self::PermissionReply,
-        Self::TierList,
-        Self::TierSet,
-        Self::FeaturesGet,
-        Self::FeaturesSet,
-        Self::PinToggle,
-        Self::DaemonList,
-        Self::DaemonControl,
-        Self::ModelList,
-        Self::ModelSetEnabled,
-        Self::ProviderDelete,
-        Self::DecisionKeyDelete,
-        Self::ProviderSave,
-        Self::ProviderCheck,
-        Self::ProviderList,
-        Self::ChatGptStatus,
-        Self::ChatGptLogin,
-        Self::ChatGptImport,
-        Self::ChatGptLogout,
-        Self::DecisionGet,
-        Self::DecisionSet,
-        Self::DecisionWarm,
-        Self::CacheKeepaliveGet,
-        Self::CacheKeepaliveSet,
-        Self::AuthLoginStart,
-        Self::AuthLoginSubmit,
-        Self::AuthLoginCancel,
-        Self::AuthStatus,
-        Self::ConfigGet,
-        Self::ConfigSet,
-        Self::DevicePairCreate,
-        Self::DeviceList,
-        Self::DeviceRevoke,
-        Self::JobList,
-        Self::JobGet,
-        Self::JobCancel,
-        Self::ArtifactGet,
-        Self::HistorySearch,
-        Self::LedgerGet,
-        Self::LedgerUpdate,
-        Self::WorkspaceRestorePlan,
-        Self::WorkspaceRestoreApply,
-        Self::UsageGet,
-    ];
-
-    /// 返回点分方法名 / Return the canonical dotted method string.
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Initialize => "initialize",
-            Self::EventSubscribe => "event.subscribe",
-            Self::SessionList => "session.list",
-            Self::SessionCreate => "session.create",
-            Self::SessionGet => "session.get",
-            Self::SessionEvents => "session.events",
-            Self::MessageContent => "message.content",
-            Self::SessionUpdate => "session.update",
-            Self::SessionRevert => "session.revert",
-            Self::SessionCompact => "session.compact",
-            Self::SessionArchive => "session.archive",
-            Self::SessionDelete => "session.delete",
-            Self::TurnSend => "turn.send",
-            Self::TurnInterrupt => "turn.interrupt",
-            Self::PrefetchSkip => "prefetch.skip",
-            Self::InputCancel => "input.cancel",
-            Self::PermissionReply => "permission.reply",
-            Self::TierList => "tier.list",
-            Self::TierSet => "tier.set",
-            Self::FeaturesGet => "features.get",
-            Self::FeaturesSet => "features.set",
-            Self::PinToggle => "pin.toggle",
-            Self::DaemonList => "daemon.list",
-            Self::DaemonControl => "daemon.control",
-            Self::ModelList => "model.list",
-            Self::ModelSetEnabled => "model.set_enabled",
-            Self::ProviderDelete => "provider.delete",
-            Self::DecisionKeyDelete => "decision.key.delete",
-            Self::ProviderSave => "provider.save",
-            Self::ProviderCheck => "provider.check",
-            Self::ProviderList => "provider.list",
-            Self::ChatGptStatus => "chatgpt.status",
-            Self::ChatGptLogin => "chatgpt.login",
-            Self::ChatGptImport => "chatgpt.import",
-            Self::ChatGptLogout => "chatgpt.logout",
-            Self::DecisionGet => "decision.get",
-            Self::DecisionSet => "decision.set",
-            Self::DecisionWarm => "decision.warm",
-            Self::CacheKeepaliveGet => "cache.keepalive.get",
-            Self::CacheKeepaliveSet => "cache.keepalive.set",
-            Self::AuthLoginStart => "auth.login.start",
-            Self::AuthLoginSubmit => "auth.login.submit",
-            Self::AuthLoginCancel => "auth.login.cancel",
-            Self::AuthStatus => "auth.status",
-            Self::ConfigGet => "config.get",
-            Self::ConfigSet => "config.set",
-            Self::DevicePairCreate => "device.pair.create",
-            Self::DeviceList => "device.list",
-            Self::DeviceRevoke => "device.revoke",
-            Self::JobList => "job.list",
-            Self::JobGet => "job.get",
-            Self::JobCancel => "job.cancel",
-            Self::ArtifactGet => "artifact.get",
-            Self::HistorySearch => "history.search",
-            Self::LedgerGet => "ledger.get",
-            Self::LedgerUpdate => "ledger.update",
-            Self::WorkspaceRestorePlan => "workspace.restore.plan",
-            Self::WorkspaceRestoreApply => "workspace.restore.apply",
-            Self::UsageGet => "usage.get",
-        }
-    }
+rpc_methods! {
+    Initialize => "initialize",
+    EventSubscribe => "event.subscribe",
+    SessionList => "session.list",
+    SessionCreate => "session.create",
+    SessionGet => "session.get",
+    SessionEvents => "session.events",
+    /// 大正文分块只读读取 / Read large message bodies in bounded chunks.
+    MessageContent => "message.content",
+    SessionUpdate => "session.update",
+    SessionRevert => "session.revert",
+    SessionCompact => "session.compact",
+    SessionArchive => "session.archive",
+    SessionDelete => "session.delete",
+    TurnSend => "turn.send",
+    TurnInterrupt => "turn.interrupt",
+    PrefetchSkip => "prefetch.skip",
+    InputCancel => "input.cancel",
+    PermissionReply => "permission.reply",
+    TierList => "tier.list",
+    TierSet => "tier.set",
+    FeaturesGet => "features.get",
+    FeaturesSet => "features.set",
+    PinToggle => "pin.toggle",
+    DaemonList => "daemon.list",
+    DaemonControl => "daemon.control",
+    ModelList => "model.list",
+    ModelSetEnabled => "model.set_enabled",
+    ProviderDelete => "provider.delete",
+    DecisionKeyDelete => "decision.key.delete",
+    ProviderSave => "provider.save",
+    ProviderCheck => "provider.check",
+    ProviderList => "provider.list",
+    ChatGptStatus => "chatgpt.status",
+    ChatGptLogin => "chatgpt.login",
+    ChatGptImport => "chatgpt.import",
+    ChatGptLogout => "chatgpt.logout",
+    DecisionGet => "decision.get",
+    DecisionSet => "decision.set",
+    /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.
+    DecisionWarm => "decision.warm",
+    CacheKeepaliveGet => "cache.keepalive.get",
+    CacheKeepaliveSet => "cache.keepalive.set",
+    AuthLoginStart => "auth.login.start",
+    AuthLoginSubmit => "auth.login.submit",
+    AuthLoginCancel => "auth.login.cancel",
+    AuthStatus => "auth.status",
+    ConfigGet => "config.get",
+    ConfigSet => "config.set",
+    DevicePairCreate => "device.pair.create",
+    DeviceList => "device.list",
+    DeviceRevoke => "device.revoke",
+    JobList => "job.list",
+    JobGet => "job.get",
+    JobCancel => "job.cancel",
+    ArtifactGet => "artifact.get",
+    HistorySearch => "history.search",
+    LedgerGet => "ledger.get",
+    LedgerUpdate => "ledger.update",
+    WorkspaceRestorePlan => "workspace.restore.plan",
+    WorkspaceRestoreApply => "workspace.restore.apply",
+    UsageGet => "usage.get",
 }
 
 /// 订阅模式 / Event subscription mode.

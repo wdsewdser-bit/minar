@@ -1,0 +1,75 @@
+//! Provider, model, and sign-in routes.
+
+use harness_types::{DeviceScope::*, RpcMethod::*};
+
+use super::registry::Route;
+use crate::Error;
+
+const CHATGPT_STATUS: super::registry::Handler =
+    handler!(|server, device, method, params| match &server.runtime {
+        Some(rt) => rt.chatgpt_command(device, method, params).await,
+        None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+    });
+
+pub(super) const ROUTES: &[Route] = &[
+    Route::runtime(ChatGptStatus, Manage, CHATGPT_STATUS),
+    Route::runtime(ChatGptLogin, Manage, CHATGPT_STATUS),
+    Route::runtime(ChatGptImport, Manage, CHATGPT_STATUS),
+    Route::runtime(ChatGptLogout, Manage, CHATGPT_STATUS),
+    Route::runtime(
+        ProviderList,
+        Read,
+        handler!(|server, _, _, _| match &server.runtime {
+            Some(rt) => Ok(rt.provider_list()),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ProviderSave,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.provider_save(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ProviderCheck,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.provider_check(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ProviderDelete,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.provider_delete(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ModelList,
+        Read,
+        handler!(|server, _, _, params| match &server.runtime {
+            Some(rt) => Ok(rt.model_list(params)),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ModelSetEnabled,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.model_set_enabled(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        DecisionKeyDelete,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.registry.decision_key_delete(device, params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+];

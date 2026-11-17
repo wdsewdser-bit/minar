@@ -1,0 +1,245 @@
+//! Workspace resolution and reconstruction of per-session actors.
+
+use super::*;
+
+impl RuntimeService {
+    pub(super) fn display_workspace_path(path: &Path) -> String {
+        let s = path.to_string_lossy();
+        #[cfg(windows)]
+        if let Some(stripped) = s.strip_prefix(r"\\?\") {
+            if !stripped.starts_with("UNC\\") {
+                return stripped.to_owned();
+            }
+        }
+        s.into_owned()
+    }
+
+    /// 校验并解析显式工作目录路径（绝不自动创建不存在的目录）。
+    pub(super) fn validate_explicit_workspace_dir(raw: &str) -> Result<PathBuf> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() || trimmed.contains('\0') {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        let raw_path = Path::new(trimmed);
+        if raw_path
+            .components()
+            .any(|c| matches!(c, Component::ParentDir))
+        {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        let canonical = std::fs::canonicalize(raw_path)
+            .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
+        if !canonical.is_dir() {
+            return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+        }
+        Ok(canonical)
+    }
+
+    /// 校验并解析工作区路径，确保沙箱根目录合法（拒绝越界、非法或不存在的显式路径）。
+    /// Validate and canonicalize workspace path so tool sandbox boundaries are strictly enforced.
+    pub(super) fn resolve_workspace_path(&self, workspace_id: &str) -> Result<PathBuf> {
+        if workspace_id.trim().is_empty() || workspace_id.contains('\0') {
+            return Err(Error::invalid());
+        }
+        let sid_owned = workspace_id.to_owned();
+        if let Some(existing_path) = self.store.read_with(move |c| {
+            let mut q = c.prepare("SELECT path_display FROM workspace WHERE id=?1")?;
+            let mut r = q.query([&sid_owned])?;
+            Ok(if let Some(row) = r.next()? {
+                Some(row.get::<_, String>(0)?)
+            } else {
+                None
+            })
+        })? {
+            let p = PathBuf::from(&existing_path);
+            let canonical = std::fs::canonicalize(&p)
+                .map_err(|_| Error::rpc(-32602, "WORKSPACE_PATH_INVALID"))?;
+            if !canonical.is_dir() {
+                return Err(Error::rpc(-32602, "WORKSPACE_PATH_INVALID"));
+            }
+            return Ok(canonical);
+        }
+
+        let looks_like_fs_path = workspace_id.contains('/')
+            || workspace_id.contains('\\')
+            || workspace_id.contains(':')
+            || workspace_id.starts_with('.');
+
+        if looks_like_fs_path {
+            Self::validate_explicit_workspace_dir(workspace_id)
+        } else {
+            let raw_path = Path::new(workspace_id);
+            if raw_path
+                .components()
+                .any(|c| matches!(c, Component::ParentDir))
+            {
+                return Err(Error::invalid());
+            }
+            // 符号工作区 ID 映射到数据目录下的独立隔离目录，防止暴露进程 cwd
+            // Map symbolic workspace slug to an isolated directory under data_dir/workspaces.
+            let isolated = self.workspaces_base_dir.join(workspace_id);
+            std::fs::create_dir_all(&isolated).map_err(|_| Error::internal())?;
+            let canonical = std::fs::canonicalize(&isolated).map_err(|_| Error::internal())?;
+            Ok(canonical)
+        }
+    }
+
+    fn next_run_seq_for_session(&self, session_id: &str) -> Result<u64> {
+        let sid = session_id.to_owned();
+        let prefix = format!("{sid}-run-");
+        let prefix_len = prefix.len() as i64;
+        let max_seq: u64 = self.store.read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL",
+            )?;
+            let mut rows = q.query([&sid])?;
+            let mut max_n: u64 = 0;
+            while let Some(r) = rows.next()? {
+                let rid: String = r.get(0)?;
+                if let Some(rest) = rid.strip_prefix(&prefix) {
+                    if let Ok(n) = rest.parse::<u64>() {
+                        max_n = max_n.max(n);
+                    }
+                } else {
+                    let _ = prefix_len;
+                    max_n = max_n.max(1);
+                }
+            }
+            Ok(max_n)
+        })?;
+        Ok(max_seq + 1)
+    }
+
+    pub(super) fn ensure_session(&self, session_id: &str) -> Result<SessionActorHandle> {
+        // Hold initialization through sequence recovery, spawn and publication.
+        let mut sessions = self.sessions.lock().expect("sessions");
+        if let Some(s) = sessions.get(session_id) {
+            return Ok(s.handle.clone());
+        }
+        let row: Option<(String, String, String, String, String)> = self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json
+                 FROM session s JOIN workspace w ON w.id = s.workspace_id
+                 WHERE s.id=?1 AND s.state<>'deleted'",
+            )?;
+            let mut r = q.query([session_id])?;
+            Ok(if let Some(row) = r.next()? {
+                Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+            } else {
+                None
+            })
+        })?;
+        let (workspace_id, ws_path, tier_s, features_s, policy_s) =
+            row.ok_or_else(Error::not_found)?;
+        let baseline_tier = parse_tier(&tier_s)?;
+        let features: HarnessFeatures = serde_json::from_str(&features_s)?;
+        let policy_val: Value = serde_json::from_str(&policy_s)?;
+        let policy_id = policy_val
+            .get("policy_id")
+            .and_then(Value::as_str)
+            .unwrap_or("default")
+            .to_owned();
+        let workspace_root =
+            std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
+
+        let mut router_config =
+            self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
+        let initial_selector = self.session_selector(session_id, baseline_tier, None)?;
+        // Restore an existing explicit selection even if hidden/deleted. This private actor-only
+        // placeholder is never advertised; validation rejects a deleted provider before sending.
+        if let Some((provider, model)) = initial_selector
+            .explicit_model
+            .as_deref()
+            .and_then(|m| m.split_once('/'))
+        {
+            if !router_config
+                .enabled_pool
+                .iter()
+                .any(|m| m.provider_id.as_str() == provider && m.model_id == model)
+                && (self.registry.provider_deleted(provider)
+                    || !self.registry.model_enabled(provider, model))
+            {
+                router_config.enabled_pool.push(ModelPoolItem {
+                    provider_id: ProviderId::new(provider),
+                    model_id: model.into(),
+                    alias: format!("{provider}/{model}"),
+                    default_thinking: initial_selector.thinking.unwrap_or(ThinkingLevel::Medium),
+                    supports_vision: false,
+                    context_window: 0,
+                    max_output_tokens: 0,
+                });
+            }
+        }
+        let initial_run_seq = self.next_run_seq_for_session(session_id)?;
+        let mut cfg =
+            SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
+                .with_initial_run_seq(initial_run_seq)
+                .with_store(Arc::new(self.store.clone()))
+                .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
+                .with_context_config(ContextAssemblyConfig::default())
+                .with_reconstructed_context(
+                    reconstruct_session_context_from_events(
+                        &self.store,
+                        &SessionId::new(session_id),
+                    )
+                    .map_err(runtime_rpc_error)?,
+                );
+        cfg.initial_baseline = Some(initial_selector);
+
+        let features_arc = Arc::new(Mutex::new(features));
+        let policy_arc = Arc::new(Mutex::new(policy_id));
+        let mut tool_runner_impl = SessionToolRunner::new(
+            session_id.to_owned(),
+            workspace_id.clone(),
+            workspace_root.clone(),
+            self.store.clone(),
+            Arc::clone(&features_arc),
+            Arc::clone(&policy_arc),
+            self.dispatcher.clone(),
+            Arc::clone(&self.permissions),
+        );
+        tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
+        let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
+        tool_runner_impl.attach_observations(prefetch_observations.clone());
+        let tool_runner = Arc::new(tool_runner_impl);
+
+        let tool_runner_dyn: Arc<dyn ToolRunner> = Arc::clone(&tool_runner) as Arc<dyn ToolRunner>;
+        let session_tool_runner = Arc::clone(&tool_runner);
+        self.registry.agy_mcp().register_session(
+            session_id,
+            workspace_root.clone(),
+            Arc::clone(&tool_runner_dyn),
+        );
+
+        self.registry.agy_mcp().set_browser_enabled(
+            session_id,
+            features_arc.lock().expect("features").enable_browser,
+        );
+        let selected = TierRouter::new(cfg.router_config.clone())
+            .map_err(|_| Error::internal())?
+            .baseline()
+            .provider_id
+            .as_str()
+            .to_owned();
+        let backend = Arc::new(SessionBackend {
+            registry: Arc::clone(&self.registry),
+            provider: Mutex::new(selected),
+        });
+        let handle =
+            SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
+        sessions.insert(
+            session_id.to_owned(),
+            ActiveSessionState {
+                handle: handle.clone(),
+                workspace_id,
+                workspace_root,
+                features: features_arc,
+                policy_id: policy_arc,
+                tool_runner: tool_runner_dyn,
+                session_tool_runner,
+                observations: prefetch_observations,
+            },
+        );
+        Ok(handle)
+    }
+}
