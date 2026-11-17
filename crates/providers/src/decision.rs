@@ -77,6 +77,7 @@ pub struct TurnDecision {
 #[derive(Clone, Debug, Serialize)]
 pub struct DecisionAudit {
     pub session_id:Option<String>, pub backend:&'static str, pub duration_ms:u64,
+    pub key_lookup_ms:u64, pub http_ms:u64,
     pub result:Value, pub fallback:bool, pub reason:Option<String>,
     pub key_index:Option<usize>, pub key_suffix:Option<String>, pub rotated:bool, pub phase:&'static str,
 }
@@ -120,14 +121,34 @@ fn quota_fields(value:&Value, daily:&mut bool, delay_ms:&mut i64) {
     }
 }
 #[derive(Default)]
-pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Mutex<Option<AuditSink>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Mutex<Option<(Instant,Vec<String>)>>, client:Mutex<Option<reqwest::Client>> }
+pub struct DecisionBackend { config:Mutex<DecisionConfig>, reason:Mutex<Option<String>>, sink:Mutex<Option<AuditSink>>, states:Mutex<KeyStates>, state_sink:Mutex<Option<StateSink>>, key_cache:Arc<Mutex<Option<(u64,Instant,Vec<String>)>>>, config_gen:Arc<std::sync::atomic::AtomicU64>, client:Mutex<Option<reqwest::Client>> }
 impl DecisionBackend {
     pub fn config(&self)->DecisionConfig {self.config.lock().expect("decision config").clone()}
-    pub fn configure(&self,config:DecisionConfig) { *self.config.lock().expect("decision config")=config; *self.reason.lock().expect("decision status")=None; *self.key_cache.lock().expect("key cache")=None; }
-    fn cached_keys(&self)->Option<Vec<String>> {self.key_cache.lock().expect("key cache").as_ref().filter(|(at,_)|at.elapsed()<Duration::from_secs(60)).map(|(_,keys)|keys.clone())}
+    pub fn configure(&self,config:DecisionConfig) {
+        let should_warm = config.prefetch_backend == "gemini" && config.valid();
+        let warm_cfg = config.clone();
+        *self.config.lock().expect("decision config")=config;
+        *self.reason.lock().expect("decision status")=None;
+        let gen = self.config_gen.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+        *self.key_cache.lock().expect("key cache")=None;
+        if should_warm {
+            if let Ok(rt) = tokio::runtime::Handle::try_current() {
+                let cache = Arc::clone(&self.key_cache);
+                let gen_ref = Arc::clone(&self.config_gen);
+                rt.spawn_blocking(move || {
+                    let keys = warm_cfg.keys();
+                    if gen_ref.load(std::sync::atomic::Ordering::SeqCst) == gen {
+                        *cache.lock().expect("key cache") = Some((gen, Instant::now(), keys));
+                    }
+                });
+            }
+        }
+    }
+    fn cached_keys(&self)->Option<Vec<String>> {let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);self.key_cache.lock().expect("key cache").as_ref().filter(|(g,at,_)|*g==gen && at.elapsed()<Duration::from_secs(60)).map(|(_,_,keys)|keys.clone())}
     pub fn public_state(&self)->Value {
         let config=self.config();
-        let keys=self.cached_keys().unwrap_or_else(||{let keys=config.keys();*self.key_cache.lock().expect("key cache")=Some((Instant::now(),keys.clone()));keys});let configured=!keys.is_empty();let now=now_ms();
+        let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let keys=self.cached_keys().unwrap_or_else(||{let keys=config.keys();if self.config_gen.load(std::sync::atomic::Ordering::SeqCst)==gen{*self.key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}keys});let configured=!keys.is_empty();let now=now_ms();
         let states=self.states.lock().expect("key states");
         let key_status:Vec<_>=keys.iter().enumerate().map(|(i,key)|{let fingerprint=blake3::hash(key.as_bytes()).to_hex().to_string();let state=states.get(&fingerprint).cloned().unwrap_or_default();
             json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
@@ -144,7 +165,7 @@ impl DecisionBackend {
     }
     async fn request_audited(&self,input:String,questions:Value,session_id:Option<String>)->DecisionResult<Value> {
         let mut guard=AuditGuard{sink:self.sink.lock().expect("decision audit").clone(),start:Instant::now(),audit:DecisionAudit{
-            session_id,backend:"gemini",duration_ms:0,result:json!({"status":"unavailable"}),fallback:true,reason:Some("调用取消或超时 / deadline exceeded".into()),key_index:None,key_suffix:None,rotated:false,phase:"completed"}};
+            session_id,backend:"gemini",duration_ms:0,key_lookup_ms:0,http_ms:0,result:json!({"status":"unavailable"}),fallback:true,reason:Some("调用取消或超时 / deadline exceeded".into()),key_index:None,key_suffix:None,rotated:false,phase:"completed"}};
         let result=match tokio::time::timeout(Duration::from_secs(10),self.request_inner(input,questions.clone(),&mut guard)).await{Ok(r)=>r,Err(_)=>self.unavailable("调用超时 / deadline exceeded")};
         match &result {
             DecisionResult::Available(answers)=>{
@@ -164,7 +185,10 @@ impl DecisionBackend {
         if !config.valid(){return self.unavailable("决策 API 配置无效");}
         if input.len()>65536 || questions.as_object().is_none_or(|q|q.is_empty()||q.len()>1000){return self.unavailable("决策请求超出上限");}
         let key_config=config.clone();
-        let keys=if let Some(keys)=self.cached_keys(){keys}else{let keys=tokio::task::spawn_blocking(move||key_config.keys()).await.unwrap_or_default();*self.key_cache.lock().expect("key cache")=Some((Instant::now(),keys.clone()));keys};
+        let key_start=Instant::now();
+        let gen=self.config_gen.load(std::sync::atomic::Ordering::SeqCst);
+        let keys=if let Some(keys)=self.cached_keys(){keys}else{let keys=tokio::task::spawn_blocking(move||key_config.keys()).await.unwrap_or_default();if self.config_gen.load(std::sync::atomic::Ordering::SeqCst)==gen{*self.key_cache.lock().expect("key cache")=Some((gen,Instant::now(),keys.clone()));}keys};
+        guard.audit.key_lookup_ms=key_start.elapsed().as_millis() as u64;
         if keys.is_empty(){return self.unavailable("未配置 key / 决策 API 未配置");}
         let client={let mut cached=self.client.lock().expect("decision client");if cached.is_none(){*cached=match reqwest::Client::builder().redirect(reqwest::redirect::Policy::none()).build(){Ok(c)=>Some(c),Err(_)=>return self.unavailable("决策连接不可用")};}cached.as_ref().expect("HTTP client").clone()};
         let body=json!({"model":config.model,"input":input,"questions":questions}).to_string();
@@ -183,6 +207,7 @@ impl DecisionBackend {
             let attempt_start=Instant::now();
             let response=match request.send().await {Ok(r)=>r,Err(e)=>{let reason=if e.is_timeout(){"调用超时 / deadline exceeded"}else{"决策连接失败"};if let Some(sink)=&guard.sink{let mut attempt=guard.audit.clone();attempt.phase="attempt";attempt.duration_ms=attempt_start.elapsed().as_millis() as u64;attempt.reason=Some(reason.into());attempt.result=json!({"status":"unavailable"});sink(attempt);}return self.unavailable(reason);}};
             let code=response.status().as_u16();
+            guard.audit.http_ms=guard.audit.http_ms.saturating_add(attempt_start.elapsed().as_millis() as u64);
             if let Some(sink)=&guard.sink{let mut attempt=guard.audit.clone();attempt.phase="attempt";attempt.duration_ms=attempt_start.elapsed().as_millis() as u64;attempt.result=json!({"http_status":code});attempt.reason=None;attempt.fallback=code!=200;sink(attempt);}
             if response.content_length().is_some_and(|n|n>2*1024*1024){return self.unavailable("决策响应超出上限");}
             let mut response=response;let mut bytes=Vec::new();

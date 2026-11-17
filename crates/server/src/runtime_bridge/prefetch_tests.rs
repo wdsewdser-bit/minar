@@ -4,7 +4,7 @@ use super::w11_review_tests::Fixture;
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
- let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned()};
+ let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned(),timings:Default::default()};
  for query in ["hello","谢谢，晚安","Why did those two intentional commands return exit 3?","Run python tests and report results","Create hello.py containing print(1)"] {
   let result=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"existing notes".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["previous".into()],user_text:query.into()}).await.unwrap();
   assert!(matches!(result,PrefetchDecision::Skipped{reason} if reason.starts_with("rule:")));
@@ -21,9 +21,9 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         let mut cfg=config(url);if mode=="missing"{cfg.api_key_env="HARNESS_DECISION_MISSING_KEY_UNSET".into();}
         f.service.registry.configure_decision(cfg);
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"needed"}]}"#.into()}]);
-        let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned()};
+        let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
         let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
-        if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
+        if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else if mode=="positive"{assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices[0].path=="source.rs" && slices[0].start_line==1));assert_eq!(f.model.scripts.lock().unwrap().len(),1,"Gemini ranking must not trigger a second serial low-model call");}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),usize::from(mode!="missing"));
         if mode=="positive"{assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(),4);}
         let events=f.events(&sid,"decision.completed");assert_eq!(events.iter().filter(|e|e["phase"]=="completed").count(),1);
@@ -59,7 +59,7 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     f.service.registry.set_claude_bridge(bridge.clone());
     f.service.registry.register(ProviderEntry { id:"test".into(), kind:"claude-bridge".into(), base_url:"cli://fixture".into(), models:vec!["one".into()], has_key:true, provider:None });
     let router = TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
-    let model = Arc::new(ProviderPrefetchModel { registry:f.service.registry.clone(), session_id:sid.clone(), workspace_root:f._dir.path().to_owned() });
+    let model = Arc::new(ProviderPrefetchModel { registry:f.service.registry.clone(), session_id:sid.clone(), workspace_root:f._dir.path().to_owned(), timings:Default::default() });
     assert_eq!(model.decision_budget(router.active()), harness_runtime::prefetch::HARD_TIMEOUT);
     let start = tokio::time::Instant::now();
     let out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents)).run(
@@ -100,7 +100,7 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     f.service.registry.register(ProviderEntry{id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
     let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
     let target=router.active().clone();
-    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned()};
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
     let decision=tokio::time::timeout(Duration::from_secs(5),model.decide(PrefetchPrompt{target,ledger_and_notes:"task active".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],user_text:"inspect source".into()})).await.unwrap().unwrap();
     assert!(matches!(decision,PrefetchDecision::Prefetch{slices} if slices[0].path=="source.rs"));
     assert!(bridge.claude_session_id(&sid).is_none(),"classifier must not mutate the main native session");
