@@ -272,7 +272,7 @@ mod tests {
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
             images: Vec::new(),
-session_id: sid,
+            session_id: sid,
             call_id: "browser-host".into(),
             policy: runner.policy_id.clone(),
             permissions: runner.permissions.clone(),

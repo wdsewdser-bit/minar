@@ -361,7 +361,7 @@ mod tests {
             Box::pin(async move {
                 ToolExecResult {
                     images: Vec::new(),
-output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
+                    output: json!({"call_id": call_id.as_str(), "tool": name, "input": input}).to_string(),
                     is_error: false,
                     applied_file_changes: 0,
                     squash_requested: false,

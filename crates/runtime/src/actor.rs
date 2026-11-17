@@ -137,6 +137,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
 /// 工具执行输出摘要 / Outcome of executing a single host tool call.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ToolExecResult {
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub images: Vec<harness_types::ToolImage>,
     pub output: String,
     pub is_error: bool,
@@ -2257,7 +2258,8 @@ where
                             call_id: tc.call_id,
                             content: out_text,
                             is_error: is_err,
-                            images: Vec::new(), artifact_ref: None,
+                            images: Vec::new(),
+                            artifact_ref: None,
                         });
                         continue;
                     }
@@ -2288,7 +2290,8 @@ where
                         call_id: tc.call_id,
                         content: res.output,
                         is_error: res.is_error,
-                        images: res.images, artifact_ref: None,
+                        images: res.images,
+                        artifact_ref: None,
                     });
                 }
 

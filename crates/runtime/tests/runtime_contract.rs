@@ -595,7 +595,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
     tools.push_results([
         ToolExecResult {
             images: Vec::new(),
-output: "stale rev a1b2c3d4".to_string(),
+            output: "stale rev a1b2c3d4".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -607,7 +607,7 @@ output: "stale rev a1b2c3d4".to_string(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "exit code 1: cargo test failed".to_string(),
+            output: "exit code 1: cargo test failed".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -919,7 +919,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
     tools.push_results([
         ToolExecResult {
             images: Vec::new(),
-output: "stale 1".to_string(),
+            output: "stale 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -931,7 +931,7 @@ output: "stale 1".to_string(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "anchor 2".to_string(),
+            output: "anchor 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -943,7 +943,7 @@ output: "anchor 2".to_string(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "bash fail 1".to_string(),
+            output: "bash fail 1".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -955,7 +955,7 @@ output: "bash fail 1".to_string(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "bash fail 2".to_string(),
+            output: "bash fail 2".to_string(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -1002,7 +1002,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
     tools_a.push_results([
         ToolExecResult {
             images: Vec::new(),
-output: "stale".into(),
+            output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -1015,7 +1015,7 @@ output: "stale".into(),
         ToolExecResult::ok_readonly("file contents"),
         ToolExecResult {
             images: Vec::new(),
-output: "anchor mismatch".into(),
+            output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -1055,7 +1055,7 @@ output: "anchor mismatch".into(),
     tools_b.push_results([
         ToolExecResult {
             images: Vec::new(),
-output: "stale".into(),
+            output: "stale".into(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -1067,7 +1067,7 @@ output: "stale".into(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "edit applied".into(),
+            output: "edit applied".into(),
             is_error: false,
             applied_file_changes: 1,
             tracked_op_succeeded: false,
@@ -1079,7 +1079,7 @@ output: "edit applied".into(),
         },
         ToolExecResult {
             images: Vec::new(),
-output: "anchor mismatch".into(),
+            output: "anchor mismatch".into(),
             is_error: true,
             applied_file_changes: 0,
             tracked_op_succeeded: false,
@@ -2367,7 +2367,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                     if idx < 2 {
                         ToolExecResult {
                             images: Vec::new(),
-output: "bash fail".into(),
+                            output: "bash fail".into(),
                             is_error: true,
                             applied_file_changes: 0,
                             tracked_op_succeeded: false,
@@ -2456,7 +2456,7 @@ output: "bash fail".into(),
                     if idx < 2 {
                         ToolExecResult {
                             images: Vec::new(),
-output: "bash fail".into(),
+                            output: "bash fail".into(),
                             is_error: true,
                             applied_file_changes: 0,
                             tracked_op_succeeded: false,
@@ -2747,7 +2747,7 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
 
     let fail_sig = || ToolExecResult {
         images: Vec::new(),
-output: "run_code bash failed".into(),
+        output: "run_code bash failed".into(),
         is_error: true,
         applied_file_changes: 0,
         tracked_op_succeeded: false,
@@ -3036,7 +3036,7 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
     let tools_shadow = Arc::new(FakeToolRunner::new());
     let fail = || ToolExecResult {
         images: Vec::new(),
-output: "fail".into(),
+        output: "fail".into(),
         is_error: true,
         applied_file_changes: 0,
         tracked_op_succeeded: false,

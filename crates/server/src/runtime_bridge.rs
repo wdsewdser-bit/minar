@@ -2162,7 +2162,7 @@ fn format_run_code_failure_json(
 fn rationale_retry_result(retryable: bool) -> ToolExecResult {
     ToolExecResult {
         images: Vec::new(),
-output: json!({
+        output: json!({
             "code":"MISSING_RATIONALE", "executed":false, "retryable":retryable,
             "message":if retryable {
                 "工具尚未执行；保留原参数，补充至少 15 个非空白字符、说明目的及必要性的 rationale 后重试；同一次调用仅可补参一次。"
@@ -2299,7 +2299,7 @@ impl SessionToolRunner {
                 );
                 return ToolExecResult {
                     images: Vec::new(),
-output: msg,
+                    output: msg,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -2343,7 +2343,7 @@ output: msg,
                 );
                 return ToolExecResult {
                     images: Vec::new(),
-output: out_str,
+                    output: out_str,
                     is_error: false,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -2376,7 +2376,7 @@ output: out_str,
                     );
                     return ToolExecResult {
                         images: Vec::new(),
-output: msg,
+                        output: msg,
                         is_error: true,
                         applied_file_changes: 0,
                         squash_requested: false,
@@ -2416,7 +2416,7 @@ output: msg,
                     }
                     let mut host = SessionRunCodeHost {
                         images: Vec::new(),
-session_id: session_id_clone,
+                        session_id: session_id_clone,
                         call_id: call_id_str.clone(),
                         policy: policy_lock,
                         permissions: permissions_clone,
@@ -2529,7 +2529,7 @@ session_id: session_id_clone,
                                 );
                                 ToolExecResult {
                                     images: images.clone(),
-output: out_str,
+                                    output: out_str,
                                     is_error: false,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: squash_transaction && report.squash_allowed,
@@ -2570,7 +2570,7 @@ output: out_str,
                                 );
                                 ToolExecResult {
                                     images: images.clone(),
-output: out_str,
+                                    output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: false,
@@ -2603,7 +2603,7 @@ output: out_str,
                                 );
                                 ToolExecResult {
                                     images: images.clone(),
-output: out_str,
+                                    output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: false,
@@ -2637,7 +2637,7 @@ output: out_str,
                         );
                         ToolExecResult {
                             images: Vec::new(),
-output: out_str,
+                            output: out_str,
                             is_error: true,
                             applied_file_changes: 0,
                             squash_requested: false,
@@ -2672,7 +2672,7 @@ output: out_str,
                 );
                 return ToolExecResult {
                     images: Vec::new(),
-output: msg,
+                    output: msg,
                     is_error: true,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -2714,7 +2714,7 @@ output: msg,
                     );
                     return ToolExecResult {
                         images: Vec::new(),
-output: msg,
+                        output: msg,
                         is_error: true,
                         applied_file_changes: 0,
                         squash_requested: false,
@@ -2737,7 +2737,7 @@ output: msg,
                 else {
                     return ToolExecResult {
                         images: Vec::new(),
-output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
+                        output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
                         is_error: true,
                         applied_file_changes: 0,
                         squash_requested: false,
@@ -2754,7 +2754,7 @@ output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
                         permissions.resolve_cancelled(&perm_id);
                         return ToolExecResult {
                             images: Vec::new(),
-output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
+                            output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
                             is_error: true,
                             applied_file_changes: 0,
                             squash_requested: false,
@@ -2791,7 +2791,7 @@ output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
                     );
                     return ToolExecResult {
                         images: Vec::new(),
-output: msg,
+                        output: msg,
                         is_error: true,
                         applied_file_changes: 0,
                         squash_requested: false,
@@ -2927,7 +2927,7 @@ output: out_str,
                     );
                     ToolExecResult {
                         images: Vec::new(),
-output: msg,
+                        output: msg,
                         is_error: true,
                         applied_file_changes: 0,
                         squash_requested: false,

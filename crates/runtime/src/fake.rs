@@ -320,7 +320,7 @@ impl ToolRunner for FakeToolRunner {
             if cancel.is_cancelled() {
                 return ToolExecResult {
                     images: Vec::new(),
-output: "cancelled".to_string(),
+                    output: "cancelled".to_string(),
                     is_error: true,
                     applied_file_changes: 0,
                     tracked_op_succeeded: false,

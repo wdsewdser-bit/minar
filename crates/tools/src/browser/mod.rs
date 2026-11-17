@@ -93,7 +93,7 @@ impl Drop for Lease {
         let (reply, _) = mpsc::channel();
         let _ = self.service.tx.send(Request {
             images: Arc::new(std::sync::Mutex::new(Vec::new())),
-session: self.id,
+            session: self.id,
             steps: vec![],
             allowed: HashSet::new(),
             store: None,
@@ -193,7 +193,7 @@ impl BrowserService {
             .tx
             .send(Request {
                 images: Arc::new(std::sync::Mutex::new(Vec::new())),
-session: 0,
+                session: 0,
                 steps: vec![],
                 allowed: HashSet::new(),
                 store: None,

@@ -837,7 +837,7 @@ output,
         );
         (ToolExecResult {
             images: Vec::new(),
-output: bounded(&output, 24000),
+            output: bounded(&output, 24000),
             is_error,
             applied_file_changes: total_changes,
             squash_requested: false,
@@ -1123,7 +1123,8 @@ is_error: true,
                         call_id: id,
                         content: result.output,
                         is_error: result.is_error,
-                        images: Vec::new(), artifact_ref: None,
+                        images: Vec::new(),
+                        artifact_ref: None,
                     });
                 }
                 let mut tool_msg = messages[0].clone();
