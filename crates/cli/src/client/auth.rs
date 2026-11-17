@@ -1,4 +1,4 @@
-//! Pair once as a native device, persist an origin-bound credential, never use the master key.
+//! Automatic local login or remote native pairing; persist an origin-bound credential, never read the master key.
 use super::{Error, Input, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
@@ -17,10 +17,7 @@ pub fn token_path() -> Result<PathBuf> {
     if let Some(path) = std::env::var_os("HARNESS_CLI_TOKEN_FILE") {
         return Ok(path.into());
     }
-    let home = std::env::var_os("USERPROFILE")
-        .or_else(|| std::env::var_os("HOME"))
-        .ok_or_else(|| Error::client("Home unavailable; set HARNESS_CLI_TOKEN_FILE"))?;
-    Ok(PathBuf::from(home).join(".harness/cli-token"))
+    Ok(crate::paths::harness_home()?.join("cli-token"))
 }
 pub fn normalize_url(raw: &str) -> Result<String> {
     let url = reqwest::Url::parse(raw).map_err(|_| Error::usage("Invalid --url"))?;
@@ -51,7 +48,16 @@ impl Drop for Lock {
         let _ = fs::remove_file(&self.0);
     }
 }
-pub async fn credential(url: &str, input: &mut Input) -> Result<String> {
+pub fn transport_url(url: &str) -> String {
+    // serve currently binds IPv4 loopback; the IPv6 loopback alias denotes the same local daemon.
+    url.replace("[::1]", "127.0.0.1")
+}
+pub fn is_loopback(url: &str) -> bool {
+    reqwest::Url::parse(url)
+        .ok()
+        .is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
+}
+pub async fn credential(url: &str, input: &mut Input, renew: bool) -> Result<String> {
     let path = token_path()?;
     let parent = path
         .parent()
@@ -72,39 +78,73 @@ pub async fn credential(url: &str, input: &mut Input) -> Result<String> {
     let _lock = Lock(lock_path);
     if path.exists() {
         secure_path(&path, false)?;
-        let saved: Credential = serde_json::from_str(&fs::read_to_string(&path)?)
-            .map_err(|_| Error::client("Invalid credential file; move it aside to pair again"))?;
-        if saved.url != url {
-            return Err(Error::client(
-                "Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE",
-            ));
+        match serde_json::from_str::<Credential>(&fs::read_to_string(&path)?) {
+            Ok(saved) => {
+                if saved.url != url && !is_loopback(url) {
+                    return Err(Error::client("Saved credential belongs to another URL; use a separate HARNESS_CLI_TOKEN_FILE"));
+                }
+                if saved.url == url && !renew {
+                    return Ok(saved.token);
+                }
+            }
+            Err(_) if is_loopback(url) => {} // Interrupted local credential writes recover without user input.
+            Err(_) => {
+                return Err(Error::client(
+                    "Invalid credential file; move it aside to pair again",
+                ))
+            }
         }
-        return Ok(saved.token);
     }
-    eprintln!(
-        "First use: generate a device pairing code in the logged-in web UI. Device name: CLI."
-    );
-    eprint!("Pairing code: ");
-    std::io::stderr().flush()?;
-    let code = tokio::select! {
-        line = input.recv() => line.ok_or_else(|| Error::client("Pairing requires a one-time code on stdin"))?,
-        _ = tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+    let local = is_loopback(url);
+    let code = if local {
+        String::new()
+    } else {
+        eprintln!(
+            "First use: generate a device pairing code in the logged-in web UI. Device name: CLI."
+        );
+        eprint!("Pairing code: ");
+        std::io::stderr().flush()?;
+        tokio::select! {
+            line = input.recv() => line.ok_or_else(|| Error::client("Pairing requires a one-time code on stdin"))?,
+            _ = tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+        }
     };
-    let client = reqwest::Client::builder()
+    let builder = reqwest::Client::builder();
+    let builder = if local { builder.no_proxy() } else { builder };
+    let client = builder
         .timeout(Duration::from_secs(15))
         .redirect(reqwest::redirect::Policy::none())
         .build()
         .map_err(|_| Error::client("HTTP initialization failed"))?;
     let response = client
-        .post(format!("{url}/auth/pair/consume"))
+        .post(format!(
+            "{}/auth/{}",
+            transport_url(url),
+            if local { "local/cli" } else { "pair/consume" }
+        ))
         .header("Content-Type", "application/json")
-        .body(json!({"code_or_token":code.trim(),"label":"CLI","client_kind":"native"}).to_string())
+        .body(if local {
+            "{}".into()
+        } else {
+            json!({"code_or_token":code.trim(),"label":"CLI","client_kind":"native"}).to_string()
+        })
         .send()
         .await
-        .map_err(|_| Error::client("Pairing connection failed"))?;
+        .map_err(|_| {
+            Error::client(if local {
+                "Local login connection failed"
+            } else {
+                "Pairing connection failed"
+            })
+        })?;
     if !response.status().is_success() {
         return Err(Error::client(format!(
-            "Pairing rejected (HTTP {}); generate a fresh one-time code",
+            "{} (HTTP {})",
+            if local {
+                "Local CLI login rejected; check the daemon version and loopback URL"
+            } else {
+                "Pairing rejected; generate a fresh one-time code"
+            },
             response.status().as_u16()
         )));
     }
@@ -127,7 +167,13 @@ pub async fn credential(url: &str, input: &mut Input) -> Result<String> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
-    let mut file = options.open(&path)?;
+    let mut file = if path.exists() {
+        // Read-only protected ACLs are intentional; remove only our obsolete credential.
+        fs::remove_file(&path)?;
+        options.open(&path)?
+    } else {
+        options.open(&path)?
+    };
     // Protect the empty file before writing any secret (also on Windows).
     secure_path(&path, false)?;
     file.write_all(
@@ -139,7 +185,14 @@ pub async fn credential(url: &str, input: &mut Input) -> Result<String> {
         .as_bytes(),
     )?;
     file.sync_all()?;
-    eprintln!("Paired as CLI; saved credential for reuse.");
+    eprintln!(
+        "{}; saved CLI credential for reuse.",
+        if local {
+            "Logged in locally"
+        } else {
+            "Paired as CLI"
+        }
+    );
     Ok(token)
 }
 #[cfg(unix)]
