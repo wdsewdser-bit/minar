@@ -158,7 +158,7 @@ export interface ModelThinkingProps {
 }
 
 /** 弹层内容：已启用模型（按供应商分组）、当前模型的思考强度、档位 / Panel: enabled models, thinking for the current model, tier. */
-export function ModelThinkingPanel(props: ModelThinkingProps & { close?: () => void }) {
+export function ModelThinkingPanel(props: ModelThinkingProps) {
   const [query, setQuery] = createSignal("");
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const levels = () => thinkingChoices(selected(), props.target.model_id);
@@ -173,18 +173,17 @@ export function ModelThinkingPanel(props: ModelThinkingProps & { close?: () => v
   const total = () => props.providers.reduce((n, p) => n + providerModels(p, props.pool).length, 0);
   const pick = (p: ProviderStatus, m: string) => {
     props.onModel(normalizeTarget({ ...props.target, provider_id: p.provider_id, model_id: m }, p));
-    props.close?.();
   };
   const tierList = () => props.tiers.map((t) => t.tier);
   return (
     <div class="mt-panel">
       <div class="mt-sec">
-        <div class="mt-h"><span>模型</span><button type="button" class="btn-link" onClick={() => { props.close?.(); props.onManageModels(); }}>管理模型</button></div>
+        <div class="mt-h"><span>模型</span><button type="button" class="btn-link" onClick={props.onManageModels}>管理模型</button></div>
         <Show when={total() > 8}>
           <input class="mt-search" type="search" aria-label="搜索模型" placeholder="搜索模型" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
         </Show>
         <div class="mt-models" role="listbox" aria-label="已启用模型">
-          <For each={groups()} fallback={<p class="empty-hint">没有可用模型。<button type="button" class="btn-link" onClick={() => { props.close?.(); props.onConfigure(); }}>去配置供应商</button></p>}>
+          <For each={groups()} fallback={<p class="empty-hint">没有可用模型。<button type="button" class="btn-link" onClick={props.onConfigure}>去配置供应商</button></p>}>
             {(g) => (
               <>
                 <div class="select-group">
@@ -254,11 +253,12 @@ export function ModelThinkingPill(props: ModelThinkingProps) {
       triggerClass={`mt-pill${props.invalid ? " invalid" : ""}`}
       panelClass="mt-popover"
       placement="top-end"
+      explicitDismissal
       width={340}
       disabled={!props.providers.length}
       label={<><Icon name="cpu" size={14} /><span class="truncate">{label()}</span><Show when={props.invalid}><span class="warn-text">· 已失效</span></Show><Icon name="down" size={12} class="select-caret" /></>}
     >
-      {(close) => <ModelThinkingPanel {...props} close={close} />}
+      {() => <ModelThinkingPanel {...props} />}
     </Popover>
   );
 }

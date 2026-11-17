@@ -1,4 +1,5 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
+import { popoverInteractions } from "./uiCore.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -49,7 +50,7 @@ const FOCUSABLE = "button:not([disabled]),[href],input:not([disabled]),select:no
 
 /**
  * 点击触发的浮层：Esc / 点外面关闭并把焦点还给触发按钮，不依赖悬停，触屏和键盘都可用 /
- * Click-triggered popover: Esc or outside-click closes and restores focus; no hover dependency.
+ * Click-triggered popover: Esc or outside-click closes it; no hover dependency.
  */
 export function Popover(props: {
   label: JSX.Element;
@@ -65,6 +66,8 @@ export function Popover(props: {
   keepMounted?: boolean;
   /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
   focusSelector?: string;
+  /** Keep open on viewport changes and dismiss on outside click rather than pointerdown. */
+  explicitDismissal?: boolean;
   children: (close: () => void) => JSX.Element;
 }) {
   const [open, setOpen] = createSignal(false);
@@ -96,13 +99,28 @@ export function Popover(props: {
     if (restoreFocus) trigger?.focus();
   };
 
-  const onDocPointer = (e: PointerEvent) => {
-    const target = e.target as Node;
-    if (panel?.contains(target) || trigger?.contains(target)) return;
-    close(false);
-  };
+  const isInPanel = (target: EventTarget | null) => target instanceof Node && !!panel?.contains(target);
+  const interactions = popoverInteractions({
+    isOpen: open,
+    close,
+    contains: (target) => isInPanel(target) || (target instanceof Node && !!trigger?.contains(target)),
+    isInPanel,
+    reposition: place,
+    explicitDismissal: () => props.explicitDismissal === true,
+    open: () => {
+      place();
+      setOpen(true);
+      attach();
+      queueMicrotask(() => {
+        if (!open()) return;
+        const item = panel?.querySelector<HTMLElement>(props.focusSelector ?? FOCUSABLE) ?? panel?.querySelector<HTMLElement>(FOCUSABLE);
+        item?.focus({preventScroll: props.explicitDismissal === true});
+      });
+    },
+  });
+  const onOutside = (e: Event) => interactions.outside(e.target);
   const onKey = (e: KeyboardEvent) => {
-    if (e.key === "Escape") { e.stopPropagation(); close(); return; }
+    if (e.key === "Escape" && interactions.escape()) { e.stopPropagation(); return; }
     if ((props.role === "menu" || props.role === "listbox") && (e.key === "ArrowDown" || e.key === "ArrowUp") && panel) {
       const items = Array.from(panel.querySelectorAll<HTMLElement>("[role=menuitem]:not([disabled]),[role=option]:not([disabled])"));
       if (items.length === 0) return;
@@ -112,32 +130,23 @@ export function Popover(props: {
       items[next]?.focus();
     }
   };
-  const onViewport = (e: Event) => {
-    if (panel && e.target instanceof Node && panel.contains(e.target)) return;
-    close(false);
-  };
+  const onViewport = (e: Event) => interactions.viewport(e.target);
   const attach = () => {
-    document.addEventListener("pointerdown", onDocPointer, true);
+    document.addEventListener(props.explicitDismissal ? "click" : "pointerdown", onOutside, true);
     document.addEventListener("keydown", onKey, true);
     window.addEventListener("resize", onViewport);
     window.addEventListener("scroll", onViewport, true);
   };
   const detach = () => {
     if (typeof document === "undefined") return;
-    document.removeEventListener("pointerdown", onDocPointer, true);
+    document.removeEventListener("click", onOutside, true);
+    document.removeEventListener("pointerdown", onOutside, true);
     document.removeEventListener("keydown", onKey, true);
     window.removeEventListener("resize", onViewport);
     window.removeEventListener("scroll", onViewport, true);
   };
   onCleanup(detach);
 
-  const toggle = () => {
-    if (open()) { close(); return; }
-    place();
-    setOpen(true);
-    attach();
-    queueMicrotask(() => (panel?.querySelector<HTMLElement>(props.focusSelector ?? FOCUSABLE) ?? panel?.querySelector<HTMLElement>(FOCUSABLE))?.focus());
-  };
   const panelEl = () => (
     <div ref={panel} class={`popover ${props.panelClass ?? ""}`} role={props.role ?? "dialog"} aria-label={props.ariaLabel} style={pos()} hidden={!open()}>
       {props.children(() => close())}
@@ -155,7 +164,7 @@ export function Popover(props: {
         aria-expanded={open()}
         title={props.title}
         disabled={props.disabled}
-        onClick={(e) => { e.stopPropagation(); toggle(); }}
+        onClick={(e) => { e.stopPropagation(); interactions.toggle(); }}
       >
         {props.label}
       </button>

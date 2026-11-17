@@ -14,6 +14,37 @@ export function setFoldOpen(id: string, open: boolean): void {
   setOpenFolds((prev) => (prev[id] === open ? prev : { ...prev, [id]: open }));
 }
 
+/** Shared click-popover behavior, independent of rendering or viewport geometry. */
+export function popoverInteractions(options: {
+  isOpen: () => boolean;
+  open: () => void;
+  close: (restoreFocus: boolean) => void;
+  contains: (target: EventTarget | null) => boolean;
+  isInPanel: (target: EventTarget | null) => boolean;
+  reposition: () => void;
+  explicitDismissal: () => boolean;
+}) {
+  return {
+    toggle() {
+      if (options.isOpen()) options.close(true);
+      else options.open();
+    },
+    outside(target: EventTarget | null) {
+      if (options.isOpen() && !options.contains(target)) options.close(false);
+    },
+    escape() {
+      if (!options.isOpen()) return false;
+      options.close(true);
+      return true;
+    },
+    viewport(target: EventTarget | null) {
+      if (!options.isOpen() || options.isInPanel(target)) return;
+      if (options.explicitDismissal()) options.reposition();
+      else options.close(false);
+    },
+  };
+}
+
 export type SessionFilter = "active" | "archived" | "all";
 
 /** 会话筛选与搜索：标题、工作区路径都参与匹配 / Filter by archive state, then match title or workspace. */
