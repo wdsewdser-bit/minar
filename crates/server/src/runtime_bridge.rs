@@ -2496,6 +2496,7 @@ impl RuntimeService {
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
         };
         svc.seed_tiers_if_empty()?;
+        svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None)?;
         Ok(svc)
     }
@@ -2525,6 +2526,92 @@ impl RuntimeService {
             claude_sessions = claude.shutdown(timeout).await;
         }
         (agy_sessions, claude_sessions)
+    }
+
+    /// 一次性回填 0920590 之前的旧会话标题：那时标题只由前端从 input.enqueued 推导，
+    /// 服务端仍存占位标题（“会话 N / Session N”）而首条用户消息已在库里。
+    /// 用 0920590 的同一规则补写标题并发一条 session.changed；用户在 meta 中记一次完成标记，
+    /// 因此重启幂等。用户改过标题（非默认格式）的会话不动。
+    /// One-off backfill for sessions created before 0920590: their server title is still the
+    /// placeholder while the first user message already exists. Derive the same canonical title,
+    /// emit one session.changed, and record completion in meta so restarts are idempotent.
+    fn backfill_legacy_session_titles(&self) -> Result<()> {
+        const META_KEY: &str = "session_title_backfill_0920590";
+        let done: bool = self.store.read_with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",
+                [META_KEY],
+                |r| r.get(0),
+            )?)
+        })?;
+        if done {
+            return Ok(());
+        }
+        self.store.write_with(|tx, _| {
+            let sessions: Vec<(String, String)> = {
+                let mut q =
+                    tx.prepare("SELECT id, title FROM session WHERE state <> 'deleted' ORDER BY id")?;
+                let rows = q.query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?;
+                rows.collect::<std::result::Result<Vec<_>, _>>()?
+            };
+            for (sid, prev_title) in sessions {
+                if !is_placeholder_session_title(&prev_title) {
+                    continue;
+                }
+                let first_message: Option<(String, i64)> = {
+                    let mut q = tx.prepare(
+                        "SELECT e.payload_json, e.at_ms
+                         FROM message m JOIN event e ON e.event_id = m.source_event_id
+                         WHERE m.session_id = ?1 AND m.role = 'user'
+                         ORDER BY m.finalized_seq ASC, m.id ASC LIMIT 1",
+                    )?;
+                    let mut rows = q.query([&sid])?;
+                    match rows.next()? {
+                        Some(row) => Some((row.get(0)?, row.get(1)?)),
+                        None => None,
+                    }
+                };
+                let Some((payload, at_ms)) = first_message else {
+                    continue;
+                };
+                let text = serde_json::from_str::<Value>(&payload)
+                    .ok()
+                    .and_then(|v| v.get("text").and_then(Value::as_str).map(str::to_owned));
+                let Some(title) = text.as_deref().and_then(derive_session_title) else {
+                    continue;
+                };
+                if title == prev_title {
+                    continue;
+                }
+                let last_seq: i64 = tx.query_row(
+                    "SELECT last_seq FROM stream WHERE id=?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
+                let seq = last_seq + 1;
+                tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid))?;
+                tx.execute("UPDATE session SET title=?1 WHERE id=?2", (&title, &sid))?;
+                let evt_id = format!("evt_backfill_{sid}");
+                let evt_payload = serde_json::to_string(&json!({
+                    "session_id": sid,
+                    "patch": { "title": title },
+                    "revision_reason": "legacy_title_backfill",
+                }))?;
+                tx.execute(
+                    "INSERT INTO event (
+                        event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                     ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                    (&evt_id, &sid, seq, at_ms, &evt_payload),
+                )?;
+            }
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES (?1,'1')
+                 ON CONFLICT(key) DO UPDATE SET value_json='1'",
+                [META_KEY],
+            )?;
+            Ok(())
+        })?;
+        Ok(())
     }
 
     fn seed_tiers_if_empty(&self) -> Result<()> {

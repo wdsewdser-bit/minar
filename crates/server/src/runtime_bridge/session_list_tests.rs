@@ -523,3 +523,152 @@ async fn session_list_workspaces_follow_recent_activity_include_archived_and_mar
     assert_eq!(gone["path_display"], super::RuntimeService::display_workspace_path(&custom));
     let _ = older;
 }
+
+fn insert_legacy_user_message(f: &Fixture, sid: &str, text: &str) {
+    // 模拟 0920590 之前的旧会话数据：首条用户消息已在库里，但标题仍是占位符。
+    // Simulate pre-0920590 data: the first user message exists while the title is still a placeholder.
+    let blob = f.service.store.put_blob(text.as_bytes(), "text/plain").unwrap();
+    let body_hash = blob.blake3.clone();
+    let evt_id = format!("evt_legacy_{sid}");
+    let msg_id = format!("umsg_legacy_{sid}");
+    let now = auth::now_ms();
+    let summary = text.to_owned();
+    let payload = json!({
+        "input_id": format!("inp_legacy_{sid}"),
+        "message_id": &msg_id,
+        "text": text,
+        "content_deferred": false,
+        "content_ref": blob,
+        "requested_delivery": "next_turn",
+        "device_id": "dev-legacy",
+    })
+    .to_string();
+    let sid = sid.to_owned();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            let current: i64 = tx.query_row(
+                "SELECT last_seq FROM stream WHERE id=?1",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            let seq = current + 1;
+            tx.execute("UPDATE stream SET last_seq=?1 WHERE id=?2", (seq, &sid))?;
+            tx.execute(
+                "INSERT INTO event (event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+                 VALUES (?1,?2,?3,'input.enqueued',1,?4,?5)",
+                (&evt_id, &sid, seq, now, &payload),
+            )?;
+            tx.execute(
+                "INSERT INTO message (
+                    id, session_id, run_id, role, finalized_seq, body_hash,
+                    skeletal_summary, is_pinned, complete, source_event_id
+                 ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
+                (&msg_id, &sid, seq, &body_hash, &summary, &evt_id),
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+/// 去掉完成标记，让下一次启动看到“尚未回填”的旧库。
+/// Drop the completion marker so the next startup sees a legacy database.
+fn clear_title_backfill_marker(f: &Fixture) {
+    f.service
+        .store
+        .write_with(|tx, _| {
+            tx.execute(
+                "DELETE FROM meta WHERE key='session_title_backfill_0920590'",
+                [],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+}
+
+fn title_of(svc: &RuntimeService, sid: &str) -> String {
+    svc.session_list(json!({}))
+        .unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["session_id"] == sid)
+        .expect("session listed")["title"]
+        .as_str()
+        .unwrap()
+        .to_owned()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn legacy_session_with_first_message_is_backfilled_on_startup() {
+    let f = Fixture::new();
+    let sid = create_named(&f, "legacy-title-1", "会话 7");
+    insert_legacy_user_message(&f, &sid, "Fix the worker startup\nwith the long path C:/repo/src/main.rs");
+    clear_title_backfill_marker(&f);
+
+    let restarted = f.restart();
+    assert_eq!(title_of(&restarted, &sid), "Fix the worker startup");
+
+    let changed = f.events(&sid, "session.changed");
+    assert_eq!(changed.len(), 1, "backfill emits exactly one session.changed");
+    assert_eq!(changed[0]["patch"]["title"], "Fix the worker startup");
+    assert_eq!(changed[0]["revision_reason"], "legacy_title_backfill");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn renamed_session_is_not_overwritten_by_backfill() {
+    let f = Fixture::new();
+    let sid = create_named(&f, "legacy-title-2", "Deploy fix");
+    insert_legacy_user_message(&f, &sid, "automatic title text");
+    clear_title_backfill_marker(&f);
+
+    let restarted = f.restart();
+    assert_eq!(title_of(&restarted, &sid), "Deploy fix");
+    assert!(f.events(&sid, "session.changed").is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn title_backfill_is_marked_done_and_never_runs_twice() {
+    let f = Fixture::new();
+    let sid = create_named(&f, "legacy-title-3", "Session 3");
+    insert_legacy_user_message(&f, &sid, "Backfill me once");
+    clear_title_backfill_marker(&f);
+
+    let first = f.restart();
+    assert_eq!(title_of(&first, &sid), "Backfill me once");
+    assert_eq!(f.events(&sid, "session.changed").len(), 1);
+
+    // 再把标题改成占位符并新增一个旧会话：完成标记存在时第二次启动必须原样放过。
+    // Reset the title and add another legacy session: with the completion marker set, a second
+    // startup must leave both alone.
+    let sid_reset = sid.clone();
+    f.service
+        .store
+        .write_with(move |tx, _| {
+            tx.execute(
+                "UPDATE session SET title='Session 3' WHERE id=?1",
+                [&sid_reset],
+            )?;
+            Ok(())
+        })
+        .unwrap();
+    let late = create_named(&f, "legacy-title-3b", "会话 4");
+    insert_legacy_user_message(&f, &late, "must not be backfilled");
+
+    let second = f.restart();
+    assert_eq!(title_of(&second, &sid), "Session 3");
+    assert_eq!(title_of(&second, &late), "会话 4");
+    assert_eq!(f.events(&sid, "session.changed").len(), 1);
+    assert!(f.events(&late, "session.changed").is_empty());
+    let marked: bool = second
+        .store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM meta WHERE key='session_title_backfill_0920590')",
+                [],
+                |r| r.get(0),
+            )?)
+        })
+        .unwrap();
+    assert!(marked);
+}
