@@ -5,6 +5,7 @@ pub mod backend;
 pub mod errors;
 pub mod events;
 pub mod early_stop;
+pub mod auto_tier;
 pub mod features;
 pub mod ids;
 pub mod rpc;

@@ -67,7 +67,7 @@ pub fn discovered_claude_models(raw:&Value)->Vec<String> {
     }
     models
 }
-async fn claude_models() -> Result<Vec<String>,String> {
+async fn claude_models() -> Result<(Vec<String>,Value),String> {
     let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
     let mut command=tokio::process::Command::new("node");
     command.arg(script).kill_on_drop(true);
@@ -75,8 +75,13 @@ async fn claude_models() -> Result<Vec<String>,String> {
     for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {command.env_remove(key);}
     let output=tokio::time::timeout(Duration::from_secs(15),command.output()).await.map_err(|_|"模型发现超时".to_owned())?.map_err(|_|"SDK模型发现启动失败".to_owned())?;
     if !output.status.success(){return Err("SDK模型发现失败".into());}
-    let models=discovered_claude_models(&serde_json::from_slice(&output.stdout).map_err(|_|"SDK模型列表格式错误")?);
-    if models.is_empty(){Err("SDK模型列表为空".into())}else{Ok(models)}
+    let raw:Value=serde_json::from_slice(&output.stdout).map_err(|_|"SDK模型列表格式错误")?;
+    let models=discovered_claude_models(&raw);
+    let mut capabilities=serde_json::Map::new();
+    for entry in raw.as_array().into_iter().flatten() {
+        if let Some(id)=entry["resolvedModel"].as_str() {capabilities.insert(id.trim_end_matches("[1m]").to_owned(),json!({"supports_effort":entry["supportsEffort"],"effort_levels":entry["supportedEffortLevels"],"adaptive":entry["supportsAdaptiveThinking"]}));}
+    }
+    if models.is_empty(){Err("SDK模型列表为空".into())}else{Ok((models,Value::Object(capabilities)))}
 }
 pub fn agy_login_reason(version_ok: bool, credentials: bool, timed_out: bool) -> Option<&'static str> {
     if timed_out {Some("AGY 版本检测超时 / AGY version check timed out")}
@@ -110,7 +115,7 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
                     if status["loggedIn"]!=true {result["reason"]=json!("Claude 未登录，请运行 claude auth login / Claude not logged in");return result;}
                     result["account"]=status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
                     match claude_models().await {
-                        Ok(models)=>{result["models"]=json!(models);result["models_source"]=json!("sdk");}
+                        Ok((models,capabilities))=>{result["models"]=json!(models);result["thinking_capabilities"]=capabilities;result["models_source"]=json!("sdk");}
                         Err(reason)=>{result["models"]=json!(CLAUDE_FALLBACK);result["models_source"]=json!("fallback");result["models_error"]=json!(format!("回退列表：{reason}"));}
                     }
                 let (models,supplemental)=merge_claude_models(serde_json::from_value(result["models"].clone()).unwrap_or_default());

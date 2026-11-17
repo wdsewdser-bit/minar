@@ -9,6 +9,7 @@ pub mod catalog;
 pub mod decision;
 pub mod anthropic;
 pub mod capabilities;
+pub mod auto_effort;
 pub mod chat_completions;
 pub mod chatgpt;
 pub mod responses;

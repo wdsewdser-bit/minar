@@ -362,6 +362,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         workspaceId: typeof d.workspace_id === "string" && d.workspace_id ? d.workspace_id : next.workspaceId,
         workspacePath: typeof d.workspace_path === "string" && d.workspace_path ? d.workspace_path : next.workspacePath,
         title: typeof d.title === "string" && d.title ? d.title : next.title,
+        auto_tier_selection: d.auto_tier_selection as SessionView["auto_tier_selection"],
         baseline_tier: (d.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (d.active_tier as Tier) ?? next.active_tier,
         model: typeof d.model === "string" ? d.model : next.model,
@@ -380,9 +381,16 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         explicit_model: patch.explicit_model !== undefined ? patch.explicit_model as string | null : next.explicit_model,
         thinking: patch.thinking !== undefined ? patch.thinking as SessionView["thinking"] : next.thinking,
         policyId: typeof patch.policy_id==="string"?patch.policy_id:next.policyId,
+        auto_tier_selection: (patch.auto_tier_selection as SessionView["auto_tier_selection"])??next.auto_tier_selection,
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
+      break;
+    }
+    case "tier.decision": {
+      const advice=d.advice as Record<string,unknown>|undefined;
+      next={...next,active_tier:(d.selected as Tier)??next.active_tier,thinking:(d.selected_effort as SessionView["thinking"])??next.thinking};
+      if(d.reason!=="explicit_selection"&&d.reason!=="anti_slump_priority")next={...next,baseline_tier:(d.selected as Tier)??next.baseline_tier,...(advice?.mode==="tier"?{explicit_model:null}:{})};
       break;
     }
     case "effort.changed": {

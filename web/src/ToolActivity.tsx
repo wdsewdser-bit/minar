@@ -4,6 +4,9 @@ import type {DurableEvent} from "./types.ts";
 export function toolActivity(events:DurableEvent[]) {
   const calls=new Map<string,Record<string,unknown>>();
   for(const e of events) {
+    if(e.type==="tier.decision" && e.data.reason!=="explicit_selection") {
+      calls.set(`tier-${String(e.data.input_id??e.gseq)}`,{name:"tier",...e.data});
+    }
     if(e.type==="prefetch.timing"&&e.data.action==="pass") {
       const id=`prefetch-pass-${String(e.data.input_id??e.gseq)}`;
       calls.set(id,{name:"prefetch",phase:"pass",state:"completed",decision_api_ms:e.data.decision_api_ms});
@@ -49,6 +52,11 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
   onMount(()=>{const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
   const [skipError,setSkipError]=createSignal("");
   return <section aria-label="工具调用 / Tool activity"><For each={toolActivity(props.events)}>{tool=>{
+    if(tool.name==="tier") {
+      const advice=tool.advice as Record<string,unknown> | undefined;
+      const suffix=String(tool.reason).startsWith("api_unavailable")?"API 不可用，回退基准":tool.reason==="downgrade_wait_cache_preserved"?"等待连续降档确认，保留缓存":tool.reason==="upgrade_only"?"只升不降，保留缓存":tool.adopted?String(advice?.reason??tool.reason):"保守策略，保留现档";
+      return <p class="muted small auto-tier">{`自动 · ${advice?.mode==="effort"?`思考 ${String(tool.selected_effort)}`:String(tool.selected)}（${suffix}）`}</p>;
+    }
     const isSubagent=tool.name==="subagent";
     const isPrefetch=tool.name==="prefetch";
     const isFailed=tool.state==="failed";

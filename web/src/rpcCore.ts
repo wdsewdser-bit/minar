@@ -769,6 +769,8 @@ export async function sendComposerDraft(
     expected_seq: string;
     text: string;
     delivery: "queue" | "steer";
+    tier_override?: import("./types.ts").Tier;
+    model_override?: string;
   },
   onClear: () => void,
 ): Promise<boolean> {
@@ -779,6 +781,8 @@ export async function sendComposerDraft(
     expected_seq: params.expected_seq,
     content: [{ type: "text", text: trimmed }],
     delivery: params.delivery,
+    ...(params.tier_override ? {tier_override:params.tier_override} : {}),
+    ...(params.model_override ? {model_override:params.model_override} : {}),
   });
   onClear();
   return true;

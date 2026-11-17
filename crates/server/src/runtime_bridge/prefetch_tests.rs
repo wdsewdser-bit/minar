@@ -742,3 +742,33 @@ async fn session_logs_tool_returns_recent_errors_and_tool_outputs() {
     assert!(res.output.contains("ZeroDivisionError"));
     assert!(res.output.contains("src/app.py:210"));
 }
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
+    use harness_providers::decision::{DecisionConfig,DecisionResult};
+    use tokio::io::{AsyncReadExt,AsyncWriteExt};
+    let listener=tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint=format!("http://{}/v1beta/decisions",listener.local_addr().unwrap());
+    let calls=Arc::new(std::sync::atomic::AtomicUsize::new(0));let count=calls.clone();
+    let server=tokio::spawn(async move {
+        let (mut socket,_)=listener.accept().await.unwrap();let mut raw=Vec::new();
+        loop {let mut buf=[0u8;4096];let n=socket.read(&mut buf).await.unwrap();if n==0 {break;}raw.extend_from_slice(&buf[..n]);if let Some(at)=raw.windows(4).position(|s|s==b"\r\n\r\n") {let head=String::from_utf8_lossy(&raw[..at]);let length=head.lines().find_map(|l|l.to_lowercase().strip_prefix("content-length:").and_then(|n|n.trim().parse::<usize>().ok())).unwrap_or(0);if raw.len()>=at+4+length {break;}}}
+        count.fetch_add(1,std::sync::atomic::Ordering::SeqCst);
+        let at=raw.windows(4).position(|s|s==b"\r\n\r\n").unwrap()+4;let body:Value=serde_json::from_slice(&raw[at..]).unwrap();
+        assert!(!body["input"].as_str().unwrap().contains("DO_NOT_DUPLICATE_PREVIOUS_ASSISTANT"));
+        assert_eq!(body["questions"]["tier"]["type"],"choice");assert_eq!(body["questions"]["confidence"]["type"],"noul");assert!(body["questions"]["prefetch"].is_object());assert!(body["questions"]["file_0"].is_object());
+        let response=json!({"answers":{"prefetch":{"type":"noul","noul":0.1},"tier":{"type":"choice","choice":"up"},"confidence":{"type":"noul","noul":0.9},"tier_score":{"type":"score","score":1.5},"file_0":{"type":"score","score":1.0}}}).to_string();
+        socket.write_all(format!("HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",response.len(),response).as_bytes()).await.unwrap();
+    });
+    std::env::set_var("HARNESS_AUTO_TIER_UNIT_KEY","fixture-tier-key");
+    let f=Fixture::new();let sid=f.create();f.service.registry.decision.configure(DecisionConfig{endpoint,api_key_env:"HARNESS_AUTO_TIER_UNIT_KEY".into(),auto_tier:true,prefetch_backend:"gemini".into(),timeout_ms:3000,..Default::default()});
+    let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned(),timings:Default::default(),tool_runner:None};
+    let prompt=PrefetchPrompt{target:router.active().clone(),ledger_and_notes:String::new(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec!["DO_NOT_DUPLICATE_PREVIOUS_ASSISTANT".into()],recent_tool_outputs:vec![],user_text:"hello".into()};
+    model.timings.lock().unwrap().auto_mode=Some(harness_types::auto_tier::AutoTierMode::Tier);
+    let result=model.request_merged(&prompt).await;server.await.unwrap();
+    let DecisionResult::Available(ref decision)=result else {panic!("available");};assert_eq!(decision.direction.as_deref(),Some("up"));assert_eq!(decision.confidence,Some(0.9));assert_eq!(decision.tier_score,None);
+    model.timings.lock().unwrap().turn_decision=Some(result);
+    assert!(matches!(model.decision_or_low(prompt).await,Ok(PrefetchDecision::Pass)));
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
+}

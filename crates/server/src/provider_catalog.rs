@@ -32,6 +32,7 @@ impl ProviderRegistry {
     #[cfg(test)]
     pub(crate) fn set_test_availability(&self,id:&str,available:bool){self.catalog.states.lock().unwrap().insert(id.into(),json!({"available":available}));}
 
+    pub(crate) fn thinking_capability(&self,provider:&str,model:&str)->Option<Value> {self.catalog.states.lock().ok()?.get(provider)?.get("thinking_capabilities")?.get(model).cloned()}
     pub fn catalog_available(&self,id:&str)->Option<bool>{self.catalog.states.lock().unwrap().get(id).and_then(|v|v["available"].as_bool())}
     pub fn catalog_list(&self)->Value {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();

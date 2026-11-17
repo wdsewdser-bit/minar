@@ -404,14 +404,17 @@ impl TierRouter {
         capabilities: &RequestCapabilities,
         estimated_window_tokens: u64,
     ) -> Result<OverrideOutcome, RejectionError> {
+        self.apply_override_policy(selector,capabilities,estimated_window_tokens,None)
+    }
+    /// Auto-selection uses the trusted provider/model cache predicate, not stale capability probes.
+    pub fn apply_auto_selection(&mut self,selector:ModelSelector,capabilities:&RequestCapabilities,tokens:u64,breaks_cache:bool)->Result<OverrideOutcome,RejectionError> {
+        self.apply_override_policy(selector,capabilities,tokens,Some(!breaks_cache))
+    }
+    fn apply_override_policy(&mut self,selector:ModelSelector,capabilities:&RequestCapabilities,estimated_window_tokens:u64,lossless:Option<bool>)->Result<OverrideOutcome,RejectionError> {
         let target = self.resolve_selector(&selector, &self.active)?;
         let previous = self.active.clone();
-
-        let effective_lossless = self.cache_guard.effective_lossless_thinking_switch(
-            &target.provider_id,
-            &target.model_id,
-            capabilities.lossless_thinking_switch,
-        );
+        let effective_lossless = lossless.unwrap_or_else(||self.cache_guard.effective_lossless_thinking_switch(
+            &target.provider_id,&target.model_id,capabilities.lossless_thinking_switch));
         let model_changed = target.provider_id != self.baseline.provider_id
             || target.model_id != self.baseline.model_id;
         let thinking_changed = target.thinking != self.baseline.thinking;
@@ -448,7 +451,7 @@ impl TierRouter {
             self.cache_guard.arm_in_place_thinking_switch_with_kind(
                 &target.provider_id,
                 &target.model_id,
-                capabilities.lossless_thinking_switch,
+                effective_lossless,
                 is_temporary,
             );
         } else {

@@ -40,3 +40,6 @@ test("settings updates persist only allowed fields, never echo keys or status", 
   assert.equal(decisionPatch(base).prefetch_next,false);assert.equal(decisionPatch(base).prefetch_cost_gate,true);assert.equal(decisionPatch({...base,prefetch_next:true,prefetch_cost_gate:false}).prefetch_cost_gate,false);
   const p = decisionPatch(base);assert.equal(p.api_key_env, "GEMINI_API_KEY");assert.equal(p.prefetch_mode, "agent");assert.equal(p.prefetch_subagent_timeout_ms, 30000);assert.equal(p.prefetch_locate, "local");assert.equal("api_key" in p, false);assert.equal("configured" in p, false);assert.equal("reason" in p, false);
 });
+test("auto tier is opt-in, persists conservative policy and warns without API",()=>{assert.equal(decisionPatch(base).auto_tier,false);assert.equal(decisionPatch(base).tier_downgrade_confirmations,2);assert.equal(decisionPatch({...base,auto_tier:true,tier_downgrade_confirmations:0}).tier_downgrade_confirmations,0);assert.match(decisionNotice({...base,auto_tier:true})!,/未配置/);});
+
+test("relative decision defaults are effort, opt-in shadow and asymmetric confidence",()=>{const p=decisionPatch(base);assert.equal(p.auto_tier_mode,"effort");assert.equal(p.auto_tier_shadow,false);assert.equal(p.tier_upgrade_threshold,0.6);assert.equal(p.tier_downgrade_threshold,0.85);assert.equal(p.tier_slump_protection_turns,3);});

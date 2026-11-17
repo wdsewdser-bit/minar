@@ -109,6 +109,12 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent]) -> Result<(), RuntimeError> { Ok(()) }
 
     /// Disabled by default; semantic classification belongs to the shared host decision backend.
+    /// Host supplies trusted backend kind; provider names and model IDs cannot imply subscription.
+    fn tier_cache_provider_kind(&self, _provider:&ProviderId)->String {"unknown".into()}
+    fn auto_thresholds(&self)->(f64,f64,u8) {(0.6,0.85,3)}
+    fn map_auto_effort(&self,_provider:&ProviderId,_model:&str,effort:ThinkingLevel)->Option<ThinkingLevel> {Some(effort)}
+    fn auto_selection_still_enabled(&self,_session:&SessionId,_mode:harness_types::auto_tier::AutoTierMode)->bool {true}
+    fn record_tier_decision(&self, _session:&SessionId, _run:&RunId, _message:Option<&MessageId>, _target:&ResolvedModelTarget, _decision:&harness_types::auto_tier::TierDecision) {}
     fn early_stop_enabled(&self) -> bool { false }
     fn early_stop_threshold(&self) -> f64 { harness_types::early_stop::DEFAULT_THRESHOLD }
     fn decide_early_stop(&self, _context: EarlyStopContext) -> BoxFuture<EarlyStopDecision> {
@@ -411,6 +417,8 @@ pub struct TurnRequest {
     pub accepted_message_id: Option<MessageId>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub override_selector: Option<ModelSelector>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tier_advice: Option<harness_types::auto_tier::TierAdvice>,
     pub explicit_squash_requested: bool,
     pub has_tx_start_checkpoint: bool,
     pub system_layers: Vec<String>,
@@ -430,6 +438,7 @@ impl TurnRequest {
             user_input: user_input.into(),
             accepted_message_id: None,
             override_selector: None,
+            tier_advice: None,
             explicit_squash_requested: false,
             has_tx_start_checkpoint: true,
             system_layers: Vec::new(),
@@ -816,6 +825,7 @@ impl SessionActorHandle {
         };
 
         let pending_slump: bool = config.store.as_ref().map(|store| store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [format!("pending_slump:{}", config.session_id.as_str())], |r|r.get(0))?))).transpose()?.unwrap_or(false);
+        let auto_slump_protection=config.store.as_ref().and_then(|s|s.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("auto_slump_protection:{}",config.session_id.as_str())],|r|r.get::<_,String>(0)).ok())).ok().flatten()).and_then(|s|s.parse().ok()).unwrap_or(0);
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -855,6 +865,8 @@ impl SessionActorHandle {
             startup_warnings_emitted: false,
             next_step_routing_mode: RoutingMode::InPlace,
             pending_once_override: None,
+            tier_history: Default::default(),
+            auto_slump_protection,
             pending_slump,
         };
         tokio::spawn(actor.run_loop(rx));
@@ -1267,6 +1279,8 @@ struct SessionActor<B, T> {
     startup_warnings_emitted: bool,
     next_step_routing_mode: RoutingMode,
     pending_once_override: Option<ModelSelector>,
+    tier_history: harness_types::auto_tier::TierHistory,
+    auto_slump_protection:u8,
     pending_slump: bool,
 }
 
@@ -1688,31 +1702,89 @@ where
         let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
         let mut initial_events = Vec::new();
         let mut initial_overrides = Vec::new();
-        let effective_selector = queued.request.override_selector.clone().or_else(|| {
+        let mut effective_selector = queued.request.override_selector.clone().or_else(|| {
             if self.tier_router.active_override_duration().is_none() {
                 self.pending_once_override.take()
             } else {
                 None
             }
         });
+        // Decide after earlier queued turns finish, never on a stale server snapshot.
+        use harness_types::auto_tier::{AutoTierMode,tier_switch_breaks_cache};
+        let advice=queued.request.tier_advice.clone().filter(|a|a.shadow||self.backend.auto_selection_still_enabled(&self.session_id,a.mode));
+        let user_explicit=effective_selector.is_some();
+        let protected=self.pending_slump||self.auto_slump_protection>0;
+        self.set_auto_slump_protection(self.auto_slump_protection.saturating_sub(1));
+        let mut tier_decision = advice.map(|mut advice| {
+            let explicit=effective_selector.is_some();
+            let previous=self.tier_router.active();
+            let (up,down,_)=self.backend.auto_thresholds();
+            if let Some(raw)=advice.direction.clone() {
+                let direction=harness_types::auto_tier::accepted_direction(&raw,advice.confidence,up,down,protected);
+                match advice.mode {
+                    AutoTierMode::Tier=>advice.suggested=Some(harness_types::auto_tier::relative_tier(previous.tier,direction)),
+                    AutoTierMode::Effort=>advice.suggested_effort=Some(harness_types::auto_tier::relative_effort(previous.thinking,direction)),
+                }
+                if raw!=direction {advice.reason=if protected&&raw=="down" {"防滑坡保护期，禁止自动下降"} else {"置信度不足，保持当前"}.into();}
+            }
+            if protected&&advice.direction.is_none() {
+                if advice.baseline_tier<previous.tier {advice.baseline_tier=previous.tier;}
+                if advice.baseline_effort<previous.thinking {advice.baseline_effort=previous.thinking;}
+            }
+            let mapped=advice.suggested_effort.and_then(|e|self.backend.map_auto_effort(&previous.provider_id,&previous.model_id,e));
+            let selector=match advice.mode {
+                AutoTierMode::Tier=>ModelSelector{tier:Some(advice.suggested.unwrap_or(advice.baseline_tier)),explicit_model:None,thinking:None,duration:OverrideDuration::Pinned},
+                AutoTierMode::Effort=>ModelSelector{tier:None,explicit_model:None,thinking:Some(mapped.unwrap_or(advice.baseline_effort)),duration:OverrideDuration::Pinned},
+            };
+            let preview=self.tier_router.preview_override(&selector,&caps,self.estimated_window_tokens).ok();
+            let cost=preview.as_ref().is_none_or(|p|self.tier_router.cache_guard().is_downgraded(&previous.provider_id,&previous.model_id)||tier_switch_breaks_cache(&self.backend.tier_cache_provider_kind(&previous.provider_id),
+                &harness_types::TierBindingTarget{provider_id:previous.provider_id.clone(),model_id:previous.model_id.clone(),default_thinking:previous.thinking},
+                &harness_types::TierBindingTarget{provider_id:p.active.provider_id.clone(),model_id:p.active.model_id.clone(),default_thinking:p.active.thinking}));
+            let shadow=advice.shadow;
+            let mut shadow_history=harness_types::auto_tier::TierHistory::default();
+            let history=if shadow {&mut shadow_history} else {&mut self.tier_history};
+            let mut d=match advice.mode {
+                AutoTierMode::Tier=>history.decide_with_cache(previous.tier,explicit&&!shadow,advice,cost),
+                AutoTierMode::Effort=>history.decide_effort(previous.tier,previous.thinking,mapped,explicit&&!shadow,advice,cost),
+            };
+            if shadow {d.adopted=false;d.reason="shadow_only".into();}
+            d
+        });
+        if tier_decision.is_none() {self.tier_history.reset();}
+        if let Some(d)=&mut tier_decision {
+            if !d.advice.shadow&&(d.adopted||d.reason=="api_unavailable_baseline") && (d.selected!=d.previous||d.selected_effort.is_some_and(|e|e!=self.tier_router.active().thinking)) {
+                let selector=match d.advice.mode {
+                    AutoTierMode::Tier=>ModelSelector{tier:Some(d.selected),explicit_model:None,thinking:None,duration:OverrideDuration::Pinned},
+                    AutoTierMode::Effort=>ModelSelector{tier:None,explicit_model:None,thinking:d.selected_effort,duration:OverrideDuration::Pinned},
+                };
+                match self.tier_router.preview_override(&selector,&caps,self.estimated_window_tokens) {
+                    Ok(p) if d.switch_breaks_cache&&p.requires_skeletal_handoff=>{d.adopted=false;d.selected=d.previous;d.selected_effort=d.previous_effort;d.reason="large_cache_rebuild_requires_explicit_selection".into();self.tier_history.reset();},
+                    Ok(_)=>{d.cache_rebuild=d.switch_breaks_cache;effective_selector=Some(selector);},
+                    Err(_)=>{d.adopted=false;d.selected=d.previous;d.selected_effort=d.previous_effort;d.reason="unavailable_target".into();self.tier_history.reset();},
+                }
+            }
+        }
         let mut slump_borrowed = false;
         if self.pending_slump {
             self.set_pending_slump(false);
-            if effective_selector.is_none() && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
+            if !user_explicit && self.features.enable_anti_slump && self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Borrow && self.tier_router.active_override_duration().is_none() {
                 if let Some(outcome) = self.tier_router.escalate_from_slump(&caps, self.estimated_window_tokens) {
                     // Apply before RunStarted and keep one model for the complete borrowed turn.
                     self.next_step_routing_mode = RoutingMode::InPlace;
                     initial_events.push(outcome.event.clone());
                     initial_overrides.push(outcome);
                     slump_borrowed = true;
+                    effective_selector=None;
+                    self.set_auto_slump_protection(self.backend.auto_thresholds().2);
+                    if let Some(d)=&mut tier_decision {d.adopted=false;d.cache_rebuild=false;d.reason="anti_slump_priority".into();}
                 }
             }
         }
         if let Some(selector) = effective_selector {
-            match self
-                .tier_router
-                .apply_override(selector, &caps, self.estimated_window_tokens)
-            {
+            let result=if let Some(d)=tier_decision.as_ref().filter(|d|!d.advice.shadow&&d.reason!="explicit_selection") {
+                self.tier_router.apply_auto_selection(selector,&caps,self.estimated_window_tokens,d.switch_breaks_cache)
+            } else {self.tier_router.apply_override(selector,&caps,self.estimated_window_tokens)};
+            match result {
                 Ok(outcome) => {
                     self.next_step_routing_mode = outcome.routing_mode;
                     if outcome.previous != outcome.active {
@@ -1732,6 +1804,11 @@ where
 
         let run_id = RunId(format!("{}-run-{}", self.session_id.0, self.next_run_seq));
         self.next_run_seq += 1;
+        if let Some(d)=&mut tier_decision {
+            d.selected=self.tier_router.active().tier;
+            d.selected_effort=Some(self.tier_router.active().thinking);
+            self.backend.record_tier_decision(&self.session_id,&run_id,queued.request.accepted_message_id.as_ref(),self.tier_router.active(),d);
+        }
         self.tools.on_turn_start();
         self.tools.on_turn_context(queued.request.user_input.clone(), self.tier_router.active().tier);
 
@@ -2229,7 +2306,12 @@ where
         }
     }
 
+    fn set_auto_slump_protection(&mut self,n:u8) {
+        self.auto_slump_protection=n;
+        if let Some(store)=&self.store {let key=format!("auto_slump_protection:{}",self.session_id.as_str());let value=n.to_string();let _=store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,value))?;Ok(())});}
+    }
     fn set_pending_slump(&mut self, pending: bool) {
+        if pending {self.set_auto_slump_protection(self.backend.auto_thresholds().2);}
         self.pending_slump = pending;
         if let Some(store) = &self.store {
             let key = format!("pending_slump:{}", self.session_id.as_str());

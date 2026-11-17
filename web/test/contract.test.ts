@@ -753,12 +753,15 @@ test("14. composer input is preserved when turn.send fails and cleared on succes
   // Success clears draft
   const okP = sendComposerDraft(
     client,
-    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue" },
+    { session_id: "sess-1", expected_seq: "0", text: draft, delivery: "queue", tier_override:"high", model_override:"claude-bridge/claude-haiku-5-5" },
     () => {
       draft = "";
     },
   );
   const req2 = JSON.parse(ws.sent[2]);
+  assert.equal(req2.params.tier_override,"high");
+  assert.equal(req2.params.model_override,"claude-bridge/claude-haiku-5-5");
+  assert.equal("tier_override" in req1.params,false);
   ws.receiveJson({
     jsonrpc: "2.0",
     id: req2.id,
