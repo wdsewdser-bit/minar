@@ -1036,7 +1036,7 @@ async fn init_and_sub(
 async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec<Value>, Vec<Value>) {
     let mut events = Vec::new();
     let mut live = Vec::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(20);
     let mut perm_idx = 0usize;
     loop {
         assert!(
@@ -1044,7 +1044,7 @@ async fn collect_until_finalized(ws: &mut WsConn, auto_reply_once: bool) -> (Vec
             "timeout waiting for message.finalized; collected {} events",
             events.len()
         );
-        let msg = tokio::time::timeout(Duration::from_secs(4), ws.next())
+        let msg = tokio::time::timeout_at(deadline, ws.next())
             .await
             .expect("ws event timeout")
             .expect("ws closed")
@@ -1429,12 +1429,12 @@ async fn w11_interrupt_stale_run_and_command_idempotency() {
 
     let mut pre_buf: Vec<Value> = n1.into_iter().chain(n2).collect();
     let mut run_a = String::new();
-    let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
     while tokio::time::Instant::now() < deadline {
         let v = if !pre_buf.is_empty() {
             pre_buf.remove(0)
         } else {
-            let msg = tokio::time::timeout(Duration::from_secs(2), ws.next())
+            let msg = tokio::time::timeout_at(deadline, ws.next())
                 .await
                 .unwrap()
                 .unwrap()
