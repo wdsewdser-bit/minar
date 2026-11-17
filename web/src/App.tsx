@@ -1120,6 +1120,7 @@ export function App() {
                 section={settingsSection()}
                 onSection={setSettingsSection}
                 providers={providers()}
+                chatgptAction={async (method, params = {}) => { const value = await client.call<Record<string, unknown>>(method, params); if (method !== "chatgpt.login") await refreshProviders(); return value; }}
                 onRecheck={async (id) => { await client.call("provider.check", { provider_id: id }); await refreshProviders(); }}
                 onSaveProvider={async (provider) => {
                   await client.call("provider.save", { provider });

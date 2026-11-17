@@ -166,7 +166,8 @@ export interface PinnedItem {
 export interface QuotaWindow {
   id: string;
   used_percent?: number;
-  reset_at_ms?: number;
+  reset_at_ms?: number | null;
+  window_minutes?: number;
   source: string;
   observed_at_ms: number;
 }
