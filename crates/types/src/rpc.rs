@@ -205,6 +205,12 @@ pub enum RpcMethod {
     DaemonControl,
     #[serde(rename = "model.list")]
     ModelList,
+    #[serde(rename = "model.set_enabled")]
+    ModelSetEnabled,
+    #[serde(rename = "provider.delete")]
+    ProviderDelete,
+    #[serde(rename = "decision.key.delete")]
+    DecisionKeyDelete,
     #[serde(rename = "provider.save")]
     ProviderSave,
     #[serde(rename = "provider.check")]
@@ -294,6 +300,9 @@ impl RpcMethod {
         Self::DaemonList,
         Self::DaemonControl,
         Self::ModelList,
+        Self::ModelSetEnabled,
+        Self::ProviderDelete,
+        Self::DecisionKeyDelete,
         Self::ProviderSave,
         Self::ProviderCheck,
         Self::ProviderList,
@@ -353,6 +362,9 @@ impl RpcMethod {
             Self::DaemonList => "daemon.list",
             Self::DaemonControl => "daemon.control",
             Self::ModelList => "model.list",
+            Self::ModelSetEnabled => "model.set_enabled",
+            Self::ProviderDelete => "provider.delete",
+            Self::DecisionKeyDelete => "decision.key.delete",
             Self::ProviderSave => "provider.save",
             Self::ProviderCheck => "provider.check",
             Self::ProviderList => "provider.list",

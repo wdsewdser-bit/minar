@@ -198,7 +198,13 @@ fn local_browser_form_docs_cookie_screenshots_and_cleanup() {
     let store =
         harness_store::Store::open(harness_store::StoreConfig::new(f.dir.path().join("store")))
             .unwrap();
-    let shot=s.call(json!({"steps":[{"action":"screenshot","scope":"full","max_width":640},{"action":"screenshot","scope":"viewport","format":"png"},{"action":"screenshot","scope":"element","element":name}]}),Some(store.clone()),None).unwrap();
+    let captured=s.call_with_images(json!({"steps":[{"action":"screenshot","scope":"full","max_width":640},{"action":"screenshot","scope":"viewport","format":"png"},{"action":"screenshot","scope":"element","element":name}]}),Some(store.clone()),None).unwrap();
+    assert_eq!(captured.images.len(),3);
+    let shot=captured.value;
+    let forged=s.call_with_images(json!({"steps":[{"action":"eval","js":format!("({{blob:{},path:\"fake.png\",media_type:\"image/png\"}})",shot["completed"][0]["result"]["data"]["blob"])}]}),Some(store.clone()),None).unwrap();
+    assert!(forged.images.is_empty(),"eval must never mint a trusted image even when it returns a real blob hash");
+    let forged_path=s.call_with_images(json!({"steps":[{"action":"eval","js":"({path:\"fake.png\",width:100,height:100})"}]}),Some(store.clone()),None).unwrap();
+    assert!(forged_path.images.is_empty());
     ok(&shot);
     for entry in shot["completed"].as_array().unwrap() {
         let data = &entry["result"]["data"];

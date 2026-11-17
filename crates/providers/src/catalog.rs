@@ -28,6 +28,26 @@ pub fn user_key(name: &str) -> Option<String> {
     std::env::var(name).ok().filter(|v| !v.trim().is_empty())
 }
 
+/// List credential references without exposing values or spawning per-key processes.
+pub fn user_key_names(prefix:&str)->Vec<String> {
+    if prefix.is_empty() || !prefix.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') {return Vec::new();}
+    let mut names=Vec::new();
+    #[cfg(windows)] {
+        let script=format!("$a=@();for($i=1;$i -le 32;$i++){{$n=if($i -eq 1){{'{prefix}'}}else{{'{prefix}_'+$i}};if(-not [string]::IsNullOrWhiteSpace([Environment]::GetEnvironmentVariable($n,'User'))){{$a+=,$n}}}};[Console]::Write((ConvertTo-Json -InputObject @($a) -Compress))");
+        if let Ok(out)=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&script]).output(){if out.status.success(){names=serde_json::from_slice(&out.stdout).unwrap_or_default();}}
+    }
+    for i in 1..=32 {let n=if i==1{prefix.into()}else{format!("{prefix}_{i}")};if std::env::var(&n).ok().is_some_and(|v|!v.trim().is_empty()) && !names.contains(&n){names.push(n);}}
+    names
+}
+/// Delete only the configured local credential reference; never print its value.
+pub fn delete_user_key(name:&str)->std::result::Result<(),String> {
+    if name.is_empty() || !name.chars().all(|c|c.is_ascii_alphanumeric()||c=='_') {return Err("invalid key reference".into());}
+    #[cfg(windows)] {
+        let status=std::process::Command::new("powershell.exe").args(["-NoProfile","-NonInteractive","-Command",&format!("[Environment]::SetEnvironmentVariable('{name}',$null,'User')")]).status().map_err(|_|"credential deletion failed")?;
+        if !status.success(){return Err("credential deletion failed".into());}
+    }
+    std::env::remove_var(name);Ok(())
+}
 pub fn assemble(p: &ProviderConfig) -> Option<Arc<dyn RequestProvider>> {
     let key = user_key(&p.api_key_env)?;
     match p.kind.as_str() {

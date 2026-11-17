@@ -352,7 +352,8 @@ impl Dispatcher {
             Ok(if let Some(row) = rows.next()? { Some((row.get(0)?,row.get(1)?)) } else { None })
         })?;
         let (raw,seq) = raw.ok_or_else(Error::not_found)?;
-        let data: Value = serde_json::from_str(&raw)?;
+        let mut data: Value = serde_json::from_str(&raw)?;
+        if data.get("input_id").is_some(){data["role"]=json!("user");}
         let mut event = json!({"type":"message.finalized","stream_id":sid,"seq":seq.to_string(),"data":data});
         self.project_event(&mut event)?;
         let text = event["data"]["text"].as_str().ok_or_else(Error::not_found)?;
@@ -366,6 +367,7 @@ impl Dispatcher {
     /// 不可变 Blob 引用投影（在线与重连共用）/ Immutable blob projection shared by live and replay.
     pub(crate) fn project_event(&self,event:&mut Value)->Result<()> {
             let kind = event["type"].as_str().unwrap_or("").to_owned();
+            crate::prefetch_contract::project(&kind,&mut event["data"]);
             if kind=="session.created" && event["data"]["backend"]=="claude-bridge" {
                 if let Some(id)=event["data"]["model"].as_str() {event["data"]["model"]=json!(harness_providers::claude_bridge::normalize_claude_model(id));}
             }
@@ -384,7 +386,7 @@ impl Dispatcher {
                 if let Some(id)=canonical { event["data"]["message_id"]=json!(id); }
             }
             if kind == "input.enqueued" {
-                if let Some(hash)=event["data"]["content_ref"]["blake3"].as_str(){if let Some(bytes)=self.store.get_blob(hash)?{let text=crate::attachments::decode_text(&bytes);event["data"]["text"]=json!(text.chars().take(4000).collect::<String>());event["data"]["content_deferred"]=json!(text.chars().count()>4000);}}
+                crate::message_projection::project_input(&self.store,&mut event["data"])?;
             }
             if kind == "message.finalized" {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
@@ -426,6 +428,7 @@ impl Dispatcher {
                     }
                 }
             }
+            if kind=="message.finalized" {let sid=event["stream_id"].as_str().unwrap_or("").to_owned();crate::message_projection::project_message(&self.store,&sid,&mut event["data"])?;}
             if kind == "context.activated" {
                 if let Some(hash) = event["data"]["context_spec_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {

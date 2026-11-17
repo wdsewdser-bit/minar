@@ -1,6 +1,7 @@
 //! Shared lazy browser service. Sync callers only wait on a bounded channel, never a gateway lock.
 mod cdp;
 mod page;
+pub(crate) use page::image_dimensions;
 mod process;
 
 use crate::{CancelToken, ToolsError};
@@ -71,7 +72,9 @@ pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
 pub struct BrowserService {
     tx: channel::UnboundedSender<Request>,
 }
+pub struct BrowserCall { pub value: Value, pub images: Vec<harness_types::ToolImage> }
 struct Request {
+    images: Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>,
     session: u64,
     steps: Vec<Value>,
     allowed: HashSet<String>,
@@ -89,6 +92,7 @@ impl Drop for Lease {
     fn drop(&mut self) {
         let (reply, _) = mpsc::channel();
         let _ = self.service.tx.send(Request {
+            images: Arc::new(std::sync::Mutex::new(Vec::new())),
             session: self.id,
             steps: vec![],
             allowed: HashSet::new(),
@@ -153,7 +157,7 @@ impl BrowserService {
                             let ms = step["timeout_ms"].as_u64().unwrap_or(cap).clamp(1,cap);
                             let budget = remaining.min(Duration::from_millis(ms));
                             if budget.is_zero() { error=Some("Batch timeout; completed steps retained".into()); break; }
-                            let action = b.step(r.session,step,&r.allowed,r.store.as_ref());
+                            let action = b.step(r.session,step,&r.allowed,r.store.as_ref(),&r.images);
                             let cancelled=async {loop {if r.cancel.is_cancelled(){break;}tokio::time::sleep(Duration::from_millis(20)).await;}};
                             let result = tokio::select! {result=tokio::time::timeout(budget,action)=>result.map_err(|_|"Step timeout"), _=cancelled=>Err("Cancelled")};
                             match result {
@@ -188,6 +192,7 @@ impl BrowserService {
         if self
             .tx
             .send(Request {
+                images: Arc::new(std::sync::Mutex::new(Vec::new())),
                 session: 0,
                 steps: vec![],
                 allowed: HashSet::new(),
@@ -212,7 +217,7 @@ impl BrowserService {
                     .map(PathBuf::from)
                     .expect("home directory");
                 Self::new(
-                    home.join(".harness/browser-profile"),
+                    std::env::var_os("HARNESS_BROWSER_PROFILE").map(PathBuf::from).unwrap_or_else(||home.join(".harness/browser-profile")),
                     Duration::from_secs(300),
                 )
             })
@@ -247,12 +252,16 @@ impl BrowserSession {
             .extend(domains.iter().cloned());
     }
     /// Caller must perform permission approval before calling; defaults do not auto-authorize domains.
-    pub fn call(
-        &self,
-        args: Value,
-        store: Option<Store>,
-        cancel: Option<CancelToken>,
-    ) -> std::result::Result<Value, ToolsError> {
+    pub fn call(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>)->std::result::Result<Value,ToolsError>{
+        Ok(self.call_with_images(args,store,cancel)?.value)
+    }
+    pub fn call_with_images(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>)->std::result::Result<BrowserCall,ToolsError>{
+        let images=Arc::new(std::sync::Mutex::new(Vec::new()));
+        let value=self.call_inner(args,store,cancel,images.clone())?;
+        let images=images.lock().unwrap().clone();
+        Ok(BrowserCall{value,images})
+    }
+    fn call_inner(&self,args:Value,store:Option<Store>,cancel:Option<CancelToken>,images:Arc<std::sync::Mutex<Vec<harness_types::ToolImage>>>)->std::result::Result<Value,ToolsError>{
         if !self.enabled {
             return Err(ToolsError::CapabilityUnsupported(
                 "browser disabled for this session".into(),
@@ -268,7 +277,8 @@ impl BrowserSession {
             .service
             .tx
             .send(Request {
-                session: self.lease.id,
+                images: images.clone(),
+                 session: self.lease.id,
                 steps: args["steps"].as_array().unwrap().clone(),
                 allowed: self.approved.lock().unwrap().clone(),
                 store,

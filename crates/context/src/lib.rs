@@ -15,6 +15,7 @@ pub mod note_parser;
 pub mod rewind_squash;
 pub mod sandwich;
 pub mod skeletal_tower;
+mod tool_images;
 
 use harness_types::events::{Block, Message};
 
@@ -230,7 +231,7 @@ pub fn estimate_block_tokens(block: &Block) -> u64 {
                 + rationale.as_deref().map(estimate_tokens).unwrap_or(0)
                 + 8
         }
-        Block::ToolResult { content, .. } => estimate_tokens(content) + 6,
+        Block::ToolResult { content, images, .. } => estimate_tokens(content) + 6 + images.iter().map(|i|1000+(i.blob.bytes/1024).min(600)).sum::<u64>(),
         Block::Image { blob, alt_text } => {
             // 图像未折叠前按保守高权重计入（约 1000 tok + alt_text）
             // Unfolded image carries conservative multimodal weight (~1000 tok + alt_text).

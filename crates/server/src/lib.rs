@@ -5,6 +5,12 @@ pub mod attachments;
 pub mod auth;
 mod chatgpt;
 mod usage;
+mod message_projection;
+mod prefetch_contract;
+#[cfg(test)]
+mod ui2_csp_tests {
+    #[test] fn ui2_csp_adds_only_image_sources(){assert_eq!(super::CSP_HEADER,"default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'");}
+}
 pub mod lan;
 pub mod replay;
 pub mod rpc;
@@ -309,7 +315,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     );
     response
 }
-const CSP_HEADER: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 
 async fn index(State(server): State<Server>) -> Response {
     if let Some(dist) = &server.web_dist {
@@ -325,7 +331,7 @@ async fn index(State(server): State<Server>) -> Response {
                 .into_response();
         }
     }
-    ([(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CONTENT_SECURITY_POLICY,"default-src 'self'; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")],"<!doctype html><html><title>Harness</title><body>Harness RPC v1</body></html>").into_response()
+    ([(header::CONTENT_TYPE,"text/html; charset=utf-8"),(header::CONTENT_SECURITY_POLICY,"default-src 'self'; img-src 'self' blob: data:; script-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'")],"<!doctype html><html><title>Harness</title><body>Harness RPC v1</body></html>").into_response()
 }
 
 async fn static_asset(

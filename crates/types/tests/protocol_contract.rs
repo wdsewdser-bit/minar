@@ -452,8 +452,9 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 54);
+    assert_eq!(RpcMethod::ALL.len(), 57);
     for method in ["chatgpt.status","chatgpt.login","chatgpt.import","chatgpt.logout"] { assert!(method_strs.contains(method)); }
+    for method in ["model.set_enabled","provider.delete","decision.key.delete"] {assert!(method_strs.contains(method));}
     assert!(method_strs.contains("prefetch.skip"));
     assert!(method_strs.contains("decision.get"));
     assert!(method_strs.contains("decision.set"));

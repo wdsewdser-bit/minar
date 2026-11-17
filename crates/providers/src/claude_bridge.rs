@@ -1301,6 +1301,32 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
     }
 }
 
+#[cfg(test)]
+mod ui2_quota_tests {
+ use super::*;
+ #[test] fn ui2_quota_cache_whitelists_fields_and_retains_last_values(){
+  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  update_quota_cache(&cache,&json!({"token":"SECRET","windows":[{"id":"five_hour","used_percent":35.0,"reset_at_ms":200,"observed_at_ms":100,"source":"claude:usage","token":"SECRET"}],"observed_at_ms":100,"stale":false}));
+  assert!(!cache.lock().unwrap().to_string().contains("SECRET"));
+  update_quota_cache(&cache,&json!({"windows":[],"stale":true}));let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],35.0);assert_eq!(v["observed_at_ms"],100);assert_eq!(v["stale"],true);
+ }
+}
+fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
+    let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
+        let id=w["id"].as_str()?;
+        if !matches!(id,"five_hour"|"seven_day"|"seven_day_opus"|"seven_day_sonnet"|"seven_day_oauth_apps"){return None;}
+        let used=w["used_percent"].as_f64()?.clamp(0.0,100.0);
+        Some(json!({"id":id,"used_percent":used,"reset_at_ms":w["reset_at_ms"].as_i64(),"observed_at_ms":w["observed_at_ms"].as_i64(),"source":if w["source"]=="claude:rate_limit_event"{"claude:rate_limit_event"}else{"claude:usage"}}))
+    }).collect();
+    let mut current=cache.lock().expect("quota");
+    if !windows.is_empty() {
+        let mut merged:std::collections::BTreeMap<String,Value>=current["windows"].as_array().into_iter().flatten().filter_map(|w|Some((w["id"].as_str()?.to_owned(),w.clone()))).collect();
+        for w in windows {let id=w["id"].as_str().unwrap().to_owned();if merged.get(&id).is_none_or(|old|old["observed_at_ms"].as_i64()<=w["observed_at_ms"].as_i64()){merged.insert(id,w);}}
+        current["windows"]=json!(merged.into_values().collect::<Vec<_>>());
+        current["observed_at_ms"]=json!(value["observed_at_ms"].as_i64());
+    }
+    current["stale"]=json!(value["stale"].as_bool().unwrap_or(true));
+}
 enum BridgeOutputFrame {
     Event(Value),
     StdoutClosed(Option<String>),
@@ -1321,7 +1347,7 @@ struct BridgeProcessClient {
 }
 
 impl BridgeProcessClient {
-    fn start(spawned: SpawnedClaudeBridge) -> Arc<Self> {
+    fn start(spawned: SpawnedClaudeBridge, quota: Arc<Mutex<Value>>) -> Arc<Self> {
         let pending_rpcs: Arc<Mutex<HashMap<String, oneshot::Sender<RpcResult>>>> =
             Arc::new(Mutex::new(HashMap::new()));
         let active_turn_tx: Arc<Mutex<Option<TurnChannel>>> = Arc::new(Mutex::new(None));
@@ -1395,6 +1421,8 @@ impl BridgeProcessClient {
                                     }
                                 }
                             }
+                        } else if msg_type == "event" && val["event"]=="quota" {
+                            update_quota_cache(&quota,&val["data"]);
                         } else if msg_type == "event" {
                             if let Some((_, tx)) =
                                 active_turn_tx.lock().expect("active_turn_tx").as_ref()
@@ -1670,6 +1698,7 @@ pub struct ClaudeBridge {
     config: ClaudeBridgeConfig,
     runner: Arc<dyn ClaudeBridgeRunner>,
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
+    quota: Arc<Mutex<Value>>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClaudeSessionEntry>>>>>,
@@ -1692,6 +1721,7 @@ impl ClaudeBridge {
             config,
             runner,
             startup_selfcheck: Arc::new(Mutex::new(None)),
+            quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1699,6 +1729,17 @@ impl ClaudeBridge {
         }
     }
 
+    pub fn cached_usage(&self)->Value {self.quota.lock().expect("quota").clone()}
+    pub async fn refresh_usage(&self) {
+        let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
+        let process=entries.into_iter().find_map(|entry|entry.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
+        if let Some(p)=process {
+            match p.call_rpc("usage",json!({}),Duration::from_secs(2)).await {
+                Ok(value)=>update_quota_cache(&self.quota,&value),
+                Err(_)=>self.quota.lock().expect("quota")["stale"]=json!(true),
+            }
+        } else {self.quota.lock().expect("quota")["stale"]=json!(true);}
+    }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config
     }
@@ -1743,6 +1784,7 @@ impl ClaudeBridge {
         let env_vars = self.build_spawn_env();
         let selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let caps_arc = Arc::clone(&self.capabilities);
+        let quota=Arc::clone(&self.quota);
 
         Box::pin(async move {
             let node_bin = resolve_node_bin(config.node_bin.as_deref());
@@ -1755,7 +1797,7 @@ impl ClaudeBridge {
             let report = match spawn_res {
                 Err(e) => ClaudeSelfCheckReport::degraded(e.to_string()),
                 Ok(sp) => {
-                    let client = BridgeProcessClient::start(sp);
+                    let client = BridgeProcessClient::start(sp,quota.clone());
                     let mut init_params = json!({
                         "cwd": cwd.to_string_lossy(),
                         "enable_thinking_tail_strip": config.enable_thinking_tail_strip,
@@ -2214,6 +2256,7 @@ impl ClaudeBridge {
         let env_vars = self.build_spawn_env();
         let startup_selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let capabilities_arc = Arc::clone(&self.capabilities);
+        let quota=Arc::clone(&self.quota);
 
         Box::pin(async move {
             let start_gate = session_entry.lock().await.start_gate.clone();
@@ -2324,7 +2367,7 @@ impl ClaudeBridge {
                         return Err(e);
                     }
                 };
-                let client = BridgeProcessClient::start(spawned);
+                let client = BridgeProcessClient::start(spawned,quota.clone());
 
                 let sys_prompt = guard.system_layers.join("\n\n");
                 let norm_model = normalize_claude_model(&guard.model_id);

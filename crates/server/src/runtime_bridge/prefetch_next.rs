@@ -37,7 +37,7 @@ impl Progress {
             &self.sid,
             "prefetch.progress",
             None,
-            json!({"call_id":self.id,"phase":self.phase,"state":state,"reason":reason,"duration_ms":self.start.elapsed().as_millis() as u64,"skippable":self.phase=="agent" && state=="running","started_at_ms":auth::now_ms()-self.start.elapsed().as_millis() as i64}),
+            json!({"input_id":self.id.strip_prefix("prefetch-").unwrap_or(&self.id),"call_id":self.id,"phase":self.phase,"state":state,"reason":reason,"duration_ms":self.start.elapsed().as_millis() as u64,"skippable":self.phase=="agent" && state=="running","started_at_ms":auth::now_ms()-self.start.elapsed().as_millis() as i64}),
             None,
             auth::now_ms(),
         );

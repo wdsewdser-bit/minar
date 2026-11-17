@@ -1,6 +1,8 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import {chatGptAuthorizationUrl} from "../src/chatgptCore.ts";
+import {currentQuotaBuckets} from "../src/stateCore.ts";
+import type {UsageResult} from "../src/types.ts";
 import {quotaWindowLabel} from "../src/usageCore.ts";
 import {worstQuotaPercent} from "../src/uiCore.ts";
 import {thinkingChoices, normalizeTarget, type ProviderStatus} from "../src/providerCore.ts";
@@ -22,4 +24,9 @@ test("ChatGPT settings expose only model-advertised efforts and normalize unsupp
   const provider={kind:"chatgpt",thinking_capabilities:{synthetic:{effort_levels:["low","medium","high","max"]}}} as unknown as ProviderStatus;
   assert.deepEqual(thinkingChoices(provider,"synthetic"),["low","medium","high"]);
   assert.equal(normalizeTarget({provider_id:"chatgpt",model_id:"synthetic",default_thinking:"off"},provider).default_thinking,"low");
+});
+test("ui2 current-provider selection uses the single GPT bucket and keeps arbitrary windows",()=>{
+  const window={id:"43200m",window_minutes:43200,used_percent:1,reset_at_ms:1900000000000,observed_at_ms:1,source:"chatgpt:/wham/usage"};
+  const usage={current_provider:{provider_id:"chatgpt",provider_class:"gpt",quota_bucket_ids:["gpt:subscription"],cache_only:false,selection_status:"valid"},quota_buckets:[{quota_bucket_id:"claude:weekly",provider_id:"claude-bridge",label:"Claude",windows:[]},{quota_bucket_id:"gpt:subscription",provider_id:"chatgpt",provider_class:"gpt",label:"GPT",windows:[window],five_hour:{used_percent:null,reset_at_ms:null,observed_at_ms:null},weekly:{used_percent:null,reset_at_ms:null,observed_at_ms:null}}]} as UsageResult;
+  const buckets=currentQuotaBuckets(usage);assert.equal(buckets.length,1);assert.equal(buckets[0].quota_bucket_id,"gpt:subscription");assert.equal(quotaWindowLabel(buckets[0].windows[0]),"30 天");assert.equal(buckets[0].five_hour?.used_percent,null);
 });

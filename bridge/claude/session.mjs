@@ -2,6 +2,7 @@
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 import { spawn } from 'node:child_process';
 import { validPrompt } from './user-content.mjs';
+import { usageWindows, rateLimitWindow, mergeWindows } from './quota.mjs';
 import crypto from 'node:crypto';
 import fs from 'node:fs';
 import {
@@ -398,6 +399,29 @@ export class ClaudeBridgeSession {
     this.#initGeneration = 0;
   }
 
+  #quota = {windows:[],observed_at_ms:null,stale:true};
+  #quotaPromise = null;
+  #quotaAttempt = 0;
+  async queryUsage(force = false) {
+    if (this.#quotaPromise) return this.#quotaPromise;
+    if (!this.#activeQuery || (!force && Date.now()-this.#quotaAttempt<10000)) return this.#quota;
+    const method=this.#activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
+    if (typeof method !== 'function') return this.#quota;
+    this.#quotaAttempt=Date.now();
+    this.#quotaPromise=(async()=>{
+      let timer;
+      try {
+        const data=await Promise.race([method.call(this.#activeQuery,{skipBehaviors:true}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('quota timeout')),1500);})]);
+        const windows=usageWindows(data);
+        if (windows.length) this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};
+        else this.#quota={...this.#quota,stale:true};
+      } catch { this.#quota={...this.#quota,stale:true}; }
+      finally {clearTimeout(timer);}
+      this.emit('quota',this.#quota);
+      return this.#quota;
+    })();
+    try {return await this.#quotaPromise;} finally {this.#quotaPromise=null;}
+  }
   #emitEvent;
   #sdkQuery;
   #sdkQueryLoader;
@@ -913,6 +937,7 @@ export class ClaudeBridgeSession {
         inputQueue.end();
         return;
       }
+      if ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result') await this.queryUsage(msg?.type === 'result');
       this.#handleStreamMessage(msg);
       if (msg?.type === 'result') {
         inputQueue.end();
@@ -1073,6 +1098,11 @@ export class ClaudeBridgeSession {
 
   #handleStreamMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
+    if (msg.type === 'rate_limit_event') {
+      const windows=rateLimitWindow(msg.rate_limit_info);
+      if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.emit('quota',this.#quota);}
+      return; // Raw SDK data must never enter persisted native items.
+    }
     // Opt-in test evidence records only frame kinds/counts, never prompts or credentials.
     if (process.env.HARNESS_CLAUDE_EVENT_TRACE) {
       const event=msg.event ?? {};

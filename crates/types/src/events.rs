@@ -99,6 +99,8 @@ pub enum Block {
         rationale: Option<String>,
     },
     ToolResult {
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        images: Vec<crate::ToolImage>,
         call_id: CallId,
         content: String,
         is_error: bool,

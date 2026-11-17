@@ -7,6 +7,9 @@
 //! ToolGateway, crates/context extractors, and RequestProvider, persisting events and
 //! streaming live/finalized updates via Dispatcher.
 
+#[path = "tool_images.rs"]
+pub(crate) mod tool_images;
+
 use std::{
     collections::{BTreeMap, BTreeSet, HashMap},
     path::{Component, Path, PathBuf},
@@ -132,6 +135,10 @@ struct LiveBridgeStream {
     session_id: String,
     step_id: String,
     live_state: Arc<Mutex<TurnLiveState>>,
+    provider_id: String,
+    model_id: String,
+    context_window: Option<u64>,
+    run_id: String,
 }
 
 impl Stream for LiveBridgeStream {
@@ -140,6 +147,10 @@ impl Stream for LiveBridgeStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
         if let Poll::Ready(Some(Ok(ref event))) = poll {
+            if let ModelEvent::Usage {usage}=event {
+                let tokens=harness_runtime::compute_handoff_input_usage(usage).total_input_tokens;
+                append_observed_event(&self.dispatcher,&self.session_id,"context.usage",Some(&self.run_id),json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()}),None,auth::now_ms());
+            }
             let chunk = match event {
                 ModelEvent::TextDelta {text} => Some((text, false)),
                 ModelEvent::ReasoningDelta {text} => Some((text, true)),
@@ -157,6 +168,8 @@ impl Stream for LiveBridgeStream {
                     st.rev+=1;
                     LiveBlock { session_id:self.session_id.clone(),message_id:st.message_id.clone(),rev:st.rev.to_string(),text:st.text.clone(),reasoning:st.reasoning.clone() }
                 };
+                // Durable deltas share the same seq clock as tool.state; live/replay order is identical.
+                append_observed_event(&self.dispatcher,&self.session_id,"message.part",Some(&self.run_id),json!({"message_id":snapshot.message_id,"step_id":self.step_id,"kind":if reasoning{"reasoning"}else{"text"},"text":text}),None,auth::now_ms());
                 let _=self.dispatcher.set_live(snapshot);
             }
         }
@@ -428,6 +441,7 @@ impl ProviderRegistry {
     }
 
     pub fn get_provider(&self, id: &str) -> Option<ProviderEntry> {
+        if self.provider_deleted(id) { return None; }
         self.providers.lock().expect("providers").get(id).cloned()
     }
 
@@ -436,11 +450,12 @@ impl ProviderRegistry {
             .lock()
             .expect("providers")
             .values()
+            .filter(|entry|!self.provider_deleted(&entry.id))
             .cloned()
             .collect()
     }
 
-    pub fn available_models(&self) -> Vec<ModelPoolItem> {
+    pub(crate) fn all_available_models(&self) -> Vec<ModelPoolItem> {
         let map = self.providers.lock().expect("providers").clone();
         let mut items = Vec::new();
         for entry in map.values() {
@@ -657,6 +672,7 @@ impl RuntimeBackend for ProviderRegistry {
         mut request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        if self.provider_deleted(request.provider_id.as_str()) {return Box::pin(async {Err(ProviderError::Transport{message:"供应商已删除，请重新选择 / PROVIDER_DELETED_RESELECT".into(),retryable:false})});}
         let mut fallback_reason=None;
         if self.catalog_available(request.provider_id.as_str())==Some(false) {
             if let Some(store)=self.store(){
@@ -681,13 +697,17 @@ impl RuntimeBackend for ProviderRegistry {
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
         let catalog=Arc::clone(&self.catalog);
+        let context_window=self.model_window(request.provider_id.as_str(),&request.model_id);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
+            let vision=crate::runtime_bridge::tool_images::visible(&entry,&request.model_id);
+            if !vision {crate::runtime_bridge::tool_images::downgrade(&mut request);}
+            agy_mcp.set_image_delivery(request.session_id.as_str(),resume_store.clone(),vision);
             let cache_ttl_secs=entry.provider.as_ref().map(|p|p.capabilities().cache_ttl_secs).unwrap_or(if entry.kind.starts_with("claude"){3600}else{300});
-            let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs});
+            let cache_identity=json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window});
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
             if let Some(reason)=fallback_reason {append_observed_event(&dispatcher,&session_id,"provider.warning",Some(&run_id),json!({"code":"PROVIDER_FALLBACK","message":reason}),None,auth::now_ms());}
@@ -844,7 +864,7 @@ impl RuntimeBackend for ProviderRegistry {
                     inner: stream,
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
-                    run_id: run_id_ev,
+                    run_id: run_id_ev.clone(),
                     expected_resume_ref: if reset {None}else{resume_ref},
                     resume_ref_of,
                     checkpoint_sink,
@@ -858,6 +878,10 @@ impl RuntimeBackend for ProviderRegistry {
                     session_id,
                     step_id,
                     live_state,
+                    provider_id:cache_identity["provider_id"].as_str().unwrap_or("").into(),
+                    model_id:cache_identity["model_id"].as_str().unwrap_or("").into(),
+                    context_window:cache_identity["context_window"].as_u64(),
+                    run_id:run_id_ev.clone(),
                 });
                 return Ok(with_request_backend(wrapped,cache_identity));
             }
@@ -943,7 +967,7 @@ impl RuntimeBackend for ProviderRegistry {
                     inner: stream,
                     dispatcher: dispatcher.clone(),
                     session_id: session_id.clone(),
-                    run_id: run_id_ev,
+                    run_id: run_id_ev.clone(),
                     expected_resume_ref: resume_ref,
                     resume_ref_of,
                     checkpoint_sink,
@@ -957,6 +981,10 @@ impl RuntimeBackend for ProviderRegistry {
                     session_id,
                     step_id,
                     live_state,
+                    provider_id:cache_identity["provider_id"].as_str().unwrap_or("").into(),
+                    model_id:cache_identity["model_id"].as_str().unwrap_or("").into(),
+                    context_window:cache_identity["context_window"].as_u64(),
+                    run_id:run_id_ev.clone(),
                 });
                 return Ok(with_request_backend(wrapped,cache_identity));
             }
@@ -984,6 +1012,10 @@ impl RuntimeBackend for ProviderRegistry {
                 session_id,
                 step_id,
                 live_state,
+                provider_id:cache_identity["provider_id"].as_str().unwrap_or("").into(),
+                model_id:cache_identity["model_id"].as_str().unwrap_or("").into(),
+                context_window:cache_identity["context_window"].as_u64(),
+                run_id:run_id_ev.clone(),
             });
             Ok(with_request_backend(wrapped,cache_identity))
         })
@@ -1256,9 +1288,9 @@ Hot files:
             let main = self.timings.lock().expect("timings").main_model.clone();
             let child = format!("{}/{}",prompt.target.provider_id,prompt.target.model_id);
             let estimate = harness_providers::prefetch_cost::estimate(&config.prefetch_prices,&main,&child,decision.prefetch_probability);
-            append_observed_event(&self.registry.dispatcher,&self.session_id,"prefetch.cost_estimate",None,json!({"main_model":main,"child_model":child,"gate_enabled":config.prefetch_cost_gate,"estimate":estimate}),None,auth::now_ms());
+            append_observed_event(&self.registry.dispatcher,&self.session_id,"prefetch.cost_estimate",None,json!({"input_id":self.timings.lock().expect("timings").input_id,"main_model":main,"child_model":child,"gate_enabled":config.prefetch_cost_gate,"estimate":estimate}),None,auth::now_ms());
             if (config.prefetch_cost_gate && !estimate.allowed) || mode != "agent" {
-                if let Some(p)=&mut progress {p.finish("completed",estimate.reason);}
+                if let Some(p)=&mut progress {p.finish(if exact.is_empty(){"skipped"}else{"completed"},estimate.reason);}
                 // Same-price models may still receive exact local evidence, never fuzzy head fallback.
                 return if exact.is_empty() {Ok(PrefetchDecision::Pass)} else {Ok(PrefetchDecision::LocalNote {slices:exact})};
             }
@@ -1925,6 +1957,7 @@ fn canonical_permission_action(name: &str) -> &str {
 }
 
 struct SessionRunCodeHost {
+    images: Vec<harness_types::ToolImage>,
     session_id: String,
     call_id: String,
     policy: Arc<Mutex<String>>,
@@ -2053,7 +2086,7 @@ impl RunCodeHost for SessionRunCodeHost {
         let recorded_args = args.clone();
         let result = {
             let mut gw = self.gateway.lock().expect("gateway");
-            gw.call_tool_with_cancel(tool, args, cancel)
+            gw.call_tool_with_images(tool, args, cancel).map(|(value,images)|{self.images.extend(images);value})
         };
         let signal = gateway_slump_signal(tool, result.as_ref());
         if let Some(signal) = signal {
@@ -2156,6 +2189,7 @@ fn format_run_code_failure_json(
 
 fn rationale_retry_result(retryable: bool) -> ToolExecResult {
     ToolExecResult {
+        images: Vec::new(),
         output: json!({
             "code":"MISSING_RATIONALE", "executed":false, "retryable":retryable,
             "message":if retryable {
@@ -2292,6 +2326,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: msg,
                     is_error: true,
                     applied_file_changes: 0,
@@ -2335,6 +2370,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: out_str,
                     is_error: false,
                     applied_file_changes: 0,
@@ -2367,6 +2403,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2406,6 +2443,7 @@ impl SessionToolRunner {
                         gw.begin_batch(b_opts)?;
                     }
                     let mut host = SessionRunCodeHost {
+                        images: Vec::new(),
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
                         policy: policy_lock,
@@ -2435,7 +2473,7 @@ impl SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_outcomes))
+                    Ok((exec_res, report, host.tracked_op_succeeded, host.slump_outcomes,host.images))
                 });
 
                 let joined = tokio::select! {
@@ -2450,7 +2488,7 @@ impl SessionToolRunner {
                 });
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images)) => {
                         let pf_status = report.preflight.as_ref().map(|pf| map_preflight_status(pf.status));
                         if let Some(pf) = &report.preflight {
                             let t2 = match pf.tier2_status {
@@ -2518,6 +2556,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: false,
                                     applied_file_changes: report.changes.len(),
@@ -2558,6 +2597,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
@@ -2590,6 +2630,7 @@ impl SessionToolRunner {
                                     auth::now_ms(),
                                 );
                                 ToolExecResult {
+                                    images: images.clone(),
                                     output: out_str,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
@@ -2623,6 +2664,7 @@ impl SessionToolRunner {
                             auth::now_ms(),
                         );
                         ToolExecResult {
+                            images: Vec::new(),
                             output: out_str,
                             is_error: true,
                             applied_file_changes: 0,
@@ -2657,6 +2699,7 @@ impl SessionToolRunner {
                     auth::now_ms(),
                 );
                 return ToolExecResult {
+                    images: Vec::new(),
                     output: msg,
                     is_error: true,
                     applied_file_changes: 0,
@@ -2698,6 +2741,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2720,6 +2764,7 @@ impl SessionToolRunner {
                     permissions.request_permission_details(&session_id, call_id.as_str(), &name, resources,tool_permission_preview(&input))
                 else {
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: "PERMISSION_DENIED: failed to open permission request".to_owned(),
                         is_error: true,
                         applied_file_changes: 0,
@@ -2736,6 +2781,7 @@ impl SessionToolRunner {
                     _ = cancel.cancelled() => {
                         permissions.resolve_cancelled(&perm_id);
                         return ToolExecResult {
+                            images: Vec::new(),
                             output: "CANCELLED: tool call cancelled while awaiting permission".to_owned(),
                             is_error: true,
                             applied_file_changes: 0,
@@ -2772,6 +2818,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     return ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2800,7 +2847,7 @@ impl SessionToolRunner {
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
                             let report = gw.commit_batch()?;
-                            Ok((val, report.changes.len(), report.preflight))
+                            Ok((val, report.changes.len(), report.preflight,Vec::new()))
                         }
                         Err(e) => {
                             let _ = gw.rollback_batch();
@@ -2808,8 +2855,8 @@ impl SessionToolRunner {
                         }
                     }
                 } else {
-                    let val = gw.call_tool_with_cancel(&exec_name, exec_input, Some(worker_cancel))?;
-                    Ok((val, 0usize, None))
+                    let (val,images) = gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
+                    Ok((val, 0usize, None,images))
                 }
             });
             let joined = tokio::select! {
@@ -2823,7 +2870,7 @@ impl SessionToolRunner {
             let exec_res = joined.unwrap_or_else(|e| Err(harness_tools::ToolsError::Io(std::io::Error::other(e.to_string()))));
 
             match exec_res {
-                Ok((val, applied_changes, preflight)) => {
+                Ok((val, applied_changes, preflight, images)) => {
                     observations.record_read_tool_call(&name, &input);
                     if matches!(name.as_str(), "read" | "h.read" | "write" | "h.write" | "edit" | "h.edit") {
                         if let Some(p) = input.get("path").and_then(Value::as_str) {
@@ -2873,7 +2920,8 @@ impl SessionToolRunner {
                     );
                     let slump_signal=gateway_slump_signal(&name,Ok(&val));
                     ToolExecResult {
-                        output: out_str,
+                        images,
+output: out_str,
                         is_error: slump_signal.is_some(),
                         applied_file_changes: applied_changes,
                         squash_requested: false,
@@ -2906,6 +2954,7 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     ToolExecResult {
+                        images: Vec::new(),
                         output: msg,
                         is_error: true,
                         applied_file_changes: 0,
@@ -2969,6 +3018,10 @@ pub struct RuntimeService {
 
 mod recovery;
 mod config_tiers;
+mod data_controls;
+mod context_usage;
+#[cfg(test)]
+mod data_controls_tests;
 
 impl RuntimeService {
     pub fn new(
@@ -3460,8 +3513,16 @@ impl RuntimeService {
             .to_owned();
         let workspace_root = std::fs::canonicalize(&ws_path).unwrap_or_else(|_| PathBuf::from(&ws_path));
 
-        let router_config =
+        let mut router_config =
             self.load_tier_config(session_id, baseline_tier, Some(&workspace_id))?;
+        let initial_selector=self.session_selector(session_id,baseline_tier,None)?;
+        // Restore an existing explicit selection even if hidden/deleted. This private actor-only
+        // placeholder is never advertised; validation rejects a deleted provider before sending.
+        if let Some((provider,model))=initial_selector.explicit_model.as_deref().and_then(|m|m.split_once('/')) {
+            if !router_config.enabled_pool.iter().any(|m|m.provider_id.as_str()==provider&&m.model_id==model) && (self.registry.provider_deleted(provider)||!self.registry.model_enabled(provider,model)) {
+                router_config.enabled_pool.push(ModelPoolItem{provider_id:ProviderId::new(provider),model_id:model.into(),alias:format!("{provider}/{model}"),default_thinking:initial_selector.thinking.unwrap_or(ThinkingLevel::Medium),supports_vision:false,context_window:0,max_output_tokens:0});
+            }
+        }
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
         let mut cfg = SessionActorConfig::new(
             SessionId::new(session_id),
@@ -3473,7 +3534,7 @@ impl RuntimeService {
         .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
         .with_context_config(ContextAssemblyConfig::default())
         .with_reconstructed_context(reconstruct_session_context_from_events(&self.store, &SessionId::new(session_id)).map_err(runtime_rpc_error)?);
-        cfg.initial_baseline = Some(self.session_selector(session_id, baseline_tier, None)?);
+        cfg.initial_baseline = Some(initial_selector);
 
         let features_arc = Arc::new(Mutex::new(features));
         let policy_arc = Arc::new(Mutex::new(policy_id));
@@ -3801,6 +3862,7 @@ impl RuntimeService {
 
             Ok((out, ws_list))
         })?;
+        let mut items=items;for item in &mut items {if let Some(id)=item["backend"].as_str().map(str::to_owned) {item["selection_status"]=json!(self.registry.selection_status(&id));}}
         Ok(json!({ "items": items, "workspaces": workspaces }))
     }
 
@@ -3868,6 +3930,13 @@ impl RuntimeService {
         // 用同一个 seq 切点投影摘要和记忆塔 / Project summary and tower at the same sequence cut.
         let cut=resp["view_revision"].as_str().ok_or_else(Error::internal).and_then(decimal)?;
         let context = harness_runtime::reconstruct_session_context_up_to(&self.store, &SessionId::new(&session_id),Some(cut),None).map_err(runtime_rpc_error)?;
+        let (tokens,source)=if let Some(usage)=context.last_canonical_input_usage {(usage.total_input_tokens,"reported_canonical")}else{(context.window_messages.iter().map(|m|harness_context::estimate_tokens(&message_text(m))).sum(),"local_estimated")};
+        resp["context_usage"]=self.registry.context_usage_value(resp["summary"]["backend"].as_str().unwrap_or(""),resp["summary"]["model"].as_str().unwrap_or(""),tokens,source);
+        resp["context_usage"]["observed_at_ms"]=resp["summary"]["last_active_at_ms"].clone();
+        if resp["summary"]["state"]=="running" {
+            let latest=self.store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE stream_id=?1 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND type='context.activated'),0) ORDER BY seq DESC LIMIT 1",[&session_id],|r|r.get::<_,String>(0)).ok()))?;
+            if let Some(value)=latest.and_then(|v|serde_json::from_str::<Value>(&v).ok()).filter(|v|v["provider_id"]==resp["summary"]["backend"] && v["model_id"]==resp["summary"]["model"]) {resp["context_usage"]=value;}
+        }
         resp["active_checkpoint_id"] = json!(context.active_checkpoint_id);
         if include == "tower" {
             let features=self.load_features("session",&session_id)?;
@@ -3889,6 +3958,8 @@ impl RuntimeService {
             })).collect::<Vec<_>>());
         }
 
+        if let Some(id)=resp["summary"]["backend"].as_str().map(str::to_owned) {resp["summary"]["selection_status"]=json!(self.registry.selection_status(&id));}
+        if let Some(messages)=resp["messages"].as_array_mut() {for message in messages {crate::message_projection::project_message(&self.store,&session_id,message)?;}}
         resp["auto_tier_selection"]=json!(auto_selection::load(&self.store,&session_id));
         resp["summary"]["auto_tier_selection"]=resp["auto_tier_selection"].clone();
         Ok(resp)
@@ -3980,13 +4051,13 @@ impl RuntimeService {
 
     pub fn tier_list(&self) -> Result<Value> {
         let cfg = self.load_tier_config("_list", Tier::Med, None)?;
-        Ok(json!({
-            "tiers": cfg.tier_bindings,
-            "available_models": cfg.enabled_pool,
-        }))
+        let mut tiers=serde_json::to_value(cfg.tier_bindings)?;
+        for tier in tiers.as_array_mut().into_iter().flatten() {for key in ["primary","fallback"] {if let Some(id)=tier[key]["provider_id"].as_str().map(str::to_owned) {tier[key]["selection_status"]=json!(self.registry.selection_status(&id));}}}
+        Ok(json!({"tiers":tiers,"available_models":cfg.enabled_pool}))
     }
 
     pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {
+        let _guard=self.update_gate.lock().await;
         let cmd = parse_idempotent_command(device, "tier.set", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -4025,6 +4096,10 @@ impl RuntimeService {
             .map(serde_json::from_value)
             .transpose()?;
 
+        for target in std::iter::once(&primary).chain(fallback.iter()) {
+            if self.registry.provider_deleted(target.provider_id.as_str()) {return Err(Error::rpc(-32016,"PROVIDER_DELETED_RESELECT"));}
+            if !self.registry.model_enabled(target.provider_id.as_str(),&target.model_id) {return Err(Error::rpc(-32017,"MODEL_DISABLED"));}
+        }
         let now = auth::now_ms();
         let p_prov = primary.provider_id.as_str().to_owned();
         let p_mod = primary.model_id.clone();
@@ -4371,6 +4446,7 @@ impl RuntimeService {
         validation_router.update_baseline(selector.clone()).map_err(|_| Error::invalid())?;
         let settings_str = serde_json::to_string(&selector)?;
         let selected = validation_router.baseline().clone();
+        if self.registry.provider_deleted(selected.provider_id.as_str()){return Err(Error::rpc(-32016,"PROVIDER_DELETED_RESELECT"));}
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
         if archived_upd == Some(true) {
             if self.pending_submissions.lock().expect("pending").get(&session_id).copied().unwrap_or(0) > 0 {
@@ -4710,7 +4786,8 @@ impl RuntimeService {
             .ok_or_else(Error::invalid)?
             .to_owned();
         let (blocks, attachments) = crate::attachments::resolve(&self.store,&session_id,&params,auth::now_ms())?;
-        let user_text = crate::attachments::plain_text(&blocks);
+        let display_blocks:Vec<Block>=serde_json::from_value(params["content"].clone())?;
+        let user_text = crate::attachments::plain_text(&display_blocks);
         let skip_prefetch = params
             .get("skip_prefetch")
             .and_then(Value::as_bool)
@@ -4737,6 +4814,7 @@ impl RuntimeService {
             .transpose()?;
 
         let handle = self.ensure_session(&session_id)?;
+        self.validate_selected_provider(&handle,&session_id,tier_ov,model_ov.as_deref()).await?;
         let attachment_delivery=crate::attachments::validate_model(self,&handle,&session_id,tier_ov,model_ov.as_deref(),&blocks).await?;
         let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
             let map = self.sessions.lock().expect("sessions");
@@ -4752,6 +4830,7 @@ impl RuntimeService {
         let input_id = format!("inp_{}", auth::random_secret()?);
         let now = auth::now_ms();
         let content_ref = self.store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
+        let display_content_ref=self.store.put_blob(&serde_json::to_vec(&display_blocks)?,"application/json")?;
         let attachment_ids:Vec<String>=attachments.iter().map(|a|a.id.clone()).collect();
         let evt_id = format!("evt_{}", auth::random_secret()?);
         let user_msg_id = format!("umsg_{}", auth::random_secret()?);
@@ -4769,6 +4848,8 @@ impl RuntimeService {
             "text": user_text.chars().take(4000).collect::<String>(),
             "content_deferred": user_text.chars().count()>4000,
             "content_ref": content_ref,
+            "model_content_ref": content_ref,
+            "display_content_ref": display_content_ref,
             "requested_delivery": delivery,
             "device_id": dev_tx,
             "attachments": attachments,
@@ -5017,7 +5098,7 @@ impl RuntimeService {
                         append_observed_event(&dispatcher,&sid,"prefetch.timeout",None,json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),None,auth::now_ms());
                     }
                 }
-                let mut req = TurnRequest::new(user_text).with_input_id(inp_id.clone()).with_content(blocks);
+                let mut req = TurnRequest::new(crate::attachments::plain_text(&blocks)).with_input_id(inp_id.clone()).with_content(blocks);
                 if auto_mode.is_some() {
                     let result=timings.lock().expect("timings").turn_decision.clone();
                     let (direction,confidence,reason)=match result {
@@ -5087,6 +5168,11 @@ impl RuntimeService {
                     }
                 };
 
+                if let (Ok(ctx),Ok(snap))=(handle.context_snapshot().await,handle.snapshot().await) {
+                    let source=serde_json::to_value(ctx.window_usage_source).ok().and_then(|v|v.as_str().map(str::to_owned)).unwrap_or_else(||"local_estimated".into());
+                    let value=registry.context_usage_value(snap.active.provider_id.as_str(),&snap.active.model_id,ctx.effective_window_tokens,&source);
+                    append_observed_event(&dispatcher,&sid,"context.usage",Some(outcome.run_id.as_str()),value,None,auth::now_ms());
+                }
                 if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) = &outcome.squash_outcome {
                     append_observed_event(&dispatcher,&sid,"provider.warning",None,json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),None,auth::now_ms());
                 }
@@ -5437,6 +5523,13 @@ impl RuntimeService {
         let mut result=crate::usage::get(&self.registry);
         result["cache_ttl_remaining_ms"]=Value::Null;
         if let Some(sid)=params["session_id"].as_str() {
+            let session=self.session_get(json!({"session_id":sid}))?;
+            let provider=session["summary"]["backend"].as_str().unwrap_or("");
+            let kind=self.registry.list_entries().into_iter().find(|p|p.id==provider).map(|p|p.kind).unwrap_or_default();
+            let class=crate::usage::provider_class(&kind);
+            let buckets:Vec<Value>=result["quota_buckets"].as_array().into_iter().flatten().filter(|b|match class {"agy"=>b["provider_id"]=="agy","claude-bridge"=>b["provider_id"]=="claude-bridge","gpt"=>b["provider_id"]=="chatgpt",_=>false}).map(|b|b["quota_bucket_id"].clone()).collect();
+            result["current_provider"]=json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":session["summary"]["selection_status"],"cache_only":class=="custom_api"});
+            result["context_usage"]=session["context_usage"].clone();
             let context=harness_runtime::reconstruct_session_context_from_events(&self.store,&SessionId::new(sid)).map_err(runtime_rpc_error)?;
             let record:Option<String>=self.store.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("cache_activity:{sid}")])?;Ok(if let Some(row)=rows.next()?{Some(row.get(0)?)}else{None})})?;
             if let Some(record)=record.and_then(|r|serde_json::from_str::<Value>(&r).ok()).filter(|r|r["at_ms"].as_i64()==context.last_cache_activity_ms && context.last_cache_activity_ms.is_some()) {
@@ -5446,7 +5539,7 @@ impl RuntimeService {
         Ok(result)
     }
     pub fn provider_list(&self) -> Value {
-        if !self.registry.catalog_list()["items"].as_array().is_none_or(|v| v.is_empty()) { return self.registry.catalog_list(); }
+        if !self.registry.catalog_list()["items"].as_array().is_none_or(|v| v.is_empty()) { let mut v=self.registry.catalog_list();for p in v["items"].as_array_mut().into_iter().flatten(){p["provider_class"]=json!(crate::usage::provider_class(p["kind"].as_str().unwrap_or("")));}return v; }
         let items: Vec<Value> = self
             .registry
             .list_entries()
@@ -5455,6 +5548,7 @@ impl RuntimeService {
                 json!({
                     "provider_id": e.id,
                     "kind": e.kind,
+                    "provider_class":crate::usage::provider_class(&e.kind),
                     "base_url": e.base_url,
                     "models": e.models,
                     "configured": e.has_key,
@@ -5476,10 +5570,12 @@ impl RuntimeService {
         let filter_provider = params.get("provider_id").and_then(Value::as_str);
         let items: Vec<Value> = self
             .registry
-            .available_models()
+            .all_available_models()
             .into_iter()
+            .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
+            .filter(|m| params["include_disabled"].as_bool()==Some(true) || self.registry.model_enabled(m.provider_id.as_str(),&m.model_id))
             .filter(|m| filter_provider.is_none_or(|p| m.provider_id.as_str() == p))
-            .map(|m| serde_json::to_value(m).unwrap_or(Value::Null))
+            .map(|m| {let enabled=self.registry.model_enabled(m.provider_id.as_str(),&m.model_id); let mut v=serde_json::to_value(m).unwrap_or(Value::Null);v["enabled"]=json!(enabled);v})
             .collect();
         json!({
             "items": items,
@@ -6231,6 +6327,9 @@ mod session_list_tests;
 #[cfg(test)]
 #[path = "runtime_bridge/attachment_tests.rs"]
 mod attachment_tests;
+#[cfg(test)]
+#[path="runtime_bridge/tool_image_tests.rs"]
+mod tool_image_tests;
 
 fn thinking_to_str(t: ThinkingLevel) -> &'static str {
     match t {

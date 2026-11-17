@@ -1,0 +1,229 @@
+use super::model::State;
+use ratatui::{
+    prelude::*,
+    widgets::{Block, Borders, Clear, List, ListItem, Paragraph, Wrap},
+};
+pub fn draw(frame: &mut Frame, state: &State) {
+    let area = frame.area();
+    if area.width < 36 || area.height < 10 {
+        frame.render_widget(
+            Paragraph::new("Harness: enlarge terminal (36 x 10 minimum)")
+                .wrap(Wrap { trim: false }),
+            area,
+        );
+        return;
+    }
+    let vertical = Layout::vertical([
+        Constraint::Min(1),
+        Constraint::Length(4),
+        Constraint::Length(2),
+    ])
+    .split(area);
+    let columns = Layout::horizontal([Constraint::Percentage(27), Constraint::Percentage(73)])
+        .split(vertical[0]);
+    let items: Vec<ListItem> = state
+        .order
+        .iter()
+        .filter_map(|id| state.sessions.get(id))
+        .map(|session| {
+            let mark = if !session.approvals.is_empty() {
+                "!"
+            } else if session.run.is_some() {
+                "*"
+            } else {
+                " "
+            };
+            let title = format!(
+                "{mark} {}{}",
+                session.title,
+                if session.archived { " [archived]" } else { "" }
+            );
+            let style = if Some(&session.id) == state.selected.as_ref() {
+                Style::default()
+                    .fg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD)
+            } else {
+                Style::default()
+            };
+            ListItem::new(title).style(style)
+        })
+        .collect();
+    let mut selection = ratatui::widgets::ListState::default();
+    selection.select(
+        state
+            .order
+            .iter()
+            .position(|id| Some(id) == state.selected.as_ref()),
+    );
+    frame.render_stateful_widget(
+        List::new(items).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title(" Sessions [Alt+Up/Down] "),
+        ),
+        columns[0],
+        &mut selection,
+    );
+    let mut lines: Vec<Line> = Vec::new();
+    if let Some(session) = state.current() {
+        for row in &session.rows {
+            if row.kind == "tool" {
+                lines.push(Line::styled(
+                    format!("  [tool] {}", safe(&row.text)),
+                    Style::default().fg(Color::Yellow),
+                ));
+                continue;
+            }
+            lines.push(Line::styled(
+                if row.kind == "user" {
+                    "You"
+                } else {
+                    "Assistant"
+                },
+                Style::default().fg(if row.kind == "user" {
+                    Color::Cyan
+                } else {
+                    Color::Green
+                }),
+            ));
+            if !row.reasoning.is_empty() {
+                lines.push(Line::styled(
+                    if state.show_thinking {
+                        "  [thinking]"
+                    } else {
+                        "  [thinking collapsed: F2]"
+                    },
+                    Style::default().fg(Color::DarkGray),
+                ));
+                if state.show_thinking {
+                    for text in safe(&row.reasoning).lines() {
+                        lines.push(Line::styled(
+                            format!("  {text}"),
+                            Style::default().fg(Color::DarkGray),
+                        ));
+                    }
+                }
+            }
+            for text in safe(&row.text).split('\n') {
+                lines.push(Line::raw(text.to_owned()));
+            }
+            lines.push(Line::raw(""));
+        }
+    }
+    let paragraph = Paragraph::new(lines).wrap(Wrap { trim: false }).block(
+        Block::default()
+            .borders(Borders::ALL)
+            .title(" Harness [F2 thinking | PgUp/PgDn] "),
+    );
+    // Ratatui's Unicode-aware wrapping computes visual rows (including CJK width and wrapped lines).
+    let visual_rows = paragraph.line_count(columns[1].width.saturating_sub(2));
+    let max_scroll = visual_rows
+        .saturating_sub(columns[1].height.saturating_sub(2) as usize)
+        .min(u16::MAX as usize) as u16;
+    frame.render_widget(
+        paragraph.scroll((max_scroll.saturating_sub(state.scroll), 0)),
+        columns[1],
+    );
+    let input = safe(&state.input);
+    let input_lines = input.split('\n').count().max(1);
+    let last_width = Line::raw(input.rsplit('\n').next().unwrap_or("")).width();
+    let input_width = vertical[1].width.saturating_sub(2).max(1) as usize;
+    let horizontal = last_width
+        .saturating_sub(input_width.saturating_sub(1))
+        .min(u16::MAX as usize) as u16;
+    frame.render_widget(
+        Paragraph::new(input)
+            .scroll((
+                input_lines.saturating_sub(2).min(u16::MAX as usize) as u16,
+                horizontal,
+            ))
+            .block(Block::default().borders(Borders::ALL).title(
+                " Enter send/queue | F3 model F4 effort F5 tier | Ctrl+N new | Ctrl+C stop/exit ",
+            )),
+        vertical[1],
+    );
+    if state.chooser.is_none() && state.current().is_none_or(|s| s.approvals.is_empty()) {
+        frame.set_cursor_position((
+            vertical[1].x + 1 + last_width.min(input_width.saturating_sub(1)) as u16,
+            vertical[1].y + 1 + input_lines.saturating_sub(1).min(1) as u16,
+        ));
+    }
+    let (session_model, thinking, tier) = state
+        .current()
+        .map(|s| (s.model.as_str(), s.thinking.as_str(), s.tier.as_str()))
+        .unwrap_or(("-", "-", "-"));
+    frame.render_widget(
+        Paragraph::new(format!(
+            "{} | model: {} | thinking: {} | tier: {}\n{}",
+            if state.connected {
+                "connected"
+            } else {
+                "DISCONNECTED"
+            },
+            session_model,
+            thinking,
+            tier,
+            safe(&state.notice)
+        ))
+        .style(Style::default().fg(Color::Cyan)),
+        vertical[2],
+    );
+    if let Some(choice) = &state.chooser {
+        let popup = popup(area, 70, 70);
+        frame.render_widget(Clear, popup);
+        let items = choice
+            .items
+            .iter()
+            .enumerate()
+            .map(|(i, (title, _))| {
+                ListItem::new(format!(
+                    "{} {title}",
+                    if i == choice.selected { ">" } else { " " }
+                ))
+            })
+            .collect::<Vec<_>>();
+        let mut selection = ratatui::widgets::ListState::default();
+        selection.select(Some(choice.selected));
+        frame.render_stateful_widget(
+            List::new(items).block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(format!(" {} [Up/Down Enter Esc] ", choice.title)),
+            ),
+            popup,
+            &mut selection,
+        );
+    } else if let Some(approval) = state.current().and_then(|s| s.approvals.values().next()) {
+        let popup = popup(area, 80, 50);
+        frame.render_widget(Clear, popup);
+        frame.render_widget(
+            Paragraph::new(format!(
+                "{}\n{}\n\n1 Allow once   2 Always allow   3 Reject",
+                safe(approval["action"].as_str().unwrap_or("Permission")),
+                safe(&approval["resources"].to_string())
+            ))
+            .wrap(Wrap { trim: false })
+            .block(
+                Block::default()
+                    .borders(Borders::ALL)
+                    .title(" Permission approval "),
+            ),
+            popup,
+        );
+    }
+}
+fn safe(text: &str) -> String {
+    text.chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+        .collect()
+}
+fn popup(area: Rect, width: u16, height: u16) -> Rect {
+    let w = area.width.saturating_mul(width) / 100;
+    let h = area.height.saturating_mul(height) / 100;
+    Rect::new(
+        area.x + (area.width - w) / 2,
+        area.y + (area.height - h) / 2,
+        w,
+        h,
+    )
+}
