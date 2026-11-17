@@ -18,7 +18,7 @@ impl ProviderRegistry {
         let mut saved=serde_json::to_value(&current)?;
         let patch=params["config"].as_object().ok_or_else(Error::invalid)?;
         for (key,value) in patch {
-            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"){return Err(Error::invalid());}
+            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"){return Err(Error::invalid());}
             saved[key]=value.clone();
         }
         let mut config:DecisionConfig=serde_json::from_value(saved)?;

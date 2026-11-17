@@ -925,6 +925,10 @@ struct PrefetchStageTimings {
     low_start_ms: u64,
     low_stream_ms: u64,
     low_locate_ms: u64,
+    locate_ms: u64,
+    locate_candidates: u64,
+    locate_slices: u64,
+    locate_diagnostics: u64,
     materialize_ms: u64,
     prefetch_run_ms: u64,
     total_ms: u64,
@@ -990,17 +994,26 @@ impl ProviderPrefetchModel {
         ranked.sort_by(|a,b|b.0.total_cmp(&a.0).then(a.1.cmp(&b.1)));
         if ranked.is_empty(){return Ok(PrefetchDecision::Pass);}
         let _ = anchors;
-        // Decision API already ranked relevant candidate files; materialize their leading slice directly without a second serial LLM round-trip.
-        let slices: Vec<SliceCoordinate> = ranked
-            .into_iter()
-            .take(config.max_files)
-            .map(|(score, _, f)| SliceCoordinate {
-                path: f.path,
-                start_line: 1,
-                end_line: 200,
-                reason: format!("decision score {score:.2}"),
-            })
-            .collect();
+        // 行段定位是配置项：默认本地确定性定位（用户词条 + 账本锚点 grep，窗口合并并受预算约束），
+        // 需要时可在设置里切回原来的 low 模型定位（仍受 10 秒总上限约束）。
+        // Line-range location is configurable: local deterministic grep by default (terms from the
+        // user message and ledger anchors, merged windows inside the prefetch budget). Setting
+        // prefetch_locate = "low" keeps the legacy low-model locate under the same 10s deadline.
+        if config.prefetch_locate == "low" { return self.decide_low(prompt).await; }
+        let candidates: Vec<String> = ranked.iter().take(config.max_files).map(|(_, _, f)| f.path.clone()).collect();
+        let locate_start = std::time::Instant::now();
+        let (slices, diagnostics) = harness_runtime::prefetch_locate::locate_in_workspace(
+            &self.workspace_root, &candidates, &prompt.user_text, &prompt.ledger_and_notes,
+        );
+        {
+            let mut t = self.timings.lock().expect("timings");
+            t.locate_ms = locate_start.elapsed().as_millis() as u64;
+            t.locate_candidates = candidates.len() as u64;
+            t.locate_slices = slices.len() as u64;
+            t.locate_diagnostics = diagnostics.len() as u64;
+        }
+        // 定位不到任何命中与回退行段时明确放行，不塞无关行 / Pass rather than pad with unrelated lines.
+        if slices.is_empty() { return Ok(PrefetchDecision::Pass); }
         Ok(PrefetchDecision::Prefetch { slices })
     }
 }
@@ -4257,7 +4270,7 @@ impl RuntimeService {
                     if features.enable_prefetch && !skip_prefetch {
                         let mut t = timings.lock().expect("timings").clone();
                         t.prefetch_run_ms = run_ms;
-                        t.materialize_ms = run_ms.saturating_sub(t.rules_ms + t.decision_api_ms + t.low_locate_ms);
+                        t.materialize_ms = run_ms.saturating_sub(t.rules_ms + t.decision_api_ms + t.low_locate_ms + t.locate_ms);
                         t.total_ms = pf_total_start.elapsed().as_millis() as u64;
                         t.action = format!("{:?}", pre_out.action).to_lowercase();
                         append_observed_event(

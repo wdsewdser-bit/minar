@@ -1,6 +1,5 @@
 use super::*;
 use super::w11_review_tests::Fixture;
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
@@ -11,19 +10,22 @@ async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  }
  // No bridge is configured: a successful Skipped result proves the request did not reach CLI transport.
 }
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
     use super::decision_settings_tests::{config,mock};
     for mode in ["missing","invalid","timeout","exhausted","positive","pass"] {
         let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+        // 目标行在文件后半部：本地定位必须围绕它取窗口，而不是固定 1..200。
+        // The target sits in the second half of the file: local locate must center on it, not 1..200.
+        let source=(1..=300).map(|i| if i==250 {"fn parser_entry() { panic!(\"parser bug\"); }".to_string()} else {format!("// filler {i}")}).collect::<Vec<_>>().join("\n");
+        std::fs::write(f._dir.path().join("source.rs"),&source).unwrap();
         let (url,hits,seen,task)=mock(if mode=="invalid"{401}else if mode=="exhausted"{429}else{200},if mode=="timeout"{800}else{0},if mode=="pass"{0.1}else{0.9}).await;
         let mut cfg=config(url);if mode=="missing"{cfg.api_key_env="HARNESS_DECISION_MISSING_KEY_UNSET".into();}
         f.service.registry.configure_decision(cfg);
         f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":1,"end_line":2,"reason":"needed"}]}"#.into()}]);
         let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
         let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)},HotFile{path:"other.rs".into(),current_blob_hash:"b".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
-        if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else if mode=="positive"{assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices[0].path=="source.rs" && slices[0].start_line==1));assert_eq!(f.model.scripts.lock().unwrap().len(),1,"Gemini ranking must not trigger a second serial low-model call");}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
+        if mode=="pass"{assert!(matches!(decision,PrefetchDecision::Pass));assert_eq!(f.model.scripts.lock().unwrap().len(),1);}else if mode=="positive"{assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices[0].path=="source.rs" && slices[0].start_line<=250 && slices[0].end_line>=250),"local locate must center on the matched line: {decision:?}");assert_eq!(f.model.scripts.lock().unwrap().len(),1,"Gemini ranking must not trigger a second serial low-model call");}else{assert!(matches!(decision,PrefetchDecision::Prefetch{..}));assert!(f.model.scripts.lock().unwrap().is_empty());}
         assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst),usize::from(mode!="missing"));
         if mode=="positive"{assert_eq!(seen.lock().unwrap()["questions"].as_object().unwrap().len(),4);}
         let events=f.events(&sid,"decision.completed");assert_eq!(events.iter().filter(|e|e["phase"]=="completed").count(),1);
@@ -31,7 +33,6 @@ async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() 
         task.abort();let _=task.await;
     }
 }
-
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_classifier_exceeding_ten_seconds_is_skipped_and_turn_can_continue() {
     let f = Fixture::new();
@@ -77,7 +78,6 @@ readline.createInterface({{input:process.stdin}}).on('line',line=>{{
     assert!(f.events(&sid,"message.finalized").is_empty());
     bridge.shutdown(Duration::from_millis(100)).await;
 }
-
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn cli_low_binding_is_called_in_isolated_toolless_classifier() {
     let f=Fixture::new();let sid=f.create();
@@ -106,4 +106,20 @@ readline.createInterface({input:process.stdin}).on('line',line=>{
     assert!(bridge.claude_session_id(&sid).is_none(),"classifier must not mutate the main native session");
     assert!(f.events(&sid,"message.finalized").is_empty());
     bridge.shutdown(Duration::from_millis(100)).await;
+}
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn low_locate_setting_keeps_the_legacy_low_model_coordinate_path() {
+    use super::decision_settings_tests::{config,mock};
+    let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
+    let source=(1..=300).map(|i| if i==250 {"fn parser_entry() {}".to_string()} else {format!("// filler {i}")}).collect::<Vec<_>>().join("\n");
+    std::fs::write(f._dir.path().join("source.rs"),&source).unwrap();
+    let (url,_hits,_seen,task)=mock(200,0,0.9).await;
+    let mut cfg=config(url);cfg.prefetch_locate="low".into();
+    f.service.registry.configure_decision(cfg);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:r#"{"action":"prefetch","slices":[{"path":"source.rs","start_line":3,"end_line":9,"reason":"located by low model"}]}"#.into()}]);
+    let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid.clone(),workspace_root:f._dir.path().to_owned(),timings:Default::default()};
+    let decision=model.decide(PrefetchPrompt{target:router.active().clone(),ledger_and_notes:"anchor: parser".into(),hot_files:vec![HotFile{path:"source.rs".into(),current_blob_hash:"a".repeat(64)}],recent_text_turns:vec![],user_text:"Read source.rs and diagnose the parser bug".into()}).await.unwrap();
+    assert!(matches!(decision,PrefetchDecision::Prefetch{ref slices} if slices.len()==1 && slices[0].start_line==3 && slices[0].end_line==9 && slices[0].reason=="located by low model"),"low locate must use the model coordinates: {decision:?}");
+    assert!(f.model.scripts.lock().unwrap().is_empty(),"the low model must be called once in low locate mode");
+    task.abort();let _=task.await;
 }

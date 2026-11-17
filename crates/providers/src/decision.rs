@@ -16,11 +16,15 @@ pub struct DecisionConfig {
     pub prefetch_threshold: f64,
     pub relevance_threshold: f64,
     pub max_files: usize,
+    /// 行段定位方式：local = 本地确定性 grep 定位（默认），low = 原 low 模型定位。
+    /// Line-range locator: local deterministic grep (default) or the legacy low-model locate.
+    pub prefetch_locate: String,
 }
 impl Default for DecisionConfig {
     fn default() -> Self { Self { api_key_env:"GEMINI_API_KEY".into(), api_keys_encrypted:Vec::new(),
         endpoint:ENDPOINT.into(), model:"gemini-decision-1".into(), timeout_ms:2000,
-        prefetch_backend:"low".into(), prefetch_threshold:0.5, relevance_threshold:0.5, max_files:4 } }
+        prefetch_backend:"low".into(), prefetch_threshold:0.5, relevance_threshold:0.5, max_files:4,
+        prefetch_locate:"local".into() } }
 }
 impl DecisionConfig {
     pub fn valid(&self) -> bool {
@@ -32,7 +36,8 @@ impl DecisionConfig {
             && matches!(self.prefetch_backend.as_str(),"low"|"gemini")
             && self.prefetch_threshold.is_finite() && (0.0..=1.0).contains(&self.prefetch_threshold)
             && self.relevance_threshold.is_finite() && (0.0..=1.0).contains(&self.relevance_threshold)
-            && (1..=16).contains(&self.max_files) && self.api_keys_encrypted.len()<=32
+            && (1..=16).contains(&self.max_files) && matches!(self.prefetch_locate.as_str(),"local"|"low")
+            && self.api_keys_encrypted.len()<=32
     }
     fn keys(&self) -> Vec<String> {
         let mut keys=Vec::new();
@@ -154,7 +159,7 @@ impl DecisionBackend {
             json!({"index":i+1,"suffix":key.chars().rev().take(4).collect::<String>().chars().rev().collect::<String>(),"status":if state.exhausted_until_ms>now{"今日已用完"}else if state.cooldown_until_ms>now{"冷却中"}else{"可用"},"exhausted_until_ms":state.exhausted_until_ms,"cooldown_until_ms":state.cooldown_until_ms})}).collect();
         json!({"api_key_env":config.api_key_env,"prefetch_backend":config.prefetch_backend,
             "prefetch_threshold":config.prefetch_threshold,"relevance_threshold":config.relevance_threshold,
-            "max_files":config.max_files,"timeout_ms":config.timeout_ms,"configured":configured,"keys":key_status,
+            "max_files":config.max_files,"timeout_ms":config.timeout_ms,"prefetch_locate":config.prefetch_locate,"configured":configured,"keys":key_status,
             "reason":self.reason.lock().expect("decision status").clone().or_else(||(!configured).then(||"未配置 key / 决策 API 未配置".into()))})
     }
     fn unavailable<T>(&self,reason:&str)->DecisionResult<T> { *self.reason.lock().expect("decision status")=Some(reason.into()); DecisionResult::Unavailable(reason.into()) }
