@@ -58,6 +58,8 @@ async fn w17_r1_file_revert_then_old_future_checkpoint_is_rejected_atomically() 
         assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(&before).unwrap());
         assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
     }
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
 }
 
 // 连续两次省略目标的 Claude 折叠：第二次不可交付则不提交 / A second implicit Claude squash must reject an undeliverable boundary before commit.
@@ -86,6 +88,8 @@ async fn w17_r1_consecutive_implicit_claude_squash_rejects_before_activation() {
     assert_eq!(reconstruct_session_context_from_events(&store,&sid).unwrap().last_seq,seq);
     assert_eq!(serde_json::to_value(handle.context_snapshot().await.unwrap()).unwrap(),serde_json::to_value(before).unwrap());
     handle.submit_turn(TurnRequest::new("still usable after rejection")).await.unwrap();
+    handle.shutdown().await.unwrap();
+    store.shutdown().unwrap();
 }
 
 fn single_chunk_stream(events: Vec<ModelEvent>) -> ModelStream {

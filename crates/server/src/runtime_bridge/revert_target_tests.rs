@@ -6,7 +6,7 @@ async fn send(f:&Fixture,sid:&str,id:&str) {
  f.service.turn_send(&f.admin,command(id,json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":id}]}))).await.unwrap();
  tokio::time::timeout(Duration::from_secs(5),async {while f.events(sid,"run.finished").len()==count {tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn default_revert_undoes_latest_turn_then_single_turn_to_empty() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;send(&f,&sid,"second").await;
  for (id,remaining) in [("undo-second",1),("undo-first",0)] {
@@ -15,7 +15,7 @@ async fn default_revert_undoes_latest_turn_then_single_turn_to_empty() {
  }
  let seq=f.seq(&sid);let error=f.service.session_context_mutate(&f.admin,"session.revert",command("empty",json!({"session_id":sid,"expected_seq":seq,"mode":"context_only"}))).await.unwrap_err();assert_eq!(error.message,"NOTHING_TO_REVERT");assert_eq!(f.seq(&sid),seq);
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_checkpoint_noop_emits_no_events_and_no_checkpoint() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"one").await;
  let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();assert!(cp.is_string(),"{cp}");let seq=f.seq(&sid);let cps=f.events(&sid,"checkpoint.sealed").len();
@@ -23,7 +23,7 @@ async fn current_checkpoint_noop_emits_no_events_and_no_checkpoint() {
   let error=f.service.session_context_mutate(&f.admin,"session.revert",command(mode,json!({"session_id":sid,"expected_seq":seq,"mode":mode,"target_checkpoint_id":cp}))).await.unwrap_err();assert_eq!(error.message,"NOTHING_TO_REVERT");assert_eq!(f.seq(&sid),seq);assert_eq!(f.events(&sid,"checkpoint.sealed").len(),cps);
  }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn selected_user_boundary_applies_to_files_and_context_independently() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;
  let root=f.service.resolve_workspace_path("isolated").unwrap();

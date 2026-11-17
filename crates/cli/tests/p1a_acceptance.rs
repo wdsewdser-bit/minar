@@ -247,7 +247,9 @@ struct TestHarness {
     port: u16,
     master_token: String,
     provider: Arc<FakeRecordedProvider>,
+    runtime: Option<Arc<RuntimeService>>,
     shutdown: Option<oneshot::Sender<()>>,
+    done: Option<oneshot::Receiver<()>>,
     _dir: Option<tempfile::TempDir>,
 }
 
@@ -255,6 +257,27 @@ impl Drop for TestHarness {
     fn drop(&mut self) {
         if let Some(tx) = self.shutdown.take() {
             let _ = tx.send(());
+        }
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| {
+                    rt.block_on(async {
+                        if let Some(done) = self.done.take() {
+                            let _ = tokio::time::timeout(Duration::from_secs(5), done).await;
+                        }
+                        if let Some(runtime) = self.runtime.take() {
+                            runtime.shutdown().await;
+                        }
+                        for _ in 0..8 {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                });
+            }
+        }
+        drop(self.runtime.take());
+        if let Some(dir) = self._dir.take() {
+            let _ = dir.close();
         }
     }
 }
@@ -339,7 +362,7 @@ impl TestHarness {
         let runtime = Arc::new(
             RuntimeService::new(store, server.dispatcher.clone(), registry, bindings).unwrap(),
         );
-        server = server.with_runtime(runtime);
+        server = server.with_runtime(Arc::clone(&runtime));
         if let Some(dist) = web_dist {
             server = server.with_web_dist(dist);
         }
@@ -348,12 +371,14 @@ impl TestHarness {
         server.auth.bootstrap(&master_token, now_ms()).unwrap();
 
         let (tx, rx) = oneshot::channel::<()>();
+        let (done_tx, done_rx) = oneshot::channel::<()>();
         tokio::spawn(async move {
             let _ = server
                 .serve(port, async move {
                     let _ = rx.await;
                 })
                 .await;
+            let _ = done_tx.send(());
         });
 
         // 等待本地端口就绪 / Wait for loopback listener readiness.
@@ -368,7 +393,9 @@ impl TestHarness {
             port,
             master_token,
             provider,
+            runtime: Some(runtime),
             shutdown: Some(tx),
+            done: Some(done_rx),
             _dir: None,
         }
     }
@@ -1997,4 +2024,18 @@ async fn w11_prefetch_note_extraction_restart_ids_and_queue_full() {
         }
     }
     assert!(saw_cancelled, "overflowed QueueFull turn must emit terminal input.cancelled");
+    let _ = ws_qf.close(None).await;
+    let _ = ws2.close(None).await;
+    drop(ws_qf);
+    drop(ws2);
+    drop(h2);
+    for _ in 0..20 {
+        if persistent_dir.path().join("data/database.sqlite").exists() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        if std::fs::remove_dir_all(persistent_dir.path()).is_ok() {
+            break;
+        }
+    }
+    let _ = persistent_dir.close();
 }

@@ -52,10 +52,10 @@ if(r.op==='send_turn'||r.op==='rewind'){
         tokio::time::timeout(Duration::from_secs(8),async {while f.events(&sid,"run.finished").len()<4+index {tokio::task::yield_now().await;}}).await.unwrap();
         assert_eq!(f.events(&sid,"message.finalized").iter().rev().find(|m|m["role"]=="assistant").unwrap()["text"],"CONTEXT_OK");
     }
-    bridge.close_session(&sid);
+    bridge.shutdown(Duration::from_secs(2)).await;
 }
 // 管理权限和秘密存储边界保持不变 / Manage authorization and env-name-only secret storage remain unchanged.
-#[tokio::test]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn provider_save_requires_manage_preserves_config_and_checks_immediately(){
     let f=super::w11_review_tests::Fixture::new();let path=f._dir.path().join("config.json");
     std::fs::write(&path,r#"{"schema_version":16,"lan":{"enabled":true,"addresses":["10.0.0.2"]},"extra":"keep"}"#).unwrap();
@@ -120,7 +120,7 @@ async fn r2_file_revert_requires_exec_but_context_revert_does_not(){
     f.service.session_context_mutate(&paired,"session.revert",super::w11_review_tests::command("r2-context",json!({"session_id":sid,"expected_seq":f.seq(&sid),"target_checkpoint_id":cp,"mode":"context_only"}))).await.unwrap();
 }
 
-#[tokio::test]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_permission_request_includes_file_path_and_bounded_preview(){
     let f=super::w11_review_tests::Fixture::new();let sid=f.create();let details=tool_permission_preview(&json!({"path":"preview.txt","content":"hello preview"}));
     let (id,_rx,_deadline)=f.service.permissions.request_permission_details(&sid,"r2-call","write",json!(["preview.txt"]),details).unwrap();
@@ -277,7 +277,7 @@ async fn r2_same_message_idempotency_key_concurrently_persists_one_row() {
     assert_eq!(finalized[0]["message_id"], accepted);
 }
 
-#[tokio::test]
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn r2_user_message_upsert_by_canonical_id_is_idempotent() {
     use harness_runtime::{persist_turn_commit, StoreTurnCommitRequest, TowerStateSnapshot};
     let f = super::w11_review_tests::Fixture::new();
@@ -354,7 +354,7 @@ if(r.op==='send_turn'){fs.appendFileSync(new URL('./model-wire.jsonl',import.met
     let stored:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT model_id FROM session WHERE id=?1",[&sid],|r|r.get(0))?)).unwrap();assert_eq!(stored,*selected);
     f.service.turn_send(&f.admin,super::w11_review_tests::command("fable-fixture",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"no real model call"}]}))).await.unwrap();f.finalized(&sid).await;
     let wire:Value=serde_json::from_str(std::fs::read_to_string(f._dir.path().join("model-wire.jsonl")).unwrap().trim()).unwrap();assert_eq!(wire["model"],*selected);
-    let assistant=f.events(&sid,"message.finalized").into_iter().find(|e|e["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],*selected);bridge.close_session(&sid);
+    let assistant=f.events(&sid,"message.finalized").into_iter().find(|e|e["role"]=="assistant").unwrap();assert_eq!(assistant["actual_model"],*selected);bridge.shutdown(Duration::from_secs(2)).await;
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]

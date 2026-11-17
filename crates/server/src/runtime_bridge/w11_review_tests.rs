@@ -52,11 +52,59 @@ impl RequestProvider for Model {
         })
     }
 }
+pub(super) struct CleanTempDir(Option<tempfile::TempDir>);
+impl std::ops::Deref for CleanTempDir {
+    type Target = tempfile::TempDir;
+    fn deref(&self) -> &Self::Target {
+        self.0.as_ref().expect("tempdir active")
+    }
+}
+impl Drop for CleanTempDir {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            for _ in 0..40 {
+                if std::fs::remove_dir_all(dir.path()).is_ok() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let _ = dir.close();
+        }
+    }
+}
 pub(super) struct Fixture {
-    pub(super) _dir: tempfile::TempDir,
     pub(super) service: Arc<RuntimeService>,
     pub(super) model: Arc<Model>,
     pub(super) admin: Device,
+    restarts: Mutex<Vec<Arc<RuntimeService>>>,
+    pub(super) _dir: CleanTempDir,
+}
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        let extra: Vec<_> = std::mem::take(&mut *self.restarts.lock().unwrap());
+        if let Ok(rt) = tokio::runtime::Handle::try_current() {
+            if rt.runtime_flavor() == tokio::runtime::RuntimeFlavor::MultiThread {
+                tokio::task::block_in_place(|| {
+                    rt.block_on(async {
+                        self.service.shutdown().await;
+                        for svc in extra {
+                            svc.shutdown().await;
+                        }
+                        for _ in 0..4 {
+                            tokio::task::yield_now().await;
+                        }
+                    });
+                });
+                return;
+            }
+        }
+        self.service.sessions.lock().expect("sessions").clear();
+        self.service.registry.agy_mcp.shutdown();
+        for svc in extra {
+            svc.sessions.lock().expect("sessions").clear();
+            svc.registry.agy_mcp.shutdown();
+        }
+    }
 }
 impl Fixture {
     pub(super) fn new() -> Self {
@@ -93,10 +141,11 @@ impl Fixture {
         auth.bootstrap(&key, auth::now_ms()).unwrap();
         let admin = auth.by_token(&key, auth::now_ms()).unwrap();
         Self {
-            _dir: dir,
             service,
             model,
             admin,
+            restarts: Mutex::new(Vec::new()),
+            _dir: CleanTempDir(Some(dir)),
         }
     }
     pub(super) fn create(&self) -> String {
@@ -111,7 +160,7 @@ impl Fixture {
             .to_owned()
     }
     pub(super) fn restart(&self) -> Arc<RuntimeService> {
-        Arc::new(
+        let svc = Arc::new(
             RuntimeService::new(
                 self.service.store.clone(),
                 self.service.dispatcher.clone(),
@@ -119,7 +168,9 @@ impl Fixture {
                 self.service.default_bindings.lock().unwrap().clone(),
             )
             .unwrap(),
-        )
+        );
+        self.restarts.lock().unwrap().push(Arc::clone(&svc));
+        svc
     }
     pub(super) fn events(&self, sid: &str, kind: &str) -> Vec<Value> {
         let events:Vec<Value>=self.service.store.read_with(|c| {
@@ -159,7 +210,7 @@ impl Fixture {
         .unwrap()
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_advice_is_durable_once_per_level_and_prompts_next_request() {
     use harness_types::TokenUsage;
     let f=Fixture::new();let sid=f.create();
@@ -229,7 +280,7 @@ fn assert_handoff_advice_tail_preserves_prefix(previous: &PreparedRequest, advis
     }
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_advice_restart_after_new_epoch_allows_hint_and_urge() {
     let f = Fixture::new();
     let sid = f.create();
@@ -272,7 +323,7 @@ async fn handoff_advice_restart_after_new_epoch_allows_hint_and_urge() {
     assert_handoff_advice_tail_preserves_prefix(&requests[4], &requests[5], advice[3]["message"].as_str().unwrap());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn handoff_advice_replay_scopes_dedupe_to_spec_or_fallback_epoch() {
     for source in ["activation", "checkpoint", "malformed", "missing"] {
         let f = Fixture::new();
@@ -595,7 +646,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     assert!(result.output.contains("CANCELLED"));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restricted_always_rule_is_rejected_without_resolving_or_broadening() {
     let f = Fixture::new();
     let sid = f.create();
@@ -1517,7 +1568,7 @@ fn register_mcp(registry: &ProviderRegistry, sid: &str) {
         .register_session(sid, PathBuf::from("."), Arc::new(NoopTools));
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_images_are_skipped_with_replayable_warning() {
     let f=Fixture::new();
     let mock=Arc::new(AgyMock::new());
@@ -1983,7 +2034,7 @@ async fn stale_interrupt_does_not_cancel_started_agy_turn() {
 
 // Both interrupt and steer use this exact await/fallback path. The controlled
 // cancel stub cannot return until A has exited and B's receiver is installed.
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
     for (was_cancelling, actor_cancelled) in [(true, true), (true, false), (false, false)] {
         let f = Fixture::new();

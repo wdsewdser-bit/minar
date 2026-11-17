@@ -7,7 +7,7 @@ fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
     permission
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs() {
     let f=Fixture::new(); let sid=f.create();
     let permission=abandon(&f,&sid,"old-run");
@@ -24,7 +24,7 @@ async fn restart_retires_runs_and_permissions_once_and_preserves_completed_runs(
     assert!(restored.permissions.entries.lock().unwrap().is_empty());
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn stop_without_actor_repairs_residual_state_even_when_backend_cannot_be_loaded() {
     let f=Fixture::new(); let sid=f.create(); let permission=abandon(&f,&sid,"old-run");
     let previous=f.service.sessions.lock().unwrap().remove(&sid).unwrap();

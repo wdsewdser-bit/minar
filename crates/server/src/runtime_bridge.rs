@@ -2396,6 +2396,18 @@ impl RuntimeService {
     /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
     /// 返回 (agy 会话数, claude 会话数)。
     /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
+    pub async fn shutdown(&self) {
+        let handles: Vec<_> = {
+            let mut map = self.sessions.lock().expect("sessions");
+            map.drain().map(|(_, st)| st.handle).collect()
+        };
+        for handle in handles {
+            let _ = handle.shutdown().await;
+        }
+        let _ = self.shutdown_backends(Duration::from_secs(2)).await;
+        self.registry.agy_mcp.shutdown();
+    }
+
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
         let mut agy_sessions = 0usize;
         let mut claude_sessions = 0usize;

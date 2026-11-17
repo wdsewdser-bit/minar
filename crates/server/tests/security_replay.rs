@@ -1246,7 +1246,8 @@ async fn usage_refresh_does_not_block_same_socket_events_or_interrupt() {
         }
     }).await.unwrap();
     assert_eq!(runner.0.load(Ordering::SeqCst),1);
-    runtime.shutdown_backends(Duration::from_secs(1)).await;
+    runtime.shutdown().await;
+    drop(runtime);
     drop(ws);running.stop().await;
 }
 
@@ -1306,6 +1307,9 @@ impl Running {
             .await
             .unwrap()
             .unwrap();
+        for _ in 0..8 {
+            tokio::task::yield_now().await;
+        }
     }
 }
 async fn recv(ws: &mut Ws) -> Value {
@@ -2478,6 +2482,8 @@ async fn websocket_revoke_of_root_administrator_is_refused_with_error_code() {
     )
     .await;
     assert_eq!(ok["result"]["revoked"], json!(true), "{ok}");
+    let _ = ws.close(None).await;
+    drop(ws);
     running.stop().await;
 }
 

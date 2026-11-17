@@ -1,7 +1,7 @@
 use super::*;
 use super::w11_review_tests::Fixture;
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  let f=Fixture::new();let sid=f.create();let router=TierRouter::new(f.service.load_tier_config(&sid,Tier::Low,None).unwrap()).unwrap();
  let model=ProviderPrefetchModel{registry:f.service.registry.clone(),session_id:sid,workspace_root:f._dir.path().to_owned()};
@@ -12,7 +12,7 @@ async fn cheap_rules_skip_before_provider_lookup_or_cli_call() {
  // No bridge is configured: a successful Skipped result proves the request did not reach CLI transport.
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn optional_decision_backend_falls_back_to_low_and_batches_scoring_once() {
     use super::decision_settings_tests::{config,mock};
     for mode in ["missing","invalid","timeout","exhausted","positive","pass"] {

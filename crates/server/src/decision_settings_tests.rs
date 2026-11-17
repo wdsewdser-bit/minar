@@ -26,7 +26,7 @@ pub(super) fn config(endpoint:String)->DecisionConfig {
     let name="HARNESS_DECISION_FIXTURE_KEY";std::env::set_var(name,"decision-fixture-not-a-secret");
     DecisionConfig{endpoint,api_key_env:name.into(),prefetch_backend:"gemini".into(),timeout_ms:500,..Default::default()}
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
     let (url,hits,seen,task)=mock(200,0,0.9).await;let backend=DecisionBackend::default();backend.configure(config(url));
     assert_eq!(backend.yes_no("read source.rs".into(),"Need source?".into()).await,DecisionResult::Available(0.9));
@@ -39,7 +39,7 @@ async fn shared_backend_yes_no_choice_score_and_single_batched_turn() {
     let body=seen.lock().unwrap().clone();assert_eq!(body["model"],"gemini-decision-1");assert_eq!(body["questions"].as_object().unwrap().len(),3);
     task.abort();let _=task.await;
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
     let backend=DecisionBackend::default();backend.configure(DecisionConfig{api_key_env:"HARNESS_DECISION_MISSING_KEY_UNSET".into(),..Default::default()});
     assert!(matches!(backend.yes_no("hello".into(),"need?".into()).await,DecisionResult::Unavailable(reason) if reason.contains("未配置")));
@@ -53,7 +53,7 @@ async fn unavailable_missing_key_auth_failure_timeout_and_safe_audit() {
         task.abort();let _=task.await;
     }
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext() {
     let f=Fixture::new();let path=f._dir.path().join("config.json");std::fs::write(&path,r#"{"schema_version":20,"custom":"keep"}"#).unwrap();
     f.service.registry.configure_catalog(path.clone(),vec![]);
@@ -71,7 +71,7 @@ async fn settings_persist_key_reference_require_manage_and_do_not_echo_plaintext
     let state=f.service.registry.decision_set(&f.admin,json!({"config":{"prefetch_backend":"low"}})).unwrap();assert_eq!(state["prefetch_backend"],"low");
 }
 
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn quota_rotation_daily_minute_all_exhausted_and_restart_state() {
     use harness_providers::decision::next_pacific_midnight_ms;
     for kind in ["PerDay","PerMinute","all"] {

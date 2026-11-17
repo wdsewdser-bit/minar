@@ -33,6 +33,7 @@ struct AgyMcpInner {
     sessions: Mutex<HashMap<String, SessionMcpRegistration>>,
     token_index: Mutex<HashMap<String, String>>,
     endpoint: Mutex<Option<String>>,
+    server_task: Mutex<Option<tokio::task::AbortHandle>>,
     start_lock: Mutex<()>,
     call_seq: AtomicU64,
 }
@@ -56,6 +57,7 @@ impl AgyMcpServer {
                 sessions: Mutex::new(HashMap::new()),
                 token_index: Mutex::new(HashMap::new()),
                 endpoint: Mutex::new(None),
+                server_task: Mutex::new(None),
                 start_lock: Mutex::new(()),
                 call_seq: AtomicU64::new(1),
             }),
@@ -91,10 +93,10 @@ impl AgyMcpServer {
         let app = Router::new()
             .route("/mcp/tool", post(handle_mcp_tool))
             .with_state(inner);
-        rt.spawn(async move {
+        let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
         });
-
+        *self.inner.server_task.lock().expect("server_task") = Some(handle.abort_handle());
         *self.inner.endpoint.lock().expect("endpoint") = Some(ep.clone());
         Ok(ep)
     }
@@ -130,6 +132,18 @@ impl AgyMcpServer {
             },
         );
         token
+    }
+
+    pub fn shutdown(&self) {
+        if let Some(handle) = self.inner.server_task.lock().expect("server_task").take() {
+            handle.abort();
+        }
+        *self.inner.endpoint.lock().expect("endpoint") = None;
+        let drained: Vec<_> = self.inner.sessions.lock().expect("mcp_sessions").drain().collect();
+        self.inner.token_index.lock().expect("token_index").clear();
+        for (_, reg) in drained {
+            reg.turn_cancel.lock().expect("turn_cancel").cancel();
+        }
     }
 
     /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
