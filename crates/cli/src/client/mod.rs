@@ -482,6 +482,8 @@ mod tests {
     }
     #[test]
     fn arguments() {
+        assert_eq!(Options::parse(None, vec![]).unwrap().command, "tui");
+        assert_eq!(parse("tui", &["--new"]).unwrap().command, "tui");
         assert!(parse("run", &["hello", "--json"]).unwrap().json);
         for (cmd, args) in [
             ("run", vec![]),

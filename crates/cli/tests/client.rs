@@ -406,6 +406,7 @@ impl TestRpc {
 }
 include!("support/client_sync.rs");
 include!("support/local_cli.rs");
+include!("support/tui_sync.rs");
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_serve_cli_roundtrip_and_demo() {

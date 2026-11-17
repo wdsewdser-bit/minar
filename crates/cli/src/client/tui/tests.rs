@@ -73,7 +73,7 @@ fn chinese_layout_tool_chronology_and_resize() {
     assert_eq!(session.rows[3].text, "检查完成。");
     state.show_thinking = true;
     assert!(snapshot(&state, 110, 24).contains("这里是思考摘要"));
-    state.input="中文".repeat(100);
+    state.input = "中文".repeat(100);
     for (w, h) in [(1, 1), (35, 9), (36, 10), (50, 12), (200, 60)] {
         let _ = snapshot(&state, w, h);
     }
