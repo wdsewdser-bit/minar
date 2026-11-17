@@ -182,6 +182,10 @@ export interface WorkspaceInfo {
   workspace_id: string;
   path_display: string;
   created_at_ms?: number;
+  last_active_at_ms?: number;
+  session_count?: number;
+  /** 目录当前是否仍然存在 / Whether the directory still exists on disk. */
+  exists?: boolean;
 }
 
 export interface SessionDirectoryItem {

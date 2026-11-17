@@ -2469,6 +2469,7 @@ pub struct RuntimeService {
 }
 
 mod recovery;
+mod config_tiers;
 
 impl RuntimeService {
     pub fn new(
@@ -3133,10 +3134,25 @@ impl RuntimeService {
                 }));
             }
 
+            // 最近使用的目录：从所有未删除会话（含已归档）的 workspace 去重，
+            // 按最近活跃时间倒序；default 即使没有会话也保留。
+            // Recent directories: dedupe workspaces of all non-deleted sessions (archived included),
+            // newest activity first; default is retained even with no sessions.
             let mut wq = c.prepare(
-                "SELECT id, path_display, created_at_ms
-                 FROM workspace
-                 ORDER BY CASE WHEN id = 'default' THEN 0 ELSE 1 END, created_at_ms DESC, id ASC",
+                "SELECT w.id, w.path_display, w.created_at_ms,
+                        COALESCE(MAX(COALESCE(
+                            (SELECT MAX(e.at_ms) FROM event e WHERE e.stream_id = s.id),
+                            s.updated_at_ms
+                        )), 0) AS last_active_at_ms,
+                        COUNT(s.id) AS session_count
+                 FROM workspace w
+                 LEFT JOIN session s ON s.workspace_id = w.id AND s.state <> 'deleted'
+                 GROUP BY w.id, w.path_display, w.created_at_ms
+                 HAVING COUNT(s.id) > 0 OR w.id = 'default'
+                 ORDER BY last_active_at_ms DESC,
+                          CASE WHEN w.id = 'default' THEN 0 ELSE 1 END,
+                          w.path_display ASC,
+                          w.id ASC",
             )?;
             let mut wrows = wq.query([])?;
             let mut ws_list = Vec::new();
@@ -3147,10 +3163,14 @@ impl RuntimeService {
                 if id == "default" {
                     has_default = true;
                 }
+                let display = Self::display_workspace_path(Path::new(&path_raw));
                 ws_list.push(json!({
                     "workspace_id": id,
-                    "path_display": Self::display_workspace_path(Path::new(&path_raw)),
+                    "path_display": display,
                     "created_at_ms": r.get::<_, i64>(2)?,
+                    "last_active_at_ms": r.get::<_, i64>(3)?,
+                    "session_count": r.get::<_, i64>(4)?,
+                    "exists": Path::new(&path_raw).is_dir(),
                 }));
             }
             if !has_default {
@@ -3160,6 +3180,9 @@ impl RuntimeService {
                         "workspace_id": "default",
                         "path_display": default_ws_display,
                         "created_at_ms": 0,
+                        "last_active_at_ms": 0,
+                        "session_count": 0,
+                        "exists": Path::new(&default_ws_display).is_dir(),
                     }),
                 );
             }
@@ -4112,6 +4135,8 @@ impl RuntimeService {
         let sid_tx = session_id.clone();
         let inp_tx = input_id.clone();
         let dev_tx = device.id.clone();
+        let auto_title_text = user_text.clone();
+        let title_evt_id = format!("evt_{}", auth::random_secret()?);
         let payload_str = serde_json::to_string(&json!({
             "input_id": inp_tx,
             "message_id": user_msg_id,
@@ -4134,8 +4159,6 @@ impl RuntimeService {
                     }
                     let current_seq: i64 = tx.query_row(
                         "SELECT last_seq FROM stream WHERE id = ?1",
-        let auto_title_text = user_text.clone();
-        let title_evt_id = format!("evt_{}", auth::random_secret()?);
                         [&sid_tx],
                         |r| r.get(0),
                     )?;
@@ -4158,28 +4181,6 @@ impl RuntimeService {
                          ) VALUES (?1, ?2, NULL, 'user', ?3, ?4, ?5, 0, 1, ?6)",
                         (&user_msg_id, &sid_tx, next_seq, &body_hash, &u_summary, &evt_id),
                     )?;
-                    let acc = json!({
-                        "input_id": inp_tx,
-                        "seq": final_seq.to_string(),
-                        "status": "queued",
-                        "effective_at": "next_turn",
-                    });
-                    let acc_str = serde_json::to_string(&acc)?;
-                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
-                    Ok((acc, false))
-                })
-                .map_err(Error::from)
-        })?;
-
-        if !was_replayed {
-            if delivery == "steer" {
-                let agy_run_before = self
-                    .registry
-                    .agy_bridge()
-                    .and_then(|agy| agy.active_turn_run_id(&session_id));
-                let was_cancelling = self
-                    .registry
-                    .agy_bridge()
                     // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
                     // The first user message replaces a placeholder title; only the server decides titles.
                     let prev_title: String = tx.query_row(
@@ -4215,6 +4216,28 @@ impl RuntimeService {
                             (&title_evt_id, &sid_tx, final_seq, now, &payload),
                         )?;
                     }
+                    let acc = json!({
+                        "input_id": inp_tx,
+                        "seq": final_seq.to_string(),
+                        "status": "queued",
+                        "effective_at": "next_turn",
+                    });
+                    let acc_str = serde_json::to_string(&acc)?;
+                    insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acc_str)?;
+                    Ok((acc, false))
+                })
+                .map_err(Error::from)
+        })?;
+
+        if !was_replayed {
+            if delivery == "steer" {
+                let agy_run_before = self
+                    .registry
+                    .agy_bridge()
+                    .and_then(|agy| agy.active_turn_run_id(&session_id));
+                let was_cancelling = self
+                    .registry
+                    .agy_bridge()
                     .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
                 let claude_run_before = self
                     .registry
@@ -5097,28 +5120,6 @@ fn parse_idempotent_command(
     })
 }
 
-fn parse_tier(s: &str) -> Result<Tier> {
-    match s {
-        "low" => Ok(Tier::Low),
-        "med" => Ok(Tier::Med),
-        "high" => Ok(Tier::High),
-        "xhigh" => Ok(Tier::XHigh),
-        _ => Err(Error::invalid()),
-    }
-}
-
-fn tier_to_str(t: Tier) -> &'static str {
-    match t {
-        Tier::Low => "low",
-        Tier::Med => "med",
-        Tier::High => "high",
-        Tier::XHigh => "xhigh",
-    }
-}
-
-fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
-    match s {
-        "off" => Ok(ThinkingLevel::Off),
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。
 /// Whether a title is still the creation-time placeholder; one server-side rule for every client.
 fn is_placeholder_session_title(raw: &str) -> bool {
@@ -5145,6 +5146,28 @@ fn derive_session_title(text: &str) -> Option<String> {
     }
 }
 
+fn parse_tier(s: &str) -> Result<Tier> {
+    match s {
+        "low" => Ok(Tier::Low),
+        "med" => Ok(Tier::Med),
+        "high" => Ok(Tier::High),
+        "xhigh" => Ok(Tier::XHigh),
+        _ => Err(Error::invalid()),
+    }
+}
+
+fn tier_to_str(t: Tier) -> &'static str {
+    match t {
+        Tier::Low => "low",
+        Tier::Med => "med",
+        Tier::High => "high",
+        Tier::XHigh => "xhigh",
+    }
+}
+
+fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
+    match s {
+        "off" => Ok(ThinkingLevel::Off),
         "low" => Ok(ThinkingLevel::Low),
         "medium" => Ok(ThinkingLevel::Medium),
         "high" => Ok(ThinkingLevel::High),

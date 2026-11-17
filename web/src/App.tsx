@@ -39,6 +39,7 @@ import {
   partitionSessions,
   sessionDirectoryId,
   shortWorkspaceLabel,
+  workspaceOptionLabel,
   backendNotices,
   runPhaseLabel,
 } from "./state.tsx";
@@ -597,8 +598,8 @@ export function App() {
     setCreating(true);
     setActionFeedback("正在新建会话…");
     try {
-      const res = await safeRpc(() =>
       const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
+      const res = await safeRpc(() =>
         client.mutate<{ session_id?: string }>("session.create", {
           workspace_id: "default",
           title: defaultTitle,
@@ -661,8 +662,8 @@ export function App() {
       const created = await client.mutate<{ session_id?: string }>("session.create", built.params);
       if (created?.session_id) {
         const sid = created.session_id;
-        setCreateModalOpen(false);
         const createdTitle = String(built.params.title ?? "");
+        setCreateModalOpen(false);
         setSessionTab("active");
         dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
         setView("chat");
@@ -1435,9 +1436,7 @@ export function App() {
                   <For each={state().workspaces}>
                     {(ws) => (
                       <option value={ws.workspace_id}>
-                        {ws.workspace_id === "default"
-                          ? `default（默认工作区）`
-                          : ws.path_display}
+                        {workspaceOptionLabel(ws)}
                       </option>
                     )}
                   </For>

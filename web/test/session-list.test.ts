@@ -191,7 +191,7 @@ test("archive, unarchive, and delete partition and clean up sessions cleanly", (
   assert.match(explainError("SESSION_BUSY"), /先停止/);
 });
 
-import { buildCreateSessionParams, shortWorkspaceLabel } from "../src/stateCore.ts";
+import { buildCreateSessionParams, shortWorkspaceLabel, workspaceOptionLabel } from "../src/stateCore.ts";
 
 test("buildCreateSessionParams supports existing workspace selection and manual path validation", () => {
   const existing = buildCreateSessionParams({
@@ -237,6 +237,18 @@ test("buildCreateSessionParams supports existing workspace selection and manual 
   assert.equal(shortWorkspaceLabel("D:\\Projects\\my-app\\"), "my-app");
   assert.equal(shortWorkspaceLabel("default"), "default");
   assert.match(explainError("session.create: WORKSPACE_PATH_INVALID"), /工作目录不存在/);
+});
+
+test("workspaceOptionLabel marks missing directories instead of hiding them", () => {
+  assert.equal(workspaceOptionLabel({ workspace_id: "default", path_display: "default" }), "default（默认工作区）");
+  assert.equal(
+    workspaceOptionLabel({ workspace_id: "D:/Projects/repo", path_display: "D:/Projects/repo", exists: true }),
+    "D:/Projects/repo",
+  );
+  assert.equal(
+    workspaceOptionLabel({ workspace_id: "D:/Gone", path_display: "D:/Gone", exists: false }),
+    "D:/Gone（目录不存在）",
+  );
 });
 
 test("session.directory_synced and session.created store workspaces and session workspace paths", () => {

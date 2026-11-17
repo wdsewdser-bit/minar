@@ -160,6 +160,12 @@ export function partitionSessions(sessions: Record<string, SessionView>): {
   };
 }
 
+/** 新建会话下拉框里的目录标签；缺失目录直接标注，不静默隐藏。 */
+export function workspaceOptionLabel(ws: { workspace_id: string; path_display: string; exists?: boolean }): string {
+  if (ws.workspace_id === "default") return "default（默认工作区）";
+  return ws.exists === false ? `${ws.path_display}（目录不存在）` : ws.path_display;
+}
+
 export function shortWorkspaceLabel(pathOrId: string): string {
   const trimmed = pathOrId.trim().replace(/[\\/]+$/, "");
   if (!trimmed || trimmed === "default") return "default";
@@ -866,18 +872,18 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           item.seq && compareDecimal(item.seq, prev.lastSeq) > 0
             ? item.seq
             : prev.lastSeq;
-        nextSessions[sid] = {
-          ...prev,
-          workspaceId: item.workspace_id ?? prev.workspaceId,
-          workspacePath: item.workspace_path ?? prev.workspacePath,
-          title: staleTitle ? prev.title : (item.title ?? prev.title),
-          baseline_tier: item.baseline_tier ?? prev.baseline_tier,
         // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
         // A directory response can arrive after newer session events; an older snapshot must not revert the title.
         const staleTitle =
           typeof item.title === "string" &&
           Boolean(prev.lastEventGseq) &&
           compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
+        nextSessions[sid] = {
+          ...prev,
+          workspaceId: item.workspace_id ?? prev.workspaceId,
+          workspacePath: item.workspace_path ?? prev.workspacePath,
+          title: staleTitle ? prev.title : (item.title ?? prev.title),
+          baseline_tier: item.baseline_tier ?? prev.baseline_tier,
           active_tier: item.active_tier ?? prev.active_tier,
           archived:
             typeof item.archived === "boolean"

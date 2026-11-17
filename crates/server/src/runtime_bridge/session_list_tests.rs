@@ -459,3 +459,67 @@ async fn first_user_message_sets_server_title_once_and_explicit_titles_stay() {
         .unwrap();
     assert_eq!(explicit_item["title"], "Deploy fix");
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_workspaces_follow_recent_activity_include_archived_and_mark_missing_dirs() {
+    let f = Fixture::new();
+    let custom = f._dir.path().join("recent-project");
+    std::fs::create_dir_all(&custom).unwrap();
+
+    let older = create_named(&f, "ws-recent-old", "Older");
+    tokio::time::sleep(Duration::from_millis(8)).await;
+    let created = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ws-recent-custom",
+                json!({
+                    "workspace_id": custom.to_string_lossy(),
+                    "workspace_path": custom.to_string_lossy(),
+                    "title": "Recent project"
+                }),
+            ),
+        )
+        .unwrap();
+    let custom_id = created["workspace_id"].as_str().unwrap().to_owned();
+    let newer = created["session_id"].as_str().unwrap().to_owned();
+    tokio::time::sleep(Duration::from_millis(8)).await;
+    f.service
+        .session_archive(
+            &f.admin,
+            command(
+                "ws-recent-archive",
+                json!({"session_id": newer, "expected_seq": f.seq(&newer), "archived": true}),
+            ),
+        )
+        .await
+        .unwrap();
+
+    let listed = f.service.session_list(json!({})).unwrap();
+    let workspaces = listed["workspaces"].as_array().unwrap();
+    let ids: Vec<&str> = workspaces
+        .iter()
+        .map(|w| w["workspace_id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"default"), "default workspace must be retained");
+    let custom_pos = ids.iter().position(|id| *id == custom_id).expect("custom workspace listed");
+    let older_pos = ids.iter().position(|id| *id == "isolated").expect("isolated workspace listed");
+    assert!(custom_pos < older_pos, "most recently active workspace comes first: {ids:?}");
+    let custom_item = &workspaces[custom_pos];
+    assert_eq!(custom_item["session_count"], 1, "archived sessions still count");
+    assert_eq!(custom_item["exists"], true);
+
+    // A directory that disappeared is kept but marked, never silently hidden.
+    std::fs::remove_dir_all(&custom).unwrap();
+    let after = f.service.session_list(json!({})).unwrap();
+    let gone = after["workspaces"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|w| w["workspace_id"] == custom_id)
+        .cloned()
+        .unwrap();
+    assert_eq!(gone["exists"], false);
+    assert_eq!(gone["path_display"], super::RuntimeService::display_workspace_path(&custom));
+    let _ = older;
+}
