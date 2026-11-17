@@ -8,12 +8,14 @@ param(
     [switch]$Rollback,
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [string]$ReleaseRoot = 'D:\harness-releases',
+    [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [ValidateRange(1,10000)][int]$Keep = 5,
     [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
     [string[]]$LanAddress = @('10.0.0.2')
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot 'instance-tools.ps1')
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'
 $env:npm_config_audit = 'false'
@@ -21,12 +23,15 @@ $env:npm_config_fund = 'false'
 $Repo = Split-Path $PSScriptRoot -Parent
 $HarnessHome = [IO.Path]::GetFullPath($HarnessHome)
 $ReleaseRoot = [IO.Path]::GetFullPath($ReleaseRoot)
+if (!$TargetDir) { $TargetDir = Join-Path $ReleaseRoot '.cargo-target' }
+$TargetDir = [IO.Path]::GetFullPath($TargetDir)
 $Stamp = Get-Date -Format 'yyyyMMddTHHmmssfff'
 $RunId = "$Stamp-$Port-$([Guid]::NewGuid().ToString('N').Substring(0,8))"
 $Utf8 = New-Object Text.UTF8Encoding($false)
 $Backup = $null
 $NewProcess = $null
 $Stopped = $false
+$StopToHealthMs = $null
 $Previous = $null
 $Target = $null
 $Locks = @()
@@ -53,22 +58,13 @@ function JsonWrite([string]$Path, $Value) {
 function WriteHistory([string]$Result, [string]$Reason = '') {
     $row = [ordered]@{time=[DateTime]::UtcNow.ToString('o'); commit=$Commit; port=$Port;
         release=$(if ($Target) {$Target.release} else {$null}); backup=$Backup;
-        result=$Result; reason=$Reason; rollback=[bool]$Rollback; run_id=$RunId}
+        result=$Result; reason=$Reason; rollback=[bool]$Rollback; run_id=$RunId; stop_to_health_ms=$StopToHealthMs}
     [IO.File]::AppendAllText($HistoryPath, (($row | ConvertTo-Json -Compress -Depth 8) + [Environment]::NewLine), $Utf8)
     Log "$Result $Reason"
 }
 function LockFile([string]$Path) {
     try { return [IO.File]::Open($Path, 'OpenOrCreate', 'ReadWrite', 'None') }
     catch { throw "Deployment lock is held (or inaccessible): $Path" }
-}
-function QuoteArg([string]$Value) {
-    if ($Value.Contains('"') -or $Value.Contains([char]10)) { throw 'Quotes/newlines are not supported in paths/arguments' }
-    # All paths passed here point to files/directories without trailing backslashes.
-    return '"' + $Value.TrimEnd('\') + '"'
-}
-function Listeners {
-    # Do not suppress access/provider errors: a failed inspection must never mean 'port free'.
-    return @(Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $Port)
 }
 function CheckBridge([string]$Directory) {
     foreach ($f in @('bridge/claude/main.mjs','bridge/claude/models.mjs','bridge/mcp/harness-tools.mjs','runners/run-code/runner.mjs','bridge/claude/node_modules')) {
@@ -91,19 +87,17 @@ function BuildRelease([string]$Hash) {
         Log "Build $Hash while old service stays up"
         Native 'git' @('-C',$Repo,'worktree','add','--detach',$dir,$Hash)
         Push-Location $dir
-        $oldTarget = $env:CARGO_TARGET_DIR
         try {
             Native 'npm.cmd' @('--prefix','web','ci','--no-audit','--no-fund')
             Native 'npm.cmd' @('--prefix','bridge/claude','ci','--no-audit','--no-fund')
             Native 'npm.cmd' @('--prefix','web','run','build')
             # One serialized build cache; never launch its executable (Windows locks running EXEs).
-            $env:CARGO_TARGET_DIR = Join-Path $ReleaseRoot '.cargo-target'
-            Native 'cargo' @('build','--locked','--release','-p','harness-cli')
-            Copy-Item -LiteralPath (Join-Path $env:CARGO_TARGET_DIR 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
+            Native 'cargo' @('build','--locked','--release','-p','harness-cli','--target-dir',$TargetDir)
+            Copy-Item -LiteralPath (Join-Path $TargetDir 'release/harness.exe') -Destination (Join-Path $dir 'harness.exe')
             CheckBridge $dir
             if (!(Test-Path -LiteralPath (Join-Path $dir 'web/dist/index.html'))) { throw 'Missing built web UI' }
             JsonWrite $manifest ([ordered]@{commit=$Hash; built_at=[DateTime]::UtcNow.ToString('o'); release=$dir})
-        } finally { $env:CARGO_TARGET_DIR = $oldTarget; Pop-Location }
+        } finally { Pop-Location }
     }
     foreach ($required in @('harness.exe','web/dist/index.html')) {
         if (!(Test-Path -LiteralPath (Join-Path $dir $required))) { throw "Release artifact missing: $dir/$required" }
@@ -122,7 +116,7 @@ function OptionValue([string]$Command, [string]$Name) {
     if ($m.Groups[1].Success) { return $m.Groups[1].Value }; return $m.Groups[2].Value
 }
 function InspectCurrent($State) {
-    $ids = @(Listeners | Select-Object -ExpandProperty OwningProcess -Unique)
+    $ids = @(Get-HarnessListenerIds $Port)
     if ($ids.Count -eq 0) { return $null }
     if ($ids.Count -ne 1) { throw "Port $Port has multiple owners; refusing to stop anything" }
     $proc = Get-CimInstance Win32_Process -Filter "ProcessId=$($ids[0])"
@@ -158,11 +152,7 @@ function InspectCurrent($State) {
     return [pscustomobject]@{id=$proc.ProcessId; ticks=$start; descriptor=$desc}
 }
 function CopySnapshot([string]$Destination) {
-    New-Item -ItemType Directory -Path $Destination -Force | Out-Null
-    foreach ($name in @('data','config.json','auth.key')) {
-        $src = Join-Path $HarnessHome $name
-        if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $Destination $name) -Recurse -Force }
-    }
+    Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination)
 }
 function StopOwned($Owner) {
     if (!$Owner) { return }
@@ -172,9 +162,9 @@ function StopOwned($Owner) {
     Log "Stop verified harness PID $($Owner.id), port $Port (including its child processes)"
     Native 'taskkill.exe' @('/PID',"$($Owner.id)",'/T','/F')
     $until = [DateTime]::UtcNow.AddSeconds(15)
-    while (@(Listeners).Count -gt 0) {
+    while (Test-HarnessPortInUse $Port) {
         if ([DateTime]::UtcNow -gt $until) { throw "Port $Port did not become free" }
-        Start-Sleep -Milliseconds 200
+        Start-Sleep -Milliseconds 100
     }
 }
 function GetUserPath() { return [Environment]::GetEnvironmentVariable('Path','User') }
@@ -219,39 +209,23 @@ function InstallCli($Desc, [string]$Bin = (Join-Path $env:USERPROFILE '.harness/
     Log "CLI installed: $destination (User PATH; open a new terminal to use harness)"
 }
 function StartRelease($Desc) {
-    if (@(Listeners).Count -gt 0) { throw "Port $Port became occupied; refusing to start" }
-    CheckBridge $Desc.working_dir
+    if (Test-HarnessPortInUse $Port) { throw "Port $Port became occupied; refusing to start" }
     $logBase = Join-Path $HarnessHome "logs/$Port-$($Desc.commit.Substring(0,[Math]::Min(12,$Desc.commit.Length)))-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
-    $p = Start-Process -FilePath $Desc.exe -ArgumentList $Desc.arguments -WorkingDirectory $Desc.working_dir -WindowStyle Hidden -RedirectStandardOutput "$logBase.out" -RedirectStandardError "$logBase.err" -PassThru
-    Log "Started PID $($p.Id); logs: $logBase.out / .err"
-    return [pscustomobject]@{id=$p.Id; ticks=$p.StartTime.ToUniversalTime().Ticks; process=$p; stdout="$logBase.out"; stderr="$logBase.err"}
+    $running = Start-HarnessInstance $Desc $logBase
+    Log "Started PID $($running.id); logs: $logBase.out / .err"
+    return $running
 }
-function Smoke($Running, $Desc) {
-    $until = [DateTime]::UtcNow.AddSeconds($SmokeTimeoutSeconds)
-    $ready = $false
-    do {
-        $Running.process.Refresh()
-        if ($Running.process.HasExited) { throw "New process exited ($($Running.process.ExitCode)); see $($Running.stderr)" }
-        try {
-            $r = Invoke-WebRequest -UseBasicParsing -Uri "http://127.0.0.1:$Port/healthz" -TimeoutSec 2
-            if ($r.StatusCode -eq 200) { $ready = $true; break }
-        } catch { }
-        Start-Sleep -Milliseconds 400
-    } while ([DateTime]::UtcNow -lt $until)
-    if (!$ready) { throw "HTTP 200 timeout; see $($Running.stderr)" }
-    Start-Sleep -Seconds 2
-    $Running.process.Refresh()
-    if ($Running.process.HasExited) { throw 'Process exited after readiness' }
-    $owners = @(Listeners | Select-Object -ExpandProperty OwningProcess -Unique)
-    if ($owners.Count -ne 1 -or $owners[0] -ne $Running.id) { throw 'HTTP response is not from the new process' }
+function Smoke($Running) {
+    Assert-HarnessListener $Running $Port
     foreach ($file in @($Running.stdout,$Running.stderr)) {
         if (Test-Path -LiteralPath $file) {
             $bad = Select-String -LiteralPath $file -Pattern '(?i)\bpanic(?:ked)?\b|\bERROR\b|SDK_UNAVAILABLE_OR_NO_REWIND|claude-bridge unavailable/degraded' | Select-Object -First 1
             if ($bad) { throw "Smoke log failure: $($bad.Line) [$file]" }
         }
     }
-    CheckBridge $Desc.working_dir
-    Log "Smoke passed: HTTP 200, correct PID, clean startup logs, bridge SDK require"
+    Invoke-HarnessSmoke $Port $HarnessHome
+    Assert-HarnessListener $Running $Port
+    Log "Smoke passed: correct PID and clean startup logs"
 }
 function Retention {
     foreach ($kind in @('backups','releases')) {
@@ -276,7 +250,7 @@ try {
     if ($DryRun) {
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; release root=$ReleaseRoot"
-        Log "Plan: build/reuse release -> bridge check -> pre-stop backup -> verify/stop port owner -> static backup -> start hidden (--no-open) -> HTTP/log/bridge smoke -> commit state"
+        Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> online SQLite and file backup -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
         Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; delete nothing."
         if ($Rollback) { Log "Rollback target=$($Target.release)" }
         $plannedExe=if ($Rollback) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
@@ -311,16 +285,21 @@ try {
         CheckBridge $Previous.working_dir
     }
     $Backup = Join-Path $HarnessHome "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
-    Log "Pre-stop backup: $Backup/pre-stop (live copy, not a consistent DB snapshot)"
+    Log "Pre-stop backup: $Backup/pre-stop (online SQLite snapshot plus live file copy)"
     CopySnapshot (Join-Path $Backup 'pre-stop')
     JsonWrite (Join-Path $Backup 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
     $Stopped = $true
+    $switchTimer = [Diagnostics.Stopwatch]::StartNew()
     StopOwned $owner
-    CopySnapshot (Join-Path $Backup 'stopped')
-    Log "Quiescent data/config/auth backup complete: $Backup/stopped"
     $NewProcess = StartRelease $Target
-    Smoke $NewProcess $Target
+    $null = Wait-HarnessHealth $NewProcess $Port $SmokeTimeoutSeconds $Target.commit
+    $switchTimer.Stop()
+    if ($owner) {
+        $StopToHealthMs = $switchTimer.ElapsedMilliseconds
+        Log "Stop-to-health: ${StopToHealthMs} ms (smoke follows)"
+    } else { Log "Start-to-health (no previous listener): $($switchTimer.ElapsedMilliseconds) ms" }
+    Smoke $NewProcess
     InstallCli $Target
     JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
@@ -337,7 +316,8 @@ try {
             if ($Previous) {
                 Log "Automatic rollback: $($Previous.release); reason: $reason"
                 $restored = StartRelease $Previous
-                Smoke $restored $Previous
+                $null = Wait-HarnessHealth $restored $Port $SmokeTimeoutSeconds
+                Smoke $restored
                 InstallCli $Previous
                 # Preserve the old previous slot; failed target never becomes a valid rollback target.
                 $oldPrevious = $null

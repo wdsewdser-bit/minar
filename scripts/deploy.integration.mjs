@@ -61,11 +61,12 @@ try {
   const authBefore=readFileSync(path.join(home,'auth.key'));
   await deploy(b);
   const upgradeBackup=JSON.parse(readFileSync(path.join(home,'deploy-history.jsonl'),'utf8').trim().split('\n').at(-1)).backup;
-  for(const phase of ['pre-stop','stopped']) {
-    assert.equal(readFileSync(path.join(upgradeBackup,phase,'data','deployment-test-marker.txt'),'utf8'),'isolated deployment backup proof');
-    assert.deepEqual(readFileSync(path.join(upgradeBackup,phase,'auth.key')),authBefore);
-    assert.ok(existsSync(path.join(upgradeBackup,phase,'config.json')));
-  }
+  const snapshot=path.join(upgradeBackup,'pre-stop');
+  assert.equal(readFileSync(path.join(snapshot,'data','deployment-test-marker.txt'),'utf8'),'isolated deployment backup proof');
+  assert.deepEqual(readFileSync(path.join(snapshot,'auth.key')),authBefore);
+  assert.ok(existsSync(path.join(snapshot,'config.json')));
+  assert.ok(existsSync(path.join(snapshot,'data','database.sqlite')));
+  assert.match(readFileSync(path.join(home,'deploy-history.jsonl'),'utf8').trim().split('\n').at(-1), /"stop_to_health_ms":[0-9]+/);
   await health(b);
   const back = await deploy(a,['-Rollback']);
   assert.match(back,/rollback-ok/);
@@ -88,7 +89,6 @@ try {
   assert.ok(rows.some(r=>r.result==='rollback-ok'));
   assert.ok(rows.some(r=>r.result==='auto-rollback-ok'));
   for(const row of rows.filter(r=>r.result==='deploy-ok'||r.result==='rollback-ok')) {
-    assert.ok(existsSync(path.join(row.backup,'stopped')));
     assert.ok(existsSync(path.join(row.backup,'pre-stop')));
   }
   summary.results=rows.map(r=>({commit:r.commit,result:r.result,backup:r.backup}));
