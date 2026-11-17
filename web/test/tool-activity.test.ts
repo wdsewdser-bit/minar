@@ -68,3 +68,15 @@ test("no-tool pass turn survives message filtering and renders on live and rever
  }
 });
 
+test("automatic tier renders without tools and explicit choice stays quiet",()=>{
+ const event={seq:"2",type:"tier.decision",data:{input_id:"i",message_id:"u",selected:"med",adopted:true,reason:"upgrade",advice:{reason:"实现、调试或分析"}}} as DurableEvent;
+ const events=toolEventsForMessage([event],"u");assert.match(renderToString(()=>ToolActivity({events})),/自动 · med（实现、调试或分析）/);
+ assert.equal(toolEventsForMessage([event],"other").length,0);
+ assert(!renderToString(()=>ToolActivity({events:[{...event,data:{...event.data,reason:"explicit_selection"}}]})).includes("自动 ·"));
+});
+
+test("effort mode renders actual thinking with reason and not a model tier",()=>{
+ const event={type:"tier.decision",data:{selected:"med",selected_effort:"high",adopted:true,reason:"upgrade",advice:{mode:"effort",reason:"深入分析"}}};
+ assert.match(renderToString(()=>ToolActivity({events:[event]})),/自动 · 思考 high（深入分析）/);
+});
+

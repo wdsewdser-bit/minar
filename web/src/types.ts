@@ -204,7 +204,9 @@ export interface SessionDirectoryItem {
   last_event_gseq?: string;
 }
 
+export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
 export interface SessionView {
+  auto_tier_selection?:AutoTierSelection;
   policyId?: string;
   workspaceId?: string;
   workspacePath?: string;

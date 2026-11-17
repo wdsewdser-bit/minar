@@ -13,6 +13,7 @@ export function toolEventsForMessage(events:DurableEvent[], messageId:string):Du
     }
     // Timing has no tool call; input_id also keeps a late completion on its own turn.
     if(e.type==="prefetch.timing")return inputs.get(String(e.data.input_id))===messageId;
+    if(e.type==="tier.decision")return e.data.message_id===messageId || inputs.get(String(e.data.input_id))===messageId;
     const call=e.data.call_id;
     if(typeof call!=="string" || !(e.type==="tool.state"||e.type==="prefetch.progress"||e.type.startsWith("subagent.")))return false;
     if(!owners.has(call))owners.set(call,owner);

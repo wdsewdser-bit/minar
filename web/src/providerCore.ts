@@ -2,6 +2,7 @@ import type { ThinkingLevel, TierBindingTarget } from "./types.ts";
 export interface ProviderStatus {
   provider_id: string; kind: string; base_url: string; api_key_env: string;
   models_supplemental?: string[];
+  thinking_capabilities?:Record<string,{supports_effort?:boolean;effort_levels?:string[];adaptive?:boolean}>;
   models: string[]; available: boolean; reason: string; checked_at_ms: number | null;
   connectivity?: "unchecked" | "reachable" | "unreachable";
   conversation_status?: "unverified" | "ready" | "auth_invalid" | "unavailable";
@@ -28,6 +29,12 @@ export function modelMismatch(selected?: string, actual?: string): boolean {
   if (!selected || !actual) return false;
   const aliases:Record<string,string>={haiku:"claude-haiku-5-5",opus:"claude-opus-5-5",sonnet:"claude-sonnet-5-5",fable:"claude-fable-5-2"};
   return (aliases[selected]??selected)!==actual;
+}
+export function autoThinkingReason(p:ProviderStatus|undefined,model:string):string|null {
+ if(!p?.available)return "供应商不可用";
+ if(p.kind==="agy")return "AGY 当前协议不能独立调强度而保持模型不变";
+ if(p.kind==="claude"||p.kind==="claude-bridge")return p.thinking_capabilities?.[model]?.supports_effort===true?null:"SDK 未确认当前模型支持 effort，请重新检测";
+ return thinkingChoices(p,model).length>1?null:"当前模型不支持可调思考强度";
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string): ThinkingLevel[] {
   if (p?.kind === "agy") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(t => p.models.includes(family(model) + "-" + t));

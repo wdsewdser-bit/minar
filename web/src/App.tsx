@@ -12,7 +12,7 @@ import { toolEventsForMessage } from "./toolTimeline.ts";
 import { followTimeline } from "./followScroll.ts";
 import {buildWarning,webCommit} from "./buildVersion.ts";
 import { explainError, modelMismatch, type ProviderStatus } from "./providerCore.ts";
-import { makeDecisionWarmer } from "./decisionCore.ts";
+import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
 import type { Tier, TierBindingTarget } from "./types.ts";
 import {
   HarnessRpcClient,
@@ -77,6 +77,9 @@ export function App() {
   const [updatingSession,setUpdatingSession]=createSignal(false);
   const ready = () => !!authSession() && state().connection.status === "connected";
   const [composerText, setComposerText] = createSignal("");
+  const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
+  createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
+  const selection=()=>activeSession()?.auto_tier_selection??{tier_auto:false,effort_auto:false,baseline_tier:activeSession()?.baseline_tier??"med",baseline_effort:activeSession()?.thinking??"medium"};
   const [delivery, setDelivery] = createSignal<"queue" | "steer">("queue");
   const [targetCheckpointId, setTargetCheckpointId] = createSignal("");
   const [showSessionsMobile, setShowSessionsMobile] = createSignal(false);
@@ -509,6 +512,8 @@ export function App() {
           expected_seq: s?.lastSeq ?? "0",
           text: composerText(),
           delivery: delivery(),
+
+
         },
         () => setComposerText(""),
       ),
@@ -609,6 +614,7 @@ export function App() {
           workspace_id: "default",
           title: defaultTitle,
           baseline_tier: defaultBaselineTier(),
+          inherit_auto_selection:true,
           policy_id: "default",
         }),
       );
@@ -664,7 +670,7 @@ export function App() {
     setCreating(true);
     setCreateError("");
     try {
-      const created = await client.mutate<{ session_id?: string }>("session.create", built.params);
+      const created = await client.mutate<{ session_id?: string }>("session.create", {...built.params,inherit_auto_selection:true});
       if (created?.session_id) {
         const sid = created.session_id;
         const createdTitle = String(built.params.title ?? "");
@@ -768,7 +774,8 @@ export function App() {
     if(s?.explicit_model){const slash=s.explicit_model.indexOf("/");return {provider_id:s.explicit_model.slice(0,slash),model_id:s.explicit_model.slice(slash+1),default_thinking:s.thinking??"off"};}
     const binding=state().tiers.find(t=>t.tier===s?.baseline_tier)??state().tiers[0];
     if(binding?.fallback && !providerReady(binding.primary.provider_id) && providerReady(binding.fallback.provider_id))return binding.fallback;
-    return binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off"};
+    const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
+    return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
@@ -940,8 +947,8 @@ export function App() {
             activePreset={state().activePreset}
             advertisedMethods={state().connection.advertisedMethods}
             unsupportedMethods={state().connection.unsupportedMethods}
-            loadDecision={() => client.call("decision.get", {})}
-            saveDecision={(config, api_key) => client.call("decision.set", { config, api_key })}
+            loadDecision={async () => {const s=await client.call<DecisionSettings>("decision.get", {});setAutoConfig(s);return s;}}
+            saveDecision={async (config, api_key) => {const s=await client.call<DecisionSettings>("decision.set", { config, api_key });setAutoConfig(s);return s;}}
             onSaveTier={async (scope,binding)=>{await client.mutate("tier.set",buildTierSetParams(scope,binding));dispatch({type:"tiers.updated",tiers:state().tiers.map(t=>t.tier===binding.tier?binding:t)});}}
             onApplyPreset={async (preset, nextFeatures) => {
               dispatch({ type: "features.updated", features: nextFeatures, activePreset: preset });
@@ -1088,13 +1095,15 @@ export function App() {
               <div>
                 <strong>{activeSession() ? (activeSession()?.title || "会话 / Session") : "未选择会话 / No Session"}</strong>
                 <Show when={activeSession()}><div class="row-gap">
-                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value})}>
+                  <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={autoConfig()?.auto_tier&&autoConfig()?.auto_tier_mode==="tier"&&selection().tier_auto?"auto":activeSession()?.baseline_tier} onChange={e=>void (e.currentTarget.value==="auto"?changeSession({auto_tier_selection:{...selection(),tier_auto:true}}):changeSession({baseline_tier:e.currentTarget.value}))}>
+                    <Show when={autoConfig()?.auto_tier&&autoConfig()?.auto_tier_mode==="tier"}><option value="auto">自动（基准 {selection().baseline_tier}）</option></Show>
                     <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
                   </select>
-                  <ModelChoice target={currentTarget()} providers={providers()} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
+                  <ModelChoice target={currentTarget()} providers={providers()} autoThinkingEnabled={!!autoConfig()?.auto_tier&&(autoConfig()?.auto_tier_mode??"effort")==="effort"} autoThinking={selection().effort_auto} thinkingBaseline={selection().baseline_effort} onAutoThinking={()=>void changeSession({auto_tier_selection:{...selection(),effort_auto:true}})} onRecheck={async id=>{await safeRpc(()=>client.call("provider.check",{provider_id:id}));await refreshProviders();}} disabled={updatingSession() || !!activeSession()?.activeRunId} onConfigure={()=>setView("providers")} onChange={t=>void changeSession({explicit_model:t.provider_id+"/"+t.model_id,thinking:t.default_thinking},t)}/>
                   <label>权限模式 / Permissions <select aria-label="权限模式 / Permissions" disabled={updatingSession()} value={activeSession()?.policyId??"default"} onChange={e=>void changeSession({policy_id:e.currentTarget.value})}>
                     <option value="default">每次询问 / Ask every time</option><option value="auto_edits">自动允许编辑 / Allow edits</option><option value="auto_approve">全部允许 / Allow all</option>
                   </select></label>
+                  <Show when={autoConfig()?.auto_tier&&(selection().effort_auto||selection().tier_auto)}><label>自动回退基准<select aria-label="自动回退基准" value={autoConfig()?.auto_tier_mode==="tier"?selection().baseline_tier:selection().baseline_effort} onChange={e=>{const s=selection();void changeSession({auto_tier_selection:{...s,...(autoConfig()?.auto_tier_mode==="tier"?{baseline_tier:e.currentTarget.value}:{baseline_effort:e.currentTarget.value})}});}}><For each={autoConfig()?.auto_tier_mode==="tier"?["low","med","high"]:["off","low","medium","high","xhigh"]}>{v=><option value={v}>{v}</option>}</For></select></label></Show>
                   <span class="muted small">{activeSession()?.baseline_tier} · {currentTarget().provider_id} · {currentTarget().model_id} · 思考 {currentTarget().default_thinking} · 工作区 {activeSession()?.workspacePath ?? activeSession()?.workspaceId ?? "default"}</span>
                 </div></Show>
               </div>
@@ -1216,6 +1225,7 @@ export function App() {
                 onInput={(e) => setComposerText(e.currentTarget.value)}
                 onFocus={() => warmDecision()}
               />
+
               <button
                 type="submit"
                 class="btn-primary"
