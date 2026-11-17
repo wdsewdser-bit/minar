@@ -102,7 +102,7 @@ impl Interactive {
         #[cfg(windows)]
         {
             use std::os::windows::process::CommandExt;
-            command.creation_flags(0x10);
+            command.creation_flags(0x08000000); // CREATE_NO_WINDOW; never launch a desktop terminal.
         }
         let process = Process(
             command
@@ -143,26 +143,6 @@ impl Interactive {
             );
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
-    }
-    #[cfg(windows)]
-    fn ctrl_c(&self) {
-        // A helper attaches ONLY to this child's fresh console, never the test/production console.
-        let source = r#"using System;using System.Runtime.InteropServices;public class ConsoleSignal {
-            [DllImport("kernel32.dll")] public static extern bool FreeConsole();
-            [DllImport("kernel32.dll")] public static extern bool AttachConsole(uint pid);
-            [DllImport("kernel32.dll")] public static extern bool SetConsoleCtrlHandler(IntPtr handler,bool add);
-            [DllImport("kernel32.dll")] public static extern bool GenerateConsoleCtrlEvent(uint evt,uint group);
-        }"#;
-        let script=format!("Add-Type -TypeDefinition '{source}';[ConsoleSignal]::FreeConsole()|Out-Null;if(-not [ConsoleSignal]::AttachConsole({})){{exit 11}};[ConsoleSignal]::SetConsoleCtrlHandler([IntPtr]::Zero,$true)|Out-Null;if(-not [ConsoleSignal]::GenerateConsoleCtrlEvent(0,0)){{exit 12}};Start-Sleep -Milliseconds 150;[ConsoleSignal]::FreeConsole()|Out-Null",self.process.0.id());
-        let output = Command::new("powershell.exe")
-            .args(["-NoProfile", "-NonInteractive", "-Command", &script])
-            .output()
-            .unwrap();
-        assert!(
-            output.status.success(),
-            "signal helper: {}",
-            String::from_utf8_lossy(&output.stderr)
-        );
     }
     async fn finish(&mut self, expected: i32) {
         let deadline = Instant::now() + Duration::from_secs(15);
@@ -291,29 +271,7 @@ async fn bidirectional_web_cli_synchronization() {
     attached.wait_text("[run succeeded:", true).await;
     attached.write("/exit\n");
     attached.finish(0).await;
-    #[cfg(windows)]
-    {
-        web.baseline(&[&sid], true).await;
-        web.send(&sid, "SLOW_TEST CTRL_C").await;
-        loop {
-            let v = web.until("stream.snapshot", None).await;
-            if v["params"]["text"]
-                .as_str()
-                .is_some_and(|s| s.contains("slow prefix"))
-            {
-                break;
-            }
-        }
-        let mut terminal = Interactive::start(&f, &["chat", "--session", &sid], "ctrl-c");
-        terminal.wait_text("[running:", true).await;
-        terminal.ctrl_c();
-        terminal.wait_text("Stopping turn", true).await;
-        let finished = web.until("event", Some("run.finished")).await;
-        assert_eq!(finished["params"]["data"]["status"], "cancelled");
-        terminal.ctrl_c();
-        terminal.finish(130).await;
-        println!("sync 2: real Ctrl+C stops web-originated run; second Ctrl+C exits 130: OK");
-    }
+    // Ctrl+C is tested through the TUI controller/TestBackend, never a visible console.
     println!("sync 2: web -> CLI idle follow and midstream attach/history/partial text: OK");
 
     // Attach during pending approval: replay must show only the unresolved request.
