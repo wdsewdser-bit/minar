@@ -1,0 +1,390 @@
+//! Full-screen frontend over the existing CLI auth/bootstrap/RPC library. No runtime or store.
+pub mod model;
+pub mod render;
+use super::*;
+use crossterm::{
+    event::{
+        DisableBracketedPaste, EnableBracketedPaste, Event, EventStream, KeyCode, KeyEvent,
+        KeyEventKind, KeyModifiers,
+    },
+    execute,
+    terminal::{disable_raw_mode, enable_raw_mode, EnterAlternateScreen, LeaveAlternateScreen},
+};
+use futures_util::StreamExt;
+use model::{Choice, State};
+use ratatui::{backend::CrosstermBackend, Terminal};
+use std::time::Duration;
+/// Transport/controller shared by the real terminal and TestBackend integration tests.
+pub struct Driver {
+    rpc: Rpc,
+    pub state: State,
+    subscribed: Vec<String>,
+    dirty: bool,
+    cwd: PathBuf,
+    interrupted: bool,
+    pending_stop: Option<String>,
+}
+impl Driver {
+    pub async fn connect(url: &str, token: &str, cwd: PathBuf) -> std::result::Result<Self, Error> {
+        Self::new(Rpc::connect(url, token).await?, None, Some(cwd)).await
+    }
+    async fn new(rpc: Rpc, selected: Option<String>, cwd: Option<PathBuf>) -> Result<Self> {
+        let mut driver = Self {
+            rpc,
+            state: State {
+                selected,
+                connected: true,
+                ..Default::default()
+            },
+            subscribed: vec![],
+            dirty: false,
+            cwd: cwd.unwrap_or(std::env::current_dir()?),
+            interrupted: false,
+            pending_stop: None,
+        };
+        driver.refresh().await?;
+        Ok(driver)
+    }
+    pub async fn refresh(&mut self) -> Result<()> {
+        let list = self.rpc.call("session.list", json!({"limit":500})).await?;
+        self.state.directory(&list);
+        // Keep an explicitly selected archived session if it still exists in the authoritative list.
+        let mut ids = self.state.order.clone();
+        ids.sort();
+        if ids != self.subscribed || !self.state.synced {
+            self.rpc
+                .call(
+                    "event.subscribe",
+                    json!({"session_ids":ids,"include_global":true,"mode":"baseline"}),
+                )
+                .await?;
+            self.subscribed = ids;
+            self.state.synced = false;
+        }
+        self.dirty = false;
+        Ok(())
+    }
+    pub async fn tick(&mut self) -> Result<()> {
+        if self.dirty && self.state.synced {
+            self.refresh().await?;
+        }
+        Ok(())
+    }
+    pub async fn new_session(&mut self) -> Result<String> {
+        let path = std::fs::canonicalize(&self.cwd)?;
+        let result = self
+            .rpc
+            .mutate(
+                "session.create",
+                json!({"workspace_path":path,"title":"TUI"}),
+            )
+            .await?;
+        let id = string(&result, "session_id");
+        self.state.selected = Some(id.clone());
+        self.state.scroll = 0;
+        self.refresh().await?;
+        Ok(id)
+    }
+    pub async fn send(&mut self, text: &str) -> Result<()> {
+        if text.trim().is_empty() {
+            return Ok(());
+        }
+        if self.state.selected.is_none() {
+            self.new_session().await?;
+        }
+        let id = self.state.selected.clone().unwrap();
+        let summary = self
+            .rpc
+            .call("session.get", json!({"session_id":id}))
+            .await?;
+        let result=self.rpc.mutate("turn.send",json!({"session_id":id,"expected_seq":summary["view_revision"],"delivery":"queue","content":[{"type":"text","text":text}]})).await?;
+        self.pending_stop = Some(string(&result, "input_id"));
+        self.interrupted = false;
+        self.state.scroll = 0;
+        self.state.notice = "Sent / queued (Ctrl+C interrupts selected turn)".into();
+        Ok(())
+    }
+    pub async fn change(&mut self, field: &str, value: &str) -> Result<()> {
+        let id = self
+            .state
+            .selected
+            .clone()
+            .ok_or_else(|| Error::client("Create/select a session first"))?;
+        let summary = self
+            .rpc
+            .call("session.get", json!({"session_id":id}))
+            .await?;
+        let mut patch = json!({});
+        patch[field] = json!(value);
+        self.rpc
+            .mutate(
+                "session.update",
+                json!({"session_id":id,"expected_seq":summary["view_revision"],"patch":patch}),
+            )
+            .await?;
+        self.state.notice = format!("{field}: {value} (applied by server)");
+        self.dirty = true;
+        Ok(())
+    }
+    pub async fn approve(&mut self, choice: &str) -> Result<()> {
+        let approval = self
+            .state
+            .current()
+            .and_then(|s| s.approvals.values().next())
+            .cloned()
+            .ok_or_else(|| Error::client("No pending approval"))?;
+        super::reply(&mut self.rpc, &approval, choice).await?;
+        // Only the authoritative permission.resolved event removes the card on every client.
+        self.state.notice = "Approval submitted".into();
+        Ok(())
+    }
+    async fn interrupt(&mut self) -> Result<bool> {
+        if self.interrupted {
+            return Ok(true);
+        }
+        self.interrupted = true;
+        if let Some(run) = self.state.current().and_then(|s| s.run.clone()) {
+            self.pending_stop = None; // Interrupt the current run, not later queued prompts.
+            let id = self.state.selected.clone().unwrap();
+            self.rpc
+                .mutate("turn.interrupt", json!({"session_id":id,"run_id":run}))
+                .await?;
+            self.state.notice = "Stopping; Ctrl+C again exits".into();
+        } else {
+            self.state.notice = "Ctrl+C again exits; queued input will stop when it starts".into();
+        }
+        Ok(false)
+    }
+    async fn hydrate(&mut self, event: &mut Value) -> Result<()> {
+        if event["data"]["content_deferred"] == true {
+            let sid = string(event, "stream_id");
+            let text = full_message(&mut self.rpc, &sid, &event["data"]).await?;
+            event["data"]["text"] = json!(text);
+        }
+        Ok(())
+    }
+    pub async fn receive(&mut self) -> Result<()> {
+        let notification = self.rpc.events.recv().await.ok_or_else(|| {
+            Error::client("Connection lost; exit/reopen to recover authoritative history")
+        })?;
+        self.apply(notification).await
+    }
+    async fn apply(&mut self, notification: Value) -> Result<()> {
+        let params = &notification["params"];
+        match notification["method"].as_str().unwrap_or("") {
+            "subscription.snapshot" => {
+                for mut event in params["timeline"].as_array().cloned().unwrap_or_default() {
+                    self.hydrate(&mut event).await?;
+                    self.state.event(&event);
+                }
+                for block in params["live_blocks"].as_array().into_iter().flatten() {
+                    self.state.live(block);
+                }
+            }
+            "subscription.synced" => {
+                self.state.synced = true;
+            }
+            "event" => {
+                let mut event = params.clone();
+                self.hydrate(&mut event).await?;
+                self.state.event(&event);
+                self.dirty = true;
+                if event["type"] == "run.started"
+                    && self.pending_stop.as_ref().is_some_and(|wanted| {
+                        event["data"]["input_ids"]
+                            .as_array()
+                            .is_some_and(|ids| ids.iter().any(|id| id == wanted))
+                    })
+                {
+                    self.pending_stop = None;
+                    if self.interrupted {
+                        self.rpc.mutate("turn.interrupt",json!({"session_id":event["stream_id"],"run_id":event["data"]["run_id"]})).await?;
+                    }
+                }
+            }
+            "stream.snapshot" => self.state.live(params),
+            "server.warning" => self.state.notice = "Server warning; inspect daemon logs".into(),
+            _ => {}
+        }
+        Ok(())
+    }
+    async fn chooser(&mut self, key: KeyCode) -> Result<()> {
+        let (field, title, items) = match key {
+            KeyCode::F(3) => {
+                let list = self.rpc.call("model.list", json!({})).await?;
+                (
+                    "explicit_model",
+                    "Model",
+                    list["items"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .map(|m| {
+                            let id =
+                                format!("{}/{}", string(m, "provider_id"), string(m, "model_id"));
+                            (id.clone(), id)
+                        })
+                        .collect(),
+                )
+            }
+            KeyCode::F(4) => (
+                "thinking",
+                "Thinking",
+                ["off", "low", "medium", "high", "xhigh"]
+                    .iter()
+                    .map(|s| (s.to_string(), s.to_string()))
+                    .collect(),
+            ),
+            _ => (
+                "baseline_tier",
+                "Tier",
+                ["low", "med", "high", "xhigh"]
+                    .iter()
+                    .map(|s| (s.to_string(), s.to_string()))
+                    .collect(),
+            ),
+        };
+        self.state.chooser = Some(Choice {
+            title: title.into(),
+            field: field.into(),
+            items,
+            selected: 0,
+        });
+        Ok(())
+    }
+    pub async fn handle_key(&mut self, key: KeyEvent) -> Result<bool> {
+        if key.kind == KeyEventKind::Release {
+            return Ok(false);
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('c') {
+            if key.kind == KeyEventKind::Repeat {
+                return Ok(false);
+            }
+            return self.interrupt().await;
+        }
+        if key.modifiers.contains(KeyModifiers::CONTROL) && key.code == KeyCode::Char('q') {
+            return Ok(true);
+        }
+        if self.state.chooser.is_some() {
+            let choice = self.state.chooser.as_mut().unwrap();
+            match key.code {
+                KeyCode::Esc => self.state.chooser = None,
+                KeyCode::Up => choice.selected = choice.selected.saturating_sub(1),
+                KeyCode::Down => {
+                    choice.selected =
+                        (choice.selected + 1).min(choice.items.len().saturating_sub(1))
+                }
+                KeyCode::Enter => {
+                    let choice = self.state.chooser.take().unwrap();
+                    if let Some((_, value)) = choice.items.get(choice.selected) {
+                        self.change(&choice.field, value).await?;
+                    }
+                }
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if self
+            .state
+            .current()
+            .is_some_and(|s| !s.approvals.is_empty())
+        {
+            if let KeyCode::Char(c) = key.code {
+                if let Some(choice) = decision(&c.to_string()) {
+                    self.approve(choice).await?;
+                }
+            }
+            return Ok(false);
+        }
+        match key.code {
+            KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                self.new_session().await?;
+            }
+            KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(-1),
+            KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(1),
+            KeyCode::F(2) => self.state.show_thinking = !self.state.show_thinking,
+            KeyCode::F(3) | KeyCode::F(4) | KeyCode::F(5) => self.chooser(key.code).await?,
+            KeyCode::PageUp => self.state.scroll = self.state.scroll.saturating_add(5),
+            KeyCode::PageDown => self.state.scroll = self.state.scroll.saturating_sub(5),
+            KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {
+                self.state.input.push('\n')
+            }
+            KeyCode::Enter => {
+                let text = self.state.input.clone();
+                self.send(&text).await?;
+                self.state.input.clear();
+            }
+            KeyCode::Backspace => {
+                self.state.input.pop();
+            }
+            KeyCode::Char(c)
+                if !key
+                    .modifiers
+                    .intersects(KeyModifiers::CONTROL | KeyModifiers::ALT) =>
+            {
+                self.state.input.push(c)
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+}
+struct Screen;
+impl Drop for Screen {
+    fn drop(&mut self) {
+        let _ = disable_raw_mode();
+        let _ = execute!(
+            std::io::stdout(),
+            LeaveAlternateScreen,
+            DisableBracketedPaste,
+            crossterm::cursor::Show
+        );
+    }
+}
+pub(super) async fn terminal(
+    rpc: Rpc,
+    selected: Option<String>,
+    new: bool,
+    cwd: Option<PathBuf>,
+) -> Result<i32> {
+    use std::io::IsTerminal;
+    if !std::io::stdin().is_terminal() || !std::io::stdout().is_terminal() {
+        return Err(Error::usage(
+            "TUI requires an interactive terminal; use harness chat/run for pipes",
+        ));
+    }
+    let mut driver = Driver::new(rpc, selected, cwd).await?;
+    if new || driver.state.selected.is_none() {
+        driver.new_session().await?;
+    }
+    enable_raw_mode()?;
+    let _screen = Screen;
+    execute!(
+        std::io::stdout(),
+        EnterAlternateScreen,
+        EnableBracketedPaste,
+        crossterm::cursor::Hide
+    )?;
+    let mut terminal = Terminal::new(CrosstermBackend::new(std::io::stdout()))?;
+    let mut events = EventStream::new();
+    let mut tick = tokio::time::interval(Duration::from_millis(250));
+    loop {
+        terminal.draw(|frame| render::draw(frame, &driver.state))?;
+        tokio::select! {
+            biased;
+            _=tokio::signal::ctrl_c()=>{if driver.interrupt().await?{return Ok(130);}},
+            incoming=driver.rpc.events.recv(),if driver.state.connected=>{
+                match incoming{Some(value)=>if let Err(error)=driver.apply(value).await{driver.state.notice=error.to_string();},None=>{driver.state.connected=false;driver.state.notice="Connection lost; Ctrl+Q exits; reopen to restore".into();}}
+            }
+            event=events.next()=>match event{
+                Some(Ok(Event::Key(key)))=>match driver.handle_key(key).await{Ok(true)=>return Ok(if driver.interrupted{130}else{0}),Ok(false)=>{},Err(error)=>driver.state.notice=error.to_string()},
+                Some(Ok(Event::Resize(_,_)))=>{},
+                Some(Ok(Event::Paste(text)))=>driver.state.input.push_str(&text),
+                Some(Err(error))=>return Err(error.into()),None=>return Ok(0),_=>{}
+            },
+            _=tick.tick(),if driver.state.connected=>{if let Err(error)=driver.tick().await{driver.state.notice=error.to_string();}}
+        }
+    }
+}
+#[cfg(test)]
+mod tests;
