@@ -34,8 +34,9 @@ use harness_runtime::{
         HotFile, PrefetchDecision, PrefetchEvents, PrefetchInput, PrefetchModel, PrefetchPrompt,
         SliceCoordinate, SmartSlicePrefetcher,
     },
-    TierRouter, TierRouterConfig, ContextAssemblyConfig, reconstruct_session_context_from_events,
-    ActorRevertRequest, ActorCompactRequest, RevertTarget, ContextRevertMode, RuntimeError,
+    reconstruct_session_context_from_events, ActorCompactRequest, ActorRevertRequest,
+    ContextAssemblyConfig, ContextRevertMode, RevertTarget, RuntimeError, TierRouter,
+    TierRouterConfig,
 };
 use harness_store::{IdempotentCommand, Store};
 use harness_tools::{
@@ -46,8 +47,8 @@ use harness_types::{
     events::{Block, PreflightCompileStatus, RunStatus},
     features::FeaturePreset,
     ids::{
-        CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId,
-        StepId, WorkspaceId,
+        CallId, CommandId, DeviceId, InputId, ProviderId, QuotaBucketId, RunId, SessionId, StepId,
+        WorkspaceId,
     },
     tiers::{ModelPoolItem, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget},
     BackendEvent, HarnessFeatures, HarnessFeaturesPatch, Message, ModelEvent, PersistentEvent,
@@ -63,74 +64,73 @@ use crate::{
     Error, Result,
 };
 
-
 mod backend_streams;
 mod checkpoints;
-use checkpoints::load_backend_resume;
-use checkpoints::pending_backend_context;
 use checkpoints::acknowledge_backend_context;
 use checkpoints::checkpoint_native_ref;
+use checkpoints::load_backend_resume;
+use checkpoints::pending_backend_context;
 mod provider_backend;
 use provider_backend::message_text;
-mod provider_registry;
 mod prefetch_model;
+mod provider_registry;
 #[cfg(test)]
-use prefetch_model::resolved_prefetch_path;
+use prefetch_model::build_prefetch_agent_brief;
 #[cfg(test)]
 use prefetch_model::prefetch_skip_reason;
 #[cfg(test)]
 use prefetch_model::prefetch_stack_seeds;
 #[cfg(test)]
-use prefetch_model::build_prefetch_agent_brief;
+use prefetch_model::resolved_prefetch_path;
 use prefetch_model::NoopPrefetchEvents;
 mod prefetch_context;
-use prefetch_context::normalize_candidate_path;
-#[cfg(test)]
-pub(crate) use prefetch_context::collect_prefetch_candidates;
 use prefetch_context::collect_prefetch_bounded;
 #[cfg(test)]
+pub(crate) use prefetch_context::collect_prefetch_candidates;
+#[cfg(test)]
 use prefetch_context::collect_prefetch_context;
+use prefetch_context::normalize_candidate_path;
 #[cfg(test)]
 use prefetch_context::prefetch_output_excerpt;
+use prefetch_context::query_session_logs;
 #[cfg(test)]
 use prefetch_context::write_prefetch_outcome;
 use prefetch_context::write_prefetch_outcome_with_meta;
-use prefetch_context::query_session_logs;
 mod permissions;
 mod tool_dispatch;
-use tool_dispatch::is_supported_gateway_tool;
-use tool_dispatch::is_mutating_tool;
-use tool_dispatch::is_file_write_tool;
 use tool_dispatch::canonical_permission_action;
-use tool_dispatch::tool_permission_preview;
 use tool_dispatch::gateway_slump_signal;
+use tool_dispatch::is_file_write_tool;
+use tool_dispatch::is_mutating_tool;
+use tool_dispatch::is_supported_gateway_tool;
+use tool_dispatch::tool_permission_preview;
 mod run_code_host;
 use run_code_host::format_run_code_failure_json;
 mod session_actor;
 mod sessions;
-use sessions::is_placeholder_session_title;
 use sessions::derive_session_title;
+use sessions::is_placeholder_session_title;
 mod session_settings;
-use session_settings::parse_tier;
-use session_settings::tier_to_str;
-use session_settings::parse_thinking;
-use session_settings::thinking_to_str;
 use session_settings::parse_session_selector;
+use session_settings::parse_thinking;
+use session_settings::parse_tier;
+use session_settings::thinking_to_str;
+use session_settings::tier_to_str;
 mod metering;
 mod turns;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
+use persistence::append_internal_event;
+pub(crate) use persistence::append_observed_event;
+use persistence::commit_persistent_event;
+use persistence::insert_dedupe_in_tx;
+use persistence::lookup_dedupe;
+use persistence::parse_idempotent_command;
+use persistence::persist_terminal;
+use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
 use persistence::runtime_rpc_error;
-use persistence::lookup_dedupe;
-pub(crate) use persistence::append_observed_event;
-use persistence::append_internal_event;
-use persistence::persist_terminal;
-use persistence::commit_persistent_event;
-use persistence::parse_idempotent_command;
-use persistence::query_dedupe_in_tx;
-use persistence::insert_dedupe_in_tx;
 /// 供应商公开元数据（不含密钥）/ Public provider metadata (no secrets).
 #[derive(Clone)]
 pub struct ProviderEntry {
@@ -206,12 +206,15 @@ pub struct ProviderRegistry {
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
-    prefetch_controls: Arc<Mutex<HashMap<String,(String,CancellationToken)>>> ,
+    prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
 }
 
 /// 各会话能力按实际选中的供应商取值，不从 HashMap 任取。
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
-struct SessionBackend { registry: Arc<ProviderRegistry>, provider: Mutex<String> }
+struct SessionBackend {
+    registry: Arc<ProviderRegistry>,
+    provider: Mutex<String>,
+}
 /// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
 #[derive(Default, Clone, Debug, serde::Serialize)]
 struct PrefetchStageTimings {
@@ -241,7 +244,9 @@ struct PrefetchStageTimings {
     input_id: String,
     main_model: String,
     #[serde(skip)]
-    turn_decision: Option<harness_providers::decision::DecisionResult<harness_providers::decision::TurnDecision>>,
+    turn_decision: Option<
+        harness_providers::decision::DecisionResult<harness_providers::decision::TurnDecision>,
+    >,
     #[serde(skip)]
     prefetch_stages: harness_types::events::PrefetchStages,
     #[serde(skip)]
@@ -250,8 +255,8 @@ struct PrefetchStageTimings {
     auto_mode: Option<harness_types::auto_tier::AutoTierMode>,
 }
 
-mod prefetch_next;
 mod auto_selection;
+mod prefetch_next;
 
 struct ProviderPrefetchModel {
     registry: Arc<ProviderRegistry>,
@@ -360,15 +365,15 @@ pub struct RuntimeService {
     workspaces_base_dir: PathBuf,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     update_gate: tokio::sync::Mutex<()>,
-    pending_submissions: Arc<Mutex<HashMap<String,usize>>>,
+    pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
 }
 
-mod recovery;
 mod config_tiers;
-mod data_controls;
 mod context_usage;
+mod data_controls;
 #[cfg(test)]
 mod data_controls_tests;
+mod recovery;
 
 impl RuntimeService {
     pub fn new(
@@ -427,7 +432,6 @@ impl RuntimeService {
         }
         (agy_sessions, claude_sessions)
     }
-
 }
 
 #[cfg(test)]
@@ -446,51 +450,51 @@ mod review_feature_signal_tests {
     }
 }
 #[cfg(test)]
+#[path = "runtime_bridge/attachment_tests.rs"]
+mod attachment_tests;
+#[path = "runtime_bridge/browser.rs"]
+mod browser;
+#[cfg(test)]
+#[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
+mod cache_keepalive_off_tests;
+#[cfg(test)]
+#[path = "runtime_bridge/cache_keepalive_tests.rs"]
+mod cache_keepalive_tests;
+#[cfg(test)]
 mod chatgpt_tests;
 #[cfg(test)]
-mod w11_review_tests;
-#[path="runtime_bridge/browser.rs"]
-mod browser;
-#[path="runtime_bridge/subagent.rs"]
+#[path = "decision_settings_tests.rs"]
+mod decision_settings_tests;
+#[cfg(test)]
+mod metering_tests;
+#[cfg(test)]
+mod model_pool_tests;
+#[cfg(test)]
+mod native_tool_tests;
+#[cfg(test)]
+mod policy_tests;
+#[cfg(test)]
+mod prefetch_next_tests;
+#[cfg(test)]
+mod prefetch_tests;
+#[cfg(test)]
+mod recovery_tests;
+#[cfg(test)]
+mod revert_target_tests;
+#[cfg(test)]
+mod session_list_tests;
+#[path = "runtime_bridge/subagent.rs"]
 mod subagent;
 #[cfg(test)]
 mod subagent_tests;
 #[cfg(test)]
-mod metering_tests;
+mod thinking_tests;
 #[cfg(test)]
-#[path="runtime_bridge/cache_keepalive_tests.rs"]
-mod cache_keepalive_tests;
+#[path = "runtime_bridge/tool_image_tests.rs"]
+mod tool_image_tests;
 #[cfg(test)]
-#[path="runtime_bridge/cache_keepalive_off_tests.rs"]
-mod cache_keepalive_off_tests;
-#[cfg(test)]
-#[path="decision_settings_tests.rs"]
-mod decision_settings_tests;
+mod w11_review_tests;
 #[cfg(test)]
 mod w16d_tests;
 #[cfg(test)]
-mod recovery_tests;
-#[cfg(test)]
-mod thinking_tests;
-#[cfg(test)]
-mod revert_target_tests;
-#[cfg(test)]
-mod policy_tests;
-#[cfg(test)]
 mod workbuddy_migration_tests;
-#[cfg(test)]
-mod model_pool_tests;
-#[cfg(test)]
-mod prefetch_tests;
-#[cfg(test)]
-mod prefetch_next_tests;
-#[cfg(test)]
-mod native_tool_tests;
-#[cfg(test)]
-mod session_list_tests;
-#[cfg(test)]
-#[path = "runtime_bridge/attachment_tests.rs"]
-mod attachment_tests;
-#[cfg(test)]
-#[path="runtime_bridge/tool_image_tests.rs"]
-mod tool_image_tests;
