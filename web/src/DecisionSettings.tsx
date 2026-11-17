@@ -28,7 +28,10 @@ export function DecisionSettings(props: { load: () => Promise<Settings>; save: (
         <label>或设置多个新 key（每行一个，仅加密保存；保存后不回显）<textarea aria-label="决策 API 新密钥" style="-webkit-text-security: disc" autocomplete="off" value={key()} onInput={e => setKey(e.currentTarget.value)} /></label>
         <For each={s().keys ?? []}>{k => <p>Key {k.index} · …{k.suffix} · {k.status}<Show when={k.cooldown_until_ms > Date.now()}> · 至 {new Date(k.cooldown_until_ms).toLocaleString()}</Show></p>}</For>
         <p class="muted">按顺序读取 User 环境变量 GEMINI_API_KEY、GEMINI_API_KEY_2、GEMINI_API_KEY_3…，遇到第一个缺失序号停止。每日限额在太平洋时间零点恢复。</p>
+        <label><input type="checkbox" aria-label="省钱预取第二阶段" checked={s().prefetch_next ?? false} onChange={e => patch({prefetch_next:e.currentTarget.checked})}/>省钱预取第二阶段（本地优先、进度与跳过；默认关闭）</label>
+        <Show when={s().prefetch_next}><label><input type="checkbox" aria-label="预取净成本门槛" checked={s().prefetch_cost_gate ?? true} onChange={e => patch({prefetch_cost_gate:e.currentTarget.checked})}/>净成本门槛（同价不派子代理；仅故障验收时关闭）</label></Show>
         <label>预取阈值<input aria-label="预取阈值" type="number" min="0" max="1" step="0.05" value={s().prefetch_threshold} onInput={e => patch({ prefetch_threshold: Number(e.currentTarget.value) })} /></label>
+        <Show when={s().prefetch_next}><details><summary>净收益估算单价（USD / 百万 token）</summary><p>这些是可覆盖的费用假设，不是账单。配置键 prefetch_prices 使用精确 provider/model；未知价格不派子代理。调查预算：6500 缓存写入 + 1000 输出；另扣 1000 token 注入费用。可在 config.json 或 decision.set 中覆盖单价。</p><pre>{JSON.stringify(s().prefetch_prices ?? {}, null, 2)}</pre></details></Show>
         <label>文件相关性阈值<input aria-label="文件相关性阈值" type="number" min="0" max="1" step="0.05" value={s().relevance_threshold} onInput={e => patch({ relevance_threshold: Number(e.currentTarget.value) })} /></label>
         <label>预取模式<select aria-label="预取模式" value={s().prefetch_mode ?? "agent"} onChange={e => {
           const mode = e.currentTarget.value as Settings["prefetch_mode"];

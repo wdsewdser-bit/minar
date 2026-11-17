@@ -1180,7 +1180,7 @@ export function App() {
                         </button>
                       </Show>
                     </article>
-                    <Show when={msg.role==="user"}><ToolActivity events={toolEventsForMessage(activeSession()?.events??[],msg.message_id)}/></Show>
+                    <Show when={msg.role==="user"}><ToolActivity events={toolEventsForMessage(activeSession()?.events??[],msg.message_id)} onSkipPrefetch={call_id=>client.mutate("prefetch.skip",{session_id:msg.session_id,call_id})}/></Show>
                   </>)}
                 </For>
 

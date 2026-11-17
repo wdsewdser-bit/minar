@@ -138,6 +138,11 @@ pub(super) fn materialize(
     (slices, diagnostics)
 }
 
+pub(super) fn format_local_note(windows:&[PrefetchedSlice])->String {
+    let note=format_note("无子代理；仅本地精确定位，不包含模型推断。",false,windows,false);
+    note.replace("只读子代理已完成本轮调查","本地精确定位已完成").replace("## 子代理推断 / 子代理判断（模型输出，非事实；与原文矛盾时以原文为准）","## 来源说明（本轮作答前提前定位，非上一轮信息）")
+}
+
 pub(super) fn format_note(
     conclusion: &str,
     timed_out: bool,
@@ -157,10 +162,10 @@ pub(super) fn format_note(
     let mut note = format!(
         "Harness 预取调查通告（{status}，主会话保持原模型不变）
 
-## 子代理判断（模型输出；源码以运行时原文窗口为准）
+## 子代理推断 / 子代理判断（模型输出，非事实；与原文矛盾时以原文为准）
 {findings}
 
-## Harness 源码原文窗口
+## Harness 源码原文窗口（运行时核实的磁盘原文；本轮之前提前查好，非上一轮）
 "
     );
     for w in windows {
@@ -203,6 +208,14 @@ mod tests {
                 .collect::<String>(),
         )
         .unwrap();
+    }
+    #[test]
+    fn wrong_child_inference_remains_visibly_separate_from_disk() {
+        let dir=tempfile::tempdir().unwrap();std::fs::write(dir.path().join("worker.py"),"def dispatch():\n    raise RuntimeError('boom')\n").unwrap();
+        let (w,_)=materialize(dir.path().into(),vec![coord("worker.py",2,2)]);
+        let note=format_note("worker.py:2 判断：捕获并吞掉异常，没有崩溃",false,&w,false);
+        assert!(note.contains("子代理推断"));assert!(note.contains("非事实"));assert!(note.contains("2:     raise RuntimeError"));assert!(note.contains("运行时核实的磁盘原文"));assert!(note.contains("与原文矛盾时以原文为准"));
+        let local=format_local_note(&w);assert!(local.contains("无子代理"));assert!(!local.contains("## 子代理推断"));assert!(local.contains("非上一轮"));
     }
     #[test]
     fn windows_are_verbatim_numbered_padded_and_merged() {

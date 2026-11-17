@@ -10,6 +10,7 @@ pub mod fake;
 pub mod policy;
 pub mod prefetch;
 pub mod prefetch_locate;
+pub mod prefetch_precise;
 pub mod rewind;
 pub mod slump_guard;
 pub mod tier_router;

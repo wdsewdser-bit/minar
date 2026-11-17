@@ -8,3 +8,4 @@ test("prefetch before run.started belongs below second user message on live and 
  assert.deepEqual(toolEventsForMessage(events,"u2").map(e=>e.data.call_id),["pf","pf"]);
  assert.deepEqual(toolEventsForMessage([...events].reverse(),"u2"),events.slice(3,5));
 });
+test("local prefetch progress stays under its owning message on reverse replay",()=>{const e=(seq:number,type:string,data:Record<string,unknown>)=>({seq:String(seq),type,data} as DurableEvent);const es=[e(1,"input.enqueued",{message_id:"a"}),e(2,"prefetch.progress",{call_id:"p",phase:"local"}),e(3,"input.enqueued",{message_id:"b"}),e(4,"prefetch.progress",{call_id:"p",state:"completed"})];assert.deepEqual(toolEventsForMessage(es.reverse(),"a").map(e=>e.seq),["2","4"]);});

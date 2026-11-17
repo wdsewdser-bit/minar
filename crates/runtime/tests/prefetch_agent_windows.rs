@@ -135,3 +135,15 @@ async fn invalid_agent_citations_emit_rejection_event_without_fake_note() {
         _ => panic!("wrong event"),
     }
 }
+
+struct LocalModel;
+impl PrefetchModel for LocalModel {
+ fn decide(&self,_:PrefetchPrompt)->PrefetchFuture<Result<PrefetchDecision,String>> {Box::pin(async{Ok(PrefetchDecision::LocalNote{slices:vec![coord("scheduler.rs",468,492)]})})}
+}
+#[tokio::test]
+async fn local_note_is_numbered_disk_only_without_child_metadata() {
+ let dir=tempfile::tempdir().unwrap();let content=(1..=600).map(|n|format!("disk {n}\n")).collect::<String>();std::fs::write(dir.path().join("scheduler.rs"),&content).unwrap();
+ let input=PrefetchInput{input_id:InputId::new("local"),skip_prefetch:false,workspace_root:dir.path().into(),ledger_and_notes:String::new(),hot_files:vec![HotFile{path:"scheduler.rs".into(),current_blob_hash:BlobRef::from_bytes(content.as_bytes(),"text/plain").blake3}],recent_text_turns:vec![],recent_tool_outputs:vec![],user_text:"scheduler.rs:480".into(),screenshots:vec![],main_supports_vision:true};
+ let out=SmartSlicePrefetcher::new(Arc::new(LocalModel),Arc::new(Events::default())).run(&HarnessFeatures::ultra_saver(),&router(),input).await;
+ assert_eq!(out.action,PrefetchAction::Prefetch);assert!(out.slices.is_empty());assert!(out.agent_meta.is_none());let note=&out.harness_notes[0].1;assert!(note.contains("480: disk 480"));assert!(note.contains("无子代理"));assert!(!note.contains("## 子代理推断"));assert!(note.contains("非上一轮"));assert_eq!(out.outcome_slices[0].start_line,468);assert_eq!(out.outcome_slices[0].end_line,492);
+}

@@ -1,6 +1,7 @@
 //! harness-providers：原生 API Adapters、SSE 流解析、能力表与异步后端 Trait（SPEC 3.2、W07）。
 //! harness-providers: Native API adapters, SSE parser, capability table, and async backend traits (SPEC 3.2, W07).
 
+pub mod prefetch_cost;
 pub mod agy_bridge;
 pub mod agy_usage;
 pub mod claude_bridge;

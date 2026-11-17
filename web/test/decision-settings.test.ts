@@ -29,5 +29,6 @@ test("warm failures are swallowed so focusing never breaks sending", async () =>
   assert.ok(true);
 });
 test("settings updates persist only allowed fields, never echo keys or status", () => {
+  assert.equal(decisionPatch(base).prefetch_next,false);assert.equal(decisionPatch(base).prefetch_cost_gate,true);assert.equal(decisionPatch({...base,prefetch_next:true,prefetch_cost_gate:false}).prefetch_cost_gate,false);
   const p = decisionPatch(base);assert.equal(p.api_key_env, "GEMINI_API_KEY");assert.equal(p.prefetch_mode, "agent");assert.equal(p.prefetch_subagent_timeout_ms, 30000);assert.equal(p.prefetch_locate, "local");assert.equal("api_key" in p, false);assert.equal("configured" in p, false);assert.equal("reason" in p, false);
 });
