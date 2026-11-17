@@ -49,7 +49,22 @@ export function setLangPref(pref: LangPref): void {
  * 去掉旧双语文案末尾的英文段，只显示中文 / Strip the trailing " / English" half of legacy bilingual strings.
  * 只删除不含中文的结尾段，避免误伤“供应商 / 账户”这类中文并列 / Only removes a trailing segment with no CJK.
  */
+/**
+ * 供应商状态原因：去掉英文半句；纯英文的原因（后端未本地化）按关键词给中文，不直接显示英文 /
+ * Provider reason in Chinese; English-only reasons map to a Chinese summary by keyword.
+ */
+export function zhReason(text: string | null | undefined, available?: boolean): string {
+  const t = zhOnly(text ?? "");
+  if (!t || /[\u4e00-\u9fff]/.test(t)) return t;
+  if (/login required|not logged in|sign in/i.test(t)) return "需要先登录，登录后重新检测";
+  if (/key|credential|unauthori[sz]ed|401|403/i.test(t)) return "缺少或无效的密钥，请检查环境变量后重新检测";
+  if (/timeout|timed out/i.test(t)) return "检测超时，请稍后重新检测";
+  if (/unreachable|connect|refused|network/i.test(t)) return "无法连通，请检查地址和网络后重新检测";
+  return available ? "可用" : "不可用，请重新检测";
+}
+
 export function zhOnly(text: string): string {
   if (!text) return text;
-  return text.replace(/\s\/\s(?=[A-Z])[^㐀-鿿＀-￯]*$/u, "").trimEnd();
+  // 分隔符前可能没有空格（如“…）/ Reachable…”）/ The separator may follow CJK punctuation without a space.
+  return text.replace(/\s*\/\s(?=[A-Z])[^㐀-鿿＀-￯]*$/u, "").trimEnd();
 }

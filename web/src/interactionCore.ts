@@ -1,8 +1,8 @@
 import type { RevertMode } from "./types.ts";
 /** 回退必须说明影响并明确确认 / Explain effects and require explicit confirmation before reverting. */
 export function revertPrompt(mode:RevertMode,checkpoint:string):string {
- const effects={context_only:"只回退对话上下文，不修改文件 / Context only; files unchanged",files_only:"只恢复文件，不回退对话 / Files only; context unchanged",both:"同时回退对话和文件 / Revert both context and files"};
- return effects[mode]+"。目标 / Target: "+checkpoint+"。确认继续？ / Continue?";
+ const effects={context_only:"只回退对话上下文，不修改文件",files_only:"只恢复文件，不回退对话",both:"同时回退对话和文件"};
+ return effects[mode]+"。目标："+checkpoint+"。确认继续？";
 }
 export async function confirmedRevert(mode:RevertMode,checkpoint:string,confirm:(message:string)=>boolean,apply:()=>Promise<void>):Promise<boolean>{
  if(!confirm(revertPrompt(mode,checkpoint)))return false;await apply();return true;
@@ -21,5 +21,5 @@ export class SessionRevisions {
  next(id:string, observed:string){const known=this.accepted.get(id)??"0";return BigInt(known)>BigInt(observed)?known:observed;}
  acknowledge(id:string, seq:string){this.accepted.set(id,this.next(id,seq));}
 }
-export function permissionReplyFeedback(decision:string){return decision==="reject"?"拒绝已提交 / Rejection submitted":"批准已提交；若再次出现，请核对新请求 ID 和文件内容 / Approval submitted; verify any new request ID and content";}
-export function requireCookie<T>(session:T|null):T{if(!session)throw new Error("配对凭据已提交，但登录 Cookie 未生效。请确认使用同一地址并允许本站 Cookie，再重新配对 / Pairing submitted but login cookie is missing; use the same host, allow cookies and pair again");return session;}
+export function permissionReplyFeedback(decision:string){return decision==="reject"?"拒绝已提交":"批准已提交；若再次出现，请核对新请求 ID 和文件内容";}
+export function requireCookie<T>(session:T|null):T{if(!session)throw new Error("配对凭据已提交，但登录 Cookie 未生效。请确认使用同一地址并允许本站 Cookie，再重新配对");return session;}

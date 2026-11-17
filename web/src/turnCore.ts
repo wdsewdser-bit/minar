@@ -1,0 +1,145 @@
+import type { ContextUsage, DurableEvent } from "./types.ts";
+import { compareDecimal } from "./stateCore.ts";
+
+/** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
+export const PREFETCH_REASON_LABELS: Record<string, string> = {
+  main_not_dearer: "主模型不比子代理贵，预取不省钱",
+  non_positive_net: "预计省不下钱",
+  positive_net: "预计能省钱",
+  unknown_price: "缺少价格数据",
+  locating: "正在本地定位",
+  investigating: "正在只读调查",
+  precise_local: "本地精确定位完成",
+  agent_finished: "只读调查完成",
+  timeout: "预取超时，继续主对话",
+  fallback: "已回退到主对话",
+  explicit_skip: "本回合已跳过预取",
+  disabled: "预取未启用",
+  no_source_workset: "没有可定位的源码文件",
+  classifier_failed: "预取判断失败",
+  slice_generation_failed: "定位坐标生成失败",
+  source_read_failed: "源码读取失败",
+  slice_rejected: "定位结果未通过校验",
+  vision_failed: "图片信息提取失败",
+  vision_unsupported: "当前预取模型不支持图片",
+  not_needed: "不需要预取",
+  evidence_ready: "预取证据已就绪",
+};
+
+/**
+ * 只用服务端给的中文说明或已知码；原始 reason 文本和未知码一律显示“已跳过” /
+ * Prefer the server label, then a known code; raw reasons and unknown codes fall back to “已跳过”.
+ */
+export function prefetchReasonLabel(data: Record<string, unknown> | undefined): string | null {
+  if (!data) return null;
+  if (typeof data.reason_label === "string" && data.reason_label.trim() && /[一-鿿]/.test(data.reason_label)) return data.reason_label;
+  const code = typeof data.reason_code === "string" ? data.reason_code : typeof data.reason === "string" ? data.reason : "";
+  if (!code) return null;
+  return PREFETCH_REASON_LABELS[code] ?? "已跳过";
+}
+
+const TURN_TYPES = (t: string) =>
+  t === "tool.state" || t === "message.part" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
+
+/**
+ * 把会话事件按所属用户消息分组：输入 → 运行（run.started.input_ids）→ 事件 run_id。
+ * 没有 run_id 的预取/调用按 input_id、call_id 回到发起它的那条用户消息 /
+ * Group session events by the user message that owns them, via input ids and run ids.
+ */
+export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]> {
+  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  const inputs = new Map<string, string>();
+  const runs = new Map<string, string>();
+  const calls = new Map<string, string>();
+  const out = new Map<string, DurableEvent[]>();
+  let owner = "";
+  const push = (id: string, e: DurableEvent) => {
+    if (!id) return;
+    const list = out.get(id);
+    if (list) list.push(e);
+    else out.set(id, [e]);
+  };
+  for (const e of sorted) {
+    const d = (e.data ?? {}) as Record<string, unknown>;
+    if (e.type === "input.enqueued") {
+      owner = String(d.message_id ?? d.input_id ?? "");
+      if (typeof d.input_id === "string") inputs.set(d.input_id, owner);
+      continue;
+    }
+    if (e.type === "run.started") {
+      const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
+      const runOwner = ids.map((i) => inputs.get(i)).find(Boolean) ?? owner;
+      if (e.run_id) runs.set(e.run_id, runOwner);
+      continue;
+    }
+    if (!TURN_TYPES(e.type)) continue;
+    const byInput = typeof d.input_id === "string" ? inputs.get(d.input_id) : undefined;
+    const callId = typeof d.call_id === "string" ? d.call_id : undefined;
+    const byCallInput = callId?.startsWith("prefetch-") ? inputs.get(callId.slice(9)) : undefined;
+    const byRun = e.run_id ? runs.get(e.run_id) : undefined;
+    // 同一 call_id 可能在不同回合复用，按 run 区分；没有 run_id 的生命周期事件沿用首次归属 / Call ids may repeat across runs.
+    const callKey = callId ? `${e.run_id ?? ""}\u0001${callId}` : "";
+    const known = callId ? calls.get(callKey) ?? (e.run_id ? undefined : calls.get(`\u0001${callId}`) ?? [...calls.entries()].reverse().find(([k]) => k.endsWith(`\u0001${callId}`))?.[1]) : undefined;
+    const who = byInput ?? byCallInput ?? byRun ?? known ?? (e.type === "tier.decision" && typeof d.message_id === "string" ? d.message_id : undefined) ?? owner;
+    if (callId && !calls.has(callKey)) calls.set(callKey, who);
+    push(who, e);
+  }
+  return out;
+}
+
+export type FlowSegment =
+  | { kind: "reasoning" | "text"; key: string; text: string; messageId: string }
+  | { kind: "tool"; key: string; callId: string };
+
+/**
+ * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
+ * 同一 call_id 只占首次出现的位置 / Interleave parts and tool calls by seq; one slot per call_id.
+ */
+export function turnFlow(events: DurableEvent[]): FlowSegment[] {
+  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  const out: FlowSegment[] = [];
+  const seen = new Set<string>();
+  for (const e of sorted) {
+    const d = (e.data ?? {}) as Record<string, unknown>;
+    if (e.type === "message.part") {
+      const kind = d.kind === "reasoning" ? "reasoning" : "text";
+      const text = String(d.text ?? "");
+      const last = out.at(-1);
+      const messageId = String(d.message_id ?? "");
+      if (last && last.kind === kind && last.messageId === messageId) last.text += text;
+      else out.push({ kind, key: e.seq, text, messageId });
+      continue;
+    }
+    if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
+      if (seen.has(d.call_id)) continue;
+      seen.add(d.call_id);
+      out.push({ kind: "tool", key: e.seq, callId: d.call_id });
+    }
+  }
+  return out;
+}
+
+export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");
+
+/** 126000 → 126k；1.2M 同理 / Compact token counts. */
+export function fmtTokens(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
+  if (n >= 1000) return `${Math.round(n / 1000)}k`;
+  return String(Math.round(n));
+}
+
+/**
+ * 上下文圆环的展示数据：窗口未知时不画伪百分比 / Context ring data; no fake percentage when the window is unknown.
+ */
+export function contextRingInfo(u: ContextUsage | null | undefined): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
+  if (!u || typeof u.context_tokens !== "number") return null;
+  const est = u.source === "local_estimated" ? "（本地估算）" : "";
+  if (u.context_window == null || u.used_percent == null) {
+    return { percent: null, label: `上下文：已用约 ${fmtTokens(u.context_tokens)} 标记，窗口大小未知${est}`, tone: "unknown" };
+  }
+  const used = Math.max(0, u.used_percent);
+  const left = Math.max(0, 100 - Math.round(used));
+  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${fmtTokens(u.context_tokens)} 标记，共 ${fmtTokens(u.context_window)}${est}${used > 100 ? "；已超出窗口" : ""}`;
+  return { percent: Math.min(100, used), label, tone: used >= 90 ? "danger" : used >= 70 ? "warn" : "ok" };
+}

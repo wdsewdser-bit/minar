@@ -1,9 +1,10 @@
 import { For, Show, createEffect, type JSX } from "solid-js";
 import { ModelChoice, thinkingLabel } from "./ModelChoice.tsx";
+import { contextRingInfo } from "./turnCore.ts";
 import type { DecisionSettings } from "./decisionCore.ts";
 import type { ProviderStatus } from "./providerCore.ts";
-import type { AutoTierSelection, PendingPermission, PermissionDecision, TierBindingInfo, TierBindingTarget } from "./types.ts";
-import { Icon } from "./ui.tsx";
+import type { AutoTierSelection, ContextUsage, ModelPoolItem, PendingPermission, PermissionDecision, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import { Icon, Popover, Select } from "./ui.tsx";
 
 export const POLICY_OPTIONS: Array<[string, string, string]> = [
   ["default", "每次询问", "每个需要权限的操作都弹出审批"],
@@ -59,6 +60,7 @@ export interface SessionControlsProps {
   selection: AutoTierSelection;
   target: TierBindingTarget;
   providers: ProviderStatus[];
+  pool?: ModelPoolItem[];
   updating: boolean;
   running: boolean;
   policyId?: string;
@@ -73,74 +75,110 @@ export interface SessionControlsProps {
   onConfigure: () => void;
 }
 
-/** 输入框下的会话控件：档位·模型、思考、权限、排队／插话 / Session controls under the composer. */
+/** 手机“会话设置”弹层里的完整控件：档位、模型与思考、自动基准、权限、运行中发送 / Full session controls for the mobile sheet. */
 export function SessionControls(props: SessionControlsProps) {
   const tierMode = () => !!props.autoConfig?.auto_tier && props.autoConfig?.auto_tier_mode === "tier";
   const effortMode = () => !!props.autoConfig?.auto_tier && (props.autoConfig?.auto_tier_mode ?? "effort") === "effort";
-  const tierValue = () => (tierMode() && props.selection.tier_auto ? "auto" : props.baselineTier);
+  const tierValue = () => (tierMode() && props.selection.tier_auto ? "auto" : props.baselineTier ?? "");
   const row = (label: string, control: JSX.Element) =>
     props.layout === "sheet" ? <div class="sheet-row"><span class="sheet-k">{label}</span><div class="sheet-v">{control}</div></div> : control;
   return (
     <>
       <Show when={props.hasSession}>
         {row("档位",
-          <label class="pill-select" title="会话档位">
-            <span class="pill-k">档位</span>
-            <select aria-label="会话档位" disabled={props.updating || props.running} value={tierValue()} onChange={(e) => props.onTier(e.currentTarget.value)}>
-              <Show when={tierMode()}><option value="auto">自动（基准 {props.selection.baseline_tier}）</option></Show>
-              <For each={props.tiers}>{(t) => <option value={t.tier} disabled={!props.tierReady(t.tier)}>{t.tier}{props.tierReady(t.tier) ? "" : " · 未配置"}</option>}</For>
-            </select>
-            <Icon name="down" size={13} class="pill-caret" />
-          </label>,
+          <Select ariaLabel="会话档位" placement="bottom-end" width={220} disabled={props.updating || props.running} value={tierValue()} onChange={props.onTier}
+            options={[...(tierMode() ? [{ value: "auto", label: `自动（基准 ${props.selection.baseline_tier}）` }] : []), ...props.tiers.map((t) => ({ value: t.tier, label: t.tier, hint: props.tierReady(t.tier) ? t.primary.model_id : "未配置", disabled: !props.tierReady(t.tier) }))]} />,
         )}
-        {props.layout === "sheet" ? (
-          <div class="sheet-row stack">
-            <span class="sheet-k">模型与思考</span>
-            <div class="sheet-v wrap-v">
-              <ModelChoice target={props.target} providers={props.providers} disabled={props.updating || props.running} autoThinkingEnabled={effortMode()} autoThinking={props.selection.effort_auto} thinkingBaseline={props.selection.baseline_effort} onAutoThinking={props.onAutoThinking} onRecheck={props.onRecheck} onConfigure={props.onConfigure} onChange={props.onModel} />
-            </div>
+        <div class="sheet-row stack">
+          <span class="sheet-k">模型与思考</span>
+          <div class="sheet-v wrap-v">
+            <ModelChoice target={props.target} providers={props.providers} pool={props.pool} disabled={props.updating || props.running} autoThinkingEnabled={effortMode()} autoThinking={props.selection.effort_auto} thinkingBaseline={props.selection.baseline_effort} onAutoThinking={props.onAutoThinking} onRecheck={props.onRecheck} onConfigure={props.onConfigure} onChange={props.onModel} />
           </div>
-        ) : (
-          <ModelChoice compact target={props.target} providers={props.providers} disabled={props.updating || props.running} autoThinkingEnabled={effortMode()} autoThinking={props.selection.effort_auto} thinkingBaseline={props.selection.baseline_effort} onAutoThinking={props.onAutoThinking} onRecheck={props.onRecheck} onConfigure={props.onConfigure} onChange={props.onModel} />
-        )}
+        </div>
         <Show when={props.autoConfig?.auto_tier && (props.selection.effort_auto || props.selection.tier_auto)}>
           {row("自动回退基准",
-            <label class="pill-select" title="自动不可用时回退到的基准">
-              <span class="pill-k">基准</span>
-              <select aria-label="自动回退基准" value={tierMode() ? props.selection.baseline_tier : props.selection.baseline_effort} onChange={(e) => props.onBaseline(e.currentTarget.value)}>
-                <For each={tierMode() ? ["low", "med", "high"] : ["off", "low", "medium", "high", "xhigh"]}>{(v) => <option value={v}>{tierMode() ? v : thinkingLabel(v)}</option>}</For>
-              </select>
-              <Icon name="down" size={13} class="pill-caret" />
-            </label>,
+            <Select ariaLabel="自动回退基准" placement="bottom-end" width={200} value={tierMode() ? props.selection.baseline_tier : props.selection.baseline_effort} onChange={props.onBaseline}
+              options={(tierMode() ? ["low", "med", "high"] : ["off", "low", "medium", "high", "xhigh"]).map((v) => ({ value: v, label: tierMode() ? v : thinkingLabel(v) }))} />,
           )}
         </Show>
         {row("权限",
-          <label class="pill-select" title={POLICY_OPTIONS.find((p) => p[0] === (props.policyId ?? "default"))?.[2]}>
-            <span class="pill-k">权限</span>
-            <select aria-label="权限模式" disabled={props.updating} value={props.policyId ?? "default"} onChange={(e) => props.onPolicy(e.currentTarget.value)}>
-              <For each={POLICY_OPTIONS}>{([id, label, desc]) => <option value={id} title={desc}>{label}</option>}</For>
-            </select>
-            <Icon name="down" size={13} class="pill-caret" />
-          </label>,
+          <Select ariaLabel="权限模式" placement="bottom-end" width={260} disabled={props.updating} value={props.policyId ?? "default"} onChange={props.onPolicy}
+            options={POLICY_OPTIONS.map(([id, label, desc]) => ({ value: id, label, hint: desc }))} />,
         )}
       </Show>
       {row("运行中发送",
-        <label class="pill-select" title="排队：等当前回合结束再处理；插话：立即插入并影响当前回合">
-          <span class="pill-k">运行中</span>
-          <select aria-label="运行中发送方式" value={props.delivery} onChange={(e) => props.onDelivery(e.currentTarget.value as "queue" | "steer")}>
-            <option value="queue" title="等当前回合结束再处理">排队</option>
-            <option value="steer" title="立即插入并影响当前回合">插话</option>
-          </select>
-          <Icon name="down" size={13} class="pill-caret" />
-        </label>,
+        <Select ariaLabel="运行中发送方式" placement="bottom-end" width={240} value={props.delivery} onChange={(v) => props.onDelivery(v as "queue" | "steer")}
+          options={[{ value: "queue", label: "排队", hint: "等当前回合结束再处理" }, { value: "steer", label: "插话", hint: "立即插入并影响当前回合" }]} />,
       )}
     </>
   );
 }
 
-/** 输入框：Enter 发送（输入法组字中不发送），停止按钮常驻 / Composer with IME-safe Enter and a resident stop button. */
+/** 输入框左下的权限小标签（类似 Codex“完全访问”）/ Permission tag at the composer's bottom-left. */
+export function PermissionTag(props: { policyId?: string; disabled?: boolean; onPolicy: (id: string) => void }) {
+  const id = () => props.policyId ?? "default";
+  return (
+    <Popover
+      role="menu"
+      ariaLabel="权限模式"
+      title={POLICY_OPTIONS.find((p) => p[0] === id())?.[2]}
+      triggerClass={`perm-tag${id() === "auto_approve" ? " danger" : ""}`}
+      placement="top-start"
+      width={260}
+      disabled={props.disabled}
+      label={<><Icon name={id() === "default" ? "shield" : "lock"} size={13} /><span>{policyLabel(id())}</span><Icon name="down" size={11} class="select-caret" /></>}
+    >
+      {(close) => (
+        <div class="menu">
+          <For each={POLICY_OPTIONS}>
+            {([pid, label, desc]) => (
+              <button type="button" role="menuitemradio" aria-checked={pid === id()} class={`menu-item perm-item${pid === id() ? " on" : ""}${pid === "auto_approve" ? " danger" : ""}`} onClick={() => { close(); if (pid !== id()) props.onPolicy(pid); }}>
+                <span class="perm-text"><b>{label}</b><small>{desc}</small></span>
+                <Show when={pid === id()}><Icon name="check" size={14} class="select-check" /></Show>
+              </button>
+            )}
+          </For>
+        </div>
+      )}
+    </Popover>
+  );
+}
+
+/** 回合运行中才出现：排队 / 插话 / Queue-or-steer switch, only while a run is active. */
+export function DeliveryToggle(props: { value: "queue" | "steer"; onChange: (v: "queue" | "steer") => void }) {
+  return (
+    <div class="segmented mini" role="radiogroup" aria-label="运行中发送方式">
+      <button type="button" role="radio" aria-checked={props.value === "queue"} class={props.value === "queue" ? "on" : ""} title="等当前回合结束再处理" onClick={() => props.onChange("queue")}>排队</button>
+      <button type="button" role="radio" aria-checked={props.value === "steer"} class={props.value === "steer" ? "on" : ""} title="立即插入并影响当前回合" onClick={() => props.onChange("steer")}>插话</button>
+    </div>
+  );
+}
+
+/** 输入框右下的上下文用量圆环，悬停/点按显示具体用量 / Context usage ring with an on-hover detail. */
+export function ContextRing(props: { usage?: ContextUsage | null }) {
+  const info = () => contextRingInfo(props.usage);
+  const R = 7;
+  const C = 2 * Math.PI * R;
+  return (
+    <Show when={info()}>
+      {(i) => (
+        <span class={`ctx-ring tone-${i().tone}`} tabindex="0" role="img" aria-label={i().label} data-tip={i().label}>
+          <svg width="18" height="18" viewBox="0 0 18 18" aria-hidden="true">
+            <circle cx="9" cy="9" r={R} class="ctx-track" />
+            <Show when={i().percent !== null} fallback={<circle cx="9" cy="9" r={R} class="ctx-unknown" stroke-dasharray="2 3" />}>
+              <circle cx="9" cy="9" r={R} class="ctx-fill" stroke-dasharray={`${(C * i().percent!) / 100} ${C}`} transform="rotate(-90 9 9)" />
+            </Show>
+          </svg>
+        </span>
+      )}
+    </Show>
+  );
+}
+
+/** 输入框：Enter 发送（输入法组字中不发送）；左下附件与权限，右下模型·思考、上下文、停止与发送 / Composer. */
 export function Composer(props: {
   attachments?: JSX.Element;
+  attachButton?: JSX.Element;
   hasAttachments?: boolean;
   attachmentsReady?: boolean;
   onFiles?: (files: File[]) => void;
@@ -151,12 +189,12 @@ export function Composer(props: {
   sendUnsupported: boolean;
   running: boolean;
   delivery: "queue" | "steer";
+  onDelivery: (v: "queue" | "steer") => void;
   stopping: boolean;
   stopUnsupported: boolean;
   onStop: () => void;
-  controls: JSX.Element;
-  mobileSummary: string;
-  onOpenControls: () => void;
+  left?: JSX.Element;
+  right?: JSX.Element;
 }) {
   let area: HTMLTextAreaElement | undefined;
   let form: HTMLFormElement | undefined;
@@ -192,23 +230,23 @@ export function Composer(props: {
         onPaste={e=>{const files=Array.from(e.clipboardData?.files??[]);if(files.length){e.preventDefault();props.onFiles?.(files);}}}
       />
       <div class="composer-bar">
-        <div class="controls">{props.controls}</div>
-        <button type="button" class="pill-select mobile-summary" aria-label="会话设置" onClick={props.onOpenControls}>
-          <span class="truncate">{props.mobileSummary}</span>
-          <Icon name="down" size={13} />
-        </button>
+        <div class="bar-left">{props.attachButton}{props.left}</div>
         <div class="composer-actions">
-          <button
-            type="button"
-            class={props.running ? "stop-btn active" : "stop-btn"}
-            disabled={props.stopping || !props.running || props.stopUnsupported}
-            aria-label={props.stopping ? "正在停止" : "停止"}
-            title={stopTitle()}
-            onClick={props.onStop}
-          >
-            <Icon name="stop" size={14} />
-            <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
-          </button>
+          <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>
+          {props.right}
+          <Show when={props.running || props.stopping}>
+            <button
+              type="button"
+              class="stop-btn active"
+              disabled={props.stopping || !props.running || props.stopUnsupported}
+              aria-label={props.stopping ? "正在停止" : "停止"}
+              title={stopTitle()}
+              onClick={props.onStop}
+            >
+              <Icon name="stop" size={14} />
+              <span class="stop-text">{props.stopping ? "正在停止…" : props.stopUnsupported ? "停止不可用" : "停止"}</span>
+            </button>
+          </Show>
           <button type="submit" class="send-btn" aria-label="发送" title={props.sendUnsupported ? "当前服务不支持发送" : "发送"} disabled={props.sendUnsupported || (!props.text.trim() && !props.hasAttachments) || props.attachmentsReady===false}>
             <Icon name="send" size={16} />
           </button>

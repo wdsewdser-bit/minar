@@ -1,7 +1,32 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
 import {ToolImages} from "./ToolImages.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
+import {Icon} from "./ui.tsx";
 import type {DurableEvent} from "./types.ts";
+import {prefetchReasonLabel} from "./turnCore.ts";
+
+type Rec=Record<string,unknown>;
+/** 预取按 input_id 只建一张卡；兼容 call_id='prefetch-'+input_id / One prefetch card per input id. */
+const prefetchKey=(d:Rec)=>"prefetch-"+String(d.input_id??String(d.call_id??"").replace(/^prefetch-/,""));
+function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
+  const d=e.data as Rec;const key=prefetchKey(d);const cur:Rec=calls.get(key)??{name:"prefetch",call_id:d.call_id??key,phases:{} as Record<string,Rec>};
+  if(e.type==="prefetch.timing"){
+    if(d.action==="pass"&&!cur.final)cur.final={action:"pass",authoritative:true};
+    else if(!calls.has(key))return;
+    if(typeof d.decision_api_ms==="number")cur.decision_api_ms=d.decision_api_ms;
+    if(typeof d.resolved_path==="string")cur.resolved_path=d.resolved_path;
+  }
+  if(e.type==="prefetch.progress"){
+    const phase=String(d.phase??"local");const phases={...(cur.phases as Record<string,Rec>)};phases[phase]={...phases[phase],...d};
+    Object.assign(cur,{phases,phase,state:d.state??"running",skippable:d.skippable,started_at_ms:d.started_at_ms??cur.started_at_ms,duration_ms:d.duration_ms??cur.duration_ms,call_id:d.call_id??cur.call_id,rationale:d.rationale??cur.rationale});
+  }
+  if(e.type==="prefetch.completed"||e.type==="prefetch.timeout"){
+    cur.final={...d,action:e.type==="prefetch.timeout"?(d.action??"skipped"):d.action,timeout:e.type==="prefetch.timeout"};cur.skippable=false;
+    if(typeof d.duration_ms==="number"&&cur.duration_ms===undefined)cur.duration_ms=d.duration_ms;
+  }
+  if(e.type==="prefetch.cost_estimate")cur.cost=(d.estimate as Rec|undefined)??d;
+  calls.set(key,cur);
+}
 
 export function toolActivity(events:DurableEvent[]) {
   const calls=new Map<string,Record<string,unknown>>();
@@ -9,16 +34,13 @@ export function toolActivity(events:DurableEvent[]) {
     if(e.type==="tier.decision" && e.data.reason!=="explicit_selection") {
       calls.set(`tier-${String(e.data.input_id??e.gseq)}`,{name:"tier",...e.data});
     }
-    if(e.type==="prefetch.timing"&&e.data.action==="pass") {
-      const id=`prefetch-pass-${String(e.data.input_id??e.gseq)}`;
-      calls.set(id,{name:"prefetch",phase:"pass",state:"completed",decision_api_ms:e.data.decision_api_ms});
-    }
+    if(e.type.startsWith("prefetch.")){mergePrefetch(calls,e);continue;}
     if(
-      (e.type==="prefetch.progress"||e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
+      (e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
       &&typeof e.data.call_id==="string"
     ) {
       const extra=
-        e.type==="prefetch.progress"?{name:"prefetch"}:e.type==="subagent.started"?{name:"subagent"}
+        e.type==="subagent.started"?{name:"subagent"}
         :e.type==="subagent.completed"?{name:"subagent",state:"completed"}
         :e.type==="subagent.failed"?{name:"subagent",state:"failed"}
         :{};
@@ -59,66 +81,106 @@ function firstLine(value:unknown):string {
   return line.length>90?line.slice(0,90)+"…":line;
 }
 
+const PATH_LABELS:Record<string,string>={local:"本地定位",subagent:"只读调查",pass:"不需要",skipped:"已跳过",fallback:"回退主对话"};
+/** 预取一行摘要：权威终态优先，阶段只在运行中显示 / Authoritative outcome wins; phases only while running. */
+export function prefetchSummary(tool:Rec):string{
+  const final=tool.final as Rec|undefined;const ms=typeof tool.decision_api_ms==="number"&&tool.decision_api_ms>0?` · 决策 ${tool.decision_api_ms}ms`:"";
+  if(final){
+    const slices=Array.isArray(final.slices)?final.slices.length:0;
+    if(final.timeout)return "超时，继续主对话"+ms;
+    if(final.action==="prefetch")return (slices?`已注入 ${slices} 段代码`:"证据已就绪")+ms;
+    if(final.action==="pass")return "不需要"+ms;
+    return (prefetchReasonLabel(final)??"已跳过")+ms;
+  }
+  return `${tool.phase==="agent"?"子代理调查":"本地定位"} · ${stateLabel(tool.state)}`;
+}
+
+function PrefetchBody(props:{tool:Rec}){
+  const final=()=>props.tool.final as Rec|undefined;
+  const slices=()=>(Array.isArray(final()?.slices)?final()!.slices as Rec[]:[]);
+  const phases=()=>Object.entries((props.tool.phases as Record<string,Rec>)??{});
+  const cost=()=>props.tool.cost as Rec|undefined;
+  return <div class="fold-body prefetch-body">
+    <Show when={slices().length>0} fallback={<p class="muted">{final()?(final()!.action==="prefetch"?"证据已注入，未列出代码段":"没有注入代码"):"定位中…"}</p>}>
+      <ul class="prefetch-slices">
+        <For each={slices()}>{sl=><li><Icon name="file" size={13}/><span class="mono">{String(sl.path??"")}</span><span class="muted mono">{sl.start_line!=null?`第 ${sl.start_line}–${sl.end_line??sl.start_line} 行`:""}</span><Show when={sl.reason&&/[\u4e00-\u9fff]/.test(String(sl.reason))}><span class="muted">{String(sl.reason)}</span></Show></li>}</For>
+      </ul>
+    </Show>
+    <dl class="facts">
+      <For each={phases()}>{([phase,p])=><><dt>{phase==="agent"?"只读调查":"本地定位"}</dt><dd>{stateLabel(p.state)}<Show when={prefetchReasonLabel(p)}>{" · "+prefetchReasonLabel(p)}</Show><Show when={typeof p.duration_ms==="number"}>{` · ${p.duration_ms} ms`}</Show></dd></>}</For>
+      <Show when={final()}><dt>结论</dt><dd>{prefetchSummary({...props.tool,decision_api_ms:undefined})}</dd></Show>
+      <Show when={typeof props.tool.resolved_path==="string"}><dt>路径</dt><dd>{PATH_LABELS[String(props.tool.resolved_path)]??"其他"}</dd></Show>
+      <Show when={cost()&&prefetchReasonLabel(cost())}><dt>成本判断</dt><dd>{prefetchReasonLabel(cost())}</dd></Show>
+      <Show when={typeof props.tool.decision_api_ms==="number"&&Number(props.tool.decision_api_ms)>0}><dt>决策耗时</dt><dd>{String(props.tool.decision_api_ms)} ms</dd></Show>
+    </dl>
+  </div>;
+}
+
 /**
- * 每个工具 / 预取 / 子代理默认折叠成一行：状态、耗时、失败在摘要可见，展开保留全部细节 /
- * Each tool collapses to one line; running, failure and timing stay visible, details on expand.
+ * 单个工具 / 预取 / 子代理卡：默认折叠成一行，状态、耗时、失败在摘要可见，展开保留全部细节 /
+ * One collapsed card; running, failure and timing stay visible, details on expand.
  */
-export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>}) {
-  const [now,setNow]=createSignal(Date.now());
-  onMount(()=>{const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
+export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
   const [skipError,setSkipError]=createSignal("");
-  return <section class="tool-activity" aria-label="工具调用"><For each={toolActivity(props.events)}>{tool=>{
-    if(tool.name==="tier") {
-      const advice=tool.advice as Record<string,unknown> | undefined;
-      const suffix=String(tool.reason).startsWith("api_unavailable")?"API 不可用，回退基准":tool.reason==="downgrade_wait_cache_preserved"?"等待连续降档确认，保留缓存":tool.reason==="upgrade_only"?"只升不降，保留缓存":tool.adopted?String(advice?.reason??tool.reason):"保守策略，保留现档";
-      return <p class="fold-line auto-tier">{`自动 · ${advice?.mode==="effort"?`思考 ${String(tool.selected_effort)}`:String(tool.selected)}（${suffix}）`}</p>;
-    }
-    const isSubagent=tool.name==="subagent";
-    const isPrefetch=tool.name==="prefetch";
-    const isFailed=tool.state==="failed";
-    const isRunning=String(tool.state??"running")==="running";
-    if(isPrefetch&&tool.phase==="pass") return <p class="fold-line prefetch-pass"><span class="k">预取</span> <span class="s">{`不需要 · 决策 ${Number(tool.decision_api_ms??0)}ms`}</span></p>;
-    const conclusion=isFailed?(tool.error??tool.output):(tool.output??tool.summary??tool.error);
-    const usageText=isSubagent?usageLabel(tool.usage):null;
-    const foldId=`tool:${String(tool.call_id??"")}`;
-    const elapsed=()=>isPrefetch&&isRunning?Math.max(Number(tool.duration_ms??0),now()-Number(tool.started_at_ms??now())):Number(tool.duration_ms??0);
-    const label=isPrefetch?"预取":isSubagent?"子代理":String(tool.name??"工具");
-    const detail=isPrefetch?`${tool.phase==="agent"?"子代理调查":"本地定位"} · ${stateLabel(tool.state)}`:isSubagent?subagentSummary(tool):[stateLabel(tool.state),firstLine(tool.rationale)].filter(Boolean).join(" · ");
-    const showTime=isPrefetch||typeof tool.duration_ms==="number";
-    return <div class="fold-wrap">
-    <details class={`fold tool-card${isSubagent?" subagent-card":""}${isFailed?" is-failed":""}${isRunning?" is-running":""}`} open={isFoldOpen(foldId)} onToggle={e=>setFoldOpen(foldId,e.currentTarget.open)}>
-      <summary><span class="chev" aria-hidden="true"/><span class="k">{label}</span> <span class="s">{detail}</span><Show when={showTime}><span class="t">{`${elapsed()} ms`}</span></Show></summary>
-      <div class="fold-body">
-      <Show when={!isSubagent&&tool.rationale}><p>{String(tool.rationale)}</p></Show>
-      <Show when={isSubagent&&(tool.trigger_reason||tool.brief)}>
+  const tool=()=>props.tool;
+  if(tool().name==="tier") {
+    const t=tool();const advice=t.advice as Rec | undefined;
+    const suffix=String(t.reason).startsWith("api_unavailable")?"API 不可用，回退基准":t.reason==="downgrade_wait_cache_preserved"?"等待连续降档确认，保留缓存":t.reason==="upgrade_only"?"只升不降，保留缓存":t.adopted?String(advice?.reason??t.reason):"保守策略，保留现档";
+    return <p class="fold-line auto-tier">{`自动 · ${advice?.mode==="effort"?`思考 ${String(t.selected_effort)}`:String(t.selected)}（${suffix}）`}</p>;
+  }
+  const isSubagent=()=>tool().name==="subagent";
+  const isPrefetch=()=>tool().name==="prefetch";
+  const final=()=>tool().final as Rec|undefined;
+  const isFailed=()=>tool().state==="failed"&&!final();
+  const isRunning=()=>!final()&&String(tool().state??"running")==="running";
+  const conclusion=()=>isFailed()?(tool().error??tool().output):(tool().output??tool().summary??tool().error);
+  const usageText=()=>isSubagent()?usageLabel(tool().usage):null;
+  const foldId=()=>`tool:${String(tool().call_id??"")}`;
+  const elapsed=()=>isPrefetch()&&isRunning()?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
+  const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":String(tool().name??"工具");
+  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),firstLine(tool().rationale)].filter(Boolean).join(" · ");
+  const showTime=()=>isPrefetch()?(isRunning()||typeof tool().duration_ms==="number"):typeof tool().duration_ms==="number";
+  const pass=()=>isPrefetch()&&final()?.action==="pass";
+  return <div class="fold-wrap">
+    <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>setFoldOpen(foldId(),e.currentTarget.open)}>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{`${elapsed()} ms`}</span></Show></summary>
+      <Show when={isPrefetch()} fallback={<div class="fold-body">
+      <Show when={!isSubagent()&&tool().rationale}><p>{String(tool().rationale)}</p></Show>
+      <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
         <div class="subagent-section subagent-trigger">
           <strong>触发原因</strong>
-          <Show when={tool.trigger_reason}><p>{String(tool.trigger_reason)}</p></Show>
-          <Show when={tool.brief}>
+          <Show when={tool().trigger_reason}><p>{String(tool().trigger_reason)}</p></Show>
+          <Show when={tool().brief}>
             <details class="nested">
               <summary>任务输入</summary>
-              <pre>{String(tool.brief)}</pre>
+              <pre>{String(tool().brief)}</pre>
             </details>
           </Show>
         </div>
       </Show>
-      <Show when={isSubagent&&(typeof tool.duration_ms==="number"||usageText)}>
+      <Show when={isSubagent()&&(typeof tool().duration_ms==="number"||usageText())}>
         <p class="subagent-meta">
-          <Show when={typeof tool.duration_ms==="number"}><span>{`耗时 ${String(tool.duration_ms)} ms`}</span></Show>
-          <Show when={usageText}><span>{typeof tool.duration_ms==="number"?` · ${usageText}`:usageText}</span></Show>
+          <Show when={typeof tool().duration_ms==="number"}><span>{`耗时 ${String(tool().duration_ms)} ms`}</span></Show>
+          <Show when={usageText()}><span>{typeof tool().duration_ms==="number"?` · ${usageText()}`:usageText()}</span></Show>
         </p>
       </Show>
-      <Show when={isSubagent} fallback={<pre>{String(isPrefetch?(tool.reason??"定位中"):tool.output??tool.error??"等待工具结果")}</pre>}>
+      <Show when={isSubagent()} fallback={<pre>{String(tool().output??tool().error??"等待工具结果")}</pre>}>
         <div class="subagent-section subagent-conclusion">
-          <strong>{isFailed?"失败原因":"子代理结论"}</strong>
-          <pre>{String(conclusion??"等待子代理结论")}</pre>
+          <strong>{isFailed()?"失败原因":"子代理结论"}</strong>
+          <pre>{String(conclusion()??"等待子代理结论")}</pre>
         </div>
       </Show>
-      <ToolImages images={tool.images}/>
-      <Show when={tool.output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
-      </div>
+      <ToolImages images={tool().images}/>
+      <Show when={tool().output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
+      </div>}><PrefetchBody tool={tool()}/></Show>
     </details>
-    <Show when={isPrefetch&&tool.skippable===true&&props.onSkipPrefetch}><button type="button" class="btn-secondary btn-sm fold-action" onClick={()=>void props.onSkipPrefetch!(String(tool.call_id)).catch(()=>setSkipError("跳过失败，请重试"))}>跳过调查，继续本轮</button><Show when={skipError()}><p role="alert" class="warn-text">{skipError()}</p></Show></Show>
+    <Show when={isPrefetch()&&!final()&&tool().skippable===true&&props.onSkipPrefetch}><button type="button" class="btn-secondary btn-sm fold-action" onClick={()=>void props.onSkipPrefetch!(String(tool().call_id)).catch(()=>setSkipError("跳过失败，请重试"))}>跳过调查，继续本轮</button><Show when={skipError()}><p role="alert" class="warn-text">{skipError()}</p></Show></Show>
     </div>;
-  }}</For></section>;
+}
+
+/** 一组工具卡（旧历史与预取区）/ A group of tool cards (legacy turns and the prefetch area). */
+export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>}) {
+  const [now,setNow]=createSignal(Date.now());
+  onMount(()=>{const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
+  return <section class="tool-activity" aria-label="工具调用"><For each={toolActivity(props.events)}>{tool=><ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
 }

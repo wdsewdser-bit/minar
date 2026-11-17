@@ -1,5 +1,6 @@
 import { Show } from "solid-js";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
+import type { ThinkingStatus } from "./types.ts";
 
 /** 首个非空行作为折叠摘要 / First non-empty line as the collapsed preview. */
 function preview(text: string, live?: boolean): string {
@@ -12,18 +13,18 @@ function preview(text: string, live?: boolean): string {
  * 思考默认折叠成一行；流式时摘要显示最新一行 / Thinking collapses to one line by default;
  * while streaming the summary shows the latest line. 未返回正文时只报 token 数或原因，不编造内容。
  */
-export function Thinking(props: { reasoning?: string; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string }) {
+export function Thinking(props: { reasoning?: string; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string; status?: ThinkingStatus }) {
   const claude = () => props.backend === "claude-bridge" || /^(claude-|haiku$|sonnet$|opus$)/.test(props.model ?? "");
   const key = () => props.foldId ?? "";
+  // 有 thinking_status 时按服务端结论显示：未思考不画空面板，未知不断言 / Follow the server status when present.
+  const fallback = () => {
+    if (props.status === "not_thought" || props.status === "unknown") return null;
+    if (props.status === "text_unavailable") return <p class="fold-line muted">{(props.tokens ?? 0) > 0 ? `已思考 ${props.tokens} tokens，` : ""}供应商没有返回思考文本</p>;
+    if ((props.tokens ?? 0) > 0) return <p class="fold-line muted">已思考 {props.tokens} tokens</p>;
+    return props.status === undefined && claude() ? <p class="fold-line muted">此回合供应商未返回思考正文</p> : null;
+  };
   return (
-    <Show
-      when={props.reasoning}
-      fallback={
-        <Show when={(props.tokens ?? 0) > 0} fallback={<Show when={claude()}><p class="fold-line muted">此回合供应商未返回思考正文</p></Show>}>
-          <p class="fold-line muted">已思考 {props.tokens} tokens</p>
-        </Show>
-      }
-    >
+    <Show when={props.reasoning} fallback={fallback()}>
       <details class="fold thinking-fold" open={key() ? isFoldOpen(key()) : false} onToggle={(e) => { if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
         <summary>
           <span class="chev" aria-hidden="true" />

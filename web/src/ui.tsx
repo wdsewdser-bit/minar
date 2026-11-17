@@ -28,6 +28,10 @@ const ICONS: Record<string, string> = {
   trash: "M3 6h18M8 6V4h8v2M6 6l1 14h10l1-14",
   edit: "M4 20h4L19 9l-4-4L4 16zM14 6l4 4",
   shield: "M12 22s8-4 8-10V5l-8-3-8 3v7c0 6 8 10 8 10z",
+  sliders: "M4 7h10M18 7h2M4 17h4M12 17h8M16 5v4M10 15v4",
+  file: "M14 3H6a1 1 0 0 0-1 1v16a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V8zM14 3v5h5",
+  cpu: "M7 7h10v10H7zM10 3v4M14 3v4M10 17v4M14 17v4M3 10h4M3 14h4M17 10h4M17 14h4",
+  lock: "M6 11h12v10H6zM8 11V7a4 4 0 0 1 8 0v4",
 };
 
 export function Icon(props: { name: keyof typeof ICONS | string; size?: number; class?: string }) {
@@ -55,8 +59,12 @@ export function Popover(props: {
   panelClass?: string;
   placement?: Placement;
   disabled?: boolean;
-  role?: "menu" | "dialog";
+  role?: "menu" | "dialog" | "listbox";
   width?: number;
+  /** 关闭时也保留面板 DOM（隐藏），供读屏、SSR 与测试读取选项 / Keep the panel mounted (hidden) while closed. */
+  keepMounted?: boolean;
+  /** 打开时先聚焦的元素选择器 / Selector focused first on open. */
+  focusSelector?: string;
   children: (close: () => void) => JSX.Element;
 }) {
   const [open, setOpen] = createSignal(false);
@@ -95,8 +103,8 @@ export function Popover(props: {
   };
   const onKey = (e: KeyboardEvent) => {
     if (e.key === "Escape") { e.stopPropagation(); close(); return; }
-    if (props.role === "menu" && (e.key === "ArrowDown" || e.key === "ArrowUp") && panel) {
-      const items = Array.from(panel.querySelectorAll<HTMLElement>("[role=menuitem]:not([disabled])"));
+    if ((props.role === "menu" || props.role === "listbox") && (e.key === "ArrowDown" || e.key === "ArrowUp") && panel) {
+      const items = Array.from(panel.querySelectorAll<HTMLElement>("[role=menuitem]:not([disabled]),[role=option]:not([disabled])"));
       if (items.length === 0) return;
       e.preventDefault();
       const at = items.indexOf(document.activeElement as HTMLElement);
@@ -128,8 +136,13 @@ export function Popover(props: {
     place();
     setOpen(true);
     attach();
-    queueMicrotask(() => panel?.querySelector<HTMLElement>(FOCUSABLE)?.focus());
+    queueMicrotask(() => (panel?.querySelector<HTMLElement>(props.focusSelector ?? FOCUSABLE) ?? panel?.querySelector<HTMLElement>(FOCUSABLE))?.focus());
   };
+  const panelEl = () => (
+    <div ref={panel} class={`popover ${props.panelClass ?? ""}`} role={props.role ?? "dialog"} aria-label={props.ariaLabel} style={pos()} hidden={!open()}>
+      {props.children(() => close())}
+    </div>
+  );
 
   return (
     <>
@@ -146,11 +159,7 @@ export function Popover(props: {
       >
         {props.label}
       </button>
-      <Show when={open()}>
-        <div ref={panel} class={`popover ${props.panelClass ?? ""}`} role={props.role ?? "dialog"} aria-label={props.ariaLabel} style={pos()}>
-          {props.children(() => close())}
-        </div>
-      </Show>
+      <Show when={props.keepMounted} fallback={<Show when={open()}>{panelEl()}</Show>}>{panelEl()}</Show>
     </>
   );
 }
@@ -266,6 +275,97 @@ export function Sheet(props: { title: string; onClose: () => void; onBack?: () =
         <div class="sheet-body">{props.children}</div>
       </div>
     </div>
+  );
+}
+
+export interface SelectOption {
+  value: string;
+  label: string;
+  /** 次要说明，显示在选项右侧或下方 / Secondary hint. */
+  hint?: string;
+  disabled?: boolean;
+  /** 分组标题；相邻同组选项归在同一标题下 / Group heading for adjacent options. */
+  group?: string;
+}
+
+/**
+ * 统一下拉：替代原生 <select>，深色主题下不再出现白边方框；选项常驻 DOM（隐藏），键盘上下键可选 /
+ * Custom listbox replacing native selects; options stay mounted (hidden) for a11y and SSR.
+ */
+export function Select(props: {
+  value: string;
+  options: SelectOption[];
+  onChange: (value: string) => void;
+  ariaLabel: string;
+  placeholder?: string;
+  disabled?: boolean;
+  class?: string;
+  /** 触发按钮前的小标签 / Small key label inside the trigger. */
+  prefix?: string;
+  width?: number;
+  placement?: Placement;
+  title?: string;
+}) {
+  const current = () => props.options.find((o) => o.value === props.value);
+  const groups = () => {
+    const out: Array<{ name?: string; items: SelectOption[] }> = [];
+    for (const o of props.options) {
+      const last = out.at(-1);
+      if (last && last.name === o.group) last.items.push(o);
+      else out.push({ name: o.group, items: [o] });
+    }
+    return out;
+  };
+  return (
+    <Popover
+      role="listbox"
+      keepMounted
+      ariaLabel={props.ariaLabel}
+      title={props.title ?? current()?.hint ?? props.ariaLabel}
+      triggerClass={`select-trigger ${props.class ?? ""}`}
+      panelClass="select-panel"
+      placement={props.placement ?? "bottom-start"}
+      width={props.width ?? 260}
+      disabled={props.disabled}
+      focusSelector="[aria-selected=true]"
+      label={
+        <>
+          <Show when={props.prefix}><span class="select-k">{props.prefix}</span></Show>
+          <span class="select-v truncate">{current()?.label ?? props.placeholder ?? "请选择"}</span>
+          <Icon name="down" size={13} class="select-caret" />
+        </>
+      }
+    >
+      {(close) => (
+        <div class="menu">
+          <For each={groups()}>
+            {(g) => (
+              <>
+                <Show when={g.name}><div class="select-group">{g.name}</div></Show>
+                <For each={g.items}>
+                  {(o) => (
+                    <button
+                      type="button"
+                      role="option"
+                      class={o.value === props.value ? "menu-item select-option on" : "menu-item select-option"}
+                      aria-selected={o.value === props.value}
+                      disabled={o.disabled}
+                      title={o.hint}
+                      data-value={o.value}
+                      onClick={() => { close(); if (o.value !== props.value) props.onChange(o.value); }}
+                    >
+                      <span class="select-label">{o.label}</span>
+                      <Show when={o.hint}><small class="menu-hint">{o.hint}</small></Show>
+                      <Show when={o.value === props.value}><Icon name="check" size={14} class="select-check" /></Show>
+                    </button>
+                  )}
+                </For>
+              </>
+            )}
+          </For>
+        </div>
+      )}
+    </Popover>
   );
 }
 

@@ -1,14 +1,14 @@
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Show, createMemo } from "solid-js";
+import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
-import { ToolActivity } from "./ToolActivity.tsx";
-import { toolEventsForMessage } from "./toolTimeline.ts";
+import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
+import { eventsByTurn, hasDurableParts, turnFlow } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
-import type { LiveBlock, SessionView, TimelineMessage } from "./types.ts";
+import type { DurableEvent, LiveBlock, SessionView, TimelineMessage } from "./types.ts";
 import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
@@ -41,7 +41,33 @@ export function hasVisibleContent(m: TimelineMessage): boolean {
 export function MessageList(props: MessageListProps) {
   const messages = () => props.session?.messages ?? [];
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
-  const ids = createMemo(() => messages().filter(hasVisibleContent).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
+  const turns = createMemo(() => eventsByTurn(props.session?.events ?? []));
+  /** 每条助手/工具消息归属的用户消息 / Owning user message of every assistant/tool message. */
+  const owners = createMemo(() => {
+    const map = new Map<string, string>();
+    let owner = "";
+    for (const m of messages()) { if (m.role === "user") owner = m.message_id; else if (owner) map.set(m.message_id, owner); }
+    return map;
+  });
+  /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
+  const partTurns = createMemo(() => {
+    const set = new Set<string>();
+    for (const [id, evs] of turns()) if (hasDurableParts(evs)) set.add(id);
+    return set;
+  });
+  const footers = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const m of messages()) { const o = owners().get(m.message_id); if (o && partTurns().has(o) && m.role === "assistant") map.set(o, m.message_id); }
+    return new Set(map.values());
+  });
+  const partMessageIds = createMemo(() => new Set((props.session?.events ?? []).filter((e) => e.type === "message.part").map((e) => String(e.data.message_id ?? ""))));
+  const ids = createMemo(() => messages().filter((m) => {
+    const o = owners().get(m.message_id);
+    if (o && partTurns().has(o)) return footers().has(m.message_id);
+    return hasVisibleContent(m);
+  }).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
+  const live = () => props.live.filter((b) => !partMessageIds().has(b.message_id));
+  const lastUser = createMemo(() => [...messages()].reverse().find((m) => m.role === "user")?.message_id);
   const userTurn = createMemo(() => {
     const turns = new Map<string, number>();
     let n = 0;
@@ -68,7 +94,7 @@ export function MessageList(props: MessageListProps) {
         )}
       </For>
       <Show
-        when={ids().length > 0 || props.live.length > 0}
+        when={ids().length > 0 || live().length > 0}
         fallback={
           <Show when={!props.noProvider}>
             <div class="empty-state">
@@ -85,6 +111,7 @@ export function MessageList(props: MessageListProps) {
                 <>
                   <MessageItem
                     msg={msg()}
+                    footer={footers().has(id)}
                     turn={userTurn().get(id)}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
@@ -95,8 +122,9 @@ export function MessageList(props: MessageListProps) {
                     onFeedback={props.onFeedback}
                   />
                   <Show when={msg().role === "user"}>
-                    <ToolActivity
-                      events={toolEventsForMessage(props.session?.events ?? [], id)}
+                    <TurnBody
+                      events={turns().get(id) ?? []}
+                      running={!!props.session?.activeRunId && lastUser() === id}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
                     />
                   </Show>
@@ -105,7 +133,7 @@ export function MessageList(props: MessageListProps) {
             </Show>
           )}
         </For>
-        <For each={props.live}>
+        <For each={live()}>
           {(block) => (
             <article class={`msg msg-${block.role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block.rev}`}>
               <div class="msg-meta">
@@ -131,7 +159,51 @@ export function MessageList(props: MessageListProps) {
   );
 }
 
+const PRE_TYPES = (t: string) => t.startsWith("prefetch.") || t === "tier.decision";
+
+/**
+ * 一轮的助手侧内容：预取/选档卡在上；有持久分块时按 seq 穿插“思考 → 文字 → 工具 → 文字”，
+ * 否则（旧历史）沿用工具折叠行 / A turn's assistant side, interleaved by seq when durable parts exist.
+ */
+function TurnBody(props: { events: DurableEvent[]; running: boolean; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+  const [now, setNow] = createSignal(Date.now());
+  onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
+  const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
+  const parts = createMemo(() => hasDurableParts(props.events));
+  const flow = createMemo(() => (parts() ? turnFlow(props.events) : []));
+  const callData = createMemo(() => {
+    const byCall = new Map<string, DurableEvent[]>();
+    for (const e of props.events) {
+      const id = e.data?.call_id;
+      if (typeof id === "string" && (e.type === "tool.state" || e.type.startsWith("subagent."))) (byCall.get(id) ?? byCall.set(id, []).get(id)!).push(e);
+    }
+    return byCall;
+  });
+  const rest = createMemo(() => props.events.filter((e) => !PRE_TYPES(e.type)));
+  return (
+    <>
+      <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
+      <Show when={parts()} fallback={<ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />}>
+        <article class="msg msg-assistant turn-flow">
+          <div class="msg-meta"><span class="role">助手</span><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
+          <For each={flow()}>
+            {(seg, i) => {
+              if (seg.kind === "tool") {
+                const tool = () => toolActivity(callData().get(seg.callId) ?? [])[0];
+                return <Show when={tool()}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>;
+              }
+              if (seg.kind === "reasoning") return <Thinking reasoning={seg.text} live={props.running && i() === flow().length - 1} foldId={`think:${seg.key}`} />;
+              return <div class="msg-body"><Markdown text={seg.text} /></div>;
+            }}
+          </For>
+        </article>
+      </Show>
+    </>
+  );
+}
+
 function MessageItem(props: {
+  footer?: boolean;
   msg: TimelineMessage;
   turn?: number;
   pinned: boolean;
@@ -168,7 +240,7 @@ function MessageItem(props: {
   };
 
   return (
-    <article class={`msg msg-${isUser() ? "user" : "assistant"}${failed() ? " is-failed" : ""}`} data-message-id={m().message_id}>
+    <article class={`msg msg-${isUser() ? "user" : "assistant"}${failed() ? " is-failed" : ""}${props.footer ? " msg-footer" : ""}`} data-message-id={m().message_id}>
       <Show when={failed()}>
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>发送失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
       </Show>
@@ -186,21 +258,26 @@ function MessageItem(props: {
         when={!isUser() && m().role !== "tool"}
         fallback={<Show when={isUser()}><div class="bubble"><span class="sr-only">你：</span><Markdown text={m().text} /><MessageAttachments items={m().attachments} delivery={m().attachmentDelivery}/></div></Show>}
       >
-        <div class="msg-meta">
-          <span class="role">{roleLabel(m().role)}</span>
-          <Show when={m().actualModel}><span class="muted" title="实际响应的模型">{m().actualModel}</span></Show>
-          <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
-        </div>
-        <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} foldId={`think:${m().message_id}`} />
+        <Show when={!props.footer} fallback={<Show when={!m().reasoning}><Thinking tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus ?? "unknown"} /></Show>}>
+          <div class="msg-meta">
+            <span class="role">{roleLabel(m().role)}</span>
+            <Show when={m().actualModel}><span class="muted" title="实际响应的模型">{m().actualModel}</span></Show>
+            <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
+          </div>
+          <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={`think:${m().message_id}`} />
+        </Show>
         <Show when={modelMismatch(m().selectedModel, m().actualModel)}>
           <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>所选模型与实际模型不一致：{m().selectedModel} → {m().actualModel}</div></div>
         </Show>
-        <div class="msg-body"><Markdown text={m().text} /></div>
+        <Show when={!props.footer}><div class="msg-body"><Markdown text={m().text} /></div></Show>
       </Show>
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => props.onLoadFull(m())}>加载完整正文</button>
       </Show>
       <div class="msg-actions" hidden={m().role === "tool"}>
+        <Show when={props.footer && (m().actualModel || props.pinned)}>
+          <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>
+        </Show>
         <div class="hover-ops" role="toolbar" aria-label="消息操作">
           <For each={actions()}>
             {(a) => (
