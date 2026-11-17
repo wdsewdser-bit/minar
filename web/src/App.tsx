@@ -598,9 +598,10 @@ export function App() {
     setActionFeedback("正在新建会话…");
     try {
       const res = await safeRpc(() =>
+      const defaultTitle = `会话 ${Object.keys(state().sessions).length + 1}`;
         client.mutate<{ session_id?: string }>("session.create", {
           workspace_id: "default",
-          title: `会话 ${Object.keys(state().sessions).length + 1}`,
+          title: defaultTitle,
           baseline_tier: defaultBaselineTier(),
           policy_id: "default",
         }),
@@ -608,11 +609,11 @@ export function App() {
       if (res.ok && res.value?.session_id) {
         const sid = res.value.session_id;
         setSessionTab("active");
-        dispatch({ type: "session.select", sessionId: sid });
+        dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         setView("chat");
         setShowSessionsMobile(false);
         await safeRpc(() => client.addSessions([sid]));
-        dispatch({ type: "session.select", sessionId: sid });
+        dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         await refreshSessionDirectory();
         setActionFeedback("已创建并进入新会话");
       } else {
@@ -661,12 +662,13 @@ export function App() {
       if (created?.session_id) {
         const sid = created.session_id;
         setCreateModalOpen(false);
+        const createdTitle = String(built.params.title ?? "");
         setSessionTab("active");
-        dispatch({ type: "session.select", sessionId: sid });
+        dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
         setView("chat");
         setShowSessionsMobile(false);
         await safeRpc(() => client.addSessions([sid]));
-        dispatch({ type: "session.select", sessionId: sid });
+        dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
         await refreshSessionDirectory();
         setActionFeedback("已创建并进入新会话");
       }
@@ -1033,7 +1035,7 @@ export function App() {
                         setShowSessionsMobile(false);
                       }}
                     >
-                      <div class="session-title">{sess.title}</div>
+                      <div class="session-title">{sess.title || "会话 / Session"}</div>
                       <div class="muted small">
                         {sess.active_tier} · {sess.activeRunId ? "运行中" : "空闲"}
                         {sess.workspaceId && sess.workspaceId !== "default"
@@ -1078,7 +1080,7 @@ export function App() {
           <section class="chat-pane">
             <div class="chat-toolbar">
               <div>
-                <strong>{activeSession()?.title ?? "未选择会话 / No Session"}</strong>
+                <strong>{activeSession() ? (activeSession()?.title || "会话 / Session") : "未选择会话 / No Session"}</strong>
                 <Show when={activeSession()}><div class="row-gap">
                   <select aria-label="会话档位 / Session tier" disabled={updatingSession() || !!activeSession()?.activeRunId} value={activeSession()?.baseline_tier} onChange={e=>void changeSession({baseline_tier:e.currentTarget.value})}>
                     <For each={state().tiers}>{t=><option value={t.tier} disabled={!tierReady(t.tier)}>{t.tier}{tierReady(t.tier)?"":" · 未配置 / Not configured"}</option>}</For>
@@ -1480,7 +1482,7 @@ export function App() {
               onClick={(e) => e.stopPropagation()}
             >
               <h3 id="delete-session-title">确认删除会话</h3>
-              <p>确定要永久删除会话「<strong>{target().title}</strong>」吗？</p>
+              <p>确定要永久删除会话「<strong>{target().title || "会话 / Session"}</strong>」吗？</p>
               <p class="muted small">
                 删除后将彻底清除该会话的事件、消息、检查点、账本、工作集及不再被引用的文件快照，且无法恢复。
               </p>

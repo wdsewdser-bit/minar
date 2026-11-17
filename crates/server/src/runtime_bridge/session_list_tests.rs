@@ -375,3 +375,87 @@ async fn session_create_validates_explicit_workspace_path_and_lists_workspaces()
     assert!(workspaces.iter().any(|w| w["workspace_id"] == "default"));
     assert!(workspaces.iter().any(|w| w["workspace_id"] == ws1));
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn first_user_message_sets_server_title_once_and_explicit_titles_stay() {
+    let f = Fixture::new();
+    let sid = create_named(&f, "title-create-1", "会话 9");
+    f.model
+        .scripts
+        .lock()
+        .unwrap()
+        .push_back(vec![ModelEvent::TextDelta { text: "reply".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "title-send-1",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "Fix the worker startup\nwith the long path C:/repo/src/main.rs"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+
+    let changed = f.events(&sid, "session.changed");
+    assert_eq!(changed.len(), 1, "the first user message emits exactly one title change");
+    assert_eq!(changed[0]["patch"]["title"], "Fix the worker startup");
+    assert_eq!(changed[0]["revision_reason"], "first_user_message");
+    let listed = f.service.session_list(json!({})).unwrap();
+    assert_eq!(listed["items"][0]["title"], "Fix the worker startup");
+
+    // A restart/replay sees the same canonical title.
+    let restarted = f.restart();
+    let replayed = restarted.session_list(json!({})).unwrap();
+    assert_eq!(replayed["items"][0]["title"], "Fix the worker startup");
+
+    // Later messages never rewrite a settled title.
+    f.model
+        .scripts
+        .lock()
+        .unwrap()
+        .push_back(vec![ModelEvent::TextDelta { text: "reply 2".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "title-send-2",
+                json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "second message"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&sid).await;
+    assert_eq!(f.events(&sid, "session.changed").len(), 1);
+    assert_eq!(f.service.session_list(json!({})).unwrap()["items"][0]["title"], "Fix the worker startup");
+
+    // An explicit title is never replaced by the first message.
+    let explicit = create_named(&f, "title-create-2", "Deploy fix");
+    f.model
+        .scripts
+        .lock()
+        .unwrap()
+        .push_back(vec![ModelEvent::TextDelta { text: "reply 3".into() }]);
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "title-send-3",
+                json!({"session_id": explicit, "skip_prefetch": true, "content": [{"type": "text", "text": "automatic title text"}]}),
+            ),
+        )
+        .await
+        .unwrap();
+    f.finalized(&explicit).await;
+    assert!(f.events(&explicit, "session.changed").is_empty());
+    let explicit_item = f
+        .service
+        .session_list(json!({}))
+        .unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["session_id"] == explicit)
+        .cloned()
+        .unwrap();
+    assert_eq!(explicit_item["title"], "Deploy fix");
+}

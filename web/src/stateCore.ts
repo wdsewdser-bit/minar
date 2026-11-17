@@ -76,7 +76,7 @@ export function runPhaseLabel(events: DurableEvent[], activeRunId: string | null
 export function createEmptySession(sessionId: string, title?: string): SessionView {
   return {
     session_id: sessionId,
-    title: title ?? sessionId,
+    title: title ?? "",
     baseline_tier: "med",
     active_tier: "med",
     events: [],
@@ -287,7 +287,7 @@ export type StateAction =
   | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
-  | { type: "session.select"; sessionId: string }
+  | { type: "session.select"; sessionId: string; title?: string }
   | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
@@ -388,7 +388,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       break;
     }
     case "input.enqueued": {
-      if(/^(?:会话 \/ Session|Session|会话) \d+$/.test(next.title) && !next.messages.some(m=>m.role==="user")){next={...next,title:String(d.text??"").trim().slice(0,36)||next.title};}
+      // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
+      // Titles come only from the server session field; input events never derive titles locally.
       const id=String(d.message_id ?? d.input_id ?? "");
       next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true})};
       break;
@@ -842,7 +843,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       return {
         ...state,
         activeSessionId: action.sessionId,
-        sessions:{...state.sessions,[action.sessionId]:state.sessions[action.sessionId]??createEmptySession(action.sessionId)},
+        sessions:{...state.sessions,[action.sessionId]:state.sessions[action.sessionId]??createEmptySession(action.sessionId, action.title)},
       };
     }
 
@@ -869,8 +870,14 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           ...prev,
           workspaceId: item.workspace_id ?? prev.workspaceId,
           workspacePath: item.workspace_path ?? prev.workspacePath,
-          title: item.title ?? prev.title,
+          title: staleTitle ? prev.title : (item.title ?? prev.title),
           baseline_tier: item.baseline_tier ?? prev.baseline_tier,
+        // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
+        // A directory response can arrive after newer session events; an older snapshot must not revert the title.
+        const staleTitle =
+          typeof item.title === "string" &&
+          Boolean(prev.lastEventGseq) &&
+          compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
           active_tier: item.active_tier ?? prev.active_tier,
           archived:
             typeof item.archived === "boolean"

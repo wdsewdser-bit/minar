@@ -4134,6 +4134,8 @@ impl RuntimeService {
                     }
                     let current_seq: i64 = tx.query_row(
                         "SELECT last_seq FROM stream WHERE id = ?1",
+        let auto_title_text = user_text.clone();
+        let title_evt_id = format!("evt_{}", auth::random_secret()?);
                         [&sid_tx],
                         |r| r.get(0),
                     )?;
@@ -4158,7 +4160,7 @@ impl RuntimeService {
                     )?;
                     let acc = json!({
                         "input_id": inp_tx,
-                        "seq": next_seq.to_string(),
+                        "seq": final_seq.to_string(),
                         "status": "queued",
                         "effective_at": "next_turn",
                     });
@@ -4178,6 +4180,41 @@ impl RuntimeService {
                 let was_cancelling = self
                     .registry
                     .agy_bridge()
+                    // 首条用户消息把占位标题固化为规范标题；标题只由服务端决定。
+                    // The first user message replaces a placeholder title; only the server decides titles.
+                    let prev_title: String = tx.query_row(
+                        "SELECT title FROM session WHERE id=?1",
+                        [&sid_tx],
+                        |r| r.get(0),
+                    )?;
+                    let auto_title = if is_placeholder_session_title(&prev_title) {
+                        derive_session_title(&auto_title_text)
+                    } else {
+                        None
+                    };
+                    let mut final_seq = next_seq;
+                    if let Some(title) = auto_title {
+                        final_seq = next_seq + 1;
+                        tx.execute(
+                            "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
+                            (&title, now, &sid_tx),
+                        )?;
+                        tx.execute(
+                            "UPDATE stream SET last_seq=?1 WHERE id=?2",
+                            (final_seq, &sid_tx),
+                        )?;
+                        let payload = serde_json::to_string(&json!({
+                            "session_id": sid_tx,
+                            "patch": { "title": title },
+                            "revision_reason": "first_user_message",
+                        }))?;
+                        tx.execute(
+                            "INSERT INTO event (
+                                event_id, stream_id, seq, type, event_version, at_ms, payload_json
+                             ) VALUES (?1, ?2, ?3, 'session.changed', 1, ?4, ?5)",
+                            (&title_evt_id, &sid_tx, final_seq, now, &payload),
+                        )?;
+                    }
                     .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
                 let claude_run_before = self
                     .registry
@@ -5082,6 +5119,32 @@ fn tier_to_str(t: Tier) -> &'static str {
 fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
     match s {
         "off" => Ok(ThinkingLevel::Off),
+/// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。
+/// Whether a title is still the creation-time placeholder; one server-side rule for every client.
+fn is_placeholder_session_title(raw: &str) -> bool {
+    let title = raw.trim();
+    if title.is_empty() || title.eq_ignore_ascii_case("new session") || title == "新会话" {
+        return true;
+    }
+    let rest = title.strip_prefix("会话").unwrap_or(title);
+    let rest = rest.trim_start_matches(|c: char| c == '/' || c.is_whitespace());
+    let rest = rest.strip_prefix("Session").unwrap_or(rest).trim();
+    !rest.is_empty() && rest.chars().all(|c| c.is_ascii_digit())
+}
+
+/// 用首条用户消息的首行生成规范标题（折叠空白，最多 36 个字符）。
+/// Build the canonical title from the first non-empty line of the first user message.
+fn derive_session_title(text: &str) -> Option<String> {
+    let line = text.lines().map(str::trim).find(|line| !line.is_empty())?;
+    let collapsed = line.split_whitespace().collect::<Vec<_>>().join(" ");
+    let title: String = collapsed.chars().take(36).collect();
+    if title.is_empty() {
+        None
+    } else {
+        Some(title)
+    }
+}
+
         "low" => Ok(ThinkingLevel::Low),
         "medium" => Ok(ThinkingLevel::Medium),
         "high" => Ok(ThinkingLevel::High),
