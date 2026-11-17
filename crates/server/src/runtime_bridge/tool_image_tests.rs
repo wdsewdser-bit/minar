@@ -10,6 +10,7 @@ async fn tool_images_survive_discarded_run_code_returns_and_untrusted_values_do_
         dir.path().join("profile"),
         Duration::from_secs(60),
     );
+    let _shutdown = super::browser::BrowserShutdown(service.clone());
     let mut features = HarnessFeatures::ultra_saver();
     features.enable_rationale = false;
     features.enable_anti_slump = false;

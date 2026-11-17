@@ -1362,6 +1362,10 @@ where
         }
 
         self.shutdown_and_drain(&mut rx).await;
+        // Release the store, backend, and tool runner before waking shutdown callers.
+        let status = self.shutdown_status.clone();
+        drop(self);
+        status.send_replace(Some(Ok(())));
         if let Some(tx) = shutdown_reply {
             let _ = tx.send(());
         }
@@ -1435,7 +1439,6 @@ where
         {
             tracing::warn!(session_id = %self.session_id.0, "timed out waiting for aborted session step/tool tasks; cancellation remains signalled");
         }
-        self.shutdown_status.send_replace(Some(Ok(())));
     }
 
     async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {

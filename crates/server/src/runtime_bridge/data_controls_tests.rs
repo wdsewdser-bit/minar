@@ -44,6 +44,7 @@ async fn ui2_context_and_provider_class_queries() {
  let f=Fixture::new();let sid=f.create();let value=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(value["current_provider"]["provider_class"],"custom_api");assert_eq!(value["current_provider"]["cache_only"],true);assert!(value["current_provider"]["quota_bucket_ids"].as_array().unwrap().is_empty());assert_eq!(value["context_usage"]["source"],"local_estimated");assert!(value["context_usage"]["context_window"].is_null());
  assert_eq!(crate::usage::provider_class("claude-bridge"),"claude-bridge");assert_eq!(crate::usage::provider_class("chatgpt"),"gpt");assert_eq!(crate::usage::provider_class("agy"),"agy");
  let gpt=value["quota_buckets"].as_array().unwrap().iter().find(|b|b["provider_id"]=="chatgpt").unwrap();assert!(gpt["five_hour"]["used_percent"].is_null());assert_eq!(gpt["unavailable_reason"],"暂无数据");
+ f.shutdown().await;
 }
 
 #[tokio::test]
@@ -80,6 +81,7 @@ async fn ui2_delete_requires_confirmation_retains_invalid_references() {
     assert!(providers.iter().all(|p|p["provider_id"]!="test"));
     assert_eq!(providers.iter().filter(|p|p["provider_id"]=="chatgpt").count(),1);
     let disk:Value=serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap();assert_eq!(disk["providers"],json!([]));
+    f.shutdown().await;
 }
 #[tokio::test]
 async fn ui2_pending_submission_blocks_force_delete() {

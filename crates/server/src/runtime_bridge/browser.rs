@@ -168,6 +168,19 @@ fn failure(message: String) -> ToolExecResult {
 }
 
 #[cfg(test)]
+pub(super) struct BrowserShutdown(pub(super) harness_tools::browser::BrowserService);
+
+#[cfg(test)]
+impl Drop for BrowserShutdown {
+    fn drop(&mut self) {
+        let status = self.0.shutdown();
+        if !std::thread::panicking() {
+            assert_eq!(status["cleanup_complete"], true);
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use crate::runtime_bridge::w11_review_tests::Fixture;
@@ -261,14 +274,7 @@ mod tests {
             f.service.dispatcher.clone(),
             f.service.permissions.clone(),
         );
-        struct Shutdown(harness_tools::browser::BrowserService);
-        impl Drop for Shutdown {
-            fn drop(&mut self) {
-                let status = self.0.shutdown();
-                assert_eq!(status["cleanup_complete"], true);
-            }
-        }
-        let _shutdown = Shutdown(service.clone());
+        let _shutdown = BrowserShutdown(service.clone());
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
             images: Vec::new(),

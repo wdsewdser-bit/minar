@@ -133,6 +133,8 @@ impl BrowserService {
                                 let pid=b.process.pid();b.shutdown().await;
                                 status=json!({"pid":pid,"cleanup_complete":b.process.terminate()});
                             }
+                            // Reject further requests before acknowledging completed cleanup.
+                            rx.close();
                             let _=r.reply.send(status);break;
                         }
                         if let Some(b) = browser.as_mut() { b.close_session(r.session).await; }

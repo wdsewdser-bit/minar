@@ -154,7 +154,7 @@ async fn child_custom_provider_pauses_when_ttl_changes() {
         registry.cache_keepalive.status.lock().unwrap()[child]["reason"],
         "ttl_configuration_changed"
     );
-    registry.stop_child_keepers();
+    f.shutdown().await;
 }
 fn probe_request(sid: &str, provider: &str) -> PreparedRequest {
     PreparedRequest {
