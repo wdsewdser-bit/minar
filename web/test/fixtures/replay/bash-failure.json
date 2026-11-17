@@ -1,0 +1,515 @@
+{
+  "version": 1,
+  "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+  "events": [
+    {
+      "gseq": "60",
+      "event_id": "evt_c5943de8c7cdcffa807e1144fa92c0adfac9dceb967019cddf4232e55fddbbe2",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "1",
+      "type": "session.created",
+      "event_version": 1,
+      "at_ms": 1794843794730,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "active_tier": "med",
+        "backend": "claude-bridge",
+        "baseline_tier": "med",
+        "explicit_model": null,
+        "features": {
+          "enable_anti_slump": true,
+          "enable_bash_compress": true,
+          "enable_inline_notes": true,
+          "enable_prefetch": true,
+          "enable_rationale": true,
+          "enable_rewind_squash": true,
+          "enable_silent_preflight": true,
+          "enable_skeletal_handoff": true,
+          "enable_thinking_tail_strip": true,
+          "tool_surface_mode": "compact_2"
+        },
+        "model": "sonnet",
+        "policy_id": "default",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+        "thinking": "medium",
+        "title": "会话 / Session 4",
+        "workspace_id": "default"
+      }
+    },
+    {
+      "gseq": "62",
+      "event_id": "evt_d7f9b9678aad9f1b7f47571b0089f92fa01a98864007836ed6dd6cd96a3732d6",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "2",
+      "type": "session.changed",
+      "event_version": 1,
+      "at_ms": 1794843800048,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "patch": {
+          "baseline_tier": "low",
+          "explicit_model": null,
+          "thinking": null
+        },
+        "revision_reason": "session.update",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f"
+      }
+    },
+    {
+      "gseq": "63",
+      "event_id": "evt_7dec5c528b559a1df46eac58a3783f37d6c39793873a6ded373c8b8f8ce65954",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "3",
+      "type": "session.changed",
+      "event_version": 1,
+      "at_ms": 1794843801867,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "patch": {
+          "explicit_model": "claude-bridge/haiku",
+          "thinking": "high"
+        },
+        "revision_reason": "session.update",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f"
+      }
+    },
+    {
+      "gseq": "64",
+      "event_id": "evt_686e58594cb88682fb71a550de92133b60cc86d96a8bff1f93481e7ca9a8104d",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "4",
+      "type": "input.enqueued",
+      "event_version": 1,
+      "at_ms": 1794843804274,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "content_deferred": false,
+        "content_ref": {
+          "blake3": "b861842a16c3aa111ccf1562be3888306b67dbb2e44cd635a84c1c65fd91ad6b",
+          "bytes": 21,
+          "media_type": "text/plain",
+          "rev_short": "b861842a"
+        },
+        "device_id": "20381d8a0107aa2fc9f2c7c0dd6748b63843bafa16534afd4d98c7ffe00c5068",
+        "input_id": "inp_53e9e14c1b65394e0c6670d008148fb82d98b2faefb0da73b71d539774176ebc",
+        "message_id": "umsg_c2c2b78f9f5f53010bb5ed78781991afb9c140387904bd6ce7aae1fefdfc7380",
+        "requested_delivery": "steer",
+        "text": "我电脑时区是？"
+      }
+    },
+    {
+      "gseq": "65",
+      "event_id": "evt_6b4fdd090ae528034f55ddfe606e8688943e97d24e750db5a4b10828a3a48e3c",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "5",
+      "type": "prefetch.completed",
+      "event_version": 1,
+      "at_ms": 1794843804279,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "action": "pass",
+        "duration_ms": 0,
+        "input_id": "inp_53e9e14c1b65394e0c6670d008148fb82d98b2faefb0da73b71d539774176ebc",
+        "model_id": "haiku",
+        "slices": [],
+        "tier": "low"
+      }
+    },
+    {
+      "gseq": "66",
+      "event_id": "evt_badd1ada3846e4535538041109d2e2cbc371f2a9db9bb5bd33d8871e43035281",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "6",
+      "type": "run.started",
+      "event_version": 1,
+      "at_ms": 1794843804282,
+      "operation_id": null,
+      "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+      "data": {
+        "backend": "claude-bridge",
+        "model": "haiku",
+        "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+        "thinking": "high",
+        "tier": "low"
+      }
+    },
+    {
+      "gseq": "67",
+      "event_id": "evt_237f0d697e7953c7a49c89df582e68fa743becd8cd0493a72e49bd81cc3a9d82",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "7",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843809449,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "2",
+        "effect_class": "exec",
+        "name": "bash",
+        "rationale": "查询 Windows 系统时区 ID 与 UTC 偏移，直接回答用户问题。",
+        "state": "running"
+      }
+    },
+    {
+      "gseq": "68",
+      "event_id": "evt_ce0281760d564f185837888ff050985ca53b3d4f1a38a21115acbfe1d5b1618f",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "8",
+      "type": "permission.requested",
+      "event_version": 1,
+      "at_ms": 1794843809453,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "action": "bash",
+        "call_id": "2",
+        "expires_at_ms": 1794844109453,
+        "permission_id": "perm_06223a5e568d9a4e33f62c17a68e0ea6ba1f8c22e26493e83b89f50239ea9a5c",
+        "preview": "Get-TimeZone | Format-List Id, DisplayName, StandardName, BaseUtcOffset, SupportsDaylightSavingTime",
+        "resources": [
+          "Get-TimeZone | Format-List Id, DisplayName, StandardName, BaseUtcOffset, SupportsDaylightSavingTime"
+        ],
+        "rule_matches": []
+      }
+    },
+    {
+      "gseq": "69",
+      "event_id": "evt_794698caf39bf9a57461eb55fb5d59a361d5450888ce7cf9518f45b005c7fe15",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "9",
+      "type": "permission.resolved",
+      "event_version": 1,
+      "at_ms": 1794843817241,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "by_device_id": "20381d8a0107aa2fc9f2c7c0dd6748b63843bafa16534afd4d98c7ffe00c5068",
+        "decision": "once",
+        "permission_id": "perm_06223a5e568d9a4e33f62c17a68e0ea6ba1f8c22e26493e83b89f50239ea9a5c",
+        "reason": "user_reply"
+      }
+    },
+    {
+      "gseq": "70",
+      "event_id": "evt_2241dde528e3a517f43b571a4b5f9821862ce79b27e9df3b3b6650ea2879160c",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "10",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843817247,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "2",
+        "effect_class": "exec",
+        "error": "json error: unknown variant `powershell`, expected one of `auto`, `cmd`, `power_shell`, `sh`",
+        "name": "bash",
+        "state": "failed"
+      }
+    },
+    {
+      "gseq": "71",
+      "event_id": "evt_8ec68db7ef88199e802c6950271065ca7513506fc67900bd44a2dc676b641530",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "11",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843818299,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "3",
+        "effect_class": "exec",
+        "name": "bash",
+        "rationale": null,
+        "state": "running"
+      }
+    },
+    {
+      "gseq": "72",
+      "event_id": "evt_a8aefa02607c631a45aeafebf6f9fbeeeb735674447ed31b0509e5a7be1e3ccf",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "12",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843818302,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "3",
+        "effect_class": "exec",
+        "error": "MISSING_RATIONALE: enable_rationale is true: rationale requires at least 15 non-whitespace characters (got 0)",
+        "name": "bash",
+        "state": "failed"
+      }
+    },
+    {
+      "gseq": "73",
+      "event_id": "evt_47692a4147ed60bcb391c4ac56ae811c949e7ade958b4ccb9425e63ccb63b628",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "13",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843819514,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "4",
+        "effect_class": "exec",
+        "name": "bash",
+        "rationale": "查询 Windows 系统时区 ID 与 UTC 偏移，直接回答用户关于电脑时区的问题。",
+        "state": "running"
+      }
+    },
+    {
+      "gseq": "74",
+      "event_id": "evt_155f7ddd84d8daa7d4bdf7b2d6d30a884ab5de01647cd8b0682d5c27de1f81e8",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "14",
+      "type": "permission.requested",
+      "event_version": 1,
+      "at_ms": 1794843819517,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "action": "bash",
+        "call_id": "4",
+        "expires_at_ms": 1794844119517,
+        "permission_id": "perm_f56ec26145a81b179e0cfa4aca732816cf55f14a7089cd1f07c8242c91da696f",
+        "preview": "Get-TimeZone | Format-List Id, DisplayName, StandardName, BaseUtcOffset, SupportsDaylightSavingTime",
+        "resources": [
+          "Get-TimeZone | Format-List Id, DisplayName, StandardName, BaseUtcOffset, SupportsDaylightSavingTime"
+        ],
+        "rule_matches": []
+      }
+    },
+    {
+      "gseq": "75",
+      "event_id": "evt_7304fc6879ddb70ceacccc37604efde939e25ce677defee497970669fa3b0742",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "15",
+      "type": "permission.resolved",
+      "event_version": 1,
+      "at_ms": 1794843821293,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "by_device_id": "20381d8a0107aa2fc9f2c7c0dd6748b63843bafa16534afd4d98c7ffe00c5068",
+        "decision": "once",
+        "permission_id": "perm_f56ec26145a81b179e0cfa4aca732816cf55f14a7089cd1f07c8242c91da696f",
+        "reason": "user_reply"
+      }
+    },
+    {
+      "gseq": "76",
+      "event_id": "ev-job-job-exec-01a1e507-44f3-73f6-84f0-9a28973bd812-5-01a1e507-44f3-73f6-84f0-9a28973bd814",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "16",
+      "type": "job.changed",
+      "event_version": 1,
+      "at_ms": 1794843821299,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "job_id": "job-exec-01a1e507-44f3-73f6-84f0-9a28973bd812",
+        "kind": "exec",
+        "output_refs": [],
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+        "state": "running"
+      }
+    },
+    {
+      "gseq": "77",
+      "event_id": "ev-job-job-exec-01a1e507-44f3-73f6-84f0-9a28973bd812-6-01a1e507-46dd-72fb-8362-8b6c4940a673",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "17",
+      "type": "job.changed",
+      "event_version": 1,
+      "at_ms": 1794843821789,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "job_id": "job-exec-01a1e507-44f3-73f6-84f0-9a28973bd812",
+        "kind": "exec",
+        "output_refs": [
+          {
+            "blake3": "2c023aea5a662e849009b3780b5e27d5f6f8291ca7c507282dba17ede9f6e54f",
+            "bytes": 256,
+            "media_type": "text/plain; charset=utf-8",
+            "rev_short": "2c023aea"
+          },
+          {
+            "blake3": "871bc8da41bc3999406661dd9030853bf16d2acc68c0d0d147ec2e373f678dea",
+            "bytes": 386,
+            "media_type": "application/json",
+            "rev_short": "871bc8da"
+          }
+        ],
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+        "state": "succeeded"
+      }
+    },
+    {
+      "gseq": "78",
+      "event_id": "evt_4b1c62f3cbf9e9a43a247f18b53bfa633e13a0d0bc22ddbf2d65b8e12f812323",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "18",
+      "type": "tool.state",
+      "event_version": 1,
+      "at_ms": 1794843821792,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "call_id": "4",
+        "effect_class": "exec",
+        "name": "bash",
+        "state": "completed"
+      }
+    },
+    {
+      "gseq": "79",
+      "event_id": "ev-msg-18e890f2b4897824-9dd8-11",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "19",
+      "type": "message.finalized",
+      "event_version": 1,
+      "at_ms": 1794843823592,
+      "operation_id": null,
+      "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+      "data": {
+        "complete": true,
+        "content_ref": {
+          "blake3": "bcaf3eebc4f63c8396638d4598026626303d6ab35825c7cf5866567b92ede6c0",
+          "bytes": 306,
+          "media_type": "application/json",
+          "rev_short": "bcaf3eeb"
+        },
+        "extracted_notes": [],
+        "finish": "stop",
+        "message_id": "umsg_c2c2b78f9f5f53010bb5ed78781991afb9c140387904bd6ce7aae1fefdfc7380",
+        "role": "user"
+      }
+    },
+    {
+      "gseq": "80",
+      "event_id": "ev-msg-18e890f2b48bd2e0-9dd8-12",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "20",
+      "type": "message.finalized",
+      "event_version": 1,
+      "at_ms": 1794843823592,
+      "operation_id": null,
+      "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+      "data": {
+        "complete": true,
+        "content_ref": {
+          "blake3": "977407838eb9fc16ba761f134195411c7a5b5035166372f6a385ab8c3e27972c",
+          "bytes": 461,
+          "media_type": "application/json",
+          "rev_short": "97740783"
+        },
+        "extracted_notes": [],
+        "finish": "stop",
+        "message_id": "msg_ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+        "role": "assistant"
+      }
+    },
+    {
+      "gseq": "81",
+      "event_id": "ev-ckpt-turn-18e890f2b48d03f4-9dd8-13",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "21",
+      "type": "checkpoint.sealed",
+      "event_version": 1,
+      "at_ms": 1794843823592,
+      "operation_id": null,
+      "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+      "data": {
+        "backend_checkpoint_ref": "ed418d92-b09e-49cc-9ad8-251735367424",
+        "checkpoint_id": "ckpt-turn-18e890f2b48727f4-9dd8-10",
+        "context_hash": "573985591e53b850687a431fe57cb0062787c4da44145ed4a37c6dd07bd1c961",
+        "file_change_cut": "80",
+        "is_tx_start": false,
+        "through_seq": 21
+      }
+    },
+    {
+      "gseq": "82",
+      "event_id": "evt_f2ad2425cd52bd91d7ffe85c2d706e8874af6e644e5208b85ef1555da899e840",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "22",
+      "type": "run.finished",
+      "event_version": 1,
+      "at_ms": 1794843823596,
+      "operation_id": null,
+      "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+      "data": {
+        "pending_input_ids": [],
+        "reason": "succeeded",
+        "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
+        "status": "succeeded"
+      }
+    },
+    {
+      "gseq": "86",
+      "event_id": "evt_8b70fea9d71a6151f3b528e3b6d85a5eb875e20cb9e6de973bae89bc291df212",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "23",
+      "type": "session.changed",
+      "event_version": 1,
+      "at_ms": 1794844703136,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "patch": {
+          "explicit_model": "claude-bridge/haiku",
+          "thinking": "low"
+        },
+        "revision_reason": "session.update",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f"
+      }
+    },
+    {
+      "gseq": "1171",
+      "event_id": "evt_backfill_ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "24",
+      "type": "session.changed",
+      "event_version": 1,
+      "at_ms": 1794843804274,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "patch": {
+          "title": "我电脑时区是？"
+        },
+        "revision_reason": "legacy_title_backfill",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f"
+      }
+    },
+    {
+      "gseq": "1237",
+      "event_id": "evt_19e1bb11f9fe16c2387b6434a9bb8d7dd4006ee2ee86a27732eb6baf94df8bfd",
+      "stream_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f",
+      "seq": "25",
+      "type": "session.changed",
+      "event_version": 1,
+      "at_ms": 1794896488874,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "patch": {
+          "archived": true
+        },
+        "revision_reason": "session.update",
+        "session_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f"
+      }
+    }
+  ]
+}
