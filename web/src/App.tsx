@@ -2,7 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount }
 import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
-import {buildWarning,webCommit} from "./buildVersion.ts";
+import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { explainError, modelLabel, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
@@ -83,7 +83,9 @@ export function App() {
   const [pairBusy, setPairBusy] = createSignal(false);
   const authGeneration=new AuthGeneration();
   const [buildMismatch,setBuildMismatch]=createSignal("");
-  onMount(()=>{void fetch("/healthz",{cache:"no-store"}).then(r=>r.json()).then(info=>setBuildMismatch(buildWarning(webCommit,info.backend_commit))).catch(()=>setBuildMismatch("构建版本检查失败，无法确认前后端是同一版本"));});
+  const buildVersion = createBuildVersionCheck(webCommit, setBuildMismatch);
+  onMount(() => { void buildVersion.check(); });
+  onCleanup(buildVersion.cancel);
   const [actionFeedback,setActionFeedback]=createSignal("");
   let timelineContainer:HTMLDivElement|undefined;
   const attachTimeline=(content:HTMLDivElement)=>{onMount(()=>{if(timelineContainer){const cleanup=followTimeline(timelineContainer,content);onCleanup(cleanup);}});};
@@ -140,6 +142,7 @@ export function App() {
     onStatusChange: (status, detail) => {
       dispatch({ type: "connection.status", status, error: detail ?? null });
       if (status === "connected") {
+        void buildVersion.check();
         // 重连成功后再对一次目录，补上离线期间新建的会话 / Re-list after a reconnect to catch sessions created offline.
         if (connectedBefore) void refreshSessionDirectory();
         connectedBefore = true;
@@ -1047,7 +1050,7 @@ export function App() {
 
   const banners = () => (
     <div class="banners">
-      <Show when={buildMismatch()}><div class="banner warn" role="alert"><Icon name="alert" size={15} /><span>{zhOnly(buildMismatch())}</span></div></Show>
+      <Show when={buildMismatch()}><div class="banner warn" role="alert"><Icon name="alert" size={15} /><span>{zhOnly(buildMismatch())}</span><button type="button" onClick={() => window.location.reload()}>刷新网页</button></div></Show>
       <Show when={authSession() && state().connection.status !== "connected"}>
         <div class="banner thin conn" role="status"><span class={`status-dot status-${state().connection.status}`} aria-hidden="true" />
           <span>{state().connection.status === "connecting" ? "正在连接…" : "连接已断开，正在自动重连；恢复后自动补齐消息"}</span>
