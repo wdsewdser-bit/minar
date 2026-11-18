@@ -338,6 +338,22 @@ fn import_is_explicit_validated_and_does_not_accept_api_key_only_auth() {
         AuthError::IdentityMismatch
     );
 }
+/// 付费账号样本（数值取自 CLIProxyAPI codex_quota_test.go 的真实形状，换算成 /wham/usage 的秒数字段）：
+/// Plus 为 5 小时 + 每周；部分套餐只有每周窗口且放在 primary 位置。
+/// Paid-plan shapes from CLIProxyAPI fixtures: 5h + weekly, and weekly-only in the primary slot.
+#[test]
+fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
+    let mut q = QuotaSnapshot::default();
+    q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":18000,"reset_at":1787231961},"secondary_window":{"used_percent":63,"limit_window_seconds":604800,"reset_at":1787290791}}}),1);
+    assert_eq!(q.windows.len(), 2);
+    assert_eq!((q.windows[0].window_minutes, q.windows[0].used_percent), (300, 3.0));
+    assert_eq!((q.windows[1].window_minutes, q.windows[1].used_percent), (10080, 63.0));
+    let mut weekly = QuotaSnapshot::default();
+    weekly.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":48,"limit_window_seconds":604800,"reset_at":1786677299}}}),1);
+    assert_eq!(weekly.windows.len(), 1);
+    assert_eq!((weekly.windows[0].window_minutes, weekly.windows[0].used_percent), (10080, 48.0));
+}
+
 #[test]
 fn usage_json_preserves_monthly_arbitrary_and_model_specific_windows() {
     let mut q = QuotaSnapshot::default();
