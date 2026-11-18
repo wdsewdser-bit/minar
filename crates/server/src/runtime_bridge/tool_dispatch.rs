@@ -338,6 +338,7 @@ impl SessionToolRunner {
             // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
             if !rationale_valid {
                 let msg = rationale_retry_result(true).output;
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -348,6 +349,7 @@ impl SessionToolRunner {
                         "state": "failed",
                         "name": name,
                         "error": msg,
+                        "display": display,
                         "effect_class": effect_class,
                     }),
                     None,
@@ -392,12 +394,14 @@ impl SessionToolRunner {
                     only_errors,
                     keyword.as_deref(),
                 );
-                let out_str = serde_json::to_string_pretty(&json!({
+                let out_val = json!({
                     "session_id": session_id,
                     "count": entries.len(),
                     "entries": entries,
-                }))
-                .unwrap_or_else(|_| "{}".to_owned());
+                });
+                let out_str = serde_json::to_string_pretty(&out_val)
+                    .unwrap_or_else(|_| "{}".to_owned());
+                let display = super::tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -410,6 +414,7 @@ impl SessionToolRunner {
                         "effect_class": effect_class,
                         "output": out_str.chars().take(16000).collect::<String>(),
                         "output_truncated": out_str.chars().count() > 16000,
+                        "display": display,
                     }),
                     None,
                     auth::now_ms(),
@@ -433,6 +438,7 @@ impl SessionToolRunner {
                 let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned)
                 else {
                     let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -443,6 +449,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -605,8 +612,10 @@ impl SessionToolRunner {
                                         );
                                     }
                                 }
-                                let out_str = serde_json::to_string(&Value::Object(out_obj))
+                                let out_val = Value::Object(out_obj);
+                                let out_str = serde_json::to_string(&out_val)
                                     .unwrap_or_else(|_| "{}".to_owned());
+                                let display = super::tool_display::build_tool_display(&name, &out_val);
                                 append_observed_event(
                                     &dispatcher,
                                     &session_id,
@@ -619,8 +628,7 @@ impl SessionToolRunner {
                                         "effect_class": effect_class,
                                         "output": out_str.chars().take(16000).collect::<String>(),
                                         "output_truncated": out_str.chars().count() > 16000,
-                                        "output": out_str.chars().take(16000).collect::<String>(),
-                                        "output_truncated": out_str.chars().count() > 16000,
+                                        "display": display,
                                     }),
                                     None,
                                     auth::now_ms(),
@@ -754,6 +762,7 @@ impl SessionToolRunner {
             // 3. Unwired or unknown tools must fail explicitly.
             if !is_supported_gateway_tool(&name) {
                 let msg = format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not wired in W11");
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -764,6 +773,7 @@ impl SessionToolRunner {
                         "state": "failed",
                         "name": name,
                         "error": msg,
+                        "display": display,
                         "effect_class": effect_class,
                     }),
                     None,
@@ -797,6 +807,7 @@ impl SessionToolRunner {
                 if policy == "deny_unapproved" {
                     let msg =
                         format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -807,6 +818,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -878,6 +890,7 @@ impl SessionToolRunner {
 
                 if decision == PermissionDecisionKind::Reject {
                     let msg = format!("PERMISSION_DENIED: '{name}' was not approved");
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -888,6 +901,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -988,6 +1002,7 @@ impl SessionToolRunner {
                         );
                     }
                     let out_str = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                    let display = super::tool_display::build_tool_display(&name, &val);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1000,6 +1015,7 @@ impl SessionToolRunner {
                             "effect_class": effect_class,
                             "output": out_str.chars().take(16000).collect::<String>(),
                             "output_truncated": out_str.chars().count() > 16000,
+                            "display": display,
                         }),
                         None,
                         auth::now_ms(),
@@ -1032,6 +1048,7 @@ impl SessionToolRunner {
                     } else {
                         format!("{code_prefix}{err}")
                     };
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1042,6 +1059,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,

@@ -3181,12 +3181,26 @@ where
             .map(|q| q.input_id.clone())
             .collect();
 
+        let mut turn_usage = None;
         if let Some(store) = &self.store {
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});
-            if let Err(e) = store.write_with(move |tx, _| harness_store::metering::project_event_in_tx(tx, &sid, "run.finished", Some(&rid), &payload, now_unix_ms_actor())) {
-                eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+            match store.write_with(move |tx, _| {
+                harness_store::metering::project_event_in_tx(
+                    tx,
+                    &sid,
+                    "run.finished",
+                    Some(&rid),
+                    &payload,
+                    now_unix_ms_actor(),
+                )?;
+                harness_store::metering::summarize_run_usage_in_tx(tx, &rid)
+            }) {
+                Ok(summary) => turn_usage = summary,
+                Err(e) => {
+                    eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+                }
             }
         }
         turn.events.push(PersistentEvent::RunFinished {
@@ -3195,6 +3209,7 @@ where
             reason: finish_reason,
             pending_input_ids,
             reverted_to_baseline_tier: reverted_tier_name,
+            usage: turn_usage,
         });
 
         self.state = SessionActorState::Idle;

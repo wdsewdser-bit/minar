@@ -457,6 +457,8 @@ mod review_feature_signal_tests {
 mod attachment_tests;
 #[path = "runtime_bridge/browser.rs"]
 mod browser;
+#[path = "runtime_bridge/tool_display.rs"]
+pub(crate) mod tool_display;
 #[cfg(test)]
 #[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
