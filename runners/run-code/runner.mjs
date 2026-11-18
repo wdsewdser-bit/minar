@@ -365,6 +365,10 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.glob", payload);
     },
+    session_logs: function session_logs(opts = {}) {
+      const { limit, only_errors, keyword } = opts;
+      return invokeHost("h.session_logs", { limit, only_errors, keyword });
+    },
     edit: function edit(filePathOrObj, edits, optsOrRev) {
       let payload;
       if (filePathOrObj && typeof filePathOrObj === "object" && !_Array_isArray(filePathOrObj)) {

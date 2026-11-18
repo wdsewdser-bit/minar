@@ -6,18 +6,27 @@ import path from 'node:path';
 import test from 'node:test';
 import { fileURLToPath } from 'node:url';
 
-import { harnessToolsForEnv } from './harness-tools.mjs';
+const baseline = JSON.parse(await readFile(new URL('./fixtures/tools-list-no-catalog.json', import.meta.url), 'utf8'));
 
-test('rationale schema is required with minLength 15 only when enabled', () => {
-  for (const tool of harnessToolsForEnv({ HARNESS_RATIONALE_REQUIRED: 'true' })) {
-    assert.equal(tool.inputSchema.properties.rationale.minLength, 15);
-    assert.ok(tool.inputSchema.required.includes('rationale'));
-  }
-  for (const tool of harnessToolsForEnv({})) {
+test('baseline rationale is optional and has no minimum length', () => {
+  for (const tool of baseline.result.tools) {
     assert.ok(!tool.inputSchema.required.includes('rationale'));
     assert.equal(tool.inputSchema.properties.rationale.minLength, undefined);
   }
 });
+
+async function catalogServer(handler) {
+  const server = http.createServer((req, res) => {
+    const { status = 200, body } = handler(req);
+    res.writeHead(status, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(body));
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  return {
+    env: { HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:' + server.address().port + '/mcp/tool', HARNESS_MCP_TOKEN: 'test' },
+    close: () => new Promise(resolve => server.close(resolve)),
+  };
+}
 
 const SERVER_PATH = path.resolve(path.dirname(fileURLToPath(import.meta.url)), 'harness-tools.mjs');
 
@@ -26,6 +35,8 @@ function startStdioClient(env = {}) {
   delete cleanEnv.HARNESS_MCP_ENDPOINT;
   delete cleanEnv.HARNESS_MCP_TOKEN;
   delete cleanEnv.HARNESS_MCP_CATALOG;
+  delete cleanEnv.HARNESS_MCP_SERVER;
+  delete cleanEnv.HARNESS_MCP_BUILTINS_ONLY;
   const child = spawn(process.execPath, [SERVER_PATH], {
     env: { ...cleanEnv, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -79,7 +90,7 @@ function startStdioClient(env = {}) {
   return { call, notify, close };
 }
 
-test('initialize & tools/list returns empty when env vars are absent', async () => {
+test('initialize succeeds, but discovery and calls fail when env vars are absent', async () => {
   const client = startStdioClient({});
   try {
     const init = await client.call('initialize', { protocolVersion: '2024-11-05' });
@@ -88,7 +99,9 @@ test('initialize & tools/list returns empty when env vars are absent', async () 
     client.notify('notifications/initialized');
 
     const list = await client.call('tools/list');
-    assert.deepEqual(list.result.tools, []);
+    assert.equal(list.error.code, -32603);
+    assert.match(list.error.message, /HARNESS_MCP_UNAVAILABLE/);
+    assert.equal(list.result, undefined);
 
     const callRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(callRes.result.isError, true);
@@ -98,32 +111,68 @@ test('initialize & tools/list returns empty when env vars are absent', async () 
   }
 });
 
-test('tools/list with no external MCP catalog matches the baseline bytes', async () => {
-  const client = startStdioClient({ HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:1/mcp/tool', HARNESS_MCP_TOKEN: 'test' });
+test('tools/list with no pinned catalog matches the baseline bytes', async () => {
+  const mock = await catalogServer(req => {
+    assert.equal(req.method, 'GET');
+    assert.equal(req.url, '/mcp/tool');
+    assert.equal(req.headers['x-harness-mcp-token'], 'test');
+    assert.equal(req.headers['x-harness-mcp-catalog'], undefined);
+    return { body: baseline.result };
+  });
+  const client = startStdioClient(mock.env);
   try {
-    const baseline = await readFile(new URL('./fixtures/tools-list-no-catalog.json', import.meta.url), 'utf8');
-    assert.equal((await client.call('tools/list', {}, { raw: true })) + '\n', baseline.replace(/\r\n/g, '\n'));
+    assert.equal(await client.call('tools/list', {}, { raw: true }), JSON.stringify(baseline));
   } finally {
     await client.close();
+    await mock.close();
   }
 });
 
-test('readonly and disable-subagent env flags filter MCP tool list', () => {
-  const ro = harnessToolsForEnv({ HARNESS_READONLY: 'true' }).map((t) => t.name);
-  assert.deepEqual(ro, ['read', 'glob', 'grep']);
-  const roLogs = harnessToolsForEnv({ HARNESS_READONLY: 'true', HARNESS_SESSION_LOGS: 'true' }).map((t) => t.name);
-  assert.deepEqual(roLogs, ['read', 'glob', 'grep', 'session_logs']);
-  const withRationale = harnessToolsForEnv({ HARNESS_READONLY: 'true', HARNESS_SESSION_LOGS: 'true', HARNESS_RATIONALE_REQUIRED: 'true' });
-  assert.deepEqual(withRationale.map(t => t.name), ['read', 'glob', 'grep', 'session_logs']);
-  for (const t of withRationale) assert(t.inputSchema.required.includes('rationale'));
-  const noSub = harnessToolsForEnv({ HARNESS_DISABLE_SUBAGENT: 'true' }).map((t) => t.name);
-  assert.deepEqual(noSub, ['browser', 'read', 'write', 'edit', 'glob', 'grep', 'bash']);
+test('pinned catalog is authoritative, including readonly scope and rationale', async () => {
+  const required = {
+    ...baseline.result.tools.find(t => t.name === 'read'),
+    inputSchema: { type: 'object', properties: { path: {type: 'string'}, rationale: {type: 'string', minLength: 15} }, required: ['path', 'rationale'] },
+  };
+  const run = { name: 'run_code', description: 'Only h.read is available in this fixture.', inputSchema: {type: 'object', properties: {code: {type: 'string'}}, required: ['code']} };
+  const external = { name: 'mcp__fake__echo', description: 'Echo', inputSchema: {type: 'object'} };
+  const mock = await catalogServer(req => {
+    assert.equal(req.method, 'GET');
+    const id = req.headers['x-harness-mcp-catalog'];
+    if (id === 'readonly') return { body: { tools: [required, run] } };
+    if (id === 'mixed') return { body: { tools: [required, run, external] } };
+    if (id === 'invalid') return { body: { tools: {} } };
+    return { status: 404, body: {output: 'MCP_CATALOG_NOT_FOUND'} };
+  });
+  const cases = [
+    ['readonly', {HARNESS_READONLY: 'true', HARNESS_RATIONALE_REQUIRED: 'false'}, [required, run]],
+    ['mixed', {HARNESS_MCP_BUILTINS_ONLY: 'true'}, [required, run]],
+    ['mixed', {HARNESS_MCP_BUILTINS_ONLY: 'true', HARNESS_MCP_SERVER: 'fake'}, [{...external, name: 'echo'}]],
+  ];
+  try {
+    for (const [id, flags, expected] of cases) {
+      const client = startStdioClient({...mock.env, ...flags, HARNESS_MCP_CATALOG: id});
+      try { assert.deepEqual((await client.call('tools/list')).result.tools, expected); }
+      finally { await client.close(); }
+    }
+    for (const [id, error] of [['missing', /MCP_HTTP_404.*MCP_CATALOG_NOT_FOUND/], ['invalid', /MCP_INVALID_CATALOG/]]) {
+      const client = startStdioClient({...mock.env, HARNESS_MCP_CATALOG: id});
+      try { assert.match((await client.call('tools/list')).error.message, error); }
+      finally { await client.close(); }
+    }
+  } finally {
+    await mock.close();
+  }
 });
 
 test('tools/list exposes browser plus classic tools when env vars are set and tools/call forwards to loopback', async () => {
   const received = [];
   let releasePending = null;
   const server = http.createServer(async (req, res) => {
+    if (req.method === 'GET') {
+      res.writeHead(200, {'Content-Type': 'application/json'});
+      res.end(JSON.stringify(baseline.result));
+      return;
+    }
     const chunks = [];
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString('utf8'));
@@ -165,7 +214,7 @@ test('tools/list exposes browser plus classic tools when env vars are set and to
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['browser', 'read', 'write', 'edit', 'glob', 'grep', 'bash', 'subagent']);
+    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'browser', 'run_code']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);
@@ -199,6 +248,9 @@ test('tools/call handles unreachable endpoint cleanly with isError=true', async 
     HARNESS_MCP_TOKEN: 'tok-x',
   });
   try {
+    const list = await client.call('tools/list');
+    assert.match(list.error.message, /MCP_TRANSPORT_ERROR/);
+    assert.equal(list.result, undefined);
     const res = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(res.result.isError, true);
     assert.match(res.result.content[0].text, /MCP_TRANSPORT_ERROR/);

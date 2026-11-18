@@ -458,38 +458,18 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
-                let (catalog_id, catalog_tools) = agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                let catalog = agy_mcp.pin_tools(&session_id, &request.tools_schema)
                     .map_err(|message| ProviderError::Protocol { message })?;
-                let mcp_env =
-                    ClaudeMcpSessionEnv {
-                        catalog_id,
-                        catalog_tools,
-                        disable_browser: !agy_mcp.browser_enabled(&session_id),
-                        endpoint,
-                        token,
-                        rationale_required: request.tools_schema["tools"].as_array().is_some_and(
-                            |tools| {
-                                tools.iter().any(|tool| {
-                                    tool["parameters"]["required"].as_array().is_some_and(
-                                        |required| required.iter().any(|v| v == "rationale"),
-                                    )
-                                })
-                            },
-                        ),
-                        rationale_schema_legacy: request.tools_schema["tools"]
-                            .as_array()
-                            .is_some_and(|tools| {
-                                tools.iter().any(|tool| {
-                                    tool["parameters"]["properties"]["rationale"]["description"]
-                                        .as_str()
-                                        .is_some_and(|s| s != "Purpose of this operation.")
-                                })
-                            }),
-                        on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                            agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
-                        })),
-                        ..Default::default()
-                    };
+                let mcp_env = ClaudeMcpSessionEnv {
+                    catalog_id: Some(catalog.id),
+                    catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
+                    endpoint,
+                    token,
+                    on_turn_tool_cancel: Some(Arc::new(move |tc| {
+                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                    })),
+                    ..Default::default()
+                };
                 let mut user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 claude_session_id 并传入本回合初始化。
                 let resume_ref = resume_store
@@ -739,40 +719,18 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
-                let (catalog_id, catalog_tools) = agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                let catalog = agy_mcp.pin_tools(&session_id, &request.tools_schema)
                     .map_err(|message| ProviderError::Protocol { message })?;
-                let mcp_env =
-                    AgyMcpSessionEnv {
-                        catalog_id,
-                        catalog_tools,
-                        disable_browser: !agy_mcp.browser_enabled(&session_id),
-                        endpoint,
-                        token,
-                        rationale_required: request.tools_schema["tools"].as_array().is_some_and(
-                            |tools| {
-                                tools.iter().any(|tool| {
-                                    tool["parameters"]["required"].as_array().is_some_and(
-                                        |required| required.iter().any(|v| v == "rationale"),
-                                    )
-                                })
-                            },
-                        ),
-                        rationale_schema_legacy: request.tools_schema["tools"]
-                            .as_array()
-                            .is_some_and(|tools| {
-                                tools.iter().any(|tool| {
-                                    tool["parameters"]["properties"]["rationale"]["description"]
-                                        .as_str()
-                                        .is_some_and(|s| s != "Purpose of this operation.")
-                                })
-                            }),
-                        readonly: false,
-                        allow_session_logs: false,
-                        tool_cancel: None,
-                        on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                            agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
-                        })),
-                    };
+                let mcp_env = AgyMcpSessionEnv {
+                    catalog_id: Some(catalog.id),
+                    tool_definitions: catalog.tools,
+                    endpoint,
+                    token,
+                    tool_cancel: None,
+                    on_turn_tool_cancel: Some(Arc::new(move |tc| {
+                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                    })),
+                };
                 let user_prompt = native_user_text(&request.messages);
                 // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态。
                 let resume_ref = resume_store

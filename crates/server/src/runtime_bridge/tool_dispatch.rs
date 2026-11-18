@@ -26,6 +26,7 @@ impl SessionToolRunner {
             browser: gateway.browser(),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
+            readonly_tool_access: None,
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
             mcp_host: None,
@@ -235,6 +236,12 @@ impl ToolRunner for SessionToolRunner {
             context.failures.clear();
         }
     }
+    fn readonly_tool_access(&self) -> Option<bool> { self.readonly_tool_access }
+
+    fn bridge_rationale_required(&self) -> bool {
+        self.features.lock().expect("features").enable_rationale
+    }
+
     fn mcp_tools_schema(&self) -> Vec<Value> {
         self.mcp_host
             .as_ref()
@@ -416,31 +423,7 @@ impl SessionToolRunner {
             }
 
             if matches!(name.as_str(), "session_logs" | "h.session_logs") {
-                let limit = input
-                    .get("limit")
-                    .and_then(Value::as_u64)
-                    .unwrap_or(20)
-                    .clamp(1, 50) as usize;
-                let only_errors = input
-                    .get("only_errors")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-                let keyword = input
-                    .get("keyword")
-                    .and_then(Value::as_str)
-                    .map(|s| s.to_ascii_lowercase());
-                let entries = query_session_logs(
-                    &self_subagent.store,
-                    &session_id,
-                    limit,
-                    only_errors,
-                    keyword.as_deref(),
-                );
-                let out_val = json!({
-                    "session_id": session_id,
-                    "count": entries.len(),
-                    "entries": entries,
-                });
+                let out_val = super::run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
                 let out_str = serde_json::to_string_pretty(&out_val)
                     .unwrap_or_else(|_| "{}".to_owned());
                 let display = super::tool_display::build_tool_display(&name, &out_val);
@@ -510,10 +493,9 @@ impl SessionToolRunner {
                         harness_notes: Vec::new(),
                     };
                 };
-                let squash_transaction = input
-                    .get("squash_transaction")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
+                let readonly_tool_access = self_subagent.readonly_tool_access;
+                let squash_transaction = readonly_tool_access.is_none()
+                    && input["squash_transaction"].as_bool().unwrap_or(false);
                 let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
 
                 let tool_cancel = CancelToken::new();
@@ -530,6 +512,9 @@ impl SessionToolRunner {
                 let observations_clone = observations.clone();
 
                 let mut worker = tokio::task::spawn_blocking(move || {
+                    // Serialize the entire batch, not just the Node exchange. Never
+                    // hold the gateway lock while waiting for the runner or a host callback.
+                    let mut runner = run_code_runner.lock().expect("run_code_runner");
                     {
                         let mut gw = gateway_clone.lock().expect("gateway");
                         gw.set_features(features);
@@ -538,6 +523,7 @@ impl SessionToolRunner {
                         gw.begin_batch(b_opts)?;
                     }
                     let mut host = SessionRunCodeHost {
+                        readonly_tool_access,
                         images: Vec::new(),
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
@@ -552,16 +538,13 @@ impl SessionToolRunner {
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
                     };
-                    let exec_res = {
-                        let mut runner = run_code_runner.lock().expect("run_code_runner");
-                        runner.exec(
-                            &call_id_str,
-                            &code,
-                            timeout_ms,
-                            Some(worker_cancel),
-                            &mut host,
-                        )
-                    };
+                    let exec_res = runner.exec(
+                        &call_id_str,
+                        &code,
+                        timeout_ms,
+                        Some(worker_cancel),
+                        &mut host,
+                    );
                     let batch_res = {
                         let mut gw = gateway_clone.lock().expect("gateway");
                         gw.commit_batch()
@@ -989,9 +972,12 @@ impl SessionToolRunner {
             }
             let worker_cancel = tool_cancel.clone();
             let mut worker = tokio::task::spawn_blocking(move || {
+                let is_write = is_file_write_tool(&exec_name);
+                // A direct file mutation must own the same batch boundary as run_code.
+                let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
                 let mut gw = gateway.lock().expect("gateway");
                 gw.set_features(features);
-                if is_file_write_tool(&exec_name) {
+                if is_write {
                     gw.begin_batch(BatchOptions::with_two_tier())?;
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {

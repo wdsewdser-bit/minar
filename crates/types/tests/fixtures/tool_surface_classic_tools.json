@@ -117,6 +117,20 @@
       }
     },
     {
+      "name": "glob",
+      "description": "Find workspace files matching a glob pattern.",
+      "parameters": {
+        "type": "object",
+        "properties": {
+          "pattern": { "type": "string" },
+          "path": { "type": "string" },
+          "max_files": { "type": "integer", "minimum": 1 }
+        },
+        "required": ["pattern"],
+        "additionalProperties": false
+      }
+    },
+    {
       "name": "effort",
       "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",
       "parameters": {

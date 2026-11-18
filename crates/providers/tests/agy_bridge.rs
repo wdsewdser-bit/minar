@@ -317,6 +317,9 @@ fn builds_stripped_agent_md_and_preserves_unowned_harness_dirs() {
     assert!(md.contains("call_mcp_tool"));
     assert!(md.contains("\"harness\""));
     assert!(md.contains("read") && md.contains("write") && md.contains("bash"));
+    assert!(md.contains("  - `run_code`:") && md.contains("  - `subagent`:") && md.contains("  - `browser`:"));
+    assert!(md.contains("Harness `run_code` uses the `h.*` API"));
+    assert!(md.contains("`ptc/run_code` uses `tools.*`"));
 
     std::fs::create_dir_all(agents_dir.join("harness-old-1")).unwrap();
     std::fs::write(agents_dir.join("harness-old-1/agent.md"), "stale").unwrap();
@@ -411,7 +414,7 @@ fn mcp_registration_checks_existing_and_preserves_other_servers() {
 fn argv_and_settings_use_empty_print_explicit_model_and_per_tool_allow() {
     let settings = build_turn_settings_json(&[]);
     assert!(!settings.contains("dangerously"));
-    for t in ["read", "write", "edit", "glob", "grep", "bash"] {
+    for t in ["read", "write", "edit", "glob", "grep", "bash", "run_code"] {
         assert!(settings.contains(&format!("mcp(harness/{t})")), "missing {t}");
     }
     let argv = build_turn_argv(
@@ -610,7 +613,15 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
         ..AgyBridgeConfig::default()
     }, runner.clone());
     let tool = "mcp__fake__echo";
-    for (run, id) in [("first", Some("catalog-v1")), ("disabled", None)] {
+    for (run, id) in [("first", Some("catalog-v1")), ("disabled", None), ("readonly", Some("readonly-v1"))] {
+        let definitions = if run == "readonly" {
+            harness_types::features::bridge_tool_definitions(true, true, false, true, true)
+                .iter().map(|t| json!({"name": t["name"], "description": t["description"], "inputSchema": t["parameters"]})).collect()
+        } else if id.is_some() {
+            vec![json!({"name": tool})]
+        } else {
+            Vec::new()
+        };
         runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
             lines: vec![r#"{"event":"result","result":{"conversation_id":"conv-catalog","status":"SUCCESS","response":"ok"}}"#.into()],
             delay_between_lines: Duration::ZERO,
@@ -622,7 +633,7 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
         let mut stream = bridge.run_turn("ses-catalog", run, "gemini-4-hydrogen-low",
             tmp.path.to_string_lossy().as_ref(), vec![], "go", Some(AgyMcpSessionEnv {
                 catalog_id: id.map(str::to_owned),
-                catalog_tools: id.map(|_| vec![tool.to_owned()]).unwrap_or_default(),
+                tool_definitions: definitions.into(),
                 ..Default::default()
             }), CancellationToken::new()).await.unwrap();
         while let Some(event) = next_item(&mut stream).await { event.unwrap(); }
@@ -631,7 +642,15 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
         assert_eq!(launch.env.iter().find(|(k, _)| k == "HARNESS_MCP_CATALOG").map(|(_, v)| v.as_str()), id);
         let settings: serde_json::Value = serde_json::from_str(launch.args.last().unwrap()).unwrap();
         let allow = settings["permissions"]["allow"].as_array().unwrap();
-        assert_eq!(allow.contains(&json!(format!("mcp(harness/{tool})"))), id.is_some());
+        assert_eq!(allow.contains(&json!(format!("mcp(harness/{tool})"))), run == "first");
+        if run == "readonly" {
+            assert_eq!(allow, &vec!["read", "grep", "glob", "session_logs", "run_code"].iter()
+                .map(|name| json!(format!("mcp(harness/{name})"))).collect::<Vec<_>>());
+            let md = std::fs::read_to_string(tmp.path.join("agents/harness-ses-catalog/agent.md")).unwrap();
+            assert!(md.contains("  - `run_code`:") && md.contains("\"required\":[\"code\",\"rationale\"]"));
+            assert!(md.contains("h.session_logs") && !md.contains("h.write"));
+            assert!(!md.contains("  - `bash`:") && !md.contains("  - `browser`:"));
+        }
         assert!(!launch.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }
 }

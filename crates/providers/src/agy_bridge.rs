@@ -29,8 +29,6 @@ pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
 pub const DEFAULT_TOOL_GRACE_PERIOD: Duration = Duration::from_secs(10);
 /// 暴露给 agy 的 harness MCP 服务器名 / Registered MCP server name for harness.
 pub const HARNESS_MCP_SERVER_NAME: &str = "harness";
-/// 经 MCP 暴露并逐项在 --settings 中放行的经典工具名 / Classic tools exposed via harness MCP.
-pub const HARNESS_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "browser"];
 /// 退出码 0 缺失结构时附带的原始输出最大样本字节数 / Max raw stdout sample bytes for SCHEMA_DRIFT.
 const SCHEMA_DRIFT_SAMPLE_MAX_BYTES: usize = 2048;
 
@@ -113,14 +111,9 @@ pub fn conversation_data_bytes(root: &Path) -> u64 {
 #[derive(Clone, Default)]
 pub struct AgyMcpSessionEnv {
     pub catalog_id: Option<String>,
-    pub catalog_tools: Vec<String>,
+    pub tool_definitions: Arc<[Value]>,
     pub endpoint: String,
     pub token: String,
-    pub rationale_required: bool,
-    pub rationale_schema_legacy: bool,
-    pub readonly: bool,
-    pub allow_session_logs: bool,
-    pub disable_browser: bool,
     /// 可选工具取消句柄：仅在真正强杀进程树时取消（宽限期内保持不取消）。
     pub tool_cancel: Option<CancellationToken>,
     /// 回调更新当前活跃工具取消令牌（每次回合更新）。
@@ -287,6 +280,21 @@ pub fn build_agent_markdown(
     system_layers: &[String],
     workspace_root: &str,
 ) -> String {
+    build_agent_markdown_with_tools(agent_name, system_layers, workspace_root, &default_harness_tools())
+}
+
+fn default_harness_tools() -> Vec<Value> {
+    harness_types::features::bridge_tool_definitions(false, true, false, false, false).iter()
+        .map(|tool| json!({"name": tool["name"], "description": tool["description"], "inputSchema": tool["parameters"]}))
+        .collect()
+}
+
+fn build_agent_markdown_with_tools(
+    agent_name: &str,
+    system_layers: &[String],
+    workspace_root: &str,
+    tools: &[Value],
+) -> String {
     let mut out = String::new();
     out.push_str("---\n");
     out.push_str(&format!("name: {agent_name}\n"));
@@ -298,16 +306,19 @@ pub fn build_agent_markdown(
     out.push_str(&format!("Working directory (workspace_root): {workspace_root}\n\n"));
 
     out.push_str("## Harness MCP Tools (call_mcp_tool)\n");
-    out.push_str("You do NOT have built-in file or command execution tools. To inspect or modify files or run commands, you MUST use `call_mcp_tool` with:\n");
+    out.push_str("You do NOT have built-in file or command execution tools. If allowed, use `call_mcp_tool` with:\n");
     out.push_str("- `ServerName`: `\"harness\"`\n");
-    out.push_str("- `ToolName`: one of `read`, `write`, `edit`, `glob`, `grep`, `bash`\n");
-    out.push_str("- `Arguments`: JSON object matching the tool schema below:\n");
-    out.push_str("  - `read`: `{\"path\": string, \"start\"?: integer, \"end\"?: integer, \"outline_only\"?: boolean, \"rationale\"?: string}`\n");
-    out.push_str("  - `write`: `{\"path\": string, \"content\": string, \"expected_rev\"?: string, \"force\"?: boolean, \"rationale\"?: string}`\n");
-    out.push_str("  - `edit`: `{\"path\": string, \"edits\": [{\"start\": integer, \"end\": integer, \"old_anchor\": string, \"new_text\": string}], \"expected_rev\": string, \"rationale\"?: string}`\n");
-    out.push_str("  - `glob`: `{\"pattern\": string, \"path\"?: string, \"max_files\"?: integer, \"rationale\"?: string}`\n");
-    out.push_str("  - `grep`: `{\"pattern\": string, \"path\"?: string, \"glob\"?: string, \"context_lines\"?: integer, \"max_matches\"?: integer, \"rationale\"?: string}`\n");
-    out.push_str("  - `bash`: `{\"cmd\": string, \"cwd\"?: string, \"timeout_ms\"?: integer, \"rationale\"?: string}`\n");
+    out.push_str("- `ToolName` and `Arguments`: use the names and JSON schemas below.\n");
+    for tool in tools {
+        let Some(name) = tool["name"].as_str() else { continue };
+        if harness_tools::mcp::is_mcp_tool_name(name) { continue; }
+        out.push_str(&format!("  - `{name}`: `{}`\n", tool["inputSchema"]));
+    }
+    if let Some(run_code) = tools.iter().find(|tool| tool["name"] == "run_code") {
+        out.push_str("\nHarness `run_code` uses the `h.*` API. A separately configured `ptc/run_code` uses `tools.*`; do not mix their APIs.\n\n");
+        out.push_str(run_code["description"].as_str().unwrap_or_default());
+        out.push('\n');
+    }
     out.push_str("All relative paths resolve inside `workspace_root`; paths outside `workspace_root` are rejected.\n");
 
     for layer in system_layers {
@@ -447,8 +458,12 @@ where
 
 /// 生成每回合 `--settings` JSON：逐个放行 `mcp(harness/<tool>)`，绝不用 `--dangerously-skip-permissions`。
 pub fn build_turn_settings_json(extra_allow_rules: &[String]) -> String {
-    let mut allow: Vec<String> = HARNESS_MCP_TOOLS
-        .iter()
+    build_turn_settings_with_tools(&default_harness_tools(), extra_allow_rules)
+}
+
+fn build_turn_settings_with_tools(tools: &[Value], extra_allow_rules: &[String]) -> String {
+    let mut allow: Vec<String> = tools.iter()
+        .filter_map(|tool| tool["name"].as_str())
         .map(|t| format!("mcp({HARNESS_MCP_SERVER_NAME}/{t})"))
         .collect();
     for rule in extra_allow_rules {
@@ -1777,12 +1792,19 @@ impl AgyBridge {
             };
 
             let agent_name = agent_name_for_session(&session_id);
+            let default_tools;
+            let tools = if let Some(mcp) = &mcp_env {
+                mcp.tool_definitions.as_ref()
+            } else {
+                default_tools = default_harness_tools();
+                &default_tools
+            };
             if let Some(agents_dir) = config.agents_dir.as_deref() {
-                let md = build_agent_markdown(&agent_name, &system_layers, &workspace_root);
+                let md = build_agent_markdown_with_tools(&agent_name, &system_layers, &workspace_root, tools);
                 write_owned_session_agent(agents_dir, &session_id, &md, config.agent_owner.as_deref())?;
             }
 
-            let (conv_id, effective_prompt, mut allow_rules) = {
+            let (conv_id, effective_prompt, allow_rules) = {
                 let mut g = session_state.lock().expect("session_state");
                 let prompt = if g.was_interrupted {
                     g.was_interrupted = false;
@@ -1799,18 +1821,7 @@ impl AgyBridge {
                 }
                 (g.conversation_id.clone(), prompt, rules)
             };
-            if mcp_env.as_ref().is_some_and(|m| m.allow_session_logs) {
-                let rule = format!("mcp({HARNESS_MCP_SERVER_NAME}/session_logs)");
-                if !allow_rules.contains(&rule) {
-                    allow_rules.push(rule);
-                }
-            }
-            if let Some(mcp) = mcp_env.as_ref().filter(|m| !m.readonly && m.catalog_id.is_some()) {
-                allow_rules.extend(mcp.catalog_tools.iter().map(|tool| format!("mcp({HARNESS_MCP_SERVER_NAME}/{tool})")));
-            }
-            allow_rules.sort();
-            allow_rules.dedup();
-            let settings_json = build_turn_settings_json(&allow_rules);
+            let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
             let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
             let mut env_vars = Vec::new();
@@ -1821,11 +1832,7 @@ impl AgyBridge {
                 if let Some(id) = &mcp.catalog_id {
                     env_vars.push(("HARNESS_MCP_CATALOG".to_owned(), id.clone()));
                 }
-                env_vars.push(("HARNESS_RATIONALE_REQUIRED".to_owned(), mcp.rationale_required.to_string()));
-                env_vars.push(("HARNESS_RATIONALE_STYLE".to_owned(), if mcp.rationale_schema_legacy {"legacy"}else{"operation"}.into()));
-                env_vars.push(("HARNESS_READONLY".to_owned(), mcp.readonly.to_string()));
-                env_vars.push(("HARNESS_SESSION_LOGS".to_owned(), mcp.allow_session_logs.to_string()));
-                env_vars.push(("HARNESS_BROWSER_ENABLED".to_owned(), (!mcp.disable_browser).to_string()));
+
                 if let Some(ref cb) = mcp.on_turn_tool_cancel {
                     cb(turn_tool_cancel.clone());
                 }

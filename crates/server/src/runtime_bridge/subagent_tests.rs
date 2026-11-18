@@ -587,10 +587,31 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     // Exercise actual stdio discovery, not only a forged direct HTTP tool call.
     const {spawnSync} = await import('node:child_process');
     const server = p.mcp_servers.harness;
-    const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env,HARNESS_RATIONALE_REQUIRED:'true'}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
+    const discovery = spawnSync(server.command, server.args, {env:{...process.env,...env}, input:JSON.stringify({jsonrpc:'2.0',id:1,method:'tools/list'})+'\n',encoding:'utf8'});
     if(discovery.status !== 0) throw Error(discovery.stderr);
     const listed = JSON.parse(discovery.stdout.trim()).result?.tools;
-    if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(['glob','grep','read','session_logs'])) throw Error('child tool table missing: '+discovery.stdout);
+    if(JSON.stringify(listed?.map(t=>t.name).sort()) !== JSON.stringify(['glob','grep','read','run_code','session_logs'])) throw Error('child tool table missing: '+discovery.stdout);
+    const runTool = listed.find(t => t.name === 'run_code');
+    if (!runTool.description.includes('h.session_logs') || runTool.description.includes('h.write') || runTool.inputSchema.properties.squash_transaction) {
+      throw Error('invalid readonly run_code schema: '+JSON.stringify(runTool));
+    }
+    const runCode = async (code) => {
+      const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+        method: 'POST',
+        headers: {'Content-Type':'application/json', 'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN},
+        body: JSON.stringify({tool:'run_code', arguments:{code}}),
+      });
+      if (res.status !== 200) throw Error('readonly run_code was not dispatched: '+await res.text());
+      return res.json();
+    };
+    for (const code of ["await h.write('never.txt', 'forbidden');", "await h.bash('echo unexpected');", "await h.browser([{action:'snapshot'}]);"]) {
+      const denied = await runCode(code);
+      if (denied.ok || !denied.is_error || !denied.output.includes('PERMISSION_DENIED')) throw Error('helper not rejected: '+JSON.stringify(denied));
+    }
+    const readFromCode = await runCode("return (await h.read('clue.txt')).content;");
+    if (!readFromCode.ok || JSON.parse(readFromCode.output).value !== 'CLUE_42') throw Error('readonly run_code read failed: '+JSON.stringify(readFromCode));
+    const logsFromCode = await runCode("return (await h.session_logs({limit:1})).count;");
+    if (!logsFromCode.ok || !Number.isInteger(JSON.parse(logsFromCode.output).value)) throw Error('readonly run_code logs failed: '+JSON.stringify(logsFromCode));
     const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
@@ -679,6 +700,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let fin = f.finalized(&sid).await;
     let text = fin["text"].as_str().unwrap();
     assert!(text.contains("PARENT_GOT:CHILD_FOUND:"), "{text}");
+    assert!(!ws.join("never.txt").exists());
     assert!(text.contains("CLUE_42"), "{text}");
 
     let started = f.events(&sid, "subagent.started");

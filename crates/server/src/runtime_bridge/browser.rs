@@ -283,6 +283,7 @@ mod tests {
         let _shutdown = BrowserShutdown(service.clone());
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
+            readonly_tool_access: None,
             images: Vec::new(),
             session_id: sid,
             call_id: "browser-host".into(),

@@ -37,7 +37,6 @@ pub use agy_bridge::{
     AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv,
     AgyQuotaSnapshot, AgyStreamParser, QuotaWindow, SpawnedAgyTurn,
     DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD, HARNESS_MCP_SERVER_NAME,
-    HARNESS_MCP_TOOLS,
 };
 pub use claude_bridge::{
     ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeMcpSessionEnv,
