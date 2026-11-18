@@ -204,6 +204,7 @@ impl RuntimeService {
         );
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
+        tool_runner_impl.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
         let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
         tool_runner_impl.attach_observations(prefetch_observations.clone());
         let tool_runner = Arc::new(tool_runner_impl);

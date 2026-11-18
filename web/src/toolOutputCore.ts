@@ -22,6 +22,20 @@ function recoverToolExcerpt(json:string):string{
   return content??unescapeExcerpt(json);
 }
 
+/** 优先使用服务端下发的 display 展示字段，保留行号且不含哈希与转义 / Prefer server-formatted display payload. */
+export function formatToolDisplay(display:unknown):string|null{
+  if(!display||typeof display!=="object"||Array.isArray(display))return null;
+  const d=display as Record<string,unknown>;
+  if(typeof d.body!=="string")return null;
+  const summary=typeof d.summary==="string"?d.summary.trim():"";
+  const body=normalizeLines(d.body);
+  if(!summary)return body;
+  if(!body)return summary;
+  const first=body.split("\n").map((l)=>l.trim()).find(Boolean)??"";
+  if(first===summary)return body;
+  return `${summary}\n\n${body}`;
+}
+
 /** 工具输出转成可读文本：读文件类只显示带行号的正文，其余 JSON 缩进展示 / Human-readable tool output. */
 export function formatToolOutput(raw:unknown):string{
   let v:unknown=raw;

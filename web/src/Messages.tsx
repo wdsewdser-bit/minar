@@ -3,12 +3,12 @@ import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-j
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
-import { eventsByTurn, hasDurableParts, turnFlow } from "./turnCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, runIdsByUserTurn, turnFlow, turnUsageByRun } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
-import type { DurableEvent, LiveBlock, SessionView, TimelineMessage } from "./types.ts";
+import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
 import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
@@ -44,7 +44,7 @@ export function MessageList(props: MessageListProps) {
   const messages = () => props.session?.messages ?? [];
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
   const turns = createMemo(() => eventsByTurn(props.session?.events ?? []));
-  /** 每条助手/工具消息归属的用户消息 / Owning user message of every assistant/tool message. */
+  /** 助手和工具消息归属的回合输入 / Turn input owning each assistant or tool message. */
   const owners = createMemo(() => {
     const map = new Map<string, string>();
     let owner = "";
@@ -77,6 +77,16 @@ export function MessageList(props: MessageListProps) {
     return turns;
   });
   const pinned = createMemo(() => new Set((props.session?.pinnedItems ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
+  const turnUsages = createMemo(() => turnUsageByRun(props.session?.events ?? []));
+  const inputRunIds = createMemo(() => runIdsByUserTurn(props.session?.events ?? []));
+  const lastAssistantByRun = createMemo(() => {
+    const map = new Map<string, string>();
+    for (const id of ids()) {
+      const m = byId().get(id);
+      if (m?.role === "assistant" && m.run_id) map.set(m.run_id, id);
+    }
+    return map;
+  });
 
   return (
     <>
@@ -123,6 +133,11 @@ export function MessageList(props: MessageListProps) {
                     turn={userTurn().get(id)}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
+                    turnUsage={
+                      msg().role === "assistant" && msg().run_id && lastAssistantByRun().get(msg().run_id!) === id
+                        ? turnUsages().get(msg().run_id!)
+                        : undefined
+                    }
                     unsupported={props.unsupported}
                     onPin={props.onPin}
                     onRevert={props.onRevert}
@@ -134,6 +149,10 @@ export function MessageList(props: MessageListProps) {
                     <TurnBody
                       events={turns().get(id) ?? []}
                       running={!!props.session?.activeRunId && lastInput() === id}
+                      fallbackUsage={(() => {
+                        const rid = inputRunIds().get(id);
+                        return rid && !lastAssistantByRun().has(rid) ? turnUsages().get(rid) : undefined;
+                      })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
                     />
                   </Show>
@@ -174,7 +193,20 @@ const PRE_TYPES = (t: string) => t.startsWith("prefetch.") || t === "tier.decisi
  * 一轮的助手侧内容：预取/选档卡在上；有持久分块时按 seq 穿插“思考 → 文字 → 工具 → 文字”，
  * 否则（旧历史）沿用工具折叠行 / A turn's assistant side, interleaved by seq when durable parts exist.
  */
-function TurnBody(props: { events: DurableEvent[]; running: boolean; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnUsageLine(props: { usage: TurnUsageSummary }) {
+  const view = () => formatTurnUsage(props.usage);
+  return (
+    <div class={`turn-usage${view().cacheInvalidated ? " is-cache-miss" : ""}`}>
+      <span>{view().inputText}</span>
+      <span aria-hidden="true"> · </span>
+      <span class={view().cacheInvalidated ? "ac-text" : undefined}>{view().cacheText}</span>
+      <span aria-hidden="true"> · </span>
+      <span>{view().outputText}</span>
+    </div>
+  );
+}
+
+function TurnBody(props: { events: DurableEvent[]; running: boolean; fallbackUsage?: TurnUsageSummary; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
@@ -207,6 +239,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; onSkipPrefe
           </For>
         </article>
       </Show>
+      <Show when={props.fallbackUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>
     </>
   );
 }
@@ -217,6 +250,7 @@ function MessageItem(props: {
   turn?: number;
   pinned: boolean;
   running: boolean;
+  turnUsage?: TurnUsageSummary;
   unsupported: (method: string) => boolean;
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
@@ -283,6 +317,7 @@ function MessageItem(props: {
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => props.onLoadFull(m())}>加载完整正文</button>
       </Show>
+      <Show when={props.turnUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>
       <div class="msg-actions" hidden={m().role === "tool"}>
         <Show when={props.footer && (m().actualModel || props.pinned)}>
           <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>

@@ -174,6 +174,7 @@ mod tests {
     use crate::runtime_bridge::w11_review_tests::Fixture;
     use harness_runtime::actor::SessionActorState;
     use harness_tools::{JobKind, JobRegistry, JobState};
+    use harness_types::TokenUsage;
     use tokio::sync::watch;
 
     fn worker_state(svc: &RuntimeService, sid: &str) -> (JobRegistry, watch::Receiver<u64>) {
@@ -194,6 +195,20 @@ mod tests {
         }]);
     }
 
+    fn script_metered_reply(f: &Fixture) {
+        f.model.scripts.lock().unwrap().push_back(vec![
+            ModelEvent::TextDelta { text: "The background job completed.".into() },
+            ModelEvent::Usage {
+                usage: TokenUsage {
+                    input_tokens: 96,
+                    output_tokens: 17,
+                    cache_read_tokens: 32,
+                    ..Default::default()
+                },
+            },
+        ]);
+    }
+
     #[tokio::test]
     async fn idle_actor_is_woken_by_job_completion() {
         let f = Fixture::new();
@@ -201,7 +216,7 @@ mod tests {
         let handle = f.service.ensure_session(&sid).unwrap();
         assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Idle);
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
-        script_reply(&f);
+        script_metered_reply(&f);
         let job = jobs.register_job(JobKind::Exec, "build <output>", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
         let id = format!("notif-job-{}", job.as_str());
@@ -216,7 +231,10 @@ mod tests {
         let row = f.service.store.get_job_notification(&id).unwrap().unwrap();
         assert!(row.delivered_at.is_some());
         assert_eq!(f.events(&sid, "run.started")[0]["input_ids"], json!([inputs[0]["input_id"]]));
-        assert_eq!(f.events(&sid, "run.finished")[0]["status"], "succeeded");
+        let finished = f.events(&sid, "run.finished");
+        assert_eq!(finished[0]["status"], "succeeded");
+        assert_eq!(finished[0]["usage"]["input_tokens"], 128);
+        assert_eq!(finished[0]["usage"]["output_tokens"], 17);
         {
             let requests = f.model.requests.lock().unwrap();
             assert_eq!(requests.len(), 1);
@@ -224,6 +242,31 @@ mod tests {
                 && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if
                     text.contains("<task-notification>") && text.contains("build &lt;output&gt;")))));
         }
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_delivery_receipt_rolls_back_the_metered_terminal_event() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        f.service.store.write_with(|tx, _| {
+            tx.execute_batch(
+                "CREATE TRIGGER fail_job_receipt BEFORE UPDATE OF delivered_at ON job_notification
+                 BEGIN SELECT RAISE(ABORT, 'test receipt write failed'); END;",
+            )?;
+            Ok(())
+        }).unwrap();
+        script_metered_reply(&f);
+        let job = jobs.register_job(JobKind::Exec, "metered job", CancelToken::default());
+        jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
+        wait_round(&mut rounds, 1).await;
+
+        let id = format!("notif-job-{}", job.as_str());
+        assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
+        assert!(f.events(&sid, "run.finished").is_empty());
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
         f.shutdown().await;
     }
 

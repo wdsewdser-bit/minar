@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { formatToolOutput } from "../src/toolOutputCore.ts";
+import { formatToolDisplay, formatToolOutput } from "../src/toolOutputCore.ts";
 
 test("read 结果只显示带行号正文", () => {
   const raw = JSON.stringify({ blake3: "x", bytes: 10, content: "a\r\nb", end_line: 2, start_line: 1, path: "src/a.rs", numbered_content: "1: a\r\n2: b" });
@@ -22,4 +22,17 @@ test("截断的读文件 JSON 优先恢复带行号正文，包括未闭合的�
 test("无法提取正文字段时，截断 JSON 仍反转义换行与引号", () => {
   const raw = '{"message":"one\\r\\n\\"two\\"\\n\\"content\\":\\"fake';
   assert.equal(formatToolOutput(raw), '{"message":"one\n"two"\n"content":"fake');
+});
+
+test("formatToolDisplay 优先渲染服务端下发的摘要与正文，缺失时返回 null 以便回退", () => {
+  assert.equal(formatToolDisplay(undefined), null);
+  assert.equal(formatToolDisplay(null), null);
+  assert.equal(
+    formatToolDisplay({ summary: "src/a.rs · 第 1–2 行", body: "1: a\r\n2: b", kind: "rust" }),
+    "src/a.rs · 第 1–2 行\n\n1: a\n2: b",
+  );
+  assert.equal(
+    formatToolDisplay({ summary: "hello", body: "hello", kind: "text" }),
+    "hello",
+  );
 });

@@ -5,7 +5,25 @@ impl ProviderRegistry {
         self.store().and_then(|s|s.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)",[format!("provider_deleted:{id}")],|r|r.get::<_,bool>(0))?)).ok()).unwrap_or(false)
     }
     pub(crate) fn model_enabled(&self, provider: &str, model: &str) -> bool {
-        self.store().and_then(|s|s.read_with(|c| Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("model_enabled:{provider}/{model}")],|r|r.get::<_,String>(0)).ok())).ok().flatten()).as_deref()!=Some("false")
+        let folded = harness_providers::fold_model_id(model);
+        let check = |id: &str| {
+            self.store()
+                .and_then(|s| {
+                    s.read_with(|c| {
+                        Ok(c.query_row(
+                            "SELECT value_json FROM meta WHERE key=?1",
+                            [format!("model_enabled:{provider}/{id}")],
+                            |r| r.get::<_, String>(0),
+                        )
+                        .ok())
+                    })
+                    .ok()
+                    .flatten()
+                })
+                .as_deref()
+                != Some("false")
+        };
+        check(model) && (folded == model || check(folded))
     }
     pub fn available_models(&self) -> Vec<ModelPoolItem> {
         self.all_available_models().into_iter().filter(|m| !self.provider_deleted(m.provider_id.as_str()) && self.model_enabled(m.provider_id.as_str(),&m.model_id)).collect()
@@ -19,15 +37,64 @@ impl RuntimeService {
         device.require(harness_types::DeviceScope::Manage)?;
         let _guard=self.update_gate.lock().await;
         let provider=params["provider_id"].as_str().ok_or_else(Error::invalid)?;
-        let model=params["model_id"].as_str().ok_or_else(Error::invalid)?;
-        let enabled=params["enabled"].as_bool().ok_or_else(Error::invalid)?;
-        if !self.registry.all_available_models().iter().any(|m|m.provider_id.as_str()==provider && m.model_id==model) {return Err(Error::not_found());}
-        let bound=self.store.read_with(|c|Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM tier_binding WHERE (primary_provider_id=?1 AND primary_model_id=?2) OR (fallback_provider_id=?1 AND fallback_model_id=?2))",(provider,model),|r|r.get::<_,bool>(0))?))?;
-        if !enabled && bound {return Err(Error::rpc(-32019,"MODEL_TIER_BOUND"));}
-        let key=format!("model_enabled:{provider}/{model}");
-        self.store.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,enabled.to_string()))?;Ok(())})?;
+        let raw_model=params["model_id"].as_str().ok_or_else(Error::invalid)?;
+        let table = self.registry.capability_table();
+        let canonical = table.get(provider, raw_model).map_or(raw_model, |e| e.model_id.as_str());
+        let enabled_param = params.get("enabled").and_then(Value::as_bool);
+        let override_param = params.get("override").or_else(|| params.get("capabilities"));
+        if params.get("enabled").is_some() && enabled_param.is_none() {
+            return Err(Error::invalid());
+        }
+        if enabled_param.is_none() && override_param.is_none() {
+            return Err(Error::invalid());
+        }
+        let matched = self.registry.all_available_models().into_iter().find(|m| {
+            m.provider_id.as_str() == provider && m.model_id == canonical
+        });
+        let model = matched.map(|m| m.model_id).ok_or_else(Error::not_found)?;
+        let override_json = override_param.map(|value| -> Result<Option<String>> {
+            if value.is_null() { return Ok(None); }
+            let patch: harness_providers::ModelCapabilityOverride = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
+            if patch.context_window == Some(0) || patch.max_output_tokens == Some(0) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
+                return Err(Error::invalid());
+            }
+            Ok(Some(serde_json::to_string(&patch)?))
+        }).transpose()?;
+        let enable_key = format!("model_enabled:{provider}/{model}");
+        let override_key = format!("model_capability_override:{provider}/{model}");
+        if enabled_param == Some(false) {
+            let bound = self.store.read_with(|c| {
+                let mut stmt = c.prepare("SELECT primary_model_id FROM tier_binding WHERE primary_provider_id=?1 UNION SELECT fallback_model_id FROM tier_binding WHERE fallback_provider_id=?1")?;
+                let ids = stmt.query_map([provider], |row| row.get::<_, String>(0))?;
+                for id in ids {
+                    let id = id?;
+                    if id == model || table.get(provider, &id).is_some_and(|e| e.model_id == model) {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            })?;
+            if bound { return Err(Error::rpc(-32019, "MODEL_TIER_BOUND")); }
+        }
+        self.store.write_with(move |tx, _| {
+            if let Some(enabled) = enabled_param {
+                tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (enable_key, enabled.to_string()))?;
+            }
+            if let Some(patch) = override_json {
+                if let Some(patch) = patch {
+                    tx.execute("INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (override_key, patch))?;
+                } else {
+                    tx.execute("DELETE FROM meta WHERE key=?1", [override_key])?;
+                }
+            }
+            Ok(())
+        })?;
         self.refresh_catalog_sessions().await?;
-        Ok(json!({"provider_id":provider,"model_id":model,"enabled":enabled}))
+        let enabled_now = self.registry.model_enabled(provider, &model);
+        let table = self.registry.capability_table();
+        let kind = self.registry.get_provider(provider).map(|e| e.kind).unwrap_or_default();
+        let cap = table.resolve(provider, &kind, &model).cloned();
+        Ok(json!({"provider_id":provider,"model_id":model,"enabled":enabled_now,"capability":cap}))
     }
     pub async fn provider_delete(&self, device:&Device, params:Value)->Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;

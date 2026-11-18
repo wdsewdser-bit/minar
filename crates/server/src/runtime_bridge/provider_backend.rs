@@ -109,29 +109,31 @@ impl RuntimeBackend for SessionBackend {
     ) -> Option<ThinkingLevel> {
         let kind = self.tier_cache_provider_kind(provider);
         if matches!(kind.as_str(), "claude" | "claude-bridge") {
-            let capability = self
-                .registry
-                .thinking_capability(provider.as_str(), model)?;
-            if capability["supports_effort"] != true {
-                return None;
-            }
-            if effort == ThinkingLevel::Off {
-                return Some(effort);
-            }
-            let raw = serde_json::to_value(effort).ok()?;
-            if capability["effort_levels"]
-                .as_array()
-                .is_some_and(|v| v.contains(&raw))
-            {
-                return Some(
-                    if effort == ThinkingLevel::XHigh && model.contains("haiku") {
+            if let Some(capability) = self.registry.thinking_capability(provider.as_str(), model) {
+                if capability["supports_effort"] != true {
+                    return None;
+                }
+                if effort == ThinkingLevel::Off {
+                    return Some(effort);
+                }
+                let raw = serde_json::to_value(effort).ok()?;
+                if capability["effort_levels"]
+                    .as_array()
+                    .is_some_and(|v| v.contains(&raw))
+                {
+                    let table = self.registry.capability_table();
+                    let supports_xhigh = table
+                        .resolve(provider.as_str(), &kind, model)
+                        .map(|e| e.supported_thinking_levels.contains(&ThinkingLevel::XHigh))
+                        .unwrap_or(false);
+                    return Some(if effort == ThinkingLevel::XHigh && !supports_xhigh {
                         ThinkingLevel::High
                     } else {
                         effort
-                    },
-                );
+                    });
+                }
+                return None;
             }
-            return None;
         }
         harness_providers::auto_effort::map_effort(&kind, model, effort)
     }
@@ -238,10 +240,7 @@ impl RuntimeBackend for SessionBackend {
             .map_err(|e| RuntimeError::InvalidArgument(e.to_string()))
     }
     fn context_window_for(&self, provider: &ProviderId, model: &str) -> Option<u64> {
-        self.registry
-            .get_provider(provider.as_str())
-            .filter(|e| e.kind == "agy")?;
-        self.registry.agy_bridge().map(|b| b.context_window(model))
+        self.registry.model_window(provider.as_str(), model)
     }
     fn take_completed_tools(&self, session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> {
         self.registry.agy_mcp.take_completed(session.as_str())
@@ -356,13 +355,27 @@ impl RuntimeBackend for ProviderRegistry {
         let catalog = Arc::clone(&self.catalog);
         let keeper = Arc::clone(&self.cache_keepalive);
         let keeper_policy = self.keeper_policy(&request);
-        let context_window = self.model_window(request.provider_id.as_str(), &request.model_id);
+        let cap_table = self.capability_table();
+        let expanded_model = provider
+            .as_ref()
+            .map(|entry| {
+                cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking)
+            })
+            .unwrap_or_else(|| request.model_id.clone());
+
+        let context_window = provider.as_ref().and_then(|entry| {
+            cap_table.context_window_for(&entry.id, &entry.kind, &expanded_model)
+        });
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
-            let vision = crate::runtime_bridge::tool_images::visible(&entry, &request.model_id);
+            let vision = crate::runtime_bridge::tool_images::visible_with_table(
+                &cap_table,
+                &entry,
+                &request.model_id,
+            );
             if !vision {
                 crate::runtime_bridge::tool_images::downgrade(&mut request);
             }
@@ -654,7 +667,7 @@ impl RuntimeBackend for ProviderRegistry {
                     .run_turn_with_options(
                         &session_id,
                         &run_id_ev,
-                        &request.model_id,
+                        &expanded_model,
                         ws_root.to_string_lossy().into_owned(),
                         request.system_layers,
                         &user_prompt,
@@ -697,8 +710,7 @@ impl RuntimeBackend for ProviderRegistry {
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
             if entry.kind == "agy" {
-                request.model_id =
-                    harness_providers::catalog::agy_model(&request.model_id, request.thinking);
+                request.model_id = expanded_model;
                 if request
                     .messages
                     .iter()
@@ -863,12 +875,16 @@ impl RuntimeBackend for ProviderRegistry {
                 if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
                     tools.retain(|t| {
                         t["name"].as_str().is_some_and(|n| {
-                            n == "effort" || n == "subagent" || is_supported_gateway_tool(n)
+                            n == "effort"
+                                || n == "subagent"
+                                || is_supported_gateway_tool(n)
+                                || harness_tools::mcp::is_mcp_tool_name(n)
                         })
                     });
                 }
             }
-            let mut wire = provider.prepare(request)?;
+            request.model_id = expanded_model;
+            let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                 crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
             }

@@ -233,6 +233,9 @@ rpc_methods! {
     WorkspaceRestorePlan => "workspace.restore.plan",
     WorkspaceRestoreApply => "workspace.restore.apply",
     UsageGet => "usage.get",
+    McpGet => "mcp.get",
+    McpSet => "mcp.set",
+    McpReconnect => "mcp.reconnect",
 }
 
 /// 订阅模式 / Event subscription mode.

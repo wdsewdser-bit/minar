@@ -177,7 +177,17 @@ impl RequestProvider for ChatCompletionsProvider {
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = self.build_payload(&request)?;
+        self.prepare_with_capability_table(request, &self.capabilities_table)
+    }
+
+    fn prepare_with_capability_table(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
+        let payload = build_chat_completions_payload_with_options(
+            &request, &self.config, table, self.image_resolver.as_deref(),
+        )?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -326,15 +336,21 @@ fn apply_chat_thinking_config(
     config: &ChatCompletionsConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
+    if table.get(req.provider_id.as_str(), &req.model_id)
+        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id)) {
+        return Ok(());
+    }
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
-            let mode = match table
-                .get(req.provider_id.as_str(), &req.model_id)
-                .or_else(|| table.get("openai", &req.model_id))
-                .or_else(|| table.get_by_model_id(&req.model_id))
+            let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id)
             {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::OpenAi(m) => m,
+                    // Generic OpenAI-compatible gateways historically pass effort through.
+                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true },
+                    ProviderThinkingMode::DeepSeek(_) if entry.provider_id.as_str() != "deepseek" => {
+                        OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true }
+                    }
                     _ => {
                         return Err(ProviderError::CapabilityUnsupported {
                             capability: format!("non-OpenAI model {} on OpenAI Chat adapter", req.model_id),
@@ -351,10 +367,7 @@ fn apply_chat_thinking_config(
             }
         }
         ChatCompletionsDialect::DeepSeek => {
-            let ds_mode = match table
-                .get(req.provider_id.as_str(), &req.model_id)
-                .or_else(|| table.get("deepseek", &req.model_id))
-                .or_else(|| table.get_by_model_id(&req.model_id))
+            let ds_mode = match table.resolve(req.provider_id.as_str(), "deepseek", &req.model_id)
             {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::DeepSeek(m) => m,

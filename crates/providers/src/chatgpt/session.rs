@@ -195,7 +195,21 @@ impl ChatGptSession {
         let metadata=value["models"].as_array().unwrap().iter().filter_map(|model| {
             let id=model["slug"].as_str()?;
             let levels=model["supported_reasoning_levels"].as_array().into_iter().flatten().filter_map(|v|v["effort"].as_str()).map(|s|if s=="none" {"off"}else{s}).collect::<Vec<_>>();
-            Some((id.to_owned(),json!({"supports_effort":!levels.is_empty(),"effort_levels":levels,"input_modalities":model["input_modalities"]})))
+            let supports_vision = model["input_modalities"].as_array().map(|a| a.iter().any(|v| v.as_str() == Some("image")));
+            let display_name = model["display_name"].as_str().or_else(|| model["title"].as_str());
+            let context_window = model["context_window"].as_u64().or_else(|| model["max_context_tokens"].as_u64()).or_else(|| model["context_length"].as_u64());
+            let max_output_tokens = model["max_output_tokens"].as_u64();
+            let default_thinking = model["default_reasoning_level"].as_str().map(|s| if s == "none" { "off" } else { s });
+            Some((id.to_owned(),json!({
+                "supports_effort":!levels.is_empty(),
+                "effort_levels":levels,
+                "input_modalities":model["input_modalities"],
+                "supports_vision": supports_vision,
+                "display_name": display_name,
+                "context_window": context_window,
+                "max_output_tokens": max_output_tokens,
+                "default_thinking": default_thinking
+            })))
         }).collect();
         *self.model_capabilities.lock().unwrap() = metadata;
         *self.models.lock().unwrap() = models.clone();

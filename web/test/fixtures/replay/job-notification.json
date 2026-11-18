@@ -130,7 +130,14 @@
       "operation_id": null,
       "run_id": "run_notice",
       "data": {
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 128,
+          "uncached_input_tokens": 96,
+          "output_tokens": 17,
+          "cache_read_tokens": 32,
+          "cache_hit_rate": 0.25
+        }
       }
     }
   ]

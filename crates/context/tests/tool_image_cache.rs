@@ -73,6 +73,7 @@ fn tool_screenshots_keep_cached_prefix_and_only_fold_at_transition() {
         user_steer_notes: vec![],
         is_first_turn_in_session: false,
         image_ttl_turns: 3,
+        extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
     for n in 4..=9 {

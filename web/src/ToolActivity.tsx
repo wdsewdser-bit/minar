@@ -1,5 +1,5 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
-import {formatToolOutput} from "./toolOutputCore";
+import {formatToolDisplay,formatToolOutput} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
@@ -203,7 +203,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
           <Show when={usageText()}><span>{typeof tool().duration_ms==="number"?` · ${usageText()}`:usageText()}</span></Show>
         </p>
       </Show>
-      <Show when={isSubagent()} fallback={<pre>{tool().output!=null?formatToolOutput(tool().output):String(tool().error??"等待工具结果")}</pre>}>
+      <Show when={isSubagent()} fallback={<pre data-tool-kind={typeof (tool().display as Rec|undefined)?.kind==="string"?String((tool().display as Rec).kind):undefined}>{formatToolDisplay(tool().display)??(tool().output!=null?formatToolOutput(tool().output):String(tool().error??"等待工具结果"))}</pre>}>
         <div class="subagent-section subagent-conclusion">
           <strong>{isFailed()?"失败原因":"子代理结论"}</strong>
           <pre>{String(conclusion()??"等待子代理结论")}</pre>

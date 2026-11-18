@@ -820,6 +820,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .flow-tool { margin: 2px 0; }
 .msg-footer { margin-top: -4px; }
 .msg-foot-meta { display: inline-flex; gap: 8px; margin-right: 6px; font-size: var(--fs-xs); color: var(--mute); }
+.turn-usage { font-size: var(--fs-xs); color: var(--mute); font-variant-numeric: tabular-nums; margin-top: 2px; line-height: 1.4; }
 .spinner.sm { width: 10px; height: 10px; border-width: 1.5px; }
 .prefetch-slices { list-style: none; margin: 4px 0; padding: 0; display: flex; flex-direction: column; gap: 4px; }
 .prefetch-slices li { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; font-size: var(--fs-sm); color: var(--text); }

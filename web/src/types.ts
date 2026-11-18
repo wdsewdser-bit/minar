@@ -26,6 +26,8 @@ export type SelectionStatus = "valid" | "provider_deleted";
 export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export interface ContextUsage {context_tokens:number;context_window:number|null;used_percent:number|null;source:"reported_canonical"|"local_estimated";provider_id:string;model_id:string;observed_at_ms:number}
+export interface ToolResultDisplay {summary:string;body:string;kind:string}
+export interface TurnUsageSummary {input_tokens:number;uncached_input_tokens:number;output_tokens:number;cache_read_tokens:number;cache_write_tokens?:number|null;cache_hit_rate:number}
 export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
@@ -43,15 +45,28 @@ export interface TierBindingInfo {
   fallback?: TierBindingTarget | null;
 }
 
+export interface ModelPrices {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write_5m: number;
+  cache_write_1h: number;
+}
+
 export interface ModelPoolItem {
   enabled?: boolean;
   provider_id: string;
   model_id: string;
   alias: string;
+  display_name?: string;
   default_thinking: ThinkingLevel;
+  supported_thinking_levels?: ThinkingLevel[];
   supports_vision: boolean;
   context_window: number;
   max_output_tokens: number;
+  default_cache_ttl_secs?: number;
+  prices?: ModelPrices;
+  source?: "builtin" | "dynamic" | "override";
 }
 
 export interface Cursor {

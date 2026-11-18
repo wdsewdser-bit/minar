@@ -3,7 +3,7 @@ import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
-import { explainError, modelLabel, type ProviderStatus } from "./providerCore.ts";
+import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { MessageList } from "./Messages.tsx";
@@ -512,7 +512,7 @@ export function App() {
   };
 
   const attachmentDrafts=createAttachmentDrafts(()=>activeSession()?.session_id,()=>authSession()?.csrf_token??"",setActionFeedback);
-  const imageNotice=()=>{const t=currentTarget();return visionNotice(providers().find(p=>p.provider_id===t.provider_id)?.kind??"",t.model_id,state().availableModels.find(m=>m.provider_id===t.provider_id&&m.model_id===t.model_id)?.supports_vision);};
+  const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
     const s = activeSession();
@@ -823,7 +823,7 @@ export function App() {
   const running = () => !!activeSession()?.activeRunId;
   const showLogin = () => isLanEntry(window.location.hostname) && !authSession() && state().connection.status !== "connected";
   const pinUnsupported = () => isUnsupported("pin.toggle");
-  const shortModel = (id: string) => modelLabel(id).replace(/\s\(.*\)$/, "");
+  const shortModel = (id: string) => modelLabel(id, state().availableModels, currentTarget().provider_id).replace(/\s\(.*\)$/, "");
 
   onMount(() => {
     applyTheme();
@@ -988,7 +988,12 @@ export function App() {
     invalid: targetInvalid(),
     summary: mobileSummary(),
     onModel: controlsProps().onModel,
-    onThinking: (level: ThinkingLevel) => void changeSession({ thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...currentTarget(), default_thinking: level }),
+    onThinking: (level: ThinkingLevel) => {
+      const raw = currentTarget();
+      const t = displayTarget(raw, providers().find(p => p.provider_id === raw.provider_id));
+      const explicit = t.model_id !== raw.model_id ? { explicit_model: t.provider_id + "/" + t.model_id } : {};
+      void changeSession({ ...explicit, thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...t, default_thinking: level });
+    },
     onAutoThinking: controlsProps().onAutoThinking,
     onTier: controlsProps().onTier,
     onRecheck: controlsProps().onRecheck,
@@ -1183,6 +1188,9 @@ export function App() {
                 unsupportedMethods={state().connection.unsupportedMethods}
                 loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
                 saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
+                loadMcp={async () => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.get", {})}
+                saveMcp={async (config) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.set", { config })}
+                reconnectMcp={async (server) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.reconnect", server ? { server } : {})}
                 pool={state().availableModels}
                 listModels={async () => (await client.listModels(undefined, true)).items}
                 setModelEnabled={async (providerId, modelId, enabled) => { await client.setModelEnabled(providerId, modelId, enabled); await refreshProviders(); }}
