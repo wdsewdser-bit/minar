@@ -203,6 +203,7 @@ pub struct ProviderRegistry {
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
@@ -305,6 +306,7 @@ pub struct SessionToolRunner {
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
+    mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,
     store: Store,
     slump_context: Arc<Mutex<subagent::SlumpContext>>,
@@ -418,6 +420,7 @@ impl RuntimeService {
         }
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         self.registry.agy_mcp.shutdown();
+        self.registry.mcp_host.shutdown();
     }
 
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
@@ -464,6 +467,8 @@ mod chatgpt_tests;
 #[cfg(test)]
 #[path = "decision_settings_tests.rs"]
 mod decision_settings_tests;
+#[cfg(test)]
+mod mcp_host_tests;
 #[cfg(test)]
 mod metering_tests;
 #[cfg(test)]

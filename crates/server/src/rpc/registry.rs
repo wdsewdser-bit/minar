@@ -83,6 +83,7 @@ const FRAGMENTS: &[&[Route]] = &[
     super::metering::ROUTES,
     super::decision::ROUTES,
     super::keepalive::ROUTES,
+    super::mcp::ROUTES,
     super::unwired::ROUTES,
 ];
 

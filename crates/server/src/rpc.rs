@@ -27,6 +27,7 @@ mod catalog;
 mod decision;
 mod devices;
 mod keepalive;
+mod mcp;
 mod metering;
 mod registry;
 mod replay;

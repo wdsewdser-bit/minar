@@ -863,7 +863,10 @@ impl RuntimeBackend for ProviderRegistry {
                 if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
                     tools.retain(|t| {
                         t["name"].as_str().is_some_and(|n| {
-                            n == "effort" || n == "subagent" || is_supported_gateway_tool(n)
+                            n == "effort"
+                                || n == "subagent"
+                                || is_supported_gateway_tool(n)
+                                || harness_tools::mcp::is_mcp_tool_name(n)
                         })
                     });
                 }
