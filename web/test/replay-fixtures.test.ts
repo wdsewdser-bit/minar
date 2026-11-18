@@ -53,6 +53,20 @@ for (const [name, { fixture, session }] of sessions) {
   });
 }
 
+test("job-notification: the system card is unique and owns its model reply", () => {
+  const { session } = get("job-notification");
+  const id = "jmsg_notif-job-build";
+  const messages = session.messages.filter((m) => m.message_id === id);
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].role, "system_notification");
+  assert.equal(messages[0].notification?.exit_code, 0);
+  assert.equal(turnFlow(eventsByTurn(session.events).get(id) ?? [])[0]?.kind, "text");
+  const html = render("job-notification");
+  assert.match(html, /<article\b[^>]*class="msg job-notification"[^>]*>[\s\S]*?系统通知[\s\S]*?后台作业 build 已结束。<\/div><\/article>[\s\S]*?构建成功。/);
+  assert.equal(html.match(/class="msg msg-user/g)?.length, 1);
+  assert.equal(html.match(/class="msg job-notification/g)?.length, 1);
+});
+
 test("read-rpc: renders numbered source, not raw JSON", () => {
   const { fixture, session } = get("read-rpc");
   assert.ok(fixture.stream_id.startsWith("ses_f97b500e"));

@@ -119,7 +119,19 @@ export interface SnapshotChunk {
   live_blocks: LiveBlock[];
 }
 
+/** Metadata on input.enqueued/message.finalized for system-generated job completion inputs. */
+export interface JobNotification {
+  id: string;
+  kind: string;
+  job_id: string;
+  job_kind: string;
+  status: string;
+  created_at: number;
+  exit_code?: number;
+}
+
 export interface TimelineMessage {
+  notification?: JobNotification;
   thinkingStatus?: ThinkingStatus;
   parts?: MessagePart[];
   orderSource?: "durable_parts" | "legacy_aggregated";

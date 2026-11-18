@@ -28,13 +28,15 @@ export interface MessageListProps {
   onFeedback: (text: string) => void;
 }
 
+const isTurnInput = (m: TimelineMessage) => m.role === "user" || m.role === "system_notification";
+
 const NOTABLE_STATUS = new Set(["failed", "uncertain", "partial", "interrupted", "cancelled"]);
 /**
  * 只有工具调用、没有正文的中间步骤不单独占一块（工具折叠行已在本轮下方显示）/
  * Tool-call-only steps with no text are not rendered as empty blocks; the turn's tool rows cover them.
  */
 export function hasVisibleContent(m: TimelineMessage): boolean {
-  return m.role === "user" || !!m.text.trim() || !!m.reasoning || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || NOTABLE_STATUS.has(m.status ?? "") || modelMismatch(m.selectedModel, m.actualModel);
+  return isTurnInput(m) || !!m.text.trim() || !!m.reasoning || (m.rawThinkingTokens ?? 0) > 0 || !!m.contentDeferred || NOTABLE_STATUS.has(m.status ?? "") || modelMismatch(m.selectedModel, m.actualModel);
 }
 
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
@@ -46,7 +48,7 @@ export function MessageList(props: MessageListProps) {
   const owners = createMemo(() => {
     const map = new Map<string, string>();
     let owner = "";
-    for (const m of messages()) { if (m.role === "user") owner = m.message_id; else if (owner) map.set(m.message_id, owner); }
+    for (const m of messages()) { if (isTurnInput(m)) owner = m.message_id; else if (owner) map.set(m.message_id, owner); }
     return map;
   });
   /** 有持久分块的回合：正文由分块按 seq 穿插渲染，聚合消息只留页脚 / Turns rendered from durable parts. */
@@ -67,7 +69,7 @@ export function MessageList(props: MessageListProps) {
     return hasVisibleContent(m);
   }).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
   const live = () => props.live.filter((b) => !partMessageIds().has(b.message_id));
-  const lastUser = createMemo(() => [...messages()].reverse().find((m) => m.role === "user")?.message_id);
+  const lastInput = createMemo(() => [...messages()].reverse().find(isTurnInput)?.message_id);
   const userTurn = createMemo(() => {
     const turns = new Map<string, number>();
     let n = 0;
@@ -109,6 +111,12 @@ export function MessageList(props: MessageListProps) {
             <Show when={byId().get(id)}>
               {(msg) => (
                 <>
+                  <Show when={msg().role !== "system_notification"} fallback={
+                    <article class="msg job-notification" data-message-id={id}>
+                      <div class="msg-meta"><span class="role">系统通知</span></div>
+                      <div>{msg().text}</div>
+                    </article>
+                  }>
                   <MessageItem
                     msg={msg()}
                     footer={footers().has(id)}
@@ -121,10 +129,11 @@ export function MessageList(props: MessageListProps) {
                     onLoadFull={props.onLoadFull}
                     onFeedback={props.onFeedback}
                   />
-                  <Show when={msg().role === "user"}>
+                  </Show>
+                  <Show when={isTurnInput(msg())}>
                     <TurnBody
                       events={turns().get(id) ?? []}
-                      running={!!props.session?.activeRunId && lastUser() === id}
+                      running={!!props.session?.activeRunId && lastInput() === id}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
                     />
                   </Show>
