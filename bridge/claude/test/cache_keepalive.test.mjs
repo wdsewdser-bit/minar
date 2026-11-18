@@ -7,14 +7,22 @@ function messages() {return [{type:'system',subtype:'init',session_id:sid},{type
 test('ephemeral fork reuses real options, preserves identity and emits no session messages',async()=>{
  const calls=[],events=[];
  const s=new ClaudeBridgeSession({selfCheckRunner:check,emitEvent:e=>events.push(e),sdkQuery:args=>{calls.push(args);return (async function*(){yield* messages();})();}});
- await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5',system_prompt:'stable-prefix',mcp_servers:{}});
- const t=await s.sendTurn({prompt:'baseline',effort:'high',max_thinking_tokens:1024});await t.completion;
+ const harness = catalog => ({ harness: { command: 'node', args: ['harness-tools.mjs'], alwaysLoad: true,
+   env: { HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:1/mcp/tool', HARNESS_MCP_TOKEN: 'test', ...(catalog && { HARNESS_MCP_CATALOG: catalog }) } } });
+ await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5',system_prompt:'stable-prefix',mcp_servers:harness()});
+ const t=await s.sendTurn({prompt:'baseline',effort:'high',max_thinking_tokens:1024,mcp_servers:harness('first')});await t.completion;
  const before=events.length, summary=structuredClone(s.lastTurnSummary), id=s.sessionId;
  const result=await s.cacheKeepalive();
  assert.equal(result.usage.cache_read_input_tokens,2048);assert.equal(events.length,before);assert.deepEqual(s.lastTurnSummary,summary);assert.equal(s.sessionId,id);
  const [real,fork]=calls.map(c=>c.options);
  for(const k of ['cwd','systemPrompt','model','effort','maxThinkingTokens','tools','allowedTools','mcpServers','extraArgs','settingSources']) assert.deepEqual(fork[k],real[k],k);
  assert.equal(fork.resume,id);assert.equal(fork.forkSession,true);assert.equal(fork.persistSession,false);assert.equal(fork.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'1025');
+ assert.deepEqual(fork.mcpServers, harness('first'));
+ // The Node bridge stays open but starts a new SDK query with the next catalog.
+ await (await s.sendTurn({prompt:'after reconnect',mcp_servers:harness('changed')})).completion;
+ assert.deepEqual(calls[2].options.mcpServers, harness('changed'));
+ await (await s.sendTurn({prompt:'after disabling',mcp_servers:harness()})).completion;
+ assert.deepEqual(calls[3].options.mcpServers, harness());
  await s.stop();
 });
 test('real turn waits for fork to drain and never runs concurrently',async()=>{
