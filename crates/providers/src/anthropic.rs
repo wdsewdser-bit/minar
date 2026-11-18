@@ -495,14 +495,6 @@ fn apply_anthropic_thinking_config(
     Ok(())
 }
 
-fn is_real_user_message(msg: &Message) -> bool {
-    msg.role == Role::User
-        && msg
-            .blocks
-            .iter()
-            .any(|b| !matches!(b, Block::ToolResult { .. } | Block::HarnessNote { .. }))
-}
-
 fn convert_anthropic_messages(
     messages: &[Message],
     active_turn_start: usize,
@@ -518,7 +510,7 @@ fn convert_anthropic_messages(
             Role::User | Role::Tool => "user",
             Role::Assistant => "assistant",
         };
-        let is_real_user = is_real_user_message(msg);
+        let is_real_user = msg.is_real_user_input();
 
         // A2: 活跃回合及工具循环（msg_idx >= active_turn_start）绝不按 msg.complete 提前剥离思考块。
         let strip_this_msg = strip_client_before_active && msg_idx < active_turn_start && msg.complete;

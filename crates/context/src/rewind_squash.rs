@@ -77,6 +77,7 @@ pub struct RewindSquashInput {
     pub has_applied_file_writes: bool,
     pub explicit_squash_requested: bool,
     pub preflight_status: PreflightGateStatus,
+    /// Optional caller-provided rationale or final prose, appended after tool rationales.
     #[serde(default)]
     pub rationales: Vec<String>,
     #[serde(default)]
@@ -524,6 +525,37 @@ fn note_priority(n: &NoteTag) -> u8 {
     }
 }
 
+fn collect_squash_rationales(input: &RewindSquashInput) -> Vec<String> {
+    let assistant_blocks = || {
+        input.window_messages.iter()
+            .filter(|msg| {
+                msg.role == Role::Assistant
+                    && msg.seq > input.tx_start_through_seq
+                    && msg.seq <= input.through_seq
+            })
+            .flat_map(|msg| &msg.blocks)
+    };
+    let mut rationales: Vec<_> = assistant_blocks()
+        .filter_map(|block| match block {
+            Block::ToolUse { rationale, input, .. } => rationale.as_deref()
+                .filter(|r| !r.trim().is_empty())
+                .or_else(|| input.get("rationale").and_then(serde_json::Value::as_str)),
+            _ => None,
+        })
+        .chain(input.rationales.iter().map(String::as_str))
+        .map(|r| normalize_newlines(r.trim()))
+        .filter(|r| !r.is_empty())
+        .collect();
+    // Fall back to assistant prose only when neither tool nor caller supplied a rationale.
+    if rationales.is_empty() {
+        rationales.extend(assistant_blocks().filter_map(|block| match block {
+            Block::Text { text } if !text.trim().is_empty() => Some(normalize_newlines(text.trim())),
+            _ => None,
+        }));
+    }
+    rationales
+}
+
 fn format_system_squash_summary(
     input: &RewindSquashInput,
     effective_through_seq: u64,
@@ -536,12 +568,7 @@ fn format_system_squash_summary(
         input.from_seq, effective_through_seq
     ));
 
-    let norm_rationales: Vec<String> = input
-        .rationales
-        .iter()
-        .map(|r| normalize_newlines(r.trim()))
-        .filter(|r| !r.is_empty())
-        .collect();
+    let norm_rationales = collect_squash_rationales(input);
     let rationale_text = if norm_rationales.is_empty() {
         "无额外操作说明".to_string()
     } else {

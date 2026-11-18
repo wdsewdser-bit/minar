@@ -256,7 +256,7 @@ impl RuntimeBackend for SessionBackend {
             Some(e) if e.kind.starts_with("claude") => self
                 .registry
                 .claude_bridge()
-                .map(|b| b.capabilities())
+                .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
             Some(e) if e.kind == "agy" => RequestCapabilities::agy_cli(),
             Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
@@ -269,7 +269,7 @@ impl RuntimeBackend for SessionBackend {
             Some(e) if e.kind.starts_with("claude") => self
                 .registry
                 .claude_bridge()
-                .map(|b| b.capabilities())
+                .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
             Some(e) if e.kind == "agy" => RequestCapabilities::agy_cli(),
             Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),

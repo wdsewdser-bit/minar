@@ -421,10 +421,11 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
             "send_turn" | "rewind" => {
                 let n = turn_no_cb.fetch_add(1, Ordering::SeqCst) + 1;
                 let anchor = format!("uuid-turn-{n}");
+                let csid = if req["params"]["prompt"] == "other session" { "cs-live-2" } else { "cs-live-1" };
                 emit(json!({ "type": "response", "id": id, "ok": true, "result": { "accepted": true, "turn_id": format!("t-{n}") } }));
                 emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Idle", "to": "Requesting" } }));
                 emit(json!({ "type": "event", "event": "stream_message", "data": {
-                    "type": "assistant", "session_id": "cs-live-1", "uuid": anchor,
+                    "type": "assistant", "session_id": csid, "uuid": anchor,
                     "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("reply-{n}") }] }
                 }}));
                 // Turn 3 simulates cache miss degradation after tail strip.
@@ -434,7 +435,7 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
                     Value::Null
                 };
                 emit(json!({ "type": "event", "event": "turn_completed", "data": {
-                    "session_id": "cs-live-1", "safe_rewind_anchor": anchor, "is_error": false,
+                    "session_id": csid, "safe_rewind_anchor": anchor, "is_error": false,
                     "cache_check": cache_check,
                     "usage": { "resultUsage": { "input": 4, "cache_read": 9000, "cache_write": 600, "output": 5 } }
                 }}));
@@ -517,7 +518,36 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
         }
     }
     assert!(saw_cache_warn, "must emit warning when post-strip cache misses");
-    assert!(!bridge.capabilities().can_tail_strip_thinking, "tail strip must degrade to false after cache miss");
+    let degraded = bridge.session_capabilities("sess-1");
+    assert!(!degraded.can_tail_strip_thinking);
+    assert!(degraded.thinking_counts_in_later_input);
+    let startup = bridge.capabilities();
+    assert!(startup.can_tail_strip_thinking);
+    assert!(!startup.thinking_counts_in_later_input);
+
+    let other_file = proj_dir.join("cs-live-2.jsonl");
+    std::fs::write(&other_file, "{}\n").unwrap();
+    let mut other = bridge.run_turn(
+        "sess-2", "other-run", "haiku", ws_dir.to_string_lossy().into_owned(),
+        vec![], "other session", None, ThinkingLevel::Medium, CancellationToken::new(),
+    ).await.unwrap();
+    while let Some(item) = next_item(&mut other).await { item.unwrap(); }
+    let healthy = bridge.session_capabilities("sess-2");
+    assert!(healthy.can_tail_strip_thinking);
+    assert!(!healthy.thinking_counts_in_later_input);
+    assert!(matches!(bridge.strip_tail("sess-1", Some(&transcript_file), true).await,
+        Err(ProviderError::CapabilityUnsupported { .. })));
+    assert!(bridge.strip_tail("sess-2", Some(&other_file), true).await.is_ok());
+
+    let strip_count = || runner.recorded_rpcs.lock().unwrap().iter()
+        .filter(|rpc| rpc["op"] == "strip_tail").count();
+    let before_retry = strip_count();
+    let mut retry = bridge.run_turn(
+        "sess-1", "run-4", "haiku", ws_dir.to_string_lossy().into_owned(),
+        vec![], "after degradation", None, ThinkingLevel::Medium, CancellationToken::new(),
+    ).await.unwrap();
+    while let Some(item) = next_item(&mut retry).await { item.unwrap(); }
+    assert_eq!(strip_count(), before_retry, "degraded session must not auto-strip on later turns");
 
     let rpcs = runner.recorded_rpcs.lock().unwrap().clone();
     let send_t2 = rpcs.iter().filter(|r| r["op"] == "send_turn").nth(1).unwrap();
@@ -529,7 +559,9 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     assert!(rewind_rpc["params"]["prompt"].as_str().unwrap().contains("[Rewind-Squash Summary]"));
 
     let strip_calls = rpcs.iter().filter(|r| r["op"] == "strip_tail").count();
-    assert!(strip_calls >= 2, "expected Idle-boundary strip_tail calls, got {strip_calls}");
+    assert_eq!(strip_calls, 4, "two initial auto-strips plus healthy session auto and explicit strips");
+
+    bridge.close_session("sess-2");
 
     bridge.close_session("sess-1");
 }

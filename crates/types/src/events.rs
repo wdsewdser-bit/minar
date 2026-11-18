@@ -173,6 +173,22 @@ pub struct Message {
     pub native_items: Vec<NativeItem>,
 }
 
+impl Message {
+    /// Tool results and synthetic additions to a request do not start a user turn.
+    pub fn is_real_user_input(&self) -> bool {
+        self.role == Role::User
+            && matches!(self.source, Provenance::User { .. })
+            && self.blocks.iter().any(|block| {
+                !matches!(block, Block::ToolResult { .. } | Block::HarnessNote { .. })
+            })
+    }
+
+    /// Start of the active user turn; preserve all thinking if no user input is visible.
+    pub fn active_user_turn_start(messages: &[Self]) -> usize {
+        messages.iter().rposition(Self::is_real_user_input).unwrap_or(0)
+    }
+}
+
 /// 持久事件公共信封（SPEC 1.4）/ Persistent event notification envelope (SPEC 1.4).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventEnvelope {

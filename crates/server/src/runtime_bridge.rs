@@ -218,6 +218,7 @@ pub struct ProviderRegistry {
 /// Resolve capabilities from this session's selected provider, not arbitrary map order.
 struct SessionBackend {
     registry: Arc<ProviderRegistry>,
+    session_id: String,
     provider: Mutex<String>,
 }
 /// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
