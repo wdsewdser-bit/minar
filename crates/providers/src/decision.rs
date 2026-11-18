@@ -83,13 +83,28 @@ pub struct DecisionConfig {
     pub early_stop_timeout_ms: u64,
     pub prefetch_cost_gate: bool,
     pub prefetch_prices: BTreeMap<String, crate::prefetch_cost::TokenPrices>,
+    pub prefetch_auto_off_window: usize,
+    pub prefetch_auto_off_since_gseq: u64,
+    pub prefetch_auto_off: Option<PrefetchAutoOffStatus>,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PrefetchAutoOffStatus {
+    pub active: bool,
+    pub window: usize,
+    pub samples: usize,
+    pub covered: usize,
+    pub redundant: usize,
+    pub miss: usize,
+    pub net: i64,
+    pub at_ms: i64,
+    pub reason: String,
 }
 impl Default for DecisionConfig {
     fn default() -> Self { Self { api_key_env:"GEMINI_API_KEY".into(), api_keys_encrypted:Vec::new(),
         endpoint:ENDPOINT.into(), model:"gemini-decision-1".into(), timeout_ms:2000,
         prefetch_backend:"low".into(), prefetch_threshold:0.5, relevance_threshold:0.5, max_files:4,
         prefetch_mode:"agent".into(), prefetch_subagent_timeout_ms:30_000,
-        prefetch_locate:"local".into(), auto_tier:false, auto_tier_mode:Default::default(), auto_tier_shadow:false,tier_upgrade_threshold:0.6,tier_downgrade_threshold:0.85,tier_slump_protection_turns:3,tier_downgrade_confirmations:2, early_stop:false, early_stop_threshold:harness_types::early_stop::DEFAULT_THRESHOLD, early_stop_timeout_ms:6000, prefetch_next:false, prefetch_cost_gate:true, prefetch_prices:crate::prefetch_cost::default_prices() } }
+        prefetch_locate:"local".into(), auto_tier:false, auto_tier_mode:Default::default(), auto_tier_shadow:false,tier_upgrade_threshold:0.6,tier_downgrade_threshold:0.85,tier_slump_protection_turns:3,tier_downgrade_confirmations:2, early_stop:false, early_stop_threshold:harness_types::early_stop::DEFAULT_THRESHOLD, early_stop_timeout_ms:6000, prefetch_next:false, prefetch_cost_gate:true, prefetch_prices:crate::prefetch_cost::default_prices(), prefetch_auto_off_window:50, prefetch_auto_off_since_gseq:0, prefetch_auto_off:None } }
 }
 impl DecisionConfig {
     pub fn valid(&self) -> bool {
@@ -111,6 +126,7 @@ impl DecisionConfig {
             && (100..=120_000).contains(&self.prefetch_subagent_timeout_ms)
             && matches!(self.prefetch_locate.as_str(),"local"|"low")
             && self.prefetch_prices.len()<=128 && self.prefetch_prices.iter().all(|(k,v)|k.len()<=256 && v.valid())
+            && self.prefetch_auto_off_window<=500
             && self.api_keys_encrypted.len()<=32
     }
     fn keys(&self) -> Vec<String> {
@@ -262,7 +278,7 @@ impl DecisionBackend {
         let environment_keys:Vec<_>=crate::catalog::user_key_names(&config.api_key_env).into_iter().map(|name|json!({"key_id":format!("env:{name}"),"source":"environment","name":name})).collect();
         json!({"saved_keys":saved_keys,"environment_keys":environment_keys,"api_key_env":config.api_key_env,"prefetch_backend":config.prefetch_backend,
             "prefetch_threshold":config.prefetch_threshold,"relevance_threshold":config.relevance_threshold,
-            "max_files":config.max_files,"timeout_ms":config.timeout_ms,"prefetch_mode":config.prefetch_mode,"prefetch_subagent_timeout_ms":config.prefetch_subagent_timeout_ms,"prefetch_locate":config.prefetch_locate,"prefetch_next":config.prefetch_next,"auto_tier":config.auto_tier,"auto_tier_mode":config.auto_tier_mode,"auto_tier_shadow":config.auto_tier_shadow,"tier_upgrade_threshold":config.tier_upgrade_threshold,"tier_downgrade_threshold":config.tier_downgrade_threshold,"tier_slump_protection_turns":config.tier_slump_protection_turns,"tier_downgrade_confirmations":config.tier_downgrade_confirmations,"early_stop":config.early_stop,"early_stop_threshold":config.early_stop_threshold,"early_stop_timeout_ms":config.early_stop_timeout_ms,"prefetch_cost_gate":config.prefetch_cost_gate,"prefetch_prices":config.prefetch_prices,"configured":configured,"keys":key_status,
+            "max_files":config.max_files,"timeout_ms":config.timeout_ms,"prefetch_mode":config.prefetch_mode,"prefetch_subagent_timeout_ms":config.prefetch_subagent_timeout_ms,"prefetch_locate":config.prefetch_locate,"prefetch_next":config.prefetch_next,"auto_tier":config.auto_tier,"auto_tier_mode":config.auto_tier_mode,"auto_tier_shadow":config.auto_tier_shadow,"tier_upgrade_threshold":config.tier_upgrade_threshold,"tier_downgrade_threshold":config.tier_downgrade_threshold,"tier_slump_protection_turns":config.tier_slump_protection_turns,"tier_downgrade_confirmations":config.tier_downgrade_confirmations,"early_stop":config.early_stop,"early_stop_threshold":config.early_stop_threshold,"early_stop_timeout_ms":config.early_stop_timeout_ms,"prefetch_cost_gate":config.prefetch_cost_gate,"prefetch_prices":config.prefetch_prices,"prefetch_auto_off_window":config.prefetch_auto_off_window,"prefetch_auto_off":config.prefetch_auto_off,"configured":configured,"keys":key_status,
             "reason":self.reason.lock().expect("decision status").clone().or_else(||(!configured).then(||"未配置 key / 决策 API 未配置".into()))})
     }
     fn unavailable<T>(&self,reason:&str)->DecisionResult<T> { *self.reason.lock().expect("decision status")=Some(reason.into()); DecisionResult::Unavailable(reason.into()) }
