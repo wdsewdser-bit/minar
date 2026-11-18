@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 
 use harness_types::backend::RequestCapabilities;
 use harness_types::errors::{RejectionCode, RejectionError};
-use harness_types::events::{Block, Message, NoteTag};
+use harness_types::events::{Block, Message, NoteTag, Role};
 use harness_types::features::HarnessFeatures;
 use pulldown_cmark::{Event, Options, Parser, Tag};
 use serde::{Deserialize, Serialize};
@@ -517,7 +517,7 @@ pub fn validate_rationale(
 }
 
 /// 窗口内历史 thinking 安全摘除（SPEC 4.3）：剥离 `Block::Reasoning` 后清空失效的 `canonical_bytes_ref`，并移除空消息。
-/// Safely strip historical `Block::Reasoning` blocks within the active window, invalidating stale `canonical_bytes_ref` and pruning empty messages.
+/// Strip assistant reasoning only before the latest real user input, invalidating stale canonical refs and pruning empty messages.
 pub fn strip_historical_thinking(
     messages: &[Message],
     features: &HarnessFeatures,
@@ -527,10 +527,12 @@ pub fn strip_historical_thinking(
         return messages.to_vec();
     }
 
+    let active_turn_start = Message::active_user_turn_start(messages);
     messages
         .iter()
-        .filter_map(|msg| {
-            if !msg.complete {
+        .enumerate()
+        .filter_map(|(idx, msg)| {
+            if idx >= active_turn_start || msg.role != Role::Assistant {
                 return Some(msg.clone());
             }
             let mut cloned = msg.clone();

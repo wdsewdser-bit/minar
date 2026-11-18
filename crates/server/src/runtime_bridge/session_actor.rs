@@ -230,6 +230,7 @@ impl RuntimeService {
             .to_owned();
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(&self.registry),
+            session_id: session_id.to_owned(),
             provider: Mutex::new(selected),
         });
         let handle =

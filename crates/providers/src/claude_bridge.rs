@@ -1660,6 +1660,22 @@ struct PendingRewind {
 }
 
 struct ClaudeSessionEntry {
+    state: tokio::sync::Mutex<ClaudeSessionState>,
+    // Readable even while a turn holds the async state lock during RPC startup.
+    tail_strip_degraded: AtomicBool,
+}
+
+impl ClaudeSessionEntry {
+    fn apply_capabilities(&self, mut caps: RequestCapabilities) -> RequestCapabilities {
+        if self.tail_strip_degraded.load(Ordering::Relaxed) {
+            caps.can_tail_strip_thinking = false;
+            caps.thinking_counts_in_later_input = true;
+        }
+        caps
+    }
+}
+
+struct ClaudeSessionState {
     model_id: String,
     thinking: ThinkingLevel,
     workspace_root: String,
@@ -1670,14 +1686,13 @@ struct ClaudeSessionEntry {
     last_assistant_uuid: Option<String>,
     pending_rewind: Option<PendingRewind>,
     start_gate: Arc<tokio::sync::Mutex<()>>,
-    tail_strip_degraded: bool,
     pending_warnings: Vec<ClaudeSelfCheckWarning>,
     emitted_startup_warnings: bool,
     process: Option<Arc<BridgeProcessClient>>,
     mcp_config_file: Option<PathBuf>,
 }
 
-impl ClaudeSessionEntry {
+impl ClaudeSessionState {
     fn cleanup_process_and_files(&mut self) {
         // A new Node process has no whitelist: never advertise anchors from its predecessor.
         self.safe_rewind_anchors.clear();
@@ -1693,7 +1708,7 @@ impl ClaudeSessionEntry {
     }
 }
 
-impl Drop for ClaudeSessionEntry {
+impl Drop for ClaudeSessionState {
     fn drop(&mut self) {
         self.cleanup_process_and_files();
     }
@@ -1730,7 +1745,7 @@ pub struct ClaudeBridge {
     quota: Arc<Mutex<Value>>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
-    sessions: Arc<Mutex<HashMap<String, Arc<tokio::sync::Mutex<ClaudeSessionEntry>>>>>,
+    sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveClaudeTurnControl>>>,
     closing: Mutex<tokio::task::JoinSet<()>>,
 }
@@ -1763,7 +1778,7 @@ impl ClaudeBridge {
     pub fn cached_usage(&self)->Value {self.quota.lock().expect("quota").clone()}
     pub async fn refresh_usage(&self) {
         let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
-        let process=entries.into_iter().find_map(|entry|entry.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
+        let process=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
         if let Some(p)=process {
             match p.call_rpc("usage",json!({}),Duration::from_secs(2)).await {
                 Ok(value)=>update_quota_cache(&self.quota,&value),
@@ -1777,6 +1792,16 @@ impl ClaudeBridge {
 
     pub fn capabilities(&self) -> RequestCapabilities {
         self.capabilities.lock().expect("capabilities").clone()
+    }
+
+    /// Effective request capabilities for one session, overlaid on the startup self-check.
+    pub fn session_capabilities(&self, session_id: &str) -> RequestCapabilities {
+        let caps = self.capabilities();
+        let sessions = self.sessions.lock().expect("sessions");
+        match sessions.get(session_id) {
+            Some(entry) => entry.apply_capabilities(caps),
+            None => caps,
+        }
     }
 
     pub fn cached_self_check(&self) -> Option<ClaudeSelfCheckReport> {
@@ -1858,7 +1883,7 @@ impl ClaudeBridge {
             let map = self.sessions.lock().expect("sessions");
             map.get(session_id).cloned()?
         };
-        entry.try_lock().ok().and_then(|g| g.claude_session_id.clone())
+        entry.state.try_lock().ok().and_then(|g| g.claude_session_id.clone())
     }
 
     pub fn session_safe_rewind_anchor(&self, session_id: &str) -> Option<String> {
@@ -1867,6 +1892,7 @@ impl ClaudeBridge {
             map.get(session_id).cloned()?
         };
         entry
+            .state
             .try_lock()
             .ok()
             .filter(|g| g.process.as_ref().is_some_and(|p| !p.is_closed()))
@@ -1882,6 +1908,7 @@ impl ClaudeBridge {
             return Vec::new();
         };
         entry
+            .state
             .try_lock()
             .ok()
             .filter(|g| g.process.as_ref().is_some_and(|p| !p.is_closed()))
@@ -1981,7 +2008,7 @@ impl ClaudeBridge {
         .ok_or_else(|| ProviderError::Protocol {
             message: format!("claude session not found for rewind: {session_id}"),
         })?;
-        let mut g = entry.try_lock().map_err(|_| ProviderError::Protocol {
+        let mut g = entry.state.try_lock().map_err(|_| ProviderError::Protocol {
             message: format!(
                 "claude session {session_id} is busy; cannot schedule rewind during active turn"
             ),
@@ -2031,31 +2058,33 @@ impl ClaudeBridge {
         model_id: &str,
         workspace_root: &str,
         system_layers: &[String],
-    ) -> Arc<tokio::sync::Mutex<ClaudeSessionEntry>> {
+    ) -> Arc<ClaudeSessionEntry> {
         let mut map = self.sessions.lock().expect("sessions");
         let entry = map
             .entry(session_id.to_owned())
             .or_insert_with(|| {
-                Arc::new(tokio::sync::Mutex::new(ClaudeSessionEntry {
-                    model_id: model_id.to_owned(),
-                    thinking: ThinkingLevel::Medium,
-                    workspace_root: workspace_root.to_owned(),
-                    system_layers: system_layers.to_vec(),
-                    claude_session_id: None,
-                    safe_rewind_anchors: Vec::new(),
-                    last_safe_rewind_anchor: None,
-                    last_assistant_uuid: None,
-                    pending_rewind: None,
-                    start_gate: Arc::new(tokio::sync::Mutex::new(())),
-                    tail_strip_degraded: false,
-                    pending_warnings: Vec::new(),
-                    emitted_startup_warnings: false,
-                    process: None,
-                    mcp_config_file: None,
-                }))
+                Arc::new(ClaudeSessionEntry {
+                    state: tokio::sync::Mutex::new(ClaudeSessionState {
+                        model_id: model_id.to_owned(),
+                        thinking: ThinkingLevel::Medium,
+                        workspace_root: workspace_root.to_owned(),
+                        system_layers: system_layers.to_vec(),
+                        claude_session_id: None,
+                        safe_rewind_anchors: Vec::new(),
+                        last_safe_rewind_anchor: None,
+                        last_assistant_uuid: None,
+                        pending_rewind: None,
+                        start_gate: Arc::new(tokio::sync::Mutex::new(())),
+                        pending_warnings: Vec::new(),
+                        emitted_startup_warnings: false,
+                        process: None,
+                        mcp_config_file: None,
+                    }),
+                    tail_strip_degraded: AtomicBool::new(false),
+                })
             })
             .clone();
-        if let Ok(mut g) = entry.try_lock() {
+        if let Ok(mut g) = entry.state.try_lock() {
             if !model_id.is_empty() {
                 g.model_id = model_id.to_owned();
             }
@@ -2093,8 +2122,8 @@ impl ClaudeBridge {
             let entry = entry.ok_or_else(|| ProviderError::Protocol {
                 message: format!("claude session not found: {session_id}"),
             })?;
-            let g = entry.lock().await;
-            if g.tail_strip_degraded {
+            let g = entry.state.lock().await;
+            if !entry.apply_capabilities(caps).can_tail_strip_thinking {
                 return Err(ProviderError::CapabilityUnsupported {
                     capability: "tail_strip_thinking (degraded after cache miss)".to_owned(),
                 });
@@ -2176,7 +2205,7 @@ impl ClaudeBridge {
         let graceful = async move {
             let mut clients = Vec::new();
             for entry in &entries {
-                let mut g = entry.lock().await;
+                let mut g = entry.state.lock().await;
                 if let Some(p) = g.process.take() {
                     clients.push(p);
                 }
@@ -2231,7 +2260,7 @@ impl ClaudeBridge {
             let shutdown_timeout = self.config.shutdown_timeout;
             if let Ok(rt) = tokio::runtime::Handle::try_current() {
                 closing.spawn_on(async move {
-                    let mut g = entry.lock().await;
+                    let mut g = entry.state.lock().await;
                     if let Some(proc_client) = g.process.as_ref() {
                         let _ = proc_client
                             .call_rpc("shutdown", json!({ "reason": "session_closed" }), shutdown_timeout)
@@ -2239,7 +2268,7 @@ impl ClaudeBridge {
                     }
                     g.cleanup_process_and_files();
                 }, &rt);
-            } else if let Ok(mut g) = entry.try_lock() {
+            } else if let Ok(mut g) = entry.state.try_lock() {
                 g.cleanup_process_and_files();
             }
         }
@@ -2280,8 +2309,8 @@ impl ClaudeBridge {
         let entry=self.sessions.lock().expect("sessions").get(session_id).cloned();
         Box::pin(async move {
             let entry=entry.ok_or_else(||ProviderError::Protocol{message:"keepalive has no live SDK baseline".into()})?;
-            let gate=entry.lock().await.start_gate.clone(); let _lock=gate.lock().await;
-            let client=entry.lock().await.process.clone().ok_or_else(||ProviderError::Protocol{message:"keepalive bridge closed".into()})?;
+            let gate=entry.state.lock().await.start_gate.clone(); let _lock=gate.lock().await;
+            let client=entry.state.lock().await.process.clone().ok_or_else(||ProviderError::Protocol{message:"keepalive bridge closed".into()})?;
             let value=client.call_rpc("cache_keepalive",json!({"timeout_ms":60000}),Duration::from_secs(70)).await?;
             Ok((parse_claude_usage(&value["usage"],&QuotaBucketId::new("claude:weekly")),value["cost_usd"].as_f64(),value["max_output_tokens"].as_u64()))
         })
@@ -2317,7 +2346,7 @@ impl ClaudeBridge {
         let quota=Arc::clone(&self.quota);
 
         Box::pin(async move {
-            let start_gate = session_entry.lock().await.start_gate.clone();
+            let start_gate = session_entry.state.lock().await.start_gate.clone();
             let _start_guard = start_gate.lock().await;
             let prev_turn = {
                 active_turns
@@ -2366,7 +2395,7 @@ impl ClaudeBridge {
                         message: "claude-bridge concurrency semaphore closed".to_owned(),
                     })?;
 
-            let mut guard = session_entry.lock().await;
+            let mut guard = session_entry.state.lock().await;
             guard.thinking = options.thinking;
             if !model_id.is_empty() {
                 guard.model_id = model_id.clone();
@@ -2599,7 +2628,6 @@ impl ClaudeBridge {
             } else {
                 Vec::new()
             };
-            let current_tail_strip_degraded = guard.tail_strip_degraded;
             let ws_root_for_strip = guard.workspace_root.clone();
             drop(guard);
 
@@ -2723,6 +2751,9 @@ impl ClaudeBridge {
                                 );
 
                             let parsed = parser.feed_value(&val);
+                            if parser.is_tail_strip_degraded() {
+                                session_entry_bg.tail_strip_degraded.store(true, Ordering::Relaxed);
+                            }
                             let mut saw_fatal_err = false;
                             for item in parsed {
                                 if item.is_err() {
@@ -2732,7 +2763,7 @@ impl ClaudeBridge {
                             }
 
                             {
-                                let mut g = session_entry_bg.lock().await;
+                                let mut g = session_entry_bg.state.lock().await;
                                 if let Some(csid) = parser.claude_session_id() {
                                     g.claude_session_id = Some(csid.to_owned());
                                 }
@@ -2747,12 +2778,6 @@ impl ClaudeBridge {
                                         g.safe_rewind_anchors.push(anchor.clone());
                                     }
                                 }
-                                if parser.is_tail_strip_degraded() {
-                                    g.tail_strip_degraded = true;
-                                    let mut caps = capabilities_bg.lock().expect("capabilities");
-                                    caps.can_tail_strip_thinking = false;
-                                    caps.thinking_counts_in_later_input = true;
-                                }
                             }
 
                             if saw_fatal_err {
@@ -2764,17 +2789,11 @@ impl ClaudeBridge {
 
                             if is_idle_transition && !terminal_fault {
                                 reached_idle = true;
-                                let strip_degraded =
-                                    current_tail_strip_degraded || parser.is_tail_strip_degraded();
-                                let live_can_strip = capabilities_bg
-                                    .lock()
-                                    .expect("capabilities")
-                                    .can_tail_strip_thinking;
+                                let live_caps = capabilities_bg.lock().expect("capabilities").clone();
                                 let can_strip = config.enable_thinking_tail_strip
                                     && strip_for_turn
                                     && config.auto_strip_tail_on_idle
-                                    && live_can_strip
-                                    && !strip_degraded;
+                                    && session_entry_bg.apply_capabilities(live_caps).can_tail_strip_thinking;
                                 if can_strip && !was_cancelled {
                                     if let Some(csid) = parser.claude_session_id() {
                                         if let Some(tpath) = resolve_claude_transcript_path(
@@ -2841,7 +2860,7 @@ impl ClaudeBridge {
                 turn_tool_cancel.cancel();
                 if !reached_idle || client.is_closed() {
                     client.kill();
-                    let mut g = session_entry_bg.lock().await;
+                    let mut g = session_entry_bg.state.lock().await;
                     if g.process.as_ref().is_some_and(|p| Arc::ptr_eq(p, &client)) {
                         g.cleanup_process_and_files();
                     }
@@ -2883,7 +2902,7 @@ impl SessionBackendFactory for ClaudeBridge {
         Box::pin(async move {
             let report = selfcheck_fut.await;
             {
-                let mut g = entry.lock().await;
+                let mut g = entry.state.lock().await;
                 g.thinking = thinking;
                 if let Some(ref cp) = resume_ref {
                     g.claude_session_id = Some(cp.clone());
@@ -2901,7 +2920,7 @@ impl SessionBackendFactory for ClaudeBridge {
             Ok(OpenedBackend {
                 session_id: spec.session_id,
                 provider_id: spec.provider_id,
-                capabilities: report.capabilities,
+                capabilities: entry.apply_capabilities(report.capabilities),
                 backend_session_ref: resume_ref,
             })
         })
@@ -3000,7 +3019,7 @@ impl BackendControl for ClaudeBridge {
                     .expect("sessions")
                     .iter()
                     .map(|(sid, entry)| {
-                        entry.try_lock().ok().map(|g| {
+                        entry.state.try_lock().ok().map(|g| {
                             (g.process.as_ref().is_some_and(|p| !p.is_closed())
                                 && g.safe_rewind_anchors.iter().any(|a| a == anchor))
                             .then(|| sid.clone())
@@ -3037,7 +3056,7 @@ impl BackendControl for ClaudeBridge {
                     .cloned()
                     .collect();
                 for entry in entries {
-                    if let Ok(mut g) = entry.try_lock() {
+                    if let Ok(mut g) = entry.state.try_lock() {
                         g.thinking = thinking;
                     }
                 }

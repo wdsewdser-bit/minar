@@ -751,6 +751,49 @@ fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
     assert_eq!(payload["reasoning_effort"], "none");
 }
 
+#[test]
+fn responses_replays_native_reasoning_for_every_active_tool_step_only() {
+    let mut req = base_prepared_request("openai", "gpt-6-sol");
+    let user = |seq| sample_message("user", seq, Role::User,
+        vec![Block::Text { text: format!("turn {seq}") }], true, false);
+    let assistant = |seq| {
+        let rationale = format!("tool rationale {seq}");
+        let mut msg = sample_message("assistant", seq, Role::Assistant, vec![Block::ToolUse {
+            call_id: CallId::new(format!("call-{seq}")),
+            name: "run_code".into(),
+            input: json!({"rationale": rationale}),
+            rationale: Some(rationale),
+        }], true, false);
+        msg.native_items.push(NativeItem {
+            backend: "responses".into(),
+            kind: "reasoning".into(),
+            payload: json!({"id": format!("rs_{seq}"), "encrypted_content": format!("enc-{seq}")}),
+        });
+        msg
+    };
+    let result = |seq, role| sample_message("result", seq, role, vec![Block::ToolResult {
+        call_id: CallId::new(format!("call-{}", seq - 1)),
+        content: "ok".into(),
+        is_error: false,
+        images: Vec::new(),
+        artifact_ref: None,
+    }], true, false);
+    // Sandwich/actor may append a synthetic User message during a tool loop.
+    let mut synthetic = user(9);
+    synthetic.source = Provenance::CoreSynthetic;
+    req.messages = vec![user(1), assistant(2), result(3, Role::Tool), user(4),
+        assistant(5), result(6, Role::User), assistant(7), result(8, Role::User), synthetic];
+    let payload = ResponsesProvider::new(responses_test_config()).build_payload(&req).unwrap();
+    let items = payload["input"].as_array().unwrap();
+    let reasoning: Vec<_> = items.iter().filter(|item| item["type"] == "reasoning")
+        .map(|item| item["encrypted_content"].as_str().unwrap()).collect();
+    assert_eq!(reasoning, ["enc-5", "enc-7"]);
+    let rationales: Vec<_> = items.iter().filter(|item| item["type"] == "function_call")
+        .map(|item| serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap()["rationale"].clone())
+        .collect();
+    assert_eq!(rationales, ["tool rationale 2", "tool rationale 5", "tool rationale 7"]);
+}
+
 #[tokio::test]
 async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     // B2: 录制 SSE 含原生 reasoning item（summary + encrypted_content）

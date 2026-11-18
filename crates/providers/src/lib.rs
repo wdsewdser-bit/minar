@@ -25,9 +25,9 @@ use std::sync::Mutex;
 
 use futures_core::Stream;
 use harness_types::{
-    BackendAck, BackendCommand, BackendEvent, BlobRef, Block, Message, ModelEvent, OpenSession,
+    BackendAck, BackendCommand, BackendEvent, BlobRef, Message, ModelEvent, OpenSession,
     OpenedBackend, PreparedRequest, ProviderError, ProviderId, QuotaBucketId, RequestCapabilities,
-    Role, TokenUsage, WireRequest,
+    TokenUsage, WireRequest,
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -282,15 +282,7 @@ impl PreparedBucketStore {
 /// 定位当前活跃用户回合起始消息下标（最后一个包含非 ToolResult 内容块的用户消息）。
 /// Locate the start index of the active user turn (last `Role::User` message with non-ToolResult blocks).
 pub(crate) fn active_turn_start_index(messages: &[Message]) -> usize {
-    messages
-        .iter()
-        .rposition(|m| {
-            m.role == Role::User
-                && m.blocks
-                    .iter()
-                    .any(|b| !matches!(b, Block::ToolResult { .. } | Block::HarnessNote { .. }))
-        })
-        .unwrap_or(0)
+    Message::active_user_turn_start(messages)
 }
 
 /// 解析 `Block::Image` 为 Base64 Data URI 负载；无解析器或读取失败时显式报 `CapabilityUnsupported`（O1）。

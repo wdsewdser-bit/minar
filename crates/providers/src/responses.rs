@@ -329,8 +329,7 @@ fn convert_responses_messages(
     let mut items = Vec::new();
 
     for (msg_idx, msg) in messages.iter().enumerate() {
-        let keep_reasoning =
-            !strip_historical_thinking || msg_idx >= active_turn_start || !msg.complete;
+        let keep_reasoning = !strip_historical_thinking || msg_idx >= active_turn_start;
 
         match msg.role {
             Role::System => continue,

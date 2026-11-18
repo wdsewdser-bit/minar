@@ -1833,17 +1833,6 @@ pub fn execute_store_rewind_squash(
     req: &StoreRewindSquashRequest,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
     let mut input = req.squash_input.clone();
-    if input.rationales.is_empty() {
-        // 优先保留工具的思考结晶，兼容无工具的纯文本回合 / Prefer tool rationales; retain text-only turn compatibility.
-        input.rationales = input.window_messages.iter()
-            .filter(|m| m.seq > input.tx_start_through_seq && m.seq <= input.through_seq && m.role == Role::Assistant)
-            .flat_map(|m| m.blocks.iter().filter_map(|b| match b {
-                Block::ToolUse { rationale, input, .. } => rationale.as_deref()
-                    .or_else(|| input.get("rationale").and_then(Value::as_str)).map(str::to_owned),
-                Block::Text { text } => Some(text.clone()),
-                _ => None,
-            })).collect();
-    }
     if input.file_diffs.is_empty() {
         let (workspace,cut): (String,u64) = store.read_with(|c| Ok(c.query_row("SELECT workspace_id,COALESCE((SELECT file_change_cut FROM checkpoint WHERE id=?2 AND session_id=?1),0) FROM session WHERE id=?1",(req.session_id.as_str(),input.tx_start_checkpoint_id.as_ref().map(|c|c.as_str())),|r|Ok((r.get(0)?,r.get(1)?)))?))?;
         for change in query_file_changes_after_cut(store,&WorkspaceId::new(workspace),&req.session_id,cut)?.into_iter().filter(|c|c.phase == "applied") {

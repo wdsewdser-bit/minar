@@ -193,7 +193,7 @@ fn golden_rationale_validation_and_thinking_stripping() {
     assert!(validate_rationale(None, &off).is_ok());
     assert!(validate_rationale(Some("short"), &off).is_ok());
 
-    let msgs = vec![make_assistant_msg(
+    let mut msgs = vec![make_assistant_msg(
         2,
         vec![
             Block::Reasoning {
@@ -209,6 +209,8 @@ fn golden_rationale_validation_and_thinking_stripping() {
 
     // 原生 API + enable_rationale=true -> 剥离已封口历史 thinking
     let native = RequestCapabilities::native_api(300);
+    assert_eq!(strip_historical_thinking(&msgs, &on, &native), msgs);
+    msgs.push(make_user_msg(3, vec![Block::Text { text: "next turn".into() }]));
     let stripped = strip_historical_thinking(&msgs, &on, &native);
     assert!(!stripped[0]
         .blocks
@@ -229,6 +231,33 @@ fn golden_rationale_validation_and_thinking_stripping() {
         .blocks
         .iter()
         .any(|b| matches!(b, Block::Reasoning { .. })));
+}
+
+#[test]
+fn thinking_strip_preserves_two_completed_tool_steps_in_the_active_turn() {
+    let user = |seq| make_user_msg(seq, vec![Block::Text { text: format!("user {seq}") }]);
+    let assistant = |seq| make_assistant_msg(seq, vec![
+        Block::Reasoning { text: format!("thinking {seq}"), signature: Some(format!("sig {seq}")) },
+        Block::ToolUse {
+            call_id: CallId::new(format!("call-{seq}")),
+            name: "run_code".into(),
+            input: json!({}),
+            rationale: Some(format!("tool rationale {seq}")),
+        },
+    ], true);
+    let result = |seq| make_user_msg(seq, vec![Block::ToolResult {
+        call_id: CallId::new(format!("call-{}", seq - 1)),
+        content: "ok".into(),
+        is_error: false,
+        images: Vec::new(),
+        artifact_ref: None,
+    }]);
+    let msgs = vec![user(1), assistant(2), result(3), user(4), assistant(5), result(6), assistant(7), result(8)];
+    let features = HarnessFeatures { enable_rationale: true, ..HarnessFeatures::default() };
+    let stripped = strip_historical_thinking(&msgs, &features, &RequestCapabilities::native_api(300));
+    assert_eq!(stripped.len(), msgs.len());
+    assert_eq!(stripped[1].blocks, msgs[1].blocks[1..]); // Historical rationale survives.
+    assert_eq!(stripped[3..], msgs[3..]); // Both signed thinking blocks and rationales survive.
 }
 
 #[test]
@@ -266,6 +295,7 @@ fn golden_sandwich_features_and_byte_determinism() {
             ],
             true,
         ),
+        make_user_msg(3, vec![Block::Text { text: "继续检查工具循环".into() }]),
     ];
 
     let slices = vec![PrefetchedSlice {
@@ -621,6 +651,52 @@ fn golden_skeletal_tower_pins_dehydration_and_determinism() {
     let t_off = build_skeletal_tower(&tower_input, &disabled);
     assert!(!t_off.enabled);
     assert!(t_off.rendered_text.is_empty());
+}
+
+#[test]
+fn rewind_squash_prefers_transaction_tool_rationales_over_assistant_prose() {
+    let tool = |seq, rationale: Option<&str>, argument: &str| Block::ToolUse {
+        call_id: CallId::new(format!("call-{seq}")),
+        name: "run_code".into(),
+        input: json!({"rationale": argument}),
+        rationale: rationale.map(str::to_owned),
+    };
+    let prose = |text: &str| Block::Text { text: text.into() };
+    let mut input = RewindSquashInput {
+        features: HarnessFeatures { enable_rewind_squash: true, ..HarnessFeatures::default() },
+        capabilities: RequestCapabilities::native_api(300),
+        tx_start_checkpoint_id: Some(CheckpointId::new("ckpt-start")),
+        tx_start_through_seq: 2,
+        tx_start_native_ref: None,
+        from_seq: 3,
+        through_seq: 5,
+        has_applied_file_writes: false,
+        explicit_squash_requested: true,
+        preflight_status: PreflightGateStatus::Passed,
+        rationales: vec!["caller final response".into()],
+        file_diffs: vec![],
+        window_messages: vec![
+            make_assistant_msg(2, vec![tool(2, Some("before transaction"), "")], true),
+            make_assistant_msg(3, vec![prose("intermediate prose"), tool(3, Some("field rationale"), "ignored argument")], true),
+            make_assistant_msg(4, vec![tool(4, None, "argument rationale")], true),
+            make_assistant_msg(5, vec![prose("assistant fallback")], true),
+            make_assistant_msg(6, vec![tool(6, Some("after transaction"), "")], true),
+        ],
+    };
+    let summarize = |input: &RewindSquashInput| match assemble_rewind_squash(input) {
+        SquashOutcome::Executed { summary, .. } => summary,
+        other => panic!("expected squash, got {other:?}"),
+    };
+    let summary = summarize(&input);
+    assert!(summary.contains("(Rationale): field rationale；argument rationale；caller final response\n"));
+    for excluded in ["before transaction", "after transaction", "ignored argument", "intermediate prose", "assistant fallback"] {
+        assert!(!summary.contains(excluded), "unexpected content: {excluded}");
+    }
+
+    input.rationales.clear();
+    assert!(summarize(&input).contains("(Rationale): field rationale；argument rationale\n"));
+    input.window_messages.retain(|msg| msg.seq != 3 && msg.seq != 4);
+    assert!(summarize(&input).contains("(Rationale): assistant fallback\n"));
 }
 
 #[test]
