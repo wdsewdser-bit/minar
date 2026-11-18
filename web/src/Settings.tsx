@@ -128,7 +128,7 @@ export function Settings(props: SettingsProps) {
   const savedBinding = (tier: Tier): TierBindingInfo =>
     props.tiers.find((t) => t.tier === tier) ?? {
       tier,
-      primary: { provider_id: "agy", model_id: "gemini-4-hydrogen", default_thinking: "medium" as ThinkingLevel },
+      primary: { provider_id: "", model_id: "", default_thinking: "off" },
       fallback: null,
     };
   const binding = (tier: Tier) => tierDrafts()[tier] ?? savedBinding(tier);

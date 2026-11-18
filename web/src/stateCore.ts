@@ -1,5 +1,5 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
-import { DEFAULT_MODEL_POOL, DEFAULT_TIERS, PRESET_FEATURES, detectPreset } from "./settingsCore.ts";
+import { PRESET_FEATURES, detectPreset } from "./settingsCore.ts";
 import type {
   AppState,
   Cursor,
@@ -275,8 +275,8 @@ export function createInitialState(): AppState {
     quotaBuckets: createDefaultQuotaBuckets(),
     cacheTtlRemainingMs: null,
     cacheTtlObservedAtMs: null,
-    tiers: DEFAULT_TIERS.map((t) => ({ ...t, primary: { ...t.primary }, fallback: t.fallback ? { ...t.fallback } : null })),
-    availableModels: DEFAULT_MODEL_POOL,
+    tiers: [],
+    availableModels: [],
     features: { ...PRESET_FEATURES.ultra_saver },
     activePreset: "ultra_saver",
     notices: [],

@@ -4,6 +4,7 @@ import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
 import {
+  displayTarget,
   foldProviderModels,
   modelChoices,
   modelLabel,
@@ -44,6 +45,22 @@ test("web folds -high/-low/-medium variants across providers and keeps non-varia
     { provider_id: "custom", model_id: "gemini-4-argon", default_thinking: "low" },
   );
   assert.deepEqual(foldProviderModels(["a-low", "a-medium", "a-high"], "chat_completions"), ["a"]);
+  const resolved: ProviderStatus = {
+    ...custom,
+    folded_models: ["gemini-4-argon", "model-low", "model-xhigh"],
+    resolved_model_capabilities: {
+      "gemini-4-argon": {
+        effort_levels: ["low", "high"],
+        default_thinking: "high",
+        effort_variants: { low: "gemini-4-argon-low", high: "gemini-4-argon-high" },
+      },
+      "model-low": { effort_levels: ["off"] },
+    },
+  };
+  assert.deepEqual(modelChoices(resolved), resolved.folded_models);
+  assert.deepEqual(thinkingChoices(resolved, "gemini-4-argon"), ["low", "high"]);
+  assert.equal(normalizeTarget({ provider_id: "custom", model_id: "model-low", default_thinking: "off" }, resolved).model_id, "model-low");
+  assert.deepEqual(displayTarget({ provider_id: "custom", model_id: "gemini-4-argon-high", default_thinking: "off" }, resolved), { provider_id: "custom", model_id: "gemini-4-argon", default_thinking: "high" });
 });
 
 test("web uses server unified pool capabilities for display name, thinking levels, and vision", () => {

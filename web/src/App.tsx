@@ -3,7 +3,7 @@ import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
-import { explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
+import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { MessageList } from "./Messages.tsx";
@@ -988,7 +988,12 @@ export function App() {
     invalid: targetInvalid(),
     summary: mobileSummary(),
     onModel: controlsProps().onModel,
-    onThinking: (level: ThinkingLevel) => void changeSession({ thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...currentTarget(), default_thinking: level }),
+    onThinking: (level: ThinkingLevel) => {
+      const raw = currentTarget();
+      const t = displayTarget(raw, providers().find(p => p.provider_id === raw.provider_id));
+      const explicit = t.model_id !== raw.model_id ? { explicit_model: t.provider_id + "/" + t.model_id } : {};
+      void changeSession({ ...explicit, thinking: level, ...(selection().effort_auto ? { auto_tier_selection: { ...selection(), effort_auto: false } } : {}) }, { ...t, default_thinking: level });
+    },
     onAutoThinking: controlsProps().onAutoThinking,
     onTier: controlsProps().onTier,
     onRecheck: controlsProps().onRecheck,

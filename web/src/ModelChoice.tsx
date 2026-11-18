@@ -1,6 +1,6 @@
 import { For, Show, createSignal } from "solid-js";
 import type { ModelPoolItem, ThinkingLevel, TierBindingInfo, TierBindingTarget } from "./types.ts";
-import { autoThinkingReason, modelChoices, modelLabel, modelOptionLabel, normalizeTarget, thinkingChoices, type ProviderStatus } from "./providerCore.ts";
+import { autoThinkingReason, displayTarget, modelChoices, modelLabel, modelOptionLabel, normalizeTarget, thinkingChoices, type ProviderStatus } from "./providerCore.ts";
 import { Icon, Popover, Select, type SelectOption } from "./ui.tsx";
 import { zhReason as zhOnly } from "./prefs.ts";
 
@@ -41,8 +41,9 @@ export function ModelChoice(props: {
 }) {
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const models = () => providerModels(selected(), props.pool);
-  const levels = () => thinkingChoices(selected(), props.target.model_id, props.pool);
-  const unverified = () => !!props.target.model_id && !models().includes(props.target.model_id);
+  const target = () => displayTarget(props.target, selected());
+  const levels = () => thinkingChoices(selected(), target().model_id, props.pool);
+  const unverified = () => !!target().model_id && !models().includes(target().model_id);
   const remembered = new Map<string, TierBindingTarget>();
   const choose = (value: string) => {
     const at = value.indexOf(SEP);
@@ -62,7 +63,7 @@ export function ModelChoice(props: {
   const modelOptions = (): SelectOption[] => props.providers.flatMap((p) => {
     const group = p.available ? p.provider_id : `${p.provider_id} · 不可用`;
     const list: SelectOption[] = [];
-    if (p.provider_id === props.target.provider_id && unverified()) list.push({ value: optionKey(p.provider_id, props.target.model_id), label: `${modelOptionLabel(props.target.model_id, p, props.pool)} · 当前保存值`, group });
+    if (p.provider_id === target().provider_id && unverified()) list.push({ value: optionKey(p.provider_id, target().model_id), label: `${modelOptionLabel(target().model_id, p, props.pool)} · 当前保存值`, group });
     for (const m of providerModels(p, props.pool)) list.push({ value: optionKey(p.provider_id, m), label: modelOptionLabel(m, p, props.pool), disabled: !p.available, group, hint: p.available ? undefined : zhOnly(p.reason) });
     return list;
   });
@@ -90,7 +91,7 @@ export function ModelChoice(props: {
           placeholder="选择模型"
           width={320}
           disabled={props.disabled}
-          value={optionKey(props.target.provider_id, props.target.model_id)}
+          value={optionKey(target().provider_id, target().model_id)}
           options={modelOptions()}
           onChange={choose}
           title={selected() ? `${selected()!.provider_id}：${zhOnly(selected()!.reason)}` : "供应商未配置"}
@@ -101,9 +102,9 @@ export function ModelChoice(props: {
           prefix="思考"
           width={220}
           disabled={props.disabled || !selected()?.available}
-          value={props.autoThinkingEnabled && props.autoThinking ? "auto" : props.target.default_thinking}
+          value={props.autoThinkingEnabled && props.autoThinking ? "auto" : target().default_thinking}
           options={thinkingOptions()}
-          onChange={(v) => v === "auto" ? props.onAutoThinking?.() : props.onChange({ ...props.target, default_thinking: v as TierBindingTarget["default_thinking"] })}
+          onChange={(v) => v === "auto" ? props.onAutoThinking?.() : props.onChange({ ...target(), default_thinking: v as TierBindingTarget["default_thinking"] })}
         />
         <Show when={selected()}>
           {(p) => (
@@ -162,12 +163,13 @@ export interface ModelThinkingProps {
 export function ModelThinkingPanel(props: ModelThinkingProps) {
   const [query, setQuery] = createSignal("");
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
-  const levels = () => thinkingChoices(selected(), props.target.model_id, props.pool);
+  const target = () => displayTarget(props.target, selected());
+  const levels = () => thinkingChoices(selected(), target().model_id, props.pool);
   const autoReason = () => (props.thinkingAutoEnabled ? autoThinkingReason(selected(), props.target.model_id, props.pool) : null);
   const groups = () => props.providers.map((p) => {
     const q = query().trim().toLowerCase();
     let list = providerModels(p, props.pool);
-    if (p.provider_id === props.target.provider_id && props.target.model_id && !list.includes(props.target.model_id)) list = [props.target.model_id, ...list];
+    if (p.provider_id === target().provider_id && target().model_id && !list.includes(target().model_id)) list = [target().model_id, ...list];
     if (q) list = list.filter((m) => m.toLowerCase().includes(q) || modelLabel(m, props.pool, p.provider_id, p).toLowerCase().includes(q) || p.provider_id.toLowerCase().includes(q));
     return { p, list };
   }).filter((g) => g.list.length > 0);
@@ -194,7 +196,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                 </div>
                 <For each={g.list}>
                   {(m) => {
-                    const on = () => g.p.provider_id === props.target.provider_id && m === props.target.model_id;
+                    const on = () => g.p.provider_id === props.target.provider_id && m === target().model_id;
                     return (
                       <button type="button" role="option" aria-selected={on()} class={on() ? "menu-item select-option on" : "menu-item select-option"} disabled={props.disabled || !g.p.available} onClick={() => pick(g.p, m)}>
                         <span class="select-label">{shortModelLabel(m, props.pool, g.p.provider_id, g.p)}</span>
@@ -217,7 +219,7 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
             <button type="button" role="radio" aria-checked={props.thinkingAuto} class={props.thinkingAuto ? "on" : ""} disabled={props.disabled || !!autoReason()} title={autoReason() ?? `自动（基准 ${thinkingLabel(props.thinkingBaseline)}）`} onClick={props.onAutoThinking}>自动</button>
           </Show>
           <For each={levels()}>
-            {(l) => <button type="button" role="radio" aria-checked={!props.thinkingAuto && props.target.default_thinking === l} class={!props.thinkingAuto && props.target.default_thinking === l ? "on" : ""} disabled={props.disabled || !selected()?.available} onClick={() => props.onThinking(l)}>{THINKING_LABELS[l]}</button>}
+            {(l) => <button type="button" role="radio" aria-checked={!props.thinkingAuto && target().default_thinking === l} class={!props.thinkingAuto && target().default_thinking === l ? "on" : ""} disabled={props.disabled || !selected()?.available} onClick={() => props.onThinking(l)}>{THINKING_LABELS[l]}</button>}
           </For>
         </div>
         <Show when={levels().length <= 1}><p class="mt-note">此模型不支持调节思考强度{!levels().includes(props.target.default_thinking) && props.target.default_thinking ? `（已保存“${thinkingLabel(props.target.default_thinking)}”，对此模型不生效）` : ""}</p></Show>
