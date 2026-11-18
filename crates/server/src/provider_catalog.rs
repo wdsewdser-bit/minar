@@ -71,9 +71,13 @@ impl ProviderRegistry {
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
+        // Keep the registry metadata and the assembled adapter on the same protocol.
+        // In particular provider.save may change the kind of an existing API provider.
+        entry.kind = p.kind.clone();
+        entry.base_url = p.base_url.clone();
         entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
         entry.has_key=state["key_set"]==true;
-        if !p.kind.starts_with("claude") && p.kind!="agy" {entry.provider=assemble(&p);}
+        entry.provider = if !p.kind.starts_with("claude") && p.kind != "agy" { assemble(&p) } else { None };
         self.register(entry);
         self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
     }
