@@ -229,7 +229,17 @@ impl RequestProvider for AnthropicProvider {
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = self.build_payload(&request)?;
+        self.prepare_with_capability_table(request, &self.capabilities_table)
+    }
+
+    fn prepare_with_capability_table(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
+        let payload = build_anthropic_payload_with_options(
+            &request, &self.config, table, self.image_resolver.as_deref(),
+        )?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -391,10 +401,11 @@ fn apply_anthropic_thinking_config(
     config: &AnthropicConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
-    let mode = match table
-        .get(req.provider_id.as_str(), &req.model_id)
-        .or_else(|| table.get("anthropic", &req.model_id))
-        .or_else(|| table.get_by_model_id(&req.model_id))
+    if table.get(req.provider_id.as_str(), &req.model_id)
+        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id)) {
+        return Ok(());
+    }
+    let mode = match table.resolve(req.provider_id.as_str(), "anthropic", &req.model_id)
     {
         Some(entry) => match entry.thinking_mode {
             ProviderThinkingMode::Anthropic(m) => m,

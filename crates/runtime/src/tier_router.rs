@@ -657,6 +657,22 @@ impl TierRouter {
         base_for_thinking_only: &ResolvedModelTarget,
     ) -> Result<ResolvedModelTarget, RejectionError> {
         if let Some(requested_model) = selector.explicit_model.as_deref() {
+            fn split_variant(s: &str) -> Option<(&str, ThinkingLevel)> {
+                let (base, suffix) = s.rsplit_once('-')?;
+                if base.is_empty() {
+                    return None;
+                }
+                let lvl = match suffix {
+                    "off" => ThinkingLevel::Off,
+                    "low" => ThinkingLevel::Low,
+                    "medium" => ThinkingLevel::Medium,
+                    "high" => ThinkingLevel::High,
+                    "xhigh" => ThinkingLevel::XHigh,
+                    _ => return None,
+                };
+                Some((base, lvl))
+            }
+            let mut inferred_variant_thinking: Option<ThinkingLevel> = None;
             let pool_item = self
                 .enabled_pool
                 .iter()
@@ -664,6 +680,18 @@ impl TierRouter {
                     item.alias == requested_model
                         || item.model_id == requested_model
                         || format!("{}/{}", item.provider_id.0, item.model_id) == requested_model
+                })
+                .or_else(|| {
+                    let (folded, lvl) = split_variant(requested_model)?;
+                    let found = self.enabled_pool.iter().find(|item| {
+                        item.alias == folded
+                            || item.model_id == folded
+                            || format!("{}/{}", item.provider_id.0, item.model_id) == folded
+                    });
+                    if found.is_some() {
+                        inferred_variant_thinking = Some(lvl);
+                    }
+                    found
                 })
                 .ok_or_else(|| {
                     RejectionError::new(
@@ -680,7 +708,10 @@ impl TierRouter {
                 .tier
                 .or_else(|| self.infer_tier(&pool_item.provider_id, &pool_item.model_id))
                 .unwrap_or(self.active.tier);
-            let thinking = selector.thinking.unwrap_or(pool_item.default_thinking);
+            let thinking = selector
+                .thinking
+                .or(inferred_variant_thinking)
+                .unwrap_or(pool_item.default_thinking);
 
             return Ok(ResolvedModelTarget {
                 tier,

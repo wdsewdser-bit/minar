@@ -1,52 +1,155 @@
-import type { ThinkingLevel, TierBindingTarget } from "./types.ts";
+import type { ModelPoolItem, ThinkingLevel, TierBindingTarget } from "./types.ts";
+export interface ProviderModelCapability {
+  supports_effort?: boolean;
+  effort_levels?: string[];
+  adaptive?: boolean;
+  supports_vision?: boolean;
+  display_name?: string;
+  context_window?: number;
+  default_cache_ttl_secs?: number;
+  default_thinking?: ThinkingLevel;
+  effort_variants?: Partial<Record<ThinkingLevel, string>>;
+  model_aliases?: string[];
+}
 export interface ProviderStatus {
   provider_id: string; kind: string; base_url: string; api_key_env: string;
   models_supplemental?: string[];
-  thinking_capabilities?:Record<string,{supports_effort?:boolean;effort_levels?:string[];adaptive?:boolean}>;
+  thinking_capabilities?: Record<string, ProviderModelCapability>;
+  folded_models?: string[];
+  resolved_model_capabilities?: Record<string, ProviderModelCapability>;
   models: string[]; available: boolean; reason: string; checked_at_ms: number | null;
   connectivity?: "unchecked" | "reachable" | "unreachable";
   conversation_status?: "unverified" | "ready" | "auth_invalid" | "unavailable";
   last_error?: string | null;
   models_source: string; models_error?: string | null; key_set: boolean; account?: string | null;
 }
+const ALL_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
 export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh)$/, "");
+function splitVariant(model: string): [string, ThinkingLevel] | null {
+  const m = model.match(/^(.*)-(off|low|medium|high|xhigh)$/);
+  return m && m[1] ? [m[1], m[2] as ThinkingLevel] : null;
+}
+function shouldFoldGroup(kind: string | undefined, variants: Set<ThinkingLevel>): boolean {
+  if (variants.size === 0) return false;
+  if (kind === "agy") return true;
+  return variants.size >= 2 && (variants.has("medium") || variants.has("high"));
+}
+export function foldProviderModels(models: string[], kind?: string): string[] {
+  const groups = new Map<string, Set<ThinkingLevel>>();
+  for (const m of models) {
+    const split = splitVariant(m);
+    if (!split) continue;
+    const set = groups.get(split[0]) ?? new Set<ThinkingLevel>();
+    set.add(split[1]);
+    groups.set(split[0], set);
+  }
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const m of models) {
+    const split = splitVariant(m);
+    const id = split && shouldFoldGroup(kind, groups.get(split[0])!) ? split[0] : m;
+    if (!seen.has(id)) {
+      seen.add(id);
+      out.push(id);
+    }
+  }
+  return out;
+}
+export function findPoolItem(pool: ModelPoolItem[] | undefined, providerId: string | undefined, modelId: string): ModelPoolItem | undefined {
+  if (!pool?.length || !modelId) return undefined;
+  const base = family(modelId);
+  return pool.find((m) => (!providerId || m.provider_id === providerId) && m.model_id === modelId)
+    ?? pool.find((m) => (!providerId || m.provider_id === providerId) && m.model_id === base)
+    ?? (providerId ? undefined : pool.find((m) => m.model_id === modelId || m.model_id === base));
+}
 export function modelChoices(p?: ProviderStatus, showSonnet=false): string[] {
-  const models=[...new Set((p?.models ?? []).map(m => p?.kind === "agy" ? family(m) : m))];
+  const models = p?.folded_models ?? foldProviderModels(p?.models ?? [], p?.kind);
   const version=(id:string)=>id.match(/^claude-(fable|opus|haiku|sonnet)-(\d+)-(\d+)$/);
   return models.filter(m=>showSonnet || !p?.kind.startsWith("claude") || !/sonnet/i.test(m)).filter(id=>{
     const current=version(id);if(!current)return true;
     return !models.some(other=>{const next=version(other);return next?.[1]===current[1] && (+next[2]>+current[2] || (+next[2]===+current[2] && +next[3]>+current[3]));});
   });
 }
-export function modelOptionLabel(id:string,p?:ProviderStatus):string {
-  return modelLabel(id)+(p?.models_supplemental?.includes(id)?" · 列表未收录，按已知可用加入":"");
+export function modelOptionLabel(id:string, p?:ProviderStatus, pool?:ModelPoolItem[]):string {
+  return modelLabel(id, pool, p?.provider_id, p)+(p?.models_supplemental?.includes(id)?" · 列表未收录，按已知可用加入":"");
 }
-export function modelLabel(id: string): string {
+function resolvedCapability(p: ProviderStatus | undefined, id: string): ProviderModelCapability | undefined {
+  const map = p?.resolved_model_capabilities;
+  return map?.[id] ?? Object.values(map ?? {}).find(cap =>
+    cap.model_aliases?.includes(id) || Object.values(cap.effort_variants ?? {}).includes(id),
+  );
+}
+export function modelLabel(id: string, pool?: ModelPoolItem[], providerId?: string, p?: ProviderStatus): string {
+  const fromPool = findPoolItem(pool, providerId, id)?.display_name;
+  if (fromPool) return fromPool;
+  const fromProvider = resolvedCapability(p, id)?.display_name ?? p?.thinking_capabilities?.[id]?.display_name ?? p?.thinking_capabilities?.[family(id)]?.display_name;
+  if (fromProvider) return fromProvider;
   const match=id.match(/^claude-(fable|opus|haiku|sonnet)-(\d+)-(\d+)(.*)$/);
   return match ? match[1][0].toUpperCase()+match[1].slice(1)+" "+match[2]+"."+match[3]+" ("+id+")" : id;
 }
 export function modelMismatch(selected?: string, actual?: string): boolean {
   if (!selected || !actual) return false;
-  const aliases:Record<string,string>={haiku:"claude-haiku-5-5",opus:"claude-opus-5-5",sonnet:"claude-sonnet-5-5",fable:"claude-fable-5-2"};
-  return (aliases[selected]??selected)!==actual;
+  // Old replay may contain only a Claude short name, not its resolved model ID.
+  const actualFamily = actual.match(/^claude-(fable|opus|haiku|sonnet)-[0-9]/);
+  return selected !== actual && selected !== actualFamily?.[1];
 }
-export function autoThinkingReason(p:ProviderStatus|undefined,model:string):string|null {
+export function modelVisionSupport(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): boolean | undefined {
+  const item = findPoolItem(pool, p?.provider_id, model);
+  if (item) return item.supports_vision;
+  const cap = resolvedCapability(p, model) ?? p?.thinking_capabilities?.[model] ?? p?.thinking_capabilities?.[family(model)];
+  if (cap?.supports_vision !== undefined) return cap.supports_vision;
+  return undefined;
+}
+export function autoThinkingReason(p:ProviderStatus|undefined,model:string,pool?:ModelPoolItem[]):string|null {
  if(!p?.available)return "供应商不可用";
  if(p.kind==="agy")return "AGY 当前协议不能独立调强度而保持模型不变";
  if(p.kind==="claude"||p.kind==="claude-bridge")return p.thinking_capabilities?.[model]?.supports_effort===true?null:"SDK 未确认当前模型支持 effort，请重新检测";
- return thinkingChoices(p,model).length>1?null:"当前模型不支持可调思考强度";
+ return thinkingChoices(p,model,pool).length>1?null:"当前模型不支持可调思考强度";
 }
-export function thinkingChoices(p: ProviderStatus | undefined, model: string): ThinkingLevel[] {
-  if (p?.kind === "chatgpt") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(level => p.thinking_capabilities?.[model]?.effort_levels?.includes(level));
-  if (p?.kind === "agy") return (["off","low","medium","high","xhigh"] as ThinkingLevel[]).filter(t => p.models.includes(family(model) + "-" + t));
+export function thinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
+  const poolLevels = findPoolItem(pool, p?.provider_id, model)?.supported_thinking_levels;
+  if (poolLevels && poolLevels.length > 0) return [...poolLevels];
+  const base = family(model);
+  const capLevels = resolvedCapability(p, model)?.effort_levels ?? p?.thinking_capabilities?.[model]?.effort_levels ?? p?.thinking_capabilities?.[base]?.effort_levels;
+  if (capLevels && capLevels.length > 0) {
+    return ALL_LEVELS.filter((level) => capLevels.includes(level));
+  }
+  if (p?.resolved_model_capabilities) return ["off"];
+  // Compatibility for older servers without resolved capability data.
+  if (p?.kind === "agy") return ALL_LEVELS.filter(t => p.models.includes(base + "-" + t));
+  if (p?.models?.length) {
+    const folded = foldProviderModels(p.models, p.kind);
+    if (folded.includes(base) && !p.models.includes(base)) {
+      const variants = ALL_LEVELS.filter((t) => p.models.includes(base + "-" + t));
+      if (variants.length > 0) return variants;
+    }
+  }
   if (/deepseek/i.test(model)) return ["off", "high"];
   if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus/.test(model) ? ["off","low","medium","high","xhigh"] : ["off","low","medium","high"];
   return /gpt-[56]|o[134]/.test(model) ? ["off","low","medium","high","xhigh"] : ["off"];
 }
-export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {
-  const model = p?.kind === "agy" ? family(t.model_id) : t.model_id;
-  const levels = thinkingChoices(p, model);
-  return {...t, model_id:model, default_thinking:levels.includes(t.default_thinking) ? t.default_thinking : levels[0] ?? "off"};
+// Project an old saved wire ID for display without mutating the saved selection.
+export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {
+  if (p?.resolved_model_capabilities) {
+    if (p.resolved_model_capabilities[t.model_id]) return t;
+    for (const [id, cap] of Object.entries(p.resolved_model_capabilities)) {
+      const level = ALL_LEVELS.find(l => cap.effort_variants?.[l] === t.model_id);
+      if (level) return { ...t, model_id: id, default_thinking: p.kind === "agy" ? t.default_thinking : level };
+    }
+    return t;
+  }
+  const base = family(t.model_id);
+  return p && modelChoices(p).includes(base) ? { ...t, model_id: base } : t;
+}
+export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?: ModelPoolItem[]): TierBindingTarget {
+  const display = displayTarget(t, p);
+  const model = display.model_id;
+  const cap = resolvedCapability(p, model);
+  const levels = thinkingChoices(p, model, pool);
+  const defaultLevel = findPoolItem(pool, p?.provider_id, model)?.default_thinking ?? cap?.default_thinking;
+  const fallback = defaultLevel && levels.includes(defaultLevel) ? defaultLevel : levels[0] ?? "off";
+  const level = display.default_thinking;
+  return {...t, model_id:model, default_thinking:levels.includes(level) ? level : fallback};
 }
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
 export function explainError(raw: string): string {

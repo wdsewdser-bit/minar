@@ -9,9 +9,9 @@ export function fileError(file:Pick<File,"size"|"type"|"name">):string|undefined
  if(file.size>(image?5:20)*1024*1024)return image?"图片不能超过 5 MiB":"文件不能超过 20 MiB";
  return undefined;
 }
-export function visionNotice(kind:string,model:string,supports?:boolean):string|undefined {
+export function visionNotice(kind:string,_model:string,supports?:boolean):string|undefined {
  if(kind==="agy")return "图片未送达：AGY 当前会跳过图片（文字和文件仍可发送）";
- if(supports===false||/deepseek/i.test(model))return "当前模型不支持看图，请更换支持视觉的模型后再发送";
+ if(supports===false)return "当前模型不支持看图，请更换支持视觉的模型后再发送";
  return undefined;
 }
 export function attachmentUrl(a:UploadedAttachment):string {return "/api/sessions/"+encodeURIComponent(a.session_id)+"/attachments/"+encodeURIComponent(a.id);}

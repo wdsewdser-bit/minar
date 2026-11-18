@@ -724,6 +724,33 @@ fn anthropic_a6_stable_breakpoints_and_byte_identical_prefix_across_two_rounds()
     assert!(p3["messages"][4]["content"][0].get("cache_control").is_none(), "tail u3 must not carry cache_control");
 }
 
+#[test]
+fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
+    let mut table = CapabilityTable::default();
+    table.register_or_fold_provider_models(
+        "fixture", "responses", &["example-low".into(), "example-high".into()],
+        &Default::default(), None,
+    );
+    let wire_model = table.expand_model("fixture", "responses", "example", ThinkingLevel::High);
+    let mut req = base_prepared_request("fixture", &wire_model);
+    req.thinking = ThinkingLevel::High;
+    let responses = ResponsesProvider::new(responses_test_config());
+    let payload = responses.prepare_with_capability_table(req.clone(), &table).unwrap().payload;
+    assert_eq!(payload["model"], "example-high");
+    assert!(payload.get("reasoning").is_none());
+
+    let chat = ChatCompletionsProvider::new(ChatCompletionsConfig::openai());
+    let payload = chat.prepare_with_capability_table(req, &table).unwrap().payload;
+    assert_eq!(payload["model"], "example-high");
+    assert!(payload.get("reasoning_effort").is_none());
+
+    let mut request = base_prepared_request("workbuddy", "deepseek-v4.1-flash");
+    request.thinking = ThinkingLevel::Off;
+    let payload = chat.prepare_with_capability_table(request, &table).unwrap().payload;
+    assert_eq!(payload["model"], "deepseek-v4.1-flash");
+    assert_eq!(payload["reasoning_effort"], "none");
+}
+
 #[tokio::test]
 async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     // B2: 录制 SSE 含原生 reasoning item（summary + encrypted_content）

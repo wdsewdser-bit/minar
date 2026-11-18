@@ -19,14 +19,14 @@ impl ProviderRegistry {
             let prefix=self.decision.config().api_key_env;
             if !(name==prefix || (1..=32).any(|i|name==format!("{prefix}_{i}"))) {return Err(Error::invalid());}
             harness_providers::catalog::delete_user_key(name).map_err(|_|Error::rpc(-32000,"KEY_DELETE_FAILED"))?;
-            self.decision.configure(self.decision.config());
+            self.decision.configure(self.decision.stored_config());
             return Ok(self.decision_get());
         }
         self.decision_set(device,json!({"config":{},"delete_saved_key_id":id}))
     }
     pub fn decision_set(&self,device:&Device,params:Value)->Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;
-        let current=self.decision.config();
+        let current=self.decision.stored_config();
         let mut saved=serde_json::to_value(&current)?;
         let patch=params["config"].as_object().ok_or_else(Error::invalid)?;
         let has_mode = patch.contains_key("prefetch_mode");

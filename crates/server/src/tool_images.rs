@@ -11,15 +11,17 @@ fn id(session: &str, image: &ToolImage) -> String {
         blake3::hash(format!("{session}:{}", image.blob.blake3).as_bytes()).to_hex()
     )
 }
-pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
+pub fn visible_with_table(
+    table: &harness_providers::CapabilityTable,
+    entry: &ProviderEntry,
+    model: &str,
+) -> bool {
     if entry.kind == "agy" {
         return false;
     }
-    let table = harness_providers::capabilities::CapabilityTable::default();
     table
-        .get(&entry.id, model)
-        .or_else(|| table.get_by_model_id(model))
-        .map(|m| m.capabilities.supports_vision)
+        .resolve(&entry.id, &entry.kind, model)
+        .map(|m| m.supports_vision())
         .unwrap_or_else(|| {
             entry
                 .provider
@@ -27,6 +29,11 @@ pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
                 .map(|p| p.capabilities().supports_vision)
                 .unwrap_or(entry.kind == "claude" || entry.kind == "claude-bridge")
         })
+}
+#[allow(dead_code)]
+pub fn visible(entry: &ProviderEntry, model: &str) -> bool {
+    let table = harness_providers::capabilities::CapabilityTable::default();
+    visible_with_table(&table, entry, model)
 }
 pub fn downgrade(request: &mut PreparedRequest) {
     for message in &mut request.messages {

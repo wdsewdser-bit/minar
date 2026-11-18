@@ -88,10 +88,17 @@ async fn actual_auth_failure_disables_provider_and_recheck_only_fetches_models()
 async fn native_http_401_preserves_input_and_marks_provider_auth_invalid(){
     use std::io::{Read,Write};
     let f=super::w11_review_tests::Fixture::new();let listener=std::net::TcpListener::bind("127.0.0.1:0").unwrap();let addr=listener.local_addr().unwrap();
-    let worker=std::thread::spawn(move||{for step in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;32768];let n=s.read(&mut b).unwrap();let request=String::from_utf8_lossy(&b[..n]);let (status,body)=if step==0 {assert!(request.starts_with("GET /v1/models "));("200 OK",r#"{"data":[{"id":"one"}]}"#)}else{assert!(request.starts_with("POST /v1/chat/completions "));("401 Unauthorized",r#"{"error":{"message":"API key expired"}}"#)};write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();}});
+    let (done, done_rx) = tokio::sync::oneshot::channel();
+    let worker=std::thread::spawn(move||{for step in 0..2 {let(mut s,_)=listener.accept().unwrap();let mut b=[0;32768];let n=s.read(&mut b).unwrap();let request=String::from_utf8_lossy(&b[..n]);let (status,body)=if step==0 {assert!(request.starts_with("GET /v1/models "));("200 OK",r#"{"data":[{"id":"one"}]}"#)}else{assert!(request.starts_with("POST /v1/chat/completions "));("401 Unauthorized",r#"{"error":{"message":"API key expired"}}"#)};write!(s,"HTTP/1.1 {status}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();} let _ = done.send(());});
     let provider=harness_providers::catalog::ProviderConfig{id:"test".into(),kind:"chat_completions".into(),base_url:format!("http://{addr}/v1"),api_key_env:"PATH".into(),models:vec!["one".into()]};
     f.service.registry.configure_catalog(f._dir.path().join("catalog.json"),vec![provider]);f.service.registry.check_provider("test").await.unwrap();let sid=f.create();
-    f.service.turn_send(&f.admin,super::w11_review_tests::command("auth-401-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"preserve my message"}]}))).await.unwrap();f.finalized(&sid).await;worker.join().unwrap();
+    f.service.turn_send(&f.admin,super::w11_review_tests::command("auth-401-w16d",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"preserve my message"}]}))).await.unwrap();f.finalized(&sid).await;
+    if let Err(error) = tokio::time::timeout(Duration::from_secs(5), done_rx).await {
+        let recent = f.service.store.list_events(&sid, 0, 1000).unwrap();
+        let statuses: Vec<_> = recent.iter().filter(|e| e.event_type.contains("error") || e.event_type.contains("finished")).map(|e| (&e.event_type, &e.payload_json)).collect();
+        panic!("native HTTP request did not finish: {error}; statuses={statuses:?}");
+    }
+    worker.join().unwrap();
     assert_eq!(f.events(&sid,"run.finished").last().unwrap()["status"],"failed");assert_eq!(f.events(&sid,"input.enqueued")[0]["text"],"preserve my message");
     let state=f.service.registry.catalog_list()["items"][0].clone();assert_eq!(state["available"],false);assert_eq!(state["conversation_status"],"auth_invalid");assert!(state["last_error"].as_str().unwrap().contains("expired"));
 }
