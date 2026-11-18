@@ -12,8 +12,9 @@ if [[ ! -f "$exe" ]]; then
     printf 'Cannot locate windows_jobs executable: %s\n' "$exe" >&2
     exit 1
 fi
-CARGO_TARGET_DIR="$log/build-target" CARGO_PROFILE_DEV_DEBUG=0 \
-    cargo build --workspace > "$log/load-build.log" 2>&1 &
+# Keep build load sustained without letting Cargo occupy every worker on the host.
+CARGO_TARGET_DIR="$log/build-target" CARGO_PROFILE_DEV_DEBUG=0 CARGO_INCREMENTAL=0 \
+    cargo build --workspace --jobs "${WINDOWS_JOBS_BUILD_JOBS:-4}" > "$log/load-build.log" 2>&1 &
 build=$!
 trap 'wait "$build" || true' EXIT
 printf 'Background cargo build PID: %s; logs: %s\n' "$build" "$log"
