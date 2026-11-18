@@ -9,6 +9,7 @@ use std::process::{Child, Command, ExitStatus, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::thread::JoinHandle;
+use harness_types::{Clock, SystemClock};
 use std::time::{Duration, Instant};
 
 use crate::jobs::CancelToken;
@@ -81,11 +82,12 @@ pub trait ThreadResumer: Send + Sync {
 #[derive(Clone, Copy, Debug, Default)]
 pub struct SystemThreadResumer;
 
-/// 进程启动控制钩子（可注入自定义 JobAssigner 与 ThreadResumer）/ Process spawn hooks.
+/// 进程启动控制钩子（可注入自定义 JobAssigner、ThreadResumer 与 Clock）/ Process spawn hooks.
 #[derive(Clone)]
 pub struct ProcessControlHooks {
     pub job_assigner: Arc<dyn JobAssigner>,
     pub thread_resumer: Arc<dyn ThreadResumer>,
+    pub clock: Arc<dyn Clock>,
 }
 
 impl Default for ProcessControlHooks {
@@ -93,6 +95,7 @@ impl Default for ProcessControlHooks {
         Self {
             job_assigner: Arc::new(SystemJobAssigner),
             thread_resumer: Arc::new(SystemThreadResumer),
+            clock: Arc::new(SystemClock),
         }
     }
 }
@@ -377,6 +380,14 @@ mod win_impl {
     impl WinEvent {
         pub(crate) fn new_manual_reset() -> io::Result<Self> {
             let handle = unsafe { CreateEventW(ptr::null(), TRUE, FALSE, ptr::null()) };
+            if handle.is_null() {
+                return Err(io::Error::last_os_error());
+            }
+            Ok(Self { handle })
+        }
+
+        pub(crate) fn new_auto_reset() -> io::Result<Self> {
+            let handle = unsafe { CreateEventW(ptr::null(), FALSE, FALSE, ptr::null()) };
             if handle.is_null() {
                 return Err(io::Error::last_os_error());
             }
@@ -820,10 +831,20 @@ mod win_impl {
         cancel: &CancelToken,
         on_pid: Option<&dyn Fn(u32)>,
     ) -> io::Result<ProcessTreeOutcome> {
+        let clock = Arc::clone(&config.hooks.clock);
+        let manual_clock = clock.is_manual();
         let started = Instant::now();
+        let started_mono_ms = clock.monotonic_ms();
         let deadline = config
             .deadline
             .unwrap_or_else(|| started + config.timeout);
+        let deadline_mono_ms = started_mono_ms.saturating_add(
+            if config.deadline.is_some() {
+                deadline.saturating_duration_since(started).as_millis() as u64
+            } else {
+                config.timeout.as_millis() as u64
+            },
+        );
 
         if cancel.is_cancelled() {
             return Ok(ProcessTreeOutcome {
@@ -840,7 +861,12 @@ mod win_impl {
                 root_pid: 0,
             });
         }
-        if Instant::now() >= deadline {
+        let initial_expired = if manual_clock {
+            clock.monotonic_ms() >= deadline_mono_ms
+        } else {
+            Instant::now() >= deadline
+        };
+        if initial_expired {
             return Ok(ProcessTreeOutcome {
                 status: ProcessTreeStatus::TimedOut,
                 exit_code: None,
@@ -856,6 +882,11 @@ mod win_impl {
             });
         }
 
+        let clock_ev = if manual_clock {
+            Some(Arc::new(WinEvent::new_auto_reset()?))
+        } else {
+            None
+        };
         if config.stdin_bytes.is_some() {
             cmd.stdin(Stdio::piped());
         } else {
@@ -912,21 +943,33 @@ mod win_impl {
             })
         };
 
-        let handles = [child.as_raw_handle() as HANDLE, cancel_ev.raw()];
+        let clock_waker_id = clock_ev.as_ref().and_then(|ev| {
+            let ev_waker = Arc::clone(ev);
+            clock.register_waker(Arc::new(move || ev_waker.signal()))
+        });
+        let handles = [
+            child.as_raw_handle() as HANDLE,
+            cancel_ev.raw(),
+            clock_ev.as_ref().map_or(ptr::null_mut(), |ev| ev.raw()),
+        ];
+        let handle_count = if manual_clock { 3 } else { 2 };
         let outcome_status = loop {
             if cancel.is_cancelled() {
                 break ProcessTreeStatus::Cancelled;
             }
-            let now = Instant::now();
-            if now >= deadline {
-                break ProcessTreeStatus::TimedOut;
-            }
-            let remaining_ms = deadline
-                .duration_since(now)
-                .as_millis()
-                .min(60_000) as u32;
-            let wait_ms = remaining_ms.max(1);
-            let res = unsafe { WaitForMultipleObjects(2, handles.as_ptr(), FALSE, wait_ms) };
+            let wait_ms = if manual_clock {
+                if clock.monotonic_ms() >= deadline_mono_ms {
+                    break ProcessTreeStatus::TimedOut;
+                }
+                INFINITE
+            } else {
+                let now = Instant::now();
+                if now >= deadline {
+                    break ProcessTreeStatus::TimedOut;
+                }
+                deadline.duration_since(now).as_millis().clamp(1, 60_000) as u32
+            };
+            let res = unsafe { WaitForMultipleObjects(handle_count, handles.as_ptr(), FALSE, wait_ms) };
             if res == WAIT_OBJECT_0 {
                 if cancel.is_cancelled() {
                     break ProcessTreeStatus::Cancelled;
@@ -934,6 +977,10 @@ mod win_impl {
                 break ProcessTreeStatus::Completed;
             } else if res == WAIT_OBJECT_0 + 1 {
                 break ProcessTreeStatus::Cancelled;
+            } else if manual_clock && res == WAIT_OBJECT_0 + 2 {
+                if clock.monotonic_ms() >= deadline_mono_ms {
+                    break ProcessTreeStatus::TimedOut;
+                }
             } else if res == WAIT_TIMEOUT {
                 if Instant::now() >= deadline {
                     break ProcessTreeStatus::TimedOut;
@@ -946,6 +993,9 @@ mod win_impl {
             }
         };
 
+        if let Some(id) = clock_waker_id {
+            clock.unregister_waker(id);
+        }
         if let Some(id) = hook_id {
             cancel.unregister_abort_hook(id);
         }
@@ -1056,7 +1106,11 @@ mod win_impl {
             stderr_truncated,
             cleanup_incomplete,
             warnings,
-            duration_ms: started.elapsed().as_millis() as u64,
+            duration_ms: if manual_clock {
+                clock.monotonic_ms().saturating_sub(started_mono_ms)
+            } else {
+                started.elapsed().as_millis() as u64
+            },
             root_pid,
         })
     }

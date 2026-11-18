@@ -13,6 +13,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use harness_types::{Clock, SystemClock};
+
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::CancelToken;
@@ -165,10 +167,49 @@ pub fn run_command_with_timeout(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> CommandExecOutcome {
+    run_command_with_timeout_clock(cmd, stdin_bytes, timeout, Arc::new(SystemClock))
+}
+
+/// 可注入时钟的带超时外部进程执行 / Execute an external command with an injectable clock timeout.
+pub fn run_command_with_timeout_clock(
+    cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    clock: Arc<dyn Clock>,
+) -> CommandExecOutcome {
     if timeout.is_zero() {
         return CommandExecOutcome::TimedOut;
     }
-    run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout)
+    if !clock.is_manual() {
+        return run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout);
+    }
+    let cancel = CancelToken::new();
+    let mut hooks = crate::windows_process::ProcessControlHooks::default();
+    hooks.clock = clock;
+    let config = ProcessTreeRunConfig {
+        timeout,
+        deadline: None,
+        max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+        stdin_bytes: stdin_bytes.map(|b| b.to_vec()),
+        hooks,
+        ..ProcessTreeRunConfig::default()
+    };
+    match run_command_in_job(cmd, config, &cancel, None) {
+        Ok(out) => match out.status {
+            ProcessTreeStatus::Completed => match out.exit_status {
+                Some(status) => CommandExecOutcome::Completed {
+                    status,
+                    stderr: out.stderr.text,
+                },
+                None => CommandExecOutcome::SpawnFailed,
+            },
+            ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => {
+                CommandExecOutcome::TimedOut
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => CommandExecOutcome::NotFound,
+        Err(_) => CommandExecOutcome::SpawnFailed,
+    }
 }
 
 /// 带绝对截止时间的外部进程执行 / Execute an external command bounded by an absolute deadline.
