@@ -680,6 +680,7 @@ impl RuntimeService {
             map.remove(&session_id)
         };
         if let Some(st) = removed_state {
+            st._job_notifications.shutdown().await;
             let _ = st.handle.shutdown().await;
         }
         self.registry.agy_mcp().unregister_session(&session_id);

@@ -417,12 +417,13 @@ impl RuntimeService {
     /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub async fn shutdown(&self) {
         self.registry.stop_child_keepers();
-        let handles: Vec<_> = {
+        let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
-            map.drain().map(|(_, st)| st.handle).collect()
+            map.drain().map(|(_, st)| st).collect()
         };
-        for handle in handles {
-            let _ = handle.shutdown().await;
+        for st in sessions {
+            st._job_notifications.shutdown().await;
+            let _ = st.handle.shutdown().await;
         }
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         self.registry.agy_mcp.shutdown();

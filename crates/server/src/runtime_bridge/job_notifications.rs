@@ -35,6 +35,12 @@ impl Drop for NotificationWorker {
 }
 
 impl NotificationWorker {
+    /// Wait for cancellation to release the worker's store and actor references.
+    pub(super) async fn shutdown(mut self) {
+        self.task.abort();
+        let _ = (&mut self.task).await;
+    }
+
     pub(super) fn spawn(
         svc: &RuntimeService,
         sid: String,
