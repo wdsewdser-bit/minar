@@ -278,6 +278,29 @@ impl TowerEngine {
         user_steer_notes: &[String],
         is_first_turn_in_session: bool,
     ) -> AssembledContext {
+        self.assemble_request_with_mcp(
+            features,
+            capabilities,
+            window_messages,
+            prefetched_slices,
+            user_steer_notes,
+            is_first_turn_in_session,
+            &[],
+            &[],
+        )
+    }
+
+    pub fn assemble_request_with_mcp(
+        &mut self,
+        features: &HarnessFeatures,
+        capabilities: &RequestCapabilities,
+        window_messages: &[Message],
+        prefetched_slices: &[PrefetchedSlice],
+        user_steer_notes: &[String],
+        is_first_turn_in_session: bool,
+        mcp_tools: &[serde_json::Value],
+        mcp_skills: &[String],
+    ) -> AssembledContext {
         let budget = self.tower_budget();
 
         // 若开启抽骨换窗且当前 epoch 尚未锁定 Layer 3，则在首次组装时按 15k 预算构建并锁定。
@@ -308,7 +331,11 @@ impl TowerEngine {
             core_discipline: self.config.core_discipline.clone(),
             project_instructions: self.config.project_instructions.clone(),
             directory_tree: self.config.directory_tree.clone(),
-            mcp_skills_index: self.config.mcp_skills_index.clone(),
+            mcp_skills_index: {
+                let mut merged = self.config.mcp_skills_index.clone();
+                merged.extend(mcp_skills.iter().cloned());
+                merged
+            },
             available_tier_models: self.config.available_tier_models.clone(),
             sealed_layer3_text: if features.enable_skeletal_handoff {
                 self.state.sealed_layer3_text.clone()
@@ -321,6 +348,7 @@ impl TowerEngine {
             user_steer_notes: user_steer_notes.to_vec(),
             is_first_turn_in_session,
             image_ttl_turns: self.config.image_ttl_turns,
+            extra_tools: mcp_tools.to_vec(),
         };
 
         let mut assembled = assemble_sandwich(&input);

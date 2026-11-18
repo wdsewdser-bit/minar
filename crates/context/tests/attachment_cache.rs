@@ -48,6 +48,7 @@ fn active_window_does_not_rewrite_cached_image_at_ttl_boundary() {
         user_steer_notes: vec![],
         is_first_turn_in_session: false,
         image_ttl_turns: 3,
+        extra_tools: vec![],
     };
     let first = assemble_sandwich(&input);
     for seq in 2..=6 {

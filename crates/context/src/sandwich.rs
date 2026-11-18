@@ -72,6 +72,9 @@ pub struct SandwichInput {
     /// 图片活跃窗口保留轮数（默认 3）/ Active-window image TTL in turns (default 3).
     #[serde(default = "default_image_ttl")]
     pub image_ttl_turns: u64,
+    /// 额外注入的工具定义（如 MCP 工具），拼装时按 (server, tool) 稳定排序以保持缓存前缀稳定。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub extra_tools: Vec<Value>,
 }
 
 fn default_image_ttl() -> u64 {
@@ -150,6 +153,33 @@ pub fn retain_epoch_prefix(assembled:&mut AssembledContext,system_layers:Vec<Str
     assembled.prefix_blob=BlobRef::from_bytes(&prefix,"application/json");
 }
 
+fn split_mcp_sort_key(name: &str) -> (&str, &str) {
+    if let Some(rest) = name.strip_prefix("mcp__") {
+        if let Some((srv, tool)) = rest.split_once("__") {
+            return (srv, tool);
+        }
+    }
+    ("", name)
+}
+
+/// 将额外工具（如 MCP 工具）按 (server, tool) 稳定排序后追加到工具表。
+pub fn append_sorted_extra_tools(tools_schema: &mut Value, extra_tools: &[Value]) {
+    if extra_tools.is_empty() {
+        return;
+    }
+    let mut sorted = extra_tools.to_vec();
+    sorted.sort_by(|a, b| {
+        let an = a.get("name").and_then(Value::as_str).unwrap_or("");
+        let bn = b.get("name").and_then(Value::as_str).unwrap_or("");
+        split_mcp_sort_key(an)
+            .cmp(&split_mcp_sort_key(bn))
+            .then_with(|| an.cmp(bn))
+    });
+    if let Some(arr) = tools_schema.get_mut("tools").and_then(Value::as_array_mut) {
+        arr.extend(sorted);
+    }
+}
+
 /// 四层三明治确定性拼装纯函数（SPEC 4.1 & DESIGN 5.3）。
 /// Pure deterministic 4-layer sandwich assembly function (SPEC 4.1 & DESIGN 5.3).
 pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
@@ -160,7 +190,8 @@ pub fn assemble_sandwich(input: &SandwichInput) -> AssembledContext {
     );
     let tower_budget = TowerBudget::for_effective_limit(effective_limit);
 
-    let tools_schema = tool_surface_for_features(&input.features);
+    let mut tools_schema = tool_surface_for_features(&input.features);
+    append_sorted_extra_tools(&mut tools_schema, &input.extra_tools);
 
     // -------------------------------------------------------------------------
     // Layer 1: 全局核提示词（工程纪律 + 工具面契约 + 按开关裁剪的 <note>/rationale 规范）
