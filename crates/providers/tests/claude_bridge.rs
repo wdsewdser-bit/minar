@@ -428,15 +428,26 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
                     "type": "assistant", "session_id": csid, "uuid": anchor,
                     "message": { "role": "assistant", "content": [{ "type": "text", "text": format!("reply-{n}") }] }
                 }}));
-                // Turn 3 simulates cache miss degradation after tail strip.
+                // Turn 3 simulates a partial cache miss. Turn 4 belongs to a different session.
                 let cache_check = if n == 3 {
-                    json!({ "degrade": true, "reason": "cache_read dropped to 0 after strip" })
+                    json!({ "degrade": true, "reason": "partial cache_read dropped below threshold" })
                 } else {
                     Value::Null
                 };
+                let guard = match n {
+                    3 => json!({ "strikes": 1, "cooldown_turns_remaining": 3 }),
+                    5..=6 => json!({ "strikes": 1, "cooldown_turns_remaining": 7 - n }),
+                    _ => Value::Null,
+                };
+                if n == 7 {
+                    // A new parser handles this turn. The warning alone must clear the session marker.
+                    emit(json!({ "type": "event", "event": "warning", "data": {
+                        "code": "TAIL_STRIP_RESTORED", "message": "cooldown elapsed"
+                    }}));
+                }
                 emit(json!({ "type": "event", "event": "turn_completed", "data": {
                     "session_id": csid, "safe_rewind_anchor": anchor, "is_error": false,
-                    "cache_check": cache_check,
+                    "cache_check": cache_check, "tail_strip_guard": guard,
                     "usage": { "resultUsage": { "input": 4, "cache_read": 9000, "cache_write": 600, "output": 5 } }
                 }}));
                 emit(json!({ "type": "event", "event": "state_changed", "data": { "from": "Draining", "to": "Idle" } }));
@@ -542,12 +553,24 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     let strip_count = || runner.recorded_rpcs.lock().unwrap().iter()
         .filter(|rpc| rpc["op"] == "strip_tail").count();
     let before_retry = strip_count();
-    let mut retry = bridge.run_turn(
-        "sess-1", "run-4", "haiku", ws_dir.to_string_lossy().into_owned(),
-        vec![], "after degradation", None, ThinkingLevel::Medium, CancellationToken::new(),
-    ).await.unwrap();
-    while let Some(item) = next_item(&mut retry).await { item.unwrap(); }
-    assert_eq!(strip_count(), before_retry, "degraded session must not auto-strip on later turns");
+    for cooldown_turn in 1..=3 {
+        let mut retry = bridge.run_turn(
+            "sess-1", format!("retry-{cooldown_turn}"), "haiku", ws_dir.to_string_lossy().into_owned(),
+            vec![], "after degradation", None, ThinkingLevel::Medium, CancellationToken::new(),
+        ).await.unwrap();
+        let mut saw_restored = false;
+        while let Some(item) = next_item(&mut retry).await {
+            if let BackendEvent::Warning { message } = item.unwrap() {
+                saw_restored |= message.contains("TAIL_STRIP_RESTORED");
+            }
+        }
+        let restored = cooldown_turn == 3;
+        assert_eq!(saw_restored, restored);
+        let caps = bridge.session_capabilities("sess-1");
+        assert_eq!(caps.can_tail_strip_thinking, restored);
+        assert_eq!(caps.thinking_counts_in_later_input, !restored);
+        assert_eq!(strip_count(), before_retry + usize::from(restored));
+    }
 
     let rpcs = runner.recorded_rpcs.lock().unwrap().clone();
     let send_t2 = rpcs.iter().filter(|r| r["op"] == "send_turn").nth(1).unwrap();
@@ -559,7 +582,10 @@ async fn cross_turn_continuation_rewind_to_and_idle_tail_strip_with_cache_degrad
     assert!(rewind_rpc["params"]["prompt"].as_str().unwrap().contains("[Rewind-Squash Summary]"));
 
     let strip_calls = rpcs.iter().filter(|r| r["op"] == "strip_tail").count();
-    assert_eq!(strip_calls, 4, "two initial auto-strips plus healthy session auto and explicit strips");
+    assert_eq!(strip_calls, 5, "two initial auto-strips, two healthy session strips, and one restored auto-strip");
+    let snapshots: Vec<_> = rpcs.iter().filter_map(|rpc| rpc["params"].get("tail_strip_guard")).collect();
+    let remaining: Vec<_> = snapshots.iter().map(|guard| guard["cooldown_turns_remaining"].as_u64().unwrap()).collect();
+    assert_eq!(remaining, [3, 2, 1]);
 
     bridge.close_session("sess-2");
 

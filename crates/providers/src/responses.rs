@@ -2,7 +2,7 @@
 //!
 //! 支持特性 / Supported features:
 //! - 按模型能力校验 `ThinkingLevel`：`Off` 明确发送 `"none"`，拒绝不支持的 `Off`/`XHigh`（B3）
-//! - 请求 `reasoning.summary` 与 `include: ["reasoning.encrypted_content"]`，捕获并原样重放原生 `reasoning` item（B2）
+//! - 请求 summary 与 encrypted_content，捕获原生 `reasoning` item；默认不回传（含工具循环），显式关闭摘除才原样重放（B2）
 //! - 端到端保留 `quota_bucket_id`（U1），区分 OpenAI 未知缓存写 `cache_write_known = false`（U3）
 //! - 提前 EOF 报错并丢弃未确认工具调用（S2）、真实 `input_image` 解析（O1）、配置密钥脱敏与超时（SEC1/SEC2）
 
@@ -26,7 +26,7 @@ use crate::stream::{
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
+    build_request_key, compute_wire_hash, extract_tool_definitions,
     resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
     ModelStream, PreparedBucketStore, RequestProvider,
 };
@@ -130,6 +130,8 @@ impl ResponsesProvider {
 impl RequestProvider for ResponsesProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
+        caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
+        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
@@ -308,10 +310,8 @@ pub fn build_responses_payload_with_options(
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let active_turn_start = active_turn_start_index(&req.messages);
     let input = convert_responses_messages(
         &req.messages,
-        active_turn_start,
         config.strip_historical_thinking,
         image_resolver,
     )?;
@@ -322,15 +322,12 @@ pub fn build_responses_payload_with_options(
 
 fn convert_responses_messages(
     messages: &[Message],
-    active_turn_start: usize,
     strip_historical_thinking: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
     let mut items = Vec::new();
 
-    for (msg_idx, msg) in messages.iter().enumerate() {
-        let keep_reasoning = !strip_historical_thinking || msg_idx >= active_turn_start;
-
+    for msg in messages {
         match msg.role {
             Role::System => continue,
             Role::User => {
@@ -403,7 +400,7 @@ fn convert_responses_messages(
             }
             Role::Assistant => {
                 // B2: 仅原样重放已捕获的原生 reasoning item（绝不从纯 summary 文本伪造 reasoning item）。
-                if keep_reasoning {
+                if !strip_historical_thinking {
                     for item in &msg.native_items {
                         if (item.backend == "responses" || item.backend == "openai_responses")
                             && item.kind == "reasoning"

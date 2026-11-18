@@ -180,6 +180,24 @@ export class TurnTracker {
   }
 
   #openToolIds;
+  #cacheRequests = new Map();
+
+  recordCacheRequest(message) {
+    const model = message?.model;
+    if (!message?.id || model === '<synthetic>') return;
+    const firstSeen = this.#cacheRequests.get(message.id);
+    // message_start fixes request order, even when final assistant snapshots arrive later.
+    this.#cacheRequests.set(message.id, {
+      model: firstSeen?.model ?? model,
+      cache_read: message.usage?.cache_read_input_tokens ?? firstSeen?.cache_read,
+      cache_write: message.usage?.cache_creation_input_tokens ?? firstSeen?.cache_write,
+    });
+  }
+
+  cacheRequestBounds() {
+    const requests = [...this.#cacheRequests.values()];
+    return { first: requests[0], last: requests.at(-1) };
+  }
 
   recordAssistantMessage(ev) {
     if (!ev?.message) return;

@@ -517,7 +517,7 @@ pub fn validate_rationale(
 }
 
 /// 窗口内历史 thinking 安全摘除（SPEC 4.3）：剥离 `Block::Reasoning` 后清空失效的 `canonical_bytes_ref`，并移除空消息。
-/// Strip assistant reasoning only before the latest real user input, invalidating stale canonical refs and pruning empty messages.
+/// Strip assistant reasoning before the latest real user input, or throughout the request when the protocol allows it.
 pub fn strip_historical_thinking(
     messages: &[Message],
     features: &HarnessFeatures,
@@ -527,12 +527,16 @@ pub fn strip_historical_thinking(
         return messages.to_vec();
     }
 
-    let active_turn_start = Message::active_user_turn_start(messages);
+    let strip_end = if capabilities.can_strip_thinking_mid_tool_loop {
+        messages.len()
+    } else {
+        Message::active_user_turn_start(messages)
+    };
     messages
         .iter()
         .enumerate()
         .filter_map(|(idx, msg)| {
-            if idx >= active_turn_start || msg.role != Role::Assistant {
+            if idx >= strip_end || msg.role != Role::Assistant {
                 return Some(msg.clone());
             }
             let mut cloned = msg.clone();

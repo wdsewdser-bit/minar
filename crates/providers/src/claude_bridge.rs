@@ -578,6 +578,27 @@ fn parse_claude_usage(usage: &Value, quota_bucket_id: &QuotaBucketId) -> TokenUs
     }
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+struct TailStripGuard {
+    strikes: u8,
+    cooldown_turns_remaining: u8,
+}
+
+impl TailStripGuard {
+    const RESTORED: Self = Self { strikes: 1, cooldown_turns_remaining: 0 };
+    const PERMANENT: Self = Self { strikes: 2, cooldown_turns_remaining: 0 };
+
+    fn from_value(value: Option<&Value>) -> Option<Self> {
+        let guard: Self = serde_json::from_value(value?.clone()).ok()?;
+        matches!((guard.strikes, guard.cooldown_turns_remaining), (1, 0..=3) | (2, 0))
+            .then_some(guard)
+    }
+
+    fn is_degraded(self) -> bool {
+        self.strikes >= 2 || self.cooldown_turns_remaining > 0
+    }
+}
+
 /// Claude stdio 桥接与 `stream-json` 逐行解析器（可离线注入夹具测试）。
 /// Line-by-line parser for both Node bridge event envelopes and raw Claude `stream-json` fixtures.
 pub struct ClaudeStreamParser {
@@ -600,7 +621,7 @@ pub struct ClaudeStreamParser {
     pending_finished: Option<ModelEvent>,
     last_result_is_error: bool,
     last_result_error_msg: Option<String>,
-    tail_strip_degraded: bool,
+    tail_strip_guard: Option<TailStripGuard>,
     tail_strip_degrade_reason: Option<String>,
     usage_by_message_id: HashMap<String, TokenUsage>,
 }
@@ -633,7 +654,7 @@ impl ClaudeStreamParser {
             pending_finished: None,
             last_result_is_error: false,
             last_result_error_msg: None,
-            tail_strip_degraded: false,
+            tail_strip_guard: None,
             tail_strip_degrade_reason: None,
             usage_by_message_id: HashMap::new(),
         }
@@ -661,7 +682,7 @@ impl ClaudeStreamParser {
     }
 
     pub fn is_tail_strip_degraded(&self) -> bool {
-        self.tail_strip_degraded
+        self.tail_strip_guard.is_some_and(TailStripGuard::is_degraded)
     }
 
     /// 是否已产出终态（Finished 或错误）/ Whether a terminal event was already emitted.
@@ -718,11 +739,16 @@ impl ClaudeStreamParser {
                         .unwrap_or("WARNING");
                     let msg = data.get("message").and_then(Value::as_str).unwrap_or("");
                     if code == "TAIL_STRIP_CACHE_MISS_DEGRADED" {
-                        if self.tail_strip_degraded {
+                        if self.is_tail_strip_degraded() {
                             return out;
                         }
-                        self.tail_strip_degraded = true;
+                        self.tail_strip_guard = Some(TailStripGuard::from_value(
+                            data.pointer("/details/tail_strip_guard"),
+                        ).unwrap_or(TailStripGuard::PERMANENT));
                         self.tail_strip_degrade_reason = Some(msg.to_owned());
+                    } else if code == "TAIL_STRIP_RESTORED" {
+                        self.tail_strip_guard = Some(TailStripGuard::RESTORED);
+                        self.tail_strip_degrade_reason = None;
                     }
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("[{code}] {msg}"),
@@ -748,6 +774,7 @@ impl ClaudeStreamParser {
                             self.record_safe_anchor(anchor, &mut out);
                         }
                     }
+                    let tail_strip_guard = TailStripGuard::from_value(data.get("tail_strip_guard"));
                     if let Some(cc) = data.get("cache_check").and_then(Value::as_object) {
                         if cc.get("degrade").and_then(Value::as_bool) == Some(true) {
                             let reason = cc
@@ -755,13 +782,20 @@ impl ClaudeStreamParser {
                                 .and_then(Value::as_str)
                                 .unwrap_or("post-strip cache_read degraded")
                                 .to_owned();
-                            if !self.tail_strip_degraded {
+                            if !self.is_tail_strip_degraded() {
                                 out.push(Ok(BackendEvent::Warning {
                                     message: format!("[TAIL_STRIP_CACHE_MISS_DEGRADED] {reason}"),
                                 }));
                             }
-                            self.tail_strip_degraded = true;
+                            self.tail_strip_guard = Some(tail_strip_guard.unwrap_or(TailStripGuard::PERMANENT));
                             self.tail_strip_degrade_reason = Some(reason);
+                        }
+                    }
+                    if let Some(guard) = tail_strip_guard {
+                        // Refresh the cooldown snapshot so it survives a bridge process replacement.
+                        self.tail_strip_guard = Some(guard);
+                        if !guard.is_degraded() {
+                            self.tail_strip_degrade_reason = None;
                         }
                     }
                     if !self.emitted_usage_any {
@@ -1662,12 +1696,12 @@ struct PendingRewind {
 struct ClaudeSessionEntry {
     state: tokio::sync::Mutex<ClaudeSessionState>,
     // Readable even while a turn holds the async state lock during RPC startup.
-    tail_strip_degraded: AtomicBool,
+    tail_strip_guard: Mutex<TailStripGuard>,
 }
 
 impl ClaudeSessionEntry {
     fn apply_capabilities(&self, mut caps: RequestCapabilities) -> RequestCapabilities {
-        if self.tail_strip_degraded.load(Ordering::Relaxed) {
+        if self.tail_strip_guard.lock().expect("tail_strip_guard").is_degraded() {
             caps.can_tail_strip_thinking = false;
             caps.thinking_counts_in_later_input = true;
         }
@@ -2080,7 +2114,7 @@ impl ClaudeBridge {
                         process: None,
                         mcp_config_file: None,
                     }),
-                    tail_strip_degraded: AtomicBool::new(false),
+                    tail_strip_guard: Mutex::new(TailStripGuard::default()),
                 })
             })
             .clone();
@@ -2563,6 +2597,10 @@ impl ClaudeBridge {
                 "model": norm_model,
                 "streaming_input": options.streaming_input,
             });
+            let tail_strip_guard = *session_entry.tail_strip_guard.lock().expect("tail_strip_guard");
+            if tail_strip_guard.strikes > 0 {
+                turn_params["tail_strip_guard"] = json!(tail_strip_guard);
+            }
             if !options.image_content.is_empty() {
                 let mut content=vec![json!({"type":"text","text":effective_prompt})];
                 content.extend(options.image_content.clone());
@@ -2751,8 +2789,8 @@ impl ClaudeBridge {
                                 );
 
                             let parsed = parser.feed_value(&val);
-                            if parser.is_tail_strip_degraded() {
-                                session_entry_bg.tail_strip_degraded.store(true, Ordering::Relaxed);
+                            if let Some(guard) = parser.tail_strip_guard {
+                                *session_entry_bg.tail_strip_guard.lock().expect("tail_strip_guard") = guard;
                             }
                             let mut saw_fatal_err = false;
                             for item in parsed {

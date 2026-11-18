@@ -752,7 +752,7 @@ fn folded_variant_wire_payload_uses_only_the_advertised_model_id() {
 }
 
 #[test]
-fn responses_replays_native_reasoning_for_every_active_tool_step_only() {
+fn responses_strips_native_reasoning_from_every_tool_step_by_default() {
     let mut req = base_prepared_request("openai", "gpt-6-sol");
     let user = |seq| sample_message("user", seq, Role::User,
         vec![Block::Text { text: format!("turn {seq}") }], true, false);
@@ -783,11 +783,14 @@ fn responses_replays_native_reasoning_for_every_active_tool_step_only() {
     synthetic.source = Provenance::CoreSynthetic;
     req.messages = vec![user(1), assistant(2), result(3, Role::Tool), user(4),
         assistant(5), result(6, Role::User), assistant(7), result(8, Role::User), synthetic];
-    let payload = ResponsesProvider::new(responses_test_config()).build_payload(&req).unwrap();
+    let provider = ResponsesProvider::new(responses_test_config());
+    assert!(provider.capabilities().can_strip_thinking_mid_tool_loop);
+    let payload = provider.build_payload(&req).unwrap();
     let items = payload["input"].as_array().unwrap();
-    let reasoning: Vec<_> = items.iter().filter(|item| item["type"] == "reasoning")
-        .map(|item| item["encrypted_content"].as_str().unwrap()).collect();
-    assert_eq!(reasoning, ["enc-5", "enc-7"]);
+    assert!(items.iter().all(|item| item["type"] != "reasoning"));
+    let results: Vec<_> = items.iter().filter(|item| item["type"] == "function_call_output")
+        .map(|item| item["call_id"].as_str().unwrap()).collect();
+    assert_eq!(results, ["call-2", "call-5", "call-7"]);
     let rationales: Vec<_> = items.iter().filter(|item| item["type"] == "function_call")
         .map(|item| serde_json::from_str::<Value>(item["arguments"].as_str().unwrap()).unwrap()["rationale"].clone())
         .collect();
@@ -850,7 +853,7 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
     assert_eq!(norm.known_cache_write_tokens(), None);
     assert_eq!(norm.to_recorded_value()["cache_write"], Value::Null);
 
-    // 重放：native_items 原样进入 input；仅含 Block::Reasoning 绝不伪造 reasoning item
+    // 显式关闭摘除才重放 native_items；仅含 Block::Reasoning 绝不伪造 reasoning item。
     let mut replay_req = req.clone();
     let mut asst_with_native = sample_message(
         "a_nat",
@@ -877,7 +880,11 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
         asst_with_native,
         asst_summary_only,
     ];
-    let replay_payload = provider.build_payload(&replay_req).unwrap();
+    let mut preserve_config = responses_test_config();
+    preserve_config.strip_historical_thinking = false;
+    let preserve = ResponsesProvider::new(preserve_config);
+    assert!(!preserve.capabilities().can_strip_thinking_mid_tool_loop);
+    let replay_payload = preserve.build_payload(&replay_req).unwrap();
     let input_items = replay_payload["input"].as_array().unwrap();
     let reasoning_items: Vec<&Value> = input_items
         .iter()
@@ -950,7 +957,7 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     assert_eq!(oai_usage.quota_bucket_id, Some(QuotaBucketId::new("openai:api")));
 
     // 2. DeepSeek 方言：默认通道桶为 deepseek:api，仅白名单模型进 deepseek:free_daily；
-    //    deepseek-reasoner 拒绝 Off；工具循环活跃轮保留 reasoning_content
+    //    deepseek-reasoner 拒绝 Off；默认连活跃工具循环也不回传 reasoning_content
     assert_eq!(
         ChatCompletionsConfig::deepseek().default_quota_bucket_id,
         QuotaBucketId::new("deepseek:api")
@@ -999,11 +1006,18 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
         true,
         false,
     ));
+    assert!(ds.capabilities().can_strip_thinking_mid_tool_loop);
+    let mut preserve_config = deepseek_chat_test_config();
+    preserve_config.strip_historical_thinking = false;
+    let preserve = ChatCompletionsProvider::new(preserve_config);
+    assert!(!preserve.capabilities().can_strip_thinking_mid_tool_loop);
+    assert_eq!(preserve.build_payload(&ds_req).unwrap()["messages"][4]["reasoning_content"], "loop reasoning");
+
     let ds_wire = ds.prepare(ds_req).unwrap();
     let ds_msgs = ds_wire.payload["messages"].as_array().unwrap();
-    // 索引 0=system, 1=m1(user), 2=m2(已封口历史 assistant，剥离), 3=m3(user), 4=m4(活跃工具循环，保留 reasoning_content)
-    assert!(ds_msgs[2].get("reasoning_content").is_none());
-    assert_eq!(ds_msgs[4]["reasoning_content"], "loop reasoning");
+    assert!(ds_msgs.iter().all(|msg| msg.get("reasoning_content").is_none()));
+    assert_eq!(ds_msgs[4]["tool_calls"][0]["id"], "ds_c1");
+    assert_eq!(ds_msgs[5]["tool_call_id"], "ds_c1");
 
     let ds_events: Vec<ModelEvent> = collect_model_events(
         ds.start(ds_wire, CancellationToken::new()).await.unwrap(),

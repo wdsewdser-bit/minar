@@ -139,6 +139,7 @@ export const CLAUDE_FIXED_OVERHEAD = Object.freeze({
   cacheTtlSecs: 3600,
 });
 
+const TAIL_STRIP_COOLDOWN_TURNS = 3;
 const SAFE_ID_RE = /^[a-zA-Z0-9._:-]+$/;
 const SAFE_MODEL_RE = /^[a-zA-Z0-9._:/-]+$/;
 const PROTECTED_CLI_FLAGS = new Set([
@@ -447,6 +448,8 @@ export class ClaudeBridgeSession {
   #activeInputQueue;
   #activeAbortController;
   #pendingStripCacheCheck;
+  #lastCacheRequest;
+  #tailStripGuard = { strikes: 0, cooldown_turns_remaining: 0 };
   #idleWaiters;
   #turnGeneration;
   #initGeneration;
@@ -467,6 +470,14 @@ export class ClaudeBridgeSession {
 
   emitWarning(code, message, details = {}) {
     this.emit('warning', { code, message, details });
+  }
+
+  #setTailStripGuard(guard) {
+    this.#tailStripGuard = guard;
+    const active = Boolean(this.enableThinkingTailStrip && this.selfcheck?.can_tail_strip_thinking &&
+      guard.strikes < 2 && guard.cooldown_turns_remaining === 0);
+    this.capabilities.can_tail_strip_thinking = active;
+    this.capabilities.thinking_counts_in_later_input = !active;
   }
 
   transition(to, reason = '') {
@@ -617,12 +628,10 @@ export class ClaudeBridgeSession {
         this.cliExecutable = null;
       }
       this.preferredTransport = sc.preferred_transport;
-      const tailStripActive = Boolean(this.enableThinkingTailStrip && sc.can_tail_strip_thinking);
-      this.capabilities = buildDefaultCapabilities({
-        rewind_available: Boolean(sc.rewind_available),
-        can_tail_strip_thinking: tailStripActive,
-        thinking_counts_in_later_input: !tailStripActive,
-      });
+      this.capabilities = buildDefaultCapabilities({ rewind_available: Boolean(sc.rewind_available) });
+      this.#setTailStripGuard(this.#tailStripGuard);
+      this.#pendingStripCacheCheck = null;
+      this.#lastCacheRequest = null;
 
       for (const w of sc.warnings || []) {
         this.emitWarning(w.code, w.message, w.details || {});
@@ -780,6 +789,15 @@ export class ClaudeBridgeSession {
           { transport, resume_session_at: resumeSessionAt }
         );
       }
+    }
+
+    // Rust mirrors the guard so a replaced bridge process can resume the same session.
+    const guard = params.tail_strip_guard;
+    if (this.#tailStripGuard.strikes === 0 && guard &&
+        ((guard.strikes === 1 && Number.isInteger(guard.cooldown_turns_remaining) &&
+          guard.cooldown_turns_remaining >= 0 && guard.cooldown_turns_remaining <= TAIL_STRIP_COOLDOWN_TURNS) ||
+         (guard.strikes === 2 && guard.cooldown_turns_remaining === 0))) {
+      this.#setTailStripGuard({ strikes: guard.strikes, cooldown_turns_remaining: guard.cooldown_turns_remaining });
     }
 
     const turnId = params.turn_id || crypto.randomUUID();
@@ -1173,9 +1191,19 @@ export class ClaudeBridgeSession {
       this.sessionId = msg.session_id;
     }
 
+    if (!msg.parent_tool_use_id) {
+      if (msg.type === 'stream_event' && msg.event?.type === 'message_start') {
+        this.activeTurn?.recordCacheRequest(msg.event.message);
+      } else if (msg.type === 'assistant') {
+        this.activeTurn?.recordCacheRequest(msg.message);
+      }
+    }
+
     if (msg.type === 'assistant' && msg.message) {
       this.activeTurn?.recordAssistantMessage(msg);
-      if(this.activeTurn && msg.message.model && msg.message.model!=="<synthetic>")this.activeTurn.actualModel=msg.message.model;
+      if (this.activeTurn && msg.message.model && msg.message.model !== '<synthetic>') {
+        this.activeTurn.actualModel = msg.message.model;
+      }
       // Match Rust's public checkpoint stream, including intermediate tool-closed UUIDs.
       const observed = this.activeTurn?.assistantUuids.at(-1);
       if (this.sessionId && typeof msg.uuid === 'string' && msg.uuid.length > 0 &&
@@ -1231,23 +1259,47 @@ export class ClaudeBridgeSession {
   #finalizeTurnSummary() {
     const turn = this.activeTurn;
     const usage = turn ? turn.summarizeUsage() : { perRequest: [], lastRequest: null, resultUsage: null };
-    const nextCacheRead =
-      usage.perRequest?.[0]?.cache_read ?? usage.resultUsage?.cache_read ?? 0;
+    const { first, last } = turn?.cacheRequestBounds() ?? {};
+    this.#lastCacheRequest = last;
 
     let cacheCheck = null;
     if (this.#pendingStripCacheCheck) {
-      const baseline=this.#pendingStripCacheCheck;
-      const model=turn?.actualModel ?? turn?.requestedModel;
-      const incomparable=!model||!baseline.model ? "model identity missing" : model!==baseline.model ? "model changed" : this.sessionId!==baseline.sessionId ? "native session changed" : turn?.systemFingerprint!==baseline.systemFingerprint ? "system prefix changed" : !turn?.startedAt || turn.startedAt-baseline.atMs<0 || Date.now()-baseline.atMs>240000 ? "cache comparison window expired" : null;
-      cacheCheck = incomparable
-        ? {checked:false,comparable:false,degrade:false,reason:`不可比较 / Incomparable: ${incomparable}`,nextCacheRead,baseline:baseline.prevCacheRead}
-        : {...verifyPostStripCacheHit({prevCacheRead:baseline.prevCacheRead,prevCacheWrite:baseline.prevCacheWrite,nextCacheRead,minCacheableTokens:this.capabilities.min_cacheable_prefix_tokens??1024,fixedDeltaTokens:CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens}),comparable:true};
+      const baseline = this.#pendingStripCacheCheck;
       this.#pendingStripCacheCheck = null;
+      // Pair usage and model from the same request, never a later tool-loop assistant or result total.
+      const nextCacheRead = first?.cache_read ?? null;
+      const model = first?.model;
+      const incomparable = !model || !baseline.model ? 'model identity missing'
+        : model !== baseline.model ? 'model changed'
+        : this.sessionId !== baseline.sessionId ? 'native session changed'
+        : turn?.systemFingerprint !== baseline.systemFingerprint ? 'system prefix changed'
+        : !turn?.startedAt || turn.startedAt < baseline.atMs || Date.now() - baseline.atMs > 240000
+          ? 'cache comparison window expired'
+          : nextCacheRead === null ? 'first request cache usage missing' : null;
+      cacheCheck = incomparable
+        ? { checked: false, comparable: false, degrade: false, reason: `不可比较 / Incomparable: ${incomparable}`,
+            nextCacheRead, baseline: baseline.prevCacheRead || baseline.prevCacheWrite }
+        : verifyPostStripCacheHit({
+            prevCacheRead: baseline.prevCacheRead,
+            prevCacheWrite: baseline.prevCacheWrite,
+            nextCacheRead,
+            minCacheableTokens: this.capabilities.min_cacheable_prefix_tokens,
+            fixedDeltaTokens: CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens,
+          });
       if (cacheCheck.degrade) {
-        this.enableThinkingTailStrip = false;
-        this.capabilities.can_tail_strip_thinking = false;
-        this.capabilities.thinking_counts_in_later_input = true;
-        this.emitWarning('TAIL_STRIP_CACHE_MISS_DEGRADED', cacheCheck.reason, cacheCheck);
+        const strikes = this.#tailStripGuard.strikes + 1;
+        this.#setTailStripGuard({ strikes, cooldown_turns_remaining: strikes === 1 ? TAIL_STRIP_COOLDOWN_TURNS : 0 });
+        this.emitWarning('TAIL_STRIP_CACHE_MISS_DEGRADED', cacheCheck.reason, {
+          ...cacheCheck, tail_strip_guard: this.#tailStripGuard,
+        });
+      }
+    } else if (turn?.resultEvent && this.#tailStripGuard.cooldown_turns_remaining > 0) {
+      const remaining = this.#tailStripGuard.cooldown_turns_remaining - 1;
+      this.#setTailStripGuard({ strikes: 1, cooldown_turns_remaining: remaining });
+      if (remaining === 0) {
+        this.emitWarning('TAIL_STRIP_RESTORED', 'Tail strip restored after three turns without stripping', {
+          tail_strip_guard: this.#tailStripGuard,
+        });
       }
     }
 
@@ -1261,6 +1313,7 @@ export class ClaudeBridgeSession {
       result_text: turn?.resultEvent?.result ?? null,
       usage,
       cache_check: cacheCheck,
+      ...(this.#tailStripGuard.strikes ? { tail_strip_guard: this.#tailStripGuard } : {}),
       assistant_uuids: turn?.assistantUuids || [],
       last_assistant_uuid: turn?.lastAssistantUuid || null,
       safe_rewind_anchor: turn?.safeRewindAnchor || null,
@@ -1415,10 +1468,10 @@ export class ClaudeBridgeSession {
       });
 
       if (result.changed && !params.dry_run) {
-        const lastReq = this.lastTurnSummary?.usage?.lastRequest || this.lastTurnSummary?.usage?.resultUsage;
-        if (lastReq) {
+        const lastReq = this.#lastCacheRequest;
+        if (lastReq && this.lastTurnSummary) {
           this.#pendingStripCacheCheck = {
-            model: this.lastTurnSummary.model,
+            model: lastReq.model,
             sessionId: this.lastTurnSummary.session_id,
             atMs: this.lastTurnSummary.at_ms,
             systemFingerprint: this.lastTurnSummary.system_fingerprint,
