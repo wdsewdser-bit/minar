@@ -22,13 +22,37 @@ function recoverToolExcerpt(json:string):string{
   return content??unescapeExcerpt(json);
 }
 
+const isMcpTool=(name:string|undefined)=>name?.startsWith("mcp__");
+
+function parseJson(text:string):unknown{
+  try{return JSON.parse(text);}catch{return undefined;}
+}
+
+function formatMcpValue(value:unknown):string{
+  const blocks=Array.isArray(value)?value:
+    value&&typeof value==="object"?(value as Record<string,unknown>).content:undefined;
+  if(Array.isArray(blocks)){
+    const texts=blocks.flatMap(block=>{
+      if(block?.type!=="text"||typeof block.text!=="string"||!block.text.trim())return [];
+      const parsed=parseJson(block.text);
+      return [parsed===undefined?normalizeLines(block.text):JSON.stringify(parsed,null,2)];
+    });
+    if(texts.length)return texts.join("\n\n");
+  }
+  return JSON.stringify(value,null,2)??String(value);
+}
+
 /** 优先使用服务端下发的 display 展示字段，保留行号且不含哈希与转义 / Prefer server-formatted display payload. */
-export function formatToolDisplay(display:unknown):string|null{
+export function formatToolDisplay(display:unknown, name?:string):string|null{
   if(!display||typeof display!=="object"||Array.isArray(display))return null;
   const d=display as Record<string,unknown>;
   if(typeof d.body!=="string")return null;
   const summary=typeof d.summary==="string"?d.summary.trim():"";
   const body=normalizeLines(d.body);
+  if(isMcpTool(name)){
+    const parsed=parseJson(body);
+    if(parsed!==undefined)return formatMcpValue(parsed);
+  }
   if(!summary)return body;
   if(!body)return summary;
   const first=body.split("\n").map((l)=>l.trim()).find(Boolean)??"";
@@ -37,7 +61,14 @@ export function formatToolDisplay(display:unknown):string|null{
 }
 
 /** 工具输出转成可读文本：读文件类只显示带行号的正文，其余 JSON 缩进展示 / Human-readable tool output. */
-export function formatToolOutput(raw:unknown):string{
+export function formatToolOutput(raw:unknown, name?:string):string{
+  if(isMcpTool(name)){
+    if(typeof raw==="string"){
+      const parsed=parseJson(raw);
+      return parsed===undefined?normalizeLines(raw):formatMcpValue(parsed);
+    }
+    try{return formatMcpValue(raw);}catch{return String(raw);}
+  }
   let v:unknown=raw;
   if(typeof raw==="string"){const s=raw.trim();if(!(s.startsWith("{")||s.startsWith("[")))return normalizeLines(raw);try{v=JSON.parse(s);}catch{return recoverToolExcerpt(raw);}}
   if(v&&typeof v==="object"&&!Array.isArray(v)){

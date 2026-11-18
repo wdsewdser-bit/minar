@@ -14,7 +14,7 @@ const rawReadMutation: Plugin = {
   enforce: "pre",
   transform(source, id) {
     if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
-    const call = 'formatToolDisplay(tool().display)??(tool().output!=null?formatToolOutput(tool().output):String(tool().error??"等待工具结果"))';
+    const call = 'formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))';
     assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
     return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + '))');
   },
@@ -27,6 +27,20 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { ReplayTimeline } = await vite.ssrLoadModule("/test/replay/ReplayTimeline.tsx");
+const { ToolCard } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+
+test("MCP card renders the text of tool.state display and legacy output", () => {
+  const name = "mcp__anode_seat_status";
+  const raw = JSON.stringify({ content: [{ type: "text", text: '{"ready":true}' }] });
+  for (const display of [{ kind: "json", summary: "{", body: raw }, undefined]) {
+    const html = renderToString(() => ToolCard({
+      now: 0,
+      tool: { name, call_id: "mcp-fixture", state: "completed", output: raw, display },
+    }));
+    const body = html.match(/<pre[^>]*>([\s\S]*?)<\/pre>/)?.[1]?.replace(/<!--[\s\S]*?-->/g, "");
+    assert.equal(body, '{\n  "ready": true\n}');
+  }
+});
 
 const fixtureDir = new URL("./fixtures/replay/", import.meta.url);
 const sessions = new Map(readdirSync(fixtureDir).filter((name) => name.endsWith(".json")).map((file) => {

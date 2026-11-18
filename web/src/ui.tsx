@@ -1,5 +1,5 @@
 import { For, Show, createSignal, onCleanup, type JSX } from "solid-js";
-import { popoverInteractions } from "./uiCore.ts";
+import { dialogBackdropInteractions, popoverInteractions } from "./uiCore.ts";
 
 /** 线性小图标，currentColor 着色 / Small stroke icons coloured by currentColor. */
 const ICONS: Record<string, string> = {
@@ -235,6 +235,7 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
     document.removeEventListener("keydown", onKey);
     previous?.focus?.();
   });
+  const backdrop = dialogBackdropInteractions(() => !!props.busy, props.onClose);
   const titleId = `dlg-${Math.random().toString(36).slice(2, 8)}`;
   const body = (
     <>
@@ -244,7 +245,7 @@ export function Dialog(props: { title: string; onClose: () => void; busy?: boole
     </>
   );
   return (
-    <div class="modal-backdrop" role="presentation" onClick={() => { if (!props.busy) props.onClose(); }}>
+    <div class="modal-backdrop" role="presentation" onPointerDown={backdrop.pointerDown} onPointerCancel={backdrop.pointerCancel} onClick={backdrop.click}>
       <Show
         when={props.as === "form"}
         fallback={<div ref={(el) => (card = el)} class={props.wide ? "dialog wide" : "dialog"} role="dialog" aria-modal="true" aria-labelledby={titleId} onClick={(e) => e.stopPropagation()}>{body}</div>}

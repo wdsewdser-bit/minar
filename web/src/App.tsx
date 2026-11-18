@@ -698,20 +698,22 @@ export function App() {
     setCreating(true);
     setCreateError("");
     try {
-      const created = await client.mutate<{ session_id?: string }>("session.create", {...built.params,inherit_auto_selection:true});
-      if (created?.session_id) {
-        const sid = created.session_id;
-        const createdTitle = String(built.params.title ?? "");
-        setCreateModalOpen(false);
-        setSessionFilter("active");
-        dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
-        setView("chat");
-        setSheet(null);
-        await safeRpc(() => client.addSessions([sid]));
-        dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
-        await refreshSessionDirectory();
-        setActionFeedback("已创建并进入新会话");
+      const created = await client.mutate<{ session_id?: string }>("session.create", { ...built.params, inherit_auto_selection: true });
+      const sid = created?.session_id;
+      if (typeof sid !== "string" || !sid.trim()) {
+        setCreateError("服务端未确认创建会话，请刷新会话列表后重试");
+        return;
       }
+      const createdTitle = String(built.params.title ?? "");
+      setCreateModalOpen(false);
+      setSessionFilter("active");
+      dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
+      setView("chat");
+      setSheet(null);
+      await safeRpc(() => client.addSessions([sid]));
+      dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
+      await refreshSessionDirectory();
+      setActionFeedback("已创建并进入新会话");
     } catch (err) {
       const raw = err instanceof RpcError ? `${err.method}: ${err.message}` : err instanceof Error ? err.message : String(err);
       setCreateError(explainError(raw));
