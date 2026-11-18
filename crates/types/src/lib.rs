@@ -21,8 +21,9 @@ pub use backend::{
 };
 pub use errors::{RejectionCode, RejectionError, RpcErrorCode, RpcErrorPayload};
 pub use events::{
-    format_harness_note, BlobRef, Block, EphemeralNotification, EventEnvelope, Message, NativeItem, NoteTag,
-    PersistentEvent, PrefetchedSlice, Provenance, Role, ToolResultDisplay, TurnUsageSummary, PERSISTENT_EVENT_TYPES,
+    format_harness_note, BlobRef, Block, EphemeralNotification, EventEnvelope,
+    JobNotificationPayload, Message, NativeItem, NoteTag, PersistentEvent, PrefetchedSlice,
+    Provenance, Role, ToolResultDisplay, TurnUsageSummary, PERSISTENT_EVENT_TYPES,
 };
 pub use features::{
     tool_surface, ContextLimits, ContextLimitsError, ContextThresholds, FeaturePreset,

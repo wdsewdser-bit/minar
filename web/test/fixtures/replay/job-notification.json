@@ -1,0 +1,144 @@
+{
+  "version": 1,
+  "stream_id": "ses_job_notifications",
+  "events": [
+    {
+      "event_id": "evt_job_demo_1",
+      "stream_id": "ses_job_notifications",
+      "seq": "1",
+      "gseq": "1",
+      "type": "input.enqueued",
+      "event_version": 1,
+      "at_ms": 2000,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "input_id": "inp_request",
+        "message_id": "msg_request",
+        "text": "关注后台作业的结果。"
+      }
+    },
+    {
+      "event_id": "evt_job_demo_2",
+      "stream_id": "ses_job_notifications",
+      "seq": "2",
+      "gseq": "2",
+      "type": "input.enqueued",
+      "event_version": 1,
+      "at_ms": 3000,
+      "operation_id": null,
+      "run_id": null,
+      "data": {
+        "input_id": "jinp_notif-job-build",
+        "message_id": "jmsg_notif-job-build",
+        "role": "system_notification",
+        "text": "后台作业 build 已结束。",
+        "notification": {
+          "id": "notif-job-build",
+          "kind": "job.exec",
+          "job_id": "build",
+          "job_kind": "exec",
+          "status": "succeeded",
+          "exit_code": 0,
+          "created_at": 2000,
+          "version": 1
+        }
+      }
+    },
+    {
+      "event_id": "evt_job_demo_3",
+      "stream_id": "ses_job_notifications",
+      "seq": "3",
+      "gseq": "3",
+      "type": "run.started",
+      "event_version": 1,
+      "at_ms": 4000,
+      "operation_id": null,
+      "run_id": "run_notice",
+      "data": {
+        "input_ids": [
+          "jinp_notif-job-build"
+        ]
+      }
+    },
+    {
+      "event_id": "evt_job_demo_4",
+      "stream_id": "ses_job_notifications",
+      "seq": "4",
+      "gseq": "4",
+      "type": "message.finalized",
+      "event_version": 1,
+      "at_ms": 5000,
+      "operation_id": null,
+      "run_id": "run_notice",
+      "data": {
+        "message_id": "jmsg_notif-job-build",
+        "role": "system_notification",
+        "text": "后台作业 build 已结束。",
+        "notification": {
+          "id": "notif-job-build",
+          "kind": "job.exec",
+          "job_id": "build",
+          "job_kind": "exec",
+          "status": "succeeded",
+          "exit_code": 0,
+          "created_at": 2000,
+          "version": 1
+        }
+      }
+    },
+    {
+      "event_id": "evt_job_demo_5",
+      "stream_id": "ses_job_notifications",
+      "seq": "5",
+      "gseq": "5",
+      "type": "message.part",
+      "event_version": 1,
+      "at_ms": 6000,
+      "operation_id": null,
+      "run_id": "run_notice",
+      "data": {
+        "message_id": "msg_answer",
+        "kind": "text",
+        "text": "构建成功。"
+      }
+    },
+    {
+      "event_id": "evt_job_demo_6",
+      "stream_id": "ses_job_notifications",
+      "seq": "6",
+      "gseq": "6",
+      "type": "message.finalized",
+      "event_version": 1,
+      "at_ms": 7000,
+      "operation_id": null,
+      "run_id": "run_notice",
+      "data": {
+        "message_id": "msg_answer",
+        "role": "assistant",
+        "text": "构建成功。"
+      }
+    },
+    {
+      "event_id": "evt_job_demo_7",
+      "stream_id": "ses_job_notifications",
+      "seq": "7",
+      "gseq": "7",
+      "type": "run.finished",
+      "event_version": 1,
+      "at_ms": 8000,
+      "operation_id": null,
+      "run_id": "run_notice",
+      "data": {
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 128,
+          "uncached_input_tokens": 96,
+          "output_tokens": 17,
+          "cache_read_tokens": 32,
+          "cache_hit_rate": 0.25
+        }
+      }
+    }
+  ]
+}

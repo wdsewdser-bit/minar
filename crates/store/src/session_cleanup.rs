@@ -306,6 +306,7 @@ pub fn delete_session_in_tx(
         "DELETE FROM usage WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)",
         [session_id],
     )?;
+    tx.execute("DELETE FROM job_notification WHERE session_id = ?1", [session_id])?;
     tx.execute("DELETE FROM inbox WHERE session_id = ?1", [session_id])?;
     tx.execute(
         "DELETE FROM tool_call WHERE run_id IN (SELECT id FROM run WHERE session_id = ?1)",

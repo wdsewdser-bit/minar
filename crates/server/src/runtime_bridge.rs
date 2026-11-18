@@ -127,7 +127,6 @@ use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;
 use persistence::lookup_dedupe;
 use persistence::parse_idempotent_command;
-use persistence::persist_terminal;
 use persistence::query_dedupe_in_tx;
 use persistence::record_runtime_error;
 use persistence::runtime_rpc_error;
@@ -360,6 +359,7 @@ struct ActiveSessionState {
     /// 与执行器共享的观察缓冲，回合结束时被取走统计。
     /// Observation buffers shared with the runner; drained at turn end for the outcome event.
     observations: crate::prefetch_outcome::TurnObservations,
+    _job_notifications: job_notifications::NotificationWorker,
 }
 
 /// 已装配的运行时服务（挂载于 Server）/ Wired runtime service attached to Server.
@@ -372,7 +372,7 @@ pub struct RuntimeService {
     sessions: Mutex<HashMap<String, ActiveSessionState>>,
     workspaces_base_dir: PathBuf,
     prefetch_slots: Arc<tokio::sync::Semaphore>,
-    update_gate: tokio::sync::Mutex<()>,
+    update_gate: Arc<tokio::sync::Mutex<()>>,
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
 }
 
@@ -381,6 +381,7 @@ mod context_usage;
 mod data_controls;
 #[cfg(test)]
 mod data_controls_tests;
+mod job_notifications;
 mod recovery;
 
 impl RuntimeService {
@@ -413,12 +414,15 @@ impl RuntimeService {
             sessions: Mutex::new(HashMap::new()),
             workspaces_base_dir,
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
-            update_gate: tokio::sync::Mutex::new(()),
+            update_gate: Arc::new(tokio::sync::Mutex::new(())),
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
         };
         svc.seed_tiers_if_empty()?;
         svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None)?;
+        if tokio::runtime::Handle::try_current().is_ok() {
+            svc.resume_pending_job_notifications()?;
+        }
         Ok(svc)
     }
 
@@ -427,12 +431,13 @@ impl RuntimeService {
     /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
     pub async fn shutdown(&self) {
         self.registry.stop_child_keepers();
-        let handles: Vec<_> = {
+        let sessions: Vec<_> = {
             let mut map = self.sessions.lock().expect("sessions");
-            map.drain().map(|(_, st)| st.handle).collect()
+            map.drain().map(|(_, st)| st).collect()
         };
-        for handle in handles {
-            let _ = handle.shutdown().await;
+        for st in sessions {
+            st._job_notifications.shutdown().await;
+            let _ = st.handle.shutdown().await;
         }
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         self.registry.agy_mcp.shutdown();

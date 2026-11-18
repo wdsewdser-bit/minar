@@ -25,9 +25,19 @@ pub(crate) fn project_input(store:&Store,data:&mut Value)->Result<()> {
 }
 pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()> {
     let id=data["message_id"].as_str().ok_or_else(Error::invalid)?.to_owned();
-    if data["role"]=="user" {
+    if data["role"]=="user" || data["role"]=="system_notification" {
         let input=store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq LIMIT 1",(sid,&id),|r|r.get::<_,String>(0)).ok()))?;
-        if let Some(raw)=input {let input:Value=serde_json::from_str(&raw)?;data["text"]=json!(display_text(store,&input)?);data["attachments"]=input["attachments"].as_array().map(|a|json!(a)).unwrap_or_else(||json!([]));}
+        if let Some(raw)=input {
+            let input:Value=serde_json::from_str(&raw)?;
+            data["text"]=json!(display_text(store,&input)?);
+            data["attachments"]=input["attachments"].as_array().map(|a|json!(a)).unwrap_or_else(||json!([]));
+            if input["role"] == "system_notification" {
+                data["role"] = json!("system_notification");
+                data["notification"] = input["notification"].clone();
+            }
+        } else if data["role"] == "system_notification" {
+            data["text"] = data["notification"]["summary"].clone();
+        }
     } else if data["role"]=="assistant" {
         data["thinking_status"]=json!(thinking_status(data["raw_thinking_tokens"].as_u64(),data["reasoning"].as_str().unwrap_or("")));
         let parts=store.read_with(|c|{

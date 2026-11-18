@@ -28,7 +28,10 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 6,
     sql: include_str!("../migrations/0006_attachments.sql"),
-}, Migration {version:7,sql:include_str!("../migrations/0007_cache_keepalive.sql")}];
+}, Migration {version:7,sql:include_str!("../migrations/0007_cache_keepalive.sql")}, Migration {
+    version: 8,
+    sql: include_str!("../migrations/0008_job_notification.sql"),
+}];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
 /// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).

@@ -426,7 +426,7 @@ impl RuntimeBackend for ProviderRegistry {
                 // The live event precedes the actor outcome: recover the accepted input ID
                 // from the already-preserved user message, not a per-actor input counter.
                 let input_ids: Vec<String> = request.messages.iter().rev()
-                    .find(|m| matches!(m.source, Provenance::User { .. }))
+                    .find(|m| matches!(m.source, Provenance::User { .. }) || m.native_items.iter().any(|i| i.kind == "job_notification"))
                     .and_then(|message| resume_store.as_ref().and_then(|store| store.read_with(|c| {
                         let mut q = c.prepare("SELECT json_extract(payload_json,'$.input_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
                         let mut rows = q.query((&session_id, message.id.as_str()))?;

@@ -137,6 +137,21 @@ pub(super) fn append_internal_event(
     event_id: Option<String>,
     at_ms: i64,
 ) -> Result<u64> {
+    append_internal_event_with_notification(
+        dispatcher, stream_id, event_type, run_id, payload, event_id, at_ms, None,
+    )
+}
+
+pub(super) fn append_internal_event_with_notification(
+    dispatcher: &Dispatcher,
+    stream_id: &str,
+    event_type: &str,
+    run_id: Option<&str>,
+    payload: Value,
+    event_id: Option<String>,
+    at_ms: i64,
+    job_notification: Option<&str>,
+) -> Result<u64> {
     let evt_id = match event_id {
         Some(id) => id,
         None => format!("evt_{}", auth::random_secret()?),
@@ -144,6 +159,7 @@ pub(super) fn append_internal_event(
     let sid = stream_id.to_owned();
     let etype = event_type.to_owned();
     let rid = run_id.map(str::to_owned);
+    let notif = job_notification.map(str::to_owned);
     let payload_str = serde_json::to_string(&payload)?;
     dispatcher.commit(move |store| {
         store
@@ -174,33 +190,27 @@ pub(super) fn append_internal_event(
                 } else if etype == "run.finished" {
                     tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e WHERE e.stream_id=?2 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,updated_at_ms=?1 WHERE id=?2 AND state IN ('idle','running')",(at_ms,&sid))?;
                 }
+                if let Some(notif_id) = &notif {
+                    harness_store::mark_job_notification_delivered_in_tx(tx, notif_id, at_ms)?;
+                }
                 Ok(next_seq as u64)
             })
             .map_err(Error::from)
     })
 }
 
-/// 终态通知是收尾屏障的最后一步 / Terminal notification is the final step of the persistence barrier.
+/// Persist the terminal event and its optional delivery receipt in one transaction.
 pub(super) fn persist_terminal(
     dispatcher: &Dispatcher,
     sid: &str,
     run: &str,
     events: &[PersistentEvent],
-) {
-    for event in events
-        .iter()
-        .filter(|e| matches!(e, PersistentEvent::RunFinished { .. }))
-    {
-        if let Err(error) = commit_persistent_event(dispatcher, sid, Some(run), event) {
-            record_runtime_error(
-                dispatcher,
-                sid,
-                Some(run),
-                "run.terminal",
-                &error.to_string(),
-            );
-        }
-    }
+    job_notification: Option<&str>,
+) -> Result<()> {
+    let Some(event) = events.iter().find(|e| matches!(e, PersistentEvent::RunFinished { .. })) else {
+        return if job_notification.is_some() { Err(Error::internal()) } else { Ok(()) };
+    };
+    commit_event(dispatcher, sid, Some(run), event, job_notification)
 }
 
 pub(super) fn commit_persistent_event(
@@ -209,21 +219,22 @@ pub(super) fn commit_persistent_event(
     run_id: Option<&str>,
     ev: &PersistentEvent,
 ) -> Result<()> {
+    commit_event(dispatcher, session_id, run_id, ev, None)
+}
+
+fn commit_event(
+    dispatcher: &Dispatcher,
+    session_id: &str,
+    run_id: Option<&str>,
+    ev: &PersistentEvent,
+    job_notification: Option<&str>,
+) -> Result<()> {
     let val = serde_json::to_value(ev)?;
-    let event_type = val
-        .get("type")
-        .and_then(Value::as_str)
-        .unwrap_or("unknown")
-        .to_owned();
-    let payload_json = val.get("data").cloned().unwrap_or_else(|| json!({}));
-    append_internal_event(
-        dispatcher,
-        session_id,
-        &event_type,
-        run_id,
-        payload_json,
-        None,
-        auth::now_ms(),
+    let event_type = val.get("type").and_then(Value::as_str).unwrap_or("unknown");
+    let payload = val.get("data").cloned().unwrap_or_else(|| json!({}));
+    let at = auth::now_ms();
+    append_internal_event_with_notification(
+        dispatcher, session_id, event_type, run_id, payload, None, at, job_notification,
     )?;
     Ok(())
 }
