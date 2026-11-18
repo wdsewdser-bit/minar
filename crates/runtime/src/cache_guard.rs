@@ -6,9 +6,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, Weak};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 use harness_types::{EphemeralNotification, PersistentEvent, ProviderId};
 use serde::{Deserialize, Serialize};
@@ -52,55 +52,7 @@ pub fn default_capability_downgrades_path(home_dir: &Path) -> PathBuf {
         .join("capability_downgrades.json")
 }
 
-/// 可注入时钟抽象（用于 7 天过期策略与确定性测试）/ Injectable clock trait for TTL evaluation.
-pub trait Clock: Send + Sync + 'static {
-    fn now_ms(&self) -> i64;
-}
-
-/// 系统实时时钟 / Wall-clock implementation backed by `SystemTime`.
-#[derive(Clone, Copy, Debug, Default)]
-pub struct SystemClock;
-
-impl Clock for SystemClock {
-    fn now_ms(&self) -> i64 {
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0)
-    }
-}
-
-/// 可控模拟时钟（测试用）/ Controllable manual clock for deterministic TTL tests.
-#[derive(Debug)]
-pub struct ManualClock {
-    now_ms: AtomicI64,
-}
-
-impl ManualClock {
-    pub fn new(now_ms: i64) -> Self {
-        Self {
-            now_ms: AtomicI64::new(now_ms),
-        }
-    }
-
-    pub fn set_ms(&self, now_ms: i64) {
-        self.now_ms.store(now_ms, Ordering::SeqCst);
-    }
-
-    pub fn advance_ms(&self, delta_ms: i64) {
-        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
-    }
-
-    pub fn advance_days(&self, days: i64) {
-        self.advance_ms(days * 24 * 60 * 60 * 1000);
-    }
-}
-
-impl Clock for ManualClock {
-    fn now_ms(&self) -> i64 {
-        self.now_ms.load(Ordering::SeqCst)
-    }
-}
+pub use harness_types::{Clock, ManualClock, SystemClock};
 
 /// 「模型 + 通道（后端 ID）」内存键 / Per-model, per-backend-channel key.
 #[derive(Clone, Debug, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]

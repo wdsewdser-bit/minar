@@ -9,6 +9,7 @@ mod user_content;
 pub mod early_stop;
 pub mod cache_guard;
 pub mod cache_keepalive;
+pub mod clock_util;
 pub mod fake;
 pub mod policy;
 pub mod prefetch;

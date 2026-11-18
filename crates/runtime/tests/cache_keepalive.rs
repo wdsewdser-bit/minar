@@ -156,12 +156,15 @@ impl RuntimeBackend for Mock {
     }
 }
 fn spawn(b: Arc<Mock>) -> SessionActorHandle {
+    spawn_with_clock(b, Arc::new(SystemClock))
+}
+fn spawn_with_clock(b: Arc<Mock>, clock: Arc<dyn Clock>) -> SessionActorHandle {
     SessionActorHandle::spawn(
         SessionActorConfig::new(
             SessionId::new("cache-test"),
             HarnessFeatures::ultra_saver(),
             test_router_config(Tier::Low),
-        ),
+        ).with_clock(clock),
         b,
         Arc::new(FakeToolRunner::new()),
     )
@@ -216,16 +219,20 @@ async fn no_probe_during_turn_or_after_ttl() {
     assert_eq!(b.probes.load(Ordering::SeqCst), 0);
     a.shutdown().await.unwrap();
 }
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn real_request_waits_for_probe() {
     let b = Arc::new(Mock::new(3));
     b.hold.store(true, Ordering::SeqCst);
     b.fake
         .push_scripts((0..2).map(|_| FakeStepScript::text_with_cache_read("OK", 8000)));
-    let a = spawn(b.clone());
+    let clock = Arc::new(ManualClock::new(1_000));
+    let a = spawn_with_clock(b.clone(), clock.clone());
     a.submit_turn(TurnRequest::new("real")).await.unwrap();
-    tokio::time::advance(Duration::from_secs(245)).await;
-    b.started.notified().await;
+    // The actor can still be completing the turn when the caller gets its result.
+    // Poll the actor to the next idle select before moving its one-second timer.
+    a.snapshot().await.unwrap();
+    clock.advance_ms(245_000);
+    tokio::time::timeout(Duration::from_secs(3), b.started.notified()).await.unwrap();
     let mut next = a
         .submit_turn_channel(TurnRequest::new("queued"))
         .await

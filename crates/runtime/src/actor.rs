@@ -1326,7 +1326,7 @@ where
         loop {
             match self.active_turn.take() {
                 None => match tokio::select! {biased; cmd=rx.recv()=>cmd,
-                    _=tokio::time::sleep(Duration::from_secs(1)), if self.cache_request.is_some()=>{
+                    _=crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some()=>{
                         self.tick_cache_keepalive().await; continue;
                     }
                 } {
@@ -1374,9 +1374,10 @@ where
     fn publish_cache_status(&self,running:bool) {
         let Some((req,_))=&self.cache_request else{return;};
         let Some(p)=self.backend.cache_keepalive_policy(req) else{return;};
-        let reason=self.cache_keeper.reason(&p,running,self.backend.cache_keepalive_quota(req));
-        let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((crate::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64)).max(0));
-        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-(t.elapsed().as_millis() as i64)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
+        let reason=self.cache_keeper.reason_with(&p,running,self.backend.cache_keepalive_quota(req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t));
+        let elapsed = |t| crate::clock_util::elapsed(self.clock.as_ref(), t).as_millis() as i64;
+        let next=self.cache_keeper.started.map(|t|self.clock.now_ms()+((crate::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-elapsed(t)).max(0));
+        self.backend.cache_keepalive_status(&self.session_id,serde_json::json!({"expires_at_ms":self.cache_keeper.started.map(|t|self.clock.now_ms()+(p.ttl_secs as i64*1000)-elapsed(t)),"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":self.cache_keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"background_active":self.cache_keeper.background_active,"reason":reason,"next_at_ms":if reason.is_none(){next}else{None},"state":if reason.is_none(){"keeping_alive"}else{"stopped"}}));
     }
     async fn tick_cache_keepalive(&mut self) {
         self.cache_keeper.background(self.tools.has_background_work());
@@ -1384,13 +1385,13 @@ where
         let Some(p)=self.backend.cache_keepalive_policy(&req) else{return;};
         if self.cache_policy.as_ref().is_some_and(|old|old.ttl_secs!=p.ttl_secs || old.enabled!=p.enabled) {self.cache_keeper.pause("ttl_configuration_changed");}
         self.cache_policy=Some(p.clone());
-        if self.cache_keeper.due(&p,false,self.backend.cache_keepalive_quota(&req)) {
-            let start=tokio::time::Instant::now();
+        if self.cache_keeper.due_with(&p,false,self.backend.cache_keepalive_quota(&req),|t| crate::clock_util::elapsed(self.clock.as_ref(), t)) {
+            let start=crate::clock_util::now(self.clock.as_ref());
             // Actor owns this await: user commands queue; no real request can race the probe.
             let result=self.backend.cache_keepalive(req,CancellationToken::new()).await;
             let hit=result.as_ref().is_ok_and(|r|r.hit.unwrap_or(true));
             self.cache_keeper.probe_finished(start,hit);
-            if hit {self.last_cache_activity_ms=Some(self.clock.now_ms()-start.elapsed().as_millis() as i64);}
+            if hit {self.last_cache_activity_ms=Some(self.clock.now_ms()-crate::clock_util::elapsed(self.clock.as_ref(), start).as_millis() as i64);}
         }
         self.publish_cache_status(false);
     }
@@ -2177,7 +2178,7 @@ where
         if self.cache_request.as_ref().is_some_and(|(r,_)|r.provider_id!=req.provider_id || r.model_id!=req.model_id || r.thinking!=req.thinking) { self.cache_keeper.pause("model_or_effort_changed"); }
         self.cache_keeper.started=None;self.cache_keeper.count=0;self.cache_keeper.failures=0;
         self.cache_policy=policy;
-        self.cache_request=Some((req.clone(),tokio::time::Instant::now()));
+        self.cache_request=Some((req.clone(),crate::clock_util::now(self.clock.as_ref())));
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
