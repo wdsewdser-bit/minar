@@ -241,6 +241,12 @@ impl ToolGateway {
         &self.daemons
     }
 
+    /// 绑定作业与守护进程完成时的会话唤醒通知器 / Wire session wake notifier for jobs and daemons.
+    pub fn set_job_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        self.jobs.set_wake_notify(Arc::clone(&notify));
+        self.daemons.set_wake_notify(notify);
+    }
+
     /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
     /// h.bash: execute a shell command under workspace write lease and Windows Job Object isolation.
     pub fn bash(&mut self, cmd: &str, opts: BashOptions) -> Result<BashResult, ToolsError> {

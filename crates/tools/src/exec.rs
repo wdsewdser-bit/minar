@@ -462,7 +462,7 @@ pub fn execute_bash(
     let cancel = opts.cancel.unwrap_or_default();
     let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
 
-    let job_id = jobs.register_job(JobKind::Exec, cmd_str, cancel.clone());
+    let job_id = jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone());
     let job_id_for_pid = job_id.clone();
     let on_pid = move |pid: u32| {
         jobs.set_pid(&job_id_for_pid, pid);

@@ -7,7 +7,7 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
-use harness_types::events::PersistentEvent;
+use harness_types::events::{JobNotificationPayload, PersistentEvent};
 use harness_types::{
     BlobRef, CallId, CommandId, DeviceId, DeviceScope, EventId, JobId, SessionId, StreamId,
 };
@@ -210,6 +210,7 @@ struct JobSessionContext {
 struct JobEntry {
     record: JobRecord,
     cancel: CancelToken,
+    background: bool,
 }
 
 /// 线程安全的后台作业注册表，支持取消、列表查询与 job.changed 持久化事件。
@@ -219,6 +220,7 @@ pub struct JobRegistry {
     store: Option<Store>,
     session_ctx: Arc<Mutex<Option<JobSessionContext>>>,
     jobs: Arc<Mutex<HashMap<String, JobEntry>>>,
+    wake_notify: Arc<Mutex<Option<Arc<tokio::sync::Notify>>>>,
 }
 
 impl Default for JobRegistry {
@@ -234,7 +236,14 @@ impl JobRegistry {
             store,
             session_ctx: Arc::new(Mutex::new(None)),
             jobs: Arc::new(Mutex::new(HashMap::new())),
+            wake_notify: Arc::new(Mutex::new(None)),
         }
+    }
+
+    /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when background jobs finish.
+    pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        let mut guard = self.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(notify);
     }
 
     /// 绑定会话上下文以启用 job.changed 事件落盘 / Attach session context for persistent job.changed events.
@@ -246,8 +255,25 @@ impl JobRegistry {
         });
     }
 
-    /// 注册一个新作业并分配唯一 JobId / Register a new running job and allocate a unique JobId.
+    /// 注册一个后台作业并分配唯一 JobId（完成时写入 job_notification 并唤醒会话）。
+    /// Register a background job and allocate a unique JobId (notifies session on completion).
     pub fn register_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
+        self.register_job_with_mode(kind, command, cancel, true)
+    }
+
+    /// 注册一个同步前台作业（仅记录与发射 job.changed，不额外排队完成通知回合）。
+    /// Register a synchronous foreground job (emits job.changed without queueing a follow-up notification turn).
+    pub fn register_foreground_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
+        self.register_job_with_mode(kind, command, cancel, false)
+    }
+
+    fn register_job_with_mode(
+        &self,
+        kind: JobKind,
+        command: impl Into<String>,
+        cancel: CancelToken,
+        background: bool,
+    ) -> JobId {
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}",kind.as_str()),seq));
         let now_ms = now_unix_ms();
@@ -268,6 +294,7 @@ impl JobRegistry {
                 JobEntry {
                     record: record.clone(),
                     cancel,
+                    background,
                 },
             );
         }
@@ -284,7 +311,8 @@ impl JobRegistry {
         }
     }
 
-    /// 标记作业进入终态并发送 job.changed 事件 / Transition job to a terminal state and emit job.changed.
+    /// 标记作业进入终态、发送 job.changed 事件并在后台作业时落盘通知与唤醒会话。
+    /// Transition job to a terminal state, emit job.changed, and enqueue+wake on background completion.
     pub fn finish_job(
         &self,
         job_id: &JobId,
@@ -293,17 +321,28 @@ impl JobRegistry {
         output_refs: Vec<BlobRef>,
         error: Option<Value>,
     ) {
-        let snapshot = {
+        let now_ms = now_unix_ms();
+        let (snapshot, background) = {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
             let Some(entry) = map.get_mut(job_id.as_str()) else {
                 return;
             };
+            if entry.record.state.is_terminal() {
+                return;
+            }
             entry.record.state = state;
             entry.record.exit_code = exit_code;
-            entry.record.updated_at_ms = now_unix_ms();
-            entry.record.clone()
+            entry.record.updated_at_ms = now_ms;
+            (entry.record.clone(), entry.background)
         };
+        let notify = background && snapshot.state.is_terminal()
+            && self.enqueue_completion_notification(&snapshot, &output_refs, error.as_ref());
         self.emit_job_changed(&snapshot, output_refs, error);
+        if notify {
+            if let Some(wake) = &*self.wake_notify.lock().unwrap_or_else(|e| e.into_inner()) {
+                wake.notify_one();
+            }
+        }
     }
 
     /// 查询单个作业记录 / Get a tracked job record by JobId.
@@ -437,6 +476,72 @@ impl JobRegistry {
                 payload_json,
             },
         );
+    }
+
+    fn enqueue_completion_notification(
+        &self,
+        record: &JobRecord,
+        output_refs: &[BlobRef],
+        error: Option<&Value>,
+    ) -> bool {
+        let Some(store) = &self.store else { return false; };
+        let ctx = self
+            .session_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        let notif_id = format!("notif-job-{}", record.job_id.as_str());
+        let kind = format!("job.{}", record.kind.as_str());
+        let err_str = error.map(|v| {
+            v.as_str()
+                .map(str::to_owned)
+                .unwrap_or_else(|| v.to_string())
+        });
+        let summary = format!(
+            "后台作业 {} ({}) 已结束，状态：{}{}。",
+            record.job_id.as_str(),
+            record.kind.as_str(),
+            record.state.as_str(),
+            record
+                .exit_code
+                .map(|c| format!("，退出码 {c}"))
+                .unwrap_or_default()
+        );
+        let payload = JobNotificationPayload {
+            version: 1,
+            job_id: record.job_id.as_str().to_owned(),
+            job_kind: record.kind.as_str().to_owned(),
+            status: record.state.as_str().to_owned(),
+            command: Some(record.command.clone()),
+            exit_code: record.exit_code,
+            summary: Some(summary),
+            error: err_str,
+            daemon_id: None,
+            port: None,
+            output_refs: if output_refs.is_empty() {
+                None
+            } else {
+                Some(output_refs.to_vec())
+            },
+        };
+        let payload_json =
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        match store.enqueue_job_notification(
+            &notif_id,
+            ctx.session_id.as_str(),
+            &kind,
+            &payload_json,
+            record.updated_at_ms,
+        ) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                eprintln!("could not persist completion {notif_id}: {error}");
+                false
+            }
+        }
     }
 }
 

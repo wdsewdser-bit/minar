@@ -14,7 +14,7 @@ use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
-use harness_types::events::{DaemonState, PersistentEvent};
+use harness_types::events::{DaemonState, JobNotificationPayload, PersistentEvent};
 use harness_types::{
     CommandId, DaemonId, DeviceId, DeviceScope, EventId, SessionId, StreamId, WorkspaceId,
 };
@@ -389,6 +389,7 @@ struct DaemonRuntime {
 
 struct ManagedDaemon {
     generation: u64,
+    notification_id: String,
     status: DaemonStatus,
     ring: LogRingBuffer,
     runtime: Option<DaemonRuntime>,
@@ -540,6 +541,7 @@ struct DaemonManagerShared {
     store: Option<Store>,
     session_ctx: Mutex<Option<DaemonSessionContext>>,
     registry: Mutex<DaemonRegistryInner>,
+    wake_notify: Mutex<Option<Arc<tokio::sync::Notify>>>,
 }
 
 impl DaemonManagerShared {
@@ -626,6 +628,79 @@ impl DaemonManagerShared {
             },
         );
     }
+
+    fn enqueue_completion_notification(&self, status: &DaemonStatus, notif_id: &str) -> bool {
+        let now_ms = status.stopped_at_ms.unwrap_or_else(now_unix_ms);
+        let Some(store) = &self.store else { return false; };
+        let ctx = self
+            .session_ctx
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
+        let Some(ctx) = ctx else {
+            return false;
+        };
+        let status_str = match status.state {
+            DaemonState::Stopped => "succeeded",
+            DaemonState::Failed => "failed",
+            DaemonState::Running => "running",
+        };
+        let summary = format!(
+            "后台守护命令 {} 已结束，状态：{}{}。",
+            status.daemon_id.as_str(),
+            status_str,
+            status
+                .exit_code
+                .map(|c| format!("，退出码 {c}"))
+                .unwrap_or_default()
+        );
+        let payload = JobNotificationPayload {
+            version: 1,
+            job_id: status.daemon_id.as_str().to_owned(),
+            job_kind: "daemon".to_owned(),
+            status: status_str.to_owned(),
+            command: Some(status.cmd.clone()),
+            exit_code: status.exit_code,
+            summary: Some(summary),
+            error: if status.state == DaemonState::Failed {
+                Some(format!(
+                    "daemon '{}' exited with code {:?}",
+                    status.daemon_id.as_str(),
+                    status.exit_code
+                ))
+            } else {
+                None
+            },
+            daemon_id: Some(status.daemon_id.as_str().to_owned()),
+            port: status.port,
+            output_refs: None,
+        };
+        let payload_json =
+            serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+        match store.enqueue_job_notification(
+            notif_id,
+            ctx.session_id.as_str(),
+            "daemon",
+            &payload_json,
+            now_ms,
+        ) {
+            Ok(inserted) => inserted,
+            Err(error) => {
+                eprintln!("could not persist completion {notif_id}: {error}");
+                false
+            }
+        }
+    }
+
+    fn complete_daemon(&self, status: &DaemonStatus, notification_id: &str) {
+        let notify = self.enqueue_completion_notification(status, notification_id);
+        self.emit_daemon_changed(status);
+        if notify {
+            if let Some(wake) = &*self.wake_notify.lock().unwrap_or_else(|e| e.into_inner()) {
+                wake.notify_one();
+            }
+        }
+    }
 }
 
 /// 后台开发服务管理器：支持原子占位启动、主动退出监视、环形缓冲拉取日志、锁外有界整树停止与 Drop 清理。
@@ -648,8 +723,15 @@ impl DaemonManager {
                 registry: Mutex::new(DaemonRegistryInner {
                     slots: HashMap::new(),
                 }),
+                wake_notify: Mutex::new(None),
             }),
         }
+    }
+
+    /// 注入会话空闲唤醒通知器 / Attach a session wake notifier signaled when a daemon exits.
+    pub fn set_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        let mut guard = self.shared.wake_notify.lock().unwrap_or_else(|e| e.into_inner());
+        *guard = Some(notify);
     }
 
     /// 配置默认日志环形缓冲行数上限 / Override default max ring-buffer lines for new daemons.
@@ -946,6 +1028,7 @@ impl DaemonManager {
                 id.to_owned(),
                 DaemonSlot::Managed(ManagedDaemon {
                     generation,
+                    notification_id: crate::journal::persistent_id("notif-daemon", generation),
                     status: status.clone(),
                     ring,
                     runtime: Some(runtime),
@@ -1076,15 +1159,18 @@ impl DaemonManager {
                             );
                         }
                     }
-                    entry.status.clone()
+                    (entry.status.clone(), Some(entry.notification_id.clone()))
                 }
-                Some(DaemonSlot::Managed(entry)) => entry.status.clone(),
+                Some(DaemonSlot::Managed(entry)) => (entry.status.clone(), None),
                 _ => return Err(ToolsError::DaemonNotFound { id: id.to_owned() }),
             }
         };
 
-        self.shared.emit_daemon_changed(&final_status);
-        Ok(final_status)
+        let (status, notification_id) = final_status;
+        if let Some(id) = notification_id {
+            self.shared.complete_daemon(&status, &id);
+        }
+        Ok(status)
     }
 
     /// 查询单个守护进程状态 / Query status of a daemon.
@@ -1231,14 +1317,14 @@ fn on_daemon_process_exited(
                             .to_owned(),
                     );
                 }
-                Some(entry.status.clone())
+                Some((entry.status.clone(), entry.notification_id.clone()))
             }
             _ => None,
         }
     };
 
-    if let Some(st) = final_status {
-        shared.emit_daemon_changed(&st);
+    if let Some((status, notification_id)) = final_status {
+        shared.complete_daemon(&status, &notification_id);
     }
 }
 
