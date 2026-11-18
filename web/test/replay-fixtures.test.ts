@@ -42,6 +42,13 @@ test("MCP card renders the text of tool.state display and legacy output", () => 
   }
 });
 
+test("legacy and current MCP tool events render the same canonical card label", () => {
+  for (const name of ["mcp__anode__seat_status", "mcp__anode_seat_status", "mcp_harness_mcp__anode__seat_status", "mcp__harness__mcp__anode__seat_status"]) {
+    const html = renderToString(() => ToolCard({ now: 0, tool: { name, call_id: "legacy", state: "completed" } }));
+    assert.match(html, /class="k">mcp__anode__seat_status<\/span>/, name);
+  }
+});
+
 const fixtureDir = new URL("./fixtures/replay/", import.meta.url);
 const sessions = new Map(readdirSync(fixtureDir).filter((name) => name.endsWith(".json")).map((file) => {
   const fixture = JSON.parse(readFileSync(new URL(file, fixtureDir), "utf8")) as ReplayFixture;

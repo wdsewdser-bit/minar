@@ -118,13 +118,20 @@ rl.on("line", (line) => {
 
   if (req.method === "tools/list") {
     const st = readState();
-    send({
-      jsonrpc: "2.0",
-      id: req.id,
-      result: {
-        tools: buildTools(st),
-      },
-    });
+    const reply = () => send({ jsonrpc: "2.0", id: req.id, result: { tools: buildTools(st) } });
+    const gate = process.env.FAKE_MCP_LIST_GATE;
+    if (!gate) {
+      reply();
+    } else {
+      fs.writeFileSync(gate + ".waiting", "");
+      const poll = setInterval(() => {
+        if (fs.existsSync(gate)) {
+          clearInterval(poll);
+          reply();
+        }
+      }, 10);
+      rl.once("close", () => clearInterval(poll));
+    }
     return;
   }
 

@@ -1,7 +1,7 @@
 //! MCP 服务器配置持久化、运行时连接状态与重连管理。
 
 use harness_tools::mcp::{validate_mcp_config, McpConfig};
-use serde_json::{json, Value};
+use serde_json::Value;
 
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
 
@@ -26,10 +26,7 @@ pub(crate) fn load_mcp_config_from_store(store: &harness_store::Store) -> McpCon
 
 impl ProviderRegistry {
     pub fn mcp_get(&self) -> Value {
-        json!({
-            "config": self.mcp_host.config(),
-            "runtime": self.mcp_host.status_json(),
-        })
+        self.mcp_host.settings_json()
     }
 
     pub async fn mcp_set(&self, device: &Device, params: Value) -> Result<Value> {
@@ -40,6 +37,7 @@ impl ProviderRegistry {
             return Err(Error::invalid());
         }
         let serialized = serde_json::to_string(&cfg).map_err(|_| Error::internal())?;
+        let _write = self.mcp_settings_write.lock().expect("MCP settings write");
         let store = self.store().ok_or_else(Error::internal)?;
         store.write_with(move |tx, _| {
             tx.execute(
@@ -48,10 +46,7 @@ impl ProviderRegistry {
             )?;
             Ok(())
         })?;
-        let host = std::sync::Arc::clone(&self.mcp_host);
-        tokio::task::spawn_blocking(move || host.apply_config_sync(cfg))
-            .await
-            .map_err(|_| Error::internal())?;
+        self.mcp_host.apply_config_background(cfg);
         Ok(self.mcp_get())
     }
 
@@ -69,10 +64,7 @@ impl ProviderRegistry {
             }
             Some(_) => return Err(Error::invalid()),
         };
-        let host = std::sync::Arc::clone(&self.mcp_host);
-        tokio::task::spawn_blocking(move || host.reconnect_server_sync(server.as_deref()))
-            .await
-            .map_err(|_| Error::internal())?
+        self.mcp_host.reconnect_server_background(server.as_deref())
             .map_err(|_| Error::invalid())?;
         Ok(self.mcp_get())
     }

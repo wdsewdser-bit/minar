@@ -87,6 +87,7 @@ impl Default for ClaudeBridgeConfig {
 #[derive(Clone, Default)]
 pub struct ClaudeMcpSessionEnv {
     pub catalog_id: Option<String>,
+    pub catalog_tools: Vec<String>,
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
@@ -337,10 +338,9 @@ pub fn thinking_level_to_bridge_params(
 
 /// 剥离 `mcp__harness__` 前缀还原经典工具名 / Restore canonical tool name from MCP prefix.
 pub fn restore_mcp_tool_name(raw_name: &str) -> String {
-    raw_name
-        .strip_prefix("mcp__harness__")
-        .unwrap_or(raw_name)
-        .to_owned()
+    harness_tools::mcp::restore_legacy_anode_tool_name(
+        raw_name.strip_prefix("mcp__harness__").unwrap_or(raw_name),
+    )
 }
 
 fn is_rate_limit_text(text: &str) -> bool {
@@ -1606,8 +1606,20 @@ fn build_mcp_bundle(
             }
         }
     });
-    if let Some(id) = &mcp.catalog_id {
-        mcp_servers["harness"]["env"]["HARNESS_MCP_CATALOG"] = json!(id);
+    // Claude adds mcp__<server>__ itself. Give it an unqualified tools/list for each
+    // logical server, using the same pinned catalog and permission-gated loopback.
+    if let Some(id) = mcp.catalog_id.as_ref().filter(|_| !mcp.readonly) {
+        let base = mcp_servers["harness"].clone();
+        for name in &mcp.catalog_tools {
+            let Some((server, _)) = harness_tools::mcp::parse_mcp_tool_name(name) else { continue };
+            if server == "harness" || mcp_servers.get(server).is_some() {
+                continue;
+            }
+            let mut scoped = base.clone();
+            scoped["env"]["HARNESS_MCP_CATALOG"] = json!(id);
+            scoped["env"]["HARNESS_MCP_SERVER"] = json!(server);
+            mcp_servers[server] = scoped;
+        }
     }
     let cfg_path = std::env::temp_dir().join(format!(
         "harness-claude-mcp-{}-{}.json",

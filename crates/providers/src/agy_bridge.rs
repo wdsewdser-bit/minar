@@ -682,14 +682,13 @@ pub fn restore_mcp_tool_call(raw_name: &str, params: &Value) -> (String, Value) 
             .cloned()
             .unwrap_or_else(|| json!({}));
         if server == HARNESS_MCP_SERVER_NAME || server.is_empty() {
-            (tool.to_owned(), args)
+            (harness_tools::mcp::restore_legacy_anode_tool_name(tool), args)
         } else {
             (format!("{server}/{tool}"), args)
         }
-    } else if let Some(rest) = raw_name.strip_prefix("mcp_harness_") {
-        (rest.to_owned(), params.clone())
     } else {
-        (raw_name.to_owned(), params.clone())
+        let name = raw_name.strip_prefix("mcp_harness_").unwrap_or(raw_name);
+        (harness_tools::mcp::restore_legacy_anode_tool_name(name), params.clone())
     }
 }
 

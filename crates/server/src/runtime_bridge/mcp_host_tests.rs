@@ -11,6 +11,78 @@ fn fake_server_script() -> PathBuf {
         .join("../tools/tests/fixtures/fake_mcp_server.mjs")
 }
 
+async fn wait_mcp_connected(registry: &ProviderRegistry, name: &str) -> Value {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = registry.mcp_get();
+            if let Some(server) = state["runtime"]["servers"].as_array().unwrap().iter().find(|s| s["name"] == name) {
+                if server["state"] == "connected" { return state; }
+                assert_ne!(server["state"], "error", "{server}");
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("fake MCP server never connected")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
+    let f = Fixture::new();
+    let allowlist = crate::auth::Allowlist::new(vec!["127.0.0.1:1".into()], vec!["http://127.0.0.1:1".into()]).unwrap();
+    let server = crate::Server::new(f.service.store.clone(), allowlist).unwrap().with_runtime(Arc::clone(&f.service));
+    let gate = f._dir.path().join("release-list");
+    let waiting = gate.with_extension("waiting");
+    let cfg = json!({"config":{"servers":{"slow":{
+        "enabled":true, "command":"node", "args":[fake_server_script(), "slow"],
+        "env":{"FAKE_MCP_LIST_GATE":gate}, "timeout_secs":60,
+    }}}});
+    let wait_for_gate = || async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !waiting.exists() { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.expect("fake server did not reach tools/list");
+    };
+    let check_get = |server: crate::Server, admin: crate::auth::Device| async move {
+        let value = tokio::time::timeout(Duration::from_secs(2), crate::rpc::dispatch(&server, &admin, "mcp.get", json!({})))
+            .await.expect("mcp.get must return before tools/list is released").unwrap();
+        assert_eq!(value["config"]["servers"]["slow"]["enabled"], true);
+        assert_eq!(value["runtime"]["servers"][0]["state"], "connecting");
+        assert_eq!(value["runtime"]["tools"], json!([]));
+    };
+    for (method, params) in [("mcp.set", cfg), ("mcp.reconnect", json!({"server":"slow"}))] {
+        // The WS dispatcher awaits each RPC before reading the next one, so the mutation
+        // itself must return before the gate opens, not just concurrent direct reads.
+        let result = tokio::time::timeout(Duration::from_secs(2), crate::rpc::dispatch(&server, &f.admin, method, params)).await;
+        if result.is_err() {
+            std::fs::write(&gate, "").unwrap(); // Allow regressions to terminate without a 60s wait.
+        }
+        let response = result.expect("MCP mutation must return before tools/list is released").unwrap();
+        assert_eq!(response["runtime"]["servers"][0]["state"], "connecting");
+        wait_for_gate().await;
+        check_get(server.clone(), f.admin.clone()).await;
+        std::fs::write(&gate, "").unwrap();
+        wait_mcp_connected(&f.service.registry, "slow").await;
+        std::fs::remove_file(&gate).unwrap();
+        std::fs::remove_file(&waiting).unwrap();
+    }
+    f.shutdown().await;
+
+    // Startup must also publish the persisted config before waiting on the child.
+    let store = f.service.store.clone();
+    let dispatcher = f.service.dispatcher.clone();
+    let defaults = f.service.default_bindings.lock().unwrap().clone();
+    let start = tokio::task::spawn_blocking(move || {
+        let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+        Arc::new(RuntimeService::new(store, dispatcher, registry, defaults).unwrap())
+    });
+    let result = tokio::time::timeout(Duration::from_secs(2), start).await;
+    if result.is_err() { std::fs::write(&gate, "").unwrap(); }
+    let restarted = result.expect("startup must return before tools/list is released").unwrap();
+    wait_for_gate().await;
+    check_get(server.with_runtime(Arc::clone(&restarted)), f.admin.clone()).await;
+    std::fs::write(&gate, "").unwrap();
+    wait_mcp_connected(&restarted.registry, "slow").await;
+    restarted.shutdown().await;
+}
+
 // Exercise production stdio framing, the authenticated loopback, the real SessionToolRunner
 // (and its permission gate), and the configured fake server running under McpHost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -21,13 +93,15 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
         lines: std::io::BufReader<std::process::ChildStdout>,
     }
     impl StdioMcp {
-        fn start(endpoint: &str, token: &str, catalog: Option<&str>) -> Self {
+        fn start(endpoint: &str, token: &str, catalog: Option<&str>, scope: Option<&str>) -> Self {
             use std::process::Stdio;
             let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/mcp/harness-tools.mjs");
             let mut cmd = harness_process::command("node");
             cmd.arg(script).stdin(Stdio::piped()).stdout(Stdio::piped())
                 .env("HARNESS_MCP_ENDPOINT", endpoint).env("HARNESS_MCP_TOKEN", token)
-                .env_remove("HARNESS_MCP_CATALOG").env_remove("HARNESS_READONLY");
+                .env_remove("HARNESS_MCP_CATALOG").env_remove("HARNESS_READONLY")
+                .env_remove("HARNESS_MCP_SERVER");
+            if let Some(scope) = scope { cmd.env("HARNESS_MCP_SERVER", scope); }
             if let Some(id) = catalog { cmd.env("HARNESS_MCP_CATALOG", id); }
             let mut child = cmd.spawn().unwrap();
             let input = child.stdin.take().unwrap();
@@ -63,12 +137,13 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     }}}});
     let pin = || loopback.pin_tools(&sid, &json!({"tools":registry.mcp_host.tools_schema_values()})).unwrap().0;
     assert!(pin().is_none());
-    let mut no_catalog = StdioMcp::start(&endpoint, &token, None);
+    let mut no_catalog = StdioMcp::start(&endpoint, &token, None, None);
     let builtin_list = no_catalog.request("tools/list", json!({}));
     registry.mcp_set(&f.admin, config).await.unwrap();
+    wait_mcp_connected(registry, "fake").await;
     let catalog = pin().unwrap();
     assert_eq!(pin().as_deref(), Some(catalog.as_str()));
-    let mut mcp = StdioMcp::start(&endpoint, &token, Some(&catalog));
+    let mut mcp = StdioMcp::start(&endpoint, &token, Some(&catalog), None);
     assert_eq!(mcp.request("initialize", json!({}))["result"]["serverInfo"]["name"], "harness-tools");
     let listed = mcp.request("tools/list", json!({}));
     let builtin = builtin_list["result"]["tools"].as_array().unwrap();
@@ -82,9 +157,39 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     assert_eq!(external.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
         ["mcp__fake__echo", "mcp__fake__ping"]);
 
-    let canonical = harness_providers::claude_bridge::restore_mcp_tool_name("mcp__harness__mcp__fake__echo");
-    let call = tokio::task::spawn_blocking(move || mcp.request("tools/call", json!({
-        "name":canonical, "arguments":{"text":"through-harness"}
+    let mut claude = StdioMcp::start(&endpoint, &token, Some(&catalog), Some("fake"));
+    let native_names = claude.request("tools/list", json!({}));
+    let claude_tools = native_names["result"]["tools"].as_array().unwrap();
+    let local_names: Vec<_> = claude_tools.iter().map(|t| t["name"].as_str().unwrap()).collect();
+    assert_eq!(local_names, ["echo", "ping"], "Claude must add the namespace exactly once");
+    let name = format!("mcp__fake__{}", local_names[0]);
+    let canonical = harness_providers::claude_bridge::restore_mcp_tool_name(&name);
+    assert_eq!(canonical, "mcp__fake__echo");
+    assert_eq!(harness_providers::claude_bridge::restore_mcp_tool_name("mcp__harness__mcp__fake__echo"), canonical);
+    for (agy_name, params) in [
+        ("mcp_harness_mcp__fake__echo", json!({"text":"hi"})),
+        ("call_mcp_tool", json!({"ServerName":"harness", "ToolName":canonical, "Arguments":{"text":"hi"}})),
+    ] {
+        let (name, args) = harness_providers::agy_bridge::restore_mcp_tool_call(agy_name, &params);
+        assert_eq!(name, canonical);
+        assert_eq!(args, json!({"text":"hi"}));
+    }
+
+    let sse = format!("data: {}\n\ndata: {}\n\n",
+        json!({"type":"response.output_item.done", "item":{
+            "type":"function_call", "id":"item", "call_id":"gpt", "name":canonical,
+            "arguments": "{\"text\":\"hi\"}"
+        }}), json!({"type":"response.completed", "response":{}}));
+    let mut gpt = harness_providers::sse_bytes_to_model_stream(
+        Box::pin(futures_util::stream::iter([Ok(sse.into())])),
+        harness_providers::ResponsesStreamDecoder::new(harness_types::QuotaBucketId::new("gpt")),
+        CancellationToken::new(),
+    );
+    assert!(matches!(gpt.next().await, Some(Ok(ModelEvent::ToolCall { name, input, .. })) if name == canonical && input == json!({"text":"hi"})));
+
+    let local_name = local_names[0].to_owned();
+    let call = tokio::task::spawn_blocking(move || claude.request("tools/call", json!({
+        "name":local_name, "arguments":{"text":"through-harness"}
     })));
     let permission = tokio::time::timeout(Duration::from_secs(5), async {
         loop {
@@ -104,22 +209,24 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
 
     std::fs::write(&state, r#"{"reverseOrder":true}"#).unwrap();
     registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
+    wait_mcp_connected(registry, "fake").await;
     assert_eq!(pin().as_deref(), Some(catalog.as_str()), "unchanged schema must preserve the prefix");
     std::fs::write(&state, r#"{"extraTool":true}"#).unwrap();
     registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
+    wait_mcp_connected(registry, "fake").await;
     let updated = pin().unwrap();
     assert_ne!(updated, catalog);
-    let next = StdioMcp::start(&endpoint, &token, Some(&updated)).request("tools/list", json!({}));
+    let next = StdioMcp::start(&endpoint, &token, Some(&updated), None).request("tools/list", json!({}));
     assert!(next["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mcp__fake__extra_op"));
     // A fork that reuses the last options still sees the exact old catalog, not the current host table.
-    let old = StdioMcp::start(&endpoint, &token, Some(&catalog)).request("tools/list", json!({}));
+    let old = StdioMcp::start(&endpoint, &token, Some(&catalog), None).request("tools/list", json!({}));
     assert_eq!(old, listed);
 
     registry.mcp_set(&f.admin, json!({"config":{"servers":{}}})).await.unwrap();
     assert!(pin().is_none());
-    let disabled = StdioMcp::start(&endpoint, &token, None).request("tools/list", json!({}));
+    let disabled = StdioMcp::start(&endpoint, &token, None, None).request("tools/list", json!({}));
     assert_eq!(disabled, builtin_list);
-    let stale_call = StdioMcp::start(&endpoint, &token, Some(&catalog))
+    let stale_call = StdioMcp::start(&endpoint, &token, Some(&catalog), None)
         .request("tools/call", json!({"name":"mcp__fake__ping"}));
     assert_eq!(stale_call["result"]["isError"], true);
     assert!(stale_call["result"]["content"][0]["text"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
@@ -181,7 +288,8 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         }
     });
 
-    let updated = f.service.registry.mcp_set(&f.admin, cfg).await.unwrap();
+    f.service.registry.mcp_set(&f.admin, cfg).await.unwrap();
+    let updated = wait_mcp_connected(&f.service.registry, "fake").await;
     let srv_status = updated["runtime"]["servers"]
         .as_array()
         .unwrap()
@@ -356,12 +464,13 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
 
     // 5. Reconnect with reversed server order & verify wire tools_schema byte-for-byte stability!
     std::fs::write(&state_file, r#"{"reverseOrder":true,"extraTool":false}"#).unwrap();
-    let rec = f
+    f
         .service
         .registry
         .mcp_reconnect(&f.admin, json!({"server": "fake"}))
         .await
         .unwrap();
+    let rec = wait_mcp_connected(&f.service.registry, "fake").await;
     let pid2 = rec["runtime"]["servers"]
         .as_array()
         .unwrap()
@@ -424,6 +533,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         .mcp_reconnect(&f.admin, json!({"server": "fake"}))
         .await
         .unwrap();
+    wait_mcp_connected(&f.service.registry, "fake").await;
     f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
         text: "changed".into(),
     }]);
@@ -476,7 +586,7 @@ async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability(
         )
         .unwrap(),
     );
-    let restarted_get = svc2.registry.mcp_get();
+    let restarted_get = wait_mcp_connected(&svc2.registry, "fake").await;
     let restarted_fake = restarted_get["runtime"]["servers"]
         .as_array()
         .unwrap()
@@ -510,7 +620,7 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
         .unwrap();
     assert_eq!(init_get["config"]["servers"]["anode"]["enabled"], false);
 
-    let set_res = crate::rpc::dispatch(
+    crate::rpc::dispatch(
         &server,
         &f.admin,
         "mcp.set",
@@ -532,11 +642,13 @@ async fn classic_tools_mode_and_rpc_routes_expose_mcp_tools() {
     )
     .await
     .unwrap();
+    let set_res = wait_mcp_connected(&f.service.registry, "fake").await;
     assert_eq!(set_res["runtime"]["tools"].as_array().unwrap().len(), 2);
 
-    let rec_res = crate::rpc::dispatch(&server, &f.admin, "mcp.reconnect", json!({"server": "fake"}))
+    crate::rpc::dispatch(&server, &f.admin, "mcp.reconnect", json!({"server": "fake"}))
         .await
         .unwrap();
+    let rec_res = wait_mcp_connected(&f.service.registry, "fake").await;
     assert_eq!(rec_res["runtime"]["servers"][0]["state"], "connected");
 
     // ClassicTools session must keep mcp__fake__echo and mcp__fake__ping through provider_backend filter.

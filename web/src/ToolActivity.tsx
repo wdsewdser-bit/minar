@@ -1,5 +1,5 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
-import {formatToolDisplay,formatToolOutput} from "./toolOutputCore";
+import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
@@ -176,7 +176,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const usageText=()=>isSubagent()?usageLabel(tool().usage):null;
   const foldId=()=>`tool:${String(tool().call_id??"")}`;
   const elapsed=()=>isPrefetch()&&isRunning()?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
-  const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":String(tool().name??"工具");
+  const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
   const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),firstLine(tool().rationale)].filter(Boolean).join(" · ");
   const showTime=()=>isPrefetch()?(isRunning()||typeof tool().duration_ms==="number"):typeof tool().duration_ms==="number";
   const pass=()=>isPrefetch()&&final()?.action==="pass";

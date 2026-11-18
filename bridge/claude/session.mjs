@@ -803,6 +803,10 @@ export class ClaudeBridgeSession {
       resume_session_at: resumeSessionAt,
     });
 
+    const mcpServers = params.mcp_servers ?? this.mcpServers;
+    const scoped = Object.entries(mcpServers)
+      .filter(([name, config]) => config?.env?.HARNESS_MCP_SERVER === name)
+      .map(([name]) => `mcp__${name}__*`);
     const completionPromise = this.#runTurnLoop({
       turnId,
       transport,
@@ -814,9 +818,11 @@ export class ClaudeBridgeSession {
       effort: params.effort,
       maxThinkingTokens: params.max_thinking_tokens ?? params.maxThinkingTokens,
       systemPrompt: params.system_prompt ?? this.systemPrompt,
-      mcpServers: params.mcp_servers ?? this.mcpServers,
+      mcpServers,
       mcpConfigPath: params.mcp_config_path ?? this.mcpConfigPath,
-      allowedTools: params.allowed_tools ?? this.allowedTools,
+      allowedTools: params.allowed_tools ?? this.allowedTools ?? (scoped.length
+        ? [...LEAN_SDK_BASELINE.allowedTools, ...scoped]
+        : undefined),
       streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
       env: params.env,
     });
