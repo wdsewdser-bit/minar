@@ -87,71 +87,110 @@ fn response(id: Value, result: Result<Value>) -> Value {
         }
     }
 }
-async fn send(
-    socket: &mut WebSocket,
-    value: Value,
-    revoked: &mut tokio::sync::watch::Receiver<bool>,
-    expires: Option<i64>,
-) -> bool {
-    let text = value.to_string();
-    if text.len() > MAX_WS_FRAME_BYTES {
-        return false;
-    }
-    send_frame(socket, Message::Text(text.into()), Some(revoked), expires).await
+// A short frame deadline mistakes sustained backpressure for a dead connection.
+// Bound each send (axum does not expose partial write progress), while keeping a
+// terminal Close best-effort and letting revocation interrupt an ordinary send.
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+
+#[derive(Debug)]
+enum CloseReason {
+    SendTimeout,
+    SendError,
+    InitTimeout,
+    SubscriptionPollError,
+    Unauthenticated,
+    Protocol,
 }
-// 所有发送共用超时；普通帧与吊销竞争，终止 Close 最多等待一秒 / All sends share deadlines; ordinary frames race revocation, terminal Close gets at most one second.
-async fn send_frame(
-    socket: &mut WebSocket,
-    message: Message,
-    revoked: Option<&mut tokio::sync::watch::Receiver<bool>>,
-    expires: Option<i64>,
-) -> bool {
-    let timeout = if matches!(message, Message::Close(_)) {
-        Duration::from_secs(1)
-    } else {
-        Duration::from_secs(2)
-    };
-    let Some(revoked) = revoked else {
-        return matches!(
-            tokio::time::timeout(timeout, socket.send(message)).await,
-            Ok(Ok(()))
+impl CloseReason {
+    fn wire_code(&self) -> u16 {
+        match self {
+            Self::Unauthenticated => CLOSE_UNAUTHENTICATED,
+            Self::InitTimeout | Self::Protocol => CLOSE_PROTOCOL,
+            _ => CLOSE_RESET,
+        }
+    }
+    fn label(&self) -> &'static str {
+        match self {
+            Self::SendTimeout => "send timeout",
+            Self::SendError => "send error",
+            Self::InitTimeout => "init timeout",
+            Self::SubscriptionPollError => "subscription poll error",
+            Self::Unauthenticated => "unauthenticated",
+            Self::Protocol => "protocol",
+        }
+    }
+}
+
+struct Connection<'a> {
+    socket: WebSocket,
+    device: &'a Device,
+    revoked: tokio::sync::watch::Receiver<bool>,
+    // Successfully flushed payload bytes; excludes framing and partial failed sends.
+    sent_bytes: u64,
+}
+impl Connection<'_> {
+    fn is_revoked(&self) -> bool {
+        *self.revoked.borrow()
+            || self
+                .device
+                .expires_at_ms
+                .is_some_and(|e| auth::now_ms() >= e)
+    }
+
+    async fn send(&mut self, value: Value) -> std::result::Result<(), CloseReason> {
+        let text = value.to_string();
+        if text.len() > MAX_WS_FRAME_BYTES {
+            return Err(CloseReason::Protocol);
+        }
+        self.send_frame(Message::Text(text.into())).await
+    }
+
+    async fn send_frame(&mut self, message: Message) -> std::result::Result<(), CloseReason> {
+        if self.is_revoked() {
+            return Err(CloseReason::Unauthenticated);
+        }
+        let bytes = match &message {
+            Message::Text(text) => text.len(),
+            Message::Binary(data) | Message::Ping(data) | Message::Pong(data) => data.len(),
+            Message::Close(_) => 0,
+        } as u64;
+        let expires = self.device.expires_at_ms;
+        let delay = expires
+            .map(|e| Duration::from_millis(e.saturating_sub(auth::now_ms()).max(0) as u64))
+            .unwrap_or_default();
+        tokio::select! {biased;
+            _ = self.revoked.changed() => Err(CloseReason::Unauthenticated),
+            _ = tokio::time::sleep(delay), if expires.is_some() => Err(CloseReason::Unauthenticated),
+            result = tokio::time::timeout(SEND_TIMEOUT, self.socket.send(message)) => match result {
+                Ok(Ok(())) => { self.sent_bytes += bytes; Ok(()) }
+                Ok(Err(_)) => Err(CloseReason::SendError),
+                Err(_) => Err(CloseReason::SendTimeout),
+            }
+        }
+    }
+
+    async fn close(&mut self, reason: CloseReason) {
+        let reason = if self.is_revoked() {
+            CloseReason::Unauthenticated
+        } else {
+            reason
+        };
+        eprintln!(
+            "WebSocket close: reason={} device_id={:?} sent_bytes={}",
+            reason.label(),
+            self.device.id,
+            self.sent_bytes
         );
-    };
-    if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
-        return false;
+        let _ = tokio::time::timeout(
+            CLOSE_TIMEOUT,
+            self.socket.send(Message::Close(Some(CloseFrame {
+                code: reason.wire_code(),
+                reason: "connection closed".into(),
+            }))),
+        )
+        .await;
     }
-    let delay = expires
-        .map(|e| Duration::from_millis(e.saturating_sub(auth::now_ms()).max(0) as u64))
-        .unwrap_or(Duration::from_secs(24 * 3600 * 365));
-    tokio::select! {biased;
-        _=revoked.changed()=>false,
-        _=tokio::time::sleep(delay),if expires.is_some()=>false,
-        result=tokio::time::timeout(timeout,socket.send(message))=>matches!(result,Ok(Ok(())))
-    }
-}
-async fn close_failure(
-    socket: &mut WebSocket,
-    revoked: &tokio::sync::watch::Receiver<bool>,
-    expires: Option<i64>,
-) {
-    let code = if *revoked.borrow() || expires.is_some_and(|e| auth::now_ms() >= e) {
-        CLOSE_UNAUTHENTICATED
-    } else {
-        CLOSE_RESET
-    };
-    close(socket, code).await;
-}
-async fn close(socket: &mut WebSocket, code: u16) {
-    let _ = send_frame(
-        socket,
-        Message::Close(Some(CloseFrame {
-            code,
-            reason: "connection closed".into(),
-        })),
-        None,
-        None,
-    )
-    .await;
 }
 fn parse(text: &str) -> Result<(String, String, Value)> {
     let v: Value = serde_json::from_str(text).map_err(|_| Error::rpc(-32700, "PARSE_ERROR"))?;
@@ -173,11 +212,22 @@ fn parse(text: &str) -> Result<(String, String, Value)> {
     }
     Ok((id.to_owned(), method.to_owned(), params))
 }
-async fn run(mut socket: WebSocket, server: Server, device: Device) {
-    let mut revoked = server.auth.watch(&device);
-    if server.auth.current(&device, auth::now_ms()).is_err() || *revoked.borrow() {
-        close(&mut socket, CLOSE_UNAUTHENTICATED).await;
-        return;
+async fn run(socket: WebSocket, server: Server, device: Device) {
+    let mut conn = Connection {
+        socket,
+        device: &device,
+        revoked: server.auth.watch(&device),
+        sent_bytes: 0,
+    };
+    if let Err(reason) = serve(&mut conn, &server).await {
+        conn.close(reason).await;
+    }
+}
+
+async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Result<(), CloseReason> {
+    let device = conn.device;
+    if server.auth.current(device, auth::now_ms()).is_err() || conn.is_revoked() {
+        return Err(CloseReason::Unauthenticated);
     }
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut initialized = false;
@@ -186,18 +236,40 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         tokio::select! {biased;
-            _=revoked.changed()=>{close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;},
-            _=tokio::time::sleep_until(deadline),if !initialized=>{close(&mut socket,CLOSE_PROTOCOL).await;break;},
-            _=tick.tick()=>{
-                if server.auth.current(&device,auth::now_ms()).is_err() {close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;}
-                if let Some(sub)=subscription.as_mut() {
-                    match server.dispatcher.poll(sub) {Ok(messages)=>{for message in messages {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}},Err(_)=>{close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}}
+            _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
+            _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
+            _ = tick.tick() => {
+                if server.auth.current(device, auth::now_ms()).is_err() {
+                    return Err(CloseReason::Unauthenticated);
+                }
+                if let Some(sub) = subscription.as_mut() {
+                    let messages = server.dispatcher.poll(sub).map_err(|_| CloseReason::SubscriptionPollError)?;
+                    for message in messages {
+                        conn.send(message).await?;
+                    }
                 }
             },
-            message=socket.recv()=>{
-                let text=match message {Some(Ok(Message::Text(t)))=>t,Some(Ok(Message::Ping(t)))=>{if !send_frame(&mut socket,Message::Pong(t),Some(&mut revoked),device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}continue;},Some(Ok(Message::Pong(_)))=>continue,Some(Ok(Message::Close(_)))|None|Some(Err(_))=>break,_=>{close(&mut socket,CLOSE_PROTOCOL).await;break;}};
-                let (id,method,params)=match parse(&text) {Ok(r)=>r,Err(e)=>{if !send(&mut socket,response(Value::Null,Err(e)),&mut revoked,device.expires_at_ms).await{close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}continue;}};
-                if server.auth.current(&device,auth::now_ms()).is_err(){close(&mut socket,CLOSE_UNAUTHENTICATED).await;break;}
+            message = conn.socket.recv() => {
+                let text = match message {
+                    Some(Ok(Message::Text(t))) => t,
+                    Some(Ok(Message::Ping(t))) => {
+                        conn.send_frame(Message::Pong(t)).await?;
+                        continue;
+                    }
+                    Some(Ok(Message::Pong(_))) => continue,
+                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                    _ => return Err(CloseReason::Protocol),
+                };
+                let (id, method, params) = match parse(&text) {
+                    Ok(r) => r,
+                    Err(e) => {
+                        conn.send(response(Value::Null, Err(e))).await?;
+                        continue;
+                    }
+                };
+                if server.auth.current(device, auth::now_ms()).is_err() {
+                    return Err(CloseReason::Unauthenticated);
+                }
                 let result=if !initialized {
                     if method!="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}else if params.as_object().is_some_and(|p|p.keys().any(|k|!matches!(k.as_str(),"client"|"protocol"|"features"|"client_instance_id"))) {Err(Error::invalid())}else{
                         match serde_json::from_value::<InitializeParams>(params.clone()) {
@@ -208,28 +280,37 @@ async fn run(mut socket: WebSocket, server: Server, device: Device) {
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
                     }
-                }else if method=="initialize" {Err(Error::rpc(-32600,"INVALID_REQUEST"))}
-                else if method=="event.subscribe" {
-                    // 订阅会话（打开会话）时预热决策连接 / Subscribing to sessions opens them: warm the pool.
-                    if let Some(rt)=&server.runtime {
+                } else if method == "initialize" { Err(Error::rpc(-32600, "INVALID_REQUEST")) }
+                else if method == "event.subscribe" {
+                    // Subscribing to a timeline opens the session: warm the decision pool.
+                    if let Some(rt) = &server.runtime {
                         if params.get("session_ids").and_then(Value::as_array).is_some_and(|ids|ids.iter().filter_map(Value::as_str).any(|id|id!="global")) {
                             rt.registry.decision.warm();
                         }
                     }
-                    let replay=serde_json::from_value::<Subscribe>(params.clone()).map_err(Error::from).and_then(|r|server.dispatcher.begin(&device,r));
-                    match replay {Ok(replay)=>{
-                        if !send(&mut socket,response(json!(id),Ok(replay.acceptance)),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
-                        for message in replay.notifications {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}
-                        let mut sub=replay.subscription;
-                        while sub.replay_pending() {
-                            // 每批发完才读下一页，内存不随历史增长 / Fetch the next page only after sending this bounded batch.
-                            let messages=match server.dispatcher.poll(&mut sub) {Ok(m)=>m,Err(_)=>{close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}};
-                            for message in messages {if !send(&mut socket,message,&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;return;}}
+                    let replay = serde_json::from_value::<Subscribe>(params).map_err(Error::from)
+                        .and_then(|request| server.dispatcher.begin(device, request));
+                    match replay {
+                        Ok(replay) => {
+                            conn.send(response(json!(id), Ok(replay.acceptance))).await?;
+                            for message in replay.notifications {
+                                conn.send(message).await?;
+                            }
+                            let mut sub = replay.subscription;
+                            while sub.replay_pending() {
+                                // Fetch the next page only after sending this bounded batch.
+                                let messages = server.dispatcher.poll(&mut sub).map_err(|_| CloseReason::SubscriptionPollError)?;
+                                for message in messages {
+                                    conn.send(message).await?;
+                                }
+                            }
+                            subscription = Some(sub);
+                            continue;
                         }
-                        subscription=Some(sub);continue;
-                    },Err(e)=>Err(e)}
-                }else{dispatch(&server,&device,&method,params).await};
-                if !send(&mut socket,response(json!(id),result),&mut revoked,device.expires_at_ms).await {close_failure(&mut socket,&revoked,device.expires_at_ms).await;break;}
+                        Err(e) => Err(e),
+                    }
+                } else { dispatch(server, device, &method, params).await };
+                conn.send(response(json!(id), result)).await?;
             }
         }
     }

@@ -250,6 +250,7 @@ export interface SessionDirectoryItem {
   updated_at_ms?: number;
   last_active_at_ms?: number;
   last_event_gseq?: string;
+  active_run_id?: string | null;
 }
 
 export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}

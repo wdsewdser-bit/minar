@@ -24,6 +24,36 @@ fn list_ids(svc: &RuntimeService, params: Value) -> Vec<String> {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_list_delta_pages_activity_and_reports_running_without_history() {
+    let f = Fixture::new();
+    let since = f.service.session_list(json!({})).unwrap()["directory_gseq"].clone();
+    let first = create_named(&f, "delta-first", "First");
+    let second = create_named(&f, "delta-second", "Second");
+    f.service.store.write_with({ let first = first.clone(); move |tx, _| {
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms) VALUES ('delta-run',?1,1,'med','test','test','medium','running','{}','{}',0)", [first])?;
+        Ok(())
+    }}).unwrap();
+
+    let page1 = f
+        .service
+        .session_list(json!({"after_gseq":since,"limit":1}))
+        .unwrap();
+    assert_eq!(page1["items"][0]["session_id"], first);
+    assert_eq!(page1["items"][0]["active_run_id"], "delta-run");
+    let page2 = f
+        .service
+        .session_list(json!({"after_gseq":page1["directory_gseq"],"limit":1}))
+        .unwrap();
+    assert_eq!(page2["items"][0]["session_id"], second);
+    assert_eq!(page2["items"][0]["active_run_id"], Value::Null);
+    let empty = f
+        .service
+        .session_list(json!({"after_gseq":page2["directory_gseq"]}))
+        .unwrap();
+    assert_eq!(empty["items"], json!([]));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_list_sorts_by_last_event_time_and_reorders_on_activity() {
     let f = Fixture::new();
     let s1 = create_named(&f, "create-s1", "First");

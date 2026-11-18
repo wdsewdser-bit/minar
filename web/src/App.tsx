@@ -21,6 +21,9 @@ import {
   HarnessRpcClient,
   RpcError,
   bootstrapSessionSubscription,
+  refreshProviderCatalog,
+  readArchivedSession,
+  type SessionDirectory,
   fetchAuthSession,
   sendComposerDraft,
   logoutSession,
@@ -39,10 +42,7 @@ import {
   buildCreateSessionParams,
   createAppStore,
   isMethodUnsupported,
-  missingSessionIds,
-  directorySessionIds,
   partitionSessions,
-  sessionDirectoryId,
   shortWorkspaceLabel,
   workspaceOptionLabel,
   backendNotices,
@@ -55,7 +55,6 @@ import type {
   PermissionDecision,
   QuotaBucketStatus,
   RevertMode,
-  SessionDirectoryItem,
   SessionView,
   TierBindingInfo,
   WorkspaceInfo,
@@ -127,29 +126,39 @@ export function App() {
   const [sessionChoices,setSessionChoices]=createSignal<Record<string,TierBindingTarget>>({});
   const providerReady=(id:string)=>providers().some(p=>p.provider_id===id && p.available);
   const tierReady=(tier:Tier)=>{const t=state().tiers.find(t=>t.tier===tier);return !!t && (providerReady(t.primary.provider_id)||!!t.fallback&&providerReady(t.fallback.provider_id));};
-  const refreshProviders=async()=>{const res=await client.call<{items:ProviderStatus[]}>("provider.list",{});setProviders(res.items);const tiers=await client.call<{tiers:TierBindingInfo[];available_models:any[]}>("tier.list",{});dispatch({type:"tiers.updated",tiers:tiers.tiers,availableModels:tiers.available_models});};
+  const catalogTargets: Parameters<typeof refreshProviderCatalog>[1] = {
+    onProviders: setProviders,
+    onTiers: (tiers, availableModels) => dispatch({ type: "tiers.updated", tiers, availableModels }),
+  };
+  const refreshProviders = () => refreshProviderCatalog(client, catalogTargets);
 
   const wsUrl = () => {
     const proto = window.location.protocol === "https:" ? "wss:" : "ws:";
     return `${proto}//${window.location.host}/rpc`;
   };
 
-  // 首次连接不放“重连后对账”，只有真正的重连才补会话 / Only a real reconnect triggers a directory reconcile.
-  let connectedBefore = false;
+  const [timelineEnabled, setTimelineEnabled] = createSignal(false);
+  const [openedArchive, setOpenedArchive] = createSignal<string | null>(null);
+  let directoryGseq: string | undefined;
+  let directoryWanted = 0n;
+  let directoryTimer: ReturnType<typeof setTimeout> | undefined;
+  let directoryInFlight = false;
 
   const client = new HarnessRpcClient({
     url: typeof window !== "undefined" ? wsUrl() : "ws://127.0.0.1:8787/rpc",
     onStatusChange: (status, detail) => {
       dispatch({ type: "connection.status", status, error: detail ?? null });
-      if (status === "connected") {
-        void buildVersion.check();
-        // 重连成功后再对一次目录，补上离线期间新建的会话 / Re-list after a reconnect to catch sessions created offline.
-        // 重连后供应商和档位也要重拉：首次加载若恰逢断线，否则会一直显示“没有可用的供应商” / Also refetch providers and tiers, or a bootstrap that hit a dropped socket leaves them empty until reload.
-        if (connectedBefore) { void refreshSessionDirectory(); void safeRpc(refreshProviders); }
-        connectedBefore = true;
+      if (status === "connected") void buildVersion.check();
+      else {
+        setTimelineEnabled(false);
+        clearTimeout(directoryTimer);
+        directoryTimer = undefined;
       }
     },
+    onReconnect: connectAndBootstrap,
     onInitialized: (init) => {
+      directoryGseq = undefined;
+      directoryWanted = 0n;
       dispatch({
         type: "connection.initialized",
         serverInstanceId: init.server_instance_id,
@@ -162,11 +171,7 @@ export function App() {
       switch (note.type) {
         case "baseline.commit":
           dispatch({ type: "baseline.commit", baseline: note.baseline, logEpoch: note.logEpoch });
-          {
-            // 切点前发布的目录事件只在 baseline 里出现一次 / Directory events before the cut appear only here.
-            const found = directorySessionIds(note.baseline.timeline, (id) => client.isSessionTracked(id));
-            if (found.length > 0) void safeRpc(() => client.addSessions(found));
-          }
+          scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
         case "event": {
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
@@ -174,14 +179,6 @@ export function App() {
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
-          if (note.event.type === "session.deleted" && typeof note.event.data?.session_id === "string") {
-            client.removeSessions([note.event.data.session_id]);
-          }
-          // session.listed（global）与 session.created 都能带出新会话 id / Both directory events yield a new id.
-          const newSid = sessionDirectoryId(note.event);
-          if (newSid && !client.isSessionTracked(newSid)) {
-            void safeRpc(() => client.addSessions([newSid]));
-          }
           break;
         }
         case "stream.snapshot":
@@ -192,6 +189,7 @@ export function App() {
           break;
         case "watermark":
         case "resume.synced":
+          scheduleDirectoryRefresh(note.gseq);
           dispatch({
             type: "watermark.update",
             cursor: {
@@ -226,23 +224,64 @@ export function App() {
   // 输入框聚焦时预热决策后端连接池（前端 30s 节流）/ Warm the decision pool on composer focus (30s client throttle).
   const warmDecision = makeDecisionWarmer(() => client.call("decision.warm", {}));
 
-  /** 重连成功后对一次会话目录，补上离线期间新建的会话并同步归档/排序状态与工作区列表 / Reconcile directory and workspaces. */
-  async function refreshSessionDirectory(): Promise<void> {
-    const res = await safeRpc(() =>
-      client.call<{ items?: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }>("session.list", {}),
-    );
-    if (!res.ok) return;
-    const items = Array.isArray(res.value?.items) ? res.value.items : [];
-    const workspaces = Array.isArray(res.value?.workspaces) ? res.value.workspaces : undefined;
-    if (items.length > 0 || (workspaces && workspaces.length > 0)) {
-      dispatch({ type: "session.directory_synced", items, workspaces });
-    }
-    const listed = items.map((item) => String(item?.session_id ?? ""));
-    const missing = missingSessionIds(listed, (id) => client.isSessionTracked(id));
-    if (missing.length > 0) {
-      await safeRpc(() => client.addSessions(missing));
+  function applyDirectory(directory: SessionDirectory) {
+    const items = Array.isArray(directory?.items) ? directory.items : [];
+    dispatch({ type: "session.directory_synced", items, workspaces: directory?.workspaces, openedArchive: openedArchive() });
+    if (directory?.directory_gseq !== undefined && BigInt(directory.directory_gseq) >= BigInt(directoryGseq ?? "0")) {
+      directoryGseq = directory.directory_gseq;
     }
   }
+
+  // Watermarks cover all durable activity, even outside the selected timeline.
+  // Coalesce them into a bounded-rate delta query, not one request per event.
+  function scheduleDirectoryRefresh(gseq: string) {
+    if (BigInt(gseq) > directoryWanted) directoryWanted = BigInt(gseq);
+    if (!client.isConnected || directoryGseq === undefined || directoryWanted <= BigInt(directoryGseq)
+      || directoryTimer !== undefined || directoryInFlight) return;
+    directoryTimer = setTimeout(() => {
+      directoryTimer = undefined;
+      const connection = client.initResult;
+      directoryInFlight = true;
+      void refreshSessionDirectory(true).then((ok) => {
+        directoryInFlight = false;
+        if (ok || connection !== client.initResult) scheduleDirectoryRefresh("0");
+      });
+    }, 1200);
+  }
+
+  async function refreshSessionDirectory(incremental = false): Promise<boolean> {
+    const connection = client.initResult;
+    const res = await safeRpc(() => client.call<SessionDirectory>("session.list",
+      incremental && directoryGseq !== undefined ? { after_gseq: directoryGseq } : {}));
+    if (!res.ok || connection !== client.initResult) return false;
+    applyDirectory(res.value);
+    return true;
+  }
+
+  const timelineTarget = createMemo(() => {
+    const id = state().activeSessionId;
+    if (!id || !state().sessions[id]) return null;
+    return state().sessions[id].archived ? null : id;
+  });
+  createEffect(() => {
+    if (!timelineEnabled()) return;
+    const target = timelineTarget();
+    void safeRpc(() => client.setTimelineSession(target));
+  });
+
+  const archiveTarget = createMemo(() => {
+    const id = openedArchive();
+    return id && state().activeSessionId === id && state().sessions[id]?.archived ? id : null;
+  });
+  createEffect(() => {
+    const id = archiveTarget();
+    if (!id || !timelineEnabled()) return;
+    let cancelled = false;
+    const connection = client.initResult;
+    onCleanup(() => { cancelled = true; });
+    void safeRpc(() => readArchivedSession(client, id, () => !cancelled && connection === client.initResult,
+      (events) => dispatch({ type: "session.history_loaded", sessionId: id, events })));
+  });
 
   async function safeRpc<T>(
     fn: () => Promise<T>,
@@ -262,58 +301,24 @@ export function App() {
     }
   }
 
+  let bootstrapped = false;
   async function connectAndBootstrap() {
     try {
-      await client.connect();
-      let listedItems: SessionDirectoryItem[] = [];
-      let listedWorkspaces: WorkspaceInfo[] | undefined;
-      let listSupported = true;
-      try {
-        const listed = await client.call<{ items?: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }>("session.list", {});
-        listedItems = Array.isArray(listed?.items) ? listed.items : [];
-        listedWorkspaces = Array.isArray(listed?.workspaces) ? listed.workspaces : undefined;
-      } catch (err) {
-        if (err instanceof RpcError && err.isCapabilityUnsupported) {
-          listSupported = false;
-        } else {
-          dispatch({
-            type: "notice.push",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        }
-      }
-      if (listedItems.length > 0 || (listedWorkspaces && listedWorkspaces.length > 0)) {
-        dispatch({ type: "session.directory_synced", items: listedItems, workspaces: listedWorkspaces });
-      }
-      if (listedItems.length > 0) {
-        const ids = listedItems.map((i) => i.session_id).filter(Boolean);
-        await client.subscribe(ids, true);
-      } else {
-        await bootstrapSessionSubscription(client, (err) => {
-          dispatch({
-            type: "notice.push",
-            message: err instanceof Error ? err.message : String(err),
-          });
-        });
-      }
-      await safeRpc(refreshProviders);
-      if (listSupported && listedItems.length === 0 && state().tiers.some((t) => tierReady(t.tier))) {
+      const connection = await client.connect();
+      const firstBootstrap = !bootstrapped;
+      const { count, listSupported } = await bootstrapSessionSubscription(client, {
+        ...catalogTargets,
+        applyDirectory,
+        activeSession: () => state().activeSessionId,
+        onError: (err) => dispatch({ type: "notice.push", message: err instanceof Error ? err.message : String(err) }),
+      });
+      if (connection !== client.initResult) return;
+      bootstrapped = true;
+      setTimelineEnabled(true);
+      if (!firstBootstrap) return;
+      if (listSupported && count === 0 && state().tiers.some((t) => tierReady(t.tier))) {
         await createDefaultSession();
       }
-      // 检测可选业务方法 / Probe optional business queries; CAPABILITY_UNSUPPORTED is handled gracefully
-      await safeRpc(async () => {
-        const tiersRes = await client.call<{
-          tiers: TierBindingInfo[];
-          available_models: any[];
-        }>("tier.list", {});
-        if (tiersRes?.tiers) {
-          dispatch({
-            type: "tiers.updated",
-            tiers: tiersRes.tiers,
-            availableModels: tiersRes.available_models,
-          });
-        }
-      });
       await safeRpc(async () => {
         const featRes = await client.call<{
           features: HarnessFeatures;
@@ -653,8 +658,6 @@ export function App() {
         dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         setView("chat");
         setSheet(null);
-        await safeRpc(() => client.addSessions([sid]));
-        dispatch({ type: "session.select", sessionId: sid, title: defaultTitle });
         await refreshSessionDirectory();
         setActionFeedback("已创建并进入新会话");
       } else {
@@ -711,8 +714,6 @@ export function App() {
       dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
       setView("chat");
       setSheet(null);
-      await safeRpc(() => client.addSessions([sid]));
-      dispatch({ type: "session.select", sessionId: sid, title: createdTitle });
       await refreshSessionDirectory();
       setActionFeedback("已创建并进入新会话");
     } catch (err) {
@@ -741,9 +742,6 @@ export function App() {
       if (res.ok) {
         if (res.value?.seq) sessionRevisions.acknowledge(sess.session_id, res.value.seq);
         if (!archive) {
-          if (!client.isSessionTracked(sess.session_id)) {
-            await safeRpc(() => client.addSessions([sess.session_id]));
-          }
           setSessionFilter("active");
           dispatch({ type: "session.select", sessionId: sess.session_id });
         } else if (state().activeSessionId === sess.session_id) {
@@ -752,6 +750,7 @@ export function App() {
             dispatch({ type: "session.select", sessionId: nextActive.session_id });
           }
         }
+        void refreshSessionDirectory();
         setActionFeedback(archive ? "会话已归档，可在“已归档”筛选里找到" : "会话已取消归档");
       }
     } finally {
@@ -846,10 +845,8 @@ export function App() {
     lastPending = n;
   });
 
-  const selectSession = async (sess: SessionView) => {
-    if (!client.isSessionTracked(sess.session_id)) {
-      await safeRpc(() => client.addSessions([sess.session_id]));
-    }
+  const selectSession = (sess: SessionView) => {
+    setOpenedArchive(sess.archived ? sess.session_id : null);
     if (state().activeSessionId !== sess.session_id) setActionFeedback("");
     dispatch({ type: "session.select", sessionId: sess.session_id });
     setSheet(null);
