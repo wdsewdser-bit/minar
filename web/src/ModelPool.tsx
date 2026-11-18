@@ -37,7 +37,8 @@ export function ModelPoolDropdown(props: {
     const q = query().trim().toLowerCase();
     const map = new Map<string, ModelPoolItem[]>();
     for (const m of items() ?? []) {
-      if (q && !m.model_id.toLowerCase().includes(q) && !m.provider_id.toLowerCase().includes(q) && !modelLabel(m.model_id).toLowerCase().includes(q)) continue;
+      const label = m.display_name || modelLabel(m.model_id);
+      if (q && !m.model_id.toLowerCase().includes(q) && !m.provider_id.toLowerCase().includes(q) && !label.toLowerCase().includes(q)) continue;
       (map.get(m.provider_id) ?? map.set(m.provider_id, []).get(m.provider_id)!).push(m);
     }
     return [...map.entries()];
@@ -92,7 +93,7 @@ export function ModelPoolDropdown(props: {
                         const key = `${m.provider_id}/${m.model_id}`;
                         return (
                           <div class={`pool-item${m.enabled === false ? " off" : ""}`}>
-                            <span class="pool-name"><span class="truncate">{modelLabel(m.model_id)}</span>
+                            <span class="pool-name"><span class="truncate">{m.display_name || modelLabel(m.model_id)}</span>
                               <Show when={props.bound.has(key)}><span class="tag">档位使用中</span></Show>
                               <Show when={m.supports_vision}><span class="tag">图片</span></Show>
                             </span>

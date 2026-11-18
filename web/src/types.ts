@@ -43,15 +43,28 @@ export interface TierBindingInfo {
   fallback?: TierBindingTarget | null;
 }
 
+export interface ModelPrices {
+  input: number;
+  output: number;
+  cache_read: number;
+  cache_write_5m: number;
+  cache_write_1h: number;
+}
+
 export interface ModelPoolItem {
   enabled?: boolean;
   provider_id: string;
   model_id: string;
   alias: string;
+  display_name?: string;
   default_thinking: ThinkingLevel;
+  supported_thinking_levels?: ThinkingLevel[];
   supports_vision: boolean;
   context_window: number;
   max_output_tokens: number;
+  default_cache_ttl_secs?: number;
+  prices?: ModelPrices;
+  source?: "builtin" | "dynamic" | "override";
 }
 
 export interface Cursor {
