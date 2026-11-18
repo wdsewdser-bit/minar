@@ -317,7 +317,7 @@ fn builds_stripped_agent_md_and_preserves_unowned_harness_dirs() {
     assert!(md.contains("call_mcp_tool"));
     assert!(md.contains("\"harness\""));
     assert!(md.contains("read") && md.contains("write") && md.contains("bash"));
-    assert!(md.contains("  - `run_code`:") && md.contains("  - `subagent`:") && md.contains("  - `browser`:"));
+    assert!(md.contains("  - `run_code(") && md.contains("  - `subagent(") && md.contains("  - `browser("));
     assert!(md.contains("Harness `run_code` uses the `h.*` API"));
     assert!(md.contains("`ptc/run_code` uses `tools.*`"));
 
@@ -647,9 +647,9 @@ async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
             assert_eq!(allow, &vec!["read", "grep", "glob", "session_logs", "run_code"].iter()
                 .map(|name| json!(format!("mcp(harness/{name})"))).collect::<Vec<_>>());
             let md = std::fs::read_to_string(tmp.path.join("agents/harness-ses-catalog/agent.md")).unwrap();
-            assert!(md.contains("  - `run_code`:") && md.contains("\"required\":[\"code\",\"rationale\"]"));
+            assert!(md.contains("  - `run_code(") && md.lines().any(|line| line.starts_with("  - `run_code(") && line.contains("code: string") && line.contains("rationale: string")));
             assert!(md.contains("h.session_logs") && !md.contains("h.write"));
-            assert!(!md.contains("  - `bash`:") && !md.contains("  - `browser`:"));
+            assert!(!md.contains("  - `bash(") && !md.contains("  - `browser("));
         }
         assert!(!launch.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }

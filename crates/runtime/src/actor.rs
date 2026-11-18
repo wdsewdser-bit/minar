@@ -989,15 +989,52 @@ impl SessionActorHandle {
         &self,
         selector: ModelSelector,
     ) -> Result<OverrideOutcome, RuntimeError> {
+        Self::send_effort(&self.tx, selector).await
+    }
+
+    async fn send_effort(
+        tx: &mpsc::Sender<ActorCommand>,
+        selector: ModelSelector,
+    ) -> Result<OverrideOutcome, RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
-        self.tx
-            .send(ActorCommand::SetEffort {
+        tx.send(ActorCommand::SetEffort {
                 selector,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         reply_rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
+    /// Bridge tools set effort through the actor mailbox without keeping the actor alive.
+    pub fn bridge_effort_handler(&self) -> impl Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync + 'static {
+        let tx = self.tx.downgrade();
+        move |mut input| {
+            let tx = tx.clone();
+            Box::pin(async move {
+                // A bridge cannot change the already-running provider request. By default,
+                // apply the tool's override once, to the next model request.
+                if let Some(arguments) = input.as_object_mut() {
+                    if arguments.get("duration").is_none_or(Value::is_null) {
+                        arguments.insert("duration".to_owned(), json!("once"));
+                    }
+                }
+                let result = match (parse_effort_selector(&input), tx.upgrade()) {
+                    (Ok(selector), Some(tx)) => Self::send_effort(&tx, selector).await.map_err(|err| err.to_string()),
+                    (Ok(_), None) => Err(RuntimeError::ActorClosed.to_string()),
+                    (Err(err), _) => Err(err),
+                };
+                match result {
+                    Ok(outcome) => ToolExecResult::ok_readonly(json!({
+                        "ok": true, "active_tier": outcome.active.tier,
+                        "active_model": outcome.active.alias.as_deref().unwrap_or(&outcome.active.model_id),
+                        "active_thinking": outcome.active.thinking, "duration": outcome.duration,
+                        "routing_mode": outcome.routing_mode,
+                    }).to_string()),
+                    Err(err) => ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(err) },
+                }
+            })
+        }
     }
 
     /// 动态更新特性开关（如开启/关闭 `enable_anti_slump`）/ Update runtime `HarnessFeatures`.

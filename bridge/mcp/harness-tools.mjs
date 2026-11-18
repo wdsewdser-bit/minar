@@ -31,10 +31,11 @@ function requestHarness(endpoint, token, { payload, list = false, catalog }) {
         method: list ? 'GET' : 'POST',
         headers: {
           'X-Harness-Mcp-Token': token,
-          ...(list ? (catalog ? { 'X-Harness-Mcp-Catalog': catalog } : {}) : {
+          ...(catalog ? { 'X-Harness-Mcp-Catalog': catalog } : {}),
+          ...(!list ? {
             'Content-Type': 'application/json',
             'Content-Length': Buffer.byteLength(body),
-          }),
+          } : {}),
         },
       },
       (res) => {
@@ -66,9 +67,9 @@ function requestHarness(endpoint, token, { payload, list = false, catalog }) {
   });
 }
 
-export async function forwardToolCall(endpoint, token, payload) {
+export async function forwardToolCall(endpoint, token, payload, catalog) {
   try {
-    const data = await requestHarness(endpoint, token, { payload });
+    const data = await requestHarness(endpoint, token, { payload, catalog });
     const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
     return {
       content: Array.isArray(data.content) ? data.content : [{ type: 'text', text }],
@@ -147,7 +148,7 @@ export function createMcpHandler(env = process.env) {
         name: prefix + name,
         arguments: args,
         call_id: String(id),
-      });
+      }, env.HARNESS_MCP_CATALOG);
       return { jsonrpc: '2.0', id, result };
     }
 

@@ -1,6 +1,82 @@
 use super::*;
 use super::w11_review_tests::{Fixture,command};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_mcp_effort_changes_next_turn_params() {
+    let f = Fixture::new();
+    let script = f._dir.path().join("effort-bridge.mjs");
+    std::fs::write(&script, r#"
+import assert from 'node:assert/strict';
+import readline from 'node:readline';
+const emit = data => console.log(JSON.stringify(data));
+let round = 0;
+for await (const line of readline.createInterface({input: process.stdin})) {
+  const r = JSON.parse(line), p = r.params ?? {};
+  emit({type:'response',id:r.id,ok:true,result:r.op==='initialize'
+    ? {state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}
+    : {accepted:true}});
+  if (r.op !== 'send_turn') continue;
+  let text;
+  try {
+    const env = Object.values(p.mcp_servers).find(x => x.env?.HARNESS_MCP_ENDPOINT).env;
+    const headers = {'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN,'X-Harness-Mcp-Catalog':env.HARNESS_MCP_CATALOG};
+    const catalog = await (await fetch(env.HARNESS_MCP_ENDPOINT,{headers})).json();
+    const names = catalog.tools.map(tool => tool.name);
+    assert(names.includes('effort') && names.includes('read') && names.includes('run_code'));
+    assert(p.system_prompt.includes('工具面模式: classic_tools [' + names.join(', ') + ']'));
+    round++;
+    if (round === 1) {
+      assert.equal(p.effort, 'low');
+      assert.equal(p.max_thinking_tokens, 1024);
+      const res = await fetch(env.HARNESS_MCP_ENDPOINT,{method:'POST',headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({tool:'effort',arguments:{thinking:'high'}})});
+      const result = await res.json();
+      assert.equal(result.ok, true, JSON.stringify(result));
+      assert.equal(JSON.parse(result.output).active_thinking, 'high');
+    } else {
+      assert.equal(p.effort, 'high');
+      assert.equal(p.max_thinking_tokens, 8192);
+    }
+    text = 'verified turn ' + round;
+  } catch (err) { text = String(err.stack ?? err); }
+  const data = {type:'assistant',session_id:'effort-session',uuid:'effort-anchor-'+round,message:{content:[{type:'text',text}]}};
+  emit({type:'event',event:'stream_message',data});
+  emit({type:'event',event:'stream_message',data:{type:'result',is_error:false,result:text}});
+  emit({type:'event',event:'turn_completed',data:{session_id:'effort-session',is_error:false}});
+  emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+}
+"#).unwrap();
+    let registry = &f.service.registry;
+    let bridge = Arc::new(ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script), auto_strip_tail_on_idle: false, ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    registry.set_claude_bridge(bridge.clone());
+    registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["claude-haiku-5-5".into()], has_key: true, provider: None,
+    });
+    let sid = f.service.session_create(&f.admin, command("effort-session", json!({
+        "workspace_id":"isolated", "explicit_model":"test/claude-haiku-5-5", "thinking":"low"
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    for (round, id) in [(1, "effort-first"), (2, "effort-next")] {
+        f.service.turn_send(&f.admin, command(id, json!({
+            "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":id}]
+        }))).await.unwrap();
+        let events = tokio::time::timeout(Duration::from_secs(15), async {
+            loop {
+                if f.events(&sid, "run.finished").len() >= round {
+                    break f.events(&sid, "message.finalized").into_iter()
+                        .filter(|event| event["role"] == "assistant" && event["text"].is_string())
+                        .collect::<Vec<_>>();
+                }
+                tokio::time::sleep(Duration::from_millis(20)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(events.last().map(|event| &event["text"]), Some(&json!(format!("verified turn {round}"))), "run results: {:?}", f.events(&sid, "run.finished"));
+    }
+    bridge.shutdown(Duration::from_millis(100)).await;
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn native_mcp_two_exit3_failures_escalate_without_reexecution() {
  let f=Fixture::new();

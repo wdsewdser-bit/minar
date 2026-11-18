@@ -1,5 +1,5 @@
 //! W14 共享 MCP 工具 loopback 端点（仅供 `bridge/mcp/harness-tools.mjs` 经本机回环调用）。
-//! 所有工具执行复用 `SessionToolRunner`（同一 PermissionManager 审批、ToolGateway 沙箱与快照、file_change 记录）。
+//! 普通工具复用 `SessionToolRunner`；有能力的桥接可通过会话 Actor 设置 `effort`。
 
 use std::collections::HashMap;
 use std::path::PathBuf;
@@ -10,8 +10,8 @@ use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
-use harness_runtime::actor::{ToolRunner, ToolExecResult};
-use harness_types::features::{bridge_tool_definitions, readonly_tool_allowed};
+use harness_runtime::actor::{BoxFuture, SessionActorHandle, ToolRunner, ToolExecResult};
+use harness_types::features::{bridge_tool_definitions, effort_tool_schema, readonly_tool_allowed};
 use harness_types::CallId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -23,8 +23,11 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code",
 ];
 
+type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync>;
+
 #[derive(Clone)]
 struct SessionMcpRegistration {
+    effort_handler: Option<EffortHandler>,
     image_store: Option<harness_store::Store>,
     vision: bool,
     token: String,
@@ -155,6 +158,7 @@ impl AgyMcpServer {
         sessions.insert(
             session_id.to_owned(),
             SessionMcpRegistration {
+                effort_handler: None,
                 image_store: None,
                 vision: false,
                 token: token.clone(),
@@ -186,6 +190,12 @@ impl AgyMcpServer {
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
     }
+    pub(crate) fn attach_actor(&self, session_id: &str, actor: &SessionActorHandle) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
+        }
+    }
+
     pub fn set_disable_subagent(&self, session_id: &str, disable: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.disable_subagent = disable;
@@ -223,6 +233,10 @@ impl AgyMcpServer {
     /// Pin ordered bridge definitions for this request and its cache fork.
     /// Only the digest travels to the child environment (Windows process size limits).
     pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<PinnedBridgeCatalog, String> {
+        self.pin_tools_for_backend(session_id, schema, false)
+    }
+
+    pub(crate) fn pin_tools_for_backend(&self, session_id: &str, schema: &Value, supports_effort: bool) -> Result<PinnedBridgeCatalog, String> {
         let sessions = self.inner.sessions.lock().expect("mcp_sessions");
         let reg = sessions.get(session_id)
             .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
@@ -238,6 +252,12 @@ impl AgyMcpServer {
         };
         let mut tools = reg.builtins(rationale_required);
         if reg.tool_runner.readonly_tool_access().is_none() {
+            if supports_effort && reg.effort_handler.is_some() {
+                let mut effort = effort_tool_schema();
+                effort["description"] = json!("Set model/tier/thinking for the next model request (default duration: once). Use pinned for subsequent turns until changed.");
+                effort["parameters"]["properties"]["duration"]["default"] = json!("once");
+                tools.push(mcp_definition(&effort));
+            }
             tools.extend(defs.filter(|tool| tool["name"].as_str()
                 .is_some_and(harness_tools::mcp::is_mcp_tool_name)).map(mcp_definition));
         }
@@ -325,7 +345,12 @@ async fn handle_mcp_tool(
     let readonly = reg.tool_runner.readonly_tool_access();
     let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool)
+    let effort = reg.effort_handler.as_ref().filter(|_| req.tool == "effort" && readonly.is_none()
+        && headers.get("x-harness-mcp-catalog").and_then(|id| id.to_str().ok()).is_some_and(|id| {
+            reg.catalogs.lock().expect("mcp catalogs").get(id)
+                .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
+        }));
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
         || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
@@ -354,10 +379,15 @@ async fn handle_mcp_tool(
         req.arguments
     };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
-    let exec_res = reg
-        .tool_runner
-        .execute(call_id.clone(), req.tool.clone(), args, cancel)
-        .await;
+    let exec_res = if let Some(set_effort) = effort {
+        if cancel.is_cancelled() {
+            ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("Turn cancelled") }
+        } else {
+            set_effort(args).await
+        }
+    } else {
+        reg.tool_runner.execute(call_id.clone(), req.tool.clone(), args, cancel).await
+    };
     let content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
     reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone()));
 

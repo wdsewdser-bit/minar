@@ -289,6 +289,62 @@ fn default_harness_tools() -> Vec<Value> {
         .collect()
 }
 
+// Elide primitive types inside nested objects while retaining optionality and enum choices.
+fn signature_fields(schema: &Value, typed: bool) -> String {
+    let Some(properties) = schema["properties"].as_object() else { return String::new() };
+    let required: Vec<_> = schema["required"].as_array().into_iter().flatten()
+        .filter_map(Value::as_str).collect();
+    properties.iter().map(|(name, field)| {
+        let suffix = if required.contains(&name.as_str()) { "" } else { "?" };
+        if typed || field.get("enum").is_some() || matches!(field["type"].as_str(), Some("array" | "object")) {
+            format!("{name}{suffix}: {}", signature_type(field))
+        } else {
+            format!("{name}{suffix}")
+        }
+    }).collect::<Vec<_>>().join(", ")
+}
+
+fn signature_type(schema: &Value) -> String {
+    if let Some(values) = schema["enum"].as_array() {
+        return values.iter().map(|v| v.as_str().map(str::to_owned).unwrap_or_else(|| v.to_string()))
+            .collect::<Vec<_>>().join("|");
+    }
+    match schema["type"].as_str() {
+        Some("array") => format!("[{}]", signature_type(&schema["items"])),
+        Some("object") if schema["properties"].is_object() => format!("{{{}}}", signature_fields(schema, false)),
+        Some(kind) => kind.to_owned(),
+        None => "any".to_owned(),
+    }
+}
+
+#[cfg(test)]
+mod signature_tests {
+    use super::*;
+
+    #[test]
+    fn agent_parameter_table_uses_compact_schema_signatures() {
+        let tools = default_harness_tools();
+        let md = build_agent_markdown_with_tools("fixture", &[], ".", &tools);
+        let table: String = md.lines().filter(|line| line.starts_with("  - `"))
+            .map(|line| format!("{line}\n")).collect();
+        let read = table.lines().find(|line| line.starts_with("  - `read(")).unwrap();
+        assert!(read.contains("path: string") && read.contains("start?: integer"));
+        let nested = json!({"type":"object", "properties":{
+            "modes":{"type":"array","items":{"type":"object","properties":{
+                "label":{"type":"string"}, "state":{"type":"string","enum":["a","b","c"]}
+            },"required":["state"]}}
+        },"required":["modes"]});
+        assert_eq!(signature_fields(&nested, true), "modes: [{label?, state: a|b|c}]");
+        let old_chars: usize = tools.iter().map(|tool| {
+            let name = tool["name"].as_str().unwrap();
+            format!("  - `{name}`: `{}`\n", tool["inputSchema"]).chars().count()
+        }).sum();
+        let new_chars = table.chars().count();
+        println!("AGY tool parameter table: {old_chars} -> {new_chars} characters");
+        assert!(new_chars * 3 < old_chars, "signature table must stay compact");
+    }
+}
+
 fn build_agent_markdown_with_tools(
     agent_name: &str,
     system_layers: &[String],
@@ -308,11 +364,11 @@ fn build_agent_markdown_with_tools(
     out.push_str("## Harness MCP Tools (call_mcp_tool)\n");
     out.push_str("You do NOT have built-in file or command execution tools. If allowed, use `call_mcp_tool` with:\n");
     out.push_str("- `ServerName`: `\"harness\"`\n");
-    out.push_str("- `ToolName` and `Arguments`: use the names and JSON schemas below.\n");
+    out.push_str("- `ToolName` and `Arguments`: use the names and parameter signatures below.\n");
     for tool in tools {
         let Some(name) = tool["name"].as_str() else { continue };
         if harness_tools::mcp::is_mcp_tool_name(name) { continue; }
-        out.push_str(&format!("  - `{name}`: `{}`\n", tool["inputSchema"]));
+        out.push_str(&format!("  - `{name}({})`\n", signature_fields(&tool["inputSchema"], true)));
     }
     if let Some(run_code) = tools.iter().find(|tool| tool["name"] == "run_code") {
         out.push_str("\nHarness `run_code` uses the `h.*` API. A separately configured `ptc/run_code` uses `tools.*`; do not mix their APIs.\n\n");
