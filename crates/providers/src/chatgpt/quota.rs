@@ -59,7 +59,17 @@ impl QuotaSnapshot {
         self.observed_at_ms = Some(now);
     }
     /// backend-client/src/client/rate_limit_resets.rs + client.rs window mapping.
+    /// 每次 /wham/usage 都是完整快照：有有效窗口时整体替换，套餐变化（如 Plus 升 Pro 只剩周窗口）不留旧窗口。
+    /// Each /wham/usage response is a full snapshot; replace wholesale so a plan change leaves no stale windows.
     pub fn observe_usage(&mut self, value: &serde_json::Value, now: i64) {
+        let mut fresh = QuotaSnapshot::default();
+        fresh.observe_usage_into(value, now);
+        if !fresh.windows.is_empty() {
+            self.windows = fresh.windows;
+            self.observed_at_ms = fresh.observed_at_ms;
+        }
+    }
+    fn observe_usage_into(&mut self, value: &serde_json::Value, now: i64) {
         self.usage_limit(&value["rate_limit"], "codex", now);
         for extra in value["additional_rate_limits"]
             .as_array()
@@ -114,6 +124,9 @@ impl QuotaSnapshot {
             }
         }
         for limit in limits {
+            // 同一限额按本次响应头整体替换：缺席的位置（如 Pro 没有 5 小时）不保留旧值
+            // Replace per limit: a slot absent from this response (e.g. Pro has no 5h) must not linger.
+            let mut fresh = QuotaSnapshot::default();
             for kind in ["primary", "secondary"] {
                 let get = |suffix: &str| {
                     headers
@@ -123,7 +136,7 @@ impl QuotaSnapshot {
                 let used = get("used-percent").and_then(|s| s.parse::<f64>().ok());
                 let minutes = get("window-minutes").and_then(|s| s.parse::<u64>().ok());
                 if let (Some(used), Some(minutes)) = (used, minutes) {
-                    self.window(
+                    fresh.window(
                         &limit,
                         kind,
                         minutes,
@@ -133,6 +146,12 @@ impl QuotaSnapshot {
                         now,
                     );
                 }
+            }
+            if !fresh.windows.is_empty() {
+                let normalized = limit.replace('_', "-");
+                self.windows.retain(|w| w.limit_id != normalized);
+                self.windows.extend(fresh.windows);
+                self.observed_at_ms = Some(now);
             }
         }
     }

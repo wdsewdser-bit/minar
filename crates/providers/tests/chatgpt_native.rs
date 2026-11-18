@@ -354,6 +354,21 @@ fn usage_json_paid_plan_five_hour_weekly_and_weekly_only() {
     assert_eq!((weekly.windows[0].window_minutes, weekly.windows[0].used_percent), (10080, 48.0));
 }
 
+/// Plus 升 Pro（同账号不重登）后只剩周窗口：旧的 5 小时和旧 secondary 都不能残留。
+/// Plus -> Pro without re-login: only the weekly window remains; no stale 5h or secondary.
+#[test]
+fn usage_json_plan_change_to_pro_drops_stale_five_hour_window() {
+    let mut q = QuotaSnapshot::default();
+    q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":3,"limit_window_seconds":18000,"reset_at":1787231961},"secondary_window":{"used_percent":63,"limit_window_seconds":604800,"reset_at":1787290791}}}),1);
+    q.observe_usage(&json!({"rate_limit":{"primary_window":{"used_percent":12,"limit_window_seconds":604800,"reset_at":1787290791}}}),2);
+    assert_eq!(q.windows.len(), 1);
+    assert_eq!((q.windows[0].window_minutes, q.windows[0].used_percent), (10080, 12.0));
+    assert!(q.windows.iter().all(|w| w.window_minutes != 300));
+    // 空响应不清空已有数据 / An empty response keeps the last good snapshot.
+    q.observe_usage(&json!({}), 3);
+    assert_eq!(q.windows.len(), 1);
+}
+
 #[test]
 fn usage_json_preserves_monthly_arbitrary_and_model_specific_windows() {
     let mut q = QuotaSnapshot::default();
