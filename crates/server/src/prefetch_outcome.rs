@@ -639,6 +639,50 @@ fn read_span(read: &ObservedRead) -> ReadSpan {
     }
 }
 
+/// 近 N 轮 prefetch.outcome 净收益汇总。
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct NetOutcomeSummary {
+    pub samples: usize,
+    pub covered: usize,
+    pub redundant: usize,
+    pub miss: usize,
+    pub net: i64,
+}
+
+/// 基于 prefetch.outcome 事件载荷统计净收益（covered - redundant - miss），兼容 v1/v2。
+pub fn summarize_recent_outcomes(payloads: &[Value]) -> NetOutcomeSummary {
+    let mut out = NetOutcomeSummary::default();
+    for p in payloads {
+        let Some(counts) = p.get("counts").and_then(Value::as_object) else {
+            continue;
+        };
+        out.samples += 1;
+        let version = p.get("schema_version").and_then(Value::as_u64).unwrap_or(1);
+        let (covered, redundant, miss) = if version >= 2 || counts.contains_key("covered") {
+            let used = counts.get("covered_used").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let unused = counts.get("unused").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let cov = counts
+                .get("covered")
+                .and_then(Value::as_u64)
+                .map(|v| v as usize)
+                .unwrap_or(used + unused);
+            let red = counts.get("redundant").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mis = counts.get("miss").and_then(Value::as_u64).unwrap_or(0) as usize;
+            (cov, red, mis)
+        } else {
+            let cov = counts.get("unused").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let red = counts.get("hit").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let mis = counts.get("miss").and_then(Value::as_u64).unwrap_or(0) as usize;
+            (cov, red, mis)
+        };
+        out.covered += covered;
+        out.redundant += redundant;
+        out.miss += miss;
+    }
+    out.net = out.covered as i64 - (out.redundant as i64 + out.miss as i64);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -945,5 +989,23 @@ mod tests {
         let (reads, inputs) = observations.drain();
         assert!(reads.is_empty());
         assert!(inputs.is_empty());
+    }
+
+    #[test]
+    fn summarize_recent_outcomes_computes_net_across_v1_and_v2() {
+        let empty = summarize_recent_outcomes(&[]);
+        assert_eq!(empty.samples, 0);
+        assert_eq!(empty.net, 0);
+
+        let payloads = vec![
+            json!({"schema_version": 2, "counts": {"covered": 2, "covered_used": 1, "unused": 1, "redundant": 1, "miss": 2}}),
+            json!({"counts": {"unused": 1, "hit": 2, "miss": 0}}),
+        ];
+        let summary = summarize_recent_outcomes(&payloads);
+        assert_eq!(summary.samples, 2);
+        assert_eq!(summary.covered, 3);
+        assert_eq!(summary.redundant, 3);
+        assert_eq!(summary.miss, 2);
+        assert_eq!(summary.net, -2);
     }
 }

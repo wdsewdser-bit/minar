@@ -27,6 +27,7 @@ function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
     if(typeof d.duration_ms==="number"&&cur.duration_ms===undefined)cur.duration_ms=d.duration_ms;
   }
   if(e.type==="prefetch.cost_estimate")cur.cost=(d.estimate as Rec|undefined)??d;
+  if(e.type==="prefetch.auto_off")cur.auto_off=d;
   calls.set(key,cur);
 }
 
@@ -135,6 +136,7 @@ function PrefetchBody(props:{tool:Rec}){
   const slices=()=>(Array.isArray(final()?.slices)?final()!.slices as Rec[]:[]);
   const stages=()=>prefetchStages(props.tool);
   const cost=()=>props.tool.cost as Rec|undefined;
+  const autoOff=()=>props.tool.auto_off as Rec|undefined;
   return <div class="fold-body prefetch-body">
     <Show when={slices().length>0} fallback={<p class="muted">{final()?(final()!.action==="prefetch"?"证据已注入，未列出代码段":"没有注入代码"):"定位中…"}</p>}>
       <ul class="prefetch-slices">
@@ -144,6 +146,8 @@ function PrefetchBody(props:{tool:Rec}){
     <dl class="facts">
       <For each={stages()}>{stage=><><dt>{stage.label}</dt><dd>{stage.text}</dd></>}</For>
       <Show when={final()}><dt>结论</dt><dd>{prefetchSummary({...props.tool,decision_api_ms:undefined})}</dd></Show>
+      <Show when={final()?.reason_code==="precise_local"&&prefetchReasonLabel(final())}><dt>原因</dt><dd>{prefetchReasonLabel(final())}</dd></Show>
+      <Show when={autoOff()}><dt>自动降级</dt><dd>{String(autoOff()!.reason??prefetchReasonLabel(autoOff())??"净收益为负，已自动关闭决策 API")}</dd></Show>
       <Show when={typeof props.tool.resolved_path==="string"}><dt>路径</dt><dd>{PATH_LABELS[String(props.tool.resolved_path)]??"其他"}</dd></Show>
       <Show when={cost()&&prefetchReasonLabel(cost())}><dt>成本判断</dt><dd>{prefetchReasonLabel(cost())}</dd></Show>
       <Show when={typeof props.tool.decision_api_ms==="number"&&Number(props.tool.decision_api_ms)>0}><dt>决策耗时</dt><dd>{String(props.tool.decision_api_ms)} ms</dd></Show>

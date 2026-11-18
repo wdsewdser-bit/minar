@@ -189,8 +189,10 @@ async fn fresh_session_explicit_request_injects_and_records_exact_window() {
     let s = &out.outcome_slices[0];
     assert_eq!((&*s.path, s.start_line, s.end_line), (rel, 1, 30));
     assert!(f.events(&sid, "subagent.started").is_empty());
+    assert!(f.events(&sid, "decision.completed").is_empty());
     let complete = &f.events(&sid, "prefetch.completed")[0];
-    assert_eq!(complete["stages"], json!({"exact_slices":1,"subagent_cost_reason":"main_not_dearer"}));
+    assert_eq!(complete["stages"], json!({"exact_slices":1}));
+    assert_eq!(complete["reason_code"], "precise_local");
     assert_eq!(complete["slices"][0]["path"], rel);
     task.abort();
     let _ = task.await;

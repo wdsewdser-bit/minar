@@ -1,5 +1,5 @@
 import { For, Show, createSignal } from "solid-js";
-import { decisionNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
+import { decisionNotice, prefetchAutoOffNotice, type DecisionSettings as Settings } from "./decisionCore.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 /**
@@ -35,6 +35,14 @@ export function DecisionSection(props: {
           <>
             <Show when={decisionNotice(s())}>
               <p class="inline-alert" role="status">{decisionNotice(s())}；自动选择回退到保存的基准值；预取按原规则回退，发送不受影响。</p>
+            </Show>
+            <Show when={prefetchAutoOffNotice(s())}>
+              <div class="inline-alert" role="status">
+                <span>{prefetchAutoOffNotice(s())}</span>{" "}
+                <button type="button" class="btn-secondary btn-sm" onClick={() => props.patch({ prefetch_backend: "gemini" })}>
+                  手动重新开启决策 API
+                </button>
+              </div>
             </Show>
             <h3 class="group-h">后端</h3>
             <div class="card">
@@ -162,6 +170,7 @@ export function DecisionSection(props: {
                 <div class="row"><div class="row-l"><div>升档置信门槛</div></div><input class="num" aria-label="升档置信门槛" type="number" min="0" max="1" step="0.01" value={s().tier_upgrade_threshold ?? 0.6} onInput={num((n) => props.patch({ tier_upgrade_threshold: n }))} /></div>
                 <div class="row"><div class="row-l"><div>降档置信门槛</div></div><input class="num" aria-label="降档置信门槛" type="number" min="0" max="1" step="0.01" value={s().tier_downgrade_threshold ?? 0.85} onInput={num((n) => props.patch({ tier_downgrade_threshold: n }))} /></div>
                 <div class="row"><div class="row-l"><div>防滑坡保护轮数</div></div><input class="num" aria-label="防滑坡保护轮数" type="number" min="0" max="20" value={s().tier_slump_protection_turns ?? 3} onInput={num((n) => props.patch({ tier_slump_protection_turns: n }))} /></div>
+                <div class="row"><div class="row-l"><div>净收益自动关统计窗口</div><div class="row-d">统计近 N 轮 prefetch.outcome（0 表示不自动关闭，默认 50）</div></div><input class="num" aria-label="净收益自动关统计窗口" type="number" min="0" max="500" step="1" value={s().prefetch_auto_off_window ?? 50} onInput={num((n) => props.patch({ prefetch_auto_off_window: n }))} /></div>
                 <Show when={s().prefetch_backend === "gemini" || s().early_stop || s().auto_tier}>
                   <div class="row"><div class="row-l"><div>预取阈值</div><div class="row-d mono">prefetch_threshold</div></div><input class="num" aria-label="预取阈值" type="number" min="0" max="1" step="0.05" value={s().prefetch_threshold} onInput={num((n) => props.patch({ prefetch_threshold: n }))} /></div>
                   <div class="row"><div class="row-l"><div>文件相关性阈值</div><div class="row-d mono">relevance_threshold</div></div><input class="num" aria-label="文件相关性阈值" type="number" min="0" max="1" step="0.05" value={s().relevance_threshold} onInput={num((n) => props.patch({ relevance_threshold: n }))} /></div>

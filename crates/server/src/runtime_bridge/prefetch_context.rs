@@ -77,13 +77,34 @@ fn walk_workspace_recursive(root: &Path, dir: &Path, out: &mut Vec<String>, limi
     }
 }
 
+fn collect_tracked_paths(workspace_root: &Path, scan_cap: usize) -> Vec<String> {
+    collect_git_tracked_files(workspace_root, scan_cap)
+        .filter(|list| !list.is_empty())
+        .unwrap_or_else(|| {
+            let mut walked = Vec::new();
+            walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
+            walked
+        })
+}
+
+#[cfg_attr(not(test), allow(dead_code))]
 pub(crate) fn collect_prefetch_candidates(
     workspace_root: &Path,
     session_files: &[String],
     limit: usize,
 ) -> Vec<HotFile> {
-    use std::io::Read;
     let scan_cap = limit.saturating_mul(8).max(256);
+    let tracked = collect_tracked_paths(workspace_root, scan_cap);
+    collect_prefetch_candidates_from_tracked(workspace_root, session_files, tracked, limit)
+}
+
+fn collect_prefetch_candidates_from_tracked(
+    workspace_root: &Path,
+    session_files: &[String],
+    tracked: Vec<String>,
+    limit: usize,
+) -> Vec<HotFile> {
+    use std::io::Read;
     let mut ordered_paths: Vec<String> = Vec::new();
     let mut seen: BTreeSet<String> = BTreeSet::new();
     for path in session_files {
@@ -92,13 +113,6 @@ pub(crate) fn collect_prefetch_candidates(
             ordered_paths.push(norm);
         }
     }
-    let tracked = collect_git_tracked_files(workspace_root, scan_cap)
-        .filter(|list| !list.is_empty())
-        .unwrap_or_else(|| {
-            let mut walked = Vec::new();
-            walk_workspace_recursive(workspace_root, workspace_root, &mut walked, scan_cap);
-            walked
-        });
     for path in tracked {
         if seen.insert(path.clone()) {
             ordered_paths.push(path);
@@ -287,6 +301,43 @@ pub(super) fn collect_prefetch_context(
     workspace_root: &Path,
     touched_files: &[String],
 ) -> (Vec<HotFile>, String, Vec<String>, Vec<String>, u64, u64) {
+    // 并发执行工作区文件扫描（git ls-files / walk）与 SQLite 历史查询，缩短准备耗时。
+    let scan_cap = MAX_PREFETCH_CANDIDATES.saturating_mul(8).max(256);
+    let (tracked, ((ledger_text, recent_turns, db_files, tool_logs), db_ms), scan_ms) =
+        std::thread::scope(|s| {
+            let fs_handle = s.spawn(|| {
+                let t0 = std::time::Instant::now();
+                let paths = collect_tracked_paths(workspace_root, scan_cap);
+                (paths, t0.elapsed().as_millis() as u64)
+            });
+            let db_res = collect_prefetch_db(store, session_id);
+            let (tracked, scan_ms) = fs_handle.join().unwrap_or_default();
+            (tracked, db_res, scan_ms)
+        });
+    let hash_start = std::time::Instant::now();
+    let mut session_files = touched_files.to_vec();
+    session_files.extend(db_files);
+    let hot_files = collect_prefetch_candidates_from_tracked(
+        workspace_root,
+        &session_files,
+        tracked,
+        MAX_PREFETCH_CANDIDATES,
+    );
+    let fs_ms = scan_ms.max(0).saturating_add(hash_start.elapsed().as_millis() as u64);
+    return (
+        hot_files,
+        ledger_text,
+        recent_turns,
+        tool_logs,
+        fs_ms,
+        db_ms,
+    );
+}
+
+fn collect_prefetch_db(
+    store: &Store,
+    session_id: &str,
+) -> ((String, Vec<String>, Vec<String>, Vec<String>), u64) {
     let db_start = std::time::Instant::now();
     let sid = session_id.to_owned();
     let (ledger_text, hashes, db_files, tool_logs): (String, Vec<String>, Vec<String>, Vec<String>) = store
@@ -357,22 +408,7 @@ pub(super) fn collect_prefetch_context(
         .rev()
         .collect();
     let db_ms = db_start.elapsed().as_millis() as u64;
-
-    let fs_start = std::time::Instant::now();
-    let mut session_files = touched_files.to_vec();
-    session_files.extend(db_files);
-    let hot_files =
-        collect_prefetch_candidates(workspace_root, &session_files, MAX_PREFETCH_CANDIDATES);
-    let fs_ms = fs_start.elapsed().as_millis() as u64;
-
-    (
-        hot_files,
-        ledger_text,
-        recent_turns,
-        tool_logs,
-        fs_ms,
-        db_ms,
-    )
+    ((ledger_text, recent_turns, db_files, tool_logs), db_ms)
 }
 
 /// 回合结束写入预取效果事件；本回合没有注入切片时不写。

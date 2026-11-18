@@ -1,6 +1,6 @@
 //! Shared decision backend settings. Persist only a key reference or Windows DPAPI ciphertext.
 use crate::{auth::Device, runtime_bridge::ProviderRegistry, Error, Result};
-use harness_providers::decision::{DecisionConfig, protect_key};
+use harness_providers::decision::{DecisionConfig, PrefetchAutoOffStatus, protect_key};
 use serde_json::{json,Value};
 impl ProviderRegistry {
     pub fn configure_decision(&self, config:DecisionConfig) {
@@ -32,10 +32,22 @@ impl ProviderRegistry {
         let has_mode = patch.contains_key("prefetch_mode");
         let has_locate = patch.contains_key("prefetch_locate");
         for (key,value) in patch {
-            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"|"prefetch_next"|"auto_tier"|"auto_tier_mode"|"auto_tier_shadow"|"tier_upgrade_threshold"|"tier_downgrade_threshold"|"tier_slump_protection_turns"|"tier_downgrade_confirmations"|"early_stop"|"early_stop_threshold"|"early_stop_timeout_ms"|"prefetch_cost_gate"|"prefetch_prices"){return Err(Error::invalid());}
+            if !matches!(key.as_str(),"api_key_env"|"prefetch_backend"|"prefetch_threshold"|"relevance_threshold"|"max_files"|"timeout_ms"|"prefetch_locate"|"prefetch_mode"|"prefetch_subagent_timeout_ms"|"prefetch_next"|"auto_tier"|"auto_tier_mode"|"auto_tier_shadow"|"tier_upgrade_threshold"|"tier_downgrade_threshold"|"tier_slump_protection_turns"|"tier_downgrade_confirmations"|"early_stop"|"early_stop_threshold"|"early_stop_timeout_ms"|"prefetch_cost_gate"|"prefetch_prices"|"prefetch_auto_off_window"){return Err(Error::invalid());}
             saved[key]=value.clone();
         }
         let mut config:DecisionConfig=serde_json::from_value(saved)?;
+        if patch.contains_key("prefetch_backend") {
+            config.prefetch_auto_off = None;
+            if config.prefetch_backend == "gemini" {
+                if let Some(store) = self.store() {
+                    if let Ok(max_gseq) = store.read_with(|c| {
+                        Ok(c.query_row("SELECT COALESCE(MAX(gseq), 0) FROM event", [], |r| r.get::<_, i64>(0))?)
+                    }) {
+                        config.prefetch_auto_off_since_gseq = max_gseq.max(0) as u64;
+                    }
+                }
+            }
+        }
         if has_mode && matches!(config.prefetch_mode.as_str(), "local" | "low") {
             config.prefetch_locate = config.prefetch_mode.clone();
         } else if has_locate && !has_mode {
@@ -54,23 +66,155 @@ impl ProviderRegistry {
             if config.api_keys_encrypted.len()==before {return Err(Error::not_found());}
         }
         if !config.valid(){return Err(Error::invalid());}
-        {
-            let _save=self.catalog.save_lock.lock().expect("config save");
-            let path=self.catalog.path.lock().expect("config path").clone().ok_or_else(Error::internal)?;
-            let original=if path.is_file(){Some(std::fs::read(&path).map_err(|_|Error::internal())?)}else{None};
-            let mut value:Value=if let Some(bytes)=&original{serde_json::from_slice(bytes)?}else{json!({"schema_version":20})};
-            if let Some(bytes)=&original {
-                let backup=path.with_extension("json.bak-decision-settings");
-                if !backup.exists(){std::fs::write(&backup,bytes).map_err(|_|Error::internal())?;}
-            }
-            value["schema_version"]=json!(value["schema_version"].as_u64().unwrap_or(20).max(20));
-            value["decision_api"]=serde_json::to_value(&config)?;
-            if let Some(parent)=path.parent(){std::fs::create_dir_all(parent).map_err(|_|Error::internal())?;}
-            let tmp=path.with_extension("json.decision-tmp");
-            std::fs::write(&tmp,serde_json::to_vec_pretty(&value)?).map_err(|_|Error::internal())?;
-            std::fs::rename(&tmp,&path).map_err(|_|Error::internal())?;
-            self.decision.configure(config);
-        }
+        self.persist_decision_config(config, true)?;
         Ok(self.decision_get())
+    }
+
+    fn persist_decision_config(&self, config: DecisionConfig, require_path: bool) -> Result<()> {
+        let _save = self.catalog.save_lock.lock().expect("config save");
+        let path = self.catalog.path.lock().expect("config path").clone();
+        if let Some(path) = path {
+            let original = if path.is_file() {
+                Some(std::fs::read(&path).map_err(|_| Error::internal())?)
+            } else {
+                None
+            };
+            let mut value: Value = if let Some(bytes) = &original {
+                serde_json::from_slice(bytes)?
+            } else {
+                json!({"schema_version":20})
+            };
+            if let Some(bytes) = &original {
+                let backup = path.with_extension("json.bak-decision-settings");
+                if !backup.exists() {
+                    std::fs::write(&backup, bytes).map_err(|_| Error::internal())?;
+                }
+            }
+            value["schema_version"] = json!(value["schema_version"].as_u64().unwrap_or(20).max(20));
+            value["decision_api"] = serde_json::to_value(&config)?;
+            if let Some(parent) = path.parent() {
+                std::fs::create_dir_all(parent).map_err(|_| Error::internal())?;
+            }
+            let tmp = path.with_extension("json.decision-tmp");
+            std::fs::write(&tmp, serde_json::to_vec_pretty(&value)?).map_err(|_| Error::internal())?;
+            std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
+        } else if require_path {
+            return Err(Error::internal());
+        }
+        self.decision.configure(config);
+        Ok(())
+    }
+
+    /// 统计近 N 轮 prefetch.outcome 净收益；为负时自动将决策 API 分流降级为关闭（low），并写事件与持久化状态。
+    pub fn check_prefetch_auto_off(
+        &self,
+        session_id: &str,
+        input_id: Option<&str>,
+    ) -> Option<PrefetchAutoOffStatus> {
+        let current = self.decision.config();
+        if current.prefetch_backend != "gemini" || current.prefetch_auto_off_window == 0 {
+            return None;
+        }
+        let store = self.store()?;
+        let since_gseq = current.prefetch_auto_off_since_gseq as i64;
+        let window = current.prefetch_auto_off_window as i64;
+        let payloads: Vec<Value> = store
+            .read_with(|c| {
+                let mut q = c.prepare(
+                    "SELECT payload_json FROM event WHERE type='prefetch.outcome' AND gseq>?1 ORDER BY gseq DESC LIMIT ?2",
+                )?;
+                let mut rows = q.query([since_gseq, window])?;
+                let mut list = Vec::new();
+                while let Some(r) = rows.next()? {
+                    let raw: String = r.get(0)?;
+                    if let Ok(v) = serde_json::from_str::<Value>(&raw) {
+                        list.push(v);
+                    }
+                }
+                Ok(list)
+            })
+            .ok()?;
+        let summary = crate::prefetch_outcome::summarize_recent_outcomes(&payloads);
+        // 样本太少时一两轮未命中就会误关，至少攒够 min(窗口, 20) 轮再判断。
+        let min_samples = (current.prefetch_auto_off_window as usize).min(20).max(1);
+        if summary.samples < min_samples || summary.net >= 0 {
+            return None;
+        }
+        let at_ms = crate::auth::now_ms();
+        let reason = format!(
+            "近 {} 轮预取净收益为负（覆盖 {} / 重复 {} / 未命中 {}，净收益 {}），已自动关闭决策 API 分流",
+            summary.samples, summary.covered, summary.redundant, summary.miss, summary.net
+        );
+        let status = PrefetchAutoOffStatus {
+            active: true,
+            window: current.prefetch_auto_off_window,
+            samples: summary.samples,
+            covered: summary.covered,
+            redundant: summary.redundant,
+            miss: summary.miss,
+            net: summary.net,
+            at_ms,
+            reason: reason.clone(),
+        };
+        {
+            let _guard = self.catalog.save_lock.lock().expect("config save");
+            let mut next = self.decision.config();
+            if next.prefetch_backend != "gemini" || next.prefetch_auto_off_window == 0 {
+                return None;
+            }
+            next.prefetch_backend = "low".into();
+            next.prefetch_auto_off = Some(status.clone());
+            // Save config.json if configured, otherwise still update in-memory backend.
+            let path = self.catalog.path.lock().expect("config path").clone();
+            if let Some(path) = path {
+                if let Ok(original) = if path.is_file() {
+                    std::fs::read(&path).map(Some)
+                } else {
+                    Ok(None)
+                } {
+                    let mut value: Value = original
+                        .as_deref()
+                        .and_then(|b| serde_json::from_slice(b).ok())
+                        .unwrap_or_else(|| json!({"schema_version":20}));
+                    value["schema_version"] =
+                        json!(value["schema_version"].as_u64().unwrap_or(20).max(20));
+                    if let Ok(cfg_val) = serde_json::to_value(&next) {
+                        value["decision_api"] = cfg_val;
+                        if let Some(parent) = path.parent() {
+                            let _ = std::fs::create_dir_all(parent);
+                        }
+                        if let Ok(bytes) = serde_json::to_vec_pretty(&value) {
+                            let tmp = path.with_extension("json.decision-tmp");
+                            if std::fs::write(&tmp, bytes).is_ok() {
+                                let _ = std::fs::rename(&tmp, &path);
+                            }
+                        }
+                    }
+                }
+            }
+            self.decision.configure(next);
+        }
+        crate::runtime_bridge::append_observed_event(
+            &self.dispatcher,
+            session_id,
+            "prefetch.auto_off",
+            None,
+            json!({
+                "input_id": input_id,
+                "reason_code": "net_negative_auto_off",
+                "reason_label": "净收益为负，已自动关闭决策 API",
+                "reason": reason,
+                "window": status.window,
+                "samples": status.samples,
+                "covered": status.covered,
+                "redundant": status.redundant,
+                "miss": status.miss,
+                "net": status.net,
+                "at_ms": status.at_ms,
+            }),
+            None,
+            at_ms,
+        );
+        Some(status)
     }
 }

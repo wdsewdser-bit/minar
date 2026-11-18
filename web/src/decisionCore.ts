@@ -16,6 +16,18 @@ export interface DecisionSettings {
   early_stop_timeout_ms?: number;
   prefetch_cost_gate?: boolean;
   prefetch_prices?: Record<string, {input:number; output:number; cache_read:number; cache_write_5m:number; cache_write_1h:number}>;
+  prefetch_auto_off_window?: number;
+  prefetch_auto_off?: {
+    active: boolean;
+    window: number;
+    samples: number;
+    covered: number;
+    redundant: number;
+    miss: number;
+    net: number;
+    at_ms: number;
+    reason: string;
+  } | null;
   prefetch_locate: "local" | "low";
   prefetch_threshold: number;
   relevance_threshold: number;
@@ -52,11 +64,17 @@ export function decisionNotice(settings: DecisionSettings): string | null {
   if (settings.prefetch_backend !== "gemini" && !settings.early_stop && !settings.auto_tier && !settings.auto_tier_shadow) return null;
   return settings.reason ?? (settings.configured ? null : "未配置 key / 决策 API 未配置");
 }
+export function prefetchAutoOffNotice(settings: DecisionSettings): string | null {
+  const ao = settings.prefetch_auto_off;
+  if (!ao || !ao.active) return null;
+  return ao.reason || `近 ${ao.samples} 轮预取净收益为负（净收益 ${ao.net}），已自动将决策 API 分流降级为关闭`;
+}
 export function decisionPatch(s: DecisionSettings) {
   return { auto_tier:s.auto_tier ?? false, auto_tier_mode:s.auto_tier_mode ?? "effort",auto_tier_shadow:s.auto_tier_shadow??false,tier_upgrade_threshold:s.tier_upgrade_threshold??0.6,tier_downgrade_threshold:s.tier_downgrade_threshold??0.85,tier_slump_protection_turns:s.tier_slump_protection_turns??3, tier_downgrade_confirmations:s.tier_downgrade_confirmations ?? 2, api_key_env: s.api_key_env, prefetch_backend: s.prefetch_backend,
     prefetch_mode: s.prefetch_mode, prefetch_subagent_timeout_ms: s.prefetch_subagent_timeout_ms,
     early_stop_threshold:s.early_stop_threshold ?? 0.9, early_stop_timeout_ms:s.early_stop_timeout_ms ?? 6000, early_stop: s.early_stop ?? false, prefetch_next: s.prefetch_next ?? false, prefetch_cost_gate: s.prefetch_cost_gate ?? true,
     ...(s.prefetch_prices ? {prefetch_prices:s.prefetch_prices} : {}),
+    prefetch_auto_off_window: s.prefetch_auto_off_window ?? 50,
     prefetch_threshold: s.prefetch_threshold, relevance_threshold: s.relevance_threshold,
     max_files: s.max_files, timeout_ms: s.timeout_ms, prefetch_locate: s.prefetch_locate };
 }

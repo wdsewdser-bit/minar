@@ -90,9 +90,13 @@ pub(super) fn annotate_completion(timings: &Mutex<PrefetchStageTimings>, event: 
         if t.prefetch_stages.exact_slices.is_some() {
             *stages = Some(t.prefetch_stages.clone());
         }
-        // A pass records that nothing was injected, not necessarily a negative classifier result.
-        if t.prefetch_recommended && *action == harness_types::events::PrefetchAction::Pass && reason.is_none() {
-            *reason = Some("no_evidence".into());
+        if reason.is_none() {
+            if let Some(skip_reason) = &t.skip_decision_reason {
+                *reason = Some(skip_reason.clone());
+            } else if t.prefetch_recommended && *action == harness_types::events::PrefetchAction::Pass {
+                // A pass records that nothing was injected, not necessarily a negative classifier result.
+                *reason = Some("no_evidence".into());
+            }
         }
     }
 }

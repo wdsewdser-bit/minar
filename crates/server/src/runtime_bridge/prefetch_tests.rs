@@ -772,3 +772,247 @@ async fn auto_tier_and_prefetch_share_exactly_one_batched_api_request() {
     assert!(matches!(model.decision_or_low(prompt).await,Ok(PrefetchDecision::Pass)));
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst),1);
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_a_explicit_file_path_skips_decision_api_and_locates_locally() {
+    use super::decision_settings_tests::{config, mock};
+    for prefetch_next in [false, true] {
+        let f = Fixture::new();
+        let sid = f.create();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        std::fs::create_dir_all(root.join("src")).unwrap();
+        let body = (1..=60)
+            .map(|i| {
+                if i == 42 {
+                    r#"pub fn target_entry() { panic!("boom"); }"#.to_owned()
+                } else {
+                    format!("// line {i}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("
+");
+        std::fs::write(root.join("src/worker.rs"), body).unwrap();
+        let (url, hits, _seen, task) = mock(200, 0, 0.95).await;
+        let mut cfg = config(url);
+        cfg.prefetch_next = prefetch_next;
+        f.service.registry.configure_decision(cfg);
+
+        let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+        let timings = Arc::new(Mutex::new(PrefetchStageTimings {
+            input_id: "rule-a".into(),
+            ..Default::default()
+        }));
+        let model = Arc::new(ProviderPrefetchModel {
+            registry: f.service.registry.clone(),
+            session_id: sid.clone(),
+            workspace_root: root,
+            timings: Arc::clone(&timings),
+            tool_runner: None,
+        });
+        let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+            .run(
+                &HarnessFeatures::ultra_saver(),
+                &router,
+                PrefetchInput {
+                    input_id: harness_types::InputId::new("rule-a"),
+                    skip_prefetch: false,
+                    workspace_root: f.service.resolve_workspace_path("isolated").unwrap(),
+                    ledger_and_notes: String::new(),
+                    hot_files: vec![],
+                    recent_text_turns: vec![],
+                    recent_tool_outputs: vec![],
+                    user_text: "请看 src/worker.rs:40-44 为什么报错".into(),
+                    screenshots: vec![],
+                    main_supports_vision: false,
+                },
+            )
+            .await;
+        prefetch_next::annotate_completion(&timings, &mut out.event);
+        commit_persistent_event(&f.service.dispatcher, &sid, None, &out.event).unwrap();
+
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "rule (a) must not call decision API");
+        assert!(f.events(&sid, "decision.completed").is_empty());
+        assert_eq!(out.action, harness_types::events::PrefetchAction::Prefetch);
+        assert!(out.harness_notes[0].1.contains("target_entry"));
+        let completed = &f.events(&sid, "prefetch.completed")[0];
+        assert_eq!(completed["reason_code"], "precise_local");
+        assert_eq!(completed["reason_label"], "本地精确定位完成");
+        task.abort();
+        let _ = task.await;
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let (url, hits, _seen, task) = mock(200, 0, 0.95).await;
+    let mut cfg = config(url);
+    cfg.prefetch_next = true;
+    f.service.registry.configure_decision(cfg);
+
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let timings = Arc::new(Mutex::new(PrefetchStageTimings {
+        input_id: "rule-b".into(),
+        ..Default::default()
+    }));
+    let model = Arc::new(ProviderPrefetchModel {
+        registry: f.service.registry.clone(),
+        session_id: sid.clone(),
+        workspace_root: root.clone(),
+        timings: Arc::clone(&timings),
+        tool_runner: None,
+    });
+    let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+        .run(
+            &HarnessFeatures::ultra_saver(),
+            &router,
+            PrefetchInput {
+                input_id: harness_types::InputId::new("rule-b"),
+                skip_prefetch: false,
+                workspace_root: root,
+                ledger_and_notes: String::new(),
+                hot_files: vec![],
+                recent_text_turns: vec![],
+                recent_tool_outputs: vec![],
+                user_text: "解释一下为什么这样设计".into(),
+                screenshots: vec![],
+                main_supports_vision: false,
+            },
+        )
+        .await;
+    prefetch_next::annotate_completion(&timings, &mut out.event);
+    commit_persistent_event(&f.service.dispatcher, &sid, None, &out.event).unwrap();
+
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "rule (b) must not call decision API");
+    assert!(f.events(&sid, "decision.completed").is_empty());
+    assert_eq!(out.action, harness_types::events::PrefetchAction::Skipped);
+    let completed = &f.events(&sid, "prefetch.completed")[0];
+    assert_eq!(completed["reason_code"], "no_source_workset");
+    assert_eq!(completed["reason_label"], "没有可定位的源码文件");
+    task.abort();
+    let _ = task.await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
+    use super::decision_settings_tests::{config, mock};
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("source.rs"), "pub fn helper() {}
+").unwrap();
+    let cfg_path = f._dir.path().join("config.json");
+    std::fs::write(&cfg_path, r#"{"schema_version":20}"#).unwrap();
+    f.service.registry.configure_catalog(cfg_path.clone(), vec![]);
+
+    let (url, hits, _seen, task) = mock(200, 0, 0.1).await;
+    let mut cfg = config(url);
+    cfg.prefetch_next = true;
+    cfg.prefetch_auto_off_window = 3;
+    f.service.registry.configure_decision(cfg);
+
+    // Older positive outcome outside the 3-turn window must not prevent auto-off.
+    append_observed_event(
+        &f.service.dispatcher,
+        &sid,
+        "prefetch.outcome",
+        None,
+        json!({"schema_version": 2, "counts": {"covered": 50, "redundant": 0, "miss": 0}}),
+        None,
+        auth::now_ms(),
+    );
+    // Latest 3 outcomes have covered=1, redundant=2, miss=2 => net = -3 < 0.
+    for (cov, red, mis) in [(1, 0, 1), (0, 1, 1), (0, 1, 0)] {
+        append_observed_event(
+            &f.service.dispatcher,
+            &sid,
+            "prefetch.outcome",
+            None,
+            json!({"schema_version": 2, "counts": {"covered": cov, "redundant": red, "miss": mis}}),
+            None,
+            auth::now_ms(),
+        );
+    }
+
+    let router = TierRouter::new(f.service.load_tier_config(&sid, Tier::Low, None).unwrap()).unwrap();
+    let run_turn = |inp: &str| {
+        let timings = Arc::new(Mutex::new(PrefetchStageTimings {
+            input_id: inp.into(),
+            ..Default::default()
+        }));
+        let model = Arc::new(ProviderPrefetchModel {
+            registry: f.service.registry.clone(),
+            session_id: sid.clone(),
+            workspace_root: root.clone(),
+            timings: Arc::clone(&timings),
+            tool_runner: None,
+        });
+        let r = router.clone();
+        let d = f.service.dispatcher.clone();
+        let s = sid.clone();
+        let wr = root.clone();
+        let inp_owned = inp.to_owned();
+        async move {
+            let mut out = SmartSlicePrefetcher::new(model, Arc::new(NoopPrefetchEvents))
+                .run(
+                    &HarnessFeatures::ultra_saver(),
+                    &r,
+                    PrefetchInput {
+                        input_id: harness_types::InputId::new(&inp_owned),
+                        skip_prefetch: false,
+                        workspace_root: wr,
+                        ledger_and_notes: String::new(),
+                        hot_files: vec![HotFile {
+                            path: "source.rs".into(),
+                            current_blob_hash: "a".repeat(64),
+                        }],
+                        recent_text_turns: vec![],
+                        recent_tool_outputs: vec![],
+                        user_text: "trace helper behavior".into(),
+                        screenshots: vec![],
+                        main_supports_vision: false,
+                    },
+                )
+                .await;
+            prefetch_next::annotate_completion(&timings, &mut out.event);
+            commit_persistent_event(&d, &s, None, &out.event).unwrap();
+            out
+        }
+    };
+
+    let out1 = run_turn("auto-off-1").await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "auto-off must block decision API call");
+    assert_eq!(out1.action, harness_types::events::PrefetchAction::Skipped);
+    let state = f.service.registry.decision_get();
+    assert_eq!(state["prefetch_backend"], "low");
+    assert_eq!(state["prefetch_auto_off"]["active"], true);
+    assert_eq!(state["prefetch_auto_off"]["net"], -3);
+    assert_eq!(state["prefetch_auto_off"]["samples"], 3);
+    let ao_events = f.events(&sid, "prefetch.auto_off");
+    assert_eq!(ao_events.len(), 1);
+    assert_eq!(ao_events[0]["reason_code"], "net_negative_auto_off");
+    assert_eq!(ao_events[0]["net"], -3);
+    let completed = &f.events(&sid, "prefetch.completed")[0];
+    assert_eq!(completed["reason_code"], "net_negative_auto_off");
+    assert_eq!(completed["reason_label"], "净收益为负，已自动关闭决策 API");
+
+    // Manual re-enable clears auto-off and advances watermark past old negative events.
+    let reenabled = f
+        .service
+        .registry
+        .decision_set(&f.admin, json!({"config": {"prefetch_backend": "gemini"}}))
+        .unwrap();
+    assert_eq!(reenabled["prefetch_backend"], "gemini");
+    assert!(reenabled["prefetch_auto_off"].is_null());
+
+    let out2 = run_turn("auto-off-2").await;
+    assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1, "re-enabled backend must call decision API again");
+    assert_eq!(out2.action, harness_types::events::PrefetchAction::Pass);
+
+    task.abort();
+    let _ = task.await;
+}
