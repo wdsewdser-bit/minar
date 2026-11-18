@@ -1,4 +1,4 @@
-import { createSignal, For, onMount, Show } from "solid-js";
+import { createEffect, createSignal, For, onCleanup, onMount, Show } from "solid-js";
 import {
   ANODE_DEFAULT_SERVER,
   formatMcpStatusText,
@@ -56,6 +56,24 @@ export function McpSettings(props: McpSettingsProps) {
 
   onMount(() => void refresh());
 
+  // Poll only while a probe is pending. A poll updates status, never unsaved edits.
+  createEffect(() => {
+    const current = state();
+    const load = props.load;
+    if (busy() || !load || !current?.runtime.servers.some(s => s.state === "connecting")) return;
+    let stale = false;
+    const poll = async () => {
+      try {
+        const next = await load();
+        if (!stale) setState(next);
+      } catch {
+        if (!stale) timer = setTimeout(poll, 1000);
+      }
+    };
+    let timer = setTimeout(poll, 500);
+    onCleanup(() => { stale = true; clearTimeout(timer); });
+  });
+
   const saveConfig = async (next: McpConfig, msg = "已保存并应用 MCP 配置") => {
     if (!props.save) return;
     setBusy(true);
@@ -80,7 +98,7 @@ export function McpSettings(props: McpSettingsProps) {
     try {
       const res = await props.reconnect(server);
       applyResponse(res);
-      setNotice(server ? "已重连 " + server : "已重连全部已启用 MCP 服务器");
+      setNotice(server ? "已请求重连 " + server : "已请求重连全部已启用 MCP 服务器");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     } finally {
@@ -127,7 +145,7 @@ export function McpSettings(props: McpSettingsProps) {
       setNewArgs("");
       setNewEnv("{}");
       setNewAllow("");
-      void saveConfig(next, "已添加并连接 MCP 服务器 '" + name + "'");
+      void saveConfig(next, "已添加 MCP 服务器 '" + name + "'");
     } catch (e) {
       setError(e instanceof Error ? e.message : String(e));
     }

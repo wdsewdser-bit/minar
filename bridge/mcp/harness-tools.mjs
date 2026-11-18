@@ -252,6 +252,8 @@ export async function forwardToolCall(endpoint, token, payload) {
 }
 
 export function createMcpHandler(env = process.env) {
+  const server = env.HARNESS_MCP_SERVER;
+  const prefix = server ? `mcp__${server}__` : '';
   return async function handleMessage(msg) {
     if (!msg || typeof msg !== 'object') return null;
     const { id, method, params } = msg;
@@ -275,18 +277,20 @@ export function createMcpHandler(env = process.env) {
 
     if (method === 'tools/list') {
       const available = hasHarnessEnv(env);
-      const tools = available ? harnessToolsForEnv(env) : [];
+      const tools = available && !server ? harnessToolsForEnv(env) : [];
       const catalog = env.HARNESS_MCP_CATALOG;
       if (available && catalog && env.HARNESS_READONLY !== 'true') {
         const data = await requestHarness(env.HARNESS_MCP_ENDPOINT.trim(), env.HARNESS_MCP_TOKEN.trim(), { catalog });
         if (!Array.isArray(data.tools)) throw new Error('MCP_INVALID_CATALOG: expected tools array');
-        tools.push(...data.tools);
+        tools.push(...(server
+          ? data.tools.filter(tool => tool.name.startsWith(prefix)).map(tool => ({ ...tool, name: tool.name.slice(prefix.length) }))
+          : data.tools));
       }
       return { jsonrpc: '2.0', id, result: { tools } };
     }
 
     if (method === 'tools/call') {
-      if (!hasHarnessEnv(env)) {
+      if (!hasHarnessEnv(env) || (server && (!env.HARNESS_MCP_CATALOG || env.HARNESS_READONLY === 'true'))) {
         return {
           jsonrpc: '2.0',
           id,
@@ -306,7 +310,7 @@ export function createMcpHandler(env = process.env) {
       const name = String(params?.name ?? '');
       const args = params?.arguments && typeof params.arguments === 'object' ? params.arguments : {};
       const result = await forwardToolCall(endpoint, token, {
-        name,
+        name: prefix + name,
         arguments: args,
         call_id: String(id),
       });

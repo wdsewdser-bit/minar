@@ -6,9 +6,14 @@ const sid='11111111-1111-4111-8111-111111111111';
 function messages() {return [{type:'system',subtype:'init',session_id:sid},{type:'assistant',uuid:'a1',session_id:sid,message:{role:'assistant',content:[{type:'text',text:'OK'}],usage:{input_tokens:1,cache_read_input_tokens:2048,cache_creation_input_tokens:0,output_tokens:1}}},{type:'result',subtype:'success',session_id:sid,is_error:false,result:'OK',usage:{input_tokens:1,cache_read_input_tokens:2048,cache_creation_input_tokens:0,output_tokens:1},total_cost_usd:0.0002}];}
 test('ephemeral fork reuses real options, preserves identity and emits no session messages',async()=>{
  const calls=[],events=[];
- const s=new ClaudeBridgeSession({selfCheckRunner:check,emitEvent:e=>events.push(e),sdkQuery:args=>{calls.push(args);return (async function*(){yield* messages();})();}});
- const harness = catalog => ({ harness: { command: 'node', args: ['harness-tools.mjs'], alwaysLoad: true,
-   env: { HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:1/mcp/tool', HARNESS_MCP_TOKEN: 'test', ...(catalog && { HARNESS_MCP_CATALOG: catalog }) } } });
+ const s=new ClaudeBridgeSession({selfCheckFn:check,emitEvent:e=>events.push(e),sdkQuery:args=>{calls.push(args);return (async function*(){yield* messages();})();}});
+ const harness = catalog => {
+   const base = { command: 'node', args: ['harness-tools.mjs'], alwaysLoad: true,
+     env: { HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:1/mcp/tool', HARNESS_MCP_TOKEN: 'test' } };
+   return { harness: base, ...(catalog && { fake: { ...base, env: {
+     ...base.env, HARNESS_MCP_CATALOG: catalog, HARNESS_MCP_SERVER: 'fake',
+   } } }) };
+ };
  await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5',system_prompt:'stable-prefix',mcp_servers:harness()});
  const t=await s.sendTurn({prompt:'baseline',effort:'high',max_thinking_tokens:1024,mcp_servers:harness('first')});await t.completion;
  const before=events.length, summary=structuredClone(s.lastTurnSummary), id=s.sessionId;
@@ -18,16 +23,18 @@ test('ephemeral fork reuses real options, preserves identity and emits no sessio
  for(const k of ['cwd','systemPrompt','model','effort','maxThinkingTokens','tools','allowedTools','mcpServers','extraArgs','settingSources']) assert.deepEqual(fork[k],real[k],k);
  assert.equal(fork.resume,id);assert.equal(fork.forkSession,true);assert.equal(fork.persistSession,false);assert.equal(fork.env.CLAUDE_CODE_MAX_OUTPUT_TOKENS,'1025');
  assert.deepEqual(fork.mcpServers, harness('first'));
+ assert.deepEqual(real.allowedTools, ['mcp__harness__*', 'mcp__fake__*']);
  // The Node bridge stays open but starts a new SDK query with the next catalog.
  await (await s.sendTurn({prompt:'after reconnect',mcp_servers:harness('changed')})).completion;
  assert.deepEqual(calls[2].options.mcpServers, harness('changed'));
  await (await s.sendTurn({prompt:'after disabling',mcp_servers:harness()})).completion;
  assert.deepEqual(calls[3].options.mcpServers, harness());
+ assert.deepEqual(calls[3].options.allowedTools, ['mcp__harness__*']);
  await s.stop();
 });
 test('real turn waits for fork to drain and never runs concurrently',async()=>{
  let release,entered;const waiting=new Promise(r=>release=r),ready=new Promise(r=>entered=r);let calls=0,probing=false;
- const s=new ClaudeBridgeSession({selfCheckRunner:check,sdkQuery:({options})=>(async function*(){calls++;if(options.forkSession){probing=true;entered();await waiting;probing=false;}else assert.equal(probing,false);yield*messages();})()});
+ const s=new ClaudeBridgeSession({selfCheckFn:check,sdkQuery:({options})=>(async function*(){calls++;if(options.forkSession){probing=true;entered();await waiting;probing=false;}else assert.equal(probing,false);yield*messages();})()});
  await s.initialize({cwd:process.cwd(),model:'claude-haiku-5-5'});await(await s.sendTurn({prompt:'baseline'})).completion;
  const probe=s.cacheKeepalive();await ready;const next=s.sendTurn({prompt:'real next'});await Promise.resolve();assert.equal(calls,2);await assert.rejects(s.cacheKeepalive(),/already running/);release();await probe;await(await next).completion;assert.equal(calls,3);await s.stop();
 });

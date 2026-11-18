@@ -22,7 +22,15 @@ function recoverToolExcerpt(json:string):string{
   return content??unescapeExcerpt(json);
 }
 
-const isMcpTool=(name:string|undefined)=>name?.startsWith("mcp__");
+export function toolDisplayName(name: string): string {
+  // These names were persisted before the bridge/catalog agreed on a canonical name.
+  const unwrapped = name.replace(/^(?:mcp_harness_|mcp__harness__)(?=mcp__)/, "");
+  if (/^mcp__.+?__.+$/.test(unwrapped)) return unwrapped;
+  const anode = /^mcp__anode_(.+)$/.exec(unwrapped);
+  return anode ? `mcp__anode__${anode[1]}` : unwrapped;
+}
+
+const isMcpTool=(name:string|undefined)=>name && toolDisplayName(name).startsWith("mcp__");
 
 function parseJson(text:string):unknown{
   try{return JSON.parse(text);}catch{return undefined;}

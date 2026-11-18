@@ -203,6 +203,7 @@ pub struct ProviderRegistry {
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
+    pub(crate) mcp_settings_write: Mutex<()>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,

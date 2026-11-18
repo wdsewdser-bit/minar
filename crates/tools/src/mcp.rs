@@ -150,6 +150,16 @@ pub fn is_mcp_tool_name(name: &str) -> bool {
     !name.starts_with("mcp__harness__") && parse_mcp_tool_name(name).is_some()
 }
 
+/// Old Anode events used a single separator. Do not guess a server for other legacy names.
+pub fn restore_legacy_anode_tool_name(name: &str) -> String {
+    if parse_mcp_tool_name(name).is_none() {
+        if let Some(tool) = name.strip_prefix("mcp__anode_").filter(|tool| !tool.is_empty()) {
+            return qualify_mcp_tool_name("anode", tool);
+        }
+    }
+    name.to_owned()
+}
+
 /// 对工具定义列表按 (server, tool) 稳定排序，确保前缀序列化逐字节一致。
 pub fn sort_mcp_tool_values(tools: &mut [Value]) {
     tools.sort_by(|a, b| {
@@ -202,6 +212,7 @@ impl McpToolInfo {
 #[serde(rename_all = "snake_case")]
 pub enum McpConnectionState {
     Disabled,
+    Connecting,
     Connected,
     Disconnected,
     Error,
@@ -329,10 +340,15 @@ impl LiveStdioConnection {
         method: &str,
         params: Value,
         timeout: Duration,
+        cancelled: &impl Fn() -> bool,
     ) -> Result<Value, String> {
         let (id, mut rx) = self.send_request_rx(method, params)?;
         let deadline = Instant::now() + timeout;
         loop {
+            if cancelled() {
+                self.pending.lock().expect("pending").remove(&id);
+                return Err("MCP probe cancelled".to_owned());
+            }
             match rx.try_recv() {
                 Ok(Ok(val)) => return Ok(val),
                 Ok(Err(rpc_err)) => return Err(rpc_err.format()),
@@ -429,6 +445,7 @@ fn bounded_wait(child: &mut Child, deadline: Instant) -> Option<ExitStatus> {
 
 enum ServerSlot {
     Disabled,
+    Connecting(u64),
     Connected(Arc<LiveStdioConnection>),
     Error(String),
 }
@@ -442,11 +459,16 @@ pub struct McpCatalogSnapshot {
     pub instructions_entries: Vec<String>,
 }
 
+type McpProbe = (String, McpServerConfig, u64);
+
 struct McpHostInner {
     config: Mutex<McpConfig>,
     slots: Mutex<BTreeMap<String, ServerSlot>>,
     snapshot: Mutex<McpCatalogSnapshot>,
     op_lock: Mutex<()>,
+    updates: Mutex<()>,
+    next_probe: AtomicU64,
+    retired: Mutex<Vec<Arc<LiveStdioConnection>>>,
     shutting_down: AtomicBool,
 }
 
@@ -470,6 +492,9 @@ impl McpHost {
                 slots: Mutex::new(BTreeMap::new()),
                 snapshot: Mutex::new(McpCatalogSnapshot::default()),
                 op_lock: Mutex::new(()),
+                updates: Mutex::new(()),
+                next_probe: AtomicU64::new(1),
+                retired: Mutex::new(Vec::new()),
                 shutting_down: AtomicBool::new(false),
             }),
         };
@@ -513,106 +538,128 @@ impl McpHost {
             .cloned()
     }
 
-    /// 同步应用配置：断开已移除/禁用/变更的服务器，连接新增/变更的启用服务器并刷新工具表。
-    pub fn apply_config_sync(&self, cfg: McpConfig) -> McpCatalogSnapshot {
-        let _op = self.inner.op_lock.lock().expect("mcp_op");
-        if self.inner.shutting_down.load(Ordering::Acquire) {
-            return self.snapshot();
-        }
-        let prev_slots = {
-            let mut guard = self.inner.slots.lock().expect("mcp_slots");
-            std::mem::take(&mut *guard)
-        };
-        let mut reusable: BTreeMap<String, Arc<LiveStdioConnection>> = BTreeMap::new();
-        for (name, slot) in prev_slots {
-            match slot {
-                ServerSlot::Connected(conn) => {
-                    let keep = cfg
-                        .servers
-                        .get(&name)
-                        .is_some_and(|new_cfg| new_cfg.enabled && new_cfg == &conn.config && conn.is_alive());
-                    if keep {
-                        reusable.insert(name, conn);
-                    } else {
-                        conn.teardown();
-                    }
-                }
-                ServerSlot::Disabled | ServerSlot::Error(_) => {}
-            }
-        }
-
-        let mut next_slots = BTreeMap::new();
-        for (name, srv_cfg) in &cfg.servers {
-            if !srv_cfg.enabled {
-                next_slots.insert(name.clone(), ServerSlot::Disabled);
-                continue;
-            }
-            if let Some(conn) = reusable.remove(name) {
-                next_slots.insert(name.clone(), ServerSlot::Connected(conn));
-                continue;
-            }
-            match connect_stdio_server(name, srv_cfg) {
-                Ok(conn) => {
-                    next_slots.insert(name.clone(), ServerSlot::Connected(Arc::new(conn)));
-                }
-                Err(err) => {
-                    eprintln!("[mcp-host] failed to connect MCP server '{name}': {err}");
-                    next_slots.insert(name.clone(), ServerSlot::Error(err));
-                }
-            }
-        }
-
-        *self.inner.config.lock().expect("mcp_config") = cfg;
-        *self.inner.slots.lock().expect("mcp_slots") = next_slots;
-        self.rebuild_snapshot()
+    /// Publish desired configuration before starting any stdio work.
+    pub fn apply_config_background(&self, cfg: McpConfig) {
+        self.spawn_probes(self.publish_config(Some(cfg), None).unwrap_or_default());
     }
 
-    /// 重连指定或全部已启用的 MCP 服务器，并刷新工具表。
+    pub fn reconnect_server_background(&self, server: Option<&str>) -> Result<(), String> {
+        self.spawn_probes(self.publish_config(None, server)?);
+        Ok(())
+    }
+
+    pub fn apply_config_sync(&self, cfg: McpConfig) -> McpCatalogSnapshot {
+        self.probe(self.publish_config(Some(cfg), None).unwrap_or_default());
+        self.snapshot()
+    }
+
     pub fn reconnect_server_sync(&self, server: Option<&str>) -> Result<McpCatalogSnapshot, String> {
-        let _op = self.inner.op_lock.lock().expect("mcp_op");
+        self.probe(self.publish_config(None, server)?);
+        Ok(self.snapshot())
+    }
+
+    // Only this short critical section changes desired state. No child process I/O here.
+    fn publish_config(&self, config: Option<McpConfig>, target: Option<&str>) -> Result<Vec<McpProbe>, String> {
+        let _update = self.inner.updates.lock().expect("mcp updates");
         if self.inner.shutting_down.load(Ordering::Acquire) {
             return Err("MCP host is shutting down".to_owned());
         }
-        let cfg = self.inner.config.lock().expect("mcp_config").clone();
-        if let Some(target) = server {
+        let force = config.is_none();
+        let mut current = self.inner.config.lock().expect("mcp_config");
+        let cfg = config.as_ref().unwrap_or(&current);
+        if let Some(target) = target {
             if !cfg.servers.contains_key(target) {
                 return Err(format!("unknown MCP server: {target}"));
             }
         }
-
-        let targets: Vec<String> = match server {
-            Some(s) => vec![s.to_owned()],
-            None => cfg.servers.keys().cloned().collect(),
-        };
-
-        for name in targets {
-            let old = self.inner.slots.lock().expect("mcp_slots").remove(&name);
-            if let Some(ServerSlot::Connected(conn)) = old {
-                conn.teardown();
-            }
-            let Some(srv_cfg) = cfg.servers.get(&name) else {
-                continue;
+        let mut slots = self.inner.slots.lock().expect("mcp_slots");
+        let mut retired = self.inner.retired.lock().expect("mcp retired connections");
+        let mut prev = std::mem::take(&mut *slots);
+        let mut probes = Vec::new();
+        for (name, srv) in &cfg.servers {
+            let old = prev.remove(name);
+            let forced = force && target.is_none_or(|target| target == name);
+            let keep = !forced && (force || current.servers.get(name) == Some(srv))
+                && match old.as_ref() {
+                    Some(ServerSlot::Connected(conn)) => conn.is_alive() || force,
+                    Some(ServerSlot::Connecting(_)) => true,
+                    Some(ServerSlot::Error(_)) => force,
+                    _ => false,
+                };
+            let slot = if !srv.enabled {
+                prev.extend(old.map(|slot| (name.clone(), slot)));
+                ServerSlot::Disabled
+            } else if keep {
+                old.expect("existing MCP slot")
+            } else {
+                prev.extend(old.map(|slot| (name.clone(), slot)));
+                let generation = self.inner.next_probe.fetch_add(1, Ordering::Relaxed);
+                probes.push((name.clone(), srv.clone(), generation));
+                ServerSlot::Connecting(generation)
             };
-            if !srv_cfg.enabled {
-                self.inner
-                    .slots
-                    .lock()
-                    .expect("mcp_slots")
-                    .insert(name, ServerSlot::Disabled);
-                continue;
-            }
-            let next = match connect_stdio_server(&name, srv_cfg) {
-                Ok(conn) => ServerSlot::Connected(Arc::new(conn)),
-                Err(err) => ServerSlot::Error(err),
-            };
-            self.inner
-                .slots
-                .lock()
-                .expect("mcp_slots")
-                .insert(name, next);
+            slots.insert(name.clone(), slot);
         }
+        retired.extend(prev.into_values().filter_map(|slot| match slot {
+            ServerSlot::Connected(conn) => Some(conn),
+            _ => None,
+        }));
+        drop(retired);
+        drop(slots);
+        if let Some(cfg) = config {
+            *current = cfg;
+        }
+        drop(current);
+        self.rebuild_snapshot();
+        Ok(probes)
+    }
 
-        Ok(self.rebuild_snapshot())
+    fn spawn_probes(&self, probes: Vec<McpProbe>) {
+        if probes.is_empty() && self.inner.retired.lock().expect("mcp retired connections").is_empty() {
+            return;
+        }
+        let host = self.clone();
+        std::thread::spawn(move || host.probe(probes));
+    }
+
+    fn probe_is_current(&self, name: &str, generation: u64) -> bool {
+        !self.inner.shutting_down.load(Ordering::Acquire)
+            && matches!(self.inner.slots.lock().expect("mcp_slots").get(name),
+                Some(ServerSlot::Connecting(current)) if *current == generation)
+    }
+
+    fn teardown_retired(&self) {
+        let retired = std::mem::take(&mut *self.inner.retired.lock().expect("mcp retired connections"));
+        for conn in retired {
+            conn.teardown();
+        }
+    }
+
+    fn probe(&self, probes: Vec<McpProbe>) {
+        let _op = self.inner.op_lock.lock().expect("mcp_op");
+        self.teardown_retired();
+        for (name, cfg, generation) in probes {
+            let current = || self.probe_is_current(&name, generation);
+            if !current() {
+                continue;
+            }
+            let result = connect_stdio_server(&name, &cfg, &|| !current());
+            let _update = self.inner.updates.lock().expect("mcp updates");
+            if !current() {
+                // Dropping a connection can wait on its child process; do it outside the state lock.
+                drop(_update);
+                drop(result);
+                continue;
+            }
+            let slot = match result {
+                Ok(conn) => ServerSlot::Connected(Arc::new(conn)),
+                Err(err) => {
+                    eprintln!("[mcp-host] failed to connect MCP server '{name}': {err}");
+                    ServerSlot::Error(err)
+                }
+            };
+            self.inner.slots.lock().expect("mcp_slots").insert(name, slot);
+            self.rebuild_snapshot();
+        }
     }
 
     fn rebuild_snapshot(&self) -> McpCatalogSnapshot {
@@ -620,8 +667,8 @@ impl McpHost {
         let mut by_qualified_name = HashMap::new();
         let mut instructions_entries = Vec::new();
 
+        let slots = self.inner.slots.lock().expect("mcp_slots");
         {
-            let slots = self.inner.slots.lock().expect("mcp_slots");
             for (server, slot) in slots.iter() {
                 if let ServerSlot::Connected(conn) = slot {
                     if conn.is_alive() {
@@ -714,10 +761,10 @@ impl McpHost {
                     instructions: None,
                     pid: None,
                 },
-                Some(ServerSlot::Disabled) | None => McpServerRuntimeStatus {
+                Some(ServerSlot::Connecting(_)) | Some(ServerSlot::Disabled) | None => McpServerRuntimeStatus {
                     name: name.clone(),
                     enabled: srv.enabled,
-                    state: McpConnectionState::Disabled,
+                    state: if srv.enabled { McpConnectionState::Connecting } else { McpConnectionState::Disabled },
                     error: None,
                     tool_count: 0,
                     tools: Vec::new(),
@@ -726,6 +773,11 @@ impl McpHost {
                 },
             })
             .collect()
+    }
+
+    pub fn settings_json(&self) -> Value {
+        let _update = self.inner.updates.lock().expect("mcp updates");
+        json!({ "config": self.config(), "runtime": self.status_json() })
     }
 
     pub fn status_json(&self) -> Value {
@@ -817,6 +869,7 @@ impl McpHost {
             match slots.get(server) {
                 Some(ServerSlot::Connected(conn)) if conn.is_alive() => Ok(Some(Arc::clone(conn))),
                 Some(ServerSlot::Connected(_)) | Some(ServerSlot::Error(_)) => Ok(None),
+                Some(ServerSlot::Connecting(_)) => Err(format!("MCP server '{server}' is still connecting")),
                 Some(ServerSlot::Disabled) => Err(format!("MCP server '{server}' is disabled")),
                 None => Err(format!("MCP server '{server}' is not configured")),
             }
@@ -842,16 +895,19 @@ impl McpHost {
     pub fn shutdown(&self) {
         self.inner.shutting_down.store(true, Ordering::Release);
         let _op = self.inner.op_lock.lock().expect("mcp_op");
+        let update = self.inner.updates.lock().expect("mcp updates");
         let slots = {
             let mut guard = self.inner.slots.lock().expect("mcp_slots");
             std::mem::take(&mut *guard)
         };
+        self.rebuild_snapshot();
+        drop(update);
+        self.teardown_retired();
         for (_, slot) in slots {
             if let ServerSlot::Connected(conn) = slot {
                 conn.teardown();
             }
         }
-        self.rebuild_snapshot();
     }
 }
 
@@ -867,7 +923,11 @@ impl Drop for McpHostInner {
     }
 }
 
-fn connect_stdio_server(server_name: &str, cfg: &McpServerConfig) -> Result<LiveStdioConnection, String> {
+fn connect_stdio_server(
+    server_name: &str,
+    cfg: &McpServerConfig,
+    cancelled: &impl Fn() -> bool,
+) -> Result<LiveStdioConnection, String> {
     let mut cmd = harness_process::command(cfg.command.trim());
     cmd.args(&cfg.args);
     cmd.envs(&cfg.env);
@@ -1061,6 +1121,7 @@ fn connect_stdio_server(server_name: &str, cfg: &McpServerConfig) -> Result<Live
             }
         }),
         timeout,
+        cancelled,
     ) {
         Ok(v) => v,
         Err(e) => {
@@ -1091,7 +1152,7 @@ fn connect_stdio_server(server_name: &str, cfg: &McpServerConfig) -> Result<Live
             Some(c) => json!({ "cursor": c }),
             None => json!({}),
         };
-        let page = match conn.call_blocking("tools/list", params, timeout) {
+        let page = match conn.call_blocking("tools/list", params, timeout, cancelled) {
             Ok(v) => v,
             Err(e) => {
                 conn.teardown();

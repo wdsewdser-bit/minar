@@ -13,7 +13,7 @@ export interface McpConfig {
   servers: Record<string, McpServerConfig>;
 }
 
-export type McpConnectionState = "disabled" | "connected" | "disconnected" | "error";
+export type McpConnectionState = "disabled" | "connecting" | "connected" | "disconnected" | "error";
 
 export interface McpServerStatus {
   name: string;
@@ -145,6 +145,7 @@ export function parseEnvJson(raw: string): Record<string, string> {
 
 export function formatMcpStatusText(status?: McpServerStatus): string {
   if (!status || status.state === "disabled") return "未启用";
+  if (status.state === "connecting") return "连接中…";
   if (status.state === "connected") {
     const pid = status.pid ? " · PID " + status.pid : "";
     return "已连接 · " + status.tool_count + " 个工具" + pid;
