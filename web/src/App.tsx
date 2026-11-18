@@ -144,7 +144,8 @@ export function App() {
       if (status === "connected") {
         void buildVersion.check();
         // 重连成功后再对一次目录，补上离线期间新建的会话 / Re-list after a reconnect to catch sessions created offline.
-        if (connectedBefore) void refreshSessionDirectory();
+        // 重连后供应商和档位也要重拉：首次加载若恰逢断线，否则会一直显示“没有可用的供应商” / Also refetch providers and tiers, or a bootstrap that hit a dropped socket leaves them empty until reload.
+        if (connectedBefore) { void refreshSessionDirectory(); void safeRpc(refreshProviders); }
         connectedBefore = true;
       }
     },
