@@ -296,7 +296,6 @@ impl AppConfig {
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
         registry.configure_decision(self.decision_api.clone());
         registry.set_config_model_overrides(self.model_overrides.clone());
-        registry.set_agy_context_windows(self.agy_context_windows.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
             context_windows: self.agy_context_windows.clone(),
             agent_owner: data,

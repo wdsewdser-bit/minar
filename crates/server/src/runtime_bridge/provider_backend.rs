@@ -356,13 +356,16 @@ impl RuntimeBackend for ProviderRegistry {
         let keeper = Arc::clone(&self.cache_keepalive);
         let keeper_policy = self.keeper_policy(&request);
         let cap_table = self.capability_table();
-        let context_window = self.model_window(request.provider_id.as_str(), &request.model_id);
         let expanded_model = provider
             .as_ref()
             .map(|entry| {
                 cap_table.expand_model(&entry.id, &entry.kind, &request.model_id, request.thinking)
             })
             .unwrap_or_else(|| request.model_id.clone());
+
+        let context_window = provider.as_ref().and_then(|entry| {
+            cap_table.context_window_for(&entry.id, &entry.kind, &expanded_model)
+        });
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -878,7 +881,7 @@ impl RuntimeBackend for ProviderRegistry {
                 }
             }
             request.model_id = expanded_model;
-            let mut wire = provider.prepare(request)?;
+            let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                 crate::cache_keepalive::set_wire_ttl(&mut wire.payload, keeper_policy.ttl_secs);
             }

@@ -235,6 +235,9 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     assert_eq!(listed["items"][0]["context_window"], 900_000);
     assert_eq!(listed["items"][0]["default_cache_ttl_secs"], 1800);
     assert_eq!(listed["items"][0]["prices"]["input"], 3.0);
+    let decision = f.service.registry.decision.config();
+    assert_eq!(decision.prefetch_prices["openai/gpt-6.1-sol"].input, 3.0);
+    assert!(!f.service.registry.decision.stored_config().prefetch_prices.contains_key("openai/gpt-6.1-sol"));
 
     // 5. features.set model_overrides & features.get roundtrip + clearing override
     f.service

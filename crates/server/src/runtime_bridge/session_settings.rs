@@ -534,12 +534,13 @@ impl RuntimeService {
 
         if scope == "machine" {
             if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
+                let table = self.registry.capability_table();
                 for (key_pair, val) in overrides {
                     let Some((prov, mod_id)) = key_pair.split_once('/') else {
                         return Err(Error::invalid());
                     };
-                    let folded = harness_providers::fold_model_id(mod_id);
-                    let meta_key = format!("model_capability_override:{prov}/{folded}");
+                    let canonical = table.get(prov, mod_id).map_or(mod_id, |e| e.model_id.as_str());
+                    let meta_key = format!("model_capability_override:{prov}/{canonical}");
                     if val.is_null() {
                         self.store.write_with(move |tx, _| {
                             tx.execute("DELETE FROM meta WHERE key=?1", [meta_key])?;

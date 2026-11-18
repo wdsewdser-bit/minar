@@ -2,7 +2,7 @@
 
 use super::*;
 use harness_providers::{
-    fold_model_id, split_effort_variant, CapabilityTable, DynamicModelCapabilities,
+    fold_model_id, CapabilityTable, DynamicModelCapabilities,
     ModelCapabilityOverride,
 };
 
@@ -33,25 +33,6 @@ impl ProviderRegistry {
             .config_model_overrides
             .lock()
             .expect("config_model_overrides") = overrides;
-    }
-
-    pub fn set_agy_context_windows(&self, windows: BTreeMap<String, u64>) {
-        if windows.is_empty() {
-            return;
-        }
-        let mut guard = self
-            .config_model_overrides
-            .lock()
-            .expect("config_model_overrides");
-        let agy_map = guard.entry("agy".to_owned()).or_default();
-        for (model, cw) in windows {
-            if cw > 0 {
-                let entry = agy_map.entry(fold_model_id(&model).to_owned()).or_default();
-                if entry.context_window.is_none() {
-                    entry.context_window = Some(cw);
-                }
-            }
-        }
     }
 
     pub fn set_agy_bridge(&self, bridge: Arc<AgyBridge>) {
@@ -150,12 +131,7 @@ impl ProviderRegistry {
         provider_id: &str,
     ) -> BTreeMap<String, DynamicModelCapabilities> {
         let mut out: BTreeMap<String, DynamicModelCapabilities> = BTreeMap::new();
-        let Some(state) = self.catalog.state_of(provider_id).or_else(|| {
-            self.catalog_list()["items"]
-                .as_array()
-                .and_then(|items| items.iter().find(|p| p["provider_id"] == provider_id))
-                .cloned()
-        }) else {
+        let Some(state) = self.catalog.state_of(provider_id) else {
             return out;
         };
 
@@ -250,7 +226,7 @@ impl ProviderRegistry {
             if let Ok(patch) = serde_json::from_str::<ModelCapabilityOverride>(&value_json) {
                 out.entry(provider.to_owned())
                     .or_default()
-                    .insert(fold_model_id(model).to_owned(), patch);
+                    .insert(model.to_owned(), patch);
             }
         }
         out
@@ -260,6 +236,7 @@ impl ProviderRegistry {
     /// Build unified capability table snapshot combining Builtin + Dynamic + Local Overrides.
     pub fn capability_table(&self) -> CapabilityTable {
         let mut table = CapabilityTable::default();
+        let builtin_prices = table.default_prices();
         let entries = self.list_entries();
         let keepalive_providers = self
             .cache_keepalive
@@ -273,15 +250,17 @@ impl ProviderRegistry {
             let mut dyn_caps = self.dynamic_provider_capabilities(&entry.id);
             let runtime_models =
                 self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
-            let mut all_raw: BTreeSet<String> = entry.models.iter().cloned().collect();
-            all_raw.extend(runtime_models);
+            let mut all_raw: BTreeSet<String> = runtime_models.into_iter().collect();
+            if let Some(state) = self.catalog.state_of(&entry.id) {
+                all_raw.extend(state["models"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_owned));
+            }
 
             if let Some(provider) = entry.provider.as_ref() {
                 let p_caps = provider.capabilities();
                 for raw in &all_raw {
-                    let base = fold_model_id(raw);
-                    if table.resolve(&entry.id, &entry.kind, base).is_none() {
-                        let c = dyn_caps.entry(base.to_owned()).or_default();
+                    if table.resolve(&entry.id, &entry.kind, raw).is_none() {
+                        let c = dyn_caps.entry(raw.clone()).or_default();
                         if c.supports_vision.is_none() {
                             c.supports_vision = Some(p_caps.supports_vision);
                         }
@@ -291,29 +270,8 @@ impl ProviderRegistry {
                     }
                 }
             }
-            if entry.kind == "agy" {
-                if let Some(agy) = self.agy_bridge() {
-                    for raw in &all_raw {
-                        let base = fold_model_id(raw);
-                        let cw_map = &agy.config().context_windows;
-                        if !cw_map.is_empty() {
-                            if let Some(&cw) = cw_map
-                                .get(raw)
-                                .or_else(|| cw_map.get(base))
-                                .filter(|&&n| n > 0)
-                            {
-                                let c = dyn_caps.entry(base.to_owned()).or_default();
-                                if c.context_window.is_none() {
-                                    c.context_window = Some(cw);
-                                }
-                            }
-                        }
-                    }
-                }
-            }
-
             let raw_vec: Vec<String> = all_raw.into_iter().collect();
-            let ttl_override = keepalive_providers.get(&entry.id).copied();
+            let ttl_override = keepalive_providers.get(&entry.id).copied().filter(|&ttl| ttl > 0);
             table.register_or_fold_provider_models(
                 &entry.id,
                 &entry.kind,
@@ -323,7 +281,36 @@ impl ProviderRegistry {
             );
         }
 
-        // Layer 3a: Config overrides (agy_context_windows / model_overrides)
+        // Legacy decision prices are user settings too. Ignore generated builtin
+        // values so that they don't mask newer dynamic metadata.
+        for (key, price) in self.decision.stored_config().prefetch_prices {
+            if builtin_prices.get(&key) == Some(&price) { continue; }
+            if let Some((provider, model)) = key.split_once('/') {
+                let kind = entries.iter().find(|e| e.id == provider).map_or("", |e| e.kind.as_str());
+                table.apply_override(provider, kind, model, &ModelCapabilityOverride {
+                    prices: Some(price), ..Default::default()
+                });
+            }
+        }
+
+        // Layer 3a: Legacy AGY capacity overrides, followed by general config overrides.
+        if let Some(agy) = self.agy_bridge() {
+            let windows = &agy.config().context_windows;
+            // Base rows first, then explicit wire IDs so variant-specific config wins.
+            for wire in [false, true] {
+                for (model, &window) in windows {
+                    if (fold_model_id(model) != model) != wire || window == 0 { continue; }
+                    if wire {
+                        table.apply_wire_context_window("agy", model, window);
+                    } else {
+                        table.apply_override("agy", "agy", model, &ModelCapabilityOverride {
+                            context_window: Some(window), ..Default::default()
+                        });
+                    }
+                }
+            }
+        }
+
         let cfg_overrides = self
             .config_model_overrides
             .lock()
@@ -368,78 +355,29 @@ impl ProviderRegistry {
     }
 
     pub(crate) fn all_available_models(&self) -> Vec<ModelPoolItem> {
-        let map = self.providers.lock().expect("providers").clone();
-        let table = self.capability_table();
-        let mut items = Vec::new();
-        for entry in map.values() {
-            let fallback_caps = if let Some(p) = entry.provider.as_ref() {
-                p.capabilities()
-            } else if entry.kind == "claude-bridge" || entry.kind == "claude" {
-                self.claude_bridge()
-                    .map(|cb| cb.capabilities())
-                    .unwrap_or_else(RequestCapabilities::claude_subscription)
-            } else if entry.kind == "agy" {
-                RequestCapabilities::agy_cli()
-            } else {
-                RequestCapabilities::default()
-            };
+        self.available_models_from(&self.capability_table())
+    }
 
-            let runtime_models =
-                self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
-            let mut variant_groups: BTreeMap<String, BTreeMap<ThinkingLevel, String>> =
-                BTreeMap::new();
-            let mut folded_models: BTreeSet<String> = BTreeSet::new();
-            for raw in entry.models.iter().chain(runtime_models.iter()) {
-                if let Some((base, lvl)) = split_effort_variant(raw) {
-                    variant_groups
-                        .entry(base.to_owned())
-                        .or_default()
-                        .insert(lvl, raw.clone());
-                } else {
-                    folded_models.insert(raw.clone());
-                }
+    fn available_models_from(&self, table: &CapabilityTable) -> Vec<ModelPoolItem> {
+        let mut items = Vec::new();
+        for entry in self.list_entries() {
+            let mut raw = self.runtime_model_ids(&entry.id, &entry.kind, &entry.models, &entry.models);
+            if let Some(state) = self.catalog.state_of(&entry.id) {
+                raw.extend(state["models"].as_array().into_iter().flatten()
+                    .filter_map(Value::as_str).map(str::to_owned));
             }
-            for (base, variants) in variant_groups {
-                if harness_providers::capabilities::should_fold_variants(&entry.kind, &variants)
-                    || table
-                        .get(&entry.id, &base)
-                        .is_some_and(|e| !e.effort_variants.is_empty())
-                {
-                    folded_models.insert(base);
-                } else {
-                    for wire in variants.into_values() {
-                        folded_models.insert(wire);
-                    }
-                }
-            }
-            if folded_models.is_empty() {
-                continue;
-            }
-            let _ = &mut folded_models;
-            for m in &folded_models {
-                let cap_entry = table.resolve(&entry.id, &entry.kind, m);
-                let default_thinking = cap_entry
-                    .map(|c| c.default_thinking)
-                    .unwrap_or(ThinkingLevel::Medium);
-                let supports_vision = cap_entry
-                    .map(|c| c.supports_vision())
-                    .unwrap_or(fallback_caps.supports_vision);
-                let context_window = cap_entry
-                    .and_then(|c| (c.context_window > 0).then_some(c.context_window))
-                    .unwrap_or_else(|| if entry.kind == "agy" { 256_000 } else { 128_000 });
-                let max_output_tokens = cap_entry
-                    .map(|c| c.max_output_tokens)
-                    .unwrap_or(8_192);
-                items.push(ModelPoolItem {
-                    provider_id: ProviderId::new(&entry.id),
-                    model_id: m.clone(),
-                    alias: format!("{}/{}", entry.id, m),
-                    default_thinking,
-                    supports_vision,
-                    context_window,
-                    max_output_tokens,
-                });
-            }
+            let caps: BTreeMap<_, _> = raw.iter()
+                .filter_map(|m| table.get(&entry.id, m).map(|cap| (&cap.model_id, cap)))
+                .collect();
+            items.extend(caps.into_values().map(|cap| ModelPoolItem {
+                provider_id: cap.provider_id.clone(),
+                model_id: cap.model_id.clone(),
+                alias: format!("{}/{}", cap.provider_id, cap.model_id),
+                default_thinking: cap.default_thinking,
+                supports_vision: cap.supports_vision(),
+                context_window: if cap.context_window == 0 { 128_000 } else { cap.context_window },
+                max_output_tokens: cap.max_output_tokens,
+            }));
         }
         items
     }
@@ -486,34 +424,41 @@ impl RuntimeService {
                 .and_then(Value::as_object)
                 .cloned()
                 .unwrap_or_default();
-            let models: Vec<String> = item["models"]
-                .as_array()
-                .into_iter()
-                .flatten()
-                .filter_map(Value::as_str)
-                .map(|m| fold_model_id(m).to_owned())
-                .collect();
-            for m in models {
-                if !tc.contains_key(&m) {
-                    if let Some(cap) = table.resolve(&pid, &kind, &m) {
-                        tc.insert(
-                            m,
-                            json!({
-                                "supports_effort": cap.supported_thinking_levels.len() > 1,
-                                "effort_levels": cap.supported_thinking_levels,
-                                "supports_vision": cap.supports_vision(),
-                                "display_name": cap.display_name,
-                                "context_window": cap.context_window,
-                                "default_cache_ttl_secs": cap.default_cache_ttl_secs(),
-                            }),
-                        );
-                    }
+            let mut resolved = serde_json::Map::new();
+            let mut folded = BTreeSet::new();
+            for m in item["models"].as_array().into_iter().flatten().filter_map(Value::as_str) {
+                if let Some(cap) = table.resolve(&pid, &kind, m) {
+                    folded.insert(cap.model_id.clone());
+                    let checked_effort = tc.get(m).and_then(|v| v["supports_effort"].as_bool());
+                    let info = json!({
+                        "supports_effort": checked_effort,
+                        "effort_levels": cap.supported_thinking_levels,
+                        "default_thinking": cap.default_thinking,
+                        "supports_vision": cap.supports_vision(),
+                        "display_name": cap.display_name,
+                        "context_window": cap.context_window,
+                        "max_output_tokens": cap.max_output_tokens,
+                        "prices": cap.prices,
+                        "default_cache_ttl_secs": cap.default_cache_ttl_secs(),
+                        "effort_variants": cap.effort_variants,
+                        "model_aliases": cap.model_aliases,
+                    });
+                    resolved.insert(cap.model_id.clone(), info.clone());
+                    // Retain the discovery data and existing provider.list fields for older clients.
+                    tc.entry(cap.model_id.clone()).or_insert_with(|| {
+                        let mut legacy = info;
+                        legacy["supports_effort"] = json!(cap.supported_thinking_levels.len() > 1);
+                        legacy
+                    });
+                } else {
+                    folded.insert(m.to_owned());
                 }
             }
+            item["folded_models"] = json!(folded);
+            item["resolved_model_capabilities"] = json!(resolved);
             if !tc.is_empty() {
                 item["thinking_capabilities"] = Value::Object(tc);
             }
-            let _ = split_effort_variant;
         };
 
         if !self.registry.catalog_list()["items"]
@@ -584,7 +529,7 @@ impl RuntimeService {
         let table = self.registry.capability_table();
         let items: Vec<Value> = self
             .registry
-            .all_available_models()
+            .available_models_from(&table)
             .into_iter()
             .filter(|m| !self.registry.provider_deleted(m.provider_id.as_str()))
             .filter(|m| {

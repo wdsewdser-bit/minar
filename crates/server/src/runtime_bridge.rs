@@ -389,6 +389,15 @@ impl RuntimeService {
         let permissions = Arc::new(PermissionManager::new(dispatcher.clone()));
         // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
         registry.set_store(store.clone());
+        let registry_ref = Arc::downgrade(&registry);
+        let builtin_prices = harness_providers::prefetch_cost::default_prices();
+        registry.decision.set_model_price_source(Arc::new(move || {
+            registry_ref.upgrade().map_or_else(BTreeMap::new, |registry| {
+                registry.capability_table().default_prices().into_iter()
+                    .filter(|(key, price)| builtin_prices.get(key) != Some(price))
+                    .collect()
+            })
+        }));
         let svc = Self {
             store,
             dispatcher,
