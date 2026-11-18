@@ -2146,3 +2146,28 @@ async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
  let raw:String=f.service.store.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("cache_activity:{sid}")],|r|r.get(0))?)).unwrap();let record:Value=serde_json::from_str(&raw).unwrap();assert_eq!(record["provider_id"],"agy");assert_eq!(record["expires_at_ms"].as_i64().unwrap()-record["at_ms"].as_i64().unwrap(),300_000);
  let ttl=f.service.usage_get(json!({"session_id":sid})).unwrap()["cache_ttl_remaining_ms"].as_i64().unwrap();assert!(ttl>290_000&&ttl<=300_000,"{ttl}");let restored=f.restart();assert_eq!(restored.usage_get(json!({"session_id":sid})).unwrap()["cache_backend"],"agy");
 }
+
+// run_code 说明里的每个示例都在真实沙箱和宿主工具上跑一遍，防止说明与接口脱节。
+// Every example in the run_code description runs against the real sandbox and host helpers.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_code_description_examples_execute_against_real_helpers() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/util.mjs"), "export function a() {}\nexport async function b() {}\n").unwrap();
+    std::fs::write(root.join("src/config.mjs"), "export default {\n  timeout: 30,\n};\n").unwrap();
+    let runner = SessionToolRunner::new(sid.clone(), "isolated".into(), root.clone(),
+        f.service.store.clone(), Arc::new(Mutex::new({ let mut feat = HarnessFeatures::ultra_saver(); feat.enable_rationale = false; feat })),
+        Arc::new(Mutex::new("auto_approve".into())), f.service.dispatcher.clone(), f.service.permissions.clone());
+    let desc = harness_types::features::RUN_CODE_DESCRIPTION;
+    let blocks: Vec<&str> = desc.split("```js\n").skip(1).map(|b| b.split("\n```").next().unwrap()).collect();
+    assert_eq!(blocks.len(), 2, "description examples changed; update this test");
+    let expect = ["files 2, functions 2", "leftovers 0"];
+    for (i, code) in blocks.iter().enumerate() {
+        let res = runner.execute(CallId::new(format!("example-{i}")), "run_code".into(), json!({"code": code, "timeout_ms": 60000}), CancellationToken::new()).await;
+        assert!(!res.is_error, "example {} failed: {}", i + 1, res.output);
+        assert!(res.output.contains(expect[i]), "example {} output: {}", i + 1, res.output);
+    }
+    assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
+}
