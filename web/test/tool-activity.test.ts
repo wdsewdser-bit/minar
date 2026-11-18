@@ -62,6 +62,31 @@ test("prefetch local/agent progress is replayable, timed and only active agents 
  const done=[e({phase:"agent",state:"running",skippable:true}),e({phase:"agent",state:"skipped",skippable:false,duration_ms:25})];assert.equal(toolActivity(done).length,1);const html=renderToString(()=>ToolActivity({events:done,onSkipPrefetch:async()=>{}}));assert.match(html,/25 ms/);assert(!html.includes("跳过调查"));
 });
 test("grep preview is the actual output prefix, not a relevance-selected source row",()=>{const output=JSON.stringify({matches:[{path:"src/scheduler.rs",line:480,text:"settle_timeout_window",after:[{line:481,text:"helper_481"}]}]});const html=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"g",name:"grep",state:"completed",output}}]}));assert.match(html,/settle_timeout_window/);assert.match(html,/helper_481/);assert(html.indexOf("settle_timeout_window")<html.indexOf("helper_481"));});
+
+test("tool card prefers server display for read/bash/grep and falls back when absent",()=>{
+  const readRaw=JSON.stringify({blake3:"deadbeef",numbered_content:"1: a\r\n2: b",path:"src/a.rs",start_line:1,end_line:2});
+  const readWithDisplay=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"r1",name:"read",state:"completed",output:'{"blake3":"raw"}',display:{summary:"src/a.rs · 第 1–2 行",body:"1: from_server\n2: ok",kind:"rust"}}}]}));
+  assert.match(readWithDisplay,/data-tool-kind="rust"/);
+  assert.match(readWithDisplay,/1: from_server/);
+  assert(!readWithDisplay.includes("blake3"));
+
+  const readFallback=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"r2",name:"read",state:"completed",output:readRaw}}]}));
+  assert.match(readFallback,/src\/a\.rs · 第 1–2 行/);
+  assert.match(readFallback,/1: a/);
+  assert(!readFallback.includes("deadbeef"));
+
+  const bashWithDisplay=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"b1",name:"bash",state:"completed",output:'{"job_id":"j1"}',display:{summary:"退出码 0",body:"ok_line",kind:"bash"}}}]}));
+  assert.match(bashWithDisplay,/data-tool-kind="bash"/);
+  assert.match(bashWithDisplay,/退出码 0/);
+  assert.match(bashWithDisplay,/ok_line/);
+  assert(!bashWithDisplay.includes("job_id"));
+
+  const grepWithDisplay=renderToString(()=>ToolActivity({events:[{type:"tool.state",data:{call_id:"g1",name:"grep",state:"completed",output:'{"rev_short":"9a68979c"}',display:{summary:"命中 1 处",body:"src/a.rs:10\n> 10: fn main()",kind:"grep"}}}]}));
+  assert.match(grepWithDisplay,/data-tool-kind="grep"/);
+  assert.match(grepWithDisplay,/命中 1 处/);
+  assert.match(grepWithDisplay,/10: fn main\(\)/);
+  assert(!grepWithDisplay.includes("9a68979c"));
+});
 test("no-tool pass turn survives message filtering and renders on live and reverse replay",()=>{
  const e=(seq:number,type:string,data:Record<string,unknown>)=>({seq:String(seq),type,data} as DurableEvent);
  const events=[e(1,"input.enqueued",{message_id:"u1",input_id:"i1"}),e(2,"run.started",{}),e(3,"input.enqueued",{message_id:"u2",input_id:"i2"}),e(4,"prefetch.timing",{input_id:"i1",action:"pass",decision_api_ms:630}),e(5,"message.created",{role:"assistant",text:"一句回答"})];

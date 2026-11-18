@@ -198,3 +198,48 @@ impl Drop for RequestMeter {
         }
     }
 }
+
+/// 汇总同一 run_id 下主请求（purpose='main', source='reported'）的本轮用量，不含保活与子代理。
+/// Summarize reported main-request token usage for a run, excluding keepalive and subagent rows.
+pub fn summarize_run_usage_in_tx(
+    tx: &Transaction<'_>,
+    run_id: &str,
+) -> Result<Option<harness_types::TurnUsageSummary>, StoreError> {
+    let (reported_rows, uncached, output, cache_read, known_write_rows, cache_write): (
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+        i64,
+    ) = tx.query_row(
+        "SELECT
+            COUNT(*),
+            COALESCE(SUM(input_uncached), 0),
+            COALESCE(SUM(output_total), 0),
+            COALESCE(SUM(cache_read), 0),
+            COUNT(cache_write_total),
+            COALESCE(SUM(cache_write_total), 0)
+         FROM usage
+         WHERE run_id = ?1 AND purpose = 'main' AND source = 'reported'",
+        [run_id],
+        |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?, r.get(5)?)),
+    )?;
+    if reported_rows == 0 {
+        return Ok(None);
+    }
+    let uncached_u = u64::try_from(uncached.max(0)).unwrap_or(0);
+    let output_u = u64::try_from(output.max(0)).unwrap_or(0);
+    let cache_read_u = u64::try_from(cache_read.max(0)).unwrap_or(0);
+    let cache_write_opt = if known_write_rows > 0 {
+        Some(u64::try_from(cache_write.max(0)).unwrap_or(0))
+    } else {
+        None
+    };
+    Ok(Some(harness_types::TurnUsageSummary::from_parts(
+        uncached_u,
+        output_u,
+        cache_read_u,
+        cache_write_opt,
+    )))
+}

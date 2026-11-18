@@ -401,7 +401,12 @@
         "name": "read",
         "output": "{\"blake3\":\"e37b205cd5c8fcc23680cd69ece070aec84a9783f2ff5e8083017ad8680f15fc\",\"bytes\":27488,\"content\":\"//! JSON-RPC 验证、设备管理和传输屏障 / JSON-RPC validation, device management and transport barriers.\\r\\nuse crate::{\\r\\n    auth::{self, Device},\\r\\n    replay::{Subscribe, Subscription},\\r\\n    Error, Result, Server,\\r\\n};\\r\\nuse axum::{\\r\\n    extract::{\\r\\n        ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},\\r\\n        State,\\r\\n    },\\r\\n    http::HeaderMap,\\r\\n    response::Response,\\r\\n};\\r\\nuse harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};\\r\\nuse harness_types::{DeviceScope, InitializeParams, RpcMethod};\\r\\nuse serde_json::{json, Value};\\r\\nuse std::{collections::HashMap, sync::Mutex, time::Duration};\\r\\n\\r\\n// SPEC 没有分配关闭码，采用保守的应用码 / SPEC assigns no close codes; use conservative application codes.\\r\\npub const CLOSE_UNAUTHENTICATED: u16 = 4401;\\r\\npub const CLOSE_PROTOCOL: u16 = 4400;\\r\\npub const CLOSE_RESET: u16 = 4411;\\r\\nstruct Cached {\\r\\n    hash: String,\\r\\n    result: Value,\\r\\n    at: i64,\\r\\n}\\r\\nfn canonical(value: &Value) -> Value {\\r\\n    match value {\\r\\n\",\"end_line\":30,\"numbered_content\":\"1: //! JSON-RPC 验证、设备管理和传输屏障 / JSON-RPC validation, device management and transport barriers.\\n2: use crate::{\\n3:     auth::{self, Device},\\n4:     replay::{Subscribe, Subscription},\\n5:     Error, Result, Server,\\n6: };\\n7: use axum::{\\n8:     extract::{\\n9:         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},\\n10:         State,\\n11:     },\\n12:     http::HeaderMap,\\n13:     response::Response,\\n14: };\\n15: use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};\\n16: use harness_types::{DeviceScope, InitializeParams, RpcMethod};\\n17: use serde_json::{json, Value};\\n18: use std::{collections::HashMap, sync::Mutex, time::Duration};\\n19: \\n20: // SPEC 没有分配关闭码，采用保守的应用码 / SPEC assigns no close codes; use conservative application codes.\\n21: pub const CLOSE_UNAUTHENTICATED: u16 = 4401;\\n22: pub const CLOSE_PROTOCOL: u16 = 4400;\\n23: pub const CLOSE_RESET: u16 = 4411;\\n24: struct Cached {\\n25:     hash: String,\\n26:     result: Value,\\n27:     at: i64,\\n28: }\\n29: fn canonical(value: &Value) -> Value {\\n30:     match value {\",\"path\":\"crates/server/src/rpc.rs\",\"rev_short\":\"e37b205c\",\"start_line\":1,\"total_lines\":526}",
         "output_truncated": false,
-        "state": "completed"
+        "state": "completed",
+        "display": {
+          "summary": "crates/server/src/rpc.rs · 第 1–30 行",
+          "body": "1: //! JSON-RPC 验证、设备管理和传输屏障 / JSON-RPC validation, device management and transport barriers.\n2: use crate::{\n3:     auth::{self, Device},\n4:     replay::{Subscribe, Subscription},\n5:     Error, Result, Server,\n6: };\n7: use axum::{\n8:     extract::{\n9:         ws::{CloseFrame, Message, WebSocket, WebSocketUpgrade},\n10:         State,\n11:     },\n12:     http::HeaderMap,\n13:     response::Response,\n14: };\n15: use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};\n16: use harness_types::{DeviceScope, InitializeParams, RpcMethod};\n17: use serde_json::{json, Value};\n18: use std::{collections::HashMap, sync::Mutex, time::Duration};\n19: \n20: // SPEC 没有分配关闭码，采用保守的应用码 / SPEC assigns no close codes; use conservative application codes.\n21: pub const CLOSE_UNAUTHENTICATED: u16 = 4401;\n22: pub const CLOSE_PROTOCOL: u16 = 4400;\n23: pub const CLOSE_RESET: u16 = 4411;\n24: struct Cached {\n25:     hash: String,\n26:     result: Value,\n27:     at: i64,\n28: }\n29: fn canonical(value: &Value) -> Value {\n30:     match value {",
+          "kind": "rust"
+        }
       }
     },
     {
@@ -1330,7 +1335,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_f97b500e5b9a1987abc40556118992783f11ab4f553e0b3087b9ecb8dfe441bf-run-1",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 10253,
+          "uncached_input_tokens": 253,
+          "output_tokens": 412,
+          "cache_read_tokens": 10000,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.9753
+        }
       }
     },
     {
@@ -1771,7 +1784,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_f97b500e5b9a1987abc40556118992783f11ab4f553e0b3087b9ecb8dfe441bf-run-2",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 5999,
+          "uncached_input_tokens": 199,
+          "output_tokens": 320,
+          "cache_read_tokens": 5800,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.9668
+        }
       }
     },
     {
@@ -2123,7 +2144,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_f97b500e5b9a1987abc40556118992783f11ab4f553e0b3087b9ecb8dfe441bf-run-3",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 6010,
+          "uncached_input_tokens": 110,
+          "output_tokens": 185,
+          "cache_read_tokens": 5900,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.9817
+        }
       }
     }
   ]

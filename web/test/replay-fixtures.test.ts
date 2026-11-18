@@ -14,9 +14,9 @@ const rawReadMutation: Plugin = {
   enforce: "pre",
   transform(source, id) {
     if (!id.replaceAll("\\", "/").endsWith("/src/ToolActivity.tsx")) return;
-    const call = "formatToolOutput(tool().output)";
+    const call = 'formatToolDisplay(tool().display)??(tool().output!=null?formatToolOutput(tool().output):String(tool().error??"等待工具结果"))';
     assert.ok(source.includes(call), "Update the negative control for the current tool card call site");
-    return source.replace(call, '(tool().name === "read" ? String(tool().output) : ' + call + ')');
+    return source.replace(call, '(tool().name === "read" ? String(tool().output) : (' + call + '))');
   },
 };
 const vite = await createServer({
@@ -135,4 +135,35 @@ test("attachments: the actual image and text metadata produce separate attachmen
   assert.match(html, /class="att image"[^>]*title="red-blue\.png"/);
   assert.match(html, /<img[^>]*alt="red-blue\.png"/);
   assert.match(html, /class="att file"[^>]*download="hello-attach-42\.txt"/);
+});
+
+test("read-rpc: legacy tool.state without display falls back cleanly to toolOutputCore", () => {
+  const cloned = structuredClone(get("read-rpc").fixture);
+  for (const e of cloned.events) {
+    if (e.type === "tool.state") delete e.data.display;
+  }
+  const legacySession = replaySession(cloned);
+  const html = renderToString(() => ReplayTimeline({ session: legacySession })).replace(/<!--[\s\S]*?-->/g, "");
+  const read = cards(html, "tool-card").find((card) => /<span class="k">read<\/span>/.test(card));
+  assert.ok(read);
+  const pre = /<pre\b[^>]*>([\s\S]*?)<\/pre>/.exec(read)?.[1];
+  assert.ok(pre);
+  assert.match(pre, /rpc\.rs · 第 1–30 行/);
+  assert.ok(!pre.includes("blake3") && !pre.includes("\\r\\n"));
+});
+
+test("read-rpc and prefetch-subagent: render per-turn usage lines and server-formatted grep display", () => {
+  const readHtml = render("read-rpc");
+  assert.match(visible(readHtml), /输入 10\.3k · 缓存读 98% · 写 0 · 输出 412/);
+  assert.match(visible(readHtml), /输入 6k · 缓存读 97% · 写 0 · 输出 320/);
+
+  const subHtml = render("prefetch-subagent");
+  const grepCard = cards(subHtml, "tool-card").find((card) => /<span class="k">grep<\/span>/.test(card));
+  assert.ok(grepCard);
+  assert.match(grepCard, /data-tool-kind="grep"/);
+  assert.match(grepCard, /命中 1 处/);
+  assert.match(grepCard, /480: pub fn settle_timeout_window/);
+  assert.ok(!grepCard.includes("9a68979c"));
+  assert.match(subHtml, /class="turn-usage is-cache-miss"/);
+  assert.match(visible(subHtml), /输入 1\.8k · 缓存读 0% · 写 1\.6k · 输出 260/);
 });

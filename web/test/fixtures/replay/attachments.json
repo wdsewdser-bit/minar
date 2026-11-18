@@ -368,7 +368,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_0808a407723affd8863cbd80d29d67c5156eb06709e43574acf9d558ab1345f5-run-1",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 1400,
+          "uncached_input_tokens": 200,
+          "output_tokens": 90,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 1200,
+          "cache_hit_rate": 0
+        }
       }
     },
     {
@@ -578,7 +586,12 @@
         "name": "read",
         "output": "{\"blake3\":\"5b8142d809524aacb5301f85b61312e1d2632ac1e7368e838ab87ac050e664a4\",\"bytes\":16,\"content\":\"hello-attach-42\\n\",\"end_line\":1,\"numbered_content\":\"1: hello-attach-42\",\"path\":\"file_hello-attach-42.txt\",\"rev_short\":\"5b8142d8\",\"start_line\":1,\"total_lines\":1}",
         "output_truncated": false,
-        "state": "completed"
+        "state": "completed",
+        "display": {
+          "summary": "file_hello-attach-42.txt · 第 1–1 行",
+          "body": "1: hello-attach-42",
+          "kind": "text"
+        }
       }
     },
     {
@@ -702,7 +715,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_0808a407723affd8863cbd80d29d67c5156eb06709e43574acf9d558ab1345f5-run-2",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 1585,
+          "uncached_input_tokens": 85,
+          "output_tokens": 64,
+          "cache_read_tokens": 1500,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.9464
+        }
       }
     }
   ]

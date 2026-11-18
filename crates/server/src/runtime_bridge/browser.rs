@@ -145,6 +145,11 @@ fn record(
     name: &str,
     result: ToolExecResult,
 ) -> ToolExecResult {
+    let display = if result.is_error {
+        super::tool_display::build_tool_error_display(name, &result.output)
+    } else {
+        super::tool_display::build_tool_display(name, &Value::String(result.output.clone()))
+    };
     append_observed_event(
         &runner.dispatcher,
         &runner.session_id,
@@ -154,7 +159,8 @@ fn record(
             "call_id":call.as_str(),"name":name,"effect_class":"exec",
             "state":if result.is_error {"failed"}else{"completed"},
             "output":result.output.chars().take(16000).collect::<String>(),
-            "output_truncated":result.output.chars().count()>16000
+            "output_truncated":result.output.chars().count()>16000,
+            "display":display
         }),
         None,
         auth::now_ms(),

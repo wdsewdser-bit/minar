@@ -277,7 +277,12 @@
         "name": "read",
         "output": "{\"blake3\":\"fea4301f8c09f4db9a2936063b03ab06bd715b960fdd779cf10ba88eca3495a3\",\"bytes\":25139,\"content\":\"// filler line 478: scheduler bookkeeping\\n// filler line 479: scheduler bookkeeping\\npub fn settle_timeout_window(ticks: &[u64], window: u64) -> Vec<u64> {\\n    ticks.iter().copied().filter(|t| *t < window - 1).collect() // off-by-one: drops the final tick\\n}\\n// filler line 483: scheduler bookkeeping\\n// filler line 484: scheduler bookkeeping\\n\",\"end_line\":484,\"numbered_content\":\"478: // filler line 478: scheduler bookkeeping\\n479: // filler line 479: scheduler bookkeeping\\n480: pub fn settle_timeout_window(ticks: &[u64], window: u64) -> Vec<u64> {\\n481:     ticks.iter().copied().filter(|t| *t < window - 1).collect() // off-by-one: drops the final tick\\n482: }\\n483: // filler line 483: scheduler bookkeeping\\n484: // filler line 484: scheduler bookkeeping\",\"path\":\"scheduler.rs\",\"rev_short\":\"fea4301f\",\"start_line\":478,\"total_lines\":600}",
         "output_truncated": false,
-        "state": "completed"
+        "state": "completed",
+        "display": {
+          "summary": "scheduler.rs · 第 478–484 行",
+          "body": "478: // filler line 478: scheduler bookkeeping\n479: // filler line 479: scheduler bookkeeping\n480: pub fn settle_timeout_window(ticks: &[u64], window: u64) -> Vec<u64> {\n481:     ticks.iter().copied().filter(|t| *t < window - 1).collect() // off-by-one: drops the final tick\n482: }\n483: // filler line 483: scheduler bookkeeping\n484: // filler line 484: scheduler bookkeeping",
+          "kind": "rust"
+        }
       }
     },
     {
@@ -361,7 +366,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_cafd6d79c95767973b377220421547781f4154944d0f46b60875a8b2aada605d-run-1",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 4350,
+          "uncached_input_tokens": 150,
+          "output_tokens": 210,
+          "cache_read_tokens": 4200,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.9655
+        }
       }
     }
   ]

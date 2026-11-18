@@ -379,7 +379,12 @@
         "name": "grep",
         "output": "{\"matches\":[{\"after\":[{\"line\":481,\"text\":\"pub fn helper_481(x: u64) -> u64 { x.wrapping_add(481) }\"},{\"line\":482,\"text\":\"pub fn helper_482(x: u64) -> u64 { x.wrapping_add(482) }\"},{\"line\":483,\"text\":\"pub fn helper_483(x: u64) -> u64 { x.wrapping_add(483) }\"}],\"before\":[{\"line\":477,\"text\":\"pub fn helper_477(x: u64) -> u64 { x.wrapping_add(477) }\"},{\"line\":478,\"text\":\"/// Wait for in-flight tasks to settle before closing the window.\"},{\"line\":479,\"text\":\"pub fn helper_479(x: u64) -> u64 { x.wrapping_add(479) }\"}],\"line\":480,\"path\":\"src/scheduler.rs\",\"rev_short\":\"9a68979c\",\"text\":\"pub fn settle_timeout_window(ms: u64) -> u64 { if ms > 5_000 { 5_000 } else { ms.saturating_mul(2) } }\"}],\"total_matches\":1,\"truncated\":false}",
         "output_truncated": false,
-        "state": "completed"
+        "state": "completed",
+        "display": {
+          "summary": "命中 1 处",
+          "body": "src/scheduler.rs:480\n  477: pub fn helper_477(x: u64) -> u64 { x.wrapping_add(477) }\n  478: /// Wait for in-flight tasks to settle before closing the window.\n  479: pub fn helper_479(x: u64) -> u64 { x.wrapping_add(479) }\n> 480: pub fn settle_timeout_window(ms: u64) -> u64 { if ms > 5_000 { 5_000 } else { ms.saturating_mul(2) } }\n  481: pub fn helper_481(x: u64) -> u64 { x.wrapping_add(481) }\n  482: pub fn helper_482(x: u64) -> u64 { x.wrapping_add(482) }\n  483: pub fn helper_483(x: u64) -> u64 { x.wrapping_add(483) }",
+          "kind": "grep"
+        }
       }
     },
     {
@@ -548,7 +553,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_d2259340ea379e536a72988295160b84b23166fb6a5596cb95e07662b8182419-run-1",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 1780,
+          "uncached_input_tokens": 180,
+          "output_tokens": 260,
+          "cache_read_tokens": 0,
+          "cache_write_tokens": 1600,
+          "cache_hit_rate": 0
+        }
       }
     }
   ]
