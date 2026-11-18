@@ -112,6 +112,12 @@ pub struct AppConfig {
     /// AGY 模型容量覆盖 / AGY model context capacity overrides.
     #[serde(default)]
     pub agy_context_windows: std::collections::BTreeMap<String, u64>,
+    /// 本地模型能力覆盖（按 provider_id -> model_id 索引）/ Local model capability overrides.
+    #[serde(default)]
+    pub model_overrides: std::collections::BTreeMap<
+        String,
+        std::collections::BTreeMap<String, harness_providers::ModelCapabilityOverride>,
+    >,
     #[serde(default)]
     pub decision_api: harness_providers::decision::DecisionConfig,
     pub providers: Vec<ProviderConfig>,
@@ -124,10 +130,56 @@ pub struct AppConfig {
 
 impl Default for AppConfig {
     fn default() -> Self {
+        let caps = harness_providers::CapabilityTable::default();
+        let providers = vec![
+            ProviderConfig {
+                id: "workbuddy".into(),
+                kind: "chat_completions".into(),
+                base_url: "http://127.0.0.1:8788/v1".into(),
+                api_key_env: "HARNESS_KEY_WORKBUDDY".into(),
+                models: caps.provider_wire_models("workbuddy"),
+            },
+            ProviderConfig {
+                id: "deepseek".into(),
+                kind: "deepseek".into(),
+                base_url: "https://api.deepseek.com".into(),
+                api_key_env: "HARNESS_KEY_DEEPSEEK".into(),
+                models: caps.provider_wire_models("deepseek"),
+            },
+            ProviderConfig {
+                id: "command".into(),
+                kind: "chat_completions".into(),
+                base_url: "https://api.commandcode.ai/provider/v1".into(),
+                api_key_env: "HARNESS_KEY_COMMAND".into(),
+                models: caps.provider_wire_models("command"),
+            },
+            ProviderConfig {
+                id: "moyuu".into(),
+                kind: "responses".into(),
+                base_url: "https://moyuu.cc/v1".into(),
+                api_key_env: "HARNESS_KEY_MOYUU".into(),
+                models: caps.provider_wire_models("moyuu"),
+            },
+            ProviderConfig {
+                id: "claude-bridge".into(),
+                kind: "claude-bridge".into(),
+                base_url: "cli://claude".into(),
+                api_key_env: String::new(),
+                models: caps.provider_wire_models("claude-bridge"),
+            },
+            ProviderConfig {
+                id: "agy".into(),
+                kind: "agy".into(),
+                base_url: "cli://agy".into(),
+                api_key_env: String::new(),
+                models: caps.provider_wire_models("agy"),
+            },
+        ];
         Self {
             agy_context_windows: std::collections::BTreeMap::new(),
+            model_overrides: std::collections::BTreeMap::new(),
             decision_api: Default::default(),
-            providers: serde_json::from_str(r#"[{"id":"workbuddy","kind":"chat_completions","base_url":"http://127.0.0.1:8788/v1","api_key_env":"HARNESS_KEY_WORKBUDDY","models":["deepseek-v4.1-flash"]},{"id":"deepseek","kind":"deepseek","base_url":"https://api.deepseek.com","api_key_env":"HARNESS_KEY_DEEPSEEK","models":["deepseek-flash","deepseek-v4-pro"]},{"id":"command","kind":"chat_completions","base_url":"https://api.commandcode.ai/provider/v1","api_key_env":"HARNESS_KEY_COMMAND","models":["deepseek/deepseek-v4.1-flash","deepseek/deepseek-v4-pro"]},{"id":"moyuu","kind":"responses","base_url":"https://moyuu.cc/v1","api_key_env":"HARNESS_KEY_MOYUU","models":["gpt-6-sol","gpt-6-astra","gpt-6.1-sol","gpt-5.6-sol"]},{"id":"claude-bridge","kind":"claude-bridge","base_url":"cli://claude","api_key_env":"","models":["claude-fable-5-1","claude-opus-5-5","claude-haiku-5-5","claude-sonnet-5-5"]},{"id":"agy","kind":"agy","base_url":"cli://agy","api_key_env":"","models":["gemini-4-hydrogen-low","gemini-4-hydrogen-medium","gemini-4-hydrogen-high","gemini-4-hydrogen-xhigh","gemini-4-argon-low","gemini-4-argon-medium","gemini-4-argon-high"]}]"#).expect("builtin providers"),
+            providers,
             tiers: serde_json::from_str(r#"{"low":{"primary":{"provider_id":"workbuddy","model_id":"deepseek-v4.1-flash","default_thinking":"off"},"fallback":null},"med":{"primary":{"provider_id":"claude-bridge","model_id":"claude-sonnet-5-5","default_thinking":"medium"},"fallback":{"provider_id":"agy","model_id":"gemini-4-hydrogen","default_thinking":"high"}},"high":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"high"},"fallback":null},"xhigh":{"primary":{"provider_id":"claude-bridge","model_id":"claude-opus-5-5","default_thinking":"xhigh"},"fallback":null}}"#).expect("builtin tiers"),
             web_dist: None,
             lan: LanConfig::default(),
@@ -196,16 +248,17 @@ impl AppConfig {
         if version<19 {
             let backup=path.with_file_name("config.json.bak-w16d-v19");
             if !backup.exists(){std::fs::write(&backup,&text)?;}
+            let caps = harness_providers::CapabilityTable::default();
             for provider in value["providers"].as_array_mut().into_iter().flatten() {
                 if provider["kind"].as_str().is_some_and(|k|k.starts_with("claude")) {
                     for model in provider["models"].as_array_mut().into_iter().flatten() {
-                        if let Some(id)=model.as_str().filter(|s|matches!(*s,"haiku"|"opus"|"sonnet"|"fable"|"claude/haiku"|"claude/opus"|"claude/sonnet"|"claude/fable")) {*model=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}
+                        if let Some(id)=model.as_str().filter(|s|caps.is_claude_alias(s)) {*model=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}
                     }
                 }
             }
             for tier in ["low","med","high","xhigh"] {for kind in ["primary","fallback"] {
                 let target=&mut value["tiers"][tier][kind];
-                if target["provider_id"]=="claude-bridge" {if let Some(id)=target["model_id"].as_str().filter(|s|matches!(*s,"haiku"|"opus"|"sonnet"|"fable"|"claude/haiku"|"claude/opus"|"claude/sonnet"|"claude/fable")) {target["model_id"]=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}}
+                if target["provider_id"]=="claude-bridge" {if let Some(id)=target["model_id"].as_str().filter(|s|caps.is_claude_alias(s)) {target["model_id"]=serde_json::json!(harness_providers::claude_bridge::normalize_claude_model(id));}}
             }}
             value["schema_version"]=serde_json::json!(19);
             std::fs::write(&path,serde_json::to_string_pretty(&value)?)?;
@@ -242,6 +295,8 @@ impl AppConfig {
         let image_store=dispatcher.commit(|store|Ok(store.clone())).ok();
         let registry = Arc::new(ProviderRegistry::new(dispatcher));
         registry.configure_decision(self.decision_api.clone());
+        registry.set_config_model_overrides(self.model_overrides.clone());
+        registry.set_agy_context_windows(self.agy_context_windows.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {
             context_windows: self.agy_context_windows.clone(),
             agent_owner: data,

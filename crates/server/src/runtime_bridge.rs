@@ -206,6 +206,9 @@ pub struct ProviderRegistry {
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
+    config_model_overrides: Mutex<
+        BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
+    >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
 }
 

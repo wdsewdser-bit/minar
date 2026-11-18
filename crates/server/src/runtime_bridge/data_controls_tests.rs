@@ -96,3 +96,187 @@ async fn ui2_delete_single_saved_decision_key() {
     let r=f.service.registry.decision_key_delete(&f.admin,json!({"key_id":id})).unwrap();
     assert_eq!(r["saved_keys"].as_array().unwrap().len(),1);assert_eq!(r["saved_keys"][0]["suffix"],"-two");
 }
+
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_table_folds_variants_and_expands_on_request() {
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "folded".into(),
+        kind: "responses".into(),
+        base_url: "https://example.invalid".into(),
+        models: vec![
+            "gemini-4-argon-high".into(),
+            "gemini-4-argon-low".into(),
+            "gemini-4-argon-medium".into(),
+        ],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    let list = f.service.model_list(json!({"provider_id": "folded"}));
+    let items = list["items"].as_array().unwrap();
+    assert_eq!(items.len(), 1);
+    assert_eq!(items[0]["model_id"], "gemini-4-argon");
+    assert_eq!(
+        items[0]["supported_thinking_levels"],
+        json!(["low", "medium", "high"])
+    );
+
+    let sid = f.create();
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::TextDelta { text: "ok".into() },
+        ModelEvent::Finished {
+            finish_reason: "stop".into(),
+            native_finish_reason: None,
+        },
+    ]);
+    f.service
+        .turn_send(
+            &f.admin,
+            ui2_command(
+                "folded-turn",
+                json!({
+                    "session_id": sid,
+                    "content": [{"type": "text", "text": "hi"}],
+                    "model_override": "folded/gemini-4-argon",
+                    "thinking_override": "high",
+                    "skip_prefetch": true
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    ui2_wait(&f, &sid).await;
+    let reqs = f.model.requests.lock().unwrap();
+    assert_eq!(reqs.last().unwrap().model_id, "gemini-4-argon-high");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unified_table_override_precedence_and_rpc_persistence() {
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "openai".into(),
+        kind: "responses".into(),
+        base_url: "https://example.invalid".into(),
+        models: vec!["gpt-6.1-sol".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    // 1. Builtin
+    assert_eq!(
+        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        Some(256_000)
+    );
+    // 2. Dynamic beats Builtin
+    f.service.registry.catalog.set_test_state(
+        "openai",
+        json!({
+            "available": true,
+            "models": ["gpt-6.1-sol"],
+            "model_capabilities": {
+                "gpt-6.1-sol": {
+                    "display_name": "GPT-6.1 Sol Dynamic",
+                    "context_window": 384000,
+                    "supports_vision": false,
+                    "default_cache_ttl_secs": 600
+                }
+            }
+        }),
+    );
+    assert_eq!(
+        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        Some(384_000)
+    );
+    // 3. Config override beats Dynamic
+    let mut cfg_ovr = BTreeMap::new();
+    let mut inner = BTreeMap::new();
+    inner.insert(
+        "gpt-6.1-sol".to_owned(),
+        harness_providers::ModelCapabilityOverride {
+            context_window: Some(500_000),
+            ..Default::default()
+        },
+    );
+    cfg_ovr.insert("openai".to_owned(), inner);
+    f.service.registry.set_config_model_overrides(cfg_ovr);
+    assert_eq!(
+        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        Some(500_000)
+    );
+    // 4. Meta override via model.set_enabled beats Config + Dynamic + Builtin and persists
+    let updated = f
+        .service
+        .model_set_enabled(
+            &f.admin,
+            json!({
+                "provider_id": "openai",
+                "model_id": "gpt-6.1-sol",
+                "override": {
+                    "display_name": "GPT-6.1 Sol Custom",
+                    "context_window": 900000,
+                    "supports_vision": true,
+                    "default_cache_ttl_secs": 1800,
+                    "prices": {
+                        "input": 3.0,
+                        "output": 12.0,
+                        "cache_read": 0.3,
+                        "cache_write_5m": 3.75,
+                        "cache_write_1h": 6.0
+                    }
+                }
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(updated["capability"]["context_window"], 900_000);
+    assert_eq!(updated["capability"]["display_name"], "GPT-6.1 Sol Custom");
+    assert_eq!(updated["capability"]["source"], "override");
+    let listed = f.service.model_list(json!({"provider_id": "openai"}));
+    assert_eq!(listed["items"][0]["context_window"], 900_000);
+    assert_eq!(listed["items"][0]["default_cache_ttl_secs"], 1800);
+    assert_eq!(listed["items"][0]["prices"]["input"], 3.0);
+
+    // 5. features.set model_overrides & features.get roundtrip + clearing override
+    f.service
+        .features_set(
+            &f.admin,
+            ui2_command(
+                "feat-ovr",
+                json!({
+                    "scope": "machine",
+                    "model_overrides": {
+                        "openai/gpt-6.1-sol": {
+                            "context_window": 1024000
+                        }
+                    }
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    let fg = f.service.features_get(json!({"scope": "machine"})).unwrap();
+    assert_eq!(
+        fg["model_overrides"]["openai"]["gpt-6.1-sol"]["context_window"],
+        1_024_000
+    );
+    assert_eq!(
+        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        Some(1_024_000)
+    );
+    // Clear meta override -> falls back to Config (500_000)
+    f.service
+        .model_set_enabled(
+            &f.admin,
+            json!({
+                "provider_id": "openai",
+                "model_id": "gpt-6.1-sol",
+                "override": null
+            }),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        Some(500_000)
+    );
+}

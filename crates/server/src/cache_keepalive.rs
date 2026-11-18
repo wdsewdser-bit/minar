@@ -310,12 +310,17 @@ impl ProviderRegistry {
     pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
         let entry = self.get_provider(req.provider_id.as_str());
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
+        let table = self.capability_table();
+        let table_ttl = table
+            .resolve(req.provider_id.as_str(), kind, &req.model_id)
+            .map(|e| e.default_cache_ttl_secs());
         let explicit = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
             .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
             .map(|p| p.capabilities().cache_ttl_secs)
-            .filter(|t| *t == 3600);
+            .filter(|t| *t == 3600)
+            .or_else(|| table_ttl.filter(|t| *t == 3600));
         let mut p = self
             .cache_keepalive
             .settings

@@ -227,7 +227,13 @@ impl RuntimeService {
                 }
             }
         }
-        Ok(json!({"tiers":tiers,"available_models":cfg.enabled_pool}))
+        let table = self.registry.capability_table();
+        let available_models: Vec<Value> = cfg
+            .enabled_pool
+            .iter()
+            .map(|m| self.registry.model_pool_item_json(m, &table))
+            .collect();
+        Ok(json!({"tiers":tiers,"available_models":available_models}))
     }
 
     pub async fn tier_set(&self, device: &Device, params: Value) -> Result<Value> {
@@ -383,10 +389,14 @@ impl RuntimeService {
         };
         let features = self.load_features(scope, owner_id)?;
         let active_preset = features.matching_preset();
-        Ok(json!({
+        let mut out = json!({
             "features": features,
             "active_preset": active_preset,
-        }))
+        });
+        if scope == "machine" {
+            out["model_overrides"] = json!(self.registry.meta_model_overrides());
+        }
+        Ok(out)
     }
 
     pub async fn features_set(&self, device: &Device, params: Value) -> Result<Value> {
@@ -522,6 +532,41 @@ impl RuntimeService {
             })?
         };
 
+        if scope == "machine" {
+            if let Some(overrides) = params.get("model_overrides").and_then(Value::as_object) {
+                for (key_pair, val) in overrides {
+                    let Some((prov, mod_id)) = key_pair.split_once('/') else {
+                        return Err(Error::invalid());
+                    };
+                    let folded = harness_providers::fold_model_id(mod_id);
+                    let meta_key = format!("model_capability_override:{prov}/{folded}");
+                    if val.is_null() {
+                        self.store.write_with(move |tx, _| {
+                            tx.execute("DELETE FROM meta WHERE key=?1", [meta_key])?;
+                            Ok(())
+                        })?;
+                    } else {
+                        let patch: harness_providers::ModelCapabilityOverride =
+                            serde_json::from_value(val.clone()).map_err(|_| Error::invalid())?;
+                        if patch.context_window == Some(0)
+                            || patch.max_output_tokens == Some(0)
+                            || patch.prices.as_ref().is_some_and(|p| !p.valid())
+                        {
+                            return Err(Error::invalid());
+                        }
+                        let raw_json = serde_json::to_string(&patch)?;
+                        self.store.write_with(move |tx, _| {
+                            tx.execute(
+                                "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                                (meta_key, raw_json),
+                            )?;
+                            Ok(())
+                        })?;
+                    }
+                }
+                self.refresh_catalog_sessions().await?;
+            }
+        }
         if scope == "session" {
             let actor_opt = {
                 let map = self.sessions.lock().expect("sessions");

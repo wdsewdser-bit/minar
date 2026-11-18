@@ -952,7 +952,7 @@ output,
         } else if entry.kind == "agy" {
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
-            let agy_model = harness_providers::catalog::agy_model(&model_id, thinking);
+            let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
             let mcp_env = AgyMcpSessionEnv {
                 endpoint,
                 token,

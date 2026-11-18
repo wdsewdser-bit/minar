@@ -110,6 +110,11 @@ impl ProviderRegistry {
 }
 
 impl Catalog {
+    pub(crate) fn state_of(&self, id: &str) -> Option<Value> {
+        self.states.lock().ok()?.get(id).cloned()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_state(&self,id:&str,state:Value){self.states.lock().unwrap().insert(id.into(),state);}
     pub(crate) fn set_chatgpt_state(&self,state:Value){self.states.lock().unwrap().insert("chatgpt".into(),state); }
     pub(crate) fn fingerprint(&self,id:&str)->String {
         let env=self.specs.lock().unwrap().get(id).map(|p|p.api_key_env.clone()).unwrap_or_default();
