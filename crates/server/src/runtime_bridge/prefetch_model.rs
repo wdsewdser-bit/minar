@@ -164,7 +164,7 @@ pub(super) fn build_prefetch_agent_brief(
     };
 
     format!(
-        "你是一个只读预取调查子代理，只能在工作区内使用只读工具（read、grep、glob、session_logs），绝不执行任何写入或有副作用的命令。\n\n\
+        "你是一个只读预取调查子代理，只能在工作区内使用 read、grep、glob、session_logs 或只读版 run_code；run_code 只能调用相应的 h.* 助手。绝不执行任何写入或有副作用的命令。\n\n\
          ## 1. 本轮用户原话\n{}\n\n\
          ## 2. 最近几轮消息摘要\n{}\n\n\
          ## 3. 最近工具输出与报错/堆栈\n{}\n\n\

@@ -385,12 +385,22 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
     runner_mut.subagent_registry = Some(Arc::downgrade(&f.service.registry));
     let runner = Arc::new(runner_mut);
 
-    // Step 1: subagent calls readonly 'read' tool; Step 2: returns cited conclusion.
+    // Step 1: exercise direct read and readonly run_code; Step 2: return a cited conclusion.
     f.model.scripts.lock().unwrap().push_back(vec![
         ModelEvent::ToolCall {
             call_id: CallId::new("c1"),
             name: "read".into(),
             input: json!({"path": "src/worker.rs", "start": 215, "end": 225}),
+        },
+        ModelEvent::ToolCall {
+            call_id: CallId::new("c-run-read"),
+            name: "run_code".into(),
+            input: json!({"code": "return (await h.read('src/worker.rs', {start:219,end:221})).content;"}),
+        },
+        ModelEvent::ToolCall {
+            call_id: CallId::new("c-run-write"),
+            name: "run_code".into(),
+            input: json!({"code": "await h.write('readonly-should-not-exist.txt', 'forbidden');"}),
         },
         ModelEvent::Usage {
             usage: harness_types::TokenUsage {
@@ -481,7 +491,7 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
         Ok(())
     }).unwrap();
 
-    // Verify subagent request only exposed readonly tools (read/grep/glob/session_logs) and tier=low.
+    // Verify subagent request only exposed readonly tools (including restricted run_code) and tier=low.
     let sub_reqs = f.model.requests.lock().unwrap();
     assert_eq!(sub_reqs.len(), 2);
     assert_eq!(sub_reqs[0].tier, Tier::Low);
@@ -491,7 +501,15 @@ async fn prefetch_agent_mode_invokes_readonly_low_subagent_and_extracts_outcome_
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(tool_names, vec!["read", "grep", "glob", "session_logs"]);
+    assert_eq!(tool_names, vec!["read", "grep", "glob", "session_logs", "run_code"]);
+    let results: Vec<_> = sub_reqs[1].messages.iter().flat_map(|m| &m.blocks).filter_map(|block| {
+        if let harness_types::Block::ToolResult { call_id, content, is_error, .. } = block {
+            Some((call_id.as_str(), content.as_str(), *is_error))
+        } else { None }
+    }).collect();
+    assert!(results.iter().any(|(id, content, is_error)| *id == "c-run-read" && !is_error && content.contains("panic!")), "{results:?}");
+    assert!(results.iter().any(|(id, content, is_error)| *id == "c-run-write" && *is_error && content.contains("PERMISSION_DENIED")), "{results:?}");
+    assert!(!root.join("readonly-should-not-exist.txt").exists());
 
     // Verify outcome report includes subagent metadata & counts.
     let report = crate::prefetch_outcome::classify(

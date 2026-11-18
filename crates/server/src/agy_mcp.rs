@@ -11,6 +11,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Json, Router};
 use harness_runtime::actor::{ToolRunner, ToolExecResult};
+use harness_types::features::{bridge_tool_definitions, readonly_tool_allowed};
 use harness_types::CallId;
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -18,7 +19,9 @@ use tokio_util::sync::CancellationToken;
 
 use crate::auth;
 
-const ALLOWED_MCP_TOOLS: &[&str] = &["read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser"];
+const ALLOWED_MCP_TOOLS: &[&str] = &[
+    "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code",
+];
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
@@ -27,13 +30,34 @@ struct SessionMcpRegistration {
     token: String,
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
-    readonly: bool,
     browser_enabled: bool,
     disable_subagent: bool,
-    allow_session_logs: bool,
     catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
+}
+
+impl SessionMcpRegistration {
+    fn builtins(&self, rationale_required: bool) -> Vec<Value> {
+        let readonly = self.tool_runner.readonly_tool_access();
+        bridge_tool_definitions(
+            readonly.is_some(), self.browser_enabled, self.disable_subagent,
+            readonly == Some(true), rationale_required,
+        ).iter().map(mcp_definition).collect()
+    }
+}
+
+pub struct PinnedBridgeCatalog {
+    pub id: String,
+    pub tools: Arc<[Value]>,
+}
+
+fn mcp_definition(tool: &Value) -> Value {
+    json!({
+        "name": tool["name"],
+        "description": tool["description"],
+        "inputSchema": tool["parameters"],
+    })
 }
 
 struct AgyMcpInner {
@@ -136,10 +160,8 @@ impl AgyMcpServer {
                 token: token.clone(),
                 workspace_root,
                 tool_runner,
-                readonly: false,
                 browser_enabled: true,
                 disable_subagent: false,
-                allow_session_logs: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 completed: Default::default(),
@@ -160,32 +182,17 @@ impl AgyMcpServer {
         }
     }
 
-    /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
-    pub fn browser_enabled(&self, session_id: &str) -> bool {
-        self.inner.sessions.lock().expect("mcp_sessions").get(session_id).is_some_and(|r| r.browser_enabled && !r.readonly)
-    }
     pub fn set_image_delivery(&self,session:&str,store:Option<harness_store::Store>,vision:bool){if let Some(reg)=self.inner.sessions.lock().expect("sessions").get_mut(session){reg.image_store=store;reg.vision=vision;}}
     pub fn set_browser_enabled(&self, session_id: &str, enabled: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) { reg.browser_enabled = enabled; }
     }
-    pub fn set_readonly(&self, session_id: &str, readonly: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.readonly = readonly;
-        }
-    }
-
     pub fn set_disable_subagent(&self, session_id: &str, disable: bool) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.disable_subagent = disable;
         }
     }
 
-    pub fn set_allow_session_logs(&self, session_id: &str, allow: bool) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
-            reg.allow_session_logs = allow;
-        }
-    }
-
+    /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
     pub fn unregister_session(&self, session_id: &str) {
         let removed = self
             .inner
@@ -213,35 +220,32 @@ impl AgyMcpServer {
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
-    /// Pin the actor's ordered MCP definitions for this native request and its cache fork.
-    /// Only the digest travels in the MCP env (Windows process arguments have a size limit).
-    /// Identical catalogs deduplicate; old catalogs live until this session unregisters so
-    /// a fork racing the next turn can still reproduce its own tool prefix.
-    pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<(Option<String>, Vec<String>), String> {
-        let mut tools = Vec::new();
-        let mut names = Vec::new();
-        for tool in schema["tools"].as_array().into_iter().flatten() {
-            let Some(name) = tool["name"].as_str().filter(|n| harness_tools::mcp::is_mcp_tool_name(n)) else {
-                continue;
-            };
-            names.push(name.to_owned());
-            tools.push(json!({
-                "name": name,
-                "description": tool["description"],
-                "inputSchema": tool["parameters"],
-            }));
-        }
-        if tools.is_empty() {
-            return Ok((None, names));
+    /// Pin ordered bridge definitions for this request and its cache fork.
+    /// Only the digest travels to the child environment (Windows process size limits).
+    pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<PinnedBridgeCatalog, String> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions.get(session_id)
+            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        let defs = schema["tools"].as_array().into_iter().flatten();
+        let builtin_defs: Vec<_> = defs.clone().filter(|tool| {
+            tool["name"].as_str().is_some_and(|name| name != "effort" && !harness_tools::mcp::is_mcp_tool_name(name))
+        }).collect();
+        let rationale_required = if builtin_defs.is_empty() {
+            reg.tool_runner.bridge_rationale_required()
+        } else {
+            builtin_defs.iter().any(|tool| tool["parameters"]["required"].as_array()
+                .is_some_and(|required| required.iter().any(|v| v == "rationale")))
+        };
+        let mut tools = reg.builtins(rationale_required);
+        if reg.tool_runner.readonly_tool_access().is_none() {
+            tools.extend(defs.filter(|tool| tool["name"].as_str()
+                .is_some_and(harness_tools::mcp::is_mcp_tool_name)).map(mcp_definition));
         }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
-        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
-        let reg = sessions
-            .get(session_id)
-            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
-        reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
-        Ok((Some(id), names))
+        let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
+            .entry(id.clone()).or_insert_with(|| tools.into()));
+        Ok(PinnedBridgeCatalog { id, tools })
     }
 
     #[cfg(test)]
@@ -298,11 +302,13 @@ async fn handle_mcp_catalog(
 ) -> Result<Json<Value>, McpHttpReply> {
     let reg = authorized_session(&inner, &headers)?;
     let id = headers.get("x-harness-mcp-catalog").and_then(|v| v.to_str().ok());
-    let catalogs = reg.catalogs.lock().expect("mcp catalogs");
-    let tools = id.and_then(|id| catalogs.get(id)).ok_or_else(|| (
-        StatusCode::NOT_FOUND,
-        Json(json!({"output": "MCP_CATALOG_NOT_FOUND"})),
-    ))?;
+    let tools = match id {
+        Some(id) => reg.catalogs.lock().expect("mcp catalogs").get(id).cloned().ok_or_else(|| (
+            StatusCode::NOT_FOUND,
+            Json(json!({"output": "MCP_CATALOG_NOT_FOUND"})),
+        ))?,
+        None => reg.builtins(reg.tool_runner.bridge_rationale_required()).into(),
+    };
     Ok(Json(json!({"tools": tools.as_ref()})))
 }
 
@@ -316,12 +322,13 @@ async fn handle_mcp_tool(
         Err(reply) => return reply,
     };
 
-    let external_tool = !reg.readonly && harness_tools::mcp::is_mcp_tool_name(&req.tool)
+    let readonly = reg.tool_runner.readonly_tool_access();
+    let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
     if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool)
         || (req.tool == "browser" && !reg.browser_enabled)
-        || (req.tool == "session_logs" && !reg.allow_session_logs)
-        || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob" | "session_logs"))
+        || (req.tool == "session_logs" && readonly != Some(true))
+        || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
         || (reg.disable_subagent && req.tool == "subagent")
     {
         return (
@@ -370,9 +377,12 @@ mod tests {
     use super::*;
     use harness_runtime::actor::{BoxFuture, ToolExecResult};
 
-    struct EchoToolRunner;
+    #[derive(Default)]
+    struct EchoToolRunner(Option<bool>);
 
     impl ToolRunner for EchoToolRunner {
+        fn readonly_tool_access(&self) -> Option<bool> { self.0 }
+
         fn execute(
             &self,
             call_id: CallId,
@@ -419,9 +429,49 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn catalog_matches_shared_schema_and_applies_session_capabilities() {
+        let srv = AgyMcpServer::new();
+        let token = srv.register_session("writable", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let auth = |token: &str| {
+            let mut headers = HeaderMap::new();
+            headers.insert("x-harness-mcp-token", token.parse().unwrap());
+            headers
+        };
+        let Json(unpinned) = handle_mcp_catalog(State(srv.inner.clone()), auth(&token)).await.unwrap();
+        let fixture: Value = serde_json::from_str(include_str!("../../../bridge/mcp/fixtures/tools-list-no-catalog.json")).unwrap();
+        assert_eq!(unpinned, fixture["result"]);
+
+        srv.set_browser_enabled("writable", false);
+        srv.set_disable_subagent("writable", true);
+        let required = harness_types::features::tool_surface_for_features(&harness_types::HarnessFeatures::ultra_saver());
+        let pinned = srv.pin_tools("writable", &required).unwrap();
+        let mut headers = auth(&token);
+        headers.insert("x-harness-mcp-catalog", pinned.id.parse().unwrap());
+        let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
+        let tools = filtered["tools"].as_array().unwrap();
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["read", "edit", "write", "grep", "bash", "glob", "run_code"]);
+        for tool in tools {
+            assert_eq!(tool["inputSchema"]["properties"]["rationale"]["minLength"], 15);
+            assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("rationale")));
+        }
+        assert_eq!(tools.last().unwrap()["inputSchema"], required["tools"][0]["parameters"]);
+        assert_eq!(tools.last().unwrap()["description"], required["tools"][0]["description"]);
+
+        let readonly = srv.register_session("readonly", PathBuf::from("."), Arc::new(EchoToolRunner(Some(false))));
+        headers.insert("x-harness-mcp-token", readonly.parse().unwrap());
+        assert_eq!(handle_mcp_catalog(State(srv.inner.clone()), headers).await.unwrap_err().0, StatusCode::NOT_FOUND);
+        let Json(catalog) = handle_mcp_catalog(State(srv.inner.clone()), auth(&readonly)).await.unwrap();
+        let tools = catalog["tools"].as_array().unwrap();
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+            ["read", "grep", "glob", "run_code"]);
+        assert!(!tools.last().unwrap()["description"].as_str().unwrap().contains("h.session_logs"));
+    }
+
+    #[tokio::test]
     async fn loopback_rejects_bad_token_and_forwards_allowed_tool() {
         let srv = AgyMcpServer::new();
-        let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner));
+        let tok = srv.register_session("s1", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
         let (ep, tok2, _) = srv.session_env("s1").unwrap();
         assert_eq!(tok, tok2);
         let addr = ep.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();

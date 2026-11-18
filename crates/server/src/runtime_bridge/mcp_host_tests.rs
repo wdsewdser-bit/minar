@@ -86,6 +86,69 @@ async fn mcp_settings_rpc_returns_while_tools_list_is_gated() {
 // Exercise production stdio framing, the authenticated loopback, the real SessionToolRunner
 // (and its permission gate), and the configured fake server running under McpHost.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_loopback_serializes_concurrent_run_code_batches() {
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("run-code-concurrent", json!({
+        "workspace_id": "isolated", "policy_id": "auto_approve",
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("shared.txt"), "shared").unwrap();
+    let (endpoint, token, _) = f.service.registry.agy_mcp().session_env(&sid).unwrap();
+    let addr = endpoint.strip_prefix("http://").unwrap().strip_suffix("/mcp/tool").unwrap();
+    let call = |id: &str, code: &str| {
+        let body = json!({
+            "tool": "run_code", "call_id": id,
+            "arguments": {"code": code, "rationale": "Verify concurrent loopback calls finish successfully"}
+        }).to_string();
+        let token = &token;
+        async move {
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+            let request = format!("POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}", body.len());
+            stream.write_all(request.as_bytes()).await.unwrap();
+            let mut response = String::new();
+            stream.read_to_string(&mut response).await.unwrap();
+            let (headers, body) = response.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("HTTP/1.1 200 "), "{headers}: {body}");
+            serde_json::from_str::<Value>(body).unwrap()
+        }
+    };
+    let first = call("first", r#"
+        await h.write('first-in-batch.txt', 'started');
+        while (!(await h.glob('release-first.txt')).files.length) {
+            await new Promise(resolve => setTimeout(resolve, 20));
+        }
+        return 'first:' + (await h.read('shared.txt')).content;
+    "#);
+    let second = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join("first-in-batch.txt").exists() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("first run_code did not enter its batch");
+        call("second", "return 'second:' + (await h.read('shared.txt')).content;").await
+    };
+    let release = async {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !f.events(&sid, "tool.state").iter().any(|e| {
+                e["state"] == "running" && e["call_id"].as_str().is_some_and(|id| id.ends_with("_second"))
+            }) {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect("second run_code did not arrive while the first batch was active");
+        std::fs::write(root.join("release-first.txt"), "go").unwrap();
+    };
+    let (first, second, ()) = tokio::time::timeout(Duration::from_secs(15), async {
+        tokio::join!(first, second, release)
+    }).await.expect("concurrent run_code calls deadlocked");
+    for (body, expected) in [(first, "first:shared"), (second, "second:shared")] {
+        assert_eq!(body["ok"], true, "{body}");
+        let result: Value = serde_json::from_str(body["output"].as_str().unwrap()).unwrap();
+        assert_eq!(result["value"], expected);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     struct StdioMcp {
         child: std::process::Child,
@@ -135,19 +198,22 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
         "env":{"FAKE_MCP_TAG":"bridge-e2e", "FAKE_MCP_STATE_FILE":state}, "timeout_secs":10,
         "allowed_tools":["echo", "ping", "extra_op"]
     }}}});
-    let pin = || loopback.pin_tools(&sid, &json!({"tools":registry.mcp_host.tools_schema_values()})).unwrap().0;
-    assert!(pin().is_none());
+    let pin = || loopback.pin_tools(&sid, &json!({"tools":registry.mcp_host.tools_schema_values()})).unwrap();
+    let baseline = pin();
+    assert!(baseline.tools.iter().all(|tool| !tool["name"].as_str().unwrap().starts_with("mcp__")));
     let mut no_catalog = StdioMcp::start(&endpoint, &token, None, None);
     let builtin_list = no_catalog.request("tools/list", json!({}));
     registry.mcp_set(&f.admin, config).await.unwrap();
     wait_mcp_connected(registry, "fake").await;
-    let catalog = pin().unwrap();
-    assert_eq!(pin().as_deref(), Some(catalog.as_str()));
+    let catalog = pin().id;
+    assert_ne!(catalog, baseline.id);
+    assert_eq!(pin().id, catalog);
     let mut mcp = StdioMcp::start(&endpoint, &token, Some(&catalog), None);
     assert_eq!(mcp.request("initialize", json!({}))["result"]["serverInfo"]["name"], "harness-tools");
     let listed = mcp.request("tools/list", json!({}));
     let builtin = builtin_list["result"]["tools"].as_array().unwrap();
     let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(builtin.as_slice(), baseline.tools.as_ref());
     assert_eq!(&tools[..builtin.len()], builtin.as_slice());
     let defs = registry.mcp_host.tools_schema_values();
     let external: Vec<_> = defs.iter().map(|def| json!({
@@ -210,11 +276,11 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     std::fs::write(&state, r#"{"reverseOrder":true}"#).unwrap();
     registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
     wait_mcp_connected(registry, "fake").await;
-    assert_eq!(pin().as_deref(), Some(catalog.as_str()), "unchanged schema must preserve the prefix");
+    assert_eq!(pin().id, catalog, "unchanged schema must preserve the prefix");
     std::fs::write(&state, r#"{"extraTool":true}"#).unwrap();
     registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
     wait_mcp_connected(registry, "fake").await;
-    let updated = pin().unwrap();
+    let updated = pin().id;
     assert_ne!(updated, catalog);
     let next = StdioMcp::start(&endpoint, &token, Some(&updated), None).request("tools/list", json!({}));
     assert!(next["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mcp__fake__extra_op"));
@@ -223,7 +289,7 @@ async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
     assert_eq!(old, listed);
 
     registry.mcp_set(&f.admin, json!({"config":{"servers":{}}})).await.unwrap();
-    assert!(pin().is_none());
+    assert_eq!(pin().id, baseline.id);
     let disabled = StdioMcp::start(&endpoint, &token, None, None).request("tools/list", json!({}));
     assert_eq!(disabled, builtin_list);
     let stale_call = StdioMcp::start(&endpoint, &token, Some(&catalog), None)

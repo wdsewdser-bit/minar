@@ -313,6 +313,7 @@ pub struct SessionToolRunner {
     gateway: Arc<Mutex<ToolGateway>>,
     browser: harness_tools::browser::BrowserSession,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
+    readonly_tool_access: Option<bool>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
@@ -329,6 +330,7 @@ pub struct SessionToolRunner {
 }
 
 struct SessionRunCodeHost {
+    readonly_tool_access: Option<bool>,
     images: Vec<harness_types::ToolImage>,
     session_id: String,
     call_id: String,

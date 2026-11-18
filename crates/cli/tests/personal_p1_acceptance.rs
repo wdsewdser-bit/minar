@@ -801,7 +801,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             let expected: BTreeSet<_> = if enabled {
                                 vec!["effort", "run_code"]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "grep", "read", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "read", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();

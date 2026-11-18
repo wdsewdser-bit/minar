@@ -442,7 +442,7 @@ fn tool_surface_schemas_match_golden_fixtures() {
     assert_eq!(
         classic_names,
         vec![
-            "read", "edit", "write", "grep", "bash", "subagent", "effort", "history"
+            "read", "edit", "write", "grep", "bash", "subagent", "glob", "effort", "history"
         ]
     );
 }

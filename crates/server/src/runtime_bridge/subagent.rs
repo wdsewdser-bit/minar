@@ -123,81 +123,7 @@ impl SubagentPartialState {
 }
 
 fn build_readonly_subagent_schema(rationale_required: bool) -> Value {
-    let mut tools = vec![
-        json!({
-            "name": "read",
-            "description": "Read file lines or symbol outline within workspace.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "path": { "type": "string" },
-                    "start": { "type": "integer", "minimum": 1 },
-                    "end": { "type": "integer", "minimum": 1 },
-                    "outline_only": { "type": "boolean" }
-                },
-                "required": ["path"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "grep",
-            "description": "Search workspace files with regex pattern and optional glob filter.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string" },
-                    "path": { "type": "string" },
-                    "glob": { "type": "string" },
-                    "context_lines": { "type": "integer", "minimum": 0 },
-                    "max_matches": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["pattern"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "glob",
-            "description": "Find workspace files matching a glob pattern.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "pattern": { "type": "string" },
-                    "path": { "type": "string" },
-                    "max_files": { "type": "integer", "minimum": 1 }
-                },
-                "required": ["pattern"],
-                "additionalProperties": false
-            }
-        }),
-        json!({
-            "name": "session_logs",
-            "description": "Read recent tool outputs, errors, and runtime logs from the current session.",
-            "parameters": {
-                "type": "object",
-                "properties": {
-                    "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
-                    "only_errors": { "type": "boolean" },
-                    "keyword": { "type": "string" }
-                },
-                "additionalProperties": false
-            }
-        }),
-    ];
-    if rationale_required {
-        for tool in &mut tools {
-            if let Some(props) = tool["parameters"]["properties"].as_object_mut() {
-                props.insert(
-                    "rationale".to_owned(),
-                    json!({ "type": "string", "minLength": 15, "description": "Purpose of this operation." }),
-                );
-            }
-            if let Some(req) = tool["parameters"]["required"].as_array_mut() {
-                req.push(json!("rationale"));
-            } else {
-                tool["parameters"]["required"] = json!(["rationale"]);
-            }
-        }
-    }
+    let tools = harness_types::features::bridge_tool_definitions(true, false, true, true, rationale_required);
     json!({ "mode": "classic_tools", "tools": tools })
 }
 
@@ -657,6 +583,7 @@ output,
                     cancel: child_cancel.clone(),
                 };
                 let mut child = self.clone();
+                child.readonly_tool_access = readonly.then_some(true);
                 child.subagent_registry = None;
                 child.slump_context = Default::default();
                 child.rationale_repairs = Default::default();
@@ -680,9 +607,7 @@ output,
                 registry
                     .agy_mcp()
                     .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
-                registry.agy_mcp().set_readonly(&child_id, readonly);
                 registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
-                registry.agy_mcp().set_allow_session_logs(&child_id, readonly);
                 registry.agy_mcp().set_disable_subagent(&child_id, true);
                 registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
 
@@ -897,11 +822,11 @@ output,
             options.enable_thinking_tail_strip = Some(false);
             let ttl=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request).ttl_secs;
             options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};
+            let catalog = registry.agy_mcp().pin_tools(&child_id, &schema)?;
             options.mcp_env = Some(ClaudeMcpSessionEnv {
+                catalog_id: Some(catalog.id),
                 endpoint,
                 token,
-                rationale_required: self.features.lock().unwrap().enable_rationale,
-                rationale_schema_legacy: false,
                 readonly,
                 disable_subagent: true,
                 allow_session_logs: readonly,
@@ -954,17 +879,14 @@ output,
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
+            let catalog = registry.agy_mcp().pin_tools(&child_id, &schema)?;
             let mcp_env = AgyMcpSessionEnv {
+                catalog_id: Some(catalog.id),
+                tool_definitions: catalog.tools,
                 endpoint,
                 token,
-                rationale_required: self.features.lock().unwrap().enable_rationale,
-                rationale_schema_legacy: false,
-                readonly,
-                allow_session_logs: readonly,
-                disable_browser: readonly || !self.browser.enabled(),
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
-                ..Default::default()
             };
 
             let mut stream = agy
@@ -1113,19 +1035,10 @@ output,
                 messages.push(assistant);
                 let mut results = Vec::new();
                 for (id, name, input) in calls {
-                    let allowed = is_supported_gateway_tool(&name)
-                        && (!readonly
-                            || matches!(
-                                name.as_str(),
-                                "read"
-                                    | "h.read"
-                                    | "grep"
-                                    | "h.grep"
-                                    | "glob"
-                                    | "h.glob"
-                                    | "session_logs"
-                                    | "h.session_logs"
-                            ));
+                    let allowed = (is_supported_gateway_tool(&name) || (readonly && name == "run_code"))
+                        && (!readonly || name == "run_code" || harness_types::features::readonly_tool_allowed(
+                            name.strip_prefix("h.").unwrap_or(&name), true,
+                        ));
                     let result = if !allowed {
                         ToolExecResult {
                             images: Vec::new(),

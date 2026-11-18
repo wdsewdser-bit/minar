@@ -12,7 +12,7 @@ pub enum ToolSurfaceMode {
     /// 顶层仅暴露 run_code + effort（默认极限省额）/ Expose only run_code + effort.
     #[serde(rename = "compact_2")]
     Compact2,
-    /// 顶层展开 read/edit/write/grep/bash/subagent/effort/history / Classic 8-tool surface.
+    /// 顶层展开传统工具 / Classic tool surface.
     ClassicTools,
 }
 
@@ -355,24 +355,139 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
         surface["tools"].as_array_mut().unwrap().push(crate::browser::tool_schema());
     }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
-        if tool["name"] == "effort" { continue; }
-        let params = &mut tool["parameters"];
-        params["properties"]["rationale"] = json!({
-            "type": "string",
-            "description": "Purpose of this operation."
-        });
-        if features.enable_rationale {
-            params["properties"]["rationale"]["minLength"] = json!(15);
-            if !params["required"].is_array() { params["required"] = json!([]); }
-            params["required"].as_array_mut().expect("required fields").push(json!("rationale"));
-        }
+        apply_rationale_schema(tool, features.enable_rationale);
     }
     surface
+}
+
+fn apply_rationale_schema(tool: &mut Value, required: bool) {
+    if tool["name"] == "effort" { return; }
+    let params = &mut tool["parameters"];
+    params["properties"]["rationale"] = json!({
+        "type": "string",
+        "description": "Purpose of this operation."
+    });
+    if required {
+        params["properties"]["rationale"]["minLength"] = json!(15);
+        if !params["required"].is_array() { params["required"] = json!([]); }
+        params["required"].as_array_mut().expect("required fields").push(json!("rationale"));
+    }
+}
+
+/// Allowed host helpers (and direct tools) for a readonly session. This does not
+/// authorize the outer run_code call; each helper is checked independently.
+pub fn readonly_tool_allowed(name: &str, allow_session_logs: bool) -> bool {
+    matches!(name, "read" | "grep" | "glob") || (allow_session_logs && name == "session_logs")
+}
+
+/// Bridge surface is always classic + run_code, without actor-only effort/history.
+/// Also used by native readonly subagents, which enforce the same helper policy.
+pub fn bridge_tool_definitions(
+    readonly: bool,
+    browser_enabled: bool,
+    disable_subagent: bool,
+    allow_session_logs: bool,
+    rationale_required: bool,
+) -> Vec<Value> {
+    let mut surface = tool_surface(ToolSurfaceMode::ClassicTools);
+    let mut tools = std::mem::take(surface["tools"].as_array_mut().expect("tool list"));
+    tools.retain(|tool| {
+        let name = tool["name"].as_str().expect("tool name");
+        if readonly {
+            readonly_tool_allowed(name, allow_session_logs)
+        } else {
+            !matches!(name, "effort" | "history") && !(name == "subagent" && disable_subagent)
+        }
+    });
+    if browser_enabled && !readonly {
+        tools.push(crate::browser::tool_schema());
+    }
+    if allow_session_logs {
+        tools.push(session_logs_tool_schema());
+    }
+    let mut run_code = run_code_tool_schema();
+    if readonly {
+        let logs = if allow_session_logs { ", and h.session_logs({limit?, only_errors?, keyword?})" } else { "" };
+        run_code["description"] = json!(format!(
+            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
+        ));
+        run_code["parameters"]["properties"].as_object_mut().unwrap().remove("squash_transaction");
+    }
+    tools.push(run_code);
+    for tool in &mut tools {
+        apply_rationale_schema(tool, rationale_required);
+    }
+    tools
 }
 
 /// run_code 工具说明：接口、规则与示例（示例由服务端测试真跑）。
 /// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
 pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
+
+fn run_code_tool_schema() -> Value {
+    json!({
+        "name": "run_code",
+        "description": RUN_CODE_DESCRIPTION.trim_end(),
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "code": {
+                    "type": "string",
+                    "description": "Async JavaScript body using await h.* host primitives."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 600000,
+                    "description": "Whole-program timeout in milliseconds (default 30000)."
+                },
+                "rationale": {
+                    "type": "string",
+                    "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."
+                },
+                "squash_transaction": {
+                    "type": "boolean",
+                    "description": "Explicitly request transaction rewind-squash at Idle boundary."
+                }
+            },
+            "required": ["code"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn glob_tool_schema() -> Value {
+    json!({
+        "name": "glob",
+        "description": "Find workspace files matching a glob pattern.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "pattern": { "type": "string" },
+                "path": { "type": "string" },
+                "max_files": { "type": "integer", "minimum": 1 }
+            },
+            "required": ["pattern"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn session_logs_tool_schema() -> Value {
+    json!({
+        "name": "session_logs",
+        "description": "Read recent tool outputs, errors, and runtime logs from the current session.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "limit": { "type": "integer", "minimum": 1, "maximum": 50 },
+                "only_errors": { "type": "boolean" },
+                "keyword": { "type": "string" }
+            },
+            "additionalProperties": false
+        }
+    })
+}
 
 /// 根据工具面模式生成顶层工具清单 Schema（SPEC 5.1）。
 /// Build the top-level tool surface schema for the selected ToolSurfaceMode (SPEC 5.1).
@@ -381,35 +496,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
         ToolSurfaceMode::Compact2 => json!({
             "mode": "compact_2",
             "tools": [
-                {
-                    "name": "run_code",
-                    "description": RUN_CODE_DESCRIPTION.trim_end(),
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "code": {
-                                "type": "string",
-                                "description": "Async JavaScript body using await h.* host primitives."
-                            },
-                            "timeout_ms": {
-                                "type": "integer",
-                                "minimum": 1000,
-                                "maximum": 600000,
-                                "description": "Whole-program timeout in milliseconds (default 30000)."
-                            },
-                            "rationale": {
-                                "type": "string",
-                                "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."
-                            },
-                            "squash_transaction": {
-                                "type": "boolean",
-                                "description": "Explicitly request transaction rewind-squash at Idle boundary."
-                            }
-                        },
-                        "required": ["code"],
-                        "additionalProperties": false
-                    }
-                },
+                run_code_tool_schema(),
                 effort_tool_schema()
             ]
         }),
@@ -531,6 +618,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                         "additionalProperties": false
                     }
                 },
+                glob_tool_schema(),
                 effort_tool_schema(),
                 {
                     "name": "history",

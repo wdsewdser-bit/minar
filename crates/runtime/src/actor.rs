@@ -205,6 +205,9 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
+    /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
+    fn readonly_tool_access(&self) -> Option<bool> { None }
+    fn bridge_rationale_required(&self) -> bool { false }
     /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
     fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
     fn execute(
