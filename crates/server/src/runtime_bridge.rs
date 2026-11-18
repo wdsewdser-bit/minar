@@ -253,6 +253,10 @@ struct PrefetchStageTimings {
     prefetch_recommended: bool,
     #[serde(skip)]
     auto_mode: Option<harness_types::auto_tier::AutoTierMode>,
+    #[serde(skip)]
+    skip_decision_reason: Option<String>,
+    #[serde(skip)]
+    auto_off_checked: bool,
 }
 
 mod auto_selection;

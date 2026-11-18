@@ -305,19 +305,6 @@ impl RuntimeService {
                     ..Default::default()
                 }));
                 let decision_config = registry.decision.config();
-                let selection = auto_selection::load(&store, &sid).unwrap_or_else(|| {
-                    harness_types::auto_tier::AutoSelection::manual(
-                        snapshot.active.tier,
-                        snapshot.active.thinking,
-                    )
-                });
-                let selection_enabled = decision_config.auto_tier
-                    && selection.enabled(decision_config.auto_tier_mode)
-                    && override_sel.is_none();
-                let shadow = decision_config.auto_tier_shadow && !selection_enabled;
-                let auto_mode =
-                    (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
-                timings.lock().expect("timings").auto_mode = auto_mode;
                 let decision_model = Arc::new(ProviderPrefetchModel {
                     registry: Arc::clone(&registry),
                     session_id: sid.clone(),
@@ -329,26 +316,63 @@ impl RuntimeService {
                     SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents));
                 let touched_snapshot = session_tool_runner.touched_files_snapshot();
                 let collect_start = std::time::Instant::now();
+                let store_bg = store.clone();
+                let sid_bg = sid.clone();
+                let inp_bg = inp_id.clone();
+                let reg_bg = Arc::clone(&registry);
+                let need_tail = decision_config.auto_tier || decision_config.auto_tier_shadow;
                 let (
-                    hot_files,
-                    ledger_text,
-                    recent_turns,
-                    recent_tool_outputs,
-                    collect_fs_ms,
-                    collect_db_ms,
-                ) = collect_prefetch_bounded(
-                    &features,
-                    skip_prefetch,
-                    store.clone(),
-                    sid.clone(),
-                    workspace_root.clone(),
-                    touched_snapshot,
-                    prefetch_slots,
-                )
-                .await;
+                    (
+                        hot_files,
+                        ledger_text,
+                        recent_turns,
+                        recent_tool_outputs,
+                        collect_fs_ms,
+                        collect_db_ms,
+                    ),
+                    prep_res,
+                ) = tokio::join!(
+                    collect_prefetch_bounded(
+                        &features,
+                        skip_prefetch,
+                        store.clone(),
+                        sid.clone(),
+                        workspace_root.clone(),
+                        touched_snapshot,
+                        prefetch_slots,
+                    ),
+                    tokio::task::spawn_blocking(move || {
+                        let sel = auto_selection::load(&store_bg, &sid_bg);
+                        let tail = if need_tail {
+                            auto_selection::assistant_tail(&store_bg, &sid_bg)
+                        } else {
+                            String::new()
+                        };
+                        let auto_off = reg_bg.check_prefetch_auto_off(&sid_bg, Some(&inp_bg));
+                        (sel, tail, auto_off)
+                    })
+                );
+                let (loaded_sel, tail, auto_off) = prep_res.unwrap_or_default();
+                let selection = loaded_sel.unwrap_or_else(|| {
+                    harness_types::auto_tier::AutoSelection::manual(
+                        snapshot.active.tier,
+                        snapshot.active.thinking,
+                    )
+                });
+                let selection_enabled = decision_config.auto_tier
+                    && selection.enabled(decision_config.auto_tier_mode)
+                    && override_sel.is_none();
+                let shadow = decision_config.auto_tier_shadow && !selection_enabled;
+                let auto_mode =
+                    (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
                 let collect_total_ms = collect_start.elapsed().as_millis() as u64;
                 {
                     let mut t = timings.lock().expect("timings");
+                    t.auto_mode = auto_mode;
+                    t.auto_off_checked = true;
+                    if auto_off.is_some() {
+                        t.skip_decision_reason = Some("net_negative_auto_off".into());
+                    }
                     t.collect_fs_ms = collect_fs_ms;
                     t.collect_db_ms = collect_db_ms;
                     t.collect_total_ms = collect_total_ms;
@@ -356,7 +380,6 @@ impl RuntimeService {
                 // Exactly one logical pre-turn API call. It runs even for first turns, skip_prefetch,
                 // disabled prefetch; manual selection adds no question unless shadow mode is enabled.
                 if auto_mode.is_some() {
-                    let tail = auto_selection::assistant_tail(&store, &sid);
                     let decision_text = harness_types::auto_tier::decision_input(
                         snapshot.active.tier,
                         snapshot.active.thinking,
@@ -640,6 +663,13 @@ impl RuntimeService {
                         },
                         Some(&meta),
                     );
+                    let reg_ao = Arc::clone(&registry);
+                    let sid_ao = sid.clone();
+                    let inp_ao = inp_id.clone();
+                    let _ = tokio::task::spawn_blocking(move || {
+                        reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
+                    })
+                    .await;
                 }
                 let (msg_id, already_started, partial_text) = registry
                     .take_message_id(&run_id_str)

@@ -36,7 +36,9 @@ impl Drop for PrefetchBridgeGuard {
 }
 
 pub(super) fn prefetch_skip_reason(prompt: &PrefetchPrompt) -> Option<&'static str> {
-    if prompt.hot_files.is_empty() {
+    if prompt.hot_files.is_empty()
+        && !harness_runtime::prefetch_precise::has_explicit_request(&prompt.user_text)
+    {
         return Some("rule:no_source_workset (first turn or no tracked source files)");
     }
     None
@@ -269,16 +271,103 @@ Hot files:
         use harness_providers::decision::DecisionResult;
         use harness_runtime::prefetch::{PrefetchAgentResult, SliceCoordinate};
         let rules_start = std::time::Instant::now();
-        let config = self.registry.decision.config();
-        let skip = prefetch_skip_reason(&prompt).filter(|_| {
-            !config.prefetch_next
-                || !harness_runtime::prefetch_precise::has_explicit_request(&prompt.user_text)
-        });
+        let mut config = self.registry.decision.config();
+        // 免调规则 (a)：用户原话已写明文件路径:行号/行段 → 直接本地精确定位，不调决策 API。
+        if harness_runtime::prefetch_precise::has_explicit_request(&prompt.user_text) {
+            {
+                let mut t = self.timings.lock().expect("timings");
+                t.rules_ms = rules_start.elapsed().as_millis() as u64;
+                t.backend = config.prefetch_backend.clone();
+                t.prefetch_mode = config.prefetch_mode.clone();
+            }
+            let mut progress = config
+                .prefetch_next
+                .then(|| prefetch_next::Progress::new(self));
+            let locate_start = std::time::Instant::now();
+            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
+            let (mut exact, explicit_files) =
+                harness_runtime::prefetch_precise::locate_with_explicit_revisions(
+                    &self.workspace_root,
+                    &all,
+                    &prompt.user_text,
+                );
+            if exact.is_empty() {
+                exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all);
+            }
+            {
+                let mut t = self.timings.lock().expect("timings");
+                t.locate_ms = locate_start.elapsed().as_millis() as u64;
+                t.locate_candidates = all.len() as u64;
+                t.locate_slices = exact.len() as u64;
+                t.prefetch_stages.exact_slices = Some(exact.len());
+                t.resolved_path = "local".into();
+                t.skip_decision_reason = Some(if exact.is_empty() {
+                    "no_evidence"
+                } else {
+                    "precise_local"
+                }.into());
+            }
+            if let Some(p) = &mut progress {
+                p.located("exact", exact.len());
+                p.finish(
+                    "completed",
+                    if exact.is_empty() {
+                        "no_evidence"
+                    } else {
+                        "precise_local"
+                    },
+                );
+            }
+            if exact.is_empty() {
+                return Ok(PrefetchDecision::Pass);
+            }
+            return Ok(PrefetchDecision::LocalNote {
+                slices: exact,
+                explicit_files,
+            });
+        }
+        // 免调规则 (b)：热文件与原话路径都为空 → 不调决策 API。
+        let skip = prefetch_skip_reason(&prompt);
         self.timings.lock().expect("timings").rules_ms = rules_start.elapsed().as_millis() as u64;
         if let Some(reason) = skip {
             return Ok(PrefetchDecision::Skipped {
                 reason: reason.into(),
             });
+        }
+        // 净收益自动关检查：若尚未检查本轮自动降级，则统计近 N 轮 prefetch.outcome。
+        let (already_checked, already_auto_off, has_auto_mode, input_id) = {
+            let mut t = self.timings.lock().expect("timings");
+            let checked = t.auto_off_checked;
+            t.auto_off_checked = true;
+            (
+                checked,
+                t.skip_decision_reason.as_deref() == Some("net_negative_auto_off"),
+                t.auto_mode.is_some(),
+                t.input_id.clone(),
+            )
+        };
+        if already_auto_off && !has_auto_mode {
+            return Ok(PrefetchDecision::Skipped {
+                reason: "rule:net_negative_auto_off".into(),
+            });
+        }
+        if !already_checked
+            && self
+                .registry
+                .check_prefetch_auto_off(
+                    &self.session_id,
+                    (!input_id.is_empty()).then_some(input_id.as_str()),
+                )
+                .is_some()
+        {
+            self.timings.lock().expect("timings").skip_decision_reason =
+                Some("net_negative_auto_off".into());
+            if !has_auto_mode {
+                return Ok(PrefetchDecision::Skipped {
+                    reason: "rule:net_negative_auto_off".into(),
+                });
+            }
+            config = self.registry.decision.config();
         }
         let mode = config.prefetch_mode.clone();
         {
@@ -286,9 +375,7 @@ Hot files:
             t.backend = config.prefetch_backend.clone();
             t.prefetch_mode = mode.clone();
         }
-        if config.prefetch_backend != "gemini"
-            && self.timings.lock().expect("timings").auto_mode.is_none()
-        {
+        if config.prefetch_backend != "gemini" && !has_auto_mode {
             return if config.prefetch_next {
                 Ok(PrefetchDecision::Pass)
             } else {
@@ -298,8 +385,35 @@ Hot files:
         let dec_start = std::time::Instant::now();
         let cached = self.timings.lock().expect("timings").turn_decision.clone();
         let from_cache = cached.is_some();
+        let mut pre_exact: Option<(Vec<SliceCoordinate>, Vec<HotFile>)> = None;
         let dec_res = if let Some(cached) = cached {
             cached
+        } else if config.prefetch_next {
+            // 并发执行决策 API 与本地精确定位/堆栈线索提取，消除决策后串行扫盘等待。
+            let ws_root = self.workspace_root.clone();
+            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
+            let user_text_bg = prompt.user_text.clone();
+            let tool_outputs_bg = prompt.recent_tool_outputs.clone();
+            let local_fut = tokio::task::spawn_blocking(move || {
+                let (mut exact, explicit_files) =
+                    harness_runtime::prefetch_precise::locate_with_explicit_revisions(
+                        &ws_root,
+                        &all,
+                        &user_text_bg,
+                    );
+                if exact.is_empty() {
+                    exact = prefetch_stack_seeds(&[user_text_bg], &all);
+                }
+                if exact.is_empty() {
+                    exact = prefetch_stack_seeds(&tool_outputs_bg, &all);
+                }
+                (exact, explicit_files)
+            });
+            let (dec_res, local_res) = tokio::join!(self.request_merged(&prompt), local_fut);
+            if let Ok(pair) = local_res {
+                pre_exact = Some(pair);
+            }
+            dec_res
         } else {
             self.request_merged(&prompt).await
         };
@@ -359,19 +473,24 @@ Hot files:
             .prefetch_next
             .then(|| prefetch_next::Progress::new(self));
         if let Some(p) = &mut progress {
-            let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
-            let (mut exact, explicit_files) =
-                harness_runtime::prefetch_precise::locate_with_explicit_revisions(
-                    &self.workspace_root,
-                    &all,
-                    &prompt.user_text,
-                );
-            if exact.is_empty() {
-                exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all);
-            }
-            if exact.is_empty() {
-                exact = prefetch_stack_seeds(&prompt.recent_tool_outputs, &all);
-            }
+            let (mut exact, explicit_files) = if let Some(pair) = pre_exact {
+                pair
+            } else {
+                let all: Vec<String> = prompt.hot_files.iter().map(|f| f.path.clone()).collect();
+                let (mut exact, explicit_files) =
+                    harness_runtime::prefetch_precise::locate_with_explicit_revisions(
+                        &self.workspace_root,
+                        &all,
+                        &prompt.user_text,
+                    );
+                if exact.is_empty() {
+                    exact = prefetch_stack_seeds(&[prompt.user_text.clone()], &all);
+                }
+                if exact.is_empty() {
+                    exact = prefetch_stack_seeds(&prompt.recent_tool_outputs, &all);
+                }
+                (exact, explicit_files)
+            };
             p.located("exact", exact.len());
             if !exact.is_empty() && decision.multi_hop_probability.is_some_and(|p| p < 0.5) {
                 p.finish("completed", "precise_local");
