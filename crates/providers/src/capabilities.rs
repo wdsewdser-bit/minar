@@ -774,12 +774,9 @@ impl CapabilityTable {
                 16_384_u64,
                 "agy:gemini",
                 ThinkingLevel::High,
-                vec![
-                    ThinkingLevel::Low,
-                    ThinkingLevel::Medium,
-                    ThinkingLevel::High,
-                    ThinkingLevel::XHigh,
-                ],
+                // 服务端拒绝 THINKING_LEVEL_XHIGH（2026-11-18 实测），尽管 `agy models` 列出了 xhigh 变体。
+                // The backend rejects THINKING_LEVEL_XHIGH even though `agy models` lists the variant.
+                vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
                 vec![
                     ("gemini-4-hydrogen-high", 512_000_u64),
                     ("gemini-4-hydrogen-medium", 256_000_u64),
