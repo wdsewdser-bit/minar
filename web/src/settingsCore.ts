@@ -1,7 +1,6 @@
 import type {
   FeaturePreset,
   HarnessFeatures,
-  ModelPoolItem,
   ThinkingLevel,
   Tier,
   TierBindingInfo,
@@ -112,88 +111,6 @@ export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
 };
 
 export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
-
-export const DEFAULT_TIERS: TierBindingInfo[] = [
-  {
-    "tier": "low",
-    "primary": {
-      "provider_id": "command",
-      "model_id": "deepseek/deepseek-v4.1-flash",
-      "default_thinking": "off"
-    },
-    "fallback": null
-  },
-  {
-    "tier": "med",
-    "primary": {
-      "provider_id": "claude-bridge",
-      "model_id": "sonnet",
-      "default_thinking": "medium"
-    },
-    "fallback": {
-      "provider_id": "agy",
-      "model_id": "gemini-4-hydrogen",
-      "default_thinking": "high"
-    }
-  },
-  {
-    "tier": "high",
-    "primary": {
-      "provider_id": "claude-bridge",
-      "model_id": "opus",
-      "default_thinking": "high"
-    },
-    "fallback": null
-  },
-  {
-    "tier": "xhigh",
-    "primary": {
-      "provider_id": "claude-bridge",
-      "model_id": "opus",
-      "default_thinking": "xhigh"
-    },
-    "fallback": null
-  }
-];
-
-export const DEFAULT_MODEL_POOL: ModelPoolItem[] = [
-  {
-    "provider_id": "command",
-    "model_id": "deepseek/deepseek-v4.1-flash",
-    "default_thinking": "off",
-    "alias": "command/deepseek/deepseek-v4.1-flash",
-    "context_window": 200000,
-    "supports_vision": false,
-    "max_output_tokens": 16384
-  },
-  {
-    "provider_id": "claude-bridge",
-    "model_id": "sonnet",
-    "default_thinking": "medium",
-    "alias": "claude-bridge/sonnet",
-    "context_window": 200000,
-    "supports_vision": true,
-    "max_output_tokens": 16384
-  },
-  {
-    "provider_id": "agy",
-    "model_id": "gemini-4-hydrogen",
-    "default_thinking": "high",
-    "alias": "agy/gemini-4-hydrogen",
-    "context_window": 512000,
-    "supports_vision": false,
-    "max_output_tokens": 16384
-  },
-  {
-    "provider_id": "claude-bridge",
-    "model_id": "opus",
-    "default_thinking": "xhigh",
-    "alias": "claude-bridge/opus",
-    "context_window": 200000,
-    "supports_vision": true,
-    "max_output_tokens": 16384
-  }
-];
 
 export function applyPreset(preset: FeaturePreset): HarnessFeatures {
   return { ...PRESET_FEATURES[preset] };

@@ -10,6 +10,7 @@ mod attachment_reads;
 pub mod gateway;
 pub mod jobs;
 pub mod journal;
+pub mod mcp;
 pub mod preflight;
 pub mod run_code;
 pub mod windows_process;

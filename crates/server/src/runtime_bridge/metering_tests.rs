@@ -186,3 +186,165 @@ async fn metering_sql_errors_roll_back_event_and_are_logged() {
     assert_eq!(errors.len(), 1);
     assert_eq!(errors[0]["scope"], "run.started"); // Raw SQLite cause is logged before RPC redaction.
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keepalive() {
+    let f = Fixture::new();
+    let sample_path = f._dir.path().join("sample.rs");
+    std::fs::write(&sample_path, "fn alpha() {}\r\nfn beta() {}\r\n").unwrap();
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "ses-render-usage",
+                json!({
+                    "workspace_path": f._dir.path().to_string_lossy().to_string(),
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve"
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Keepalive event recorded before the turn must stay isolated from main turn usage and messages.
+    let ka_payload = json!({
+        "request_key": "ka-before",
+        "provider": "test",
+        "model": "one",
+        "status": "succeeded",
+        "duration_ms": 12,
+        "usage": TokenUsage {
+            input_tokens: 500,
+            output_tokens: 1,
+            cache_read_tokens: 9000,
+            cache_write_tokens: 0,
+            cache_write_known: true,
+            ..Default::default()
+        }
+    });
+    append_internal_event(
+        &f.service.dispatcher,
+        &sid,
+        "cache.keepalive",
+        None,
+        ka_payload,
+        None,
+        auth::now_ms(),
+    )
+    .unwrap();
+
+    // Step 1: tool call read + usage
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::ToolCall {
+            call_id: CallId::new("call_read_1"),
+            name: "read".into(),
+            input: json!({
+                "path": "sample.rs",
+                "rationale": "Read sample.rs lines to verify display formatting"
+            }),
+        },
+        ModelEvent::Usage {
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 300,
+                cache_read_tokens: 5000,
+                cache_write_tokens: 1000,
+                cache_write_known: true,
+                ..Default::default()
+            },
+        },
+    ]);
+    // Step 2: final answer + usage
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::TextDelta {
+            text: "Read done.".into(),
+        },
+        ModelEvent::Usage {
+            usage: TokenUsage {
+                input_tokens: 100,
+                output_tokens: 500,
+                cache_read_tokens: 5700,
+                cache_write_tokens: 200,
+                cache_write_known: true,
+                ..Default::default()
+            },
+        },
+    ]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "turn-usage-1",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{"type": "text", "text": "read sample.rs"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let tool_ev = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .find(|e| e["state"] == "completed" && e["name"] == "read")
+        .expect("completed read tool.state");
+    let display = &tool_ev["display"];
+    assert_eq!(display["summary"], "sample.rs · 第 1–2 行");
+    assert_eq!(display["kind"], "rust");
+    let body = display["body"].as_str().unwrap();
+    assert!(body.contains("1: fn alpha() {}"));
+    assert!(body.contains("2: fn beta() {}"));
+    assert!(!body.contains("blake3"));
+    assert!(!body.contains("\r\n"));
+
+    let fin = f.events(&sid, "run.finished").pop().expect("run.finished");
+    let usage = &fin["usage"];
+    // Step1 (100+5000+1000=6100) + Step2 (100+5700+200=6000) = 12100 total input
+    assert_eq!(usage["uncached_input_tokens"], 200);
+    assert_eq!(usage["cache_read_tokens"], 10700);
+    assert_eq!(usage["cache_write_tokens"], 1200);
+    assert_eq!(usage["input_tokens"], 12100);
+    assert_eq!(usage["output_tokens"], 800);
+    let rate = usage["cache_hit_rate"].as_f64().unwrap();
+    assert!((rate - (10700.0_f64 / 12100.0_f64)).abs() < 0.001, "rate={rate}");
+
+    // Keepalive row stays intact in usage table with purpose='cache_keepalive' and creates 0 messages.
+    f.service
+        .store
+        .read_with(|c| {
+            let ka_count: i64 = c.query_row(
+                "SELECT count(*) FROM usage WHERE purpose='cache_keepalive' AND cache_read=9000",
+                [],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ka_count, 1);
+            let msg_count: i64 = c.query_row(
+                "SELECT count(*) FROM message WHERE session_id=?1",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            assert_eq!(msg_count, 4); // user + assistant(tool_use) + tool(result) + assistant(final), zero keepalive messages
+            let ka_msg_count: i64 = c.query_row(
+                "SELECT count(*) FROM message WHERE session_id=?1 AND skeletal_summary LIKE '%ka-before%'",
+                [&sid],
+                |r| r.get(0),
+            )?;
+            assert_eq!(ka_msg_count, 0);
+            Ok(())
+        })
+        .unwrap();
+}

@@ -1,7 +1,7 @@
 //! Explicit USD / million-token assumptions, not billing data. Unknown models fail closed.
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-#[derive(Clone, Debug, Serialize, Deserialize)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TokenPrices {
     pub input: f64,
@@ -11,6 +11,15 @@ pub struct TokenPrices {
     pub cache_write_1h: f64,
 }
 impl TokenPrices {
+    pub fn from_io(input: f64, output: f64) -> Self {
+        Self {
+            input,
+            output,
+            cache_read: input * 0.1,
+            cache_write_5m: input * 1.25,
+            cache_write_1h: input * 2.0,
+        }
+    }
     pub fn valid(&self) -> bool {
         [
             self.input,
@@ -27,25 +36,7 @@ impl TokenPrices {
     }
 }
 pub fn default_prices() -> BTreeMap<String, TokenPrices> {
-    // Override per provider/model for negotiated rates. No fuzzy name matching.
-    [
-        ("claude-bridge/claude-haiku-5-5", 1.0, 5.0),
-        ("claude-bridge/claude-opus-5-5", 15.0, 75.0),
-    ]
-    .into_iter()
-    .map(|(k, i, o)| {
-        (
-            k.into(),
-            TokenPrices {
-                input: i,
-                output: o,
-                cache_read: i * 0.1,
-                cache_write_5m: i * 1.25,
-                cache_write_1h: i * 2.0,
-            },
-        )
-    })
-    .collect()
+    crate::capabilities::CapabilityTable::default().default_prices()
 }
 #[derive(Debug, Serialize)]
 pub struct NetEstimate {

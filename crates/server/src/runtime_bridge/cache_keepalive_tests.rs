@@ -96,8 +96,9 @@ async fn keepalive_event_metered_once_not_in_message_history() {
         .unwrap();
 }
 #[tokio::test(start_paused = true)]
-async fn child_custom_provider_pauses_when_ttl_changes() {
-    let f = Fixture::new();
+async fn child_custom_provider_pauses_when_model_capability_ttl_changes() {
+    let clock = Arc::new(harness_types::ManualClock::new(1_000));
+    let f = Fixture::with_clock(clock.clone());
     let parent = f.create();
     let registry = &f.service.registry;
     registry.register(ProviderEntry {
@@ -108,6 +109,19 @@ async fn child_custom_provider_pauses_when_ttl_changes() {
         has_key: true,
         provider: None,
     });
+    let set_model_ttl = |ttl| {
+        registry.set_config_model_overrides(BTreeMap::from([(
+            "account-agy".into(),
+            BTreeMap::from([(
+                "4h".into(),
+                harness_providers::ModelCapabilityOverride {
+                    default_cache_ttl_secs: Some(ttl),
+                    ..Default::default()
+                },
+            )]),
+        )]));
+    };
+    set_model_ttl(600);
     let child = "test-child";
     registry
         .cache_keepalive
@@ -141,14 +155,13 @@ async fn child_custom_provider_pauses_when_ttl_changes() {
     let status = registry.cache_keepalive.status.lock().unwrap()[child].clone();
     assert!(status["reason"].is_null(), "{status}");
     assert_eq!(status["max_idle_keepalives"], 1);
-    registry
-        .cache_keepalive
-        .settings
-        .lock()
-        .unwrap()
-        .providers
-        .insert("account-agy".into(), 3600);
-    tokio::time::advance(Duration::from_secs(1)).await;
+    assert_eq!(status["ttl_secs"], 600);
+    assert_eq!(
+        status["next_at_ms"],
+        1_000 + harness_runtime::cache_keepalive::threshold_secs(600) * 1_000,
+    );
+    set_model_ttl(3600);
+    clock.advance_ms(1_000);
     tokio::task::yield_now().await;
     assert_eq!(
         registry.cache_keepalive.status.lock().unwrap()[child]["reason"],

@@ -351,7 +351,10 @@ test("4. repeated click on same mutation sends only one command with one idempot
 });
 
 test("5. settings tier rebinding and one-click switch to Vanilla Classic mode (all flags off)", () => {
-  let state = createInitialState();
+  let state = reduceState(createInitialState(), {
+    type: "tiers.updated",
+    tiers: [{ tier: "med", primary: { provider_id: "fixture", model_id: "initial", default_thinking: "medium" }, fallback: null }],
+  });
 
   // Rebind med primary to claude/sonnet with high thinking
   const rebound = updateTierBinding(state.tiers, "med", "primary", {

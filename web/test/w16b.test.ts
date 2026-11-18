@@ -1,17 +1,11 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { DEFAULT_TIERS, DEFAULT_MODEL_POOL } from "../src/settingsCore.ts";
 import { createInitialState, reduceState, backendNotices } from "../src/stateCore.ts";
 
-test("personal defaults only reference registered model pool entries", () => {
-  assert.equal(DEFAULT_TIERS[0].primary.model_id, "deepseek/deepseek-v4.1-flash");
-  assert.equal(DEFAULT_TIERS[1].primary.model_id, "sonnet");
-  assert.equal(DEFAULT_TIERS[2].primary.model_id, "opus");
-  for (const tier of DEFAULT_TIERS) for (const target of [tier.primary, tier.fallback]) {
-    if (!target) continue;
-    assert.ok(DEFAULT_MODEL_POOL.some(m => m.provider_id === target.provider_id && m.model_id === target.model_id));
-    assert.notEqual(target.provider_id, "openai");
-  }
+test("model pool and tiers are supplied by the server, not a browser model list", () => {
+  const initial = createInitialState();
+  assert.deepEqual(initial.tiers, []);
+  assert.deepEqual(initial.availableModels, []);
 });
 test("unsupported quota stays silent while other unsupported commands stay visible", () => {
   const initial=createInitialState();

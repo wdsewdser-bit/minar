@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { readFile } from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
 import test from 'node:test';
@@ -24,6 +25,7 @@ function startStdioClient(env = {}) {
   const cleanEnv = { ...process.env };
   delete cleanEnv.HARNESS_MCP_ENDPOINT;
   delete cleanEnv.HARNESS_MCP_TOKEN;
+  delete cleanEnv.HARNESS_MCP_CATALOG;
   const child = spawn(process.execPath, [SERVER_PATH], {
     env: { ...cleanEnv, ...env },
     stdio: ['pipe', 'pipe', 'pipe'],
@@ -37,29 +39,29 @@ function startStdioClient(env = {}) {
     buf += d;
     let idx;
     while ((idx = buf.indexOf('\n')) >= 0) {
-      const line = buf.slice(0, idx).trim();
+      const line = buf.slice(0, idx);
       buf = buf.slice(idx + 1);
-      if (!line) continue;
+      if (!line.trim()) continue;
       const msg = JSON.parse(line);
       const w = waiters.get(msg.id);
       if (w) {
         waiters.delete(msg.id);
-        w(msg);
+        w(msg, line);
       }
     }
   });
 
   let nextId = 1;
-  const call = (method, params = {}) =>
+  const call = (method, params = {}, { raw = false } = {}) =>
     new Promise((resolve, reject) => {
       const id = nextId++;
       const timer = setTimeout(() => {
         waiters.delete(id);
         reject(new Error(`timeout waiting for ${method}`));
       }, 10_000);
-      waiters.set(id, (msg) => {
+      waiters.set(id, (msg, line) => {
         clearTimeout(timer);
-        resolve(msg);
+        resolve(raw ? line : msg);
       });
       child.stdin.write(JSON.stringify({ jsonrpc: '2.0', id, method, params }) + '\n');
     });
@@ -91,6 +93,16 @@ test('initialize & tools/list returns empty when env vars are absent', async () 
     const callRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(callRes.result.isError, true);
     assert.match(callRes.result.content[0].text, /HARNESS_MCP_UNAVAILABLE/);
+  } finally {
+    await client.close();
+  }
+});
+
+test('tools/list with no external MCP catalog matches the baseline bytes', async () => {
+  const client = startStdioClient({ HARNESS_MCP_ENDPOINT: 'http://127.0.0.1:1/mcp/tool', HARNESS_MCP_TOKEN: 'test' });
+  try {
+    const baseline = await readFile(new URL('./fixtures/tools-list-no-catalog.json', import.meta.url), 'utf8');
+    assert.equal((await client.call('tools/list', {}, { raw: true })) + '\n', baseline.replace(/\r\n/g, '\n'));
   } finally {
     await client.close();
   }

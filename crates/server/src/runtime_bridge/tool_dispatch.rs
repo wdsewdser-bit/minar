@@ -28,6 +28,7 @@ impl SessionToolRunner {
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
+            mcp_host: None,
             workspace_root,
             store,
             slump_context: Default::default(),
@@ -40,6 +41,10 @@ impl SessionToolRunner {
 
     /// 挂接共享的观察缓冲；测试构造的运行器默认持有一份独立缓冲。
     /// Attach shared observation buffers; runners built by tests keep a private pair by default.
+    pub(crate) fn attach_mcp_host(&mut self, host: Arc<harness_tools::mcp::McpHost>) {
+        self.mcp_host = Some(host);
+    }
+
     pub(crate) fn attach_observations(
         &mut self,
         observations: crate::prefetch_outcome::TurnObservations,
@@ -223,6 +228,18 @@ impl ToolRunner for SessionToolRunner {
             context.failures.clear();
         }
     }
+    fn mcp_tools_schema(&self) -> Vec<Value> {
+        self.mcp_host
+            .as_ref()
+            .map(|h| h.tools_schema_values())
+            .unwrap_or_default()
+    }
+    fn mcp_skills_entries(&self) -> Vec<String> {
+        self.mcp_host
+            .as_ref()
+            .map(|h| h.skills_entries())
+            .unwrap_or_default()
+    }
     fn execute(
         &self,
         call_id: CallId,
@@ -231,7 +248,7 @@ impl ToolRunner for SessionToolRunner {
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
         let enabled = self.features.lock().expect("features").enable_rationale;
-        if !enabled {
+        if !enabled || harness_tools::mcp::is_mcp_tool_name(&name) {
             return self.execute_observed(call_id, name, input, cancel);
         }
         let mut arguments = input.clone();
@@ -302,11 +319,28 @@ impl SessionToolRunner {
         let run_code_runner = Arc::clone(&self.run_code_runner);
         let observations = self.observations.clone();
         let self_subagent = self.clone();
+        let mcp_host = self.mcp_host.clone();
 
         Box::pin(async move {
             let features = features_lock.lock().expect("features").clone();
             let policy = policy_lock.lock().expect("policy").clone();
-            let effect_class = tool_effect_class(&name);
+            let is_mcp = harness_tools::mcp::is_mcp_tool_name(&name);
+            let mcp_info = if is_mcp {
+                mcp_host.as_ref().and_then(|h| h.tool_info(&name))
+            } else {
+                None
+            };
+            let effect_class = if is_mcp {
+                if mcp_info.as_ref().and_then(|t| t.read_only_hint) == Some(true)
+                    && mcp_info.as_ref().map(|t| t.name.as_str()) != Some("host_real_input")
+                {
+                    "read"
+                } else {
+                    "exec"
+                }
+            } else {
+                tool_effect_class(&name)
+            };
             // 工具入参在本回合留档，供“预取已够用”的标识符命中判定。
             // Keep this turn's tool arguments for the coverage identifier check.
             observations.record_tool_input(&input);
@@ -315,7 +349,8 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            let rationale_valid = validate_rationale(rationale_opt.as_deref(), &features).is_ok();
+            let rationale_valid =
+                is_mcp || validate_rationale(rationale_opt.as_deref(), &features).is_ok();
             if name != "subagent" || !rationale_valid {
                 append_observed_event(
                     &dispatcher,
@@ -338,6 +373,7 @@ impl SessionToolRunner {
             // 1. Validate rationale when enable_rationale is true (SPEC 1.8 MISSING_RATIONALE).
             if !rationale_valid {
                 let msg = rationale_retry_result(true).output;
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -348,6 +384,7 @@ impl SessionToolRunner {
                         "state": "failed",
                         "name": name,
                         "error": msg,
+                        "display": display,
                         "effect_class": effect_class,
                     }),
                     None,
@@ -392,12 +429,14 @@ impl SessionToolRunner {
                     only_errors,
                     keyword.as_deref(),
                 );
-                let out_str = serde_json::to_string_pretty(&json!({
+                let out_val = json!({
                     "session_id": session_id,
                     "count": entries.len(),
                     "entries": entries,
-                }))
-                .unwrap_or_else(|_| "{}".to_owned());
+                });
+                let out_str = serde_json::to_string_pretty(&out_val)
+                    .unwrap_or_else(|_| "{}".to_owned());
+                let display = super::tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -410,6 +449,7 @@ impl SessionToolRunner {
                         "effect_class": effect_class,
                         "output": out_str.chars().take(16000).collect::<String>(),
                         "output_truncated": out_str.chars().count() > 16000,
+                        "display": display,
                     }),
                     None,
                     auth::now_ms(),
@@ -433,6 +473,7 @@ impl SessionToolRunner {
                 let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned)
                 else {
                     let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -443,6 +484,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -605,8 +647,10 @@ impl SessionToolRunner {
                                         );
                                     }
                                 }
-                                let out_str = serde_json::to_string(&Value::Object(out_obj))
+                                let out_val = Value::Object(out_obj);
+                                let out_str = serde_json::to_string(&out_val)
                                     .unwrap_or_else(|_| "{}".to_owned());
+                                let display = super::tool_display::build_tool_display(&name, &out_val);
                                 append_observed_event(
                                     &dispatcher,
                                     &session_id,
@@ -619,8 +663,7 @@ impl SessionToolRunner {
                                         "effect_class": effect_class,
                                         "output": out_str.chars().take(16000).collect::<String>(),
                                         "output_truncated": out_str.chars().count() > 16000,
-                                        "output": out_str.chars().take(16000).collect::<String>(),
-                                        "output_truncated": out_str.chars().count() > 16000,
+                                        "display": display,
                                     }),
                                     None,
                                     auth::now_ms(),
@@ -750,10 +793,26 @@ impl SessionToolRunner {
                 };
             }
 
+            if is_mcp {
+                return execute_mcp_tool(
+                    &self_subagent,
+                    mcp_host.as_deref(),
+                    mcp_info.as_ref(),
+                    &call_id,
+                    &name,
+                    &policy,
+                    effect_class,
+                    input,
+                    cancel,
+                )
+                .await;
+            }
+
             // 3. 未装配的未知工具必须明确拒绝，绝不伪造成功
             // 3. Unwired or unknown tools must fail explicitly.
             if !is_supported_gateway_tool(&name) {
                 let msg = format!("CAPABILITY_UNSUPPORTED: tool '{name}' is not wired in W11");
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
                     &session_id,
@@ -764,6 +823,7 @@ impl SessionToolRunner {
                         "state": "failed",
                         "name": name,
                         "error": msg,
+                        "display": display,
                         "effect_class": effect_class,
                     }),
                     None,
@@ -797,6 +857,7 @@ impl SessionToolRunner {
                 if policy == "deny_unapproved" {
                     let msg =
                         format!("PERMISSION_DENIED: policy '{policy}' forbids unapproved '{name}'");
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -807,6 +868,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -878,6 +940,7 @@ impl SessionToolRunner {
 
                 if decision == PermissionDecisionKind::Reject {
                     let msg = format!("PERMISSION_DENIED: '{name}' was not approved");
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -888,6 +951,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -988,6 +1052,7 @@ impl SessionToolRunner {
                         );
                     }
                     let out_str = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
+                    let display = super::tool_display::build_tool_display(&name, &val);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1000,6 +1065,7 @@ impl SessionToolRunner {
                             "effect_class": effect_class,
                             "output": out_str.chars().take(16000).collect::<String>(),
                             "output_truncated": out_str.chars().count() > 16000,
+                            "display": display,
                         }),
                         None,
                         auth::now_ms(),
@@ -1032,6 +1098,7 @@ impl SessionToolRunner {
                     } else {
                         format!("{code_prefix}{err}")
                     };
+                    let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
                         &session_id,
@@ -1042,6 +1109,7 @@ impl SessionToolRunner {
                             "state": "failed",
                             "name": name,
                             "error": msg,
+                            "display": display,
                             "effect_class": effect_class,
                         }),
                         None,
@@ -1064,5 +1132,156 @@ impl SessionToolRunner {
                 }
             }
         })
+    }
+}
+
+async fn execute_mcp_tool(
+    runner: &SessionToolRunner,
+    mcp_host: Option<&harness_tools::mcp::McpHost>,
+    tool_info: Option<&harness_tools::mcp::McpToolInfo>,
+    call_id: &CallId,
+    qualified_name: &str,
+    policy: &str,
+    effect_class: &str,
+    input: Value,
+    cancel: CancellationToken,
+) -> ToolExecResult {
+    let fail = |msg: String| {
+        append_observed_event(
+            &runner.dispatcher,
+            &runner.session_id,
+            "tool.state",
+            None,
+            json!({
+                "call_id": call_id.as_str(),
+                "state": "failed",
+                "name": qualified_name,
+                "error": msg,
+                "effect_class": effect_class,
+            }),
+            None,
+            auth::now_ms(),
+        );
+        ToolExecResult {
+            images: Vec::new(),
+            output: msg,
+            is_error: true,
+            applied_file_changes: 0,
+            squash_requested: false,
+            tracked_op_succeeded: false,
+            preflight_status: None,
+            slump_signal: None,
+            slump_outcomes: Vec::new(),
+            harness_notes: Vec::new(),
+        }
+    };
+
+    let Some(host) = mcp_host else {
+        return fail(format!("CAPABILITY_UNSUPPORTED: MCP host not attached for '{qualified_name}'"));
+    };
+    let Some((server_name, remote_tool)) = harness_tools::mcp::parse_mcp_tool_name(qualified_name) else {
+        return fail(format!("INVALID_ARGUMENT: malformed MCP tool name '{qualified_name}'"));
+    };
+
+    let info_owned;
+    let info = match tool_info {
+        Some(i) => Some(i),
+        None => {
+            info_owned = host.tool_info(qualified_name);
+            info_owned.as_ref()
+        }
+    };
+
+    let always_confirm = remote_tool == "host_real_input";
+    let read_only = !always_confirm
+        && info.and_then(|t| t.read_only_hint) == Some(true);
+
+    if !read_only {
+        let need_prompt = always_confirm
+            || (policy != "auto_approve"
+                && !runner
+                    .permissions
+                    .has_always_rule(&runner.session_id, qualified_name));
+        if need_prompt {
+            if policy == "deny_unapproved" {
+                return fail(format!(
+                    "PERMISSION_DENIED: policy '{policy}' forbids unapproved '{qualified_name}'"
+                ));
+            }
+            let Ok((perm_id, rx, deadline)) = runner.permissions.request_permission_details(
+                &runner.session_id,
+                call_id.as_str(),
+                qualified_name,
+                json!([server_name, remote_tool]),
+                input.clone(),
+            ) else {
+                return fail("PERMISSION_DENIED: failed to open permission request".to_owned());
+            };
+            let decision = tokio::select! {
+                _ = cancel.cancelled() => {
+                    runner.permissions.resolve_cancelled(&perm_id);
+                    return fail("CANCELLED: MCP tool call cancelled while awaiting permission".to_owned());
+                }
+                _ = tokio::time::sleep_until(deadline) => {
+                    runner.permissions.resolve_timeout(&perm_id);
+                    PermissionDecisionKind::Reject
+                }
+                res = rx => res.unwrap_or(PermissionDecisionKind::Reject),
+            };
+            if decision == PermissionDecisionKind::Reject {
+                return fail(format!("PERMISSION_DENIED: '{qualified_name}' was not approved"));
+            }
+        }
+    }
+
+    let mcp_cancel = harness_tools::jobs::CancelToken::new();
+    let mcp_cancel_trigger = mcp_cancel.clone();
+    let call_fut = host.call_tool(
+        server_name,
+        remote_tool,
+        input,
+        Some(&runner.store),
+        mcp_cancel,
+    );
+    let call_res = tokio::select! {
+        _ = cancel.cancelled() => {
+            mcp_cancel_trigger.cancel();
+            Err("CANCELLED: MCP tool call cancelled".to_owned())
+        }
+        r = call_fut => r,
+    };
+
+    match call_res {
+        Ok(out) => {
+            append_observed_event(
+                &runner.dispatcher,
+                &runner.session_id,
+                "tool.state",
+                None,
+                json!({
+                    "call_id": call_id.as_str(),
+                    "state": if out.is_error { "failed" } else { "completed" },
+                    "name": qualified_name,
+                    "effect_class": effect_class,
+                    "output": out.output.chars().take(16000).collect::<String>(),
+                    "output_truncated": out.output.chars().count() > 16000,
+                }),
+                None,
+                auth::now_ms(),
+            );
+            ToolExecResult {
+                images: out.images,
+                output: out.output,
+                is_error: out.is_error,
+                applied_file_changes: 0,
+                squash_requested: false,
+                tracked_op_succeeded: false,
+                preflight_status: None,
+                slump_signal: None,
+                slump_outcomes: Vec::new(),
+                harness_notes: Vec::new(),
+            }
+        }
+        Err(err) => fail(err),
     }
 }

@@ -312,18 +312,23 @@ impl ProviderRegistry {
     pub(crate) fn keeper_policy(&self, req: &PreparedRequest) -> Policy {
         let entry = self.get_provider(req.provider_id.as_str());
         let kind = entry.as_ref().map(|e| e.kind.as_str()).unwrap_or("unknown");
+        let table = self.capability_table();
+        let table_ttl = table
+            .resolve(req.provider_id.as_str(), kind, &req.model_id)
+            .map(|e| e.default_cache_ttl_secs());
         let explicit = entry
             .as_ref()
             .and_then(|e| e.provider.as_ref())
             .filter(|p| p.capabilities().supports_explicit_cache_breakpoints)
             .map(|p| p.capabilities().cache_ttl_secs)
-            .filter(|t| *t == 3600);
+            .filter(|t| *t == 3600)
+            .or_else(|| table_ttl.filter(|t| *t == 3600));
         let mut p = self
             .cache_keepalive
             .settings
             .lock()
             .expect("cache settings")
-            .resolve(req.provider_id.as_str(), &req.model_id, kind, explicit);
+            .resolve(req.provider_id.as_str(), &req.model_id, kind, table_ttl.or(explicit));
         if kind == "chatgpt" {
             p.cache_metrics_note=Some("cache_read 仅在上游返回 cached_tokens 时可验证，未返回则无法验证命中；cache_write 未提供，费用未知".into());
         }
@@ -343,8 +348,7 @@ impl ProviderRegistry {
         {
             p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
         }
-        if explicit.is_some()
-            || entry
+        if entry
                 .as_ref()
                 .and_then(|e| e.provider.as_ref())
                 .is_some_and(|p| p.capabilities().supports_explicit_cache_breakpoints)
@@ -363,7 +367,9 @@ impl ProviderRegistry {
             || ((kind.starts_with("claude") || explicit_protocol)
                 && !matches!(p.ttl_secs, 300 | 3600))
         {
-            p.ttl_secs = explicit.unwrap_or(
+            p.ttl_secs = table_ttl.filter(|t| {
+                !kind.starts_with("claude") && !explicit_protocol || matches!(t, 300 | 3600)
+            }).or(explicit).unwrap_or(
                 if matches!(
                     kind,
                     "claude" | "claude-bridge" | "chatgpt" | "codex" | "codex-bridge"

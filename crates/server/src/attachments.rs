@@ -198,11 +198,10 @@ pub async fn validate_model(
     if entry.kind == "agy" {
         return Ok("skipped");
     }
-    let table = harness_providers::capabilities::CapabilityTable::default();
+    let table = service.registry.capability_table();
     let supports = table
-        .get(&provider, &id)
-        .or_else(|| table.get_by_model_id(&id))
-        .map(|e| e.capabilities.supports_vision)
+        .resolve(&provider, &entry.kind, &id)
+        .map(|e| e.supports_vision())
         .unwrap_or_else(|| {
             entry
                 .provider

@@ -377,6 +377,63 @@ pub struct QuotaWindow {
     pub observed_at_ms: i64,
 }
 
+/// 工具结果展示载荷（服务端预格式化，前端优先直接渲染）/ Server-formatted tool result display payload.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ToolResultDisplay {
+    /// 一行摘要（如 "src/a.rs · 第 1–30 行"、"退出码 0"、"命中 3 处"）/ One-line summary.
+    pub summary: String,
+    /// 可读正文（保留行号，去掉哈希与 JSON 转义）/ Readable body without hashes or JSON escapes.
+    pub body: String,
+    /// 语言或内容类型（如 "rust"、"bash"、"grep"、"json"、"text"）/ Language or output kind.
+    pub kind: String,
+}
+
+/// 回合级用量汇总（来自 usage 表主请求口径，不含保活与子代理）/ Turn-level token usage summary.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct TurnUsageSummary {
+    /// 本轮输入 Token 总量（未缓存输入 + 缓存读 + 已知缓存写）/ Total input tokens.
+    pub input_tokens: u64,
+    /// 本轮未缓存输入 Token / Uncached input tokens.
+    pub uncached_input_tokens: u64,
+    /// 本轮输出 Token 总量 / Total output tokens.
+    pub output_tokens: u64,
+    /// 本轮缓存读取 Token / Cache read tokens.
+    pub cache_read_tokens: u64,
+    /// 本轮缓存写入 Token（供应商未明确报告时为 None）/ Cache write tokens when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cache_write_tokens: Option<u64>,
+    /// 缓存命中率（0.0..=1.0；input_tokens > 0 时为 cache_read_tokens / input_tokens）/ Cache hit rate.
+    pub cache_hit_rate: f64,
+}
+
+impl TurnUsageSummary {
+    /// 按现有口径聚合单轮用量与缓存命中率 / Construct from main-request token totals.
+    pub fn from_parts(
+        uncached_input_tokens: u64,
+        output_tokens: u64,
+        cache_read_tokens: u64,
+        cache_write_tokens: Option<u64>,
+    ) -> Self {
+        let input_tokens = uncached_input_tokens
+            .saturating_add(cache_read_tokens)
+            .saturating_add(cache_write_tokens.unwrap_or(0));
+        let cache_hit_rate = if input_tokens > 0 {
+            let raw = (cache_read_tokens as f64 / input_tokens as f64).clamp(0.0, 1.0);
+            (raw * 10_000.0).round() / 10_000.0
+        } else {
+            0.0
+        };
+        Self {
+            input_tokens,
+            uncached_input_tokens,
+            output_tokens,
+            cache_read_tokens,
+            cache_write_tokens,
+            cache_hit_rate,
+        }
+    }
+}
+
 /// 持久事件载荷（对应 SPEC 1.4 表全部 36 种事件）/ Persistent event payload variants.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]
@@ -488,6 +545,8 @@ pub enum PersistentEvent {
         pending_input_ids: Vec<InputId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         reverted_to_baseline_tier: Option<String>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        usage: Option<TurnUsageSummary>,
     },
     #[serde(rename = "step.started")]
     StepStarted {
@@ -579,6 +638,8 @@ pub enum PersistentEvent {
         result_ref: Option<BlobRef>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         error: Option<Value>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        display: Option<ToolResultDisplay>,
         effect_class: String,
     },
     #[serde(rename = "preflight.checked")]

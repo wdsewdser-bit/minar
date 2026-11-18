@@ -1,4 +1,4 @@
-import type { ContextUsage, DurableEvent } from "./types.ts";
+import type { ContextUsage, DurableEvent, TurnUsageSummary } from "./types.ts";
 import { compareDecimal } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
@@ -124,6 +124,98 @@ export function turnFlow(events: DurableEvent[]): FlowSegment[] {
 }
 
 export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");
+
+export const CACHE_INVALIDATION_WRITE_THRESHOLD = 1024;
+
+export function parseTurnUsage(data: Record<string, unknown> | undefined): TurnUsageSummary | null {
+  if (!data || !data.usage || typeof data.usage !== "object" || Array.isArray(data.usage)) return null;
+  const u = data.usage as Record<string, unknown>;
+  if (
+    typeof u.input_tokens !== "number" ||
+    typeof u.output_tokens !== "number" ||
+    typeof u.cache_read_tokens !== "number" ||
+    typeof u.cache_hit_rate !== "number"
+  ) {
+    return null;
+  }
+  return {
+    input_tokens: u.input_tokens,
+    uncached_input_tokens: typeof u.uncached_input_tokens === "number" ? u.uncached_input_tokens : 0,
+    output_tokens: u.output_tokens,
+    cache_read_tokens: u.cache_read_tokens,
+    cache_write_tokens: typeof u.cache_write_tokens === "number" ? u.cache_write_tokens : null,
+    cache_hit_rate: u.cache_hit_rate,
+  };
+}
+
+export function turnUsageByRun(events: DurableEvent[]): Map<string, TurnUsageSummary> {
+  const map = new Map<string, TurnUsageSummary>();
+  for (const e of events) {
+    if (e.type !== "run.finished") continue;
+    const runId = e.run_id ?? (typeof e.data?.run_id === "string" ? e.data.run_id : "");
+    if (!runId) continue;
+    const usage = parseTurnUsage(e.data);
+    if (usage) map.set(runId, usage);
+  }
+  return map;
+}
+
+export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
+  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  const inputs = new Map<string, string>();
+  const map = new Map<string, string>();
+  let owner = "";
+  for (const e of sorted) {
+    const d = (e.data ?? {}) as Record<string, unknown>;
+    if (e.type === "input.enqueued") {
+      owner = String(d.message_id ?? d.input_id ?? "");
+      if (typeof d.input_id === "string") inputs.set(d.input_id, owner);
+      continue;
+    }
+    if (e.type === "run.started") {
+      const ids = Array.isArray(d.input_ids) ? (d.input_ids as unknown[]).map(String) : [];
+      const runOwner = ids.map((i) => inputs.get(i)).find(Boolean) ?? owner;
+      const runId = e.run_id ?? (typeof d.run_id === "string" ? d.run_id : "");
+      if (runOwner && runId) map.set(runOwner, runId);
+    }
+  }
+  return map;
+}
+
+/** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */
+export function fmtUsageTokens(n: number): string {
+  if (!Number.isFinite(n)) return "—";
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(n >= 10_000_000 ? 0 : 1).replace(/\.0$/, "")}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(n >= 100_000 ? 0 : 1).replace(/\.0$/, "")}k`;
+  return String(Math.round(n));
+}
+
+export interface TurnUsageView {
+  text: string;
+  cacheInvalidated: boolean;
+  inputText: string;
+  cacheText: string;
+  outputText: string;
+}
+
+export function formatTurnUsage(usage: TurnUsageSummary): TurnUsageView {
+  const inputText = `输入 ${fmtUsageTokens(usage.input_tokens)}`;
+  const hitPct = Math.round(Math.max(0, Math.min(1, usage.cache_hit_rate)) * 100);
+  const writeTokens = typeof usage.cache_write_tokens === "number" ? usage.cache_write_tokens : null;
+  const cacheText = writeTokens !== null
+    ? `缓存读 ${hitPct}% · 写 ${fmtUsageTokens(writeTokens)}`
+    : `缓存读 ${hitPct}%`;
+  const outputText = `输出 ${fmtUsageTokens(usage.output_tokens)}`;
+  const cacheInvalidated =
+    usage.cache_read_tokens === 0 && (writeTokens ?? 0) >= CACHE_INVALIDATION_WRITE_THRESHOLD;
+  return {
+    text: `${inputText} · ${cacheText} · ${outputText}`,
+    cacheInvalidated,
+    inputText,
+    cacheText,
+    outputText,
+  };
+}
 
 /** 126000 → 126k；1.2M 同理 / Compact token counts. */
 export function fmtTokens(n: number): string {

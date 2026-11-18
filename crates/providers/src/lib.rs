@@ -48,10 +48,12 @@ pub use claude_bridge::{
 };
 pub use anthropic::{AnthropicConfig, AnthropicProvider, AnthropicStreamDecoder};
 pub use capabilities::{
-    resolve_openai_reasoning_effort, validate_anthropic_effort, AnthropicMaxEffort,
-    AnthropicOffBehavior, AnthropicThinkingMode, CapabilityTable, ChannelTtlConfig,
-    DeepSeekThinkingMode, ModelCapabilityEntry, OpenAiReasoningMode, ProviderThinkingMode,
-    DEEPSEEK_FREE_POOL_MODELS, DEFAULT_NATIVE_CACHE_TTL_SECS,
+    fold_model_id, resolve_openai_reasoning_effort, split_effort_variant,
+    validate_anthropic_effort, AnthropicMaxEffort, AnthropicOffBehavior, AnthropicThinkingMode,
+    CapabilityTable, ChannelTtlConfig, DeepSeekThinkingMode, DynamicModelCapabilities,
+    ModelCapabilityEntry, ModelCapabilityOverride, ModelCapabilitySource, OpenAiReasoningMode,
+    ProviderThinkingMode, CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE, DEEPSEEK_FREE_POOL_MODELS,
+    DEFAULT_NATIVE_CACHE_TTL_SECS,
 };
 pub use chat_completions::{
     ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider,
@@ -79,6 +81,14 @@ pub type BackendStream = Pin<Box<dyn Stream<Item = Result<BackendEvent, Provider
 pub trait RequestProvider: Send + Sync + 'static {
     fn capabilities(&self) -> RequestCapabilities;
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError>;
+    /// Use the runtime model inventory when available; non-catalog adapters may use their default.
+    fn prepare_with_capability_table(
+        &self,
+        request: PreparedRequest,
+        _table: &CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare(request)
+    }
     fn start(
         &self,
         request: WireRequest,

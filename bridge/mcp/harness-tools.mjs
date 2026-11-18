@@ -1,6 +1,6 @@
 // Shared zero-dependency stdio MCP server for Harness (W14 / W13b).
-// Exposes classic tools (read, write, edit, glob, grep, bash) ONLY when
-// HARNESS_MCP_ENDPOINT and HARNESS_MCP_TOKEN are present in the environment.
+// Exposes classic tools and, when pinned by Rust, the session's external MCP catalog.
+// Both catalog reads and tool calls use the same authenticated Harness loopback endpoint.
 import { BROWSER_TOOL } from './browser-tool.mjs';
 import http from 'node:http';
 import https from 'node:https';
@@ -186,29 +186,28 @@ export function hasHarnessEnv(env = process.env) {
   return endpoint.length > 0 && token.length > 0;
 }
 
-export function forwardToolCall(endpoint, token, payload) {
-  return new Promise((resolve) => {
+function requestHarness(endpoint, token, { payload, catalog }) {
+  return new Promise((resolve, reject) => {
     let parsedUrl;
     try {
       parsedUrl = new URL(endpoint);
     } catch (err) {
-      resolve({
-        content: [{ type: 'text', text: `MCP_INVALID_ENDPOINT: ${err?.message ?? err}` }],
-        isError: true,
-      });
+      reject(new Error(`MCP_INVALID_ENDPOINT: ${err?.message ?? err}`));
       return;
     }
 
-    const body = JSON.stringify(payload);
+    const body = catalog ? undefined : JSON.stringify(payload);
     const mod = parsedUrl.protocol === 'https:' ? https : http;
     const req = mod.request(
       parsedUrl,
       {
-        method: 'POST',
+        method: catalog ? 'GET' : 'POST',
         headers: {
-          'Content-Type': 'application/json',
-          'Content-Length': Buffer.byteLength(body),
           'X-Harness-Mcp-Token': token,
+          ...(catalog ? { 'X-Harness-Mcp-Catalog': catalog } : {
+            'Content-Type': 'application/json',
+            'Content-Length': Buffer.byteLength(body),
+          }),
         },
       },
       (res) => {
@@ -223,33 +222,33 @@ export function forwardToolCall(endpoint, token, payload) {
             data = null;
           }
           if (res.statusCode >= 200 && res.statusCode < 300 && data && typeof data === 'object') {
-            const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
-            const isError = typeof data.is_error === 'boolean' ? data.is_error : !data.ok;
-            resolve({
-              content: Array.isArray(data.content) ? data.content : [{ type: 'text', text }],
-              isError,
-            });
+            resolve(data);
             return;
           }
           const detail = data?.output ?? (raw || res.statusMessage || 'unknown error');
-          resolve({
-            content: [{ type: 'text', text: `MCP_HTTP_${res.statusCode}: ${detail}` }],
-            isError: true,
-          });
+          reject(new Error(`MCP_HTTP_${res.statusCode}: ${detail}`));
         });
       },
     );
 
-    // Block indefinitely while permission approval is pending in serve.
-    req.setTimeout(0);
-    req.on('error', (err) => {
-      resolve({
-        content: [{ type: 'text', text: `MCP_TRANSPORT_ERROR: ${err?.message ?? err}` }],
-        isError: true,
-      });
-    });
+    // A catalog has no approvals to wait for; tool calls may wait indefinitely.
+    req.setTimeout(catalog ? 3_000 : 0, () => req.destroy(new Error('MCP catalog request timed out')));
+    req.on('error', (err) => reject(new Error(`MCP_TRANSPORT_ERROR: ${err.message}`)));
     req.end(body);
   });
+}
+
+export async function forwardToolCall(endpoint, token, payload) {
+  try {
+    const data = await requestHarness(endpoint, token, { payload });
+    const text = typeof data.output === 'string' ? data.output : JSON.stringify(data);
+    return {
+      content: Array.isArray(data.content) ? data.content : [{ type: 'text', text }],
+      isError: typeof data.is_error === 'boolean' ? data.is_error : !data.ok,
+    };
+  } catch (err) {
+    return { content: [{ type: 'text', text: err.message }], isError: true };
+  }
 }
 
 export function createMcpHandler(env = process.env) {
@@ -275,13 +274,15 @@ export function createMcpHandler(env = process.env) {
     }
 
     if (method === 'tools/list') {
-      return {
-        jsonrpc: '2.0',
-        id,
-        result: {
-          tools: hasHarnessEnv(env) ? harnessToolsForEnv(env) : [],
-        },
-      };
+      const available = hasHarnessEnv(env);
+      const tools = available ? harnessToolsForEnv(env) : [];
+      const catalog = env.HARNESS_MCP_CATALOG;
+      if (available && catalog && env.HARNESS_READONLY !== 'true') {
+        const data = await requestHarness(env.HARNESS_MCP_ENDPOINT.trim(), env.HARNESS_MCP_TOKEN.trim(), { catalog });
+        if (!Array.isArray(data.tools)) throw new Error('MCP_INVALID_CATALOG: expected tools array');
+        tools.push(...data.tools);
+      }
+      return { jsonrpc: '2.0', id, result: { tools } };
     }
 
     if (method === 'tools/call') {

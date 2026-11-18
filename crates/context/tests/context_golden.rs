@@ -307,6 +307,7 @@ fn golden_sandwich_features_and_byte_determinism() {
             user_steer_notes: vec!["优先看 sandwich.rs".to_string()],
             is_first_turn_in_session: is_first_turn,
             image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+            extra_tools: vec![],
         };
 
         // 纯函数确定性验证：连续执行两次，字节必须 100% 相同
@@ -391,6 +392,7 @@ fn golden_sandwich_features_and_byte_determinism() {
         user_steer_notes: vec![],
         is_first_turn_in_session: true,
         image_ttl_turns: DEFAULT_IMAGE_TTL_TURNS,
+        extra_tools: vec![],
     };
     let turn1 = assemble_sandwich(&input_t1);
     input_t1.window_messages.push(make_user_msg(3, vec![Block::Text { text: "turn 2".to_string() }]));
@@ -1144,6 +1146,7 @@ fn regression_crlf_normalization_and_layer4_safety() {
         user_steer_notes: vec![format!("steer1{}steer2", nl)],
         is_first_turn_in_session: true,
         image_ttl_turns: 3,
+        extra_tools: vec![],
     };
     let out_lf = assemble_sandwich(&make_input("\n"));
     let out_crlf = assemble_sandwich(&make_input("\r\n"));
@@ -1210,6 +1213,7 @@ fn regression_crlf_normalization_and_layer4_safety() {
         user_steer_notes: vec!["先别改测试".to_string()],
         is_first_turn_in_session: false,
         image_ttl_turns: 3,
+        extra_tools: vec![],
     });
     assert_eq!(out_layer4.messages[0].canonical_bytes_ref, Some(blob_1), "不得篡改已封口 User(#1)");
     assert_eq!(out_layer4.messages[0].blocks.len(), 1);

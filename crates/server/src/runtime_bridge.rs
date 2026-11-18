@@ -203,9 +203,13 @@ pub struct ProviderRegistry {
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
+    pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     /// 由 RuntimeService 注入，用于持久化后端原生会话引用。
     /// Injected by RuntimeService to persist backend-native resume refs.
     store: Mutex<Option<Store>>,
+    config_model_overrides: Mutex<
+        BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
+    >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
@@ -311,6 +315,7 @@ pub struct SessionToolRunner {
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
+    mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
     workspace_root: PathBuf,
     store: Store,
     slump_context: Arc<Mutex<subagent::SlumpContext>>,
@@ -395,6 +400,15 @@ impl RuntimeService {
         ));
         // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
         registry.set_store(store.clone());
+        let registry_ref = Arc::downgrade(&registry);
+        let builtin_prices = harness_providers::prefetch_cost::default_prices();
+        registry.decision.set_model_price_source(Arc::new(move || {
+            registry_ref.upgrade().map_or_else(BTreeMap::new, |registry| {
+                registry.capability_table().default_prices().into_iter()
+                    .filter(|(key, price)| builtin_prices.get(key) != Some(price))
+                    .collect()
+            })
+        }));
         let svc = Self {
             store,
             dispatcher,
@@ -427,6 +441,7 @@ impl RuntimeService {
         }
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         self.registry.agy_mcp.shutdown();
+        self.registry.mcp_host.shutdown();
     }
 
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
@@ -462,6 +477,8 @@ mod review_feature_signal_tests {
 mod attachment_tests;
 #[path = "runtime_bridge/browser.rs"]
 mod browser;
+#[path = "runtime_bridge/tool_display.rs"]
+pub(crate) mod tool_display;
 #[cfg(test)]
 #[path = "runtime_bridge/cache_keepalive_off_tests.rs"]
 mod cache_keepalive_off_tests;
@@ -473,6 +490,8 @@ mod chatgpt_tests;
 #[cfg(test)]
 #[path = "decision_settings_tests.rs"]
 mod decision_settings_tests;
+#[cfg(test)]
+mod mcp_host_tests;
 #[cfg(test)]
 mod metering_tests;
 #[cfg(test)]

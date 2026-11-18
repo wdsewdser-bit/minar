@@ -203,6 +203,10 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn on_turn_start(&self) {}
     fn has_background_work(&self)->bool {false}
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
+    /// 返回已连接 MCP 服务器的工具定义（已规范化）。
+    fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
+    /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
+    fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
     fn execute(
         &self,
         call_id: CallId,
@@ -1710,14 +1714,18 @@ where
             } => {
                 let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
                 let is_first = self.completed_turns == 0;
+                let mcp_tools = self.tools.mcp_tools_schema();
+                let mcp_skills = self.tools.mcp_skills_entries();
                 if let Some(engine) = self.tower_engine.as_mut() {
-                    let assembled = engine.assemble_request(
+                    let assembled = engine.assemble_request_with_mcp(
                         &self.features,
                         &caps,
                         &self.window_messages,
                         &prefetched_slices,
                         &user_steer_notes,
                         is_first,
+                        &mcp_tools,
+                        &mcp_skills,
                     );
                     self.last_assembled = Some(assembled.clone());
                     let _ = reply.send(Ok(assembled));
@@ -2119,13 +2127,17 @@ where
                 }
                 let mut combined_window = self.window_messages.clone();
                 combined_window.extend(turn.messages.clone());
-                let assembled = engine.assemble_request(
+                let mcp_tools = self.tools.mcp_tools_schema();
+                let mcp_skills = self.tools.mcp_skills_entries();
+                let assembled = engine.assemble_request_with_mcp(
                     &self.features,
                     &caps,
                     &combined_window,
                     &turn.request.prefetched_slices,
                     &turn.request.user_steer_notes,
                     self.completed_turns == 0,
+                    &mcp_tools,
+                    &mcp_skills,
                 );
                 let mut layers = assembled.system_layers.clone();
                 if !turn.request.system_layers.is_empty() {
@@ -2137,10 +2149,15 @@ where
                 self.last_assembled = Some(assembled);
                 (layers, msgs, schema)
             } else {
+                let mut schema = tool_surface_for_features(&self.features);
+                harness_context::sandwich::append_sorted_extra_tools(
+                    &mut schema,
+                    &self.tools.mcp_tools_schema(),
+                );
                 (
                     turn.request.system_layers.clone(),
                     turn.messages.clone(),
-                    tool_surface_for_features(&self.features),
+                    schema,
                 )
             };
 
@@ -3182,12 +3199,26 @@ where
             .map(|q| q.input_id.clone())
             .collect();
 
+        let mut turn_usage = None;
         if let Some(store) = &self.store {
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});
-            if let Err(e) = store.write_with(move |tx, _| harness_store::metering::project_event_in_tx(tx, &sid, "run.finished", Some(&rid), &payload, now_unix_ms_actor())) {
-                eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+            match store.write_with(move |tx, _| {
+                harness_store::metering::project_event_in_tx(
+                    tx,
+                    &sid,
+                    "run.finished",
+                    Some(&rid),
+                    &payload,
+                    now_unix_ms_actor(),
+                )?;
+                harness_store::metering::summarize_run_usage_in_tx(tx, &rid)
+            }) {
+                Ok(summary) => turn_usage = summary,
+                Err(e) => {
+                    eprintln!("metering run finish failed for {}: {e}", turn.run_id.as_str());
+                }
             }
         }
         turn.events.push(PersistentEvent::RunFinished {
@@ -3196,6 +3227,7 @@ where
             reason: finish_reason,
             pending_input_ids,
             reverted_to_baseline_tier: reverted_tier_name,
+            usage: turn_usage,
         });
 
         self.state = SessionActorState::Idle;

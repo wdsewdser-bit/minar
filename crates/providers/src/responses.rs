@@ -137,7 +137,17 @@ impl RequestProvider for ResponsesProvider {
     }
 
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
-        let payload = self.build_payload(&request)?;
+        self.prepare_with_capability_table(request, &self.capabilities_table)
+    }
+
+    fn prepare_with_capability_table(
+        &self,
+        request: PreparedRequest,
+        table: &CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
+        let payload = build_responses_payload_with_options(
+            &request, &self.config, table, self.image_resolver.as_deref(),
+        )?;
         let request_key = build_request_key(&request);
         let wire_hash = compute_wire_hash(&payload)?;
         let bucket = resolve_quota_bucket(
@@ -243,42 +253,44 @@ pub fn build_responses_payload_with_options(
     }
 
     // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
-    let reasoning_mode = match table
-        .get(req.provider_id.as_str(), &req.model_id)
-        .or_else(|| table.get("openai", &req.model_id))
-        .or_else(|| table.get_by_model_id(&req.model_id))
+    // Folded models express thinking in the advertised wire ID, never a second time in the payload.
+    if !table.get(req.provider_id.as_str(), &req.model_id)
+        .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
     {
-        Some(entry) => match entry.thinking_mode {
-            ProviderThinkingMode::OpenAi(m) => m,
-            _ => {
-                return Err(ProviderError::CapabilityUnsupported {
-                    capability: format!("non-OpenAI model {} on Responses adapter", req.model_id),
-                });
-            }
-        },
-        None => OpenAiReasoningMode::Efforts {
-            allow_none: true,
-            allow_xhigh: true,
-        },
-    };
+        let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
+        {
+            Some(entry) => match entry.thinking_mode {
+                ProviderThinkingMode::OpenAi(m) => m,
+                _ => {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: format!("non-OpenAI model {} on Responses adapter", req.model_id),
+                    });
+                }
+            },
+            None => OpenAiReasoningMode::Efforts {
+                allow_none: true,
+                allow_xhigh: true,
+            },
+        };
 
-    if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, req.thinking)? {
-        let mut reasoning_obj = Map::new();
-        reasoning_obj.insert("effort".to_owned(), json!(effort));
-        if effort != "none" {
-            if let Some(summary) = config
-                .reasoning_summary
-                .as_deref()
-                .filter(|s| !s.is_empty())
-            {
-                reasoning_obj.insert("summary".to_owned(), json!(summary));
+        if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, req.thinking)? {
+            let mut reasoning_obj = Map::new();
+            reasoning_obj.insert("effort".to_owned(), json!(effort));
+            if effort != "none" {
+                if let Some(summary) = config
+                    .reasoning_summary
+                    .as_deref()
+                    .filter(|s| !s.is_empty())
+                {
+                    reasoning_obj.insert("summary".to_owned(), json!(summary));
+                }
+                payload.insert(
+                    "include".to_owned(),
+                    json!(["reasoning.encrypted_content"]),
+                );
             }
-            payload.insert(
-                "include".to_owned(),
-                json!(["reasoning.encrypted_content"]),
-            );
+            payload.insert("reasoning".to_owned(), Value::Object(reasoning_obj));
         }
-        payload.insert("reasoning".to_owned(), Value::Object(reasoning_obj));
     }
 
     let tools_arr: Vec<Value> = extract_tool_definitions(&req.tools_schema)

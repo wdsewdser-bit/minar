@@ -1,6 +1,6 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
-use harness_providers::catalog::{ProviderConfig,assemble,inspect};
+use harness_providers::catalog::{ProviderConfig,assemble,inspect_with_clock};
 use serde_json::{json,Value};
 use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
 
@@ -65,15 +65,19 @@ impl ProviderRegistry {
     pub async fn check_provider(&self,id:&str)->Result<Value> {
         let p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
         if p.kind == "chatgpt" { return Ok(self.check_chatgpt().await); }
-        let mut state=inspect(&p).await;
+        let mut state=inspect_with_clock(&p, self.clock.as_ref()).await;
         let fingerprint=self.catalog.fingerprint(id);
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
         let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
+        // Keep the registry metadata and the assembled adapter on the same protocol.
+        // In particular provider.save may change the kind of an existing API provider.
+        entry.kind = p.kind.clone();
+        entry.base_url = p.base_url.clone();
         entry.models=self.runtime_model_ids(&entry.id,&entry.kind,&p.models,&discovered);
         entry.has_key=state["key_set"]==true;
-        if !p.kind.starts_with("claude") && p.kind!="agy" {entry.provider=assemble(&p);}
+        entry.provider = if !p.kind.starts_with("claude") && p.kind != "agy" { assemble(&p) } else { None };
         self.register(entry);
         self.catalog.states.lock().unwrap().insert(id.into(),state.clone());Ok(state)
     }
@@ -110,6 +114,11 @@ impl ProviderRegistry {
 }
 
 impl Catalog {
+    pub(crate) fn state_of(&self, id: &str) -> Option<Value> {
+        self.states.lock().ok()?.get(id).cloned()
+    }
+    #[cfg(test)]
+    pub(crate) fn set_test_state(&self,id:&str,state:Value){self.states.lock().unwrap().insert(id.into(),state);}
     pub(crate) fn set_chatgpt_state(&self,state:Value){self.states.lock().unwrap().insert("chatgpt".into(),state); }
     pub(crate) fn fingerprint(&self,id:&str)->String {
         let env=self.specs.lock().unwrap().get(id).map(|p|p.api_key_env.clone()).unwrap_or_default();

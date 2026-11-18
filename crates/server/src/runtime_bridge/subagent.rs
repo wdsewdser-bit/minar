@@ -907,6 +907,7 @@ output,
                 allow_session_logs: readonly,
                 disable_browser: readonly || !self.browser.enabled(),
                 on_turn_tool_cancel: None,
+                ..Default::default()
             });
             let mut stream = bridge
                 .run_turn_with_options(
@@ -952,7 +953,7 @@ output,
         } else if entry.kind == "agy" {
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
-            let agy_model = harness_providers::catalog::agy_model(&model_id, thinking);
+            let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
             let mcp_env = AgyMcpSessionEnv {
                 endpoint,
                 token,
@@ -963,6 +964,7 @@ output,
                 disable_browser: readonly || !self.browser.enabled(),
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
+                ..Default::default()
             };
 
             let mut stream = agy
@@ -1007,6 +1009,8 @@ output,
                 Ok(text)
             }
         } else {
+            let table = registry.capability_table();
+            let expanded_model = table.expand_model(&provider_id, &entry.kind, &model_id, thinking);
             let provider = entry.provider.ok_or("subagent API unavailable")?;
             let mut next_seq = 0u64;
             let mut messages = vec![Message {
@@ -1029,7 +1033,7 @@ output,
                 } else {
                     schema.clone()
                 };
-                let request = PreparedRequest {
+                let mut request = PreparedRequest {
                     session_id: SessionId::new(&child_id),
                     run_id: RunId::new(&child_id),
                     step_id: StepId::new(format!("subagent-{step}")),
@@ -1045,7 +1049,8 @@ output,
                 };
                 let policy=registry.keeper_policy(&request);
                 registry.child_cache_start(request.clone());
-                let mut wire = provider.prepare(request).map_err(|e| e.to_string())?;
+                request.model_id = expanded_model.clone();
+                let mut wire = provider.prepare_with_capability_table(request, &table).map_err(|e| e.to_string())?;
                 if matches!(policy.ttl_secs,300|3600){crate::cache_keepalive::set_wire_ttl(&mut wire.payload,policy.ttl_secs);}
                 if wire.payload.get("max_output_tokens").is_some(){wire.payload["store"]=json!(false);}
                 registry.cache_keepalive.native.lock().expect("cache native").insert(child_id.clone(),(provider.clone(),wire.clone()));
