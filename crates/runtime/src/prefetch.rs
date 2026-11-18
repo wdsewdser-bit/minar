@@ -1,7 +1,8 @@
 //! 有界只读前置切片预取；不改变主线档位（SPEC 4.2）。
 //! Bounded readonly slice prefetch; never mutates the main router (SPEC 4.2).
 
-use crate::{ResolvedModelTarget, TierRouter};
+use crate::{clock_util, ResolvedModelTarget, TierRouter};
+use harness_types::{Clock, SystemClock};
 use harness_tools::files::{read_file, resolve_workspace_path, ReadOptions};
 use harness_types::{
     events::{PrefetchAction, PrefetchSliceRef},
@@ -10,7 +11,6 @@ use harness_types::{
 };
 use serde::{Deserialize, Serialize};
 use std::{future::Future, path::PathBuf, pin::Pin, sync::Arc, time::Duration};
-use tokio::time::Instant;
 
 #[path = "prefetch_windows.rs"]
 mod windows;
@@ -163,10 +163,15 @@ impl PrefetchOutcome {
 pub struct SmartSlicePrefetcher {
     model: Arc<dyn PrefetchModel>,
     events: Arc<dyn PrefetchEvents>,
+    clock: Arc<dyn Clock>,
 }
 impl SmartSlicePrefetcher {
     pub fn new(model: Arc<dyn PrefetchModel>, events: Arc<dyn PrefetchEvents>) -> Self {
-        Self { model, events }
+        Self { model, events, clock: Arc::new(SystemClock) }
+    }
+    pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
+        self.clock = clock;
+        self
     }
     pub async fn run(
         &self,
@@ -174,7 +179,7 @@ impl SmartSlicePrefetcher {
         router: &TierRouter,
         input: PrefetchInput,
     ) -> PrefetchOutcome {
-        let start = Instant::now();
+        let start = clock_util::now(self.clock.as_ref());
         if !features.enable_prefetch || input.skip_prefetch {
             return self.complete(
                 input.input_id,
@@ -256,7 +261,8 @@ impl SmartSlicePrefetcher {
                     .collect(),
             };
             // Classifier startup must fit its declared budget and the total hard deadline.
-            let decision = match tokio::time::timeout_at(
+            let decision = match clock_util::timeout_at(
+                self.clock.as_ref(),
                 start + decision_budget,
                 self.model.decide(prompt.clone()),
             )
@@ -353,7 +359,7 @@ impl SmartSlicePrefetcher {
             Ok::<_, String>((slices, outcome_slices, vec![], None, vision, diagnostics))
         };
         let (action, slices, outcome_slices, harness_notes, agent_meta, vision, diagnostics) =
-            match tokio::time::timeout_at(start + total_budget, work).await {
+            match clock_util::timeout_at(self.clock.as_ref(), start + total_budget, work).await {
                 Err(_) => (
                     PrefetchAction::Skipped,
                     vec![],
@@ -385,7 +391,7 @@ impl SmartSlicePrefetcher {
             vision,
             diagnostics,
             model_id,
-            start.elapsed().as_millis() as u64,
+            clock_util::elapsed(self.clock.as_ref(), start).as_millis() as u64,
         )
     }
     #[allow(clippy::too_many_arguments)]

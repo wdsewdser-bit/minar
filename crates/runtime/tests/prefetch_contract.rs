@@ -265,16 +265,31 @@ async fn excessive_cli_budget_cannot_extend_the_ten_second_total_deadline() {
     assert_eq!(blocks.len(), 1);
 }
 
-#[tokio::test(start_paused = true)]
+#[tokio::test]
 async fn late_pass_is_cancelled_at_300ms() {
     let dir = TempDir::new().unwrap();
     let mut f = Fake::new(PrefetchDecision::Pass);
     f.delay = Duration::from_millis(800);
     let f = Arc::new(f);
-    let start = tokio::time::Instant::now();
-    let out = run(f.clone(), input(&dir)).await;
+    let clock = Arc::new(harness_types::ManualClock::new(0));
+    let prefetch = SmartSlicePrefetcher::new(f.clone(), Arc::new(Events::default()))
+        .with_clock(clock.clone());
+    let features = HarnessFeatures::ultra_saver();
+    let router = router();
+    let work = prefetch.run(&features, &router, input(&dir));
+    tokio::pin!(work);
+    // Poll the classifier and arm its timer before advancing virtual time.
+    for delta in [0, 299] {
+        clock.advance_ms(delta);
+        std::future::poll_fn(|cx| {
+            assert!(std::future::Future::poll(work.as_mut(), cx).is_pending());
+            std::task::Poll::Ready(())
+        }).await;
+    }
+    clock.advance_ms(1);
+    let out = work.await;
     assert_eq!(out.action, PrefetchAction::Skipped);
-    assert_eq!(start.elapsed(), FAST_PASS_BUDGET);
+    assert!(matches!(out.event, PersistentEvent::PrefetchCompleted { duration_ms: 300, .. }));
     assert!(f.dropped.load(Ordering::SeqCst));
     assert!(!f.generation_dropped.load(Ordering::SeqCst));
 }

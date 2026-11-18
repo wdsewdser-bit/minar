@@ -42,7 +42,7 @@ impl ProviderRegistry {
             has_key: logged_in,
             provider: Some(self.chatgpt.provider(resolver)),
         });
-        let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","checked_at_ms":crate::auth::now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
+        let state = json!({"provider_id":"chatgpt","kind":"chatgpt","base_url":native::BASE_URL,"api_key_env":"","key_set":logged_in,"models":models,"available":available,"reason":reason,"models_source":"chatgpt:/codex/models","checked_at_ms":self.clock.now_ms(),"subscription":true,"thinking_capabilities":self.chatgpt.thinking_capabilities()});
         self.catalog.set_chatgpt_state(state.clone());
         state
     }

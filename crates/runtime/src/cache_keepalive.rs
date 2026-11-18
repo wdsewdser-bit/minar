@@ -176,6 +176,15 @@ impl Keeper {
         self.require_hit = false;
     }
     pub fn reason(&self, p: &Policy, running: bool, quota: Option<f64>) -> Option<String> {
+        self.reason_with(p, running, quota, |t| t.elapsed())
+    }
+    pub fn reason_with(
+        &self,
+        p: &Policy,
+        running: bool,
+        quota: Option<f64>,
+        elapsed: impl Fn(Instant) -> std::time::Duration,
+    ) -> Option<String> {
         if let Some(r) = &p.blocked_reason {
             return Some(r.clone());
         }
@@ -203,20 +212,29 @@ impl Keeper {
         if quota.is_some_and(|q| q >= p.quota_limit as f64) {
             return Some("quota_limit".into());
         }
-        if start.elapsed().as_secs() >= p.ttl_secs {
+        if elapsed(start).as_secs() >= p.ttl_secs {
             return Some("ttl_expired".into());
         }
         None
     }
     pub fn due(&self, p: &Policy, running: bool, quota: Option<f64>) -> bool {
-        self.reason(p, running, quota).is_none()
+        self.due_with(p, running, quota, |t| t.elapsed())
+    }
+    pub fn due_with(
+        &self,
+        p: &Policy,
+        running: bool,
+        quota: Option<f64>,
+        elapsed: impl Fn(Instant) -> std::time::Duration,
+    ) -> bool {
+        self.reason_with(p, running, quota, &elapsed).is_none()
             && self
                 .started
-                .is_some_and(|t| t.elapsed().as_secs() >= threshold_secs(p.ttl_secs))
+                .is_some_and(|t| elapsed(t).as_secs() >= threshold_secs(p.ttl_secs))
             && (self.failures == 0
                 || self
                     .last_attempt
-                    .is_some_and(|t| t.elapsed().as_secs() >= 5))
+                    .is_some_and(|t| elapsed(t).as_secs() >= 5))
     }
     pub fn probe_finished(&mut self, started: Instant, hit: bool) {
         self.count += 1;

@@ -1,6 +1,6 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
-use harness_providers::catalog::{ProviderConfig,assemble,inspect};
+use harness_providers::catalog::{ProviderConfig,assemble,inspect_with_clock};
 use serde_json::{json,Value};
 use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
 
@@ -65,7 +65,7 @@ impl ProviderRegistry {
     pub async fn check_provider(&self,id:&str)->Result<Value> {
         let p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
         if p.kind == "chatgpt" { return Ok(self.check_chatgpt().await); }
-        let mut state=inspect(&p).await;
+        let mut state=inspect_with_clock(&p, self.clock.as_ref()).await;
         let fingerprint=self.catalog.fingerprint(id);
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}

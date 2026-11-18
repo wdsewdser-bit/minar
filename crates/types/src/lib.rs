@@ -3,6 +3,7 @@
 
 pub mod backend;
 pub mod browser;
+pub mod clock;
 pub mod tool_images;
 pub use tool_images::ToolImage;
 pub mod errors;
@@ -14,6 +15,7 @@ pub mod ids;
 pub mod rpc;
 pub mod tiers;
 
+pub use clock::{Clock, ManualClock, SystemClock};
 pub use backend::{
     BackendAck, BackendCommand, BackendEvent, ControlLevel, ModelEvent, OpenSession,
     OpenedBackend, PreparedRequest, ProviderError, RequestCapabilities, SquashStrategy,

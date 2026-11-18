@@ -23,7 +23,13 @@ impl ProviderRegistry {
             store: Mutex::new(None),
             config_model_overrides: Mutex::new(BTreeMap::new()),
             prefetch_controls: Default::default(),
+            clock: Arc::new(harness_types::SystemClock),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn harness_types::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn set_config_model_overrides(

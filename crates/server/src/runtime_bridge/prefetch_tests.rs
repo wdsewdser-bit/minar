@@ -900,7 +900,9 @@ async fn rule_b_empty_candidates_skips_decision_api_and_records_reason_code() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     use super::decision_settings_tests::{config, mock};
-    let f = Fixture::new();
+    let now_ms = auth::now_ms();
+    let clock = Arc::new(harness_types::ManualClock::new(now_ms));
+    let f = Fixture::with_clock(clock.clone());
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     std::fs::write(root.join("source.rs"), "pub fn helper() {}
@@ -984,6 +986,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
         }
     };
 
+    clock.advance_ms(250);
     let out1 = run_turn("auto-off-1").await;
     assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 0, "auto-off must block decision API call");
     assert_eq!(out1.action, harness_types::events::PrefetchAction::Skipped);
@@ -992,6 +995,7 @@ async fn net_negative_outcomes_auto_disable_decision_api_and_can_reenable() {
     assert_eq!(state["prefetch_auto_off"]["active"], true);
     assert_eq!(state["prefetch_auto_off"]["net"], -3);
     assert_eq!(state["prefetch_auto_off"]["samples"], 3);
+    assert_eq!(state["prefetch_auto_off"]["at_ms"], now_ms + 250);
     let ao_events = f.events(&sid, "prefetch.auto_off");
     assert_eq!(ao_events.len(), 1);
     assert_eq!(ao_events[0]["reason_code"], "net_negative_auto_off");

@@ -50,7 +50,7 @@ pub use exec::{
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use preflight::{
     classify_node_output, classify_rustfmt_output, detect_rust_edition,
-    run_command_with_deadline, run_command_with_timeout, run_preflight_gate,
+    run_command_with_deadline, run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate,
     run_preflight_gate_arc, run_preflight_gate_with_timeouts, safe_cli_path_arg,
     CommandExecOutcome, DefaultPreflightChecker, PreflightChecker, PreflightDiagnostic,
     PreflightOutcome, PreflightStatus, SyntaxPreflightChecker, SyntaxToolOutcome, SyntaxToolRunner,

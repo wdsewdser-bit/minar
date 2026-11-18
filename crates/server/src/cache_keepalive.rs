@@ -159,7 +159,7 @@ impl ProviderRegistry {
                 request.session_id.as_str().into(),
                 ChildBaseline {
                     request,
-                    started: tokio::time::Instant::now(),
+                    started: harness_runtime::clock_util::now(self.clock.as_ref()),
                     usage: None,
                 },
             );
@@ -236,20 +236,22 @@ impl ProviderRegistry {
                             .copied()
                     })
                     .unwrap_or(settings.subagent_max_idle_keepalives);
-                let reason = keeper.reason(&p, false, registry.keeper_quota(&b.request));
-                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|crate::auth::now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(t.elapsed().as_millis() as i64))}else{None}}));
+                let clock = Arc::clone(&registry.clock);
+                let elapsed = |t| harness_runtime::clock_util::elapsed(clock.as_ref(), t);
+                let reason = keeper.reason_with(&p, false, registry.keeper_quota(&b.request), elapsed);
+                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|clock.now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(elapsed(t).as_millis() as i64))}else{None}}));
                 if reason.is_some() {
                     break;
                 }
-                if keeper.due(&p, false, registry.keeper_quota(&b.request)) {
-                    let started = tokio::time::Instant::now();
+                if keeper.due_with(&p, false, registry.keeper_quota(&b.request), elapsed) {
+                    let started = harness_runtime::clock_util::now(clock.as_ref());
                     let r = registry
                         .keeper_probe(b.request.clone(), CancellationToken::new())
                         .await;
                     keeper.probe_finished(started, r.as_ref().is_ok_and(|p| p.hit.unwrap_or(true)));
                 }
                 drop(registry);
-                tokio::time::sleep(Duration::from_secs(1)).await;
+                harness_runtime::clock_util::sleep_for(clock.as_ref(), Duration::from_secs(1)).await;
             }
             if let Some(r) = weak.upgrade() {
                 r.agy_mcp().unregister_session(&id);

@@ -176,6 +176,7 @@ impl RuntimeService {
         let mut cfg =
             SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
                 .with_initial_run_seq(initial_run_seq)
+                .with_clock(Arc::clone(&self.registry.clock))
                 .with_store(Arc::new(self.store.clone()))
                 .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
                 .with_context_config(ContextAssemblyConfig::default())

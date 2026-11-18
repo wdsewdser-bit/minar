@@ -12,14 +12,14 @@ use std::time::{Duration, Instant};
 
 use harness_store::{Store, StoreConfig};
 use harness_tools::{
-    is_process_alive, run_command_with_timeout, spawn_tree_with_hooks, utf8_safe_split_index,
+    is_process_alive, run_command_with_timeout_clock, spawn_tree_with_hooks, utf8_safe_split_index,
     BatchOptions, BashOptions, BashShell, CancelToken, CommandExecOutcome, DaemonLogsOptions,
     DaemonManager, DaemonStartOptions, ExecStatus, JobAssigner, JobObject, PreflightChecker,
     PreflightStatus, ProcessControlHooks, SyntaxPreflightChecker, SyntaxToolOutcome,
     SyntaxToolRunner, ThreadResumer, TierCheckResult, ToolGateway, ToolsError, TouchedFile,
 };
 use harness_types::events::DaemonState;
-use harness_types::{HarnessFeatures, RejectionCode};
+use harness_types::{HarnessFeatures, ManualClock, RejectionCode};
 use serde_json::json;
 use tempfile::TempDir;
 
@@ -84,22 +84,44 @@ impl Drop for PidCleanupGuard {
 }
 
 fn wait_for_pid_file(path: &Path, timeout: Duration) -> u32 {
+    find_pid_file(path, timeout)
+        .unwrap_or_else(|| panic!("timed out waiting for PID file {}", path.display()))
+}
+
+fn find_pid_file(path: &Path, timeout: Duration) -> Option<u32> {
     let deadline = Instant::now() + timeout;
     loop {
         if let Ok(raw) = fs::read_to_string(path) {
             if let Ok(pid) = raw.trim().parse::<u32>() {
                 if pid > 0 {
-                    return pid;
+                    return Some(pid);
                 }
             }
         }
-        assert!(
-            Instant::now() < deadline,
-            "timed out waiting for PID file {}",
-            path.display()
-        );
+        if Instant::now() >= deadline {
+            return None;
+        }
         std::thread::sleep(Duration::from_millis(25));
     }
+}
+
+// PID publication is the readiness signal, not a deadline on child startup.
+// Always advance the clock before failing an assertion so the scoped worker can exit.
+fn expire_after_ready(
+    path: &Path,
+    clock: &ManualClock,
+    timeout_ms: i64,
+    guard: &mut PidCleanupGuard,
+) -> u32 {
+    let pid = find_pid_file(path, Duration::from_secs(15));
+    let was_alive = pid.is_some_and(|pid| {
+        guard.track(pid);
+        is_process_alive(pid)
+    });
+    clock.advance_ms(timeout_ms);
+    let pid = pid.unwrap_or_else(|| panic!("fixture never published PID at {}", path.display()));
+    assert!(was_alive, "grandchild {pid} was not alive before timeout");
+    pid
 }
 
 #[test]
@@ -109,75 +131,73 @@ fn grandchild_process_killed_on_bash_timeout_cmd_and_powershell() {
     let mut guard = PidCleanupGuard::new();
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::default());
 
-    // 1. cmd.exe -> powershell.exe (child) -> powershell.exe (grandchild) 三级进程树：
-    // 孙进程自己写出 PID 后 sleep 60 秒；h.bash 设 2000ms 超时，必须强杀父子孙整棵树。
+    // 1. cmd.exe -> child -> grandchild 三级进程树：
+    // 先通过 PID 文件同步确认孙进程已就绪，再推进可控时钟触发 3500ms 超时，彻底消除负载下进程启动慢与超时阈值的竞态。
     let gc_pid_file = fx.workspace_root.join("cmd_grandchild.pid");
-    let inner_ps = format!(
-        "$PID | Out-File -Encoding ascii '{}'; Start-Sleep -Seconds 60",
-        gc_pid_file.display()
-    );
-    let cmd_str = format!(
-        "powershell -NoProfile -NonInteractive -Command \"Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','{}' -WindowStyle Hidden -Wait\"",
-        inner_ps.replace('\'', "''")
-    );
+    let cmd_str = windows_job_fixture::command(&gc_pid_file);
+    let clock = Arc::new(ManualClock::new(1_000));
+    let hooks = ProcessControlHooks {
+        clock: clock.clone(),
+        ..ProcessControlHooks::default()
+    };
 
-    let started = Instant::now();
-    let res = gw
-        .bash(
-            &cmd_str,
-            BashOptions {
-                timeout_ms: Some(3500),
-                shell: BashShell::Cmd,
-                ..BashOptions::default()
-            },
-        )
-        .expect("bash timeout should return Ok(BashResult)");
-    let elapsed = started.elapsed();
+    let res = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            gw.bash(
+                &cmd_str,
+                BashOptions {
+                    timeout_ms: Some(3500),
+                    shell: BashShell::Cmd,
+                    hooks,
+                    ..BashOptions::default()
+                },
+            )
+        });
+        let gc_pid = expire_after_ready(&gc_pid_file, &clock, 3500, &mut guard);
+        let res = h
+            .join()
+            .expect("bash thread")
+            .expect("bash timeout should return Ok(BashResult)");
+        (res, gc_pid)
+    });
+    let (res, gc_pid) = res;
 
     assert!(res.timed_out, "expected timed_out=true, got {res:?}");
     assert_eq!(res.status, ExecStatus::TimedOut);
     assert_eq!(res.exit_code, None);
     assert!(
-        elapsed < Duration::from_secs(10),
-        "timed out bash should return promptly, took {elapsed:?}"
-    );
-
-    let gc_pid: u32 = fs::read_to_string(&gc_pid_file)
-        .expect("grandchild must have started and written PID before timeout")
-        .trim()
-        .parse()
-        .expect("parse grandchild PID");
-    guard.track(gc_pid);
-
-    assert!(
         !is_process_alive(gc_pid),
-        "grandchild PID {gc_pid} spawned via cmd->powershell must be terminated after Job Object timeout"
+        "grandchild PID {gc_pid} spawned via cmd->child->grandchild must be terminated after Job Object timeout"
     );
 
-    // 2. 直接用 BashShell::PowerShell 起孙进程（powershell -> cmd -> ping/sleep）：同样必须全树消失。
+    // 2. 直接用 BashShell::PowerShell 起孙进程（powershell -> child -> grandchild）：同样通过就绪同步 + 可控时钟触发超时。
     let ps_gc_pid_file = fx.workspace_root.join("ps_grandchild.pid");
-    let ps_script = format!(
-        "$c = Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -PassThru; Start-Sleep -Seconds 60",
-        ps_gc_pid_file.display()
-    );
-    let res2 = gw
-        .bash(
-            &ps_script,
-            BashOptions {
-                timeout_ms: Some(3500),
-                shell: BashShell::PowerShell,
-                ..BashOptions::default()
-            },
-        )
-        .expect("powershell bash timeout");
+    let ps_script = windows_job_fixture::ps_command(&ps_gc_pid_file);
+    let clock2 = Arc::new(ManualClock::new(2_000));
+    let hooks2 = ProcessControlHooks {
+        clock: clock2.clone(),
+        ..ProcessControlHooks::default()
+    };
+    let (res2, gc2_pid) = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            gw.bash(
+                &ps_script,
+                BashOptions {
+                    timeout_ms: Some(3500),
+                    shell: BashShell::PowerShell,
+                    hooks: hooks2,
+                    ..BashOptions::default()
+                },
+            )
+        });
+        let gc2_pid = expire_after_ready(&ps_gc_pid_file, &clock2, 3500, &mut guard);
+        let res2 = h
+            .join()
+            .expect("ps bash thread")
+            .expect("powershell bash timeout");
+        (res2, gc2_pid)
+    });
     assert!(res2.timed_out);
-
-    let gc2_pid: u32 = fs::read_to_string(&ps_gc_pid_file)
-        .expect("powershell grandchild must have written PID")
-        .trim()
-        .parse()
-        .expect("parse ps grandchild PID");
-    guard.track(gc2_pid);
     assert!(
         !is_process_alive(gc2_pid),
         "powershell grandchild PID {gc2_pid} must be terminated on timeout"
@@ -190,33 +210,29 @@ fn preflight_timeout_kills_grandchild_process_tree_and_bounds_tier1() {
     let fx = TestFixture::new();
     let mut guard = PidCleanupGuard::new();
 
-    // 1. W04 遗留项验证：run_command_with_timeout 超时必须通过 Job Object 杀死孙进程。
+    // 1. W04 遗留项验证：run_command_with_timeout_clock 超时必须通过 Job Object 杀死孙进程（就绪同步 + 可控时钟）。
     let pf_gc_pid_file = fx.workspace_root.join("preflight_gc.pid");
     let mut cmd = harness_process::command("powershell.exe");
     cmd.args([
         "-NoProfile",
         "-NonInteractive",
         "-Command",
-        &format!(
-            "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait",
-            pf_gc_pid_file.display()
-        ),
+        &windows_job_fixture::ps_command(&pf_gc_pid_file),
     ]);
 
-    let started = Instant::now();
-    let out = run_command_with_timeout(cmd, None, Duration::from_millis(3500));
+    let clock = Arc::new(ManualClock::new(3_000));
+    let (out, pf_gc_pid) = std::thread::scope(|s| {
+        let clock_bg = clock.clone();
+        let h = s.spawn(move || {
+            run_command_with_timeout_clock(cmd, None, Duration::from_millis(3500), clock_bg)
+        });
+        let pf_gc_pid = expire_after_ready(&pf_gc_pid_file, &clock, 3500, &mut guard);
+        (h.join().expect("preflight command thread"), pf_gc_pid)
+    });
     assert!(
         matches!(out, CommandExecOutcome::TimedOut),
         "expected TimedOut, got {out:?}"
     );
-    assert!(started.elapsed() < Duration::from_secs(8));
-
-    let pf_gc_pid: u32 = fs::read_to_string(&pf_gc_pid_file)
-        .expect("preflight grandchild PID written")
-        .trim()
-        .parse()
-        .expect("parse preflight grandchild PID");
-    guard.track(pf_gc_pid);
     assert!(
         !is_process_alive(pf_gc_pid),
         "preflight grandchild PID {pf_gc_pid} must be killed by Job Object on timeout"
@@ -380,8 +396,8 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
     // 2. 启动带孙进程的守护进程 -> 重复启动同名被拒绝且原进程不受影响 -> stop 整树清理。
     let gc_pid_file = fx.workspace_root.join("daemon_gc.pid");
     let daemon_cmd = format!(
-        "powershell -NoProfile -NonInteractive -Command \"Write-Output 'boot-ok'; Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait\"",
-        gc_pid_file.display()
+        "echo boot-ok && {}",
+        windows_job_fixture::command(&gc_pid_file)
     );
     let st = gw
         .daemon_start("web-dev", &daemon_cmd, DaemonStartOptions::default())
@@ -468,10 +484,7 @@ fn daemon_lifecycle_duplicate_ring_buffer_missing_and_drop_cleanup() {
 
     // 4. 宿主进程（ToolGateway）Drop 时不留孤儿：不显式调 daemon_stop，直接 drop(gw)。
     let drop_gc_file = fx.workspace_root.join("drop_gc.pid");
-    let drop_cmd = format!(
-        "powershell -NoProfile -NonInteractive -Command \"Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait\"",
-        drop_gc_file.display()
-    );
+    let drop_cmd = windows_job_fixture::command(&drop_gc_file);
     let drop_st = gw
         .daemon_start("orphan-check", &drop_cmd, DaemonStartOptions::default())
         .expect("start orphan-check daemon");
@@ -727,28 +740,30 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
 
     // 1. cleanup_timeout = Duration::ZERO 时，超时清理立即回报 cleanup_incomplete=true 并由后台 reaper 清理进程树。
     let gc_pid_file = fx.workspace_root.join("reap_gc.pid");
-    let cmd = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 30",
-        gc_pid_file.display()
-    );
-    let t0 = Instant::now();
-    let res = gw
-        .bash(
-            &cmd,
-            BashOptions {
-                shell: BashShell::PowerShell,
-                timeout_ms: Some(3200),
-                cleanup_timeout: Some(Duration::ZERO),
-                ..BashOptions::default()
-            },
-        )
-        .expect("timed-out bash returns Ok");
+    let cmd = windows_job_fixture::ps_command(&gc_pid_file);
+    let clock = Arc::new(ManualClock::new(4_000));
+    let hooks = ProcessControlHooks {
+        clock: clock.clone(),
+        ..ProcessControlHooks::default()
+    };
+    let (res, gc_pid) = std::thread::scope(|s| {
+        let h = s.spawn(|| {
+            gw.bash(
+                &cmd,
+                BashOptions {
+                    shell: BashShell::PowerShell,
+                    timeout_ms: Some(3200),
+                    cleanup_timeout: Some(Duration::ZERO),
+                    hooks,
+                    ..BashOptions::default()
+                },
+            )
+        });
+        let gc_pid = expire_after_ready(&gc_pid_file, &clock, 3200, &mut guard);
+        let res = h.join().expect("reap bash thread").expect("timed-out bash returns Ok");
+        (res, gc_pid)
+    });
     assert_eq!(res.status, ExecStatus::TimedOut);
-    assert!(
-        t0.elapsed() < Duration::from_secs(5),
-        "bounded cleanup must not block long after 3.2s timeout, took {:?}",
-        t0.elapsed()
-    );
     assert!(res.cleanup_incomplete);
     assert!(
         res.warnings
@@ -758,9 +773,6 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
         res.warnings
     );
     assert!(res.output.contains("cleanup incomplete"));
-
-    let gc_pid = wait_for_pid_file(&gc_pid_file, Duration::from_secs(2));
-    guard.track(gc_pid);
     assert!(
         wait_until_dead(gc_pid, Duration::from_secs(4)),
         "background reaper must still kill grandchild PID {gc_pid}"
@@ -779,10 +791,7 @@ fn r1_item1_bounded_cleanup_and_lock_free_daemon_teardown() {
     .expect("start fast-svc");
 
     let slow_gc_file = fx.workspace_root.join("slow_stop_gc.pid");
-    let slow_cmd = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 30' -WindowStyle Hidden; Start-Sleep -Seconds 30",
-        slow_gc_file.display()
-    );
+    let slow_cmd = windows_job_fixture::ps_command(&slow_gc_file);
     mgr.start(
         "slow-svc",
         &slow_cmd,
@@ -1141,11 +1150,7 @@ fn r1_item5_daemon_exit_watcher_updates_status_cleans_tree_and_emits_event() {
     let (_, sess_id) = gw.bootstrap_session().expect("bootstrap session");
 
     let gc_file = fx.workspace_root.join("watch_gc.pid");
-    let fail_cmd = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden; while (-not (Test-Path '{}')) {{ Start-Sleep -Milliseconds 20 }}; Start-Sleep -Milliseconds 80; exit 7",
-        gc_file.display(),
-        gc_file.display()
-    );
+    let fail_cmd = windows_job_fixture::ps_exit_after_pid_command(&gc_file, 7);
     let st = gw
         .daemon_start(
             "watch-fail",
@@ -1345,25 +1350,33 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
 
     // 1. h.bash 加入作业对象失败 -> 仍执行命令、产生告警，并在超时后通过 ToolHelp 杀灭孙进程。
     let gc_pid_file = fx.workspace_root.join("toolhelp_bash_gc.pid");
-    let bash_cmd = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden -Wait",
-        gc_pid_file.display()
-    );
+    let bash_cmd = windows_job_fixture::ps_command(&gc_pid_file);
+    let th_clock = Arc::new(ManualClock::new(40_000));
     let hooks = ProcessControlHooks {
         job_assigner: Arc::new(FailingJobAssigner),
+        clock: th_clock.clone(),
         ..ProcessControlHooks::default()
     };
-    let res = gw
-        .bash(
-            &bash_cmd,
-            BashOptions {
-                shell: BashShell::PowerShell,
-                timeout_ms: Some(4500),
-                hooks: hooks.clone(),
-                ..BashOptions::default()
-            },
-        )
-        .expect("degraded bash executes and times out cleanly");
+    let (res, gc_pid) = std::thread::scope(|s| {
+        let h_hooks = hooks.clone();
+        let h = s.spawn(|| {
+            gw.bash(
+                &bash_cmd,
+                BashOptions {
+                    shell: BashShell::PowerShell,
+                    timeout_ms: Some(4500),
+                    hooks: h_hooks,
+                    ..BashOptions::default()
+                },
+            )
+        });
+        let gc_pid = expire_after_ready(&gc_pid_file, &th_clock, 4500, &mut guard);
+        let res = h
+            .join()
+            .expect("degraded bash thread")
+            .expect("degraded bash executes and times out cleanly");
+        (res, gc_pid)
+    });
     assert_eq!(res.status, ExecStatus::TimedOut);
     assert!(
         res.warnings
@@ -1377,13 +1390,6 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
         "rendered output must not stay silent on fallback: {}",
         res.output
     );
-
-    let gc_pid = fs::read_to_string(&gc_pid_file)
-        .expect("command must have executed and written grandchild PID")
-        .trim()
-        .parse::<u32>()
-        .expect("parse grandchild PID");
-    guard.track(gc_pid);
     assert!(
         wait_until_dead(gc_pid, Duration::from_secs(2)),
         "grandchild PID {gc_pid} must be terminated via ToolHelp fallback"
@@ -1391,10 +1397,7 @@ fn r1_item8_job_assign_failure_degrades_to_toolhelp_with_warning() {
 
     // 2. daemon_start 加入作业对象失败 -> 仍可运行并带告警，stop 时经 ToolHelp 杀灭孙进程。
     let d_gc_file = fx.workspace_root.join("toolhelp_daemon_gc.pid");
-    let d_cmd = format!(
-        "Start-Process powershell -ArgumentList '-NoProfile','-NonInteractive','-Command','$PID | Out-File -Encoding ascii ''{}''; Start-Sleep -Seconds 60' -WindowStyle Hidden; Start-Sleep -Seconds 60",
-        d_gc_file.display()
-    );
+    let d_cmd = windows_job_fixture::ps_command(&d_gc_file);
     let d_status = gw
         .daemon_start(
             "degraded-svc",
@@ -1436,7 +1439,7 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
     fs::write(&bad_json, "{ invalid json").expect("write bad json");
     fs::write(&slow_rs, "pub fn slow() {}\n").expect("write slow rs");
 
-    struct SlowAfterJsonRunner;
+    struct SlowAfterJsonRunner(Arc<ManualClock>);
     impl SyntaxToolRunner for SlowAfterJsonRunner {
         fn check_syntax(
             &self,
@@ -1444,15 +1447,19 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
             _ext_lower: &str,
             _file_path: &Path,
         ) -> SyntaxToolOutcome {
-            std::thread::sleep(Duration::from_millis(250));
+            self.0.advance_ms(250);
             SyntaxToolOutcome::Passed
         }
     }
 
-    let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(
-        Arc::new(SlowAfterJsonRunner),
-        Duration::from_millis(80),
-    ));
+    let clock = Arc::new(ManualClock::new(0));
+    let checker = Arc::new(
+        SyntaxPreflightChecker::with_timeouts(
+            Arc::new(SlowAfterJsonRunner(clock.clone())),
+            Duration::from_millis(80),
+        )
+        .with_manual_clock(clock.clone()),
+    );
 
     // 1. Direct Tier 1 check: bad.json fails before slow.rs exhausts budget -> must return Failed, not TimedOut.
     let touched = vec![
@@ -1467,13 +1474,8 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
             operation: harness_tools::ChangeOperation::Create,
         },
     ];
-    let t0 = Instant::now();
     let res = checker.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(80));
-    assert!(
-        t0.elapsed() < Duration::from_millis(180),
-        "should still respect 80ms timeout bound, took {:?}",
-        t0.elapsed()
-    );
+    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 250);
     match res {
         TierCheckResult::Failed { diagnostics } => {
             assert!(
@@ -1505,6 +1507,7 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
         .expect("write slow.rs");
 
     let report = gw.commit_batch().expect("commit batch");
+    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 500);
     assert!(!report.squash_allowed, "prior failure must block squash even on timeout");
     assert_eq!(
         report.rejection_code,

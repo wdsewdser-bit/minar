@@ -115,7 +115,11 @@ fn agy_credentials_exist() -> bool {
     paths.into_iter().any(|p|p.is_file())
 }
 pub async fn inspect(p: &ProviderConfig) -> Value {
-    let checked=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_millis() as u64;
+    inspect_with_clock(p, &harness_types::SystemClock).await
+}
+
+pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
+    let checked = clock.now_ms();
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
     if p.kind=="agy" {
         let mut command=tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));

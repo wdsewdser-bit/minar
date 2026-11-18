@@ -57,13 +57,15 @@ if(r.op==='send_turn'||r.op==='rewind'){
 // 管理权限和秘密存储边界保持不变 / Manage authorization and env-name-only secret storage remain unchanged.
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn provider_save_requires_manage_preserves_config_and_checks_immediately(){
-    let f=super::w11_review_tests::Fixture::new();let path=f._dir.path().join("config.json");
+    let clock = Arc::new(harness_types::ManualClock::new(1_000));
+    let f=super::w11_review_tests::Fixture::with_clock(clock.clone());let path=f._dir.path().join("config.json");
     std::fs::write(&path,r#"{"schema_version":16,"lan":{"enabled":true,"addresses":["10.0.0.2"]},"extra":"keep"}"#).unwrap();
     f.service.registry.configure_catalog(path.clone(),vec![]);
     let params=json!({"provider":{"id":"fixture","kind":"chat_completions","base_url":"http://127.0.0.1:1/v1","api_key_env":"HARNESS_KEY_W16D_UNSET","models":["fixture-flash"]}});
     let mut guest=f.admin.clone();guest.scopes=vec![harness_types::DeviceScope::Read];
     let original=std::fs::read_to_string(&path).unwrap();assert!(f.service.provider_save(&guest,params.clone()).await.is_err());assert_eq!(std::fs::read_to_string(&path).unwrap(),original);
-    let state=f.service.provider_save(&f.admin,params).await.unwrap();assert_eq!(state["available"],false);assert!(state["reason"].as_str().unwrap().contains("HARNESS_KEY_W16D_UNSET"));assert!(state["checked_at_ms"].is_number());
+    clock.advance_ms(250);
+    let state=f.service.provider_save(&f.admin,params).await.unwrap();assert_eq!(state["available"],false);assert!(state["reason"].as_str().unwrap().contains("HARNESS_KEY_W16D_UNSET"));assert_eq!(state["checked_at_ms"], 1_250);
     let saved:Value=serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();assert_eq!(saved["extra"],"keep");assert_eq!(saved["lan"]["addresses"][0],"10.0.0.2");assert_eq!(saved["providers"][0]["api_key_env"],"HARNESS_KEY_W16D_UNSET");assert!(saved["providers"][0].get("api_key").is_none());
 }
 

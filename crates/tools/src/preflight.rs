@@ -13,6 +13,8 @@ use std::sync::mpsc;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use harness_types::{Clock, ManualClock, SystemClock};
+
 use serde::{Deserialize, Serialize};
 
 use crate::jobs::CancelToken;
@@ -165,10 +167,49 @@ pub fn run_command_with_timeout(
     stdin_bytes: Option<&[u8]>,
     timeout: Duration,
 ) -> CommandExecOutcome {
+    run_command_with_timeout_clock(cmd, stdin_bytes, timeout, Arc::new(SystemClock))
+}
+
+/// 可注入时钟的带超时外部进程执行 / Execute an external command with an injectable clock timeout.
+pub fn run_command_with_timeout_clock(
+    cmd: Command,
+    stdin_bytes: Option<&[u8]>,
+    timeout: Duration,
+    clock: Arc<dyn Clock>,
+) -> CommandExecOutcome {
     if timeout.is_zero() {
         return CommandExecOutcome::TimedOut;
     }
-    run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout)
+    if !clock.is_manual() {
+        return run_command_with_deadline(cmd, stdin_bytes, Instant::now() + timeout);
+    }
+    let cancel = CancelToken::new();
+    let mut hooks = crate::windows_process::ProcessControlHooks::default();
+    hooks.clock = clock;
+    let config = ProcessTreeRunConfig {
+        timeout,
+        deadline: None,
+        max_capture_bytes: DEFAULT_MAX_CAPTURE_BYTES,
+        stdin_bytes: stdin_bytes.map(|b| b.to_vec()),
+        hooks,
+        ..ProcessTreeRunConfig::default()
+    };
+    match run_command_in_job(cmd, config, &cancel, None) {
+        Ok(out) => match out.status {
+            ProcessTreeStatus::Completed => match out.exit_status {
+                Some(status) => CommandExecOutcome::Completed {
+                    status,
+                    stderr: out.stderr.text,
+                },
+                None => CommandExecOutcome::SpawnFailed,
+            },
+            ProcessTreeStatus::TimedOut | ProcessTreeStatus::Cancelled => {
+                CommandExecOutcome::TimedOut
+            }
+        },
+        Err(err) if err.kind() == ErrorKind::NotFound => CommandExecOutcome::NotFound,
+        Err(_) => CommandExecOutcome::SpawnFailed,
+    }
 }
 
 /// 带绝对截止时间的外部进程执行 / Execute an external command bounded by an absolute deadline.
@@ -560,6 +601,18 @@ pub trait PreflightChecker: Send + Sync + 'static {
         res
     }
 
+    /// Deterministic Tier 1 path for cooperative test runners. Production checkers
+    /// return None and retain the independent wall-clock worker timeout.
+    #[doc(hidden)]
+    fn check_tier1_with_manual_clock(
+        &self,
+        _workspace_root: &Path,
+        _touched_files: &[TouchedFile],
+        _budget: Duration,
+    ) -> Option<TierCheckResult> {
+        None
+    }
+
     /// Tier 2（编译/类型检查，带超时预算）/ Tier 2 compiler/type check with timeout budget.
     fn check_tier2(
         &self,
@@ -575,13 +628,22 @@ pub trait PreflightChecker: Send + Sync + 'static {
 pub struct SyntaxPreflightChecker {
     tool_runner: Arc<dyn SyntaxToolRunner>,
     total_timeout: Duration,
+    manual_clock: Option<Arc<ManualClock>>,
 }
 
 impl SyntaxPreflightChecker {
+    /// Use with a fake runner that returns promptly and advances time itself.
+    #[doc(hidden)]
+    pub fn with_manual_clock(mut self, clock: Arc<ManualClock>) -> Self {
+        self.manual_clock = Some(clock);
+        self
+    }
+
     pub fn with_runner(tool_runner: Arc<dyn SyntaxToolRunner>) -> Self {
         Self {
             tool_runner,
             total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
+            manual_clock: None,
         }
     }
 
@@ -590,6 +652,7 @@ impl SyntaxPreflightChecker {
         Self {
             tool_runner,
             total_timeout,
+            manual_clock: None,
         }
     }
 }
@@ -599,11 +662,33 @@ impl Default for SyntaxPreflightChecker {
         Self {
             tool_runner: Arc::new(SystemSyntaxToolRunner::default()),
             total_timeout: DEFAULT_SYNTAX_TOOL_TIMEOUT,
+            manual_clock: None,
         }
     }
 }
 
 impl PreflightChecker for SyntaxPreflightChecker {
+    fn check_tier1_with_manual_clock(
+        &self,
+        workspace_root: &Path,
+        touched_files: &[TouchedFile],
+        budget: Duration,
+    ) -> Option<TierCheckResult> {
+        let clock = self.manual_clock.as_ref()?;
+        let budget = budget.min(self.total_timeout);
+        let start = clock.monotonic_ms();
+        Some(run_tier1_files_until_deadline(
+            self.tool_runner.as_ref(),
+            workspace_root,
+            touched_files,
+            || {
+                let elapsed = Duration::from_millis(clock.monotonic_ms().saturating_sub(start));
+                budget.saturating_sub(elapsed)
+            },
+            &Arc::new(Mutex::new(Vec::new())),
+        ))
+    }
+
     fn check_tier1(&self, workspace_root: &Path, touched_files: &[TouchedFile]) -> TierCheckResult {
         self.check_tier1_with_timeout(workspace_root, touched_files, self.total_timeout)
     }
@@ -620,6 +705,9 @@ impl PreflightChecker for SyntaxPreflightChecker {
         let budget = timeout.min(self.total_timeout);
         if budget.is_zero() {
             return TierCheckResult::TimedOut;
+        }
+        if let Some(result) = self.check_tier1_with_manual_clock(workspace_root, touched_files, budget) {
+            return result;
         }
         let deadline = Instant::now() + budget;
         let partial_diagnostics = Arc::new(Mutex::new(Vec::new()));
@@ -661,7 +749,7 @@ impl PreflightChecker for SyntaxPreflightChecker {
                     runner.as_ref(),
                     &owned_root,
                     &owned_files,
-                    effective_deadline,
+                    || effective_deadline.saturating_duration_since(Instant::now()),
                     &sink,
                 );
                 let _ = tx.send(res);
@@ -803,14 +891,14 @@ fn run_tier1_files_until_deadline(
     runner: &dyn SyntaxToolRunner,
     workspace_root: &Path,
     touched_files: &[TouchedFile],
-    deadline: Instant,
+    time_left: impl Fn() -> Duration,
     partial_diagnostics: &Arc<Mutex<Vec<PreflightDiagnostic>>>,
 ) -> TierCheckResult {
     let mut diagnostics = Vec::new();
     let mut any_skipped = false;
 
     for file in touched_files {
-        if Instant::now() >= deadline {
+        if time_left().is_zero() {
             return if diagnostics.is_empty() {
                 TierCheckResult::TimedOut
             } else {
@@ -828,7 +916,7 @@ fn run_tier1_files_until_deadline(
 
         if ext_lower == "json" {
             let Ok(text) = std::fs::read_to_string(&file.abs_path) else {
-                if Instant::now() >= deadline {
+                if time_left().is_zero() {
                     return if diagnostics.is_empty() {
                         TierCheckResult::TimedOut
                     } else {
@@ -838,7 +926,7 @@ fn run_tier1_files_until_deadline(
                 any_skipped = true;
                 continue;
             };
-            if Instant::now() >= deadline {
+            if time_left().is_zero() {
                 return if diagnostics.is_empty() {
                     TierCheckResult::TimedOut
                 } else {
@@ -857,7 +945,7 @@ fn run_tier1_files_until_deadline(
                     },
                 );
             }
-            if Instant::now() >= deadline {
+            if time_left().is_zero() {
                 return if diagnostics.is_empty() {
                     TierCheckResult::TimedOut
                 } else {
@@ -867,7 +955,7 @@ fn run_tier1_files_until_deadline(
             continue;
         }
 
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = time_left();
         if remaining.is_zero() {
             return if diagnostics.is_empty() {
                 TierCheckResult::TimedOut
@@ -905,7 +993,7 @@ fn run_tier1_files_until_deadline(
                 if !is_rust && !is_js {
                     any_skipped = true;
                 } else if let Ok(text) = std::fs::read_to_string(&file.abs_path) {
-                    if Instant::now() >= deadline {
+                    if time_left().is_zero() {
                         return if diagnostics.is_empty() {
                             TierCheckResult::TimedOut
                         } else {
@@ -936,7 +1024,7 @@ fn run_tier1_files_until_deadline(
             }
         }
 
-        if Instant::now() >= deadline {
+        if time_left().is_zero() {
             return if diagnostics.is_empty() {
                 TierCheckResult::TimedOut
             } else {
@@ -947,7 +1035,7 @@ fn run_tier1_files_until_deadline(
 
     if !diagnostics.is_empty() {
         TierCheckResult::Failed { diagnostics }
-    } else if Instant::now() >= deadline {
+    } else if time_left().is_zero() {
         // 最后一个文件返回后仍必须校验 deadline，超时绝不返回 Passed。
         // Always check deadline after the last file returns so overrun never yields Passed.
         TierCheckResult::TimedOut
@@ -1088,19 +1176,26 @@ pub fn run_preflight_gate_arc(
     let tier1_status = if tier1_timeout.is_zero() {
         PreflightStatus::Skipped
     } else {
-        let tier1_deadline = Instant::now() + tier1_timeout;
-        let c1 = Arc::clone(&checker);
-        let root1 = workspace_root.to_path_buf();
-        let files1 = touched_files.to_vec();
-        let partial_diags = Arc::new(Mutex::new(Vec::new()));
-        let sink = Arc::clone(&partial_diags);
-        let res1 = run_with_deadline(tier1_deadline, "preflight-gate-t1", move || {
-            c1.check_tier1_until(&root1, &files1, tier1_deadline, &sink)
-        });
-        let prior_failures = partial_diags
-            .lock()
-            .map(|g| g.clone())
-            .unwrap_or_default();
+        let (res1, prior_failures) = if let Some(result) = checker.check_tier1_with_manual_clock(
+            workspace_root, touched_files, tier1_timeout,
+        ) {
+            (Some(result), Vec::new())
+        } else {
+            let tier1_deadline = Instant::now() + tier1_timeout;
+            let c1 = Arc::clone(&checker);
+            let root1 = workspace_root.to_path_buf();
+            let files1 = touched_files.to_vec();
+            let partial_diags = Arc::new(Mutex::new(Vec::new()));
+            let sink = Arc::clone(&partial_diags);
+            let res1 = run_with_deadline(tier1_deadline, "preflight-gate-t1", move || {
+                c1.check_tier1_until(&root1, &files1, tier1_deadline, &sink)
+            });
+            let prior_failures = partial_diags
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default();
+            (res1, prior_failures)
+        };
         match res1 {
             Some(TierCheckResult::Failed { diagnostics: diags }) => {
                 diagnostics.extend(diags);

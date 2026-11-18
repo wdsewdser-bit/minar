@@ -299,6 +299,12 @@ impl RuntimeService {
                 // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
                 // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
                 let pf_total_start = std::time::Instant::now();
+                let clock = registry.clock.as_ref();
+                let manual_start = clock.is_manual().then(|| harness_runtime::clock_util::now(clock));
+                let pre_turn_elapsed = || match manual_start {
+                    Some(start) => harness_runtime::clock_util::elapsed(clock, start),
+                    None => pf_total_start.elapsed(),
+                };
                 let timings = Arc::new(Mutex::new(PrefetchStageTimings {
                     input_id: inp_id.clone(),
                     main_model: main_price_key,
@@ -313,7 +319,8 @@ impl RuntimeService {
                     tool_runner: Some(Arc::clone(&session_tool_runner)),
                 });
                 let prefetcher =
-                    SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents));
+                    SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents))
+                        .with_clock(Arc::clone(&registry.clock));
                 let touched_snapshot = session_tool_runner.touched_files_snapshot();
                 let collect_start = std::time::Instant::now();
                 let store_bg = store.clone();
@@ -425,13 +432,12 @@ impl RuntimeService {
                     );
                     // Auto tier does not add another pre-turn latency window.
                     let pre_out = if auto_mode.is_some() {
-                        tokio::time::timeout(
-                            harness_runtime::prefetch::HARD_TIMEOUT
-                                .saturating_sub(pf_total_start.elapsed()),
-                            pre_out,
-                        )
-                        .await
-                        .ok()
+                        let budget = harness_runtime::prefetch::HARD_TIMEOUT;
+                        if let Some(start) = manual_start {
+                            harness_runtime::clock_util::timeout_at(clock, start + budget, pre_out).await.ok()
+                        } else {
+                            tokio::time::timeout(budget.saturating_sub(pre_turn_elapsed()), pre_out).await.ok()
+                        }
                     } else {
                         Some(pre_out.await)
                     };
@@ -459,7 +465,7 @@ impl RuntimeService {
                                     + t.locate_ms
                                     + t.subagent_duration_ms,
                             );
-                            t.total_ms = pf_total_start.elapsed().as_millis() as u64;
+                            t.total_ms = pre_turn_elapsed().as_millis() as u64;
                             t.action = format!("{:?}", pre_out.action).to_lowercase();
                             if t.resolved_path.is_empty() {
                                 t.resolved_path = if t.action == "skipped" {

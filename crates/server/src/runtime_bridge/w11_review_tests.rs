@@ -100,12 +100,16 @@ impl Fixture {
     }
 
     pub(super) fn new() -> Self {
+        Self::with_clock(Arc::new(harness_types::SystemClock))
+    }
+
+    pub(super) fn with_clock(clock: Arc<dyn harness_types::Clock>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let mut config = StoreConfig::new(dir.path().join("data"));
         config.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
         let store = Store::open(config).unwrap();
         let dispatcher = Dispatcher::new(store.clone()).unwrap();
-        let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()));
+        let registry = Arc::new(ProviderRegistry::new(dispatcher.clone()).with_clock(clock));
         let model = Arc::new(Model::default());
         registry.register(ProviderEntry {
             id: "test".into(),
@@ -559,7 +563,9 @@ async fn actor_apply_failure_is_reported_and_next_access_recovers_settings() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn approval_deadline_matches_event_and_cancellation_is_retained() {
-    let f = Fixture::new();
+    let now_ms = auth::now_ms();
+    let clock = Arc::new(harness_types::ManualClock::new(now_ms));
+    let f = Fixture::with_clock(clock.clone());
     let sid = f.create();
     let (pid, rx, deadline) = f
         .service
@@ -569,9 +575,10 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
     let expires = f.events(&sid, "permission.requested")[0]["expires_at_ms"]
         .as_i64()
         .unwrap();
-    assert!((expires - auth::now_ms() - 300_000).abs() < 1000);
-    assert!(
-        deadline.saturating_duration_since(tokio::time::Instant::now()) > Duration::from_secs(299)
+    assert_eq!(expires, now_ms + 300_000);
+    assert_eq!(
+        deadline.saturating_duration_since(harness_runtime::clock_util::now(clock.as_ref())),
+        Duration::from_secs(300),
     );
     f.service
         .permissions
@@ -583,14 +590,7 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
         .permissions
         .request_permission(&sid, "expired", "write", json!([]))
         .unwrap();
-    f.service
-        .permissions
-        .entries
-        .lock()
-        .unwrap()
-        .get_mut(&pid)
-        .unwrap()
-        .expires_at_ms = auth::now_ms() - 1;
+    clock.advance_ms(300_000);
     let reply = f
         .service
         .permissions
@@ -610,10 +610,12 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
         f.service.dispatcher.clone(),
         f.service.permissions.clone(),
     );
+    let runner = Arc::new(runner);
+    let waiting_runner = Arc::clone(&runner);
     let cancel = CancellationToken::new();
     let token = cancel.clone();
     let task = tokio::spawn(async move {
-        runner
+        waiting_runner
             .execute(
                 CallId::new("waiting"),
                 "write".into(),
@@ -636,6 +638,25 @@ async fn approval_deadline_matches_event_and_cancellation_is_retained() {
         .unwrap();
     assert!(result.is_error);
     assert!(result.output.contains("CANCELLED"));
+
+    let task = tokio::spawn(async move {
+        runner.execute(
+            CallId::new("timeout"),
+            "write".into(),
+            json!({"path":"expired.txt","content":"no"}),
+            CancellationToken::new(),
+        ).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        while f.events(&sid, "permission.requested").len() < 4 {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    clock.advance_ms(300_000);
+    let result = tokio::time::timeout(Duration::from_secs(3), task).await.unwrap().unwrap();
+    assert!(result.is_error);
+    assert!(result.output.contains("PERMISSION_DENIED"));
+    assert_eq!(f.events(&sid, "permission.resolved").last().unwrap()["reason"], "timeout");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -210,6 +210,7 @@ pub struct ProviderRegistry {
         BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
+    pub clock: Arc<dyn harness_types::Clock>,
 }
 
 /// 各会话能力按实际选中的供应商取值，不从 HashMap 任取。
@@ -295,6 +296,7 @@ pub struct PermissionManager {
     dispatcher: Dispatcher,
     entries: Mutex<HashMap<String, PendingPermission>>,
     always_rules: Mutex<BTreeSet<(String, String)>>,
+    clock: Arc<dyn harness_types::Clock>,
 }
 
 /// 真实会话工具执行器：接入 ToolGateway、rationale 校验、权限门禁与静默预检。
@@ -393,7 +395,10 @@ impl RuntimeService {
     ) -> Result<Self> {
         let workspaces_base_dir = store.root_dir().join("workspaces");
         let _ = std::fs::create_dir_all(&workspaces_base_dir);
-        let permissions = Arc::new(PermissionManager::new(dispatcher.clone()));
+        let permissions = Arc::new(PermissionManager::with_clock(
+            dispatcher.clone(),
+            Arc::clone(&registry.clock),
+        ));
         // 让后端桥接层能持久化/恢复原生会话引用（重启续接）。
         registry.set_store(store.clone());
         let registry_ref = Arc::downgrade(&registry);

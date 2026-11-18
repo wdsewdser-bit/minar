@@ -97,7 +97,7 @@ impl RunCodeHost for SessionRunCodeHost {
                                 "CANCELLED: run_code call timed out or cancelled while awaiting permission".to_owned(),
                             ))
                         }
-                        _ = tokio::time::sleep_until(deadline) => {
+                        _ = permissions.wait_until_deadline(deadline) => {
                             permissions.resolve_timeout(&perm_id);
                             Ok(PermissionDecisionKind::Reject)
                         }

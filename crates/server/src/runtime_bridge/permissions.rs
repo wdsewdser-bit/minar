@@ -16,10 +16,15 @@ impl PermissionDecisionKind {
 
 impl PermissionManager {
     pub fn new(dispatcher: Dispatcher) -> Self {
+        Self::with_clock(dispatcher, Arc::new(harness_types::SystemClock))
+    }
+
+    pub fn with_clock(dispatcher: Dispatcher, clock: Arc<dyn harness_types::Clock>) -> Self {
         Self {
             dispatcher,
             entries: Mutex::new(HashMap::new()),
             always_rules: Mutex::new(BTreeSet::new()),
+            clock,
         }
     }
 
@@ -58,9 +63,9 @@ impl PermissionManager {
     )> {
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
-        let now = auth::now_ms();
+        let now = self.clock.now_ms();
         let expires_at_ms = now + DEFAULT_PERMISSION_TIMEOUT.as_millis() as i64;
-        let deadline = tokio::time::Instant::now() + DEFAULT_PERMISSION_TIMEOUT;
+        let deadline = harness_runtime::clock_util::now(self.clock.as_ref()) + DEFAULT_PERMISSION_TIMEOUT;
         let event_id = format!("evt_{}", auth::random_secret()?);
         let payload = json!({
             "permission_id": permission_id,
@@ -95,6 +100,10 @@ impl PermissionManager {
         Ok((permission_id, rx, deadline))
     }
 
+    pub(super) async fn wait_until_deadline(&self, deadline: tokio::time::Instant) {
+        harness_runtime::clock_util::sleep_until(self.clock.as_ref(), deadline).await;
+    }
+
     pub fn resolve_timeout(&self, permission_id: &str) {
         let session_id = {
             let mut guard = self.entries.lock().expect("permissions");
@@ -108,7 +117,7 @@ impl PermissionManager {
             entry.waiter.take();
             entry.session_id.clone()
         };
-        let now = auth::now_ms();
+        let now = self.clock.now_ms();
         let payload = json!({
             "permission_id": permission_id,
             "decision": "reject",
@@ -147,7 +156,7 @@ impl PermissionManager {
             entry.waiter.take();
             entry.session_id.clone()
         };
-        let now = auth::now_ms();
+        let now = self.clock.now_ms();
         let payload = json!({
             "permission_id": permission_id,
             "decision": "reject",
@@ -189,7 +198,7 @@ impl PermissionManager {
                     "seq": entry.seq.to_string(),
                 }));
             }
-            if auth::now_ms() >= entry.expires_at_ms {
+            if self.clock.now_ms() >= entry.expires_at_ms {
                 drop(guard);
                 self.resolve_timeout(permission_id);
                 return self.reply(device, permission_id, PermissionDecisionKind::Reject);
@@ -210,7 +219,7 @@ impl PermissionManager {
         if let Some(tx) = waiter {
             let _ = tx.send(decision.clone());
         }
-        let now = auth::now_ms();
+        let now = self.clock.now_ms();
         let event_id = format!("evt_{}", auth::random_secret()?);
         let payload = json!({
             "permission_id": permission_id,
