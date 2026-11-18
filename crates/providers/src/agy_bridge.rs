@@ -112,6 +112,8 @@ pub fn conversation_data_bytes(root: &Path) -> u64 {
 /// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token passed to `agy`.
 #[derive(Clone, Default)]
 pub struct AgyMcpSessionEnv {
+    pub catalog_id: Option<String>,
+    pub catalog_tools: Vec<String>,
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
@@ -1804,6 +1806,9 @@ impl AgyBridge {
                     allow_rules.push(rule);
                 }
             }
+            if let Some(mcp) = mcp_env.as_ref().filter(|m| !m.readonly && m.catalog_id.is_some()) {
+                allow_rules.extend(mcp.catalog_tools.iter().map(|tool| format!("mcp({HARNESS_MCP_SERVER_NAME}/{tool})")));
+            }
             allow_rules.sort();
             allow_rules.dedup();
             let settings_json = build_turn_settings_json(&allow_rules);
@@ -1814,6 +1819,9 @@ impl AgyBridge {
             if let Some(ref mcp) = mcp_env {
                 env_vars.push(("HARNESS_MCP_ENDPOINT".to_owned(), mcp.endpoint.clone()));
                 env_vars.push(("HARNESS_MCP_TOKEN".to_owned(), mcp.token.clone()));
+                if let Some(id) = &mcp.catalog_id {
+                    env_vars.push(("HARNESS_MCP_CATALOG".to_owned(), id.clone()));
+                }
                 env_vars.push(("HARNESS_RATIONALE_REQUIRED".to_owned(), mcp.rationale_required.to_string()));
                 env_vars.push(("HARNESS_RATIONALE_STYLE".to_owned(), if mcp.rationale_schema_legacy {"legacy"}else{"operation"}.into()));
                 env_vars.push(("HARNESS_READONLY".to_owned(), mcp.readonly.to_string()));

@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use axum::extract::State;
 use axum::http::{HeaderMap, StatusCode};
-use axum::routing::post;
+use axum::routing::get;
 use axum::{Json, Router};
 use harness_runtime::actor::{ToolRunner, ToolExecResult};
 use harness_types::CallId;
@@ -31,6 +31,7 @@ struct SessionMcpRegistration {
     browser_enabled: bool,
     disable_subagent: bool,
     allow_session_logs: bool,
+    catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     completed: Arc<Mutex<Vec<(CallId, String, ToolExecResult)>>>,
 }
@@ -97,7 +98,7 @@ impl AgyMcpServer {
         let listener = tokio::net::TcpListener::from_std(std_listener)
             .map_err(|e| format!("tokio TcpListener::from_std failed: {e}"))?;
         let app = Router::new()
-            .route("/mcp/tool", post(handle_mcp_tool))
+            .route("/mcp/tool", get(handle_mcp_catalog).post(handle_mcp_tool))
             .with_state(inner);
         let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -139,6 +140,7 @@ impl AgyMcpServer {
                 browser_enabled: true,
                 disable_subagent: false,
                 allow_session_logs: false,
+                catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 completed: Default::default(),
             },
@@ -211,6 +213,37 @@ impl AgyMcpServer {
         Ok((endpoint, reg.token.clone(), reg.workspace_root.clone()))
     }
 
+    /// Pin the actor's ordered MCP definitions for this native request and its cache fork.
+    /// Only the digest travels in the MCP env (Windows process arguments have a size limit).
+    /// Identical catalogs deduplicate; old catalogs live until this session unregisters so
+    /// a fork racing the next turn can still reproduce its own tool prefix.
+    pub fn pin_tools(&self, session_id: &str, schema: &Value) -> Result<(Option<String>, Vec<String>), String> {
+        let mut tools = Vec::new();
+        let mut names = Vec::new();
+        for tool in schema["tools"].as_array().into_iter().flatten() {
+            let Some(name) = tool["name"].as_str().filter(|n| harness_tools::mcp::is_mcp_tool_name(n)) else {
+                continue;
+            };
+            names.push(name.to_owned());
+            tools.push(json!({
+                "name": name,
+                "description": tool["description"],
+                "inputSchema": tool["parameters"],
+            }));
+        }
+        if tools.is_empty() {
+            return Ok((None, names));
+        }
+        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
+            .to_hex().to_string();
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions
+            .get(session_id)
+            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
+        Ok((Some(id), names))
+    }
+
     #[cfg(test)]
     pub(crate) fn record_completed_for_test(&self, sid: &str, id: CallId, name: String, result: ToolExecResult) {
         self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id,name,result));
@@ -242,61 +275,50 @@ struct McpToolRequest {
     call_id: Option<String>,
 }
 
-async fn handle_mcp_tool(
-    State(inner): State<Arc<AgyMcpInner>>,
-    headers: HeaderMap,
-    Json(req): Json<McpToolRequest>,
-) -> (StatusCode, Json<Value>) {
+type McpHttpReply = (StatusCode, Json<Value>);
+
+fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<SessionMcpRegistration, McpHttpReply> {
+    let unauthorized = |output| (StatusCode::UNAUTHORIZED, Json(json!({"ok": false, "is_error": true, "output": output})));
     let token = headers
         .get("x-harness-mcp-token")
         .and_then(|v| v.to_str().ok())
         .map(str::trim)
-        .unwrap_or("");
-    if token.is_empty() {
-        return (
-            StatusCode::UNAUTHORIZED,
-            Json(json!({
-                "ok": false,
-                "is_error": true,
-                "output": "MCP_UNAUTHORIZED: missing X-Harness-Mcp-Token"
-            })),
-        );
-    }
+        .filter(|t| !t.is_empty())
+        .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: missing X-Harness-Mcp-Token"))?;
+    let sid = inner.token_index.lock().expect("token_index").get(token).cloned()
+        .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: invalid or expired session token"))?;
+    let sessions = inner.sessions.lock().expect("mcp_sessions");
+    sessions.get(&sid).filter(|r| r.token == token).cloned()
+        .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: session closed"))
+}
 
-    let reg = {
-        let sid = inner
-            .token_index
-            .lock()
-            .expect("token_index")
-            .get(token)
-            .cloned();
-        let Some(sid) = sid else {
-            return (
-                StatusCode::UNAUTHORIZED,
-                Json(json!({
-                    "ok": false,
-                    "is_error": true,
-                    "output": "MCP_UNAUTHORIZED: invalid or expired session token"
-                })),
-            );
-        };
-        let sessions = inner.sessions.lock().expect("mcp_sessions");
-        match sessions.get(&sid) {
-            Some(r) if r.token == token => r.clone(),
-            _ => {
-                return (
-                    StatusCode::UNAUTHORIZED,
-                    Json(json!({
-                        "ok": false,
-                        "is_error": true,
-                        "output": "MCP_UNAUTHORIZED: session closed"
-                    })),
-                );
-            }
-        }
+async fn handle_mcp_catalog(
+    State(inner): State<Arc<AgyMcpInner>>,
+    headers: HeaderMap,
+) -> Result<Json<Value>, McpHttpReply> {
+    let reg = authorized_session(&inner, &headers)?;
+    let id = headers.get("x-harness-mcp-catalog").and_then(|v| v.to_str().ok());
+    let catalogs = reg.catalogs.lock().expect("mcp catalogs");
+    let tools = id.and_then(|id| catalogs.get(id)).ok_or_else(|| (
+        StatusCode::NOT_FOUND,
+        Json(json!({"output": "MCP_CATALOG_NOT_FOUND"})),
+    ))?;
+    Ok(Json(json!({"tools": tools.as_ref()})))
+}
+
+async fn handle_mcp_tool(
+    State(inner): State<Arc<AgyMcpInner>>,
+    headers: HeaderMap,
+    Json(req): Json<McpToolRequest>,
+) -> McpHttpReply {
+    let reg = match authorized_session(&inner, &headers) {
+        Ok(reg) => reg,
+        Err(reply) => return reply,
     };
 
-    if !ALLOWED_MCP_TOOLS.contains(&req.tool.as_str())
+    let external_tool = !reg.readonly && harness_tools::mcp::is_mcp_tool_name(&req.tool)
+        && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool)
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && !reg.allow_session_logs)
         || (reg.readonly && !matches!(req.tool.as_str(), "read" | "grep" | "glob" | "session_logs"))

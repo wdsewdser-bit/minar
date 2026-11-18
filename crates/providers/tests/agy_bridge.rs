@@ -11,7 +11,7 @@ use harness_providers::agy_bridge::{
     agent_name_for_session, build_agent_markdown, build_turn_argv, build_turn_settings_json,
     cleanup_stale_harness_agents, encode_stdin_user_message, ensure_harness_mcp_registered_with,
     parse_agy_usage_json, read_new_thinking_from_transcript, AgyBridge, AgyBridgeConfig,
-    AgyCommandRunner, AgyStreamParser, SpawnedAgyTurn, SystemAgyCommandRunner,
+    AgyCommandRunner, AgyMcpSessionEnv, AgyStreamParser, SpawnedAgyTurn, SystemAgyCommandRunner,
 };
 use harness_providers::{BackendControl, SessionBackendFactory};
 use harness_types::{
@@ -473,6 +473,7 @@ struct ScriptedSpawn {
 
 #[derive(Clone)]
 struct RecordedCall {
+    env: Vec<(String, String)>,
     args: Vec<String>,
     stdin_payload: String,
 }
@@ -521,9 +522,10 @@ impl AgyCommandRunner for MockRunner {
         args: &[String],
         _cwd: &Path,
         stdin_payload: &str,
-        _env_vars: &[(String, String)],
+        env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError> {
         self.recorded_calls.lock().unwrap().push(RecordedCall {
+            env: env_vars.to_vec(),
             args: args.to_vec(),
             stdin_payload: stdin_payload.to_owned(),
         });
@@ -595,6 +597,42 @@ impl AgyCommandRunner for MockRunner {
                 killed.store(true, Ordering::Release);
             }),
         })
+    }
+}
+
+#[tokio::test]
+async fn agy_launch_refreshes_catalog_and_per_tool_permissions() {
+    let tmp = TempDir::new("mcp-catalog");
+    let runner = Arc::new(MockRunner::new());
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        agents_dir: Some(tmp.path.join("agents")),
+        auto_register_mcp: false,
+        ..AgyBridgeConfig::default()
+    }, runner.clone());
+    let tool = "mcp__fake__echo";
+    for (run, id) in [("first", Some("catalog-v1")), ("disabled", None)] {
+        runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+            lines: vec![r#"{"event":"result","result":{"conversation_id":"conv-catalog","status":"SUCCESS","response":"ok"}}"#.into()],
+            delay_between_lines: Duration::ZERO,
+            hold_open_after_lines: false,
+            finish_tool_after: None,
+            exit_code: Some(0),
+            stderr: String::new(),
+        });
+        let mut stream = bridge.run_turn("ses-catalog", run, "gemini-4-hydrogen-low",
+            tmp.path.to_string_lossy().as_ref(), vec![], "go", Some(AgyMcpSessionEnv {
+                catalog_id: id.map(str::to_owned),
+                catalog_tools: id.map(|_| vec![tool.to_owned()]).unwrap_or_default(),
+                ..Default::default()
+            }), CancellationToken::new()).await.unwrap();
+        while let Some(event) = next_item(&mut stream).await { event.unwrap(); }
+        let calls = runner.recorded_calls.lock().unwrap();
+        let launch = calls.last().unwrap();
+        assert_eq!(launch.env.iter().find(|(k, _)| k == "HARNESS_MCP_CATALOG").map(|(_, v)| v.as_str()), id);
+        let settings: serde_json::Value = serde_json::from_str(launch.args.last().unwrap()).unwrap();
+        let allow = settings["permissions"]["allow"].as_array().unwrap();
+        assert_eq!(allow.contains(&json!(format!("mcp(harness/{tool})"))), id.is_some());
+        assert!(!launch.args.iter().any(|a| a == "--dangerously-skip-permissions"));
     }
 }
 

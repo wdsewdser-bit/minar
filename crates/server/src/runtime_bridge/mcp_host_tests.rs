@@ -11,6 +11,120 @@ fn fake_server_script() -> PathBuf {
         .join("../tools/tests/fixtures/fake_mcp_server.mjs")
 }
 
+// Exercise production stdio framing, the authenticated loopback, the real SessionToolRunner
+// (and its permission gate), and the configured fake server running under McpHost.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn shared_stdio_mcp_lists_and_dispatches_host_tools() {
+    struct StdioMcp {
+        child: std::process::Child,
+        input: std::process::ChildStdin,
+        lines: std::io::BufReader<std::process::ChildStdout>,
+    }
+    impl StdioMcp {
+        fn start(endpoint: &str, token: &str, catalog: Option<&str>) -> Self {
+            use std::process::Stdio;
+            let script = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../bridge/mcp/harness-tools.mjs");
+            let mut cmd = harness_process::command("node");
+            cmd.arg(script).stdin(Stdio::piped()).stdout(Stdio::piped())
+                .env("HARNESS_MCP_ENDPOINT", endpoint).env("HARNESS_MCP_TOKEN", token)
+                .env_remove("HARNESS_MCP_CATALOG").env_remove("HARNESS_READONLY");
+            if let Some(id) = catalog { cmd.env("HARNESS_MCP_CATALOG", id); }
+            let mut child = cmd.spawn().unwrap();
+            let input = child.stdin.take().unwrap();
+            let lines = std::io::BufReader::new(child.stdout.take().unwrap());
+            Self { child, input, lines }
+        }
+        fn request(&mut self, method: &str, params: Value) -> Value {
+            use std::io::{BufRead, Write};
+            writeln!(self.input, "{}", json!({"jsonrpc":"2.0", "id":1, "method":method, "params":params})).unwrap();
+            let mut line = String::new();
+            self.lines.read_line(&mut line).unwrap();
+            serde_json::from_str(&line).unwrap()
+        }
+    }
+    impl Drop for StdioMcp {
+        fn drop(&mut self) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
+
+    let f = Fixture::new();
+    let sid = f.create();
+    f.service.ensure_session(&sid).unwrap();
+    let registry = &f.service.registry;
+    let loopback = registry.agy_mcp();
+    let (endpoint, token, _) = loopback.session_env(&sid).unwrap();
+    let state = f._dir.path().join("bridge-mcp-state.json");
+    let config = json!({"config":{"servers":{"fake":{
+        "enabled":true, "command":"node", "args":[fake_server_script(), "bridge"],
+        "env":{"FAKE_MCP_TAG":"bridge-e2e", "FAKE_MCP_STATE_FILE":state}, "timeout_secs":10,
+        "allowed_tools":["echo", "ping", "extra_op"]
+    }}}});
+    let pin = || loopback.pin_tools(&sid, &json!({"tools":registry.mcp_host.tools_schema_values()})).unwrap().0;
+    assert!(pin().is_none());
+    let mut no_catalog = StdioMcp::start(&endpoint, &token, None);
+    let builtin_list = no_catalog.request("tools/list", json!({}));
+    registry.mcp_set(&f.admin, config).await.unwrap();
+    let catalog = pin().unwrap();
+    assert_eq!(pin().as_deref(), Some(catalog.as_str()));
+    let mut mcp = StdioMcp::start(&endpoint, &token, Some(&catalog));
+    assert_eq!(mcp.request("initialize", json!({}))["result"]["serverInfo"]["name"], "harness-tools");
+    let listed = mcp.request("tools/list", json!({}));
+    let builtin = builtin_list["result"]["tools"].as_array().unwrap();
+    let tools = listed["result"]["tools"].as_array().unwrap();
+    assert_eq!(&tools[..builtin.len()], builtin.as_slice());
+    let defs = registry.mcp_host.tools_schema_values();
+    let external: Vec<_> = defs.iter().map(|def| json!({
+        "name":def["name"], "description":def["description"], "inputSchema":def["parameters"]
+    })).collect();
+    assert_eq!(&tools[builtin.len()..], external.as_slice());
+    assert_eq!(external.iter().map(|t| t["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        ["mcp__fake__echo", "mcp__fake__ping"]);
+
+    let canonical = harness_providers::claude_bridge::restore_mcp_tool_name("mcp__harness__mcp__fake__echo");
+    let call = tokio::task::spawn_blocking(move || mcp.request("tools/call", json!({
+        "name":canonical, "arguments":{"text":"through-harness"}
+    })));
+    let permission = tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if let Some(event) = f.events(&sid, "permission.requested").into_iter().next() { break event; }
+            tokio::time::sleep(Duration::from_millis(15)).await;
+        }
+    }).await.expect("external MCP tool must go through Harness approval");
+    assert_eq!(permission["action"], "mcp__fake__echo");
+    assert!(!call.is_finished());
+    f.service.permission_reply(&f.admin, command("bridge-mcp-approve", json!({
+        "permission_id":permission["permission_id"], "decision":"once"
+    }))).unwrap();
+    let result = call.await.unwrap();
+    assert_eq!(result["result"]["isError"], false, "{result}");
+    assert!(result["result"]["content"][0]["text"].as_str().unwrap().contains("echo:bridge-e2e:through-harness"));
+    assert_eq!(loopback.take_completed(&sid)[0].1, "mcp__fake__echo");
+
+    std::fs::write(&state, r#"{"reverseOrder":true}"#).unwrap();
+    registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
+    assert_eq!(pin().as_deref(), Some(catalog.as_str()), "unchanged schema must preserve the prefix");
+    std::fs::write(&state, r#"{"extraTool":true}"#).unwrap();
+    registry.mcp_reconnect(&f.admin, json!({"server":"fake"})).await.unwrap();
+    let updated = pin().unwrap();
+    assert_ne!(updated, catalog);
+    let next = StdioMcp::start(&endpoint, &token, Some(&updated)).request("tools/list", json!({}));
+    assert!(next["result"]["tools"].as_array().unwrap().iter().any(|t| t["name"] == "mcp__fake__extra_op"));
+    // A fork that reuses the last options still sees the exact old catalog, not the current host table.
+    let old = StdioMcp::start(&endpoint, &token, Some(&catalog)).request("tools/list", json!({}));
+    assert_eq!(old, listed);
+
+    registry.mcp_set(&f.admin, json!({"config":{"servers":{}}})).await.unwrap();
+    assert!(pin().is_none());
+    let disabled = StdioMcp::start(&endpoint, &token, None).request("tools/list", json!({}));
+    assert_eq!(disabled, builtin_list);
+    let stale_call = StdioMcp::start(&endpoint, &token, Some(&catalog))
+        .request("tools/call", json!({"name":"mcp__fake__ping"}));
+    assert_eq!(stale_call["result"]["isError"], true);
+    assert!(stale_call["result"]["content"][0]["text"].as_str().unwrap().contains("CAPABILITY_UNSUPPORTED"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn server_mcp_host_rpc_persistence_startup_permissions_and_wire_stability() {
     let f = Fixture::new();

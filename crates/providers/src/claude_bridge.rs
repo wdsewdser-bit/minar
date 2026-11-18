@@ -86,6 +86,7 @@ impl Default for ClaudeBridgeConfig {
 /// 传递给子进程的每会话 MCP 端点与令牌 / Per-session MCP endpoint and token.
 #[derive(Clone, Default)]
 pub struct ClaudeMcpSessionEnv {
+    pub catalog_id: Option<String>,
     pub endpoint: String,
     pub token: String,
     pub rationale_required: bool,
@@ -1588,10 +1589,11 @@ fn build_mcp_bundle(
     };
     let node_bin = resolve_node_bin(config.node_bin.as_deref());
     let cleaned_script = strip_windows_verbatim_prefix(&script.to_string_lossy());
-    let mcp_servers = json!({
+    let mut mcp_servers = json!({
         "harness": {
             "command": node_bin.to_string_lossy(),
             "args": [cleaned_script],
+            "alwaysLoad": true,
             "env": {
                 "HARNESS_MCP_ENDPOINT": mcp.endpoint,
                 "HARNESS_MCP_TOKEN": mcp.token,
@@ -1604,6 +1606,9 @@ fn build_mcp_bundle(
             }
         }
     });
+    if let Some(id) = &mcp.catalog_id {
+        mcp_servers["harness"]["env"]["HARNESS_MCP_CATALOG"] = json!(id);
+    }
     let cfg_path = std::env::temp_dir().join(format!(
         "harness-claude-mcp-{}-{}.json",
         std::process::id(),
