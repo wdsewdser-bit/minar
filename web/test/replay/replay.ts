@@ -27,11 +27,14 @@ export function replaySession(fixture: ReplayFixture): SessionView {
     let { data } = event;
     if (event.type === "input.enqueued" && typeof data.message_id === "string") {
       inputs.set(data.message_id, data);
-    } else if (event.type === "message.finalized" && data.role === "user") {
-      // The RPC projector copies input attachments to finalized user messages.
-      // Restore that field here without opening the DB or reading attachment blobs.
+    } else if (event.type === "message.finalized" && (data.role === "user" || data.role === "system_notification")) {
+      // Mirror the RPC projection from the corresponding input without reading blobs.
       const input = inputs.get(String(data.message_id));
-      if (input && Array.isArray(input.attachments)) data = { ...data, attachments: input.attachments };
+      if (input?.role === "system_notification") {
+        data = { ...data, role: input.role, text: input.text, notification: input.notification };
+      } else if (input && Array.isArray(input.attachments)) {
+        data = { ...data, attachments: input.attachments };
+      }
     }
     state = reduceState(state, {
       type: "event.received",

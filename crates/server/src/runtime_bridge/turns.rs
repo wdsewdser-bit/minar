@@ -4,12 +4,12 @@ use super::*;
 
 // 预取期间的已接收输入也阻止回退，Drop 在所有失败路径归还计数。
 // Accepted inputs awaiting prefetch also block rewinds; Drop releases every failure path.
-struct PendingSubmission {
+pub(super) struct PendingSubmission {
     counts: Arc<Mutex<HashMap<String, usize>>>,
     sid: String,
 }
 impl PendingSubmission {
-    fn new(counts: Arc<Mutex<HashMap<String, usize>>>, sid: String) -> Self {
+    pub(super) fn new(counts: Arc<Mutex<HashMap<String, usize>>>, sid: String) -> Self {
         *counts
             .lock()
             .expect("pending")
@@ -677,265 +677,293 @@ impl RuntimeService {
                     })
                     .await;
                 }
-                let (msg_id, already_started, partial_text) = registry
-                    .take_message_id(&run_id_str)
-                    .unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
-                // 取消/失败不能丢失已经展示的流式正文 / Preserve text already displayed before cancellation or failure.
-                if outcome.status != RunStatus::Succeeded && !partial_text.is_empty() {
-                    outcome.assistant_text = partial_text;
+                if let Err(error) = finalize_turn_outcome(
+                    &dispatcher,
+                    &store,
+                    &registry,
+                    &sid,
+                    &run_id_str,
+                    &features,
+                    &mut outcome,
+                    pending,
+                    None,
+                ) {
+                    record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
                 }
-
-                for ev in &outcome.events {
-                    if matches!(ev,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED")
-                    {
-                        continue;
-                    } // Already persisted before RunStarted.
-                    if matches!(
-                        ev,
-                        PersistentEvent::MessageFinalized { .. }
-                            | PersistentEvent::NoteRecorded { .. }
-                            | PersistentEvent::CheckpointSealed { .. }
-                            | PersistentEvent::ContextActivated { .. }
-                            | PersistentEvent::RunFinished { .. }
-                    ) {
-                        continue;
-                    }
-                    if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
-                        continue;
-                    }
-                    if let Err(e) =
-                        commit_persistent_event(&dispatcher, &sid, Some(&run_id_str), ev)
-                    {
-                        record_runtime_error(
-                            &dispatcher,
-                            &sid,
-                            Some(&run_id_str),
-                            "run.event",
-                            &e.to_string(),
-                        );
-                    }
-                }
-
-                // 成功回合由 runtime 唯一落盘；失败保留部分正文收尾。
-                // Runtime is the sole writer for successful turns; retain partial finalization on failure.
-                if outcome.status == RunStatus::Succeeded
-                    && outcome.events.iter().any(|e| {
-                        matches!(
-                            e,
-                            PersistentEvent::MessageFinalized {
-                                role: Role::Assistant,
-                                ..
-                            }
-                        )
-                    })
-                {
-                    let _ = dispatcher.clear_live_message(&sid, &msg_id);
-                    drop(pending);
-                    persist_terminal(&dispatcher, &sid, &run_id_str, &outcome.events);
-                    return;
-                }
-                // 3. 正文 <note> 提取、evidence_seq 校验、ledger_note 持久化与消息定稿
-                // 3. Extract inline <note>, validate evidence_seq, persist ledger_note, and finalize message.
-                let valid_seqs = load_session_seqs(&store, &sid);
-                let mut note_res =
-                    extract_notes_with_seqs(&outcome.assistant_text, &features, &valid_seqs);
-                let mut attribute_diagnostics = Vec::new();
-                for note in &mut note_res.notes {
-                    if !matches!(
-                        note.kind.as_str(),
-                        "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice"
-                    ) {
-                        attribute_diagnostics
-                            .push(format!("INVALID_NOTE_KIND: {} -> progress", note.kind));
-                        note.kind = "progress".to_owned();
-                    }
-                    if let Some(status) = note.status.as_deref() {
-                        if status == "completed" {
-                            attribute_diagnostics
-                                .push("NORMALIZED_NOTE_STATUS: completed -> done".to_owned());
-                            note.status = Some("done".to_owned());
-                        } else if !matches!(
-                            status,
-                            "todo"
-                                | "active"
-                                | "done"
-                                | "blocked"
-                                | "revoked"
-                                | "unverified_evidence"
-                        ) {
-                            attribute_diagnostics
-                                .push(format!("INVALID_NOTE_STATUS: {status} discarded"));
-                            note.status = None;
-                        }
-                    }
-                }
-                let finalized_text = note_res.cleaned_text.clone();
-                let body_ref = match store.put_blob(finalized_text.as_bytes(), "text/plain") {
-                    Ok(blob) => Some(blob),
-                    Err(e) => {
-                        record_runtime_error(
-                            &dispatcher,
-                            &sid,
-                            Some(&run_id_str),
-                            "message.blob",
-                            &e.to_string(),
-                        );
-                        None
-                    }
-                };
-                let fin_evt_id = format!(
-                    "evt_{}",
-                    auth::random_secret().unwrap_or_else(|_| run_id_str.clone())
-                );
-                let now_fin = auth::now_ms();
-                let complete = outcome.status == RunStatus::Succeeded && body_ref.is_some();
-
-                let mut note_ids = Vec::new();
-                let mut note_records = Vec::new();
-                for n in &note_res.notes {
-                    let nid = format!(
-                        "note_{}",
-                        auth::random_secret().unwrap_or_else(|_| format!("{now_fin}"))
-                    );
-                    note_ids.push(nid.clone());
-                    note_records.push((nid, n.clone()));
-                }
-
-                let payload = json!({
-                    "message_id": msg_id,
-                    "role": "assistant",
-                    "content_ref": body_ref,
-                    "text": finalized_text,
-                    "extracted_notes": note_ids,
-                    "note_diagnostics": note_res.diagnostics,
-                    "note_attribute_diagnostics": attribute_diagnostics,
-                    "finish": if body_ref.is_none() { "error" } else if complete { "stop" } else { "cancelled" },
-                    "complete": complete,
-                });
-                let payload_str =
-                    serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
-                let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
-                let summary: String = finalized_text.chars().take(160).collect();
-
-                let error_sid = sid.clone();
-                let error_run = run_id_str.clone();
-                let error_message = msg_id.clone();
-                let error_text = finalized_text.clone();
-                let finalized_commit = dispatcher.commit(move |s| {
-                    s.write_with(move |tx, _| {
-                        let cur: i64 = tx.query_row(
-                            "SELECT last_seq FROM stream WHERE id = ?1",
-                            [&sid],
-                            |r| r.get(0),
-                        )?;
-                        let mut next_seq = cur;
-                        for (nid, note) in &note_records {
-                            next_seq += 1;
-                            let n_evt_id = format!(
-                                "evt_{}",
-                                auth::random_secret().unwrap_or_else(|_| nid.clone())
-                            );
-                            let n_payload = serde_json::to_string(&json!({
-                                "note_id": nid,
-                                "session_id": sid,
-                                "kind": note.kind,
-                                "task_key": note.task_key,
-                                "status": note.status,
-                                "content": note.content,
-                                "evidence_seq": note.evidence_seq,
-                                "evidence_status": note.evidence_status,
-                                "is_pinned": false,
-                                "source": "inline_note",
-                            }))?;
-                            tx.execute(
-                                "INSERT INTO event (
-                                    event_id, stream_id, seq, type, event_version, at_ms,
-                                    operation_id, run_id, payload_json
-                                 ) VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, NULL, ?5, ?6)",
-                                (&n_evt_id, &sid, next_seq, now_fin, &run_id_str, &n_payload),
-                            )?;
-                            tx.execute(
-                                "INSERT INTO ledger_note (
-                                    id, session_id, kind, task_key, status, content,
-                                    evidence_seq, is_pinned, source_event_id, created_at_ms, updated_at_ms
-                                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9)",
-                                (
-                                    nid,
-                                    &sid,
-                                    &note.kind,
-                                    &note.task_key,
-                                    &note.status,
-                                    &note.content,
-                                    note.evidence_seq.map(|v| v as i64),
-                                    &n_evt_id,
-                                    now_fin,
-                                ),
-                            )?;
-                        }
-                        next_seq += 1;
-                        tx.execute(
-                            "INSERT INTO event (
-                                event_id, stream_id, seq, type, event_version, at_ms,
-                                operation_id, run_id, payload_json
-                             ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, NULL, ?5, ?6)",
-                            (&fin_evt_id, &sid, next_seq, now_fin, &run_id_str, &payload_str),
-                        )?;
-                        if let Some(bh) = &body_hash {
-                            tx.execute(
-                                "INSERT INTO message (
-                                    id, session_id, run_id, role, finalized_seq, body_hash,
-                                    skeletal_summary, is_pinned, complete, source_event_id
-                                 ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, 0, ?7, ?8)",
-                                (
-                                    &msg_id,
-                                    &sid,
-                                    &run_id_str,
-                                    next_seq,
-                                    bh,
-                                    &summary,
-                                    if complete { 1i64 } else { 0i64 },
-                                    &fin_evt_id,
-                                ),
-                            )?;
-                        }
-                        tx.execute(
-                            "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
-                            (next_seq, &sid),
-                        )?;
-                        Ok(())
-                    })
-                    .map_err(|e| { eprintln!("message finalization transaction failed: {e}"); Error::from(e) })
-                });
-                if let Err(e) = finalized_commit {
-                    record_runtime_error(
-                        &dispatcher,
-                        &error_sid,
-                        Some(&error_run),
-                        "message.finalize",
-                        &e.to_string(),
-                    );
-                    if let Err(fallback) = append_internal_event(
-                        &dispatcher,
-                        &error_sid,
-                        "message.finalized",
-                        Some(&error_run),
-                        json!({"message_id": error_message, "role": "assistant", "text": error_text,
-                            "complete": false, "finish": "error", "error": "FINALIZATION_FAILED"}),
-                        None,
-                        auth::now_ms(),
-                    ) {
-                        eprintln!("failed to persist finalization failure: {fallback}");
-                    }
-                }
-                let _ = dispatcher.clear_live_message(&error_sid, &error_message);
-                drop(pending);
-                persist_terminal(&dispatcher, &error_sid, &error_run, &outcome.events);
             });
         }
 
         Ok(acceptance)
     }
+}
 
+#[allow(clippy::too_many_arguments)]
+pub(super) fn finalize_turn_outcome(
+    dispatcher: &Dispatcher,
+    store: &Store,
+    registry: &Arc<ProviderRegistry>,
+    sid: &str,
+    run_id_str: &str,
+    features: &HarnessFeatures,
+    outcome: &mut harness_runtime::TurnOutcome,
+    pending_guard: PendingSubmission,
+    job_notification: Option<&str>,
+) -> Result<()> {
+    let (msg_id, already_started, partial_text) = registry
+        .take_message_id(run_id_str)
+        .unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
+    if outcome.status != RunStatus::Succeeded && !partial_text.is_empty() {
+        outcome.assistant_text = partial_text;
+    }
+
+    for ev in &outcome.events {
+        if matches!(ev,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED")
+        {
+            continue;
+        }
+        if matches!(
+            ev,
+            PersistentEvent::MessageFinalized { .. }
+                | PersistentEvent::NoteRecorded { .. }
+                | PersistentEvent::CheckpointSealed { .. }
+                | PersistentEvent::ContextActivated { .. }
+                | PersistentEvent::RunFinished { .. }
+        ) {
+            continue;
+        }
+        if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
+            continue;
+        }
+        if let Err(e) = commit_persistent_event(dispatcher, sid, Some(run_id_str), ev) {
+            record_runtime_error(
+                dispatcher,
+                sid,
+                Some(run_id_str),
+                "run.event",
+                &e.to_string(),
+            );
+        }
+    }
+
+    if outcome.status == RunStatus::Succeeded
+        && outcome.events.iter().any(|e| {
+            matches!(
+                e,
+                PersistentEvent::MessageFinalized {
+                    role: Role::Assistant,
+                    ..
+                }
+            )
+        })
+    {
+        let _ = dispatcher.clear_live_message(sid, &msg_id);
+        return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, job_notification);
+    }
+
+    let valid_seqs = load_session_seqs(store, sid);
+    let mut note_res = extract_notes_with_seqs(&outcome.assistant_text, features, &valid_seqs);
+    let mut attribute_diagnostics = Vec::new();
+    for note in &mut note_res.notes {
+        if !matches!(
+            note.kind.as_str(),
+            "decision" | "progress" | "constraint" | "reasoning" | "pinned_slice"
+        ) {
+            attribute_diagnostics.push(format!("INVALID_NOTE_KIND: {} -> progress", note.kind));
+            note.kind = "progress".to_owned();
+        }
+        if let Some(status) = note.status.as_deref() {
+            if status == "completed" {
+                attribute_diagnostics.push("NORMALIZED_NOTE_STATUS: completed -> done".to_owned());
+                note.status = Some("done".to_owned());
+            } else if !matches!(
+                status,
+                "todo" | "active" | "done" | "blocked" | "revoked" | "unverified_evidence"
+            ) {
+                attribute_diagnostics.push(format!("INVALID_NOTE_STATUS: {status} discarded"));
+                note.status = None;
+            }
+        }
+    }
+    let finalized_text = note_res.cleaned_text.clone();
+    let body_ref = match store.put_blob(finalized_text.as_bytes(), "text/plain") {
+        Ok(blob) => Some(blob),
+        Err(e) => {
+            record_runtime_error(
+                dispatcher,
+                sid,
+                Some(run_id_str),
+                "message.blob",
+                &e.to_string(),
+            );
+            None
+        }
+    };
+    let fin_evt_id = format!(
+        "evt_{}",
+        auth::random_secret().unwrap_or_else(|_| run_id_str.to_owned())
+    );
+    let now_fin = auth::now_ms();
+    let complete = outcome.status == RunStatus::Succeeded && body_ref.is_some();
+
+    let mut note_ids = Vec::new();
+    let mut note_records = Vec::new();
+    for n in &note_res.notes {
+        let nid = format!(
+            "note_{}",
+            auth::random_secret().unwrap_or_else(|_| format!("{now_fin}"))
+        );
+        note_ids.push(nid.clone());
+        note_records.push((nid, n.clone()));
+    }
+
+    let payload = json!({
+        "message_id": msg_id,
+        "role": "assistant",
+        "content_ref": body_ref,
+        "text": finalized_text,
+        "extracted_notes": note_ids,
+        "note_diagnostics": note_res.diagnostics,
+        "note_attribute_diagnostics": attribute_diagnostics,
+        "finish": if body_ref.is_none() { "error" } else if complete { "stop" } else { "cancelled" },
+        "complete": complete,
+    });
+    let payload_str = serde_json::to_string(&payload).unwrap_or_else(|_| "{}".to_owned());
+    let body_hash = body_ref.as_ref().map(|b| b.blake3.clone());
+    let summary: String = finalized_text.chars().take(160).collect();
+
+    let sid_owned = sid.to_owned();
+    let run_owned = run_id_str.to_owned();
+    let msg_owned = msg_id.clone();
+    let finalized_commit = dispatcher.commit(move |s| {
+        s.write_with(move |tx, _| {
+            let cur: i64 = tx.query_row(
+                "SELECT last_seq FROM stream WHERE id = ?1",
+                [&sid_owned],
+                |r| r.get(0),
+            )?;
+            let mut next_seq = cur;
+            for (nid, note) in &note_records {
+                next_seq += 1;
+                let n_evt_id = format!(
+                    "evt_{}",
+                    auth::random_secret().unwrap_or_else(|_| nid.clone())
+                );
+                let n_payload = serde_json::to_string(&json!({
+                    "note_id": nid,
+                    "session_id": sid_owned,
+                    "kind": note.kind,
+                    "task_key": note.task_key,
+                    "status": note.status,
+                    "content": note.content,
+                    "evidence_seq": note.evidence_seq,
+                    "evidence_status": note.evidence_status,
+                    "is_pinned": false,
+                    "source": "inline_note",
+                }))?;
+                tx.execute(
+                    "INSERT INTO event (
+                        event_id, stream_id, seq, type, event_version, at_ms,
+                        operation_id, run_id, payload_json
+                     ) VALUES (?1, ?2, ?3, 'note.recorded', 1, ?4, NULL, ?5, ?6)",
+                    (&n_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &n_payload),
+                )?;
+                tx.execute(
+                    "INSERT INTO ledger_note (
+                        id, session_id, kind, task_key, status, content,
+                        evidence_seq, is_pinned, source_event_id, created_at_ms, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 0, ?8, ?9, ?9)",
+                    (
+                        nid,
+                        &sid_owned,
+                        &note.kind,
+                        &note.task_key,
+                        &note.status,
+                        &note.content,
+                        note.evidence_seq.map(|v| v as i64),
+                        &n_evt_id,
+                        now_fin,
+                    ),
+                )?;
+            }
+            next_seq += 1;
+            tx.execute(
+                "INSERT INTO event (
+                    event_id, stream_id, seq, type, event_version, at_ms,
+                    operation_id, run_id, payload_json
+                 ) VALUES (?1, ?2, ?3, 'message.finalized', 1, ?4, NULL, ?5, ?6)",
+                (&fin_evt_id, &sid_owned, next_seq, now_fin, &run_owned, &payload_str),
+            )?;
+            if let Some(bh) = &body_hash {
+                tx.execute(
+                    "INSERT INTO message (
+                        id, session_id, run_id, role, finalized_seq, body_hash,
+                        skeletal_summary, is_pinned, complete, source_event_id
+                     ) VALUES (?1, ?2, ?3, 'assistant', ?4, ?5, ?6, 0, ?7, ?8)",
+                    (
+                        &msg_owned,
+                        &sid_owned,
+                        &run_owned,
+                        next_seq,
+                        bh,
+                        &summary,
+                        if complete { 1i64 } else { 0i64 },
+                        &fin_evt_id,
+                    ),
+                )?;
+            }
+            tx.execute(
+                "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
+                (next_seq, &sid_owned),
+            )?;
+            Ok(())
+        })
+        .map_err(|e| { eprintln!("message finalization transaction failed: {e}"); Error::from(e) })
+    });
+    if let Err(e) = finalized_commit {
+        record_runtime_error(
+            dispatcher,
+            sid,
+            Some(run_id_str),
+            "message.finalize",
+            &e.to_string(),
+        );
+        if let Err(fallback) = append_internal_event(
+            dispatcher,
+            sid,
+            "message.finalized",
+            Some(run_id_str),
+            json!({"message_id": msg_id, "role": "assistant", "text": finalized_text,
+                "complete": false, "finish": "error", "error": "FINALIZATION_FAILED"}),
+            None,
+            auth::now_ms(),
+        ) {
+            eprintln!("failed to persist finalization failure: {fallback}");
+        }
+    }
+    let _ = dispatcher.clear_live_message(sid, &msg_id);
+    finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, job_notification)
+}
+
+fn finish_turn(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    run: &str,
+    outcome: &harness_runtime::TurnOutcome,
+    pending: PendingSubmission,
+    job_notification: Option<&str>,
+) -> Result<()> {
+    if job_notification.is_some() {
+        // Keep recovery from racing the receipt transaction after the actor goes idle.
+        let result = persistence::persist_terminal(dispatcher, sid, run, &outcome.events, job_notification);
+        drop(pending);
+        result
+    } else {
+        drop(pending);
+        persistence::persist_terminal(dispatcher, sid, run, &outcome.events, None)
+    }
+}
+
+impl RuntimeService {
     pub async fn turn_interrupt(&self, device: &Device, params: Value) -> Result<Value> {
         let cmd = parse_idempotent_command(device, "turn.interrupt", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {

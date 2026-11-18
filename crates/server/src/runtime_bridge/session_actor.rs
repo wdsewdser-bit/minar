@@ -171,6 +171,8 @@ impl RuntimeService {
             }
         }
         let initial_run_seq = self.next_run_seq_for_session(session_id)?;
+        let job_wake = Arc::new(tokio::sync::Notify::new());
+        let (idle_wake_tx, idle_wake_rx) = tokio::sync::mpsc::channel(1);
         let mut cfg =
             SessionActorConfig::new(SessionId::new(session_id), features.clone(), router_config)
                 .with_initial_run_seq(initial_run_seq)
@@ -178,6 +180,8 @@ impl RuntimeService {
                 .with_store(Arc::new(self.store.clone()))
                 .with_workspace(WorkspaceId::new(&workspace_id), workspace_root.clone())
                 .with_context_config(ContextAssemblyConfig::default())
+                .with_job_wake(Arc::clone(&job_wake))
+                .with_idle_wake_tx(idle_wake_tx)
                 .with_reconstructed_context(
                     reconstruct_session_context_from_events(
                         &self.store,
@@ -200,6 +204,7 @@ impl RuntimeService {
             Arc::clone(&self.permissions),
         );
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
+        tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
         tool_runner_impl.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
         let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
         tool_runner_impl.attach_observations(prefetch_observations.clone());
@@ -229,6 +234,9 @@ impl RuntimeService {
         });
         let handle =
             SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
+        let job_notifications = job_notifications::NotificationWorker::spawn(
+            self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx,
+        );
         sessions.insert(
             session_id.to_owned(),
             ActiveSessionState {
@@ -240,8 +248,16 @@ impl RuntimeService {
                 tool_runner: tool_runner_dyn,
                 session_tool_runner,
                 observations: prefetch_observations,
+                _job_notifications: job_notifications,
             },
         );
+        if self
+            .store
+            .list_undelivered_job_notifications(Some(session_id))
+            .is_ok_and(|list| !list.is_empty())
+        {
+            job_wake.notify_one();
+        }
         Ok(handle)
     }
 }

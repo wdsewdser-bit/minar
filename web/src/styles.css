@@ -356,6 +356,8 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 
 .msg { position: relative; margin-bottom: var(--s2); min-width: 0; }
 .msg-user { display: flex; flex-direction: column; align-items: flex-end; }
+.job-notification { padding: 10px 14px; background: var(--panel); border: 1px solid var(--line); border-radius: var(--r2); overflow-wrap: anywhere; }
+.job-notification .msg-meta { margin-bottom: 4px; }
 .bubble {
   max-width: min(85%, 640px); background: var(--panel); border: 1px solid var(--line);
   border-radius: var(--r2); padding: 10px 14px; font-size: var(--fs-body); line-height: var(--lh-body); min-width: 0;

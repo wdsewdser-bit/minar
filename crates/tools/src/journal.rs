@@ -26,7 +26,7 @@ use crate::ToolsError;
 
 /// 工具审计复用发起输入的真实设备，不制造已配对设备 / Attribute tool audit to the real input device, not a synthetic paired device.
 pub(crate) fn input_device(store:&Store,session:&str)->Option<DeviceId>{
-    store.read_with(|c|{let mut q=c.prepare("SELECT json_extract(payload_json,'$.device_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' ORDER BY seq DESC LIMIT 1")?;let mut rows=q.query([session])?;Ok(if let Some(r)=rows.next()?{r.get::<_,Option<String>>(0)?}else{None})}).ok().flatten().map(DeviceId::new)
+    store.read_with(|c|{let mut q=c.prepare("SELECT json_extract(payload_json,'$.device_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_type(payload_json,'$.device_id')='text' ORDER BY seq DESC LIMIT 1")?;let mut rows=q.query([session])?;Ok(if let Some(r)=rows.next()?{r.get::<_,Option<String>>(0)?}else{None})}).ok().flatten().map(DeviceId::new)
 }
 
 static JOURNAL_SEQ: AtomicU64 = AtomicU64::new(1);

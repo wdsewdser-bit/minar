@@ -881,3 +881,30 @@ pub enum EphemeralNotification {
         message: String,
     },
 }
+
+/// 后台作业完成通知载荷（兼容缺省旧字段）/ Background job completion notification payload (tolerant of legacy missing fields).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct JobNotificationPayload {
+    #[serde(default)]
+    pub version: u32,
+    #[serde(default)]
+    pub job_id: String,
+    #[serde(default)]
+    pub job_kind: String,
+    #[serde(default)]
+    pub status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub command: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub summary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub daemon_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_refs: Option<Vec<BlobRef>>,
+}

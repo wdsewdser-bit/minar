@@ -2,6 +2,7 @@
 
 pub mod attachments;
 pub mod blobs;
+pub mod job_notifications;
 pub mod migrate;
 pub mod metering;
 pub mod message_cleanup;
@@ -13,6 +14,9 @@ use harness_types::RpcErrorCode;
 use thiserror::Error;
 
 pub use blobs::{BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
+pub use job_notifications::{
+    enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, JobNotificationRecord,
+};
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
 pub use session_cleanup::{delete_session_in_tx, remove_blob_files, DeleteSessionResult};
 pub use queries::{

@@ -7,6 +7,7 @@ import type {
   DurableEvent,
   FeaturePreset,
   HarnessFeatures,
+  JobNotification,
   LiveBlock,
   ModelPoolItem,
   QuotaBucketStatus,
@@ -18,6 +19,11 @@ import type {
   TierBindingInfo,
   TimelineMessage,
 } from "./types.ts";
+
+function jobNotification(data: Record<string, unknown>): JobNotification | undefined {
+  return data.role === "system_notification" && typeof data.notification === "object" && data.notification !== null
+    ? data.notification as JobNotification : undefined;
+}
 
 function markRunResult(messages:TimelineMessage[], runId:string|undefined, status:string, reason?:string):TimelineMessage[] {
   const hasReply=messages.some(m=>m.run_id===runId&&m.role==="assistant"&&m.text.trim().length>0);
@@ -418,7 +424,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       // 标题只来自服务端会话字段；用户消息事件不再本地推导标题。
       // Titles come only from the server session field; input events never derive titles locally.
       const id=String(d.message_id ?? d.input_id ?? "");
-      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:"user",text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
+      next={...next,messages:upsertMessage(next.messages,{message_id:id,session_id:next.session_id,role:d.role==="system_notification"?"system_notification":"user",notification:jobNotification(d),text:String(d.text ?? ""),finalized:true,seq:evt.seq,at_ms:evt.at_ms,contentDeferred:d.content_deferred===true,attachments:Array.isArray(d.attachments)?d.attachments:undefined,attachmentDelivery:typeof d.attachment_delivery==="string"?d.attachment_delivery:undefined})};
       break;
     }
     case "run.started": {
@@ -485,7 +491,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           status: String(next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.status ?? (d.finish==="cancelled"?"cancelled":"")),
           failureReason: next.events.find(e=>e.type==="run.finished" && e.run_id===evt.run_id)?.data?.reason as string | undefined,
           session_id: next.session_id,
-          role: live?.role ?? role,
+          role: role === "system_notification" ? role : live?.role ?? role,
+          notification: jobNotification(d),
           text,
           reasoning: typeof d.reasoning === "string" ? d.reasoning : undefined,
           thinkingStatus:d.thinking_status as import("./types.ts").ThinkingStatus | undefined,
@@ -594,6 +601,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           const data = event.data;
           const id = String(data.message_id ?? "");
           index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, run_id: event.run_id ?? index.get(id)?.run_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
+            notification:jobNotification(data) ?? index.get(id)?.notification,
             attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
             attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
             thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
