@@ -447,6 +447,8 @@ impl RuntimeBackend for ProviderRegistry {
                 let sid_cb = session_id.clone();
                 let mcp_env =
                     ClaudeMcpSessionEnv {
+                        catalog_id: agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                            .map_err(|message| ProviderError::Protocol { message })?.0,
                         disable_browser: !agy_mcp.browser_enabled(&session_id),
                         endpoint,
                         token,
@@ -723,8 +725,12 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
+                let (catalog_id, catalog_tools) = agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                    .map_err(|message| ProviderError::Protocol { message })?;
                 let mcp_env =
                     AgyMcpSessionEnv {
+                        catalog_id,
+                        catalog_tools,
                         disable_browser: !agy_mcp.browser_enabled(&session_id),
                         endpoint,
                         token,

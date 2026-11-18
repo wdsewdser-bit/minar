@@ -907,6 +907,7 @@ output,
                 allow_session_logs: readonly,
                 disable_browser: readonly || !self.browser.enabled(),
                 on_turn_tool_cancel: None,
+                ..Default::default()
             });
             let mut stream = bridge
                 .run_turn_with_options(
@@ -963,6 +964,7 @@ output,
                 disable_browser: readonly || !self.browser.enabled(),
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
+                ..Default::default()
             };
 
             let mut stream = agy
