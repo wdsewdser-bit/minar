@@ -210,7 +210,12 @@
         "effect_class": "exec",
         "error": "json error: unknown variant `powershell`, expected one of `auto`, `cmd`, `power_shell`, `sh`",
         "name": "bash",
-        "state": "failed"
+        "state": "failed",
+        "display": {
+          "summary": "json error: unknown variant `powershell`, expected one of `auto`, `cmd`, `power_shell`, `s…",
+          "body": "json error: unknown variant `powershell`, expected one of `auto`, `cmd`, `power_shell`, `sh`",
+          "kind": "text"
+        }
       }
     },
     {
@@ -246,7 +251,12 @@
         "effect_class": "exec",
         "error": "MISSING_RATIONALE: enable_rationale is true: rationale requires at least 15 non-whitespace characters (got 0)",
         "name": "bash",
-        "state": "failed"
+        "state": "failed",
+        "display": {
+          "summary": "MISSING_RATIONALE: enable_rationale is true: rationale requires at least 15 non-whitespace…",
+          "body": "MISSING_RATIONALE: enable_rationale is true: rationale requires at least 15 non-whitespace characters (got 0)",
+          "kind": "text"
+        }
       }
     },
     {
@@ -453,7 +463,15 @@
         "pending_input_ids": [],
         "reason": "succeeded",
         "run_id": "ses_d7e117e3ba3512737f410bd4b56589d0dcfb79f2bb9f9c484f6d911ef3ba931f-run-1",
-        "status": "succeeded"
+        "status": "succeeded",
+        "usage": {
+          "input_tokens": 2720,
+          "uncached_input_tokens": 320,
+          "output_tokens": 145,
+          "cache_read_tokens": 2400,
+          "cache_write_tokens": 0,
+          "cache_hit_rate": 0.8824
+        }
       }
     },
     {

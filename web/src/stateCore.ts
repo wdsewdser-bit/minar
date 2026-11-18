@@ -593,7 +593,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           if (event.type !== "message.finalized" && event.type !== "input.enqueued") continue;
           const data = event.data;
           const id = String(data.message_id ?? "");
-          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
+          index.set(id, { ...index.get(id), message_id: id, session_id: next.session_id, run_id: event.run_id ?? index.get(id)?.run_id, role: String(data.role ?? (event.type==="input.enqueued"?"user":"assistant")),
             attachments:Array.isArray(data.attachments)?data.attachments:index.get(id)?.attachments,
             attachmentDelivery:typeof data.attachment_delivery==="string"?data.attachment_delivery:index.get(id)?.attachmentDelivery,
             thinkingStatus:data.thinking_status as TimelineMessage["thinkingStatus"],parts:Array.isArray(data.parts)?data.parts:undefined,orderSource:data.order_source as TimelineMessage["orderSource"],
