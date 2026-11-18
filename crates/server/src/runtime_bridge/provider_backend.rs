@@ -727,9 +727,9 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
-                // AGY can expand the model ID for a different thinking level, but that
-                // does not establish that a resumed conversation honors the new ID.
-                let catalog = agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                // 每回合按思考档位展开模型 ID 传给 --model；实测续接 --conversation 时采用新档位，故可下发 effort。
+                // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
+                let catalog = agy_mcp.pin_tools_for_backend(&session_id, &request.tools_schema, true)
                     .map_err(|message| ProviderError::Protocol { message })?;
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = AgyMcpSessionEnv {
