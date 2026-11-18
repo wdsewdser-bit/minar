@@ -55,3 +55,136 @@ async fn native_write_sets_checkpoint_applied_writes() {
  assert_eq!(count,1);
  for e in f.events(&sid,"preflight.checked") {assert_eq!(e["tier1_syntax_passed"],false);assert_eq!(e["tier2_compile_status"],"skipped");}
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_claude_mcp_namespace_on_the_actual_model_wire() {
+    use axum::{extract::State, http::header::CONTENT_TYPE, response::IntoResponse, routing::post, Json, Router};
+    use harness_providers::ClaudeBridgeConfig;
+    use tokio::{net::TcpListener, sync::mpsc};
+
+    const NAME: &str = "mcp__anode__seat_status";
+    const MARKER: &str = "seat-status-from-loopback-fixture";
+    const DONE: &str = "offline wire verified";
+
+    fn messages_response(request: &Value, tool_call: bool) -> String {
+        let mut response = String::new();
+        let mut frame = |kind, fields: Value| {
+            let mut data = fields;
+            data["type"] = json!(kind);
+            response.push_str(&format!("event: {kind}\ndata: {data}\n\n"));
+        };
+        frame("message_start", json!({"message":{
+            "id":if tool_call { "msg_mcp_call" } else { "msg_mcp_done" },
+            "type":"message", "role":"assistant", "model":request["model"], "content":[],
+            "stop_reason":null, "usage":{"input_tokens":100,"output_tokens":0}
+        }}));
+        let content = if tool_call {
+            json!({"type":"tool_use","name":NAME,"id":"toolu_wire_fixture","input":{}})
+        } else {
+            json!({"type":"text","text":""})
+        };
+        frame("content_block_start", json!({"index":0,"content_block":content}));
+        if !tool_call {
+            frame("content_block_delta", json!({"index":0,"delta":{"type":"text_delta","text":DONE}}));
+        }
+        frame("content_block_stop", json!({"index":0}));
+        frame("message_delta", json!({
+            "delta":{"stop_reason":if tool_call {"tool_use"} else {"end_turn"},"stop_sequence":null},
+            "usage":{"output_tokens":3}
+        }));
+        frame("message_stop", json!({}));
+        response
+    }
+
+    // Real SDK/Claude Code, real Node bridge and MCP stdio; only the remote model and
+    // remote seat are synthetic. The API key and config dir are isolated from the user.
+    let f = Fixture::new();
+    let (wire_tx, mut wire_rx) = mpsc::unbounded_channel::<(String, Vec<String>, bool)>();
+    let api = Router::new().route("/v1/messages", post(
+        |State(tx): State<mpsc::UnboundedSender<(String, Vec<String>, bool)>>, Json(req): Json<Value>| async move {
+            let names: Vec<_> = req["tools"].as_array().into_iter().flatten()
+                .filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect();
+            let blocks = req["messages"].as_array().into_iter().flatten()
+                .flat_map(|message| message["content"].as_array().into_iter().flatten());
+            let has_result = blocks.clone().any(|block| block["type"] == "tool_result");
+            let has_marker = blocks.clone().any(|block| block["type"] == "tool_result"
+                && block["is_error"] != true && block["content"].to_string().contains(MARKER));
+            let call = !has_result && names.iter().any(|tool| tool == NAME);
+            let _ = tx.send((req["model"].as_str().unwrap_or_default().to_owned(), names, has_marker));
+            ([(CONTENT_TYPE, "text/event-stream")], messages_response(&req, call)).into_response()
+        }
+    )).with_state(wire_tx);
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let api_task = tokio::spawn(async move { axum::serve(listener, api).await.unwrap(); });
+
+    let seat = f._dir.path().join("seat.mjs");
+    std::fs::write(&seat, format!(r#"
+import readline from 'node:readline';
+for await (const line of readline.createInterface({{input:process.stdin}})) {{
+    const {{id, method, params}} = JSON.parse(line);
+    if (id == null) continue;
+    let result;
+    if (method === 'initialize') result = {{protocolVersion:params.protocolVersion, capabilities:{{tools:{{}}}}, serverInfo:{{name:'fixture-seat',version:'1'}}}};
+    if (method === 'tools/list') result = {{tools:[{{name:'seat_status',description:'Read the fixture seat status',inputSchema:{{type:'object',properties:{{}}}},annotations:{{readOnlyHint:true}}}}]}};
+    if (method === 'tools/call' && params.name === 'seat_status') result = {{content:[{{type:'text',text:'{MARKER}'}}]}};
+    console.log(JSON.stringify({{jsonrpc:'2.0', id, result}}));
+}}
+"#)).unwrap();
+    f.service.registry.mcp_set(&f.admin, json!({"config":{"servers":{"anode":{
+        "enabled":true,"command":"node","args":[seat],"timeout_secs":10
+    }}}})).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let state = f.service.registry.mcp_get();
+            let status = &state["runtime"]["servers"][0]["state"];
+            if status == "connected" { break; }
+            assert_ne!(status, "error", "fake seat failed to connect: {state}");
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("fake seat must connect before creating a new session");
+
+    let registry = &f.service.registry;
+    let model = "claude-haiku-5-5";
+    registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec![model.into()], has_key: true, provider: None,
+    });
+    let config_dir = f._dir.path().join("claude-config");
+    std::fs::create_dir(&config_dir).unwrap();
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        claude_config_dir: Some(config_dir),
+        auto_strip_tail_on_idle: false,
+        turn_timeout: Duration::from_secs(30),
+        extra_env: [
+            ("ANTHROPIC_BASE_URL", endpoint.as_str()), ("ANTHROPIC_API_KEY", "offline-test-key"),
+            ("ANTHROPIC_AUTH_TOKEN", ""), ("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"),
+            ("DISABLE_TELEMETRY", "1"), ("DISABLE_ERROR_REPORTING", "1"),
+        ].into_iter().map(|(k, v)| (k.into(), v.into())).collect(),
+        ..Default::default()
+    }));
+    let check = bridge.startup_self_check().await;
+    assert_eq!(check.preferred_transport, "sdk", "install bridge/claude SDK dependencies: {check:?}");
+    registry.set_claude_bridge(bridge);
+    let sid = f.service.session_create(&f.admin, command("create-wire", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve", "features_override":{"enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    f.service.turn_send(&f.admin, command("wire-turn", json!({
+        "session_id":sid, "skip_prefetch":true, "model_override":format!("test/{model}"),
+        "content":[{"type":"text","text":"Read the fixture seat status."}]
+    }))).await.unwrap();
+
+    let (sent_model, names, _) = tokio::time::timeout(Duration::from_secs(30), wire_rx.recv())
+        .await.expect("Claude must send a model request on the isolated endpoint").unwrap();
+    assert_eq!(sent_model, model);
+    let seat_tools: Vec<_> = names.iter().filter(|t| t.ends_with("seat_status")).map(String::as_str).collect();
+    assert_eq!(seat_tools, [NAME], "Claude must advertise exactly one canonical seat tool on the actual model wire");
+    let (_, _, successful_tool_result) = tokio::time::timeout(Duration::from_secs(20), wire_rx.recv())
+        .await.expect("the SDK must send the MCP tool result back to the model").unwrap();
+    assert!(successful_tool_result, "scoped MCP tool must be allowed and execute through the Harness loopback");
+    assert_eq!(f.finalized(&sid).await["text"], DONE);
+    assert!(f.events(&sid, "tool.state").iter().any(|e| e["name"] == NAME && e["state"] == "completed"));
+    eprintln!("Claude model request: {sent_model}, seat tools: {seat_tools:?}; canonical call reached the fake seat");
+    f.shutdown().await;
+    api_task.abort();
+}
