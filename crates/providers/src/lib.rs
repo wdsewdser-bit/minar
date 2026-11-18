@@ -81,6 +81,14 @@ pub type BackendStream = Pin<Box<dyn Stream<Item = Result<BackendEvent, Provider
 pub trait RequestProvider: Send + Sync + 'static {
     fn capabilities(&self) -> RequestCapabilities;
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError>;
+    /// Use the runtime model inventory when available; non-catalog adapters may use their default.
+    fn prepare_with_capability_table(
+        &self,
+        request: PreparedRequest,
+        _table: &CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
+        self.prepare(request)
+    }
     fn start(
         &self,
         request: WireRequest,

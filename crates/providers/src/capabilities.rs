@@ -190,6 +190,12 @@ impl ModelCapabilityEntry {
     pub fn supports_vision(&self) -> bool {
         self.capabilities.supports_vision
     }
+
+    fn routable_levels(&self, levels: impl IntoIterator<Item = ThinkingLevel>) -> Vec<ThinkingLevel> {
+        dedupe_sorted_levels(levels.into_iter().filter(|level| {
+            self.effort_variants.is_empty() || self.effort_variants.contains_key(level)
+        }))
+    }
 }
 
 /// 将思考档位后缀从模型 ID 中拆分 / Split `-off/-low/-medium/-high/-xhigh` variant suffix.
@@ -527,8 +533,8 @@ impl CapabilityTable {
         let openai_models = [
             (
                 "gpt-6-astra",
-                "openai/astra",
-                "GPT-6 Astra",
+                Some("astra"),
+                true,
                 256_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -538,8 +544,8 @@ impl CapabilityTable {
             ),
             (
                 "gpt-6-sol",
-                "openai/sol",
-                "GPT-6 Sol",
+                Some("sol"),
+                true,
                 256_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -549,8 +555,8 @@ impl CapabilityTable {
             ),
             (
                 "gpt-6.1-sol",
-                "openai/gpt-6.1-sol",
-                "GPT-6.1 Sol",
+                None,
+                true,
                 256_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -560,8 +566,8 @@ impl CapabilityTable {
             ),
             (
                 "gpt-5.6-sol",
-                "openai/gpt-5.6-sol",
-                "GPT-5.6 Sol",
+                None,
+                true,
                 256_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -571,8 +577,8 @@ impl CapabilityTable {
             ),
             (
                 "gpt-5",
-                "openai/gpt-5",
-                "GPT-5",
+                None,
+                false,
                 200_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -582,8 +588,8 @@ impl CapabilityTable {
             ),
             (
                 "gpt-5-mini",
-                "openai/gpt-5-mini",
-                "GPT-5 Mini",
+                None,
+                false,
                 200_000_u64,
                 16_384_u64,
                 OpenAiReasoningMode::Efforts {
@@ -593,8 +599,8 @@ impl CapabilityTable {
             ),
             (
                 "o3",
-                "openai/o3",
-                "o3",
+                None,
+                false,
                 200_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::Efforts {
@@ -604,63 +610,16 @@ impl CapabilityTable {
             ),
             (
                 "gpt-4.1",
-                "openai/gpt-4.1",
-                "GPT-4.1",
+                None,
+                false,
                 1_000_000_u64,
                 32_768_u64,
                 OpenAiReasoningMode::None,
             ),
         ];
 
-        for (model_id, alias, display_name, context_window, max_output_tokens, reasoning_mode) in
-            openai_models
-        {
-            let mut caps = RequestCapabilities::native_api(ttl.openai_cache_ttl_secs);
-            caps.supports_explicit_cache_breakpoints = false;
-            caps.reports_cache_write = false;
-            caps.lossless_thinking_switch = false;
-            let mode = ProviderThinkingMode::OpenAi(reasoning_mode);
-            let supported = levels_from_thinking_mode(mode);
-            let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);
-            entries.push(ModelCapabilityEntry {
-                provider_id: ProviderId::new("openai"),
-                model_id: model_id.to_owned(),
-                alias: alias.to_owned(),
-                display_name: display_name.to_owned(),
-                context_window,
-                max_output_tokens,
-                supported_thinking_levels: supported.clone(),
-                default_thinking,
-                default_quota_bucket_id: QuotaBucketId::new("openai:api"),
-                capabilities: caps.clone(),
-                thinking_mode: mode,
-                prices: None,
-                source: ModelCapabilitySource::Builtin,
-                effort_variants: BTreeMap::new(),
-                variant_context_windows: BTreeMap::new(),
-                model_aliases: Vec::new(),
-            });
-
-            if matches!(model_id, "gpt-6-sol" | "gpt-6-astra" | "gpt-6.1-sol" | "gpt-5.6-sol") {
-                entries.push(ModelCapabilityEntry {
-                    provider_id: ProviderId::new("moyuu"),
-                    model_id: model_id.to_owned(),
-                    alias: format!("moyuu/{model_id}"),
-                    display_name: display_name.to_owned(),
-                    context_window,
-                    max_output_tokens,
-                    supported_thinking_levels: supported,
-                    default_thinking,
-                    default_quota_bucket_id: QuotaBucketId::new("moyuu:default"),
-                    capabilities: caps,
-                    thinking_mode: mode,
-                    prices: None,
-                    source: ModelCapabilitySource::Builtin,
-                    effort_variants: BTreeMap::new(),
-                    variant_context_windows: BTreeMap::new(),
-                    model_aliases: Vec::new(),
-                });
-            }
+        for (id, short_alias, on_moyuu, window, max_output, mode) in openai_models {
+            entries.extend(openai_capability_rows(id, short_alias, on_moyuu, window, max_output, mode, ttl.openai_cache_ttl_secs));
         }
 
         // 4. DeepSeek / Workbuddy / Command 模型
@@ -892,19 +851,14 @@ impl CapabilityTable {
 
     /// 按 `provider_id` 与 `model_id`（含折叠基础名或别名）查询能力项。
     pub fn get(&self, provider_id: &str, model_id: &str) -> Option<&ModelCapabilityEntry> {
-        let folded = fold_model_id(model_id);
         self.entries
             .iter()
             .find(|e| e.provider_id.as_str() == provider_id && e.model_id == model_id)
             .or_else(|| {
-                self.entries
-                    .iter()
-                    .find(|e| e.provider_id.as_str() == provider_id && e.model_id == folded)
-            })
-            .or_else(|| {
                 self.entries.iter().find(|e| {
                     e.provider_id.as_str() == provider_id
-                        && e.model_aliases.iter().any(|a| a == model_id)
+                        && (e.effort_variants.values().any(|wire| wire == model_id)
+                            || e.model_aliases.iter().any(|a| a == model_id))
                 })
             })
     }
@@ -938,16 +892,13 @@ impl CapabilityTable {
 
     /// 仅按 `model_id`（含折叠基础名或别名）查询能力项。
     pub fn get_by_model_id(&self, model_id: &str) -> Option<&ModelCapabilityEntry> {
-        let folded = fold_model_id(model_id);
         self.entries
             .iter()
             .find(|e| e.model_id == model_id)
-            .or_else(|| self.entries.iter().find(|e| e.model_id == folded))
-            .or_else(|| {
-                self.entries
-                    .iter()
-                    .find(|e| e.model_aliases.iter().any(|a| a == model_id))
-            })
+            .or_else(|| self.entries.iter().find(|e| {
+                e.effort_variants.values().any(|wire| wire == model_id)
+                    || e.model_aliases.iter().any(|alias| alias == model_id)
+            }))
     }
 
     /// 按别名（如 `"claude/opus"`）查询能力项 / Lookup capability entry by canonical alias.
@@ -989,6 +940,9 @@ impl CapabilityTable {
         for entry in &self.entries {
             if let Some(prices) = &entry.prices {
                 map.insert(format!("{}/{}", entry.provider_id, entry.model_id), prices.clone());
+                for wire in entry.effort_variants.values() {
+                    map.insert(format!("{}/{wire}", entry.provider_id), prices.clone());
+                }
             }
         }
         map
@@ -1133,6 +1087,9 @@ impl CapabilityTable {
                 cloned.model_id = base_id.clone();
                 cloned.alias = format!("{provider_id}/{base_id}");
                 cloned.source = ModelCapabilitySource::Builtin;
+                // Metadata can be inherited across providers; advertised wire IDs cannot.
+                cloned.effort_variants.clear();
+                cloned.variant_context_windows.clear();
                 cloned
             } else {
                 default_entry_for_kind(provider_id, provider_kind, &base_id, channel_ttl_override)
@@ -1149,6 +1106,12 @@ impl CapabilityTable {
                 entry.supported_thinking_levels = levels;
                 entry.default_thinking =
                     default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
+            }
+
+            for wire in entry.effort_variants.values() {
+                if let Some(window) = dynamic_caps.get(wire).and_then(|cap| cap.context_window).filter(|&n| n > 0) {
+                    entry.variant_context_windows.insert(wire.clone(), window);
+                }
             }
 
             // 查找针对 base_id 或任一原始变体 ID 的动态元数据
@@ -1176,7 +1139,8 @@ impl CapabilityTable {
                     touched = true;
                 }
                 if let Some(levels) = patch.supported_thinking_levels.filter(|l| !l.is_empty()) {
-                    entry.supported_thinking_levels = dedupe_sorted_levels(levels);
+                    let levels = entry.routable_levels(levels);
+                    if !levels.is_empty() { entry.supported_thinking_levels = levels; }
                     entry.default_thinking = default_thinking_for(
                         &entry.supported_thinking_levels,
                         entry.default_thinking,
@@ -1227,7 +1191,8 @@ impl CapabilityTable {
         model_id: &str,
         patch: &ModelCapabilityOverride,
     ) {
-        let base_id = fold_model_id(model_id);
+        let base_id = self.get(provider_id, model_id).map_or_else(|| model_id.to_owned(), |e| e.model_id.clone());
+        let base_id = base_id.as_str();
         let mut entry = if let Some(existing) = self
             .entries
             .iter()
@@ -1240,6 +1205,8 @@ impl CapabilityTable {
             cloned.provider_id = ProviderId::new(provider_id);
             cloned.model_id = base_id.to_owned();
             cloned.alias = format!("{provider_id}/{base_id}");
+            cloned.effort_variants.clear();
+            cloned.variant_context_windows.clear();
             cloned
         } else {
             default_entry_for_kind(provider_id, provider_kind, base_id, None)
@@ -1250,16 +1217,20 @@ impl CapabilityTable {
         }
         if let Some(cw) = patch.context_window.filter(|&w| w > 0) {
             entry.context_window = cw;
+            for wire in entry.effort_variants.values() {
+                entry.variant_context_windows.insert(wire.clone(), cw);
+            }
         }
         if let Some(mot) = patch.max_output_tokens.filter(|&m| m > 0) {
             entry.max_output_tokens = mot;
         }
         if let Some(levels) = patch.supported_thinking_levels.as_ref().filter(|l| !l.is_empty()) {
-            entry.supported_thinking_levels = dedupe_sorted_levels(levels.iter().copied());
+            let levels = entry.routable_levels(levels.iter().copied());
+            if !levels.is_empty() { entry.supported_thinking_levels = levels; }
             entry.default_thinking =
                 default_thinking_for(&entry.supported_thinking_levels, entry.default_thinking);
         }
-        if let Some(dt) = patch.default_thinking {
+        if let Some(dt) = patch.default_thinking.filter(|dt| entry.supported_thinking_levels.contains(dt)) {
             entry.default_thinking = dt;
         }
         if let Some(vis) = patch.supports_vision {
@@ -1283,43 +1254,40 @@ impl CapabilityTable {
         model_id: &str,
         thinking: ThinkingLevel,
     ) -> String {
-        let base = fold_model_id(model_id);
-        if let Some(entry) = self.resolve(provider_id, provider_kind, model_id) {
-            if provider_kind == "agy" {
-                if let Some(wire) = entry.effort_variants.get(&thinking) {
-                    return wire.clone();
+        if let Some(entry) = self.get(provider_id, model_id) {
+            if !entry.effort_variants.is_empty() {
+                // For non-AGY providers, old selections that already name a wire model
+                // retain that exact ID. AGY has historically used the requested effort.
+                if provider_kind != "agy" && entry.effort_variants.values().any(|id| id == model_id) {
+                    return model_id.to_owned();
                 }
-                return format!(
-                    "{}-{}",
-                    fold_model_id(&entry.model_id),
-                    thinking_level_suffix(thinking)
-                );
+                return entry.effort_variants.get(&thinking)
+                    .or_else(|| entry.effort_variants.get(&entry.default_thinking))
+                    .or_else(|| entry.effort_variants.values().next())
+                    .expect("non-empty variants")
+                    .clone();
             }
-            if model_id == entry.model_id {
-                if let Some(wire) = entry.effort_variants.get(&thinking) {
-                    return wire.clone();
-                }
-            } else if entry
-                .effort_variants
-                .values()
-                .any(|wire| wire == model_id)
-            {
-                if let Some(wire) = entry.effort_variants.get(&thinking) {
-                    if model_id == entry.model_id {
-                        return wire.clone();
-                    }
-                }
-                return model_id.to_owned();
-            }
-            if provider_kind == "claude" || provider_kind == "claude-bridge" {
+            if matches!(provider_kind, "claude" | "claude-bridge") {
                 return entry.model_id.clone();
             }
-            return model_id.to_owned();
-        }
-        if provider_kind == "agy" {
-            return format!("{base}-{}", thinking_level_suffix(thinking));
+        } else if matches!(provider_kind, "claude" | "claude-bridge") {
+            return self.normalize_claude_model(model_id);
         }
         model_id.to_owned()
+    }
+
+    /// Retain the old AGY per-wire capacity setting without changing sibling variants.
+    pub fn apply_wire_context_window(&mut self, provider: &str, wire: &str, window: u64) {
+        if window == 0 { return; }
+        if let Some(mut entry) = self.get(provider, wire).cloned() {
+            if entry.model_id == wire {
+                entry.context_window = window;
+            } else {
+                entry.variant_context_windows.insert(wire.to_owned(), window);
+            }
+            entry.source = ModelCapabilitySource::Override;
+            self.register(entry);
+        }
     }
 
     /// 查询上下文窗口（支持 Override > variant_context_windows > entry.context_window）。
@@ -1330,11 +1298,11 @@ impl CapabilityTable {
         model_id: &str,
     ) -> Option<u64> {
         let entry = self.resolve(provider_id, provider_kind, model_id)?;
-        if entry.source == ModelCapabilitySource::Override {
-            return Some(entry.context_window);
-        }
         if let Some(&vw) = entry.variant_context_windows.get(model_id) {
             return Some(vw);
+        }
+        if provider_kind == "agy" && entry.effort_variants.values().any(|wire| wire == model_id) {
+            return Some(256_000);
         }
         (entry.context_window > 0).then_some(entry.context_window)
     }
@@ -1342,9 +1310,6 @@ impl CapabilityTable {
     /// AGY 线上传输模型名上下文窗口查询（兼容原有 `model_context_window` 语义）。
     pub fn agy_wire_context_window(&self, wire_model: &str) -> u64 {
         if let Some(entry) = self.get("agy", wire_model) {
-            if entry.source == ModelCapabilitySource::Override {
-                return entry.context_window;
-            }
             if let Some(&vw) = entry.variant_context_windows.get(wire_model) {
                 return vw;
             }
@@ -1354,6 +1319,66 @@ impl CapabilityTable {
             return 256_000;
         }
         256_000
+    }
+}
+
+fn openai_capability_rows(
+    model_id: &str,
+    short_alias: Option<&str>,
+    on_moyuu: bool,
+    context_window: u64,
+    max_output_tokens: u64,
+    reasoning_mode: OpenAiReasoningMode,
+    ttl: u64,
+) -> Vec<ModelCapabilityEntry> {
+    let mode = ProviderThinkingMode::OpenAi(reasoning_mode);
+    let supported = levels_from_thinking_mode(mode);
+    let default_thinking = default_thinking_for(&supported, ThinkingLevel::Medium);
+    let mut caps = RequestCapabilities::native_api(ttl);
+    caps.supports_explicit_cache_breakpoints = false;
+    caps.reports_cache_write = false;
+    caps.lossless_thinking_switch = false;
+    let display_name = if let Some(suffix) = model_id.strip_prefix("gpt-") {
+        let mut parts = suffix.split('-');
+        let mut label = format!("GPT-{}", parts.next().unwrap_or_default());
+        for part in parts {
+            let mut chars = part.chars();
+            if let Some(first) = chars.next() {
+                label.push(' ');
+                label.extend(first.to_uppercase());
+                label.push_str(chars.as_str());
+            }
+        }
+        label
+    } else {
+        model_id.to_owned()
+    };
+    let entry = ModelCapabilityEntry {
+        provider_id: ProviderId::new("openai"),
+        model_id: model_id.to_owned(),
+        alias: format!("openai/{}", short_alias.unwrap_or(model_id)),
+        display_name,
+        context_window,
+        max_output_tokens,
+        supported_thinking_levels: supported,
+        default_thinking,
+        default_quota_bucket_id: QuotaBucketId::new("openai:api"),
+        capabilities: caps,
+        thinking_mode: mode,
+        prices: None,
+        source: ModelCapabilitySource::Builtin,
+        effort_variants: BTreeMap::new(),
+        variant_context_windows: BTreeMap::new(),
+        model_aliases: Vec::new(),
+    };
+    if on_moyuu {
+        let mut mirror = entry.clone();
+        mirror.provider_id = ProviderId::new("moyuu");
+        mirror.alias = format!("moyuu/{model_id}");
+        mirror.default_quota_bucket_id = QuotaBucketId::new("moyuu:default");
+        vec![entry, mirror]
+    } else {
+        vec![entry]
     }
 }
 
@@ -1543,6 +1568,34 @@ mod tests {
     }
 
     #[test]
+    fn expansion_never_synthesizes_an_unadvertised_variant() {
+        use ThinkingLevel::*;
+        let mut table = CapabilityTable::default();
+        table.register_or_fold_provider_models(
+            "other", "responses", &["demo-low".into(), "demo-high".into(), "standalone-high".into()],
+            &BTreeMap::new(), None,
+        );
+        assert_eq!(table.expand_model("other", "responses", "demo", High), "demo-high");
+        assert_eq!(table.expand_model("other", "responses", "demo", Off), "demo-low");
+        assert_eq!(table.expand_model("other", "responses", "demo-high", Low), "demo-high");
+        assert_eq!(table.expand_model("other", "responses", "standalone-high", Low), "standalone-high");
+        assert!(table.get("other", "demo-medium").is_none());
+        assert_eq!(table.expand_model("agy", "agy", "gemini-4-argon", XHigh), "gemini-4-argon-medium");
+        assert_eq!(table.expand_model("agy", "agy", "unlisted", High), "unlisted");
+        table.apply_wire_context_window("agy", "gemini-4-argon-high", 400_000);
+        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-argon-high"), Some(400_000));
+        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-argon-low"), Some(256_000));
+        table.apply_override("agy", "agy", "gemini-4-argon", &ModelCapabilityOverride {
+            supported_thinking_levels: Some(vec![Low, XHigh]),
+            default_thinking: Some(XHigh),
+            ..Default::default()
+        });
+        let row = table.get("agy", "gemini-4-argon").unwrap();
+        assert_eq!(row.supported_thinking_levels, vec![Low]);
+        assert_eq!(row.default_thinking, Low);
+    }
+
+    #[test]
     fn override_precedence_beats_dynamic_which_beats_builtin() {
         let mut table = CapabilityTable::default();
         assert_eq!(
@@ -1595,6 +1648,28 @@ mod tests {
         assert!(after_ovr.supports_vision());
         assert_eq!(after_ovr.default_cache_ttl_secs(), 3600);
         assert_eq!(after_ovr.prices.as_ref().unwrap().input, 2.0);
+    }
+
+    #[test]
+    fn changing_one_builtin_id_updates_openai_moyuu_and_wire_lists() {
+        let mut table = CapabilityTable { entries: openai_capability_rows(
+            "gpt-6.2-sol", None, true, 384_000, 32_768,
+            OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true }, 900,
+        ) };
+        for provider in ["openai", "moyuu"] {
+            assert_eq!(table.provider_wire_models(provider), ["gpt-6.2-sol"]);
+            let id = table.provider_wire_models(provider).pop().unwrap();
+            let cap = table.get(provider, &id).unwrap();
+            assert_eq!(cap.alias, format!("{provider}/gpt-6.2-sol"));
+            assert_eq!(cap.display_name, "GPT-6.2 Sol");
+            assert_eq!(cap.context_window, 384_000);
+            assert_eq!(cap.default_cache_ttl_secs(), 900);
+            assert!(cap.supported_thinking_levels.contains(&ThinkingLevel::XHigh));
+            assert!(cap.supports_vision());
+        }
+        let ids = table.provider_wire_models("moyuu");
+        table.register_or_fold_provider_models("moyuu", "responses", &ids, &BTreeMap::new(), None);
+        assert_eq!(table.expand_model("moyuu", "responses", &ids[0], ThinkingLevel::High), ids[0]);
     }
 
     #[test]
