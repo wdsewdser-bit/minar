@@ -1,0 +1,174 @@
+//! Injectable clock abstraction for deterministic testing across crates.
+
+use std::sync::atomic::{AtomicI64, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+static MONO_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+fn system_monotonic_ms() -> u64 {
+    let epoch = MONO_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis() as u64
+}
+
+/// 可注入时钟抽象 / Injectable clock trait for wall-clock timestamps, monotonic deadlines, and tests.
+pub trait Clock: Send + Sync + 'static {
+    /// 当前毫秒级墙钟时间戳（Unix epoch ms）。
+    fn now_ms(&self) -> i64;
+
+    /// 单调递增毫秒计数（用于超时与耗时统计，不受系统时钟回拨影响）。
+    fn monotonic_ms(&self) -> u64 {
+        self.now_ms().max(0) as u64
+    }
+
+    /// 是否为手动推进的测试时钟；生产环境 SystemClock 返回 false 以走零开销原生路径。
+    fn is_manual(&self) -> bool {
+        false
+    }
+
+    /// 注册时钟推进唤醒回调（仅 ManualClock 返回 Some(id)）。
+    fn register_waker(&self, _waker: Arc<dyn Fn() + Send + Sync>) -> Option<u64> {
+        None
+    }
+
+    /// 注销时钟推进唤醒回调。
+    fn unregister_waker(&self, _id: u64) {}
+}
+
+/// 系统实时时钟 / Wall-clock and monotonic implementation backed by std::time.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct SystemClock;
+
+impl Clock for SystemClock {
+    fn now_ms(&self) -> i64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        system_monotonic_ms()
+    }
+}
+
+struct ManualInner {
+    next_id: u64,
+    wakers: Vec<(u64, Arc<dyn Fn() + Send + Sync>)>,
+}
+
+/// 可控模拟时钟（测试用，支持唤醒异步/同步等待者）/ Controllable manual clock for deterministic tests.
+pub struct ManualClock {
+    now_ms: AtomicI64,
+    mono_ms: AtomicU64,
+    wakers: Mutex<ManualInner>,
+}
+
+impl std::fmt::Debug for ManualClock {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ManualClock")
+            .field("now_ms", &self.now_ms.load(Ordering::SeqCst))
+            .field("mono_ms", &self.mono_ms.load(Ordering::SeqCst))
+            .finish()
+    }
+}
+
+impl ManualClock {
+    pub fn new(now_ms: i64) -> Self {
+        Self {
+            now_ms: AtomicI64::new(now_ms),
+            mono_ms: AtomicU64::new(0),
+            wakers: Mutex::new(ManualInner {
+                next_id: 1,
+                wakers: Vec::new(),
+            }),
+        }
+    }
+
+    fn notify_all(&self) {
+        let callbacks: Vec<Arc<dyn Fn() + Send + Sync>> = {
+            let guard = self.wakers.lock().expect("manual clock wakers");
+            guard.wakers.iter().map(|(_, w)| Arc::clone(w)).collect()
+        };
+        for cb in callbacks {
+            cb();
+        }
+    }
+
+    pub fn set_ms(&self, now_ms: i64) {
+        let prev = self.now_ms.swap(now_ms, Ordering::SeqCst);
+        let delta = now_ms.saturating_sub(prev);
+        if delta > 0 {
+            self.mono_ms.fetch_add(delta as u64, Ordering::SeqCst);
+        }
+        self.notify_all();
+    }
+
+    pub fn advance_ms(&self, delta_ms: i64) {
+        self.now_ms.fetch_add(delta_ms, Ordering::SeqCst);
+        if delta_ms > 0 {
+            self.mono_ms.fetch_add(delta_ms as u64, Ordering::SeqCst);
+        }
+        self.notify_all();
+    }
+
+    pub fn advance_days(&self, days: i64) {
+        self.advance_ms(days * 24 * 60 * 60 * 1000);
+    }
+}
+
+impl Clock for ManualClock {
+    fn now_ms(&self) -> i64 {
+        self.now_ms.load(Ordering::SeqCst)
+    }
+
+    fn monotonic_ms(&self) -> u64 {
+        self.mono_ms.load(Ordering::SeqCst)
+    }
+
+    fn is_manual(&self) -> bool {
+        true
+    }
+
+    fn register_waker(&self, waker: Arc<dyn Fn() + Send + Sync>) -> Option<u64> {
+        let mut guard = self.wakers.lock().expect("manual clock wakers");
+        let id = guard.next_id;
+        guard.next_id += 1;
+        guard.wakers.push((id, waker));
+        Some(id)
+    }
+
+    fn unregister_waker(&self, id: u64) {
+        let mut guard = self.wakers.lock().expect("manual clock wakers");
+        guard.wakers.retain(|(wid, _)| *wid != id);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::AtomicUsize;
+
+    #[test]
+    fn manual_clock_advances_and_notifies_wakers() {
+        let clock = ManualClock::new(1_000);
+        assert!(clock.is_manual());
+        assert_eq!(clock.now_ms(), 1_000);
+        assert_eq!(clock.monotonic_ms(), 0);
+        let hits = Arc::new(AtomicUsize::new(0));
+        let h2 = Arc::clone(&hits);
+        let id = clock
+            .register_waker(Arc::new(move || {
+                h2.fetch_add(1, Ordering::SeqCst);
+            }))
+            .unwrap();
+        clock.advance_ms(250);
+        assert_eq!(clock.now_ms(), 1_250);
+        assert_eq!(clock.monotonic_ms(), 250);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        clock.unregister_waker(id);
+        clock.advance_ms(50);
+        assert_eq!(hits.load(Ordering::SeqCst), 1);
+        assert_eq!(clock.monotonic_ms(), 300);
+    }
+}
