@@ -17,7 +17,13 @@ impl ProviderRegistry {
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             store: Mutex::new(None),
             prefetch_controls: Default::default(),
+            clock: Arc::new(harness_types::SystemClock),
         }
+    }
+
+    pub fn with_clock(mut self, clock: Arc<dyn harness_types::Clock>) -> Self {
+        self.clock = clock;
+        self
     }
 
     pub fn set_agy_bridge(&self, bridge: Arc<AgyBridge>) {

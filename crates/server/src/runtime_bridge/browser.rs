@@ -49,7 +49,7 @@ async fn approve(
                     .map_err(|e| ToolsError::PermissionDenied(e.to_string()))?;
                 let decision = tokio::select! {
                     _=cancel.cancelled()=>{permissions.resolve_cancelled(&id);return Err(ToolsError::Cancelled("browser permission cancelled".into()));}
-                    _=tokio::time::sleep_until(deadline)=>{permissions.resolve_timeout(&id);PermissionDecisionKind::Reject}
+                    _=permissions.wait_until_deadline(deadline)=>{permissions.resolve_timeout(&id);PermissionDecisionKind::Reject}
                     res=rx=>res.unwrap_or(PermissionDecisionKind::Reject)
                 };
                 if decision == PermissionDecisionKind::Reject {

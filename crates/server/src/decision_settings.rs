@@ -140,7 +140,7 @@ impl ProviderRegistry {
         if summary.samples < min_samples || summary.net >= 0 {
             return None;
         }
-        let at_ms = crate::auth::now_ms();
+        let at_ms = self.clock.now_ms();
         let reason = format!(
             "近 {} 轮预取净收益为负（覆盖 {} / 重复 {} / 未命中 {}，净收益 {}），已自动关闭决策 API 分流",
             summary.samples, summary.covered, summary.redundant, summary.miss, summary.net

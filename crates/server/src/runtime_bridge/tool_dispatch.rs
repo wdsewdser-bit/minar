@@ -869,7 +869,7 @@ impl SessionToolRunner {
                             harness_notes: Vec::new(),
                         };
                     }
-                    _ = tokio::time::sleep_until(deadline) => {
+                    _ = permissions.wait_until_deadline(deadline) => {
                         permissions.resolve_timeout(&perm_id);
                         PermissionDecisionKind::Reject
                     }
