@@ -15,6 +15,7 @@ impl ProviderRegistry {
             agy_bridge: Mutex::new(None),
             claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
+            mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
             store: Mutex::new(None),
             prefetch_controls: Default::default(),
         }
@@ -82,7 +83,9 @@ impl ProviderRegistry {
             .settings
             .lock()
             .expect("cache settings") = keeper;
+        let mcp_cfg = crate::mcp_settings::load_mcp_config_from_store(&store);
         *self.store.lock().expect("registry_store") = Some(store);
+        self.mcp_host.apply_config_sync(mcp_cfg);
     }
 
     pub(crate) fn store(&self) -> Option<Store> {

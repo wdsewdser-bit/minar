@@ -19,6 +19,7 @@ pub mod prefetch_outcome;
 pub mod provider_catalog;
 mod decision_settings;
 mod cache_keepalive;
+mod mcp_settings;
 use auth::{Allowlist, Auth};
 use axum::{
     extract::{DefaultBodyLimit, Extension, Request, State},

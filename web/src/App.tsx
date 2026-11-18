@@ -1183,6 +1183,9 @@ export function App() {
                 unsupportedMethods={state().connection.unsupportedMethods}
                 loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
                 saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
+                loadMcp={async () => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.get", {})}
+                saveMcp={async (config) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.set", { config })}
+                reconnectMcp={async (server) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.reconnect", server ? { server } : {})}
                 pool={state().availableModels}
                 listModels={async () => (await client.listModels(undefined, true)).items}
                 setModelEnabled={async (providerId, modelId, enabled) => { await client.setModelEnabled(providerId, modelId, enabled); await refreshProviders(); }}
