@@ -304,34 +304,31 @@ pub fn resolve_claude_transcript_path(
     Some(config_dir.join("projects").join(slug).join(format!("{sid}.jsonl")))
 }
 
-/// 规范化模型名称 / Normalize model ID or alias for Claude bridge.
+/// 规范化模型名称 / Normalize model ID or alias via unified CapabilityTable.
 pub fn normalize_claude_model(model_id: &str) -> String {
-    let trimmed = model_id.trim().strip_prefix("claude/").unwrap_or(model_id.trim());
-    match trimmed {
-        "haiku" => "claude-haiku-5-5",
-        "opus" => "claude-opus-5-5",
-        "sonnet" => "claude-sonnet-5-5",
-        "fable" => "claude-fable-5-2",
-        other => other,
-    }.to_owned()
+    crate::capabilities::CapabilityTable::default().normalize_claude_model(model_id)
 }
 
-/// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`。
+/// 将 `ThinkingLevel` 映射为 Claude `effort` 与 `max_thinking_tokens`（查统一能力表）。
 pub fn thinking_level_to_bridge_params(
     model_id: &str,
     thinking: ThinkingLevel,
 ) -> (Option<&'static str>, Option<u64>) {
-    let is_haiku = model_id.to_ascii_lowercase().contains("haiku");
+    let table = crate::capabilities::CapabilityTable::default();
+    let supports_xhigh = table
+        .resolve("claude-bridge", "claude-bridge", model_id)
+        .map(|e| e.supported_thinking_levels.contains(&ThinkingLevel::XHigh))
+        .unwrap_or_else(|| !model_id.to_ascii_lowercase().contains("haiku"));
     match thinking {
         ThinkingLevel::Off => (None, Some(0)),
         ThinkingLevel::Low => (Some("low"), Some(1024)),
         ThinkingLevel::Medium => (Some("medium"), Some(4096)),
         ThinkingLevel::High => (Some("high"), Some(8192)),
         ThinkingLevel::XHigh => {
-            if is_haiku {
-                (Some("high"), Some(8192))
-            } else {
+            if supports_xhigh {
                 (Some("max"), Some(16384))
+            } else {
+                (Some("high"), Some(8192))
             }
         }
     }

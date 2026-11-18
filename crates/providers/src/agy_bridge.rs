@@ -85,12 +85,9 @@ impl Default for AgyBridgeConfig {
     }
 }
 
-/// 已知模型容量表；未知模型保守为 256k / Known model capacities; unknown models conservatively use 256k.
+/// 已知模型容量查询（统一查能力表）；未知模型保守为 256k / Lookup AGY capacity from unified CapabilityTable.
 pub fn model_context_window(model: &str) -> u64 {
-    match model {
-        "gemini-4-carbon-high" | "gemini-4-argon-medium" | "gemini-4-hydrogen-high" => 512_000,
-        _ => 256_000,
-    }
+    crate::capabilities::CapabilityTable::default().agy_wire_context_window(model)
 }
 
 /// 20 MiB 交接线为 25 MiB 硬上限保留 20% / 20 MiB handoff leaves 20% before the 25 MiB hard cap.

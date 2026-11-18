@@ -391,10 +391,7 @@ fn apply_anthropic_thinking_config(
     config: &AnthropicConfig,
     table: &CapabilityTable,
 ) -> Result<(), ProviderError> {
-    let mode = match table
-        .get(req.provider_id.as_str(), &req.model_id)
-        .or_else(|| table.get("anthropic", &req.model_id))
-        .or_else(|| table.get_by_model_id(&req.model_id))
+    let mode = match table.resolve(req.provider_id.as_str(), "anthropic", &req.model_id)
     {
         Some(entry) => match entry.thinking_mode {
             ProviderThinkingMode::Anthropic(m) => m,

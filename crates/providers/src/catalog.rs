@@ -70,8 +70,7 @@ fn cli(program: &str, args: &[&str]) -> Result<String,String> {
     String::from_utf8(out.stdout).map_err(|_|"CLI 输出不是 UTF-8 / Invalid CLI output".into())
 }
 
-pub const CLAUDE_FALLBACK: &[&str]=&["claude-fable-5-1","claude-opus-5-5","claude-haiku-5-5"];
-pub const CLAUDE_KNOWN_AVAILABLE: &[&str]=&["claude-fable-5-2"];
+pub use crate::capabilities::{CLAUDE_FALLBACK, CLAUDE_KNOWN_AVAILABLE};
 pub fn merge_claude_models(mut discovered:Vec<String>)->(Vec<String>,Vec<String>) {
     let mut supplemental=Vec::new();
     let mut seen=std::collections::BTreeSet::new();discovered.retain(|id|seen.insert(id.clone()));
@@ -161,6 +160,8 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
                 result["available"]=json!(true);result["conversation_status"]=json!("unverified");result["reason"]=json!("可连通，对话权限未验证（首次真实对话后更新）/ Reachable; conversation permission unverified until an actual turn");
                 let v:Value=serde_json::from_str(&body).unwrap_or(Value::Null);
                 let models:Vec<_>=v["data"].as_array().into_iter().flatten().filter_map(|m|m["id"].as_str()).map(str::to_owned).collect();
+                let dyn_caps = extract_api_model_capabilities(&v["data"]);
+                if !dyn_caps.is_empty() { result["model_capabilities"] = json!(dyn_caps); }
                 if models.is_empty(){result["models_error"]=json!("模型列表为空或格式不支持 / Empty or unsupported model list");}else{result["models"]=json!(models);result["models_source"]=json!("api");}
             } else {
                 let summary:String=body.replace(&key,"[REDACTED]").chars().take(400).collect();
@@ -173,10 +174,61 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
     result
 }
 
-/// AGY 仅从系列与思考推导实际 ID / Derive AGY wire IDs only from family and thinking.
+/// 从动态 /v1/models 响应提取可选能力元数据 / Extract optional dynamic capabilities from /v1/models.
+pub fn extract_api_model_capabilities(data: &Value) -> std::collections::BTreeMap<String, crate::capabilities::DynamicModelCapabilities> {
+    use harness_types::ThinkingLevel;
+    let mut out = std::collections::BTreeMap::new();
+    for item in data.as_array().into_iter().flatten() {
+        let Some(id) = item["id"].as_str().filter(|s| !s.is_empty()) else { continue; };
+        let mut caps = crate::capabilities::DynamicModelCapabilities::default();
+        let mut any = false;
+        if let Some(name) = item["display_name"].as_str().or_else(|| item["name"].as_str()).filter(|s| !s.trim().is_empty()) {
+            caps.display_name = Some(name.to_owned()); any = true;
+        }
+        if let Some(cw) = item["context_window"].as_u64().or_else(|| item["context_length"].as_u64()).or_else(|| item["max_context_length"].as_u64()).filter(|&n| n > 0) {
+            caps.context_window = Some(cw); any = true;
+        }
+        if let Some(mot) = item["max_output_tokens"].as_u64().or_else(|| item["max_completion_tokens"].as_u64()).filter(|&n| n > 0) {
+            caps.max_output_tokens = Some(mot); any = true;
+        }
+        if let Some(vis) = item["supports_vision"].as_bool().or_else(|| item["vision"].as_bool()) {
+            caps.supports_vision = Some(vis); any = true;
+        } else if let Some(mods) = item["input_modalities"].as_array() {
+            caps.supports_vision = Some(mods.iter().any(|m| m.as_str() == Some("image"))); any = true;
+        }
+        if let Some(ttl) = item["default_cache_ttl_secs"].as_u64().or_else(|| item["cache_ttl_secs"].as_u64()) {
+            caps.default_cache_ttl_secs = Some(ttl); any = true;
+        }
+        if let Some(levels) = item["supported_thinking_levels"].as_array().or_else(|| item["reasoning_efforts"].as_array()).or_else(|| item["effort_levels"].as_array()) {
+            let parsed: Vec<ThinkingLevel> = levels.iter().filter_map(|v| {
+                let s = v.as_str()?;
+                serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else if s == "max" { "xhigh" } else { s })).ok()
+            }).collect();
+            if !parsed.is_empty() { caps.supported_thinking_levels = Some(parsed); any = true; }
+        }
+        if let Some(dt) = item["default_thinking"].as_str().and_then(|s| serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else { s })).ok()) {
+            caps.default_thinking = Some(dt); any = true;
+        }
+        let price_obj = item.get("prices").or_else(|| item.get("pricing"));
+        if let Some(po) = price_obj.and_then(Value::as_object) {
+            let inp = po.get("input").or_else(|| po.get("prompt")).and_then(Value::as_f64);
+            let outp = po.get("output").or_else(|| po.get("completion")).and_then(Value::as_f64);
+            if let (Some(i), Some(o)) = (inp, outp) {
+                let mut tp = crate::prefetch_cost::TokenPrices::from_io(i, o);
+                if let Some(cr) = po.get("cache_read").and_then(Value::as_f64) { tp.cache_read = cr; }
+                if let Some(cw5) = po.get("cache_write_5m").and_then(Value::as_f64) { tp.cache_write_5m = cw5; }
+                if let Some(cw1) = po.get("cache_write_1h").and_then(Value::as_f64) { tp.cache_write_1h = cw1; }
+                if tp.valid() { caps.prices = Some(tp); any = true; }
+            }
+        }
+        if any { out.insert(id.to_owned(), caps); }
+    }
+    out
+}
+
+/// AGY 从统一能力表推导实际传输模型 ID / Expand AGY wire model ID via unified CapabilityTable.
 pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
-    let base=model.rsplit_once('-').filter(|(_,s)|matches!(*s,"off"|"low"|"medium"|"high"|"xhigh")).map(|(b,_)|b).unwrap_or(model);
-    let effort=serde_json::to_value(thinking).unwrap_or_default();format!("{base}-{}",effort.as_str().unwrap_or("high"))
+    crate::capabilities::CapabilityTable::default().expand_model("agy", "agy", model, thinking)
 }
 
 #[cfg(test)] mod tests {

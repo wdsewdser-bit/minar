@@ -243,10 +243,7 @@ pub fn build_responses_payload_with_options(
     }
 
     // B2 + B3: 按模型能力校验推理档位；Off 显式发 "none"；启用推理时请求 encrypted_content 与 summary。
-    let reasoning_mode = match table
-        .get(req.provider_id.as_str(), &req.model_id)
-        .or_else(|| table.get("openai", &req.model_id))
-        .or_else(|| table.get_by_model_id(&req.model_id))
+    let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
     {
         Some(entry) => match entry.thinking_mode {
             ProviderThinkingMode::OpenAi(m) => m,

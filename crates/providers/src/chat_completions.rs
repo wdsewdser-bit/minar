@@ -328,10 +328,7 @@ fn apply_chat_thinking_config(
 ) -> Result<(), ProviderError> {
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
-            let mode = match table
-                .get(req.provider_id.as_str(), &req.model_id)
-                .or_else(|| table.get("openai", &req.model_id))
-                .or_else(|| table.get_by_model_id(&req.model_id))
+            let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id)
             {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::OpenAi(m) => m,
@@ -351,10 +348,7 @@ fn apply_chat_thinking_config(
             }
         }
         ChatCompletionsDialect::DeepSeek => {
-            let ds_mode = match table
-                .get(req.provider_id.as_str(), &req.model_id)
-                .or_else(|| table.get("deepseek", &req.model_id))
-                .or_else(|| table.get_by_model_id(&req.model_id))
+            let ds_mode = match table.resolve(req.provider_id.as_str(), "deepseek", &req.model_id)
             {
                 Some(entry) => match entry.thinking_mode {
                     ProviderThinkingMode::DeepSeek(m) => m,
