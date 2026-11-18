@@ -905,15 +905,16 @@ impl RuntimeService {
                 let sessions = self.sessions.lock().expect("sessions");
                 sessions
                     .get(&session_id)
-                    .map(|st| (st.workspace_root.clone(), Arc::clone(&st.tool_runner)))
+                    .map(|st| (st.workspace_root.clone(), Arc::clone(&st.tool_runner), st.handle.clone()))
             };
             match live {
-                Some((workspace_root, tool_runner)) => {
+                Some((workspace_root, tool_runner, handle)) => {
                     self.registry.agy_mcp().register_session(
                         &session_id,
                         workspace_root,
                         tool_runner,
                     );
+                    self.registry.agy_mcp().attach_actor(&session_id, &handle);
                     self.registry.agy_mcp().set_browser_enabled(
                         &session_id,
                         self.load_features("session", &session_id)?.enable_browser,

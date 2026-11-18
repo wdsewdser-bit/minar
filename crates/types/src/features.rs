@@ -316,7 +316,7 @@ impl ContextLimits {
     }
 }
 
-fn effort_tool_schema() -> Value {
+pub fn effort_tool_schema() -> Value {
     json!({
         "name": "effort",
         "description": "Adjust the model tier, explicit model alias, or processing intensity for the next request, current turn, or pinned baseline.",

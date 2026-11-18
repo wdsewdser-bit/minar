@@ -302,11 +302,7 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
                 .collect()
         })
         .unwrap_or_default();
-    sections.push(format!(
-        "工具面模式: {} [{}]",
-        mode_name,
-        tool_names.join(", ")
-    ));
+    sections.push(tool_surface_mode_line(mode_name, &tool_names));
 
     // 按 HarnessFeatures 开关注入或裁剪 <note> 与 rationale 规范 / Conditional specs per feature flags.
     if input.features.enable_inline_notes {
@@ -321,6 +317,34 @@ fn build_layer1(input: &SandwichInput, tools_schema: &Value) -> String {
     }
 
     sections.join("\n\n")
+}
+
+fn tool_surface_mode_line(mode: &str, names: &[&str]) -> String {
+    format!("工具面模式: {mode} [{}]", names.join(", "))
+}
+
+/// Overwrite only the wire prompt summary, after the bridge has pinned its actual tools.
+pub fn apply_bridge_tool_surface(system_layers: &mut [String], tools: &[Value]) {
+    let Some(layer) = system_layers.first_mut() else { return };
+    let Some((start, line)) = layer.rmatch_indices("工具面模式: ")
+        .find(|(i, _)| *i == 0 || layer.as_bytes()[i - 1] == b'\n') else { return };
+    let end = layer[start + line.len()..].find('\n')
+        .map_or(layer.len(), |end| start + line.len() + end);
+    let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
+    layer.replace_range(start..end, &tool_surface_mode_line("classic_tools", &names));
+}
+
+#[cfg(test)]
+mod bridge_surface_tests {
+    use super::*;
+
+    #[test]
+    fn bridge_tool_surface_reports_only_pinned_tools() {
+        let mut layers = vec!["[Layer 1]\n\n工具面模式: compact_2 [run_code, effort]\n\n[RATIONALE_SPEC]".to_owned()];
+        let tools = serde_json::json!([{"name":"read"}, {"name":"run_code"}, {"name":"mcp__fixture__inspect"}]);
+        apply_bridge_tool_surface(&mut layers, tools.as_array().unwrap());
+        assert_eq!(layers[0], "[Layer 1]\n\n工具面模式: classic_tools [read, run_code, mcp__fixture__inspect]\n\n[RATIONALE_SPEC]");
+    }
 }
 
 fn build_layer2(input: &SandwichInput) -> String {

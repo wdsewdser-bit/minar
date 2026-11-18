@@ -363,6 +363,13 @@ impl RuntimeBackend for ProviderRegistry {
             })
             .unwrap_or_else(|| request.model_id.clone());
 
+        let claude_supports_effort = provider.as_ref().is_some_and(|entry| {
+            matches!(entry.kind.as_str(), "claude" | "claude-bridge")
+                && self.thinking_capability(&entry.id, &expanded_model).map_or_else(|| {
+                    harness_providers::auto_effort::map_effort(&entry.kind, &expanded_model, ThinkingLevel::High)
+                        .is_some_and(|level| level != ThinkingLevel::Off)
+                }, |capability| capability["supports_effort"] == true)
+        });
         let context_window = provider.as_ref().and_then(|entry| {
             cap_table.context_window_for(&entry.id, &entry.kind, &expanded_model)
         });
@@ -458,8 +465,9 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
-                let catalog = agy_mcp.pin_tools(&session_id, &request.tools_schema)
+                let catalog = agy_mcp.pin_tools_for_backend(&session_id, &request.tools_schema, claude_supports_effort)
                     .map_err(|message| ProviderError::Protocol { message })?;
+                harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -719,8 +727,11 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
+                // AGY can expand the model ID for a different thinking level, but that
+                // does not establish that a resumed conversation honors the new ID.
                 let catalog = agy_mcp.pin_tools(&session_id, &request.tools_schema)
                     .map_err(|message| ProviderError::Protocol { message })?;
+                harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = AgyMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     tool_definitions: catalog.tools,

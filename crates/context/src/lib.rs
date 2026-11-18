@@ -28,7 +28,7 @@ pub use rewind_squash::{
     SquashOutcome, SquashedFileDiff, DEFAULT_TX_START_THRESHOLD_TOKENS,
 };
 pub use sandwich::{
-    assemble_sandwich, AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
+    apply_bridge_tool_surface, assemble_sandwich, AssembledContext, BridgeOverheadReport, LayerBudgetUsage, SandwichInput,
 };
 pub use skeletal_tower::{
     build_skeletal_tower, compress_messages_to_chapter_card, compute_handoff_input_usage,

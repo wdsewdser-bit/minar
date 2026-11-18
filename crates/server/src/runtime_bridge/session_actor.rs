@@ -234,6 +234,7 @@ impl RuntimeService {
         });
         let handle =
             SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
+        self.registry.agy_mcp().attach_actor(session_id, &handle);
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx,
         );
