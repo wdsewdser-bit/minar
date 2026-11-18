@@ -3,6 +3,8 @@ import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
 import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
+import { McpSettings } from "./McpSettings.tsx";
+import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
 import type { CacheKeepaliveConfig } from "./cacheKeepaliveCore.ts";
 import { ProvidersSection } from "./Providers.tsx";
 import { ModelPoolDropdown } from "./ModelPool.tsx";
@@ -33,12 +35,13 @@ import {
 import type { FeaturePreset, HarnessFeatures, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
-export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "devices" | "appearance";
+export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
 export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
   ["features", "功能与预设"],
   ["tiers", "模型档位"],
   ["decision", "决策 API"],
   ["providers", "供应商与账户"],
+  ["mcp", "MCP 服务器"],
   ["devices", "手机与设备"],
   ["appearance", "外观与语言"],
 ];
@@ -59,6 +62,9 @@ const FLAG_DESC: Record<string, string> = {
 export interface SettingsProps {
   loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
   saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
+  loadMcp?: () => Promise<McpStateResponse>;
+  saveMcp?: (config: McpConfig) => Promise<McpStateResponse>;
+  reconnectMcp?: (server?: string) => Promise<McpStateResponse>;
   section: SettingsSection;
   onSection: (s: SettingsSection) => void;
   chatgptAction?: ChatGptAction;
@@ -385,6 +391,10 @@ export function Settings(props: SettingsProps) {
             <Show when={props.section === "providers"}>
               <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
               <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
+            </Show>
+
+            <Show when={props.section === "mcp"}>
+              <McpSettings load={props.loadMcp} save={props.saveMcp} reconnect={props.reconnectMcp} canManage={props.devices.canManage} />
             </Show>
 
             <Show when={props.section === "devices"}>
