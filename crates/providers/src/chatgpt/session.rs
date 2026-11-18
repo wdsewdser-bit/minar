@@ -409,9 +409,11 @@ impl RequestProvider for SessionProvider {
             .adapter(self.resolver.clone())
             .map(|p| p.capabilities())
             .unwrap_or_else(|_| {
-                let mut c = crate::ResponsesProvider::new(Default::default()).capabilities();
+                let mut c = crate::ResponsesProvider::new(crate::ResponsesConfig {
+                    strip_historical_thinking: false,
+                    ..Default::default()
+                }).capabilities();
                 c.reports_cache_write = false;
-                c.can_strip_thinking_in_window = false;
                 c.rewind_available = false;
                 c
             })

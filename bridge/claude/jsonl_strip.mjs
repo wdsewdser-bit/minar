@@ -584,21 +584,31 @@ export function verifyPostStripCacheHit({
   toleranceTokens = 120,
 }) {
   const baseline = prevCacheRead > 0 ? prevCacheRead : prevCacheWrite;
-  if (baseline < minCacheableTokens) {
+  const minExpected = baseline >= minCacheableTokens
+    ? Math.max(1, baseline - (fixedDeltaTokens + toleranceTokens))
+    : 0;
+  const incomparable = nextCacheRead === 0
+    ? 'no cache read (full cache miss)'
+    : nextCacheRead < minCacheableTokens
+      ? 'cache_read below min_cacheable_prefix_tokens'
+      : baseline < minCacheableTokens
+        ? 'baseline below min_cacheable_prefix_tokens'
+        : null;
+  if (incomparable) {
     return {
       checked: false,
-      hit: true,
+      comparable: false,
       degrade: false,
       baseline,
       nextCacheRead,
-      minExpected: 0,
-      reason: 'Below min_cacheable_prefix_tokens; skipping cache-hit check',
+      minExpected,
+      reason: `不可比较 / Incomparable: ${incomparable}`,
     };
   }
-  const minExpected = Math.max(1, baseline - (fixedDeltaTokens + toleranceTokens));
   const hit = nextCacheRead >= minExpected;
   return {
     checked: true,
+    comparable: true,
     hit,
     degrade: !hit,
     baseline,

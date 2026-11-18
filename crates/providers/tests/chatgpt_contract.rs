@@ -528,6 +528,7 @@ async fn adapter_default_disabled_blocks_prepare_and_start_without_network() {
     assert_eq!(h.calls.load(Ordering::SeqCst), 0);
     assert!(p.capabilities().supports_vision);
     assert!(!p.capabilities().can_strip_thinking_in_window);
+    assert!(!p.capabilities().can_strip_thinking_mid_tool_loop);
     assert!(!p.capabilities().rewind_available);
     assert_eq!(p.capabilities().cache_ttl_secs, 0);
 }

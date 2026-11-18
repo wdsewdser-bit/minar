@@ -2,7 +2,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import crypto from 'node:crypto';
-import { stripTailFromEntries, verifyPostStripCacheHit } from '../jsonl_strip.mjs';
+import { stripTailFromEntries } from '../jsonl_strip.mjs';
 import { ClaudeBridgeSession } from '../session.mjs';
 
 const entry = (type, uuid, parentUuid, content) => ({ type, uuid, parentUuid, message: { role: type, content } });
@@ -46,32 +46,51 @@ test('COST-1b: appending a real user before planning freezes the previous turn',
 });
 
 const selfCheckFn = async () => ({sdk:{available:true,resume_session_at_supported:true},cli:{available:false},rewind_available:true,preferred_transport:'sdk',can_tail_strip_thinking:true,warnings:[]});
-for (const switchModel of [true, false]) test('COST-1b: 4114 -> 0, model '+(switchModel?'changes':'stays'), async () => {
+for (const {switchModel, cacheRead} of [
+  {switchModel:false, cacheRead:0},
+  {switchModel:true, cacheRead:0},
+  {switchModel:true, cacheRead:1800},
+]) test(`COST-1b: 4114 -> ${cacheRead}, first request ${switchModel ? 'switches models' : 'stays on Haiku'}`, async () => {
+  const haiku = 'claude-haiku-5-5';
+  const sonnet = 'claude-sonnet-5-5';
+  const sessionId = 'same-native-session';
   let n = 0;
   const events = [];
   const session = new ClaudeBridgeSession({
-    cwd: process.cwd(), model:'claude-haiku-5-5', transcriptPath:'COST1B-IN-MEMORY-ONLY',
-    enableThinkingTailStrip:true, selfCheckFn, emitEvent:e=>events.push(e),
-    stripTailFn:() => ({changed:true,strippedBlocks:1,droppedEntries:0}),
-    sdkQuery:() => (async function* () {
+    cwd: process.cwd(), model: haiku, transcriptPath: 'COST1B-IN-MEMORY-ONLY',
+    enableThinkingTailStrip: true, selfCheckFn, emitEvent: e => events.push(e),
+    stripTailFn: () => ({changed:true,strippedBlocks:1,droppedEntries:0}),
+    sdkQuery: () => (async function* () {
       n++;
-      yield {type:'assistant',session_id:'same-native-session',uuid:'a'+n,message:{id:'m'+n,model:n===2&&switchModel?'claude-sonnet-5-5':'claude-haiku-5-5',content:[{type:'text',text:'ok'}],usage:{cache_read_input_tokens:n===1?4114:0,cache_creation_input_tokens:n===1?0:4572}}};
-      yield {type:'result',session_id:'same-native-session',is_error:false,result:'ok'};
+      // The baseline must use the pre-strip last request, not the first one.
+      const first = {id: 'first-' + n, model: n === 1 || switchModel ? sonnet : haiku,
+        usage: {cache_read_input_tokens: n === 1 ? 3490 : cacheRead}};
+      const followUp = {id: 'last-' + n, model: haiku, usage: {cache_read_input_tokens: 4114}};
+      const start = message => ({type: 'stream_event', session_id: sessionId, event: {type: 'message_start', message}});
+      const assistant = message => ({type: 'assistant', session_id: sessionId, uuid: message.id,
+        message: {...message, content: [{type: 'text', text: 'ok'}]}});
+      if (n === 2) yield {...start(followUp), parent_tool_use_id: 'subagent-tool'};
+      yield start(first);
+      yield assistant(first);
+      // A later tool-loop request reports Haiku, hiding the first request's actual model in the old path.
+      yield start(followUp);
+      yield assistant(followUp);
+      yield {type: 'result', session_id: sessionId, is_error: false, result: 'ok'};
     })(),
   });
   try {
     await session.initialize();
-    await (await session.sendTurn({prompt:'one'})).completion;
+    await (await session.sendTurn({prompt: 'one'})).completion;
     session.stripTail();
-    const summary = await (await session.sendTurn({prompt:'two', model:switchModel?'claude-sonnet-5-5':'claude-haiku-5-5'})).completion;
-    // Historical unqualified comparator generates precisely the observed warning.
-    const legacy = verifyPostStripCacheHit({prevCacheRead:4114,nextCacheRead:0});
-    assert.equal(legacy.minExpected, 3374);
-    assert.equal(legacy.degrade, true);
-    assert.equal(summary.cache_check.degrade, !switchModel);
-    assert.equal(summary.cache_check.comparable, !switchModel);
-    if (switchModel) assert.match(summary.cache_check.reason, /model changed/);
-    assert.equal(events.some(e=>e.event==='warning'&&e.data.code==='TAIL_STRIP_CACHE_MISS_DEGRADED'), !switchModel);
-    console.log(JSON.stringify({switchModel, legacy, current:summary.cache_check}));
+    const summary = await (await session.sendTurn({prompt: 'two', model: haiku})).completion;
+    assert.equal(summary.model, haiku);
+    assert.equal(summary.cache_check.baseline, 4114);
+    assert.equal(summary.cache_check.nextCacheRead, cacheRead);
+    assert.equal(summary.cache_check.checked, false);
+    assert.equal(summary.cache_check.comparable, false);
+    assert.equal(summary.cache_check.degrade, false);
+    assert.match(summary.cache_check.reason, switchModel ? /model changed/ : /full cache miss/);
+    assert.equal(session.capabilities.can_tail_strip_thinking, true);
+    assert.equal(events.some(e => e.event === 'warning' && e.data.code === 'TAIL_STRIP_CACHE_MISS_DEGRADED'), false);
   } finally { await session.stop(); }
 });

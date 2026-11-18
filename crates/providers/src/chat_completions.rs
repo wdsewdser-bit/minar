@@ -1,7 +1,7 @@
 //! OpenAI Chat Completions & DeepSeek compatible native adapter (SPEC 3.2, W07).
 //!
 //! 支持特性 / Supported features:
-//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek 工具模式活跃循环保留 `reasoning_content`，OpenAI 绝不误发（B1）
+//! - OpenAI 与 DeepSeek 双 Dialect：DeepSeek 默认不回传 `reasoning_content`（含工具循环），OpenAI 绝不发送（B1）
 //! - 按模型能力校验 `ThinkingLevel`：OpenAI `Off` 发 `"none"`（拒绝 `o3` `Off`/`gpt-5` `XHigh`），DeepSeek `deepseek-reasoner` 拒绝 `Off`（B3）
 //! - DeepSeek 默认通道桶 `deepseek:api`，免费池显式白名单匹配（U2）；端到端 `quota_bucket_id` 与未知缓存写语义（U1/U3）
 //! - `[DONE]` + `finish_reason` 完整性校验与提前 EOF 丢弃未确认工具调用（S2）、O1 图像解析与 SEC1/SEC2
@@ -27,7 +27,7 @@ use crate::stream::{
     HttpTimeoutConfig, HttpTransport, ReqwestTransport, RetryPolicy, SseEvent, SseEventDecoder,
 };
 use crate::{
-    active_turn_start_index, build_request_key, compute_wire_hash, extract_tool_definitions,
+    build_request_key, compute_wire_hash, extract_tool_definitions,
     resolve_image_base64, resolve_quota_bucket, resolve_v1_endpoint, BoxFuture, ImageResolver,
     ModelStream, PreparedBucketStore, RequestProvider,
 };
@@ -166,6 +166,8 @@ impl ChatCompletionsProvider {
 impl RequestProvider for ChatCompletionsProvider {
     fn capabilities(&self) -> RequestCapabilities {
         let mut caps = RequestCapabilities::native_api(self.config.cache_ttl_secs);
+        caps.can_strip_thinking_in_window = self.config.strip_historical_thinking;
+        caps.can_strip_thinking_mid_tool_loop = self.config.strip_historical_thinking;
         caps.supports_explicit_cache_breakpoints = false;
         caps.reports_cache_write = false;
         caps.lossless_thinking_switch = false;
@@ -310,18 +312,14 @@ pub fn build_chat_completions_payload_with_options(
             })
         })
         .collect();
-    let has_tools = !tools_arr.is_empty();
-    if has_tools {
+    if !tools_arr.is_empty() {
         payload.insert("tools".to_owned(), Value::Array(tools_arr));
     }
 
-    let active_turn_start = active_turn_start_index(&req.messages);
     let messages = convert_chat_messages(
         &req.system_layers,
         &req.messages,
         config.dialect,
-        has_tools,
-        active_turn_start,
         config.strip_historical_thinking,
         image_resolver,
     )?;
@@ -404,8 +402,6 @@ fn convert_chat_messages(
     system_layers: &[String],
     messages: &[Message],
     dialect: ChatCompletionsDialect,
-    has_tools: bool,
-    active_turn_start: usize,
     strip_historical_thinking: bool,
     image_resolver: Option<&dyn ImageResolver>,
 ) -> Result<Vec<Value>, ProviderError> {
@@ -423,7 +419,8 @@ fn convert_chat_messages(
         }));
     }
 
-    for (msg_idx, msg) in messages.iter().enumerate() {
+    let replay_reasoning = dialect == ChatCompletionsDialect::DeepSeek && !strip_historical_thinking;
+    for msg in messages {
         match msg.role {
             Role::System => {
                 let text: Vec<&str> = msg
@@ -531,7 +528,7 @@ fn convert_chat_messages(
                 for block in &msg.blocks {
                     match block {
                         Block::Text { text } => text_parts.push(text.as_str()),
-                        Block::Reasoning { text, .. } => reasoning_parts.push(text.as_str()),
+                        Block::Reasoning { text, .. } if replay_reasoning => reasoning_parts.push(text.as_str()),
                         Block::ToolUse { call_id, name, input, .. } => {
                             let arguments = serde_json::to_string(input).map_err(|err| {
                                 ProviderError::Protocol {
@@ -551,6 +548,9 @@ fn convert_chat_messages(
                     }
                 }
 
+                if text_parts.is_empty() && tool_calls.is_empty() && reasoning_parts.is_empty() {
+                    continue;
+                }
                 let mut obj = Map::new();
                 obj.insert("role".to_owned(), json!("assistant"));
                 if text_parts.is_empty() && !tool_calls.is_empty() {
@@ -562,18 +562,8 @@ fn convert_chat_messages(
                     obj.insert("tool_calls".to_owned(), Value::Array(tool_calls));
                 }
 
-                // B1: OpenAI 方言绝不发送 DeepSeek reasoning_content；
-                // DeepSeek 在活跃工具循环（msg_idx >= active_turn_start）或工具调用模式下保留 reasoning_content。
-                if dialect == ChatCompletionsDialect::DeepSeek {
-                    let in_active_loop = msg_idx >= active_turn_start || !msg.complete;
-                    let keep_reasoning =
-                        in_active_loop || !strip_historical_thinking || (has_tools && !strip_historical_thinking);
-                    if keep_reasoning && !reasoning_parts.is_empty() {
-                        obj.insert(
-                            "reasoning_content".to_owned(),
-                            json!(reasoning_parts.join("")),
-                        );
-                    }
+                if !reasoning_parts.is_empty() {
+                    obj.insert("reasoning_content".to_owned(), json!(reasoning_parts.join("")));
                 }
 
                 out.push(Value::Object(obj));

@@ -252,12 +252,25 @@ fn thinking_strip_preserves_two_completed_tool_steps_in_the_active_turn() {
         images: Vec::new(),
         artifact_ref: None,
     }]);
-    let msgs = vec![user(1), assistant(2), result(3), user(4), assistant(5), result(6), assistant(7), result(8)];
+    let mut msgs = vec![user(1), assistant(2), result(3), user(4), assistant(5), result(6), assistant(7), result(8)];
+    for idx in [1, 4, 6] {
+        msgs[idx].canonical_bytes_ref = Some(BlobRef::from_bytes(b"signed assistant bytes", "application/json"));
+    }
     let features = HarnessFeatures { enable_rationale: true, ..HarnessFeatures::default() };
     let stripped = strip_historical_thinking(&msgs, &features, &RequestCapabilities::native_api(300));
     assert_eq!(stripped.len(), msgs.len());
     assert_eq!(stripped[1].blocks, msgs[1].blocks[1..]); // Historical rationale survives.
     assert_eq!(stripped[3..], msgs[3..]); // Both signed thinking blocks and rationales survive.
+
+    let mut mid_loop = RequestCapabilities::native_api(300);
+    mid_loop.can_strip_thinking_mid_tool_loop = true;
+    let stripped = strip_historical_thinking(&msgs, &features, &mid_loop);
+    assert_eq!(stripped.len(), msgs.len());
+    for idx in [1, 4, 6] {
+        assert_eq!(stripped[idx].blocks, msgs[idx].blocks[1..]); // Rationale is part of ToolUse.
+        assert!(stripped[idx].canonical_bytes_ref.is_none());
+        assert_eq!(stripped[idx + 1], msgs[idx + 1]); // Tool result is unmodified.
+    }
 }
 
 #[test]
