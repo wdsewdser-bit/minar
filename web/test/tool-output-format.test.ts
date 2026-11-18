@@ -36,3 +36,25 @@ test("formatToolDisplay 优先渲染服务端下发的摘要与正文，缺失�
     "hello",
   );
 });
+
+test("MCP 卡片优先展开服务端 display 中的文本块，并美化其中的 JSON", () => {
+  const content = [
+    { type: "text", text: "座位状态\r\n当前可用" },
+    { type: "image", data: "encoded" },
+    { type: "text", text: '{"seat":{"ready":true},"content":"必须保留此 JSON 字段"}' },
+  ];
+  const body = JSON.stringify({ content }, null, 2);
+  assert.equal(formatToolDisplay({ summary: "{", body, kind: "json" }, "mcp__anode_seat_status"),
+    '座位状态\n当前可用\n\n{\n  "seat": {\n    "ready": true\n  },\n  "content": "必须保留此 JSON 字段"\n}');
+});
+
+test("MCP 卡片兼容裸 content 数组、纯文本及无文本块的结果", () => {
+  const tool = "mcp__fixture__result";
+  assert.equal(formatToolOutput([{ type: "text", text: "[1,2]" }], tool), "[\n  1,\n  2\n]");
+  assert.equal(formatToolOutput('[{"type":"text","text":"42"}]', tool), "42");
+  assert.equal(formatToolOutput("plain\r\ntext", tool), "plain\ntext");
+  const nonText = [{ type: "resource_link", uri: "example://a" }];
+  assert.equal(formatToolOutput(nonText, tool), JSON.stringify(nonText, null, 2));
+  assert.equal(formatToolOutput([{ type: "text", text: "[1,2]" }], "bash"),
+    JSON.stringify([{ type: "text", text: "[1,2]" }], null, 2));
+});

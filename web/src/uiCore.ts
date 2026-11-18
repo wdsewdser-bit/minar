@@ -45,6 +45,23 @@ export function popoverInteractions(options: {
   };
 }
 
+/** Require a deliberate backdrop press: a drag out of the dialog can also click the backdrop. */
+export function dialogBackdropInteractions(isBusy: () => boolean, close: () => void) {
+  let pressedBackdrop = false;
+  type BackdropEvent = Pick<Event, "target" | "currentTarget">;
+  return {
+    pointerDown(e: BackdropEvent) {
+      pressedBackdrop = e.target === e.currentTarget && !isBusy();
+    },
+    pointerCancel() { pressedBackdrop = false; },
+    click(e: BackdropEvent) {
+      const dismiss = pressedBackdrop && e.target === e.currentTarget && !isBusy();
+      pressedBackdrop = false;
+      if (dismiss) close();
+    },
+  };
+}
+
 export type SessionFilter = "active" | "archived" | "all";
 
 /** 会话筛选与搜索：标题、工作区路径都参与匹配 / Filter by archive state, then match title or workspace. */
