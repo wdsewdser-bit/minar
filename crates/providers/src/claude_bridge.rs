@@ -1307,6 +1307,15 @@ mod ui2_quota_tests {
   assert!(!cache.lock().unwrap().to_string().contains("SECRET"));
   update_quota_cache(&cache,&json!({"windows":[],"stale":true}));let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],35.0);assert_eq!(v["observed_at_ms"],100);assert_eq!(v["stale"],true);
  }
+ /// Ultra 20x 只有周额度：新的 claude:usage 快照没有 five_hour 时，旧的 five_hour 必须消失；限流事件仍按 id 合并。
+ #[test] fn ultra_snapshot_without_five_hour_drops_stale_window(){
+  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  update_quota_cache(&cache,&json!({"windows":[{"id":"five_hour","used_percent":35.0,"observed_at_ms":100,"source":"claude:usage"},{"id":"seven_day","used_percent":10.0,"observed_at_ms":100,"source":"claude:usage"}],"observed_at_ms":100,"stale":false}));
+  update_quota_cache(&cache,&json!({"windows":[{"id":"seven_day","used_percent":12.0,"observed_at_ms":200,"source":"claude:usage"}],"observed_at_ms":200,"stale":false}));
+  {let v=cache.lock().unwrap();let ids:Vec<&str>=v["windows"].as_array().unwrap().iter().map(|w|w["id"].as_str().unwrap()).collect();assert_eq!(ids,vec!["seven_day"]);}
+  update_quota_cache(&cache,&json!({"windows":[{"id":"seven_day_opus","used_percent":5.0,"observed_at_ms":300,"source":"claude:rate_limit_event"}],"observed_at_ms":300,"stale":false}));
+  let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);
+ }
 }
 fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
     let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
@@ -1317,7 +1326,11 @@ fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
     }).collect();
     let mut current=cache.lock().expect("quota");
     if !windows.is_empty() {
-        let mut merged:std::collections::BTreeMap<String,Value>=current["windows"].as_array().into_iter().flatten().filter_map(|w|Some((w["id"].as_str()?.to_owned(),w.clone()))).collect();
+        // claude:usage 是完整快照：整体替换旧窗口，套餐没有的窗口（如 Ultra 20x 无 5 小时）不残留；
+        // rate_limit_event 只带单个窗口，继续按 id 合并。
+        // A claude:usage update is a full snapshot (Ultra 20x has no five_hour); rate_limit_event stays a per-id merge.
+        let snapshot=windows.iter().any(|w|w["source"]=="claude:usage");
+        let mut merged:std::collections::BTreeMap<String,Value>=if snapshot {Default::default()} else {current["windows"].as_array().into_iter().flatten().filter_map(|w|Some((w["id"].as_str()?.to_owned(),w.clone()))).collect()};
         for w in windows {let id=w["id"].as_str().unwrap().to_owned();if merged.get(&id).is_none_or(|old|old["observed_at_ms"].as_i64()<=w["observed_at_ms"].as_i64()){merged.insert(id,w);}}
         current["windows"]=json!(merged.into_values().collect::<Vec<_>>());
         current["observed_at_ms"]=json!(value["observed_at_ms"].as_i64());
