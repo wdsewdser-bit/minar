@@ -16,6 +16,7 @@ export const PREFETCH_REASON_LABELS: Record<string, string> = {
   agent_finished: "只读调查完成",
   timeout: "预取超时，继续主对话",
   fallback: "已回退到主对话",
+  net_negative_auto_off: "净收益为负，已自动关闭决策 API",
   explicit_skip: "本回合已跳过预取",
   disabled: "预取未启用",
   no_source_workset: "没有可定位的源码文件",

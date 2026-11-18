@@ -1,6 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
-import { DECISION_WARM_INTERVAL_MS, decisionNotice, decisionPatch, makeDecisionWarmer, type DecisionSettings } from "../src/decisionCore.ts";
+import { DECISION_WARM_INTERVAL_MS, decisionNotice, decisionPatch, makeDecisionWarmer, prefetchAutoOffNotice, type DecisionSettings } from "../src/decisionCore.ts";
 const base: DecisionSettings = { api_key_env: "GEMINI_API_KEY", prefetch_backend: "low", prefetch_mode: "agent", prefetch_subagent_timeout_ms: 30000, prefetch_locate: "local", prefetch_threshold: 0.5, relevance_threshold: 0.5, max_files: 4, timeout_ms: 2000, configured: false, reason: "未配置 key" };
 test("early stop is opt-in and independent of prefetch; unavailable API warns",()=>{
  assert.equal(decisionPatch(base).early_stop,false);
@@ -42,4 +42,24 @@ test("settings updates persist only allowed fields, never echo keys or status", 
 });
 test("auto tier is opt-in, persists conservative policy and warns without API",()=>{assert.equal(decisionPatch(base).auto_tier,false);assert.equal(decisionPatch(base).tier_downgrade_confirmations,2);assert.equal(decisionPatch({...base,auto_tier:true,tier_downgrade_confirmations:0}).tier_downgrade_confirmations,0);assert.match(decisionNotice({...base,auto_tier:true})!,/未配置/);});
 
-test("relative decision defaults are effort, opt-in shadow and asymmetric confidence",()=>{const p=decisionPatch(base);assert.equal(p.auto_tier_mode,"effort");assert.equal(p.auto_tier_shadow,false);assert.equal(p.tier_upgrade_threshold,0.6);assert.equal(p.tier_downgrade_threshold,0.85);assert.equal(p.tier_slump_protection_turns,3);});
+test("relative decision defaults are effort, opt-in shadow and asymmetric confidence",()=>{const p=decisionPatch(base);assert.equal(p.auto_tier_mode,"effort");assert.equal(p.auto_tier_shadow,false);assert.equal(p.tier_upgrade_threshold,0.6);assert.equal(p.tier_downgrade_threshold,0.85);assert.equal(p.tier_slump_protection_turns,3);assert.equal(p.prefetch_auto_off_window,50);});
+test("prefetch auto-off exposes status notice and persists window setting", () => {
+  assert.equal(prefetchAutoOffNotice(base), null);
+  const autoOffBase: DecisionSettings = {
+    ...base,
+    prefetch_auto_off_window: 25,
+    prefetch_auto_off: {
+      active: true,
+      window: 25,
+      samples: 5,
+      covered: 1,
+      redundant: 2,
+      miss: 2,
+      net: -3,
+      at_ms: 1000,
+      reason: "近 5 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
+    },
+  };
+  assert.match(prefetchAutoOffNotice(autoOffBase)!, /净收益为负/);
+  assert.equal(decisionPatch(autoOffBase).prefetch_auto_off_window, 25);
+});

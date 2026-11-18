@@ -83,4 +83,53 @@ test("effort mode renders actual thinking with reason and not a model tier",()=>
  const event={type:"tier.decision",data:{selected:"med",selected_effort:"high",adopted:true,reason:"upgrade",advice:{mode:"effort",reason:"深入分析"}}};
  assert.match(renderToString(()=>ToolActivity({events:[event]})),/自动 · 思考 high（深入分析）/);
 });
+test("prefetch card displays Chinese labels for rule(a), rule(b) and net-negative auto-off", () => {
+  const ruleB = renderToString(() => ToolActivity({
+    events: [{
+      type: "prefetch.completed",
+      data: { input_id: "i-b", action: "skipped", reason_code: "no_source_workset", reason_label: "没有可定位的源码文件" },
+    }],
+  }));
+  assert.match(text(ruleB), /预取 没有可定位的源码文件/);
+
+  const ruleA = renderToString(() => ToolActivity({
+    events: [{
+      type: "prefetch.completed",
+      data: {
+        input_id: "i-a",
+        action: "prefetch",
+        reason_code: "precise_local",
+        reason_label: "本地精确定位完成",
+        slices: [{ path: "src/worker.rs", start_line: 40, end_line: 44 }],
+      },
+    }],
+  }));
+  assert.match(text(ruleA), /已注入 1 段代码/);
+  assert.match(text(ruleA), /本地精确定位完成/);
+
+  const autoOff = renderToString(() => ToolActivity({
+    events: [
+      {
+        type: "prefetch.auto_off",
+        data: {
+          input_id: "i-ao",
+          reason_code: "net_negative_auto_off",
+          reason_label: "净收益为负，已自动关闭决策 API",
+          reason: "近 3 轮预取净收益为负（覆盖 1 / 重复 2 / 未命中 2，净收益 -3），已自动关闭决策 API 分流",
+        },
+      },
+      {
+        type: "prefetch.completed",
+        data: {
+          input_id: "i-ao",
+          action: "skipped",
+          reason_code: "net_negative_auto_off",
+          reason_label: "净收益为负，已自动关闭决策 API",
+        },
+      },
+    ],
+  }));
+  assert.match(text(autoOff), /净收益为负，已自动关闭决策 API/);
+  assert.match(text(autoOff), /净收益 -3/);
+});
 
