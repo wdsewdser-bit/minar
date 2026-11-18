@@ -40,7 +40,7 @@ use harness_types::{
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use thiserror::Error;
-use tokio::sync::{mpsc, oneshot, watch};
+use tokio::sync::{mpsc, oneshot, watch, Notify};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
@@ -312,6 +312,8 @@ pub struct SessionActorConfig {
     context_config: Option<ContextAssemblyConfig>,
     reconstructed_context: Option<ReconstructedSessionContext>,
     clock: Arc<dyn Clock>,
+    job_wake: Arc<Notify>,
+    idle_wake_tx: Option<mpsc::Sender<()>>,
 }
 
 impl std::fmt::Debug for SessionActorConfig {
@@ -351,12 +353,26 @@ impl SessionActorConfig {
             context_config: None,
             reconstructed_context: None,
             clock: Arc::new(SystemClock),
+            job_wake: Arc::new(Notify::new()),
+            idle_wake_tx: None,
         }
     }
 
     /// 注入会话时钟（用于测试确定性缓存 TTL 到期评估）/ Inject clock for deterministic cache TTL checks.
     pub fn with_clock(mut self, clock: Arc<dyn Clock>) -> Self {
         self.clock = clock;
+        self
+    }
+
+    /// 注入后台作业完成唤醒 Notify / Attach job-completion wake Notify for idle wakeup.
+    pub fn with_job_wake(mut self, job_wake: Arc<Notify>) -> Self {
+        self.job_wake = job_wake;
+        self
+    }
+
+    /// 绑定空闲唤醒通知通道（由宿主接收并投递 job_notification）/ Attach idle-wake sender channel.
+    pub fn with_idle_wake_tx(mut self, tx: mpsc::Sender<()>) -> Self {
+        self.idle_wake_tx = Some(tx);
         self
     }
 
@@ -448,6 +464,8 @@ pub struct TurnRequest {
     pub user_steer_notes: Vec<String>,
     #[serde(default)]
     pub harness_notes: Vec<(String, String)>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub job_notification_meta: Option<serde_json::Value>,
 }
 
 impl TurnRequest {
@@ -467,6 +485,7 @@ impl TurnRequest {
             prefetched_slices: Vec::new(),
             user_steer_notes: Vec::new(),
             harness_notes: Vec::new(),
+            job_notification_meta: None,
         }
     }
 
@@ -896,6 +915,8 @@ impl SessionActorHandle {
             auto_slump_protection,
             pending_slump,
             cache_keeper:Default::default(), cache_request:None, cache_policy:None,
+            job_wake: config.job_wake,
+            idle_wake_tx: config.idle_wake_tx,
         };
         tokio::spawn(actor.run_loop(rx));
         Ok(Self {
@@ -1313,6 +1334,8 @@ struct SessionActor<B, T> {
     cache_keeper:crate::cache_keepalive::Keeper,
     cache_request:Option<(PreparedRequest,tokio::time::Instant)>,
     cache_policy:Option<crate::cache_keepalive::Policy>,
+    job_wake: Arc<Notify>,
+    idle_wake_tx: Option<mpsc::Sender<()>>,
 }
 
 impl<B, T> SessionActor<B, T>
@@ -1325,14 +1348,24 @@ where
 
         loop {
             match self.active_turn.take() {
-                None => match tokio::select! {biased; cmd=rx.recv()=>cmd,
-                    _=tokio::time::sleep(Duration::from_secs(1)), if self.cache_request.is_some()=>{
-                        self.tick_cache_keepalive().await; continue;
+                None => match tokio::select! {
+                    biased;
+                    cmd = rx.recv() => cmd,
+                    // Notify retains one permit while busy. The worker drains the durable queue.
+                    _ = self.job_wake.notified(), if self.idle_wake_tx.is_some() => {
+                        if let Some(tx) = &self.idle_wake_tx {
+                            let _ = tx.try_send(());
+                        }
+                        continue;
+                    }
+                    _ = tokio::time::sleep(Duration::from_secs(1)), if self.cache_request.is_some() => {
+                        self.tick_cache_keepalive().await;
+                        continue;
                     }
                 } {
                     Some(cmd) => {
-                        if let Some(sr) = self.handle_command(cmd).await {
-                            shutdown_reply = sr;
+                        if let Some(reply) = self.handle_command(cmd).await {
+                            shutdown_reply = reply;
                             break;
                         }
                     }
@@ -1447,7 +1480,9 @@ where
                 let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
                 if self.active_turn.is_some() {
-                    if self.pending_turns.len() >= self.max_pending_turns {
+                    // The durable notification worker has at most one request in flight.
+                    // Reserve space for it if a user turn wins the race after the idle wake.
+                    if self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
                         let _ = reply.send(Err(RuntimeError::QueueFull {
                             capacity: self.max_pending_turns,
                         }));
@@ -1902,14 +1937,25 @@ where
             Vec::new()
         };
 
-        let user_msg = self.make_message_with_id(
+        let mut user_msg = self.make_message_with_id(
             Role::User,
             queued.request.content_blocks(),
-            Provenance::User {
-                device_id: DeviceId("local-device".to_string()),
+            if queued.request.job_notification_meta.is_some() {
+                Provenance::CoreSynthetic
+            } else {
+                Provenance::User {
+                    device_id: DeviceId("local-device".to_string()),
+                }
             },
             queued.request.accepted_message_id.clone(),
         );
+        if let Some(payload) = &queued.request.job_notification_meta {
+            user_msg.native_items.push(harness_types::NativeItem {
+                backend: "harness".to_owned(),
+                kind: "job_notification".to_owned(),
+                payload: payload.clone(),
+            });
+        }
         let mut initial_turn_messages = vec![user_msg];
         let initial_note_blocks: Vec<Block> = queued
             .request

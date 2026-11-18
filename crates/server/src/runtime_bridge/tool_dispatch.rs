@@ -38,6 +38,13 @@ impl SessionToolRunner {
         }
     }
 
+    pub(crate) fn set_job_wake_notify(&self, notify: Arc<tokio::sync::Notify>) {
+        self.gateway
+            .lock()
+            .expect("gateway")
+            .set_job_wake_notify(notify);
+    }
+
     /// 挂接共享的观察缓冲；测试构造的运行器默认持有一份独立缓冲。
     /// Attach shared observation buffers; runners built by tests keep a private pair by default.
     pub(crate) fn attach_observations(
