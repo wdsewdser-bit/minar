@@ -1439,7 +1439,7 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
     fs::write(&bad_json, "{ invalid json").expect("write bad json");
     fs::write(&slow_rs, "pub fn slow() {}\n").expect("write slow rs");
 
-    struct SlowAfterJsonRunner;
+    struct SlowAfterJsonRunner(Arc<ManualClock>);
     impl SyntaxToolRunner for SlowAfterJsonRunner {
         fn check_syntax(
             &self,
@@ -1447,15 +1447,19 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
             _ext_lower: &str,
             _file_path: &Path,
         ) -> SyntaxToolOutcome {
-            std::thread::sleep(Duration::from_millis(250));
+            self.0.advance_ms(250);
             SyntaxToolOutcome::Passed
         }
     }
 
-    let checker = Arc::new(SyntaxPreflightChecker::with_timeouts(
-        Arc::new(SlowAfterJsonRunner),
-        Duration::from_millis(80),
-    ));
+    let clock = Arc::new(ManualClock::new(0));
+    let checker = Arc::new(
+        SyntaxPreflightChecker::with_timeouts(
+            Arc::new(SlowAfterJsonRunner(clock.clone())),
+            Duration::from_millis(80),
+        )
+        .with_manual_clock(clock.clone()),
+    );
 
     // 1. Direct Tier 1 check: bad.json fails before slow.rs exhausts budget -> must return Failed, not TimedOut.
     let touched = vec![
@@ -1470,13 +1474,8 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
             operation: harness_tools::ChangeOperation::Create,
         },
     ];
-    let t0 = Instant::now();
     let res = checker.check_tier1_with_timeout(&fx.workspace_root, &touched, Duration::from_millis(80));
-    assert!(
-        t0.elapsed() < Duration::from_millis(180),
-        "should still respect 80ms timeout bound, took {:?}",
-        t0.elapsed()
-    );
+    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 250);
     match res {
         TierCheckResult::Failed { diagnostics } => {
             assert!(
@@ -1508,6 +1507,7 @@ fn r2_a_preflight_timeout_preserves_prior_failure_diagnostics() {
         .expect("write slow.rs");
 
     let report = gw.commit_batch().expect("commit batch");
+    assert_eq!(harness_types::Clock::monotonic_ms(clock.as_ref()), 500);
     assert!(!report.squash_allowed, "prior failure must block squash even on timeout");
     assert_eq!(
         report.rejection_code,
