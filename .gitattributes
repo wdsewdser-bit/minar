@@ -1,2 +1,5 @@
 # 迁移 SQL 的校验和按 LF 计算，强制 LF 检出 / Migration SQL checksums are computed over LF; force LF checkout.
 *.sql text eol=lf
+
+# run_code 说明经 include_str! 进入工具定义并被测试逐字比对，强制 LF / Embedded verbatim via include_str!; force LF.
+crates/types/src/run_code_desc.md text eol=lf
