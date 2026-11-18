@@ -468,6 +468,7 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
 
 import {
   bootstrapSessionSubscription,
+  readArchivedSession,
   sendComposerDraft,
 } from "../src/rpcCore.ts";
 import { isMethodUnsupported } from "../src/stateCore.ts";
@@ -670,57 +671,142 @@ test("11. disconnect mid-resume does not advance appliedCursor", async () => {
   client.disconnect();
 });
 
-test("12. bootstrapSessionSubscription subscribes to session.list ids and falls back to [] on CAPABILITY_UNSUPPORTED", async () => {
-  // Case A: session.list returns sessions
-  {
-    const { client, ws } = await connectMockClient();
-    const bootP = bootstrapSessionSubscription(client);
-    const listReq = JSON.parse(ws.sent[1]);
-    assert.equal(listReq.method, "session.list");
-    ws.receiveJson({
-      jsonrpc: "2.0",
-      id: listReq.id,
-      result: { items: [{ session_id: "s-2" }, { session_id: "s-1" }] },
-    });
-    await new Promise((r) => setTimeout(r, 0));
-    const subReq = JSON.parse(ws.sent[2]);
-    assert.equal(subReq.method, "event.subscribe");
-    assert.deepEqual(subReq.params.session_ids, ["s-1", "s-2"]);
-    ws.receiveJson({
-      jsonrpc: "2.0",
-      id: subReq.id,
-      result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "0" },
-    });
-    const ids = await bootP;
-    assert.deepEqual(ids, ["s-2", "s-1"]);
-    client.disconnect();
-  }
+const turn = () => new Promise<void>((resolve) => setTimeout(resolve, 0));
+const reply = (ws: MockWebSocket, index: number, result: unknown) =>
+  ws.receiveJson({ jsonrpc: "2.0", id: JSON.parse(ws.sent[index]).id, result });
+const method = (ws: MockWebSocket, index: number) => JSON.parse(ws.sent[index]).method;
+function syncBaseline(ws: MockWebSocket, key: string) {
+  ws.receiveJson({ jsonrpc: "2.0", method: "subscription.snapshot", params: {
+    subscription_key: key, cut_gseq: "12", chunk_index: "0", complete: true, timeline: [], live_blocks: [],
+  } });
+  ws.receiveJson({ jsonrpc: "2.0", method: "subscription.synced", params: {
+    subscription_key: key, gseq: "12", log_epoch: "epoch-1",
+  } });
+}
 
-  // Case B: session.list returns CAPABILITY_UNSUPPORTED -> falls back to []
-  {
+test("bootstrap and automatic reconnect load both catalogs before subscribing to the open timeline only", async () => {
+  MockWebSocket.instances = [];
+  let applied = 0;
+  let reconnect: Promise<unknown> | undefined;
+  let picked = "open";
+  const boot = () => bootstrapSessionSubscription(client, {
+    onProviders: () => { applied |= 1; },
+    onTiers: () => { applied |= 2; },
+    applyDirectory: () => { applied |= 4; },
+    activeSession: () => picked,
+  });
+  const client = new HarnessRpcClient({
+    url: "ws://test.invalid/rpc", WebSocketImpl: MockWebSocket as any, reconnectDelayMs: 1,
+    onReconnect: async () => { reconnect = boot(); await reconnect; },
+  });
+  const initialize = (ws: MockWebSocket) => {
+    ws.open();
+    assert.equal(method(ws, 0), "initialize");
+    reply(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
+  };
+  const drive = async (ws: MockWebSocket, id: string | null) => {
+    assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "provider.list", "tier.list"]);
+    reply(ws, 1, { items: [] });
+    await turn();
+    assert.equal(ws.sent.length, 3, "a pending tier.list must keep the snapshot off the wire");
+    reply(ws, 2, { tiers: [], available_models: [] });
+    await turn();
+    assert.equal(method(ws, 3), "session.list");
+    reply(ws, 3, { items: [
+      { session_id: "archived", archived: true }, { session_id: "other" },
+      { session_id: "open" }, { session_id: "legacy-archived", state: "archived" },
+    ] });
+    await turn();
+    const sub = JSON.parse(ws.sent[4]);
+    assert.equal(sub.method, "event.subscribe");
+    assert.equal(applied, 7);
+    assert.deepEqual(sub.params, { session_ids: id ? [id] : [], include_global: true, mode: "baseline" });
+    reply(ws, 4, { subscription_key: id ?? "global", mode: "baseline", cut_gseq: "12" });
+    syncBaseline(ws, id ?? "global");
+  };
+  try {
+    const connected = client.connect();
+    initialize(MockWebSocket.instances[0]);
+    await connected;
+    const first = boot();
+    void first.catch(() => {}); // If a wire assertion fails, disconnect also rejects bootstrap.
+    await drive(MockWebSocket.instances[0], "open");
+    assert.deepEqual(await first, { count: 4, listSupported: true });
+
+    picked = "archived";
+    applied = 0;
+    MockWebSocket.instances[0].close(1006, "link lost");
+    await turn();
+    const ws = MockWebSocket.instances[1];
+    initialize(ws);
+    await turn();
+    await drive(ws, null);
+    await reconnect;
+  } finally { client.disconnect(); }
+});
+
+test("switching timelines waits for synced and replaces the subscription, coalescing intermediate selections", async () => {
+  const { client, ws } = await connectMockClient();
+  try {
+    const pending = client.setTimelineSession("first");
+    await turn();
+    reply(ws, 1, { subscription_key: "first", mode: "baseline", cut_gseq: "12" });
+    client.setTimelineSession("skipped");
+    client.setTimelineSession("last");
+    await turn();
+    assert.equal(ws.sent.length, 2, "acceptance is not the replay barrier");
+    syncBaseline(ws, "first");
+    await turn();
+    assert.deepEqual(JSON.parse(ws.sent[2]).params.session_ids, ["last"]);
+    reply(ws, 2, { subscription_key: "last", mode: "baseline", cut_gseq: "12" });
+    syncBaseline(ws, "last");
+    await pending;
+  } finally { client.disconnect(); }
+});
+
+test("opening an archive pages read-only history without sending a subscription", async () => {
+  const { client, ws } = await connectMockClient();
+  try {
+    let history: DurableEvent[] = [];
+    const reading = readArchivedSession(client, "archived", () => true, (events) => { history = events; });
+    const first = JSON.parse(ws.sent[1]);
+    assert.equal(first.method, "session.events");
+    assert.deepEqual(first.params, { session_id: "archived", after_seq: "0", limit: 100, bounded: true });
+    reply(ws, 1, { events: [makeEvent("1", "1", "session.created", {})], through_seq: "2", next_cursor: "1" });
+    await turn();
+    assert.equal(history.length, 0);
+    const next = JSON.parse(ws.sent[2]);
+    assert.equal(next.method, "session.events");
+    assert.equal(next.params.after_seq, "1");
+    assert.equal(next.params.before_seq, "3");
+    reply(ws, 2, { events: [makeEvent("2", "2", "session.changed", {})], through_seq: "2", next_cursor: null });
+    await reading;
+    assert.deepEqual(history.map((event) => event.seq), ["1", "2"]);
+    assert.deepEqual(client.getSubscribedSessions(), []);
+  } finally { client.disconnect(); }
+});
+
+test("bootstrap keeps a global-only subscription if session.list is unsupported or all sessions are archived", async () => {
+  for (const unsupported of [false, true]) {
     const { client, ws } = await connectMockClient();
-    const bootP = bootstrapSessionSubscription(client);
-    const listReq = JSON.parse(ws.sent[1]);
-    ws.receiveJson({
-      jsonrpc: "2.0",
-      id: listReq.id,
-      error: {
-        code: -32007,
-        message: "CAPABILITY_UNSUPPORTED",
-        data: { code_name: "CAPABILITY_UNSUPPORTED" },
-      },
-    });
-    await new Promise((r) => setTimeout(r, 0));
-    const subReq = JSON.parse(ws.sent[2]);
-    assert.deepEqual(subReq.params.session_ids, []);
-    ws.receiveJson({
-      jsonrpc: "2.0",
-      id: subReq.id,
-      result: { subscription_key: "sub-k", mode: "baseline", cut_gseq: "0" },
-    });
-    const ids = await bootP;
-    assert.deepEqual(ids, []);
-    client.disconnect();
+    try {
+      const boot = bootstrapSessionSubscription(client, {
+        onProviders: () => {}, onTiers: () => {}, applyDirectory: () => {}, activeSession: () => "archive",
+      });
+      reply(ws, 1, { items: [] });
+      reply(ws, 2, { tiers: [], available_models: [] });
+      await turn();
+      if (unsupported) {
+        ws.receiveJson({ jsonrpc: "2.0", id: JSON.parse(ws.sent[3]).id, error: {
+          code: -32007, message: "CAPABILITY_UNSUPPORTED", data: { code_name: "CAPABILITY_UNSUPPORTED" },
+        } });
+      } else reply(ws, 3, { items: [{ session_id: "archive", archived: true }] });
+      await turn();
+      assert.deepEqual(JSON.parse(ws.sent[4]).params.session_ids, []);
+      reply(ws, 4, { subscription_key: "global", mode: "baseline", cut_gseq: "12" });
+      syncBaseline(ws, "global");
+      assert.deepEqual(await boot, { count: unsupported ? 0 : 1, listSupported: !unsupported });
+    } finally { client.disconnect(); }
   }
 });
 

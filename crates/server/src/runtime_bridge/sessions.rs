@@ -308,24 +308,41 @@ impl RuntimeService {
 
         let default_ws_display =
             Self::display_workspace_path(&self.workspaces_base_dir.join("default"));
-        let (items, workspaces) = self.store.read_with(move |c| {
+        let after = params
+            .get("after_gseq")
+            .map(|v| {
+                let n = crate::replay::decimal(v.as_str().ok_or_else(Error::invalid)?)?;
+                i64::try_from(n).map_err(|_| Error::invalid())
+            })
+            .transpose()?;
+        let (items, workspaces, directory_gseq) = self.store.read_with(move |c| {
+            // Capture the cut first. Concurrent commits can be listed early, but
+            // must never be skipped by the next incremental directory request.
+            let directory_gseq: i64 = c.query_row(
+                "SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",
+                [], |r| r.get(0),
+            )?;
             let mut q = c.prepare(
                 "SELECT s.id, s.workspace_id, w.path_display, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id, s.state,
                         s.created_at_ms, s.updated_at_ms, st.last_seq,
                         COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
-                        COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq
+                        COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
+                        (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id
                  FROM session s
                  JOIN stream st ON st.id = s.id
                  LEFT JOIN workspace w ON w.id = s.workspace_id
                  WHERE s.state <> 'deleted'
                    AND (?1 IS NULL OR s.workspace_id = ?1)
                    AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
-                 ORDER BY last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
+                   AND (?4 IS NULL OR last_event_gseq > ?4)
+                 ORDER BY CASE WHEN ?4 IS NOT NULL THEN last_event_gseq END ASC,
+                           last_active_at_ms DESC, last_event_gseq DESC, s.id DESC
                  LIMIT ?3",
             )?;
             let arch_flag: Option<i64> = archived.map(|b| if b { 1 } else { 0 });
-            let mut rows = q.query((workspace_id, arch_flag, limit as i64))?;
+            let mut rows = q.query((workspace_id, arch_flag, limit as i64, after))?;
             let mut out = Vec::new();
+            let mut through = after.unwrap_or(0);
             while let Some(r) = rows.next()? {
                 let ws_id: String = r.get(1)?;
                 let ws_path_raw: Option<String> = r.get(2)?;
@@ -336,6 +353,7 @@ impl RuntimeService {
                 let seq: i64 = r.get(11)?;
                 let last_active_at_ms: i64 = r.get(12)?;
                 let last_event_gseq: i64 = r.get(13)?;
+                through = last_event_gseq;
                 out.push(json!({
                     "session_id": r.get::<_, String>(0)?,
                     "workspace_id": ws_id,
@@ -352,6 +370,7 @@ impl RuntimeService {
                     "updated_at_ms": r.get::<_, i64>(10)?,
                     "last_active_at_ms": last_active_at_ms,
                     "last_event_gseq": last_event_gseq.to_string(),
+                    "active_run_id": r.get::<_, Option<String>>(14)?,
                 }));
             }
 
@@ -408,7 +427,13 @@ impl RuntimeService {
                 );
             }
 
-            Ok((out, ws_list))
+            // A limited delta must not acknowledge changes that did not fit.
+            let directory_gseq = if after.is_some() && out.len() == limit as usize {
+                directory_gseq.min(through)
+            } else {
+                directory_gseq
+            };
+            Ok((out, ws_list, directory_gseq))
         })?;
         let mut items = items;
         for item in &mut items {
@@ -416,7 +441,7 @@ impl RuntimeService {
                 item["selection_status"] = json!(self.registry.selection_status(&id));
             }
         }
-        Ok(json!({ "items": items, "workspaces": workspaces }))
+        Ok(json!({ "items": items, "workspaces": workspaces, "directory_gseq": directory_gseq.to_string() }))
     }
 
     pub fn session_get(&self, params: Value) -> Result<Value> {

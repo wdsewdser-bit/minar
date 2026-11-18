@@ -2005,6 +2005,339 @@ fn filtered_pages_and_pending_messages_have_fixed_budgets() {
     assert!(resumed.metrics.rows_read < 100);
 }
 #[tokio::test]
+async fn websocket_bootstrap_payload_for_45_sessions() {
+    use harness_server::runtime_bridge::{ProviderEntry, ProviderRegistry, RuntimeService};
+    use harness_types::{ProviderId, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget};
+
+    let mut f = Fixture::new();
+    let registry = Arc::new(ProviderRegistry::new(f.server.dispatcher.clone()));
+    for i in 0..12 {
+        registry.register(ProviderEntry {
+            id: format!("fixture-{i}"),
+            kind: "anthropic".into(),
+            base_url: "https://fixture.invalid".into(),
+            models: (0..8).map(|m| format!("model-{i}-{m}")).collect(),
+            has_key: false,
+            provider: None,
+        });
+    }
+    let runtime = Arc::new(
+        RuntimeService::new(
+            f.server.auth.store.clone(),
+            f.server.dispatcher.clone(),
+            registry,
+            vec![TierBindingInfo {
+                tier: Tier::Med,
+                primary: TierBindingTarget {
+                    provider_id: ProviderId::new("fixture-0"),
+                    model_id: "model-0-0".into(),
+                    default_thinking: ThinkingLevel::Medium,
+                },
+                fallback: None,
+            }],
+        )
+        .unwrap(),
+    );
+    let mut ids = Vec::new();
+    for i in 0..45 {
+        let id = runtime
+            .session_create(
+                &f.admin,
+                json!({"title": format!("Slow link session {i}"), "workspace_id": "default",
+            "command":{"id":format!("create-fixture-{i}"),"created_at_ms":auth::now_ms()}}),
+            )
+            .unwrap()["session_id"]
+            .as_str()
+            .unwrap()
+            .to_owned();
+        f.server
+            .dispatcher
+            .publish_session_listed(&id, &format!("Slow link session {i}"), auth::now_ms())
+            .unwrap();
+        history(&f, &id, 3, 11_500);
+        if i >= 35 {
+            f.server
+                .auth
+                .store
+                .write_with({
+                    let id = id.clone();
+                    move |tx, _| {
+                        tx.execute("UPDATE session SET state='archived' WHERE id=?1", [id])?;
+                        Ok(())
+                    }
+                })
+                .unwrap();
+        }
+        ids.push(id);
+    }
+    f.server = f.server.clone().with_runtime(runtime);
+    let running = Running::start(&f).await;
+    let mut totals = Vec::new();
+    for legacy in [true, false] {
+        let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+        let mut bytes = initialize(&mut ws).await.to_string().len();
+        let mut frames = 1;
+        let mut before_provider = None;
+        let mut snapshots = 0;
+        let mut directory_cut = Value::Null;
+        let methods = if legacy {
+            [
+                "session.list",
+                "event.subscribe",
+                "provider.list",
+                "tier.list",
+            ]
+        } else {
+            [
+                "provider.list",
+                "tier.list",
+                "session.list",
+                "event.subscribe",
+            ]
+        };
+        for method in methods {
+            let params = if method == "event.subscribe" {
+                let full = if legacy { &ids[..] } else { &ids[..1] };
+                json!({"session_ids":full,"include_global":true,"mode":"baseline"})
+            } else {
+                json!({})
+            };
+            let reply = call(&mut ws, method, method, params).await;
+            assert_eq!(reply["id"], method);
+            assert!(reply.get("result").is_some(), "{method}: {reply}");
+            bytes += reply.to_string().len();
+            frames += 1;
+            match method {
+                "session.list" => {
+                    let items = reply["result"]["items"].as_array().unwrap();
+                    directory_cut = reply["result"]["directory_gseq"].clone();
+                    assert_eq!(items.len(), 45);
+                    assert_eq!(
+                        items.iter().filter(|item| item["archived"] == true).count(),
+                        10
+                    );
+                }
+                "provider.list" => before_provider = Some(bytes),
+                "event.subscribe" => loop {
+                    let frame = recv(&mut ws).await;
+                    let len = frame.to_string().len();
+                    frames += 1;
+                    bytes += len;
+                    if frame["method"] == "subscription.synced" {
+                        break;
+                    }
+                    assert_eq!(frame["method"], "subscription.snapshot");
+                    snapshots += len;
+                },
+                _ => {}
+            }
+        }
+        eprintln!("45-session bootstrap {}: {bytes} JSON bytes, {frames} frames, {snapshots} snapshot bytes, {} cumulative bytes at provider.list",
+            if legacy { "before" } else { "after" }, before_provider.unwrap());
+        totals.push(bytes);
+        if !legacy {
+            let gseq = f.append(&ids[1], "message.checkpoint", json!({"text":"background"}));
+            let watermark = recv(&mut ws).await;
+            assert_eq!(watermark["method"], "subscription.watermark");
+            assert_eq!(watermark["params"]["gseq"], gseq.to_string());
+            let directory = call(
+                &mut ws,
+                "delta",
+                "session.list",
+                json!({"after_gseq":directory_cut}),
+            )
+            .await;
+            let changed = directory["result"]["items"].as_array().unwrap();
+            assert_eq!(changed.len(), 1);
+            assert_eq!(changed[0]["session_id"], ids[1]);
+            assert_eq!(changed[0]["last_event_gseq"], gseq.to_string());
+            assert!(changed[0].get("text").is_none());
+        }
+        drop(ws);
+    }
+    assert!(totals[0] > 1024 * 1024);
+    assert!(totals[1] * 10 < totals[0]);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn websocket_bounded_history_pages_pin_the_cut_and_stay_below_frame_budget() {
+    let f = Fixture::new();
+    history(&f, "s-a", 10, 52 * 1024);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let mut after = json!("0");
+    let mut seqs = Vec::new();
+    let mut pages = 0;
+    loop {
+        let frame = call(&mut ws, "archive", "session.events",
+            json!({"session_id":"s-a","after_seq":after,"before_seq":"11","limit":100,"bounded":true})).await;
+        assert!(frame.to_string().len() < harness_types::rpc::MAX_WS_FRAME_BYTES);
+        let result = &frame["result"];
+        assert_eq!(result["through_seq"], if pages == 0 { "10" } else { "11" });
+        pages += 1;
+        if pages == 1 {
+            history(&f, "s-a", 1, 52 * 1024);
+        }
+        seqs.extend(
+            result["events"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|event| event["seq"].as_str().unwrap().parse::<u64>().unwrap()),
+        );
+        after = result["next_cursor"].clone();
+        if after.is_null() {
+            break;
+        }
+    }
+    assert!(pages > 1);
+    assert_eq!(seqs, (1..=10).collect::<Vec<_>>());
+    drop(ws);
+    running.stop().await;
+}
+
+// Shape socket writes rather than depending on platform TCP buffer sizes.
+// Inject one 2.25s jitter spike mid-frame, then keep writing at 64 KiB/s.
+#[tokio::test(start_paused = true)]
+async fn websocket_slow_reader_receives_entire_baseline() {
+    use std::{
+        future::Future,
+        io,
+        pin::Pin,
+        task::{Context, Poll},
+    };
+    use tokio::io::{AsyncRead, AsyncWrite, DuplexStream, ReadBuf};
+    use tokio::time::{sleep, Sleep};
+
+    struct ShapedSocket {
+        io: DuplexStream,
+        sent: usize,
+        next: Option<Pin<Box<Sleep>>>,
+    }
+    impl AsyncRead for ShapedSocket {
+        fn poll_read(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &mut ReadBuf<'_>,
+        ) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_read(cx, buf)
+        }
+    }
+    impl AsyncWrite for ShapedSocket {
+        fn poll_write(
+            mut self: Pin<&mut Self>,
+            cx: &mut Context<'_>,
+            buf: &[u8],
+        ) -> Poll<io::Result<usize>> {
+            if let Some(delay) = &mut self.next {
+                if delay.as_mut().poll(cx).is_pending() {
+                    return Poll::Pending;
+                }
+                self.next = None;
+            }
+            let chunk = buf.len().min(4096);
+            match Pin::new(&mut self.io).poll_write(cx, &buf[..chunk]) {
+                Poll::Ready(Ok(n)) if n > 0 => {
+                    let jitter = if self.sent < 8192 && self.sent + n >= 8192 {
+                        2250
+                    } else {
+                        0
+                    };
+                    self.sent += n;
+                    self.next = Some(Box::pin(sleep(Duration::from_micros(
+                        n as u64 * 1_000_000 / 65536 + jitter * 1000,
+                    ))));
+                    Poll::Ready(Ok(n))
+                }
+                result => result,
+            }
+        }
+        fn poll_flush(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_flush(cx)
+        }
+        fn poll_shutdown(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+            Pin::new(&mut self.io).poll_shutdown(cx)
+        }
+    }
+    struct Once(Option<ShapedSocket>);
+    impl axum::serve::Listener for Once {
+        type Io = ShapedSocket;
+        type Addr = ();
+        async fn accept(&mut self) -> (Self::Io, ()) {
+            match self.0.take() {
+                Some(io) => (io, ()),
+                None => std::future::pending().await,
+            }
+        }
+        fn local_addr(&self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    let f = Fixture::new();
+    history(&f, "s-a", 80, 16 * 1024);
+    let (client, server) = tokio::io::duplex(8192);
+    let shaped = ShapedSocket {
+        io: server,
+        sent: 0,
+        next: None,
+    };
+    let router = f.server.clone().router();
+    let serving = tokio::spawn(async move {
+        axum::serve(Once(Some(shaped)), router).await.unwrap();
+    });
+    let mut request = "ws://127.0.0.1:8787/rpc".into_client_request().unwrap();
+    request.headers_mut().insert(
+        "authorization",
+        format!("Bearer {}", f.token).parse().unwrap(),
+    );
+    request
+        .headers_mut()
+        .insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::client_async(request, client)
+        .await
+        .unwrap();
+
+    let mut sequence = Vec::new();
+    let mut bytes = 0;
+    let start = tokio::time::Instant::now();
+    tokio::time::timeout(Duration::from_secs(55), async {
+        for (id, method, params) in [
+            ("init", "initialize", json!({"client":{"name":"test","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":[],"client_instance_id":"test"})),
+            ("sub", "event.subscribe", json!({"session_ids":["s-a"],"include_global":true,"mode":"baseline"})),
+        ] {
+            ws.send(Message::text(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}).to_string())).await.unwrap();
+            let reply = ws.next().await.unwrap().unwrap();
+            assert_eq!(serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["id"], id);
+        }
+        loop {
+            let frame = ws.next().await.expect("slow reader disconnected before subscription.synced")
+                .expect("slow reader transport failed before subscription.synced");
+            let Message::Text(text) = frame else { panic!("slow reader received {frame:?} before subscription.synced"); };
+            let message: Value = serde_json::from_str(&text).unwrap();
+            bytes += text.len();
+            if message["method"] == "subscription.synced" { break; }
+            assert_eq!(message["method"], "subscription.snapshot");
+            for event in message["params"]["timeline"].as_array().unwrap() {
+                sequence.push(event["seq"].as_str().unwrap().parse::<u64>().unwrap());
+            }
+        }
+        ws.send(Message::Ping(vec![42].into())).await.unwrap();
+        assert_eq!(ws.next().await.unwrap().unwrap(), Message::Pong(vec![42].into()));
+    }).await.expect("slow reader did not finish within the test budget");
+    assert!(bytes > 1024 * 1024);
+    assert_eq!(sequence, (1..=80).collect::<Vec<_>>());
+    eprintln!(
+        "slow reader: received {bytes} JSON bytes, all {} events, {:?} simulated",
+        sequence.len(),
+        start.elapsed()
+    );
+    serving.abort();
+}
+
+#[tokio::test]
 async fn websocket_large_baseline_chunks_sync_at_fixed_cut_then_deliver_concurrent_finalize() {
     let f = Fixture::new();
     history(&f, "s-a", 80, 16 * 1024);

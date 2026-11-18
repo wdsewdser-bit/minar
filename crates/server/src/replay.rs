@@ -443,7 +443,54 @@ impl Dispatcher {
         Ok(())
     }
 
-    fn page(&self, sub: &mut Subscription, pending: &mut Pending) -> Result<Vec<Value>> {
+    /// A read-only timeline page with the same byte budget and projections as baseline replay.
+    pub(crate) fn history_page(
+        &self,
+        session: &str,
+        after: u64,
+        before: Option<u64>,
+        limit: usize,
+    ) -> Result<Value> {
+        let bound = |n| i64::try_from(n).unwrap_or(i64::MAX);
+        let (through, after, cut) = self.store.read_with(|c| {
+            let mut query = c.prepare(
+                "SELECT last_seq,
+                   COALESCE((SELECT gseq FROM event WHERE stream_id=?1 AND seq<=?2 ORDER BY seq DESC LIMIT 1),0),
+                   COALESCE((SELECT gseq FROM event WHERE stream_id=?1 AND seq<=?3 ORDER BY seq DESC LIMIT 1),0)
+                 FROM stream WHERE id=?1",
+            )?;
+            let mut rows = query.query((session, bound(after), bound(before.map_or(u64::MAX, |n| n.saturating_sub(1)))))?;
+            Ok(rows.next()?.map(|row| Ok::<_, harness_store::StoreError>((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))).transpose()?)
+        })?.ok_or_else(Error::not_found)?;
+        let mut sub = Subscription {
+            sessions: BTreeSet::from([session.to_owned()]),
+            global: false,
+            manage: true,
+            key: String::new(),
+            through: after,
+            revs: BTreeMap::new(),
+            pending: None,
+            metrics: ReplayMetrics::default(),
+        };
+        let mut page = Pending {
+            cut,
+            after,
+            mode: Mode::Baseline,
+            events_done: after >= cut,
+            live: VecDeque::new(),
+            part: 0,
+            empty_baseline: false,
+        };
+        let events = self.page(&mut sub, &mut page, limit.min(PAGE_ROWS))?;
+        let next = if page.events_done {
+            None
+        } else {
+            events.last().and_then(|e| e.get("seq"))
+        };
+        Ok(json!({"events": events, "through_seq": through.to_string(), "next_cursor": next}))
+    }
+
+    fn page(&self, sub: &mut Subscription, pending: &mut Pending, row_limit: usize) -> Result<Vec<Value>> {
         if pending.events_done {
             return Ok(Vec::new());
         }
@@ -470,7 +517,7 @@ impl Dispatcher {
                 SELECT e.gseq,CASE WHEN length(CAST((CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END) AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
                 THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END)) END
                 FROM selected JOIN event e ON e.gseq=selected.gseq ORDER BY e.gseq")?;
-            let mut rows=q.query((streams,after,h,manage,PAGE_ROWS as u64,ROW_BYTES as u64))?;
+            let mut rows=q.query((streams,after,h,manage,row_limit as u64,ROW_BYTES as u64))?;
             let mut out=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;
             while let Some(r)=rows.next()? {
                 read+=1;let gseq:u64=r.get(0)?;let raw:Option<String>=r.get(1)?;
@@ -479,7 +526,7 @@ impl Dispatcher {
                 if bytes+raw.len()>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read,decoded,floor));}
                 bytes+=raw.len();decoded+=raw.len() as u64;out.push(serde_json::from_str::<Value>(&raw)?);last=gseq;
             }
-            Ok((Some(out),last,read<(PAGE_ROWS as u64)||last==h,read,decoded,floor))
+            Ok((Some(out),last,read<(row_limit as u64)||last==h,read,decoded,floor))
         })?;
         if pending.mode != Mode::Baseline && after < floor.saturating_sub(1) {
             return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));
@@ -519,7 +566,7 @@ impl Dispatcher {
         let Some(mut pending) = sub.pending.take() else {
             return Ok(Vec::new());
         };
-        let events = self.page(sub, &mut pending)?;
+        let events = self.page(sub, &mut pending, PAGE_ROWS)?;
         let mut out = Vec::new();
         let mut bytes = 0;
         if pending.mode == Mode::Baseline {

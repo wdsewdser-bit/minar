@@ -43,6 +43,9 @@ pub(super) const ROUTES: &[Route] = &[
             if limit == 0 || limit > 500 {
                 return Err(Error::invalid());
             }
+            if params.get("bounded") == Some(&Value::Bool(true)) {
+                return server.dispatcher.history_page(session, after, before, limit as usize);
+            }
             let events = server
                 .auth
                 .store

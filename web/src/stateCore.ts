@@ -309,7 +309,8 @@ export type StateAction =
   | { type: "stream.snapshot"; block: LiveBlock }
   | { type: "watermark.update"; cursor: Cursor }
   | { type: "session.select"; sessionId: string; title?: string }
-  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[] }
+  | { type: "session.history_loaded"; sessionId: string; events: DurableEvent[] }
+  | { type: "session.directory_synced"; items: SessionDirectoryItem[]; workspaces?: WorkspaceInfo[]; openedArchive?: string | null }
   | { type: "session.deleted"; sessionId: string }
   | { type: "capability.unsupported"; method: string; message?: string }
   | {
@@ -881,6 +882,17 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       };
     }
 
+    case "session.history_loaded": {
+      const current = state.sessions[action.sessionId];
+      if (!current?.archived) return state;
+      const history = action.events.reduce(applyEventToSession, current);
+      // This is an archive view, not a live stream; older events cannot change its directory status.
+      return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
+        ...history, archived: true, activeRunId: null, title: current.title, liveBlocks: {},
+        pendingPermissions: [], baseline_tier: current.baseline_tier, active_tier: current.active_tier,
+      } } };
+    }
+
     case "session.select": {
       return {
         ...state,
@@ -909,20 +921,18 @@ export function reduceState(state: AppState, action: StateAction): AppState {
             ? item.seq
             : prev.lastSeq;
         // 目录响应可能比会话事件晚到；较旧的目录快照不能把标题改回占位符。
-        // A directory response can arrive after newer session events; an older snapshot must not revert the title.
-        const staleTitle =
-          typeof item.title === "string" &&
-          Boolean(prev.lastEventGseq) &&
-          compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
+        // Do not let an older directory reply overwrite newer timeline state.
+        const stale = compareDecimal(item.last_event_gseq ?? "0", prev.lastEventGseq ?? "0") < 0;
         nextSessions[sid] = {
           ...prev,
+          activeRunId: !stale && item.active_run_id !== undefined ? item.active_run_id : prev.activeRunId,
           workspaceId: item.workspace_id ?? prev.workspaceId,
           workspacePath: item.workspace_path ?? prev.workspacePath,
-          title: staleTitle ? prev.title : (item.title ?? prev.title),
-          baseline_tier: item.baseline_tier ?? prev.baseline_tier,
-          active_tier: item.active_tier ?? prev.active_tier,
+          title: stale ? prev.title : (item.title ?? prev.title),
+          baseline_tier: stale ? prev.baseline_tier : (item.baseline_tier ?? prev.baseline_tier),
+          active_tier: stale ? prev.active_tier : (item.active_tier ?? prev.active_tier),
           archived:
-            typeof item.archived === "boolean"
+            stale ? prev.archived : typeof item.archived === "boolean"
               ? item.archived
               : item.state === "archived"
                 ? true
@@ -936,7 +946,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       const keepActive =
         state.activeSessionId &&
         nextSessions[state.activeSessionId] &&
-        !nextSessions[state.activeSessionId].archived
+        (!nextSessions[state.activeSessionId].archived || state.activeSessionId === action.openedArchive)
           ? state.activeSessionId
           : null;
       const activeSessionId =

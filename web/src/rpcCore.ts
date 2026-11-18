@@ -1,3 +1,4 @@
+import type { ProviderStatus } from "./providerCore.ts";
 import { randomUuid } from "./uuid.ts";
 import type {
   AuthSessionInfo,
@@ -6,6 +7,10 @@ import type {
   InitializeResult,
   LiveBlock,
   SnapshotChunk,
+  ModelPoolItem,
+  TierBindingInfo,
+  SessionDirectoryItem,
+  WorkspaceInfo,
   StreamDelta,
 } from "./types.ts";
 
@@ -174,6 +179,7 @@ export interface RpcClientOptions {
   maxReconnectDelayMs?: number;
   onStatusChange?: (status: "disconnected" | "connecting" | "connected" | "error", detail?: string) => void;
   onInitialized?: (init: InitializeResult) => void;
+  onReconnect?: () => Promise<void>;
   onNotification?: (note: RpcNotification) => void;
   onCapabilityUnsupported?: (method: string, err: RpcError) => void;
   /** 握手失败后的会话探测；默认请求 /auth/session / Session probe used when the handshake never opens. */
@@ -230,6 +236,9 @@ export class HarnessRpcClient {
   private subscribePhase: "idle" | "baseline_pending" | "resume_pending" | "live" = "idle";
   private subscribedSessions: string[] = [];
   private includeGlobal = true;
+  private timelineTarget: string | null = null;
+  private timelineInFlight: Promise<void> | null = null;
+  private timelineSync?: { resolve: () => void; reject: (error: Error) => void };
 
   public initResult: InitializeResult | null = null;
   public appliedCursor: Cursor | null = null;
@@ -322,6 +331,7 @@ export class HarnessRpcClient {
         // Discard any incomplete baseline chunks on disconnect
         this.assembler.discard();
         this.subscribePhase = "idle";
+        this.timelineSync?.reject(new Error("WebSocket closed during subscription"));
         this.initResult = null;
         for (const [, p] of this.pending) {
           p.reject(new Error(`WebSocket closed (${ev?.code ?? 1006})`));
@@ -364,6 +374,7 @@ export class HarnessRpcClient {
     }
     this.assembler.discard();
     this.subscribePhase = "idle";
+    this.timelineSync?.reject(new Error("Connection disconnected"));
     for (const [, pending] of this.pending) pending.reject(new Error("Connection disconnected"));
     this.pending.clear();
     this.inFlightMutations.clear();
@@ -415,9 +426,10 @@ export class HarnessRpcClient {
     this.reconnectTimer = setTimeout(() => {
       this.reconnectTimer = null;
       this.connect()
-        .then(() => {
+        .then(async () => {
+          if (this.opts.onReconnect) return this.opts.onReconnect();
           if (this.subscribedSessions.length > 0 || this.includeGlobal) {
-            return this.subscribe(this.subscribedSessions, this.includeGlobal);
+            await this.subscribe(this.subscribedSessions, this.includeGlobal);
           }
           return undefined;
         })
@@ -425,6 +437,32 @@ export class HarnessRpcClient {
           // scheduleReconnect will trigger on close if needed
         });
     }, delay);
+  }
+
+  /** Keep only one timeline subscribed. Serialize changes through the replay barrier,
+   * not merely the RPC acceptance, so a new selection cannot discard in-flight chunks. */
+  setTimelineSession(id: string | null): Promise<void> {
+    this.timelineTarget = id;
+    if (this.timelineInFlight) return this.timelineInFlight;
+    const run = async () => {
+      while (this.isConnected) {
+        const target = this.timelineTarget;
+        const same = target === null ? this.subscribedSessions.length === 0
+          : this.subscribedSessions.length === 1 && this.subscribedSessions[0] === target;
+        if (same && this.subscribePhase === "live") return;
+        if (!same) this.appliedCursor = null;
+        const synced = new Promise<void>((resolve, reject) => { this.timelineSync = { resolve, reject }; });
+        try {
+          await Promise.all([this.subscribe(target ? [target] : [], true), synced]);
+        } finally {
+          this.timelineSync = undefined;
+        }
+        if (target === this.timelineTarget) return;
+      }
+    };
+    // Set the in-flight marker before a synchronous WebSocket callback can reenter.
+    this.timelineInFlight = Promise.resolve().then(run).finally(() => { this.timelineInFlight = null; });
+    return this.timelineInFlight;
   }
 
   getSubscribedSessions(): string[] {
@@ -628,6 +666,7 @@ export class HarnessRpcClient {
             log_epoch: logEpoch,
             gseq: baseline.cutGseq,
           };
+          this.timelineSync?.resolve();
           this.opts.onNotification?.({ type: "baseline.commit", baseline, logEpoch });
         }
         break;
@@ -646,6 +685,7 @@ export class HarnessRpcClient {
               log_epoch: epoch,
               gseq: baseline.cutGseq,
             };
+            this.timelineSync?.resolve();
             this.opts.onNotification?.({
               type: "baseline.commit",
               baseline,
@@ -655,6 +695,7 @@ export class HarnessRpcClient {
         } else {
           this.subscribePhase = "live";
           this.appliedCursor = { subscription_key: subKey, log_epoch: epoch, gseq };
+          this.timelineSync?.resolve();
           this.opts.onNotification?.({
             type: "resume.synced",
             subscriptionKey: subKey,
@@ -748,23 +789,79 @@ export async function pairConsume(
   return await res.json();
 }
 
-export async function bootstrapSessionSubscription(
-  client: HarnessRpcClient,
-  onError?: (err: unknown) => void,
-): Promise<string[]> {
-  let ids: string[] = [];
-  try {
-    const res = await client.call<{ items?: Array<{ session_id: string }> }>("session.list", {});
-    if (Array.isArray(res?.items)) {
-      ids = res.items.map((item) => item.session_id).filter(Boolean);
-    }
-  } catch (err) {
-    if (!(err instanceof RpcError && err.isCapabilityUnsupported)) {
-      onError?.(err);
-    }
+export interface SessionDirectory {
+  items?: SessionDirectoryItem[];
+  workspaces?: WorkspaceInfo[];
+  directory_gseq?: string;
+}
+
+type CatalogTargets = {
+  onProviders: (providers: ProviderStatus[]) => void;
+  onTiers: (tiers: TierBindingInfo[], models: ModelPoolItem[]) => void;
+};
+
+export async function refreshProviderCatalog(client: HarnessRpcClient, targets: CatalogTargets) {
+  const replies = await Promise.allSettled([
+    client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => targets.onProviders(reply.items)),
+    client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) =>
+      targets.onTiers(reply.tiers, reply.available_models)),
+  ]);
+  for (const reply of replies) {
+    if (reply.status === "rejected") throw reply.reason;
   }
-  await client.subscribe(ids, true);
-  return ids;
+}
+
+export async function bootstrapSessionSubscription(client: HarnessRpcClient, options: CatalogTargets & {
+  applyDirectory: (directory: SessionDirectory) => void;
+  activeSession: () => string | null;
+  onError?: (err: unknown) => void;
+}): Promise<{ count: number; listSupported: boolean }> {
+  // Never put catalog replies behind a baseline; automatic reconnect uses this same path.
+  const connection = client.initResult;
+  const report = (err: unknown) => {
+    if (!(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
+  };
+  await refreshProviderCatalog(client, options).catch(report);
+  if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
+  let items: SessionDirectoryItem[] = [];
+  let listSupported = false;
+  try {
+    const directory = await client.call<SessionDirectory>("session.list", {});
+    items = Array.isArray(directory?.items) ? directory.items : [];
+    if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
+    options.applyDirectory(directory);
+    listSupported = true;
+  } catch (err) {
+    report(err);
+  }
+  if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
+  const active = options.activeSession();
+  const selected = items.find((item) => item.session_id === active);
+  const isOpen = (item: SessionDirectoryItem) => item.session_id && !item.archived && item.state !== "archived";
+  const timeline = selected ? (isOpen(selected) ? selected.session_id : null) : items.find(isOpen)?.session_id ?? null;
+  await client.setTimelineSession(timeline);
+  return { count: items.length, listSupported };
+}
+
+/** Read-only history for an explicitly opened archive, independent of the live subscription cursor. */
+export async function readArchivedSession(client: HarnessRpcClient, id: string, stillOpen: () => boolean,
+  apply: (events: DurableEvent[]) => void): Promise<void> {
+  let after = "0";
+  let through: string | undefined;
+  const history: DurableEvent[] = [];
+  while (stillOpen()) {
+    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
+      "session.events", { session_id: id, after_seq: after, limit: 100, bounded: true,
+        ...(through === undefined ? {} : { before_seq: (BigInt(through) + 1n).toString() }) });
+    if (!stillOpen()) return;
+    through ??= page.through_seq;
+    history.push(...page.events);
+    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(through)) {
+      apply(history);
+      return;
+    }
+    after = page.next_cursor;
+  }
 }
 
 export async function sendComposerDraft(

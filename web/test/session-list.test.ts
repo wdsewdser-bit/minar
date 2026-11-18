@@ -29,6 +29,31 @@ function makeEvt(
   };
 }
 
+test("lightweight directory deltas preserve background run dots, activity and title without loading history", () => {
+  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
+    { session_id: "open", seq: "8", last_event_gseq: "8", last_active_at_ms: 4000 },
+    { session_id: "background", title: "Idle", seq: "1", last_event_gseq: "1", last_active_at_ms: 1000, active_run_id: null },
+  ] });
+  state = reduceState(state, { type: "session.directory_synced", items: [
+    { session_id: "background", title: "Started", seq: "2", last_event_gseq: "9", last_active_at_ms: 5000, active_run_id: "run-1" },
+  ] });
+  assert.equal(state.activeSessionId, "open");
+  assert.equal(partitionSessions(state.sessions).active[0].session_id, "background");
+  assert.equal(state.sessions.background.activeRunId, "run-1");
+  assert.equal(state.sessions.background.lastEventGseq, "9");
+  assert.deepEqual(state.sessions.background.events, []);
+  state = reduceState(state, { type: "session.directory_synced", items: [
+    { session_id: "background", title: "Stale", last_event_gseq: "1", active_run_id: null },
+  ] });
+  assert.equal(state.sessions.background.activeRunId, "run-1");
+  assert.equal(state.sessions.background.title, "Started");
+  state = reduceState(state, { type: "session.directory_synced", items: [
+    { session_id: "background", last_event_gseq: "10", last_active_at_ms: 6000, active_run_id: null },
+  ] });
+  assert.equal(state.sessions.background.activeRunId, null);
+  assert.equal(state.sessions.background.lastEventGseq, "10");
+});
+
 test("new sessions sort to the top and reorder in real time on user message and turn completion", () => {
   let state = createInitialState();
   state = reduceState(state, {
