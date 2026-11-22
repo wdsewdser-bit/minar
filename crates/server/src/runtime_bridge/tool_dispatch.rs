@@ -546,6 +546,7 @@ impl SessionToolRunner {
                         tracked_op_succeeded: false,
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
+                        h_summary: Default::default(),
                     };
                     let exec_res = runner.exec(
                         &call_id_str,
@@ -572,6 +573,7 @@ impl SessionToolRunner {
                         host.tracked_op_succeeded,
                         host.slump_outcomes,
                         host.images,
+                        host.h_summary,
                     ))
                 });
 
@@ -586,7 +588,7 @@ impl SessionToolRunner {
                     .unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary)) => {
                         let pf_status = report
                             .preflight
                             .as_ref()
@@ -616,6 +618,7 @@ impl SessionToolRunner {
                         }
                         match exec_res {
                             Ok(outcome) if outcome.ok => {
+                                let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
                                 let mut out_obj = serde_json::Map::new();
                                 out_obj.insert("ok".to_owned(), Value::Bool(true));
                                 out_obj.insert("value".to_owned(), outcome.value);
@@ -663,6 +666,7 @@ impl SessionToolRunner {
                                         "output": out_str.chars().take(16000).collect::<String>(),
                                         "output_truncated": out_str.chars().count() > 16000,
                                         "display": display,
+                                        "h_summary": summary,
                                     }),
                                     None,
                                     auth::now_ms(),
@@ -681,6 +685,7 @@ impl SessionToolRunner {
                                 }
                             }
                             Ok(outcome) => {
+                                let summary = h_summary.finish(&outcome.logs, Some(&outcome.value));
                                 let err = outcome.error.unwrap_or(RunCodeErrorInfo {
                                     code: "EXEC_ERROR".to_owned(),
                                     message: "run_code execution failed".to_owned(),
@@ -704,6 +709,7 @@ impl SessionToolRunner {
                                         "name": name,
                                         "error": err_summary,
                                         "effect_class": effect_class,
+                                        "h_summary": summary,
                                     }),
                                     None,
                                     auth::now_ms(),
@@ -722,6 +728,7 @@ impl SessionToolRunner {
                                 }
                             }
                             Err(err) => {
+                                let summary = h_summary.finish(&[], None);
                                 let err_info = encode_tools_error_info(&err);
                                 let err_summary =
                                     format!("{}: {}", err_info.code, err_info.message);
@@ -738,6 +745,7 @@ impl SessionToolRunner {
                                         "name": name,
                                         "error": err_summary,
                                         "effect_class": effect_class,
+                                        "h_summary": summary,
                                     }),
                                     None,
                                     auth::now_ms(),

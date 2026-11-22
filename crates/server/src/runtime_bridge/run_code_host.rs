@@ -18,8 +18,261 @@ pub(super) fn session_logs_result(store: &Store, session_id: &str, input: &Value
     json!({ "session_id": session_id, "count": entries.len(), "entries": entries })
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct GrepSummary {
+    pub calls: usize,
+    pub context_lines_calls: usize,
+    pub rev_short_calls: usize,
+    pub before_calls: usize,
+    pub after_calls: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct EditSummary {
+    pub calls: usize,
+    pub multi_hunk_calls: usize,
+    pub total_hunks: usize,
+    pub expected_rev_calls: usize,
+    pub object_overload_calls: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct WriteSummary {
+    pub calls: usize,
+    pub cas_calls: usize,
+    pub force_calls: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct ReadSummary {
+    pub calls: usize,
+    pub ranged_calls: usize,
+    pub whole_file_calls: usize,
+    pub outline_calls: usize,
+    pub overlap_calls: usize,
+    pub total_lines_read: usize,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub(super) struct HSummary {
+    pub total_calls: usize,
+    pub by_tool: BTreeMap<String, usize>,
+    pub error_count: usize,
+    pub error_codes: BTreeMap<String, usize>,
+    pub grep: GrepSummary,
+    pub edit: EditSummary,
+    pub write: WriteSummary,
+    pub read: ReadSummary,
+    pub logs_bytes: usize,
+    pub value_bytes: usize,
+}
+
+#[derive(Clone, Debug, Default)]
+pub(super) struct HSummaryTracker {
+    summary: HSummary,
+    /// In-memory only (not serialized): (normalized_path, rev) -> [(start_line, end_line)].
+    seen_reads: HashMap<(String, String), Vec<(usize, usize)>>,
+}
+
+struct CallMeta {
+    fallback_path: String,
+    read_outline_only: bool,
+    read_has_range: bool,
+    grep_has_context_lines: bool,
+    edit_hunks: usize,
+    edit_has_expected_rev: bool,
+    edit_object_overload: bool,
+    write_has_expected_rev: bool,
+    write_force: bool,
+}
+
+impl HSummaryTracker {
+    fn extract_meta(canonical: &str, args: &Value) -> CallMeta {
+        CallMeta {
+            fallback_path: args
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or_default()
+                .to_owned(),
+            read_outline_only: canonical == "read"
+                && args
+                    .get("outline_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            read_has_range: canonical == "read"
+                && (args.get("start").is_some_and(|v| !v.is_null())
+                    || args.get("end").is_some_and(|v| !v.is_null())),
+            grep_has_context_lines: canonical == "grep"
+                && args
+                    .get("context_lines")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0),
+            edit_hunks: if canonical == "edit" {
+                args.get("edits").and_then(Value::as_array).map_or(0, Vec::len)
+            } else {
+                0
+            },
+            edit_has_expected_rev: canonical == "edit"
+                && args
+                    .get("expected_rev")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+            edit_object_overload: canonical == "edit"
+                && args
+                    .get("_object_overload")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false),
+            write_has_expected_rev: canonical == "write"
+                && args
+                    .get("expected_rev")
+                    .and_then(Value::as_str)
+                    .is_some_and(|s| !s.is_empty()),
+            write_force: canonical == "write"
+                && args.get("force").and_then(Value::as_bool).unwrap_or(false),
+        }
+    }
+
+    fn record_call(
+        &mut self,
+        canonical: &str,
+        meta: &CallMeta,
+        res: std::result::Result<&Value, &ToolsError>,
+    ) {
+        self.summary.total_calls += 1;
+        *self.summary.by_tool.entry(canonical.to_owned()).or_insert(0) += 1;
+
+        match canonical {
+            "grep" => {
+                self.summary.grep.calls += 1;
+                if meta.grep_has_context_lines {
+                    self.summary.grep.context_lines_calls += 1;
+                }
+                if let Ok(val) = res {
+                    if let Some(matches) = val.get("matches").and_then(Value::as_array) {
+                        if matches.iter().any(|m| {
+                            m.get("rev_short")
+                                .and_then(Value::as_str)
+                                .is_some_and(|s| !s.is_empty())
+                        }) {
+                            self.summary.grep.rev_short_calls += 1;
+                        }
+                        if matches.iter().any(|m| {
+                            m.get("before")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                        }) {
+                            self.summary.grep.before_calls += 1;
+                        }
+                        if matches.iter().any(|m| {
+                            m.get("after")
+                                .and_then(Value::as_array)
+                                .is_some_and(|a| !a.is_empty())
+                        }) {
+                            self.summary.grep.after_calls += 1;
+                        }
+                    }
+                }
+            }
+            "edit" => {
+                self.summary.edit.calls += 1;
+                self.summary.edit.total_hunks += meta.edit_hunks;
+                if meta.edit_hunks > 1 {
+                    self.summary.edit.multi_hunk_calls += 1;
+                }
+                if meta.edit_has_expected_rev {
+                    self.summary.edit.expected_rev_calls += 1;
+                }
+                if meta.edit_object_overload {
+                    self.summary.edit.object_overload_calls += 1;
+                }
+            }
+            "write" => {
+                self.summary.write.calls += 1;
+                if meta.write_has_expected_rev {
+                    self.summary.write.cas_calls += 1;
+                }
+                if meta.write_force {
+                    self.summary.write.force_calls += 1;
+                }
+            }
+            "read" => {
+                self.summary.read.calls += 1;
+                if meta.read_outline_only {
+                    self.summary.read.outline_calls += 1;
+                } else if meta.read_has_range {
+                    self.summary.read.ranged_calls += 1;
+                } else {
+                    self.summary.read.whole_file_calls += 1;
+                }
+                if let Ok(val) = res {
+                    if !meta.read_outline_only {
+                        let path = val
+                            .get("path")
+                            .and_then(Value::as_str)
+                            .unwrap_or(&meta.fallback_path);
+                        let rev = val
+                            .get("rev_short")
+                            .and_then(Value::as_str)
+                            .filter(|s| !s.is_empty())
+                            .or_else(|| val.get("blake3").and_then(Value::as_str))
+                            .unwrap_or("");
+                        let start = val.get("start_line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        let end = val.get("end_line").and_then(Value::as_u64).unwrap_or(0) as usize;
+                        if start > 0 && end >= start {
+                            self.summary.read.total_lines_read += end - start + 1;
+                        }
+                        if !path.is_empty() && !rev.is_empty() {
+                            let ranges = self
+                                .seen_reads
+                                .entry((path.to_owned(), rev.to_owned()))
+                                .or_default();
+                            if ranges.iter().any(|&(ps, pe)| ps <= end && start <= pe) {
+                                self.summary.read.overlap_calls += 1;
+                            }
+                            ranges.push((start, end));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Err(err) = res {
+            self.summary.error_count += 1;
+            let code = encode_tools_error_info(err).code;
+            *self.summary.error_codes.entry(code).or_insert(0) += 1;
+        }
+    }
+
+    pub(super) fn finish(mut self, logs: &[String], value: Option<&Value>) -> HSummary {
+        self.summary.logs_bytes = logs.iter().map(String::len).sum();
+        self.summary.value_bytes = value
+            .and_then(|v| serde_json::to_string(v).ok())
+            .map_or(0, |s| s.len());
+        self.summary
+    }
+}
+
 impl RunCodeHost for SessionRunCodeHost {
     fn call_tool(
+        &mut self,
+        tool: &str,
+        mut args: Value,
+        cancel: Option<CancelToken>,
+    ) -> std::result::Result<Value, ToolsError> {
+        let canonical = tool.strip_prefix("h.").unwrap_or(tool);
+        let meta = HSummaryTracker::extract_meta(canonical, &args);
+        if let Some(obj) = args.as_object_mut() {
+            obj.remove("_object_overload");
+        }
+        let res = self.call_tool_inner(tool, args, cancel);
+        self.h_summary.record_call(canonical, &meta, res.as_ref());
+        res
+    }
+}
+
+impl SessionRunCodeHost {
+    fn call_tool_inner(
         &mut self,
         tool: &str,
         args: Value,
@@ -261,4 +514,262 @@ pub(super) fn format_run_code_failure_json(
         })
         .to_string()
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_bridge::w11_review_tests::Fixture;
+
+    #[test]
+    fn h_summary_tracker_counts_errors_flags_overlaps_and_bytes() {
+        let mut tracker = HSummaryTracker::default();
+
+        // 1) h.read [1..10] rev1
+        let m1 = HSummaryTracker::extract_meta("read", &json!({ "path": "a.rs", "start": 1, "end": 10 }));
+        let r1 = json!({ "path": "a.rs", "rev_short": "rev1", "start_line": 1, "end_line": 10 });
+        tracker.record_call("read", &m1, Ok(&r1));
+
+        // 2) h.read [5..15] rev1 -> overlaps [1..10]
+        let m2 = HSummaryTracker::extract_meta("read", &json!({ "path": "a.rs", "start": 5, "end": 15 }));
+        let r2 = json!({ "path": "a.rs", "rev_short": "rev1", "start_line": 5, "end_line": 15 });
+        tracker.record_call("read", &m2, Ok(&r2));
+
+        // 3) h.read [16..20] rev1 -> disjoint
+        let m3 = HSummaryTracker::extract_meta("read", &json!({ "path": "a.rs", "start": 16, "end": 20 }));
+        let r3 = json!({ "path": "a.rs", "rev_short": "rev1", "start_line": 16, "end_line": 20 });
+        tracker.record_call("read", &m3, Ok(&r3));
+
+        // 4) h.read [1..10] rev2 -> different version, not an overlap
+        let m4 = HSummaryTracker::extract_meta("read", &json!({ "path": "a.rs", "start": 1, "end": 10 }));
+        let r4 = json!({ "path": "a.rs", "rev_short": "rev2", "start_line": 1, "end_line": 10 });
+        tracker.record_call("read", &m4, Ok(&r4));
+
+        // 5) h.read outline_only -> should not count as overlap
+        let m5 = HSummaryTracker::extract_meta("read", &json!({ "path": "a.rs", "outline_only": true }));
+        let r5 = json!({ "path": "a.rs", "rev_short": "rev2", "start_line": 1, "end_line": 20 });
+        tracker.record_call("read", &m5, Ok(&r5));
+
+        // 6) h.read whole file on b.rs
+        let m6 = HSummaryTracker::extract_meta("read", &json!({ "path": "b.rs" }));
+        let r6 = json!({ "path": "b.rs", "rev_short": "revb", "start_line": 1, "end_line": 5 });
+        tracker.record_call("read", &m6, Ok(&r6));
+
+        // 7) h.grep with context_lines + rev_short/before/after in result
+        let mg = HSummaryTracker::extract_meta("grep", &json!({ "pattern": "fn", "context_lines": 2 }));
+        let rg = json!({
+            "matches": [{
+                "path": "a.rs",
+                "line": 3,
+                "text": "fn main() {}",
+                "rev_short": "rev1",
+                "before": [{ "line": 2, "text": "//" }],
+                "after": [{ "line": 4, "text": "}" }]
+            }]
+        });
+        tracker.record_call("grep", &mg, Ok(&rg));
+
+        // 8) h.edit multi-hunk + expected_rev + object overload
+        let me = HSummaryTracker::extract_meta(
+            "edit",
+            &json!({
+                "path": "a.rs",
+                "edits": [{ "start": 1, "end": 1 }, { "start": 5, "end": 5 }],
+                "expected_rev": "rev1",
+                "_object_overload": true
+            }),
+        );
+        let re = json!({ "path": "a.rs", "after_rev_short": "rev2" });
+        tracker.record_call("edit", &me, Ok(&re));
+
+        // 9) h.write CAS ok
+        let mw1 = HSummaryTracker::extract_meta(
+            "write",
+            &json!({ "path": "c.rs", "content": "x", "expected_rev": "rev0" }),
+        );
+        tracker.record_call("write", &mw1, Ok(&json!({ "path": "c.rs" })));
+
+        // 10) h.write error (simulating caught JS error)
+        let mw2 = HSummaryTracker::extract_meta(
+            "write",
+            &json!({ "path": "c.rs", "content": "x", "force": true }),
+        );
+        let err = ToolsError::PermissionDenied("PERMISSION_DENIED: denied".to_owned());
+        tracker.record_call("write", &mw2, Err(&err));
+
+        let logs = vec!["hello".to_owned(), "世界".to_owned()];
+        let val = json!({ "ok": 1 });
+        let summary = tracker.finish(&logs, Some(&val));
+
+        assert_eq!(summary.total_calls, 10);
+        assert_eq!(summary.by_tool.get("read"), Some(&6));
+        assert_eq!(summary.by_tool.get("grep"), Some(&1));
+        assert_eq!(summary.by_tool.get("edit"), Some(&1));
+        assert_eq!(summary.by_tool.get("write"), Some(&2));
+        assert_eq!(summary.error_count, 1);
+        assert_eq!(summary.error_codes.get("PERMISSION_DENIED"), Some(&1));
+
+        assert_eq!(summary.read.calls, 6);
+        assert_eq!(summary.read.ranged_calls, 4);
+        assert_eq!(summary.read.whole_file_calls, 1);
+        assert_eq!(summary.read.outline_calls, 1);
+        assert_eq!(summary.read.overlap_calls, 1);
+        assert_eq!(summary.read.total_lines_read, 10 + 11 + 5 + 10 + 5);
+
+        assert_eq!(summary.grep.calls, 1);
+        assert_eq!(summary.grep.context_lines_calls, 1);
+        assert_eq!(summary.grep.rev_short_calls, 1);
+        assert_eq!(summary.grep.before_calls, 1);
+        assert_eq!(summary.grep.after_calls, 1);
+
+        assert_eq!(summary.edit.calls, 1);
+        assert_eq!(summary.edit.multi_hunk_calls, 1);
+        assert_eq!(summary.edit.total_hunks, 2);
+        assert_eq!(summary.edit.expected_rev_calls, 1);
+        assert_eq!(summary.edit.object_overload_calls, 1);
+
+        assert_eq!(summary.write.calls, 2);
+        assert_eq!(summary.write.cas_calls, 1);
+        assert_eq!(summary.write.force_calls, 1);
+
+        assert_eq!(summary.logs_bytes, 11);
+        assert_eq!(summary.value_bytes, 8);
+
+        let serialized = serde_json::to_string(&summary).unwrap();
+        assert!(!serialized.contains("a.rs"));
+        assert!(!serialized.contains("b.rs"));
+        assert!(!serialized.contains("c.rs"));
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn h_summary_e2e_ipc_attaches_to_tool_state_without_changing_model_output() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        let lines: String = (1..=20).map(|i| format!("line_{i}
+")).collect();
+        std::fs::write(root.join("sample.txt"), &lines).unwrap();
+
+        let runner = SessionToolRunner::new(
+            sid.clone(),
+            "isolated".into(),
+            root.clone(),
+            f.service.store.clone(),
+            Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+            Arc::new(Mutex::new("auto_approve".into())),
+            f.service.dispatcher.clone(),
+            f.service.permissions.clone(),
+        );
+
+        let code = r#"
+            const r1 = await h.read("sample.txt", { start: 1, end: 5 });
+            const r2 = await h.read("sample.txt", { start: 3, end: 8 });
+            const g = await h.grep("line_10", { context_lines: 1 });
+            const ed = await h.edit({
+                path: "sample.txt",
+                edits: [
+                    { start: 1, end: 1, old_anchor: "line_1", new_text: "LINE_1" },
+                    { start: 2, end: 2, old_anchor: "line_2", new_text: "LINE_2" },
+                ],
+                expected_rev: r1.rev_short,
+            });
+            let caught = null;
+            try {
+                await h.write("sample.txt", "overwrite", { expected_rev: "00000000" });
+            } catch (e) {
+                caught = e.code;
+            }
+            console.log("log_entry");
+            return { ed_ok: !!ed.after_rev_short, caught, g_count: g.matches.length };
+        "#;
+
+        let res = runner
+            .execute(
+                CallId::new("rc-e2e-ok"),
+                "run_code".into(),
+                json!({ "code": code, "rationale": "Execute read/grep/edit/write CAS batch for h_summary verification." }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!res.is_error, "expected ok, got: {}", res.output);
+        assert!(!res.output.contains("h_summary"), "model output must not contain h_summary");
+        assert!(!res.output.contains("_object_overload"));
+
+        let parsed: Value = serde_json::from_str(&res.output).unwrap();
+        assert_eq!(parsed["ok"], true);
+        assert_eq!(parsed["value"], json!({ "ed_ok": true, "caught": "STALE_REVISION", "g_count": 1 }));
+        assert_eq!(parsed["logs"], json!(["log_entry"]));
+        assert!(parsed["applied_changes"].as_array().is_some_and(|a| a.len() == 1));
+
+        let states = f.events(&sid, "tool.state");
+        let completed = states
+            .iter()
+            .find(|e| e["call_id"] == "rc-e2e-ok" && e["state"] == "completed")
+            .expect("completed tool.state event");
+        let hs = &completed["h_summary"];
+        assert_eq!(hs["total_calls"], 5);
+        assert_eq!(hs["by_tool"]["read"], 2);
+        assert_eq!(hs["by_tool"]["grep"], 1);
+        assert_eq!(hs["by_tool"]["edit"], 1);
+        assert_eq!(hs["by_tool"]["write"], 1);
+        assert_eq!(hs["error_count"], 1);
+        assert_eq!(hs["error_codes"]["STALE_REVISION"], 1);
+        assert_eq!(hs["read"]["ranged_calls"], 2);
+        assert_eq!(hs["read"]["overlap_calls"], 1);
+        assert_eq!(hs["grep"]["context_lines_calls"], 1);
+        assert_eq!(hs["grep"]["rev_short_calls"], 1);
+        assert_eq!(hs["grep"]["before_calls"], 1);
+        assert_eq!(hs["grep"]["after_calls"], 1);
+        assert_eq!(hs["edit"]["multi_hunk_calls"], 1);
+        assert_eq!(hs["edit"]["total_hunks"], 2);
+        assert_eq!(hs["edit"]["expected_rev_calls"], 1);
+        assert_eq!(hs["edit"]["object_overload_calls"], 1);
+        assert_eq!(hs["write"]["cas_calls"], 1);
+        assert_eq!(hs["logs_bytes"], "log_entry".len());
+        assert_eq!(
+            hs["value_bytes"],
+            serde_json::to_string(&parsed["value"]).unwrap().len()
+        );
+
+        // Also verify failed run_code + >16k output truncation independence
+        let big_code = r#"
+            await h.read("sample.txt", { start: 1, end: 2 });
+            return "x".repeat(20000);
+        "#;
+        let big_res = runner
+            .execute(
+                CallId::new("rc-e2e-big"),
+                "run_code".into(),
+                json!({ "code": big_code, "rationale": "Verify output truncation keeps h_summary intact." }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!big_res.is_error);
+        let big_ev = f
+            .events(&sid, "tool.state")
+            .into_iter()
+            .find(|e| e["call_id"] == "rc-e2e-big" && e["state"] == "completed")
+            .expect("big completed event");
+        assert_eq!(big_ev["output_truncated"], true);
+        assert_eq!(big_ev["h_summary"]["total_calls"], 1);
+        assert_eq!(big_ev["h_summary"]["value_bytes"], 20002);
+
+        let fail_res = runner
+            .execute(
+                CallId::new("rc-e2e-fail"),
+                "run_code".into(),
+                json!({ "code": "await h.read('sample.txt'); throw new Error('boom');", "rationale": "Verify failed run_code still records h_summary." }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(fail_res.is_error);
+        let fail_ev = f
+            .events(&sid, "tool.state")
+            .into_iter()
+            .find(|e| e["call_id"] == "rc-e2e-fail" && e["state"] == "failed")
+            .expect("failed event");
+        assert_eq!(fail_ev["h_summary"]["total_calls"], 1);
+        assert_eq!(fail_ev["h_summary"]["by_tool"]["read"], 1);
+        assert_eq!(fail_ev["h_summary"]["error_count"], 0);
+    }
 }

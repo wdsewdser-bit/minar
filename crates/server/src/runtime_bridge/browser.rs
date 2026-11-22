@@ -297,6 +297,7 @@ mod tests {
             tracked_op_succeeded: false,
             slump_outcomes: vec![],
             observations: Default::default(),
+            h_summary: Default::default(),
         };
         let gateway_guard = runner.gateway.lock().unwrap();
         let task = tokio::task::spawn_blocking(move || {

@@ -345,6 +345,7 @@ struct SessionRunCodeHost {
     tracked_op_succeeded: bool,
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
     observations: crate::prefetch_outcome::TurnObservations,
+    pub(super) h_summary: run_code_host::HSummaryTracker,
 }
 
 struct RpcCancelHookGuard {

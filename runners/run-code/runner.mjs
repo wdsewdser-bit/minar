@@ -441,6 +441,7 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           path: filePathOrObj.path,
           edits: filePathOrObj.edits,
           expected_rev: filePathOrObj.expected_rev,
+          _object_overload: true,
         };
       } else {
         const expectedRev =
