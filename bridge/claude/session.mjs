@@ -378,6 +378,11 @@ export class ClaudeBridgeSession {
     this.lastTurnSummary = null;
 
     this.#emitEvent = options.emitEvent || (() => {});
+    // 额度接口与 Claude 桌面版共用账号限流：最多每分钟查一次，失败从 1 分钟指数退避到 60 分钟。
+    // The usage endpoint shares the account rate limit with the Claude app; poll sparingly and back off on failure.
+    this.#quotaMinMs = options.quotaMinIntervalMs ?? 60_000;
+    this.#quotaResultMinMs = options.quotaResultMinIntervalMs ?? 60_000;
+    this.#quotaBackoffMaxMs = options.quotaBackoffMaxMs ?? 60 * 60_000;
     this.#sdkQuery = options.sdkQuery || null;
     this.#sdkQueryLoader = options.sdkQueryLoader || defaultSdkQueryLoader;
     this.#sdkModuleLoader = options.sdkModuleLoader || null;
@@ -404,9 +409,18 @@ export class ClaudeBridgeSession {
   #quota = {windows:[],observed_at_ms:null,stale:true};
   #quotaPromise = null;
   #quotaAttempt = 0;
+  #quotaFailures = 0;
+  #quotaMinMs = 60_000;
+  #quotaResultMinMs = 60_000;
+  #quotaBackoffMaxMs = 60 * 60_000;
+  #quotaGapMs(force) {
+    const base = force ? this.#quotaResultMinMs : this.#quotaMinMs;
+    if (!this.#quotaFailures) return base;
+    return Math.max(base, Math.min(this.#quotaBackoffMaxMs, this.#quotaMinMs * 2 ** (this.#quotaFailures - 1)));
+  }
   async queryUsage(force = false) {
     if (this.#quotaPromise) return this.#quotaPromise;
-    if (!this.#activeQuery || (!force && Date.now()-this.#quotaAttempt<10000)) return this.#quota;
+    if (!this.#activeQuery || (this.#quotaAttempt && Date.now()-this.#quotaAttempt<this.#quotaGapMs(force))) return this.#quota;
     const method=this.#activeQuery.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET;
     if (typeof method !== 'function') return this.#quota;
     this.#quotaAttempt=Date.now();
@@ -415,9 +429,9 @@ export class ClaudeBridgeSession {
       try {
         const data=await Promise.race([method.call(this.#activeQuery,{skipBehaviors:true}),new Promise((_,reject)=>{timer=setTimeout(()=>reject(new Error('quota timeout')),1500);})]);
         const windows=usageWindows(data);
-        if (windows.length) this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};
-        else this.#quota={...this.#quota,stale:true};
-      } catch { this.#quota={...this.#quota,stale:true}; }
+        if (windows.length) {this.#quota={windows:mergeWindows(this.#quota.windows,windows),observed_at_ms:Date.now(),stale:false};this.#quotaFailures=0;}
+        else {this.#quota={...this.#quota,stale:true};this.#quotaFailures++;}
+      } catch { this.#quota={...this.#quota,stale:true}; this.#quotaFailures++; }
       finally {clearTimeout(timer);}
       this.emit('quota',this.#quota);
       return this.#quota;
