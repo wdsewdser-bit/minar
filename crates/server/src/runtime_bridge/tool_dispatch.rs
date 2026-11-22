@@ -103,6 +103,8 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.daemon_stop"
             | "session_logs"
             | "h.session_logs"
+            | "evidence_slice"
+            | "h.evidence_slice"
             | "browser"
             | "h.browser"
     )
@@ -131,7 +133,8 @@ pub(super) fn is_file_write_tool(name: &str) -> bool {
 fn tool_effect_class(name: &str) -> &'static str {
     match name {
         "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
-        | "h.daemon_logs" | "session_logs" | "h.session_logs" => "read",
+        | "h.daemon_logs" | "session_logs" | "h.session_logs" | "evidence_slice"
+        | "h.evidence_slice" => "read",
         "edit" | "h.edit" | "write" | "h.write" => "mutate",
         _ => "exec",
     }

@@ -857,3 +857,219 @@ fn file_change_prepared_lifecycle_and_preflight_status_update() {
     );
     assert_eq!(store.count_file_changes_in_phase(&ws, "prepared").expect("count"), 0);
 }
+
+#[test]
+fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8() {
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = StoreConfig::new(tmp.path());
+    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+    let store = Store::open(cfg).expect("open store");
+    let (dev, ws, sess_a) = setup_base(&store);
+
+    // Create second session B in the same workspace
+    let sess_b = SessionId::new("sess-contract-b");
+    store
+        .create_session(CreateSessionRequest {
+            session_id: sess_b.clone(),
+            workspace_id: ws.clone(),
+            title: "Session B".to_owned(),
+            baseline_tier: Tier::Med,
+            backend_id: "claude".to_owned(),
+            model_id: "claude-opus".to_owned(),
+            features_json: json!({}),
+            policy_json: json!({}),
+            settings_json: json!({}),
+            created_at_ms: 1005,
+            event_id: EventId::new("ev-sess-b-created"),
+            command: None,
+        })
+        .expect("create session B");
+
+    // 1. Exact range, multi-byte UTF-8 boundary, and truncated=false via output_meta
+    let utf8_body = "prefix:你好世界🚀suffix";
+    let body_ref = store
+        .put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8")
+        .expect("put utf8 blob");
+    let meta_clean = json!({
+        "job_id": "job-utf8-1",
+        "output_ref": body_ref,
+        "max_capture_bytes": 1048576,
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+    });
+    let meta_clean_ref = store
+        .put_blob(&serde_json::to_vec(&meta_clean).unwrap(), "application/json")
+        .expect("put clean meta");
+
+    store
+        .append_event_idempotent(
+            IdempotentCommand {
+                device_id: dev.clone(),
+                command_id: CommandId::new("cmd-ev-utf8-1"),
+                method: "job.changed".to_owned(),
+                params_hash: "h-utf8-1".to_owned(),
+                expected_seq: None,
+                created_at_ms: 1010,
+            },
+            AppendEventRequest {
+                event_id: EventId::new("ev-job-utf8-1"),
+                stream_id: StreamId::new(sess_a.as_str()),
+                event_type: "job.changed".to_owned(),
+                event_version: 1,
+                at_ms: 1010,
+                operation_id: None,
+                run_id: None,
+                payload_json: json!({
+                    "job_id": "job-utf8-1",
+                    "kind": "exec",
+                    "state": "succeeded",
+                    "output_refs": [body_ref, meta_clean_ref],
+                }),
+            },
+        )
+        .expect("append job.changed event");
+
+    // "prefix:" is 7 bytes; "你" is bytes 7..10, "好" is 10..13, "世" is 13..16, "界" is 16..19, "🚀" is 19..23, "suffix" is 23..29.
+    // Request limit=11 from offset=0 -> 0..11 lands inside "好" (10..13), must snap back to byte 10 ("prefix:你").
+    let s1 = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 0, Some(11))
+        .expect("slice s1");
+    assert_eq!(s1.blob_ref, body_ref.blake3);
+    assert_eq!(s1.offset, 0);
+    assert_eq!(s1.len, 10);
+    assert_eq!(s1.total_len, utf8_body.len());
+    assert_eq!(s1.text, "prefix:你");
+    assert!(!s1.eof);
+    assert!(!s1.truncated);
+    assert!(!s1.clipped);
+    assert_eq!(s1.content_type, "text/plain; charset=utf-8");
+
+    // Continue from s1.offset + s1.len = 10, limit=11 -> 10..21 lands inside "🚀" (19..23), must snap back to byte 19 ("好世界").
+    let s2 = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s1.offset + s1.len, Some(11))
+        .expect("slice s2");
+    assert_eq!(s2.offset, 10);
+    assert_eq!(s2.len, 9);
+    assert_eq!(s2.text, "好世界");
+    assert!(!s2.eof);
+
+    // Continue from 19 to end -> "🚀suffix", eof=true.
+    let s3 = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, s2.offset + s2.len, Some(100))
+        .expect("slice s3");
+    assert_eq!(s3.offset, 19);
+    assert_eq!(s3.len, 10);
+    assert_eq!(s3.text, "🚀suffix");
+    assert!(s3.eof);
+    assert!(!s3.clipped);
+
+    // Unaligned start offset inside 4-byte emoji "🚀" (bytes 19..23): offset=21 snaps back to 19 without cutting char.
+    let s_unaligned = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, 21, Some(4))
+        .expect("unaligned start slice");
+    assert_eq!(s_unaligned.offset, 19);
+    assert_eq!(s_unaligned.len, 4);
+    assert_eq!(s_unaligned.text, "🚀");
+
+    // 2. Out-of-bounds offset rejected
+    let oob_eq = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, utf8_body.len(), Some(10))
+        .expect_err("offset == total_len must fail");
+    assert!(oob_eq.to_string().contains("OUT_OF_BOUNDS"));
+    let oob_gt = store
+        .read_evidence_slice(sess_a.as_str(), &body_ref.blake3, utf8_body.len() + 50, Some(10))
+        .expect_err("offset > total_len must fail");
+    assert!(oob_gt.to_string().contains("OUT_OF_BOUNDS"));
+
+    // 3. Cross-session unreadable, and error does not leak whether blob exists
+    let cross_err = store
+        .read_evidence_slice(sess_b.as_str(), &body_ref.blake3, 0, Some(10))
+        .expect_err("session B must not read session A evidence");
+    let missing_ref_err = store
+        .read_evidence_slice(
+            sess_b.as_str(),
+            "0000000000000000000000000000000000000000000000000000000000000000",
+            0,
+            Some(10),
+        )
+        .expect_err("nonexistent ref must fail");
+    assert_eq!(
+        cross_err.to_string(),
+        missing_ref_err.to_string(),
+        "cross-session rejection must not leak whether the blob exists"
+    );
+
+    // 4. Limit clamping (> 8192 -> clipped: true, len == 8192) and truncated=true via output_meta, plus disk blob corruption/deletion
+    let big_body = "A".repeat(40_000); // > 32 KiB -> stored as file blob on disk
+    let big_ref = store
+        .put_blob(big_body.as_bytes(), "text/plain; charset=utf-8")
+        .expect("put big file blob");
+    let meta_trunc = json!({
+        "job_id": "job-big-1",
+        "output_ref": big_ref,
+        "max_capture_bytes": 40000,
+        "stdout_truncated": true,
+        "stderr_truncated": false,
+    });
+    let meta_trunc_ref = store
+        .put_blob(&serde_json::to_vec(&meta_trunc).unwrap(), "application/json")
+        .expect("put trunc meta");
+
+    store
+        .append_event_idempotent(
+            IdempotentCommand {
+                device_id: dev.clone(),
+                command_id: CommandId::new("cmd-ev-big-1"),
+                method: "job.changed".to_owned(),
+                params_hash: "h-big-1".to_owned(),
+                expected_seq: None,
+                created_at_ms: 1020,
+            },
+            AppendEventRequest {
+                event_id: EventId::new("ev-job-big-1"),
+                stream_id: StreamId::new(sess_a.as_str()),
+                event_type: "job.changed".to_owned(),
+                event_version: 1,
+                at_ms: 1020,
+                operation_id: None,
+                run_id: None,
+                payload_json: json!({
+                    "job_id": "job-big-1",
+                    "kind": "exec",
+                    "state": "succeeded",
+                    "output_refs": [big_ref, meta_trunc_ref],
+                }),
+            },
+        )
+        .expect("append big job.changed");
+
+    let clipped_slice = store
+        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(20_000))
+        .expect("read clipped slice");
+    assert!(clipped_slice.clipped);
+    assert_eq!(clipped_slice.len, 8192);
+    assert_eq!(clipped_slice.total_len, 40_000);
+    assert!(clipped_slice.truncated);
+    assert!(!clipped_slice.eof);
+
+    // 5. Disk blob corruption (is_valid_disk_blob fails) and deletion
+    let disk_path = tmp.path().join("blobs").join(&big_ref.blake3);
+    assert!(disk_path.exists());
+    std::fs::write(&disk_path, "B".repeat(40_000)).expect("corrupt disk blob bytes");
+    let corrupt_err = store
+        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(100))
+        .expect_err("corrupted disk blob must fail is_valid_disk_blob");
+    assert!(
+        corrupt_err.to_string().contains("EVIDENCE_BLOB_CORRUPTED"),
+        "unexpected error: {corrupt_err}"
+    );
+
+    std::fs::remove_file(&disk_path).expect("delete disk blob file");
+    let missing_file_err = store
+        .read_evidence_slice(sess_a.as_str(), &big_ref.blake3, 0, Some(100))
+        .expect_err("deleted disk blob must fail");
+    assert!(
+        matches!(missing_file_err, StoreError::NotFound { entity: "blob_file", .. }),
+        "unexpected error: {missing_file_err:?}"
+    );
+}

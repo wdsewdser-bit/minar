@@ -369,6 +369,30 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       const { limit, only_errors, keyword } = opts;
       return invokeHost("h.session_logs", { limit, only_errors, keyword });
     },
+    evidence_slice: function evidence_slice(refOrOpts, optsOrOffset, maybeLimit) {
+      let payload;
+      if (
+        refOrOpts &&
+        typeof refOrOpts === "object" &&
+        !_Array_isArray(refOrOpts) &&
+        ("ref" in refOrOpts || !("blake3" in refOrOpts))
+      ) {
+        payload = {};
+        if (refOrOpts.ref !== undefined) payload.ref = refOrOpts.ref;
+        if (refOrOpts.offset !== undefined) payload.offset = refOrOpts.offset;
+        if (refOrOpts.limit !== undefined) payload.limit = refOrOpts.limit;
+      } else {
+        payload = { ref: refOrOpts };
+        if (typeof optsOrOffset === "number") {
+          payload.offset = optsOrOffset;
+          if (maybeLimit !== undefined) payload.limit = maybeLimit;
+        } else if (optsOrOffset && typeof optsOrOffset === "object") {
+          if (optsOrOffset.offset !== undefined) payload.offset = optsOrOffset.offset;
+          if (optsOrOffset.limit !== undefined) payload.limit = optsOrOffset.limit;
+        }
+      }
+      return invokeHost("h.evidence_slice", payload);
+    },
     edit: function edit(filePathOrObj, edits, optsOrRev) {
       let payload;
       if (filePathOrObj && typeof filePathOrObj === "object" && !_Array_isArray(filePathOrObj)) {

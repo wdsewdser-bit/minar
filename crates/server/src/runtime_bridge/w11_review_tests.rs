@@ -2171,3 +2171,133 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     }
     assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_and_integrity() {
+    let f = Fixture::new();
+    let sid_a = f.create();
+    let sid_b = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-sess-b-ev",
+                json!({
+                    "workspace_id": "isolated",
+                    "policy_id": "auto_approve",
+                    "features_override": { "enable_rationale": false }
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft
+    }));
+    let runner_a = SessionToolRunner::new(
+        sid_a.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+    let runner_b = SessionToolRunner::new(
+        sid_b.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat,
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let res_a = runner_a
+        .execute(
+            CallId::new("ev-a-1"),
+            "run_code".into(),
+            json!({
+                "code": r#"
+                    const b = await h.bash(
+                        "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('汉字边界测试-' + ('Z' * 9000))",
+                        { shell: "power_shell" }
+                    );
+                    // "汉" is 0..3, "字" is 3..6. limit=5 snaps back to 3 ("汉").
+                    const utf8Slice = await h.evidence_slice({ ref: b.output_ref, offset: 0, limit: 5 });
+                    const clippedSlice = await h.evidence_slice({ ref: b.output_ref.blake3, offset: 0, limit: 12000 });
+                    let oobErr = null;
+                    try {
+                        await h.evidence_slice({ ref: b.output_ref, offset: 99999, limit: 10 });
+                    } catch (e) {
+                        oobErr = e.message;
+                    }
+                    return {
+                        hash: b.output_ref.blake3,
+                        utf8Text: utf8Slice.text,
+                        utf8Len: utf8Slice.len,
+                        clipped: clippedSlice.clipped,
+                        clippedLen: clippedSlice.len,
+                        truncated: clippedSlice.truncated,
+                        oobErr,
+                    };
+                "#,
+                "timeout_ms": 30000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res_a.is_error, "res_a failed: {}", res_a.output);
+    let out_a: Value = serde_json::from_str(&res_a.output).unwrap();
+    let val_a = &out_a["value"];
+    assert_eq!(val_a["utf8Text"], "汉");
+    assert_eq!(val_a["utf8Len"], 3);
+    assert_eq!(val_a["clipped"], true);
+    assert_eq!(val_a["clippedLen"], 8192);
+    assert_eq!(val_a["truncated"], false);
+    assert!(val_a["oobErr"].as_str().unwrap().contains("OUT_OF_BOUNDS"));
+
+    let blob_hash = val_a["hash"].as_str().unwrap().to_owned();
+
+    // Session B must be denied with the exact same error as a nonexistent hash
+    let res_b = runner_b
+        .execute(
+            CallId::new("ev-b-1"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"
+                    let cross = null;
+                    let missing = null;
+                    try {{
+                        await h.evidence_slice({{ ref: "{blob_hash}", offset: 0, limit: 32 }});
+                    }} catch (e) {{
+                        cross = {{ code: e.code, message: e.message }};
+                    }}
+                    try {{
+                        await h.evidence_slice({{ ref: "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef", offset: 0, limit: 32 }});
+                    }} catch (e) {{
+                        missing = {{ code: e.code, message: e.message }};
+                    }}
+                    return {{ cross, missing }};
+                "#),
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res_b.is_error, "res_b failed: {}", res_b.output);
+    let out_b: Value = serde_json::from_str(&res_b.output).unwrap();
+    let val_b = &out_b["value"];
+    assert_eq!(val_b["cross"]["code"], "PERMISSION_DENIED");
+    assert_eq!(val_b["cross"], val_b["missing"]);
+    drop(runner_a);
+    drop(runner_b);
+    f.shutdown().await;
+}

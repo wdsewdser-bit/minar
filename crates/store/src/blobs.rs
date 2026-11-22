@@ -5,11 +5,28 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use harness_types::BlobRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::StoreError;
 
 pub const INLINE_BLOB_THRESHOLD: usize = 32 * 1024;
 pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
+pub const MAX_EVIDENCE_SLICE_BYTES: usize = 8192;
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceSlice {
+    #[serde(rename = "ref")]
+    pub blob_ref: String,
+    pub offset: usize,
+    pub len: usize,
+    pub total_len: usize,
+    pub text: String,
+    pub eof: bool,
+    pub truncated: bool,
+    pub content_type: String,
+    pub clipped: bool,
+}
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -157,7 +174,7 @@ pub(crate) fn put_blob_in_tx_with_budget(
     Ok(blob_ref)
 }
 
-fn is_valid_disk_blob(path: &Path, expected_len: usize, expected_blake3: &str) -> bool {
+pub fn is_valid_disk_blob(path: &Path, expected_len: usize, expected_blake3: &str) -> bool {
     let Ok(meta) = fs::metadata(path) else {
         return false;
     };
@@ -307,6 +324,438 @@ pub fn get_blob_meta_with_conn(
         },
     )
     .transpose()
+}
+
+pub fn link_event_blob_in_tx(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    blob_hash: &str,
+    purpose: &str,
+) -> Result<(), StoreError> {
+    let event_id = event_id.trim();
+    let blob_hash = blob_hash.trim();
+    let purpose = purpose.trim();
+    if event_id.is_empty() || blob_hash.is_empty() || purpose.is_empty() {
+        return Ok(());
+    }
+    tx.execute(
+        "INSERT OR IGNORE INTO event_blob (event_id, blob_hash, purpose)
+         SELECT ?1, hash, ?3 FROM blob WHERE hash = ?2",
+        params![event_id, blob_hash, purpose],
+    )?;
+    Ok(())
+}
+
+pub fn link_event_blobs_in_tx(
+    tx: &Transaction<'_>,
+    event_id: &str,
+    payload: &Value,
+) -> Result<(), StoreError> {
+    if let Some(arr) = payload.get("output_refs").and_then(Value::as_array) {
+        for item in arr {
+            if let Some(hash) = item.get("blake3").and_then(Value::as_str) {
+                let purpose = if item.get("media_type").and_then(Value::as_str)
+                    == Some("application/json")
+                {
+                    "output_meta"
+                } else {
+                    "output"
+                };
+                link_event_blob_in_tx(tx, event_id, hash, purpose)?;
+            } else if let Some(hash) = item.as_str() {
+                link_event_blob_in_tx(tx, event_id, hash, "output")?;
+            }
+        }
+    }
+    if let Some(out_ref) = payload.get("output_ref") {
+        if let Some(hash) = out_ref
+            .get("blake3")
+            .and_then(Value::as_str)
+            .or_else(|| out_ref.as_str())
+        {
+            link_event_blob_in_tx(tx, event_id, hash, "output")?;
+        }
+    }
+    if let Some(meta_ref) = payload.get("output_meta_ref") {
+        if let Some(hash) = meta_ref
+            .get("blake3")
+            .and_then(Value::as_str)
+            .or_else(|| meta_ref.as_str())
+        {
+            link_event_blob_in_tx(tx, event_id, hash, "output_meta")?;
+        }
+    }
+    if let Some(out_str) = payload.get("output").and_then(Value::as_str) {
+        if out_str.trim_start().starts_with('{') {
+            if let Ok(inner) = serde_json::from_str::<Value>(out_str) {
+                if let Some(out_ref) = inner.get("output_ref") {
+                    if let Some(hash) = out_ref
+                        .get("blake3")
+                        .and_then(Value::as_str)
+                        .or_else(|| out_ref.as_str())
+                    {
+                        link_event_blob_in_tx(tx, event_id, hash, "output")?;
+                    }
+                }
+                if let Some(meta_ref) = inner.get("output_meta_ref") {
+                    if let Some(hash) = meta_ref
+                        .get("blake3")
+                        .and_then(Value::as_str)
+                        .or_else(|| meta_ref.as_str())
+                    {
+                        link_event_blob_in_tx(tx, event_id, hash, "output_meta")?;
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn read_evidence_slice_with_conn(
+    conn: &Connection,
+    root_dir: &Path,
+    session_id: &str,
+    blob_hash: &str,
+    offset: usize,
+    limit: Option<usize>,
+) -> Result<EvidenceSlice, StoreError> {
+    let session_id = session_id.trim();
+    let blob_hash = blob_hash.trim();
+    if session_id.is_empty() || blob_hash.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "INVALID_ARGUMENT: evidence_slice requires non-empty session_id and ref".to_owned(),
+        ));
+    }
+
+    // 1. Session ownership verification through event_blob -> event.stream_id.
+    // The error message must not leak whether the blob hash exists in another session or at all.
+    let event_ids: Vec<String> = {
+        let mut stmt = conn.prepare(
+            "SELECT e.event_id
+             FROM event_blob eb
+             JOIN event e ON e.event_id = eb.event_id
+             WHERE eb.blob_hash = ?1 AND e.stream_id = ?2
+             ORDER BY e.gseq DESC",
+        )?;
+        let rows = stmt.query_map(params![blob_hash, session_id], |r| r.get::<_, String>(0))?;
+        rows.collect::<Result<Vec<_>, _>>()?
+    };
+    if event_ids.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "PERMISSION_DENIED: evidence ref is not accessible in the current session".to_owned(),
+        ));
+    }
+
+    // 2. Blob existence and integrity verification.
+    let Some(record) = get_blob_meta_with_conn(conn, blob_hash)? else {
+        return Err(StoreError::NotFound {
+            entity: "blob",
+            id: blob_hash.to_owned(),
+        });
+    };
+    let expected_len = usize::try_from(record.blob_ref.bytes).map_err(|_| {
+        StoreError::InvalidArgument(format!("blob byte_len overflow for {blob_hash}"))
+    })?;
+    let bytes: Vec<u8> = match record.storage {
+        BlobStorageKind::Evicted => {
+            return Err(StoreError::NotFound {
+                entity: "blob",
+                id: blob_hash.to_owned(),
+            });
+        }
+        BlobStorageKind::File => {
+            let rel = record.relpath.as_deref().ok_or_else(|| {
+                StoreError::InvalidArgument(format!("missing relpath for file blob {blob_hash}"))
+            })?;
+            let path = root_dir.join(rel);
+            if !path.exists() {
+                return Err(StoreError::NotFound {
+                    entity: "blob_file",
+                    id: blob_hash.to_owned(),
+                });
+            }
+            if !is_valid_disk_blob(&path, expected_len, blob_hash) {
+                return Err(StoreError::InvalidArgument(format!(
+                    "EVIDENCE_BLOB_CORRUPTED: disk blob '{blob_hash}' failed integrity check (is_valid_disk_blob=false)"
+                )));
+            }
+            fs::read(&path)?
+        }
+        BlobStorageKind::Inline => {
+            let inline_data: Option<Vec<u8>> = conn
+                .query_row(
+                    "SELECT inline_data FROM blob WHERE hash = ?1",
+                    params![blob_hash],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(data) = inline_data else {
+                return Err(StoreError::NotFound {
+                    entity: "blob",
+                    id: blob_hash.to_owned(),
+                });
+            };
+            if data.len() != expected_len || blake3::hash(&data).to_hex().as_str() != blob_hash {
+                return Err(StoreError::InvalidArgument(format!(
+                    "EVIDENCE_BLOB_CORRUPTED: inline blob '{blob_hash}' failed integrity check"
+                )));
+            }
+            data
+        }
+    };
+
+    // 3. Offset bounds check.
+    let total_len = bytes.len();
+    if (total_len == 0 && offset > 0) || (total_len > 0 && offset >= total_len) {
+        return Err(StoreError::InvalidArgument(format!(
+            "OUT_OF_BOUNDS: evidence_slice offset {offset} is out of bounds (total_len: {total_len})"
+        )));
+    }
+
+    // 4. Limit clamping (max 8192 bytes).
+    let (effective_limit, clipped) = match limit {
+        Some(l) if l > MAX_EVIDENCE_SLICE_BYTES => (MAX_EVIDENCE_SLICE_BYTES, true),
+        Some(l) => (l, false),
+        None => (MAX_EVIDENCE_SLICE_BYTES, false),
+    };
+
+    // 5. UTF-8 boundary safe slicing.
+    let (actual_offset, text, len, eof) = slice_utf8_safe(&bytes, offset, effective_limit);
+
+    // 6. Resolve source output truncation flag from output_meta.
+    let truncated =
+        resolve_evidence_truncated(conn, root_dir, session_id, blob_hash, &event_ids)?;
+
+    Ok(EvidenceSlice {
+        blob_ref: record.blob_ref.blake3,
+        offset: actual_offset,
+        len,
+        total_len,
+        text,
+        eof,
+        truncated,
+        content_type: record.blob_ref.media_type,
+        clipped,
+    })
+}
+
+fn slice_utf8_safe(
+    bytes: &[u8],
+    offset: usize,
+    effective_limit: usize,
+) -> (usize, String, usize, bool) {
+    let total_len = bytes.len();
+    if total_len == 0 {
+        return (0, String::new(), 0, true);
+    }
+    if let Ok(full_str) = std::str::from_utf8(bytes) {
+        let mut start = offset.min(total_len);
+        while start > 0 && !full_str.is_char_boundary(start) {
+            start -= 1;
+        }
+        if effective_limit == 0 {
+            return (start, String::new(), 0, start >= total_len);
+        }
+        let raw_end = start.saturating_add(effective_limit).min(total_len);
+        let mut end = raw_end;
+        while end > start && !full_str.is_char_boundary(end) {
+            end -= 1;
+        }
+        let sub = &full_str[start..end];
+        let len = end - start;
+        let eof = end >= total_len;
+        return (start, sub.to_owned(), len, eof);
+    }
+
+    let mut start = offset.min(total_len);
+    let mut back = 0usize;
+    while back < 3 && start > 0 && (bytes[start] & 0xC0) == 0x80 {
+        start -= 1;
+        back += 1;
+    }
+    if effective_limit == 0 {
+        return (start, String::new(), 0, start >= total_len);
+    }
+    let tail = &bytes[start..];
+    let len = utf8_safe_prefix_len(tail, effective_limit);
+    let end = start + len;
+    let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+    (start, text, len, end >= total_len)
+}
+
+fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
+    if buf.is_empty() || max_len == 0 {
+        return 0;
+    }
+    let end = buf.len().min(max_len);
+    let mut back = 0usize;
+    while back < 3 && back + 1 <= end {
+        let idx = end - 1 - back;
+        if (buf[idx] & 0xC0) == 0x80 {
+            back += 1;
+        } else {
+            break;
+        }
+    }
+    let lead_idx = end - 1 - back;
+    if (buf[lead_idx] & 0xC0) == 0x80 {
+        return end;
+    }
+    let b = buf[lead_idx];
+    let expected_len = if b < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        1
+    };
+    if lead_idx + expected_len <= end {
+        end
+    } else {
+        lead_idx
+    }
+}
+
+fn extract_truncated_from_meta_json(
+    meta: &Value,
+    target_hash: &str,
+    allow_unreferenced_sibling: bool,
+) -> Option<bool> {
+    let obj = meta.as_object()?;
+    let ref_matches = match obj.get("output_ref") {
+        Some(Value::Object(r)) => r.get("blake3").and_then(Value::as_str) == Some(target_hash),
+        Some(Value::String(s)) => s == target_hash,
+        None | Some(Value::Null) => allow_unreferenced_sibling,
+        _ => false,
+    };
+    if !ref_matches {
+        return None;
+    }
+    let has_flag = obj.contains_key("truncated")
+        || obj.contains_key("stdout_truncated")
+        || obj.contains_key("stderr_truncated");
+    if !has_flag {
+        return None;
+    }
+    Some(
+        obj.get("truncated").and_then(Value::as_bool).unwrap_or(false)
+            || obj
+                .get("stdout_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+            || obj
+                .get("stderr_truncated")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+    )
+}
+
+fn resolve_evidence_truncated(
+    conn: &Connection,
+    root_dir: &Path,
+    session_id: &str,
+    target_hash: &str,
+    event_ids: &[String],
+) -> Result<bool, StoreError> {
+    // 1. Check sibling event_blob rows on the same event(s) in this session.
+    for ev_id in event_ids {
+        let mut stmt = conn.prepare(
+            "SELECT eb.blob_hash
+             FROM event_blob eb
+             WHERE eb.event_id = ?1 AND eb.blob_hash != ?2",
+        )?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![ev_id, target_hash], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for cand_hash in hashes {
+            if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, true)
+                    {
+                        return Ok(trunc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 2. Check other event_blob rows in the same session with meta purpose or JSON media type.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT DISTINCT eb.blob_hash
+             FROM event_blob eb
+             JOIN event e ON e.event_id = eb.event_id
+             WHERE e.stream_id = ?1 AND eb.blob_hash != ?2",
+        )?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![session_id, target_hash], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for cand_hash in hashes {
+            if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false)
+                    {
+                        return Ok(trunc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 3. Check matched event payloads for truncation markers.
+    for ev_id in event_ids {
+        if let Some(raw_payload) = conn
+            .query_row(
+                "SELECT payload_json FROM event WHERE event_id = ?1",
+                params![ev_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?
+        {
+            if let Ok(payload) = serde_json::from_str::<Value>(&raw_payload) {
+                if let Some(trunc) = extract_truncated_from_meta_json(&payload, target_hash, true) {
+                    return Ok(trunc);
+                }
+                if let Some(err_obj) = payload.get("error") {
+                    if let Some(trunc) =
+                        extract_truncated_from_meta_json(err_obj, target_hash, true)
+                    {
+                        return Ok(trunc);
+                    }
+                }
+            }
+        }
+    }
+
+    // 4. Fallback: check recent application/json blobs referencing target_hash as output_ref.
+    {
+        let mut stmt = conn.prepare(
+            "SELECT hash FROM blob
+             WHERE media_type = 'application/json' AND hash != ?1
+             ORDER BY created_at_ms DESC LIMIT 32",
+        )?;
+        let hashes: Vec<String> = stmt
+            .query_map(params![target_hash], |r| r.get::<_, String>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        for cand_hash in hashes {
+            if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
+                if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false)
+                    {
+                        return Ok(trunc);
+                    }
+                }
+            }
+        }
+    }
+
+    Ok(false)
 }
 
 #[cfg(windows)]

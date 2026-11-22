@@ -17,7 +17,8 @@ use serde_json::Value;
 
 use crate::blobs::{
     available_disk_bytes, cleanup_stale_tmp_files, get_blob_meta_with_conn, get_blob_with_conn,
-    put_blob_in_tx_with_budget, BlobRecord, DiskSpaceBudget,
+    link_event_blob_in_tx, link_event_blobs_in_tx, put_blob_in_tx_with_budget,
+    read_evidence_slice_with_conn, BlobRecord, DiskSpaceBudget, EvidenceSlice,
 };
 use crate::migrate::apply_migrations;
 use crate::queries::{
@@ -838,6 +839,7 @@ impl Store {
                 ],
             )?;
             let gseq = tx.last_insert_rowid() as u64;
+            link_event_blobs_in_tx(tx, req.event_id.as_str(), &req.payload_json)?;
 
             let result = AppendEventResult {
                 event_id: req.event_id.clone(),
@@ -883,6 +885,31 @@ impl Store {
 
     pub fn get_blob_meta(&self, hash: &str) -> Result<Option<BlobRecord>, StoreError> {
         self.read_with(|conn| get_blob_meta_with_conn(conn, hash))
+    }
+
+    pub fn link_event_blob(
+        &self,
+        event_id: &str,
+        blob_hash: &str,
+        purpose: &str,
+    ) -> Result<(), StoreError> {
+        let ev = event_id.to_owned();
+        let hash = blob_hash.to_owned();
+        let purp = purpose.to_owned();
+        self.write_with(move |tx, _| link_event_blob_in_tx(tx, &ev, &hash, &purp))
+    }
+
+    pub fn read_evidence_slice(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<EvidenceSlice, StoreError> {
+        let root_dir = self.inner.config.root_dir.clone();
+        self.read_with(|conn| {
+            read_evidence_slice_with_conn(conn, &root_dir, session_id, blob_hash, offset, limit)
+        })
     }
 
     pub fn record_message(&self, req: RecordMessageRequest) -> Result<RecordMessageResult, StoreError> {

@@ -47,6 +47,11 @@ impl RunCodeHost for SessionRunCodeHost {
             }
             return Ok(session_logs_result(&self.store, &self.session_id, &args));
         }
+        if name == "evidence_slice" {
+            let gw = self.gateway.lock().expect("gateway");
+            let res = gw.evidence_slice_from_args(Some(&self.session_id), &args)?;
+            return Ok(serde_json::to_value(res)?);
+        }
         if matches!(tool, "browser" | "h.browser") {
             return browser::call_sync(self, args, cancel);
         }

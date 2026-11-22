@@ -13,7 +13,11 @@ pub mod writer;
 use harness_types::RpcErrorCode;
 use thiserror::Error;
 
-pub use blobs::{BlobRecord, BlobStorageKind, INLINE_BLOB_THRESHOLD};
+pub use blobs::{
+    is_valid_disk_blob, link_event_blob_in_tx, link_event_blobs_in_tx,
+    read_evidence_slice_with_conn, BlobRecord, BlobStorageKind, EvidenceSlice,
+    INLINE_BLOB_THRESHOLD, MAX_EVIDENCE_SLICE_BYTES,
+};
 pub use job_notifications::{
     enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, JobNotificationRecord,
 };

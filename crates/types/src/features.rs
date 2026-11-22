@@ -377,7 +377,8 @@ fn apply_rationale_schema(tool: &mut Value, required: bool) {
 /// Allowed host helpers (and direct tools) for a readonly session. This does not
 /// authorize the outer run_code call; each helper is checked independently.
 pub fn readonly_tool_allowed(name: &str, allow_session_logs: bool) -> bool {
-    matches!(name, "read" | "grep" | "glob") || (allow_session_logs && name == "session_logs")
+    matches!(name, "read" | "grep" | "glob" | "evidence_slice")
+        || (allow_session_logs && name == "session_logs")
 }
 
 /// Bridge surface is always classic + run_code, without actor-only effort/history.

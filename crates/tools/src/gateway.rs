@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use harness_store::Store;
+use harness_store::{EvidenceSlice, Store, StoreError};
 use harness_types::{BlobRef, HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -196,6 +196,7 @@ impl ToolGateway {
         let (ws_id, sess_id) = self
             .journal
             .bootstrap_default_session(&self.workspace_root)?;
+        self.attachment_session = Some(sess_id.to_string());
         self.jobs.attach_session(sess_id.clone(), None);
         self.daemons
             .attach_session(ws_id.clone(), sess_id.clone(), None);
@@ -290,6 +291,131 @@ impl ToolGateway {
     /// h.daemon_stop：停止守护服务并清理整棵进程树 / h.daemon_stop: terminate daemon process tree.
     pub fn daemon_stop(&mut self, id: &str) -> Result<DaemonStatus, ToolsError> {
         self.daemons.stop(id)
+    }
+
+    /// h.evidence_slice：按需读取属于当前会话的工具输出证据切片（上限 8192 字节，UTF-8 边界安全）。
+    /// h.evidence_slice: read an on-demand UTF-8-safe byte slice from a session-owned evidence blob.
+    pub fn evidence_slice(
+        &self,
+        blob_hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<EvidenceSlice, ToolsError> {
+        let Some(session_id) = self.attachment_session.as_deref() else {
+            return Err(ToolsError::PermissionDenied(
+                "PERMISSION_DENIED: evidence ref is not accessible in the current session"
+                    .to_owned(),
+            ));
+        };
+        self.evidence_slice_for_session(session_id, blob_hash, offset, limit)
+    }
+
+    pub fn evidence_slice_for_session(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+    ) -> Result<EvidenceSlice, ToolsError> {
+        self.store
+            .read_evidence_slice(session_id, blob_hash, offset, limit)
+            .map_err(|err| match err {
+                StoreError::InvalidArgument(msg) if msg.starts_with("PERMISSION_DENIED:") => {
+                    ToolsError::PermissionDenied(msg)
+                }
+                StoreError::InvalidArgument(msg) => ToolsError::InvalidArgument(msg),
+                StoreError::NotFound { entity, id } => ToolsError::InvalidArgument(format!(
+                    "EVIDENCE_BLOB_MISSING: {entity} not found for evidence ref '{id}'"
+                )),
+                other => ToolsError::Store(other),
+            })
+    }
+
+    pub fn evidence_slice_from_args(
+        &self,
+        session_override: Option<&str>,
+        args: &Value,
+    ) -> Result<EvidenceSlice, ToolsError> {
+        let Some(obj) = args.as_object() else {
+            return Err(ToolsError::InvalidArgument(
+                "INVALID_ARGUMENT: evidence_slice requires an object argument".to_owned(),
+            ));
+        };
+        let blob_hash = match obj.get("ref") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Some(Value::Object(ref_obj)) => ref_obj
+                .get("blake3")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice 'ref' object must contain a non-empty 'blake3' string"
+                            .to_owned(),
+                    )
+                })?,
+            _ => {
+                return Err(ToolsError::InvalidArgument(
+                    "INVALID_ARGUMENT: evidence_slice requires 'ref' (BlobRef or blake3 string)"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let offset = match obj.get("offset") {
+            None | Some(Value::Null) => 0usize,
+            Some(v) => {
+                if let Some(i) = v.as_i64() {
+                    if i < 0 {
+                        return Err(ToolsError::InvalidArgument(format!(
+                            "OUT_OF_BOUNDS: evidence_slice offset {i} must be non-negative"
+                        )));
+                    }
+                    usize::try_from(i).map_err(|_| {
+                        ToolsError::InvalidArgument(format!(
+                            "OUT_OF_BOUNDS: evidence_slice offset {i} overflow"
+                        ))
+                    })?
+                } else if let Some(u) = v.as_u64() {
+                    usize::try_from(u).map_err(|_| {
+                        ToolsError::InvalidArgument(format!(
+                            "OUT_OF_BOUNDS: evidence_slice offset {u} overflow"
+                        ))
+                    })?
+                } else {
+                    return Err(ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice 'offset' must be an integer".to_owned(),
+                    ));
+                }
+            }
+        };
+
+        let limit = match obj.get("limit") {
+            None | Some(Value::Null) => None,
+            Some(v) => {
+                if let Some(i) = v.as_i64() {
+                    if i < 0 {
+                        return Err(ToolsError::InvalidArgument(format!(
+                            "INVALID_ARGUMENT: evidence_slice limit {i} must be non-negative"
+                        )));
+                    }
+                    Some(usize::try_from(i).unwrap_or(usize::MAX))
+                } else if let Some(u) = v.as_u64() {
+                    Some(usize::try_from(u).unwrap_or(usize::MAX))
+                } else {
+                    return Err(ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice 'limit' must be an integer".to_owned(),
+                    ));
+                }
+            }
+        };
+
+        if let Some(sid) = session_override {
+            self.evidence_slice_for_session(sid, &blob_hash, offset, limit)
+        } else {
+            self.evidence_slice(&blob_hash, offset, limit)
+        }
     }
 
     /// 列出全部受管守护服务 / List all managed daemons.
@@ -922,6 +1048,10 @@ impl ToolGateway {
                 }
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.daemon_stop(&a.id)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "evidence_slice" | "h.evidence_slice" => {
+                let res = self.evidence_slice_from_args(None, &args)?;
                 Ok(serde_json::to_value(res)?)
             }
             other => Err(ToolsError::InvalidArgument(format!(

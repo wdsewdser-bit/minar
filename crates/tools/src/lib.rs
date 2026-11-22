@@ -35,6 +35,7 @@ pub use run_code::{
 pub use gateway::{
     BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway,
 };
+pub use harness_store::{EvidenceSlice, MAX_EVIDENCE_SLICE_BYTES};
 pub use journal::{
     ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
 };

@@ -181,6 +181,7 @@ pub(super) fn append_internal_event_with_notification(
                      ) VALUES (?1, ?2, ?3, ?4, 1, ?5, NULL, ?6, ?7)",
                     (&evt_id, &sid, next_seq, &etype, at_ms, &rid, &payload_str),
                 )?;
+                harness_store::link_event_blobs_in_tx(tx, &evt_id, &payload)?;
                 if let Err(e) = harness_store::metering::project_event_in_tx(tx, &sid, &etype, rid.as_deref(), &payload, at_ms) {
                     eprintln!("metering {etype} transaction failed for {sid}: {e}");
                     return Err(e);
