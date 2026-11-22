@@ -1050,20 +1050,24 @@ impl SessionToolRunner {
                     }
                     let out_str = serde_json::to_string(&val).unwrap_or_else(|_| val.to_string());
                     let display = super::tool_display::build_tool_display(&name, &val);
+                    let mut completed_payload = json!({
+                        "call_id": call_id.as_str(),
+                        "state": "completed",
+                        "name": name,
+                        "effect_class": effect_class,
+                        "output": out_str.chars().take(16000).collect::<String>(),
+                        "output_truncated": out_str.chars().count() > 16000,
+                        "display": display,
+                    });
+                    if let Some(meta) = build_tool_state_meta(&name, &input, Ok(&val)) {
+                        completed_payload["meta"] = meta;
+                    }
                     append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
                         None,
-                        json!({
-                            "call_id": call_id.as_str(),
-                            "state": "completed",
-                            "name": name,
-                            "effect_class": effect_class,
-                            "output": out_str.chars().take(16000).collect::<String>(),
-                            "output_truncated": out_str.chars().count() > 16000,
-                            "display": display,
-                        }),
+                        completed_payload,
                         None,
                         auth::now_ms(),
                     );
@@ -1104,19 +1108,23 @@ impl SessionToolRunner {
                         format!("{code_prefix}{err}")
                     };
                     let display = super::tool_display::build_tool_error_display(&name, &msg);
+                    let mut failed_payload = json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": msg,
+                        "display": display,
+                        "effect_class": effect_class,
+                    });
+                    if let Some(meta) = build_tool_state_meta(&name, &input, Err(&err)) {
+                        failed_payload["meta"] = meta;
+                    }
                     append_observed_event(
                         &dispatcher,
                         &session_id,
                         "tool.state",
                         None,
-                        json!({
-                            "call_id": call_id.as_str(),
-                            "state": "failed",
-                            "name": name,
-                            "error": msg,
-                            "display": display,
-                            "effect_class": effect_class,
-                        }),
+                        failed_payload,
                         None,
                         auth::now_ms(),
                     );
@@ -1290,3 +1298,106 @@ async fn execute_mcp_tool(
         Err(err) => fail(err),
     }
 }
+
+fn tool_error_code(err: &harness_tools::ToolsError) -> String {
+    if let Some(code) = err.rejection_code() {
+        return code.code_name().to_owned();
+    }
+    match err {
+        harness_tools::ToolsError::NotFound { .. } => "NOT_FOUND",
+        harness_tools::ToolsError::InvalidArgument(_) => "INVALID_ARGUMENT",
+        harness_tools::ToolsError::PathEscape { .. } => "PATH_ESCAPE",
+        harness_tools::ToolsError::Io(_) => "IO_ERROR",
+        harness_tools::ToolsError::Json(_) => "JSON_ERROR",
+        harness_tools::ToolsError::Store(_) => "STORE_ERROR",
+        _ => "TOOL_ERROR",
+    }
+    .to_owned()
+}
+
+fn edit_new_text_chars(input: &Value) -> usize {
+    input
+        .get("edits")
+        .and_then(Value::as_array)
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|e| e.get("new_text").and_then(Value::as_str))
+                .map(|s| s.chars().count())
+                .sum()
+        })
+        .unwrap_or(0)
+}
+
+fn build_tool_state_meta(
+    name: &str,
+    input: &Value,
+    result: std::result::Result<&Value, &harness_tools::ToolsError>,
+) -> Option<Value> {
+    match name {
+        "read" | "h.read" => match result {
+            Ok(val) => {
+                let path = val
+                    .get("path")
+                    .and_then(Value::as_str)
+                    .or_else(|| input.get("path").and_then(Value::as_str))?;
+                let returned_bytes = val
+                    .get("numbered_content")
+                    .and_then(Value::as_str)
+                    .map(|s| s.len() as u64)
+                    .or_else(|| val.get("content").and_then(Value::as_str).map(|s| s.len() as u64))
+                    .unwrap_or(0);
+                Some(json!({
+                    "path": path,
+                    "start_line": val.get("start_line").and_then(Value::as_u64),
+                    "end_line": val.get("end_line").and_then(Value::as_u64),
+                    "total_lines": val.get("total_lines").and_then(Value::as_u64),
+                    "source_bytes": val.get("bytes").and_then(Value::as_u64),
+                    "returned_bytes": returned_bytes,
+                    "rev_short": val.get("rev_short").and_then(Value::as_str),
+                    "blake3": val.get("blake3").and_then(Value::as_str),
+                }))
+            }
+            Err(err) => Some(json!({
+                "path": input.get("path").and_then(Value::as_str),
+                "start_line": input.get("start").and_then(Value::as_u64),
+                "end_line": input.get("end").and_then(Value::as_u64),
+                "ok": false,
+                "error_code": tool_error_code(err),
+            })),
+        },
+        "edit" | "h.edit" => {
+            let new_text_chars = edit_new_text_chars(input);
+            match result {
+                Ok(val) => Some(json!({
+                    "path": val
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .or_else(|| input.get("path").and_then(Value::as_str)),
+                    "ok": true,
+                    "error_code": Value::Null,
+                    "new_text_chars": new_text_chars,
+                    "before_rev_short": val.get("before_rev_short").and_then(Value::as_str),
+                    "rev_short": val.get("after_rev_short").and_then(Value::as_str),
+                    "blake3": val.get("after_blake3").and_then(Value::as_str),
+                })),
+                Err(err) => {
+                    let detail = match err {
+                        harness_tools::ToolsError::Rejection(r) => r.detail.as_ref(),
+                        _ => None,
+                    };
+                    Some(json!({
+                        "path": input.get("path").and_then(Value::as_str),
+                        "ok": false,
+                        "error_code": tool_error_code(err),
+                        "new_text_chars": new_text_chars,
+                        "expected_rev": input.get("expected_rev").and_then(Value::as_str),
+                        "actual_rev_short": detail.and_then(|d| d.get("actual_rev_short")).and_then(Value::as_str),
+                        "actual_blake3": detail.and_then(|d| d.get("actual_blake3")).and_then(Value::as_str),
+                    }))
+                }
+            }
+        }
+        _ => None,
+    }
+}
+

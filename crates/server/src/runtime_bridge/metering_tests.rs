@@ -302,6 +302,14 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
         .into_iter()
         .find(|e| e["state"] == "completed" && e["name"] == "read")
         .expect("completed read tool.state");
+    let meta = &tool_ev["meta"];
+    assert_eq!(meta["path"], "sample.rs");
+    assert_eq!(meta["start_line"], 1);
+    assert_eq!(meta["end_line"], 2);
+    assert!(meta["returned_bytes"].as_u64().unwrap() > 0);
+    assert!(meta["source_bytes"].as_u64().unwrap() > 0);
+    assert_eq!(meta["rev_short"].as_str().unwrap().len(), 8);
+    assert_eq!(meta["blake3"].as_str().unwrap().len(), 64);
     let display = &tool_ev["display"];
     assert_eq!(display["summary"], "sample.rs · 第 1–2 行");
     assert_eq!(display["kind"], "rust");
@@ -347,4 +355,111 @@ async fn turn_finished_summarizes_multistep_usage_tool_display_and_excludes_keep
             Ok(())
         })
         .unwrap();
+}
+
+#[tokio::test]
+async fn tool_state_meta_records_edit_success_and_stale_failure() {
+    let f = Fixture::new();
+    std::fs::write(f._dir.path().join("target.txt"), "fn old_fn() {}\n").unwrap();
+    let (_, rev_short) = harness_tools::files::compute_blake3(b"fn old_fn() {}\n");
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "create-edit-meta",
+                json!({
+                    "workspace_path": f._dir.path().to_string_lossy().to_string(),
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve"
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // Step 1: stale edit (fails with STALE_REVISION), then valid edit (succeeds)
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::ToolCall {
+            call_id: CallId::new("call_edit_stale"),
+            name: "edit".into(),
+            input: json!({
+                "path": "target.txt",
+                "expected_rev": "deadbeef",
+                "edits": [{
+                    "start": 1,
+                    "end": 1,
+                    "old_anchor": "fn old_fn() {}",
+                    "new_text": "fn new_fn() {}"
+                }],
+                "rationale": "Test stale revision meta logging"
+            }),
+        },
+        ModelEvent::ToolCall {
+            call_id: CallId::new("call_edit_ok"),
+            name: "edit".into(),
+            input: json!({
+                "path": "target.txt",
+                "expected_rev": rev_short,
+                "edits": [{
+                    "start": 1,
+                    "end": 1,
+                    "old_anchor": "fn old_fn() {}",
+                    "new_text": "fn new_fn() {}"
+                }],
+                "rationale": "Test successful edit meta logging"
+            }),
+        },
+    ]);
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta {
+        text: "done".into(),
+    }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "turn-edit-meta-1",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{"type": "text", "text": "edit target.txt"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+
+    let events = f.events(&sid, "tool.state");
+    let stale_ev = events
+        .iter()
+        .find(|e| e["call_id"] == "call_edit_stale" && e["state"] == "failed")
+        .expect("failed edit tool.state");
+    assert_eq!(stale_ev["meta"]["path"], "target.txt");
+    assert_eq!(stale_ev["meta"]["ok"], false);
+    assert_eq!(stale_ev["meta"]["error_code"], "STALE_REVISION");
+    assert_eq!(stale_ev["meta"]["new_text_chars"], 14);
+    assert_eq!(stale_ev["meta"]["actual_rev_short"], rev_short);
+
+    let ok_ev = events
+        .iter()
+        .find(|e| e["call_id"] == "call_edit_ok" && e["state"] == "completed")
+        .expect("completed edit tool.state");
+    assert_eq!(ok_ev["meta"]["path"], "target.txt");
+    assert_eq!(ok_ev["meta"]["ok"], true);
+    assert!(ok_ev["meta"]["error_code"].is_null());
+    assert_eq!(ok_ev["meta"]["new_text_chars"], 14);
+    assert_eq!(ok_ev["meta"]["before_rev_short"], rev_short);
+    assert_eq!(ok_ev["meta"]["rev_short"].as_str().unwrap().len(), 8);
+    assert_eq!(ok_ev["meta"]["blake3"].as_str().unwrap().len(), 64);
+    f.shutdown().await;
 }
