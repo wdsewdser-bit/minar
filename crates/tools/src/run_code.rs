@@ -108,7 +108,7 @@ impl RunCodeHost for ToolGateway {
     ) -> Result<Value, ToolsError> {
         let val = self.call_tool_with_cancel(tool, args, cancel)?;
         let feat = self.features().clone();
-        if (feat.pytest_summary || feat.trace_bundling)
+        if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold)
             && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
         {
             Ok(

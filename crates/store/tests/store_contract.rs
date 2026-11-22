@@ -1073,3 +1073,209 @@ fn evidence_slice_contract_range_bounds_clip_acl_corruption_truncation_and_utf8(
         "unexpected error: {missing_file_err:?}"
     );
 }
+
+#[test]
+fn evidence_handle_contract_tail_utf8_bare_blake3_rejected_quota_metering_and_fail_open() {
+    use harness_store::{EvidenceAnchor, EvidenceHandleMeta, EvidenceSliceRequest};
+
+    let tmp = TempDir::new().expect("tempdir");
+    let mut cfg = StoreConfig::new(tmp.path());
+    cfg.simulated_free_bytes = Some(10 * 1024 * 1024 * 1024);
+    let store = Store::open(cfg).expect("open store");
+    let (_dev, ws, sess_a) = setup_base(&store);
+
+    let sess_b = SessionId::new("sess-handle-b");
+    store
+        .create_session(CreateSessionRequest {
+            session_id: sess_b.clone(),
+            workspace_id: ws.clone(),
+            title: "Session B".to_owned(),
+            baseline_tier: Tier::Med,
+            backend_id: "claude".to_owned(),
+            model_id: "claude-opus".to_owned(),
+            features_json: json!({}),
+            policy_json: json!({}),
+            settings_json: json!({}),
+            created_at_ms: 1005,
+            event_id: EventId::new("ev-sess-b-handle"),
+            command: None,
+        })
+        .expect("create session B");
+
+    let utf8_body = "prefix:你好世界🚀suffix";
+    let body_ref = store
+        .put_blob(utf8_body.as_bytes(), "text/plain; charset=utf-8")
+        .expect("put utf8 blob");
+    let handle_utf8 = store
+        .issue_evidence_handle(
+            sess_a.as_str(),
+            &body_ref.blake3,
+            EvidenceHandleMeta {
+                captured_bytes: utf8_body.len(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                stdout_lossy: true,
+                stderr_lossy: false,
+                streams_merged_not_interleaved: true,
+                source_tool: "bash".to_owned(),
+            },
+        )
+        .expect("issue handle_utf8");
+    assert!(handle_utf8.starts_with("evh_"));
+    assert_ne!(handle_utf8, body_ref.blake3);
+
+    // Tail anchor + UTF-8 forward boundary snap
+    let t1 = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &handle_utf8,
+            anchor: EvidenceAnchor::Tail,
+            offset: 0,
+            limit: Some(9),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect("tail slice t1");
+    assert_eq!(t1.anchor, "tail");
+    assert_eq!(t1.slice_start, 23);
+    assert_eq!(t1.slice_end, 29);
+    assert_eq!(t1.text, "suffix");
+    assert!(t1.has_more);
+    assert_eq!(t1.next_offset, 6);
+    assert!(t1.stdout_lossy);
+    assert!(t1.streams_merged_not_interleaved);
+
+    // Bare BLAKE3 rejected as handle
+    let bare_err = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &body_ref.blake3,
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(10),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect_err("bare BLAKE3 hash must be rejected");
+    assert!(bare_err.to_string().contains("opaque session handle"));
+
+    // Cross-session handle rejected without leaking existence
+    let cross_err = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_b.as_str(),
+            handle: &handle_utf8,
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(10),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect_err("session B must not read session A handle");
+    let missing_handle_err = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_b.as_str(),
+            handle: "evh_000000000000000000000000",
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(10),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect_err("nonexistent handle must fail");
+    assert_eq!(cross_err.to_string(), missing_handle_err.to_string());
+
+    // Big file blob: 8 KiB clip, metering, quota, and fail-open on corruption/deletion
+    let big_body = "A".repeat(40_000);
+    let big_ref = store
+        .put_blob(big_body.as_bytes(), "text/plain; charset=utf-8")
+        .expect("put big file blob");
+    let handle_big = store
+        .issue_evidence_handle(
+            sess_a.as_str(),
+            &big_ref.blake3,
+            EvidenceHandleMeta {
+                captured_bytes: big_body.len(),
+                stdout_truncated: true,
+                stderr_truncated: true,
+                stdout_lossy: false,
+                stderr_lossy: true,
+                streams_merged_not_interleaved: false,
+                source_tool: "bash".to_owned(),
+            },
+        )
+        .expect("issue handle_big");
+
+    let clipped = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &handle_big,
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(20_000),
+            caller: "ptc",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect("clipped slice");
+    assert!(clipped.clipped);
+    assert_eq!(clipped.slice_end - clipped.slice_start, 8192);
+    assert!(clipped.stdout_truncated && clipped.stderr_truncated && clipped.stderr_lossy);
+    assert!(clipped.available);
+
+    let meter = store.evidence_read_meter(sess_a.as_str()).unwrap().unwrap();
+    assert_eq!(meter["total_bytes"].as_u64().unwrap(), 6 + 8192);
+
+    let quota_err = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &handle_big,
+            anchor: EvidenceAnchor::Head,
+            offset: 8192,
+            limit: Some(100),
+            caller: "classic",
+            max_handle_bytes: Some(8192),
+            max_session_bytes: None,
+        })
+        .expect_err("quota exhausted must reject");
+    assert!(quota_err.to_string().contains("QUOTA_EXCEEDED"));
+
+    // Fail-open when disk blob corrupted or deleted
+    let disk_path = tmp.path().join("blobs").join(&big_ref.blake3);
+    std::fs::write(&disk_path, "B".repeat(40_000)).expect("corrupt disk blob");
+    let corrupt_res = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &handle_big,
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(100),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect("corrupted blob fail-open");
+    assert!(!corrupt_res.available);
+    assert!(!corrupt_res.has_more);
+    assert_eq!(corrupt_res.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
+    assert!(corrupt_res.message.as_deref().unwrap().contains("证据缺失"));
+
+    std::fs::remove_file(&disk_path).expect("delete disk blob");
+    let missing_res = store
+        .read_evidence_slice_by_handle(EvidenceSliceRequest {
+            session_id: sess_a.as_str(),
+            handle: &handle_big,
+            anchor: EvidenceAnchor::Head,
+            offset: 0,
+            limit: Some(100),
+            caller: "classic",
+            max_handle_bytes: None,
+            max_session_bytes: None,
+        })
+        .expect("missing blob fail-open");
+    assert!(!missing_res.available);
+    assert_eq!(missing_res.error_code.as_deref(), Some("EVIDENCE_UNAVAILABLE"));
+}

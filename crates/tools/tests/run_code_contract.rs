@@ -1524,3 +1524,113 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
     let node_projected: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
     assert_eq!(node_projected, rust_projected);
 }
+
+#[test]
+fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_fold_in_run_code() {
+    let (dir, ws_path, mut gw) = new_gateway_harness();
+    fs::write(ws_path.join("p1a_fail.js"), "console.log('out'); console.error('TAIL_FAIL'); process.exit(1);
+").unwrap();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    let r1 = runner
+        .exec(
+            "p1a-rc-1",
+            r#"
+                const b = await h.bash(
+                    "[Console]::OutputEncoding = [System.Text.Encoding]::UTF8; [Console]::Write('alpha-你好世界-omega')",
+                    { shell: "power_shell" }
+                );
+                const tail = await h.evidence_slice({ handle: b.evidence_handle, anchor: "tail", limit: 6 });
+                const head = await h.evidence_slice({ handle: b.evidence_handle, anchor: "head", offset: 0, limit: 8 });
+                let bareCode = null;
+                try {
+                    await h.evidence_slice({ handle: b.output_ref.blake3, offset: 0, limit: 10 });
+                } catch (e) {
+                    bareCode = e.code;
+                }
+                return { ref: b.output_ref, handle: b.evidence_handle, tail, head, bareCode };
+            "#,
+            Some(15000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r1.ok, "p1a-rc-1 failed: {:?}", r1.error);
+    assert!(r1.value["handle"].as_str().unwrap().starts_with("evh_"));
+    assert_eq!(r1.value["tail"]["anchor"], "tail");
+    assert_eq!(r1.value["tail"]["text"], "-omega");
+    assert_eq!(r1.value["tail"]["has_more"], true);
+    assert_eq!(r1.value["head"]["text"], "alpha-");
+    assert_eq!(r1.value["head"]["slice_end"], 6);
+    assert_eq!(r1.value["bareCode"], "INVALID_ARGUMENT");
+
+    // Failed bash default (failed_bash_fold=false) keeps stdout/stderr and attaches evidence_handle + evidence_hint
+    let r_fail_off = runner
+        .exec(
+            "p1a-fail-off",
+            r#"return await h.bash("node p1a_fail.js");"#,
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_fail_off.ok);
+    assert_eq!(r_fail_off.value["status"], "failed");
+    assert!(r_fail_off.value["evidence_handle"].as_str().unwrap().starts_with("evh_"));
+    assert!(r_fail_off.value["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
+    assert!(r_fail_off.value.get("stdout").is_some());
+    assert!(r_fail_off.value.get("stderr").is_some());
+
+    // Enable failed_bash_fold = true: stdout/stderr folded on failed bash, evidence_handle still recovers tail
+    let mut feat = gw.features().clone();
+    feat.failed_bash_fold = true;
+    gw.set_features(feat);
+    let r_fail_on = runner
+        .exec(
+            "p1a-fail-on",
+            r#"
+                const b = await h.bash("node p1a_fail.js");
+                const t = await h.evidence_slice({ handle: b.evidence_handle, anchor: "tail", limit: 64 });
+                return { b, t };
+            "#,
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_fail_on.ok);
+    assert!(r_fail_on.value["b"].get("stdout").is_none());
+    assert!(r_fail_on.value["b"].get("stderr").is_none());
+    assert!(r_fail_on.value["t"]["text"].as_str().unwrap().contains("TAIL_FAIL"));
+    assert_eq!(r_fail_on.value["t"]["streams_merged_not_interleaved"], true);
+
+    // Big blob missing -> fail-open EVIDENCE_UNAVAILABLE
+    let r_big = runner
+        .exec(
+            "p1a-big-missing",
+            r#"
+                const b = await h.bash("[Console]::Write('Z' * 40000)", { shell: "power_shell" });
+                return { hash: b.output_ref.blake3, handle: b.evidence_handle };
+            "#,
+            Some(15000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_big.ok);
+    let blob_file = dir.path().join("data").join("blobs").join(r_big.value["hash"].as_str().unwrap());
+    fs::remove_file(&blob_file).unwrap();
+    let r_miss = runner
+        .exec(
+            "p1a-miss-check",
+            &format!(r#"return await h.evidence_slice({{ handle: "{}", anchor: "tail", limit: 64 }});"#, r_big.value["handle"].as_str().unwrap()),
+            Some(5000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_miss.ok);
+    assert_eq!(r_miss.value["available"], false);
+    assert_eq!(r_miss.value["has_more"], false);
+    assert_eq!(r_miss.value["error_code"], "EVIDENCE_UNAVAILABLE");
+}

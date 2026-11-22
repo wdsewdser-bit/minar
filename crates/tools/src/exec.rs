@@ -159,6 +159,12 @@ pub struct BashResult {
     /// 存储中记录截断标记与告警的 JSON 元数据引用 / Blob ref to output metadata (truncated flags & warnings).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_meta_ref: Option<BlobRef>,
+    /// 会话作用域的不透明证据句柄（由网关按会话账本签发）/ Opaque session-scoped evidence handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_handle: Option<String>,
+    /// 失败路径附带的简短 evidence_slice 调用提示 / Short evidence_slice call hint on failure paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_hint: Option<String>,
 }
 
 /// 校验并将 cwd 解析为工作区内存在的目录 / Validate and resolve cwd inside workspace_root.
@@ -644,5 +650,7 @@ pub fn execute_bash(
         duration_ms: outcome.duration_ms,
         output_ref,
         output_meta_ref,
+        evidence_handle: None,
+        evidence_hint: None,
     })
 }

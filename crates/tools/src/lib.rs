@@ -39,7 +39,11 @@ pub use run_code::{
 pub use gateway::{
     BatchOptions, BatchOutcome, BatchReport, BatchSession, FileMutationResult, ToolGateway,
 };
-pub use harness_store::{EvidenceSlice, MAX_EVIDENCE_SLICE_BYTES};
+pub use harness_store::{
+    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice,
+    DEFAULT_MAX_HANDLE_READ_BYTES, DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES,
+    MAX_EVIDENCE_SLICE_BYTES,
+};
 pub use journal::{
     ChangeJournal, ChangeOperation, ChangePhase, JournalEntry, RollbackConflict, RollbackReport,
 };

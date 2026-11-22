@@ -6,7 +6,9 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
-use harness_store::{EvidenceSlice, Store, StoreError};
+use harness_store::{
+    EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, Store, StoreError,
+};
 use harness_types::{BlobRef, HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -142,6 +144,8 @@ pub struct ToolGateway {
     baseline_failures: Option<Vec<String>>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
     patch_proofs: std::collections::HashMap<String, crate::proof_carrying_patch::PatchProof>,
+    evidence_max_handle_bytes: Option<usize>,
+    evidence_max_session_bytes: Option<usize>,
 }
 
 impl ToolGateway {
@@ -184,6 +188,8 @@ impl ToolGateway {
             baseline_failures: None,
             last_verify_result: None,
             patch_proofs: std::collections::HashMap::new(),
+            evidence_max_handle_bytes: None,
+            evidence_max_session_bytes: None,
         }
     }
 
@@ -257,6 +263,55 @@ impl ToolGateway {
     /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
     /// h.bash: execute a shell command under workspace write lease and Windows Job Object isolation.
     /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
+    pub fn set_evidence_read_quota(
+        &mut self,
+        max_handle_bytes: Option<usize>,
+        max_session_bytes: Option<usize>,
+    ) {
+        self.evidence_max_handle_bytes = max_handle_bytes;
+        self.evidence_max_session_bytes = max_session_bytes;
+    }
+
+    pub fn evidence_read_meter(&self) -> Result<Option<Value>, ToolsError> {
+        let Some(sid) = self.attachment_session.as_deref() else {
+            return Ok(None);
+        };
+        Ok(self.store.evidence_read_meter(sid)?)
+    }
+
+    fn maybe_issue_bash_evidence_handle(&self, res: &mut BashResult, source_tool: &str) {
+        let Some(sid) = self.attachment_session.as_deref() else {
+            return;
+        };
+        let Some(ref blob) = res.output_ref else {
+            return;
+        };
+        let merged_not_interleaved = !res.stdout.trim_end_matches(&['\r', '\n'][..]).is_empty()
+            && !res.stderr.trim_end_matches(&['\r', '\n'][..]).is_empty();
+        let captured_bytes =
+            usize::try_from(blob.bytes).unwrap_or(res.stdout.len() + res.stderr.len());
+        if let Ok(handle) = self.store.issue_evidence_handle(
+            sid,
+            &blob.blake3,
+            EvidenceHandleMeta {
+                captured_bytes,
+                stdout_truncated: res.stdout_truncated,
+                stderr_truncated: res.stderr_truncated,
+                stdout_lossy: res.stdout_lossy,
+                stderr_lossy: res.stderr_lossy,
+                streams_merged_not_interleaved: merged_not_interleaved,
+                source_tool: source_tool.to_owned(),
+            },
+        ) {
+            res.evidence_handle = Some(handle.clone());
+            if res.status != crate::exec::ExecStatus::Succeeded {
+                res.evidence_hint = Some(format!(
+                    "Full captured output is available via evidence_slice({{ handle: \"{handle}\", anchor: \"tail\" }})."
+                ));
+            }
+        }
+    }
+
     pub fn set_baseline_failures(&mut self, failures: Option<Vec<String>>) {
         self.baseline_failures = failures;
     }
@@ -288,13 +343,31 @@ impl ToolGateway {
         if opts.baseline_failures.is_none() {
             opts.baseline_failures = self.baseline_failures.clone();
         }
-        let res = crate::targeted_verify::execute_verify_targets(
+        let mut res = crate::targeted_verify::execute_verify_targets(
             &self.workspace_root,
             opts,
             &self.features,
             &self.jobs,
             Some(&self.store),
         )?;
+        if let (Some(sid), Some(ref blob)) = (self.attachment_session.as_deref(), &res.output_ref) {
+            let captured_bytes = usize::try_from(blob.bytes).unwrap_or(0);
+            if let Ok(handle) = self.store.issue_evidence_handle(
+                sid,
+                &blob.blake3,
+                EvidenceHandleMeta {
+                    captured_bytes,
+                    stdout_truncated: res.output_truncated,
+                    stderr_truncated: false,
+                    stdout_lossy: false,
+                    stderr_lossy: false,
+                    streams_merged_not_interleaved: false,
+                    source_tool: "verify_targets".to_owned(),
+                },
+            ) {
+                res.evidence_handle = Some(handle);
+            }
+        }
         self.last_verify_result = Some(res.clone());
         Ok(res)
     }
@@ -364,14 +437,16 @@ impl ToolGateway {
                 json!({ "cmd": cmd }),
             )
         })?;
-        execute_bash(
+        let mut res = execute_bash(
             &self.workspace_root,
             cmd,
             opts,
             &self.features,
             &self.jobs,
             Some(&self.store),
-        )
+        )?;
+        self.maybe_issue_bash_evidence_handle(&mut res, "bash");
+        Ok(res)
     }
 
     /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.
@@ -398,8 +473,8 @@ impl ToolGateway {
         self.daemons.stop(id)
     }
 
-    /// h.evidence_slice：按需读取属于当前会话的工具输出证据切片（上限 8192 字节，UTF-8 边界安全）。
-    /// h.evidence_slice: read an on-demand UTF-8-safe byte slice from a session-owned evidence blob.
+    /// h.evidence_slice：按需读取属于当前会话的工具输出证据切片（支持不透明 handle 与兼容 ref，上限 8192 字节，UTF-8 边界安全）。
+    /// h.evidence_slice: read an on-demand UTF-8-safe byte slice via session handle or session-owned ref.
     pub fn evidence_slice(
         &self,
         blob_hash: &str,
@@ -412,7 +487,7 @@ impl ToolGateway {
                     .to_owned(),
             ));
         };
-        self.evidence_slice_for_session(session_id, blob_hash, offset, limit)
+        self.evidence_slice_for_session(session_id, blob_hash, offset, limit, "gateway")
     }
 
     pub fn evidence_slice_for_session(
@@ -421,11 +496,22 @@ impl ToolGateway {
         blob_hash: &str,
         offset: usize,
         limit: Option<usize>,
+        caller: &str,
     ) -> Result<EvidenceSlice, ToolsError> {
         self.store
-            .read_evidence_slice(session_id, blob_hash, offset, limit)
+            .read_evidence_slice_metered(
+                session_id,
+                blob_hash,
+                offset,
+                limit,
+                caller,
+                self.evidence_max_session_bytes,
+            )
             .map_err(|err| match err {
-                StoreError::InvalidArgument(msg) if msg.starts_with("PERMISSION_DENIED:") => {
+                StoreError::InvalidArgument(msg)
+                    if msg.starts_with("PERMISSION_DENIED:")
+                        || msg.starts_with("QUOTA_EXCEEDED:") =>
+                {
                     ToolsError::PermissionDenied(msg)
                 }
                 StoreError::InvalidArgument(msg) => ToolsError::InvalidArgument(msg),
@@ -436,36 +522,56 @@ impl ToolGateway {
             })
     }
 
+    pub fn evidence_slice_by_handle_for_session(
+        &self,
+        session_id: &str,
+        handle: &str,
+        anchor: EvidenceAnchor,
+        offset: usize,
+        limit: Option<usize>,
+        caller: &str,
+    ) -> Result<HandleEvidenceSlice, ToolsError> {
+        self.store
+            .read_evidence_slice_by_handle(EvidenceSliceRequest {
+                session_id,
+                handle,
+                anchor,
+                offset,
+                limit,
+                caller,
+                max_handle_bytes: self.evidence_max_handle_bytes,
+                max_session_bytes: self.evidence_max_session_bytes,
+            })
+            .map_err(|err| match err {
+                StoreError::InvalidArgument(msg)
+                    if msg.starts_with("PERMISSION_DENIED:")
+                        || msg.starts_with("QUOTA_EXCEEDED:") =>
+                {
+                    ToolsError::PermissionDenied(msg)
+                }
+                StoreError::InvalidArgument(msg) => ToolsError::InvalidArgument(msg),
+                other => ToolsError::Store(other),
+            })
+    }
+
     pub fn evidence_slice_from_args(
         &self,
         session_override: Option<&str>,
         args: &Value,
-    ) -> Result<EvidenceSlice, ToolsError> {
+    ) -> Result<Value, ToolsError> {
+        self.evidence_slice_from_args_with_caller(session_override, args, "classic")
+    }
+
+    pub fn evidence_slice_from_args_with_caller(
+        &self,
+        session_override: Option<&str>,
+        args: &Value,
+        caller: &str,
+    ) -> Result<Value, ToolsError> {
         let Some(obj) = args.as_object() else {
             return Err(ToolsError::InvalidArgument(
                 "INVALID_ARGUMENT: evidence_slice requires an object argument".to_owned(),
             ));
-        };
-        let blob_hash = match obj.get("ref") {
-            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
-            Some(Value::Object(ref_obj)) => ref_obj
-                .get("blake3")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .ok_or_else(|| {
-                    ToolsError::InvalidArgument(
-                        "INVALID_ARGUMENT: evidence_slice 'ref' object must contain a non-empty 'blake3' string"
-                            .to_owned(),
-                    )
-                })?,
-            _ => {
-                return Err(ToolsError::InvalidArgument(
-                    "INVALID_ARGUMENT: evidence_slice requires 'ref' (BlobRef or blake3 string)"
-                        .to_owned(),
-                ));
-            }
         };
 
         let offset = match obj.get("offset") {
@@ -516,11 +622,82 @@ impl ToolGateway {
             }
         };
 
-        if let Some(sid) = session_override {
-            self.evidence_slice_for_session(sid, &blob_hash, offset, limit)
-        } else {
-            self.evidence_slice(&blob_hash, offset, limit)
+        let sid = match session_override {
+            Some(s) => s,
+            None => match self.attachment_session.as_deref() {
+                Some(s) => s,
+                None => {
+                    return Err(ToolsError::PermissionDenied(
+                        "PERMISSION_DENIED: evidence ref is not accessible in the current session"
+                            .to_owned(),
+                    ));
+                }
+            },
+        };
+
+        if obj.contains_key("handle") {
+            let handle = obj
+                .get("handle")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice requires a non-empty 'handle' string"
+                            .to_owned(),
+                    )
+                })?;
+
+            let anchor = match obj.get("anchor") {
+                None | Some(Value::Null) => EvidenceAnchor::Head,
+                Some(Value::String(s)) => match s.trim() {
+                    "head" => EvidenceAnchor::Head,
+                    "tail" => EvidenceAnchor::Tail,
+                    other => {
+                        return Err(ToolsError::InvalidArgument(format!(
+                            "INVALID_ARGUMENT: evidence_slice 'anchor' must be 'head' or 'tail', got '{other}'"
+                        )));
+                    }
+                },
+                Some(_) => {
+                    return Err(ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice 'anchor' must be 'head' or 'tail'"
+                            .to_owned(),
+                    ));
+                }
+            };
+
+            let res = self.evidence_slice_by_handle_for_session(
+                sid, &handle, anchor, offset, limit, caller,
+            )?;
+            return Ok(serde_json::to_value(res)?);
         }
+
+        let blob_hash = match obj.get("ref") {
+            Some(Value::String(s)) if !s.trim().is_empty() => s.trim().to_owned(),
+            Some(Value::Object(ref_obj)) => ref_obj
+                .get("blake3")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .ok_or_else(|| {
+                    ToolsError::InvalidArgument(
+                        "INVALID_ARGUMENT: evidence_slice 'ref' object must contain a non-empty 'blake3' string"
+                            .to_owned(),
+                    )
+                })?,
+            _ => {
+                return Err(ToolsError::InvalidArgument(
+                    "INVALID_ARGUMENT: evidence_slice requires 'handle' or 'ref' (BlobRef or blake3 string)"
+                        .to_owned(),
+                ));
+            }
+        };
+
+        let res = self.evidence_slice_for_session(sid, &blob_hash, offset, limit, caller)?;
+        Ok(serde_json::to_value(res)?)
     }
 
     /// 列出全部受管守护服务 / List all managed daemons.
@@ -1156,8 +1333,7 @@ impl ToolGateway {
                 Ok(serde_json::to_value(res)?)
             }
             "evidence_slice" | "h.evidence_slice" => {
-                let res = self.evidence_slice_from_args(None, &args)?;
-                Ok(serde_json::to_value(res)?)
+                self.evidence_slice_from_args_with_caller(None, &args, "classic")
             }
             "verify_targets" | "h.verify_targets" => {
                 let res = self.verify_targets_from_args(&args, cancel)?;

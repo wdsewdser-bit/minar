@@ -2668,3 +2668,181 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
     f.shutdown().await;
 }
 
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1a_evidence_slice_classic_ptc_quota_metering_and_failed_bash_fold_toggle() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures, ToolSurfaceMode};
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(
+        root.join("fail_big.js"),
+        r#"
+for (let i = 0; i < 400; i++) {
+  console.log("line-" + i + "-padding-to-make-output-large-enough-for-quota-and-tail-testing");
+}
+console.error("FATAL_TAIL_MARKER: assertion failed at bottom");
+process.exit(1);
+"#,
+    )
+    .unwrap();
+
+    // 1. Default features: failed_bash_fold = false -> cache prefix (tool_surface_for_features) unchanged
+    let mut off_classic = HarnessFeatures::balanced();
+    off_classic.enable_rationale = false;
+    off_classic.failed_bash_fold = false;
+    let mut baseline_classic = HarnessFeatures::balanced();
+    baseline_classic.enable_rationale = false;
+    assert_eq!(
+        tool_surface_for_features(&off_classic),
+        tool_surface_for_features(&baseline_classic)
+    );
+    let off_surface = tool_surface_for_features(&off_classic);
+    let off_names: Vec<&str> = off_surface["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(!off_names.contains(&"evidence_slice"));
+
+    let mut on_classic = off_classic.clone();
+    on_classic.failed_bash_fold = true;
+    let on_surface = tool_surface_for_features(&on_classic);
+    let on_names: Vec<&str> = on_surface["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|t| t["name"].as_str().unwrap())
+        .collect();
+    assert!(on_names.contains(&"evidence_slice"));
+
+    let feat = Arc::new(Mutex::new(off_classic));
+    let runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    // Failed bash with failed_bash_fold = false: stdout/stderr preserved, evidence_handle + evidence_hint attached
+    let fail_off = runner
+        .execute(
+            CallId::new("p1a-fail-off"),
+            "bash".into(),
+            json!({ "cmd": "node fail_big.js" }),
+            CancellationToken::new(),
+        )
+        .await;
+    let val_off: Value = serde_json::from_str(&fail_off.output).unwrap();
+    assert_eq!(val_off["status"], "failed");
+    assert!(val_off.get("stdout").is_some());
+    assert!(val_off.get("stderr").is_some());
+    let handle = val_off["evidence_handle"].as_str().unwrap().to_owned();
+    assert!(handle.starts_with("evh_"));
+    assert!(val_off["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
+
+    // Enable failed_bash_fold = true: stdout/stderr folded, evidence_handle + evidence_hint still present
+    feat.lock().unwrap().failed_bash_fold = true;
+    let fail_on = runner
+        .execute(
+            CallId::new("p1a-fail-on"),
+            "bash".into(),
+            json!({ "cmd": "node fail_big.js" }),
+            CancellationToken::new(),
+        )
+        .await;
+    let val_on: Value = serde_json::from_str(&fail_on.output).unwrap();
+    assert_eq!(val_on["status"], "failed");
+    assert!(val_on.get("stdout").is_none());
+    assert!(val_on.get("stderr").is_none());
+    let handle2 = val_on["evidence_handle"].as_str().unwrap().to_owned();
+    assert!(val_on["evidence_hint"].as_str().unwrap().contains(&handle2));
+
+    // 2. Classic evidence_slice tail read + verify result is NOT re-archived into a new handle
+    let classic_tail = runner
+        .execute(
+            CallId::new("p1a-classic-tail"),
+            "evidence_slice".into(),
+            json!({ "handle": handle2, "anchor": "tail", "limit": 256 }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!classic_tail.is_error, "classic_tail failed: {}", classic_tail.output);
+    let tail_val: Value = serde_json::from_str(&classic_tail.output).unwrap();
+    assert_eq!(tail_val["anchor"], "tail");
+    assert_eq!(tail_val["available"], true);
+    assert_eq!(tail_val["streams_merged_not_interleaved"], true);
+    assert!(tail_val["text"].as_str().unwrap().contains("FATAL_TAIL_MARKER"));
+    assert!(tail_val.get("evidence_handle").is_none());
+    assert!(tail_val.get("output_ref").is_none());
+
+    // 3. PTC h.evidence_slice shares the same session ledger, quota, and metering (even with ref + handle)
+    let ptc_head = runner
+        .execute(
+            CallId::new("p1a-ptc-head"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"return await h.evidence_slice({{ handle: "{handle2}", anchor: "head", offset: 0, limit: 512 }});"#),
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ptc_head.is_error, "ptc_head failed: {}", ptc_head.output);
+    let ptc_val: Value = serde_json::from_str(&ptc_head.output).unwrap();
+    assert_eq!(ptc_val["value"]["available"], true);
+    assert_eq!(ptc_val["value"]["slice_start"], 0);
+    assert_eq!(ptc_val["value"]["slice_end"], 512);
+
+    // Check metering recorded both classic (<=256) and PTC (512) reads
+    let usage = f.service.usage_get(json!({ "session_id": sid })).unwrap();
+    let total_read = usage["evidence_read"]["total_bytes"].as_u64().unwrap();
+    assert!(total_read > 512 && total_read <= 256 + 512, "unexpected total_read: {total_read}");
+    assert_eq!(usage["evidence_read"]["call_count"], 2);
+
+    // 4. Exhaust per-handle quota (32 KiB = 4 * 8 KiB) across classic + PTC
+    for i in 0..4 {
+        let r = runner
+            .execute(
+                CallId::new(format!("p1a-drain-{i}")),
+                "evidence_slice".into(),
+                json!({ "handle": handle2, "anchor": "head", "offset": 0, "limit": 8192 }),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!r.is_error, "drain {i} failed: {}", r.output);
+    }
+    let over_quota = runner
+        .execute(
+            CallId::new("p1a-over-quota"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"
+                    try {{
+                        await h.evidence_slice({{ handle: "{handle2}", anchor: "head", offset: 0, limit: 64 }});
+                        return {{ denied: false }};
+                    }} catch (e) {{
+                        return {{ denied: true, code: e.code, message: e.message }};
+                    }}
+                "#),
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!over_quota.is_error);
+    let oq_val: Value = serde_json::from_str(&over_quota.output).unwrap();
+    assert_eq!(oq_val["value"]["denied"], true);
+    assert_eq!(oq_val["value"]["code"], "PERMISSION_DENIED");
+    assert!(oq_val["value"]["message"].as_str().unwrap().contains("QUOTA_EXCEEDED"));
+
+    let _ = ToolSurfaceMode::ClassicTools;
+    drop(runner);
+    f.shutdown().await;
+}

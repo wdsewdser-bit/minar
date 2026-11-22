@@ -1,7 +1,10 @@
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::collections::hash_map::RandomState;
+use std::hash::{BuildHasher, Hasher};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_types::BlobRef;
 use rusqlite::{params, Connection, OptionalExtension, Transaction};
@@ -13,6 +16,50 @@ use crate::StoreError;
 pub const INLINE_BLOB_THRESHOLD: usize = 32 * 1024;
 pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_EVIDENCE_SLICE_BYTES: usize = 8192;
+pub const DEFAULT_MAX_HANDLE_READ_BYTES: usize = 32 * 1024;
+pub const DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES: usize = 64 * 1024;
+
+static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EvidenceAnchor {
+    #[default]
+    Head,
+    Tail,
+}
+
+impl EvidenceAnchor {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Head => "head",
+            Self::Tail => "tail",
+        }
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct EvidenceHandleMeta {
+    pub captured_bytes: usize,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_lossy: bool,
+    pub stderr_lossy: bool,
+    pub streams_merged_not_interleaved: bool,
+    pub source_tool: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct EvidenceSliceRequest<'a> {
+    pub session_id: &'a str,
+    pub handle: &'a str,
+    pub anchor: EvidenceAnchor,
+    pub offset: usize,
+    pub limit: Option<usize>,
+    pub caller: &'a str,
+    pub max_handle_bytes: Option<usize>,
+    pub max_session_bytes: Option<usize>,
+}
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct EvidenceSlice {
@@ -26,6 +73,30 @@ pub struct EvidenceSlice {
     pub truncated: bool,
     pub content_type: String,
     pub clipped: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct HandleEvidenceSlice {
+    pub handle: String,
+    pub anchor: String,
+    pub slice_start: usize,
+    pub slice_end: usize,
+    pub next_offset: usize,
+    pub has_more: bool,
+    pub captured_bytes: usize,
+    pub text: String,
+    pub stdout_truncated: bool,
+    pub stderr_truncated: bool,
+    pub stdout_lossy: bool,
+    pub stderr_lossy: bool,
+    pub streams_merged_not_interleaved: bool,
+    pub content_type: String,
+    pub clipped: bool,
+    pub available: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub message: Option<String>,
 }
 
 static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
@@ -412,6 +483,362 @@ pub fn link_event_blobs_in_tx(
     Ok(())
 }
 
+
+fn now_ms_blobs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or(std::time::Duration::ZERO)
+        .as_millis() as i64
+}
+
+pub fn is_bare_blake3_hex(s: &str) -> bool {
+    s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit())
+}
+
+pub fn issue_evidence_handle_in_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    blob_hash: &str,
+    meta: &EvidenceHandleMeta,
+) -> Result<String, StoreError> {
+    let session_id = session_id.trim();
+    let blob_hash = blob_hash.trim();
+    if session_id.is_empty() || blob_hash.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "INVALID_ARGUMENT: issue_evidence_handle requires non-empty session_id and blob_hash"
+                .to_owned(),
+        ));
+    }
+    let seq = HANDLE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let now = now_ms_blobs();
+    let rand_bits = RandomState::new().build_hasher().finish();
+    let pid = std::process::id();
+    let digest = blake3::hash(
+        format!("evh-nonce:{pid}:{now}:{seq}:{rand_bits}:{session_id}:{blob_hash}").as_bytes(),
+    )
+    .to_hex();
+    let handle = format!("evh_{}", &digest[..24]);
+    let source_tool = if meta.source_tool.trim().is_empty() {
+        "bash"
+    } else {
+        meta.source_tool.trim()
+    };
+    tx.execute(
+        "INSERT INTO evidence_handle(
+            handle, session_id, blob_hash, captured_bytes,
+            stdout_truncated, stderr_truncated, stdout_lossy, stderr_lossy,
+            streams_merged_not_interleaved, source_tool, read_bytes, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?11)",
+        params![
+            handle,
+            session_id,
+            blob_hash,
+            i64::try_from(meta.captured_bytes).unwrap_or(i64::MAX),
+            i32::from(meta.stdout_truncated),
+            i32::from(meta.stderr_truncated),
+            i32::from(meta.stdout_lossy),
+            i32::from(meta.stderr_lossy),
+            i32::from(meta.streams_merged_not_interleaved),
+            source_tool,
+            now,
+        ],
+    )?;
+    Ok(handle)
+}
+
+pub fn read_evidence_slice_by_handle_in_tx(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    req: &EvidenceSliceRequest<'_>,
+) -> Result<HandleEvidenceSlice, StoreError> {
+    let session_id = req.session_id.trim();
+    let handle = req.handle.trim();
+    if session_id.is_empty() || handle.is_empty() {
+        return Err(StoreError::InvalidArgument(
+            "INVALID_ARGUMENT: evidence_slice requires non-empty session_id and handle".to_owned(),
+        ));
+    }
+    if is_bare_blake3_hex(handle) {
+        return Err(StoreError::InvalidArgument(
+            "INVALID_ARGUMENT: evidence_slice 'handle' must be an opaque session handle, not a bare BLAKE3 hash"
+                .to_owned(),
+        ));
+    }
+
+    // 1. Lookup handle in session-scoped ledger. Do not leak existence across sessions.
+    let row = tx
+        .query_row(
+            "SELECT blob_hash, captured_bytes, stdout_truncated, stderr_truncated,
+                    stdout_lossy, stderr_lossy, streams_merged_not_interleaved, read_bytes
+             FROM evidence_handle
+             WHERE handle = ?1 AND session_id = ?2",
+            params![handle, session_id],
+            |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, i32>(2)? != 0,
+                    r.get::<_, i32>(3)? != 0,
+                    r.get::<_, i32>(4)? != 0,
+                    r.get::<_, i32>(5)? != 0,
+                    r.get::<_, i32>(6)? != 0,
+                    r.get::<_, i64>(7)?,
+                ))
+            },
+        )
+        .optional()?;
+
+    let Some((
+        blob_hash,
+        captured_bytes_i64,
+        stdout_truncated,
+        stderr_truncated,
+        stdout_lossy,
+        stderr_lossy,
+        streams_merged_not_interleaved,
+        handle_read_i64,
+    )) = row
+    else {
+        return Err(StoreError::InvalidArgument(
+            "PERMISSION_DENIED: evidence handle is not accessible in the current session"
+                .to_owned(),
+        ));
+    };
+
+    let captured_bytes_meta = usize::try_from(captured_bytes_i64.max(0)).unwrap_or(0);
+    let handle_read_bytes = usize::try_from(handle_read_i64.max(0)).unwrap_or(0);
+
+    // 2. Enforce per-handle and per-session cumulative read-back quotas.
+    let session_read_i64: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1",
+        params![session_id],
+        |r| r.get(0),
+    )?;
+    let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
+    let max_handle = req
+        .max_handle_bytes
+        .unwrap_or(DEFAULT_MAX_HANDLE_READ_BYTES);
+    let max_session = req
+        .max_session_bytes
+        .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
+    let rem_handle = max_handle.saturating_sub(handle_read_bytes);
+    let rem_session = max_session.saturating_sub(session_read_bytes);
+    let rem_quota = rem_handle.min(rem_session);
+    if rem_quota == 0 {
+        return Err(StoreError::InvalidArgument(
+            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session/handle"
+                .to_owned(),
+        ));
+    }
+
+    // 3. Load and verify blob; fail-open with explicit EVIDENCE_UNAVAILABLE if missing/evicted/corrupted.
+    let unavailable = |content_type: String| HandleEvidenceSlice {
+        handle: handle.to_owned(),
+        anchor: req.anchor.as_str().to_owned(),
+        slice_start: 0,
+        slice_end: 0,
+        next_offset: 0,
+        has_more: false,
+        captured_bytes: captured_bytes_meta,
+        text: String::new(),
+        stdout_truncated,
+        stderr_truncated,
+        stdout_lossy,
+        stderr_lossy,
+        streams_merged_not_interleaved,
+        content_type,
+        clipped: false,
+        available: false,
+        error_code: Some("EVIDENCE_UNAVAILABLE".to_owned()),
+        message: Some(
+            "证据缺失：原始输出 Blob 不存在、已被清理或校验失败，无法从证据存储恢复"
+                .to_owned(),
+        ),
+    };
+
+    let Some(record) = get_blob_meta_with_conn(tx, &blob_hash)? else {
+        return Ok(unavailable("text/plain; charset=utf-8".to_owned()));
+    };
+    let expected_len = match usize::try_from(record.blob_ref.bytes) {
+        Ok(n) => n,
+        Err(_) => return Ok(unavailable(record.blob_ref.media_type)),
+    };
+    let bytes: Vec<u8> = match record.storage {
+        BlobStorageKind::Evicted => {
+            return Ok(unavailable(record.blob_ref.media_type));
+        }
+        BlobStorageKind::File => {
+            let Some(rel) = record.relpath.as_deref() else {
+                return Ok(unavailable(record.blob_ref.media_type));
+            };
+            let path = root_dir.join(rel);
+            if !path.exists() || !is_valid_disk_blob(&path, expected_len, &blob_hash) {
+                return Ok(unavailable(record.blob_ref.media_type));
+            }
+            match fs::read(&path) {
+                Ok(b) => b,
+                Err(_) => return Ok(unavailable(record.blob_ref.media_type)),
+            }
+        }
+        BlobStorageKind::Inline => {
+            let inline_data: Option<Vec<u8>> = tx
+                .query_row(
+                    "SELECT inline_data FROM blob WHERE hash = ?1",
+                    params![&blob_hash],
+                    |r| r.get(0),
+                )
+                .optional()?
+                .flatten();
+            let Some(data) = inline_data else {
+                return Ok(unavailable(record.blob_ref.media_type));
+            };
+            if data.len() != expected_len || blake3::hash(&data).to_hex().as_str() != blob_hash {
+                return Ok(unavailable(record.blob_ref.media_type));
+            }
+            data
+        }
+    };
+
+    // 4. Offset bounds check.
+    let total_len = bytes.len();
+    if (total_len == 0 && req.offset > 0) || (total_len > 0 && req.offset >= total_len) {
+        return Err(StoreError::InvalidArgument(format!(
+            "OUT_OF_BOUNDS: evidence_slice offset {} is out of bounds (captured_bytes: {total_len})",
+            req.offset
+        )));
+    }
+
+    // 5. Limit clamping (max 8192 bytes and remaining quota).
+    let requested_limit = req.limit.unwrap_or(MAX_EVIDENCE_SLICE_BYTES);
+    let capped_limit = requested_limit.min(MAX_EVIDENCE_SLICE_BYTES);
+    let effective_limit = capped_limit.min(rem_quota);
+    let clipped = requested_limit > effective_limit;
+
+    // 6. UTF-8 boundary safe anchored slicing.
+    let (slice_start, slice_end, text, has_more, next_offset) =
+        slice_utf8_safe_anchored(&bytes, req.anchor, req.offset, effective_limit);
+    let bytes_read = slice_end.saturating_sub(slice_start);
+
+    // 7. Record read-back metering in handle table, read log, and meta summary.
+    let now = now_ms_blobs();
+    let caller = if req.caller.trim().is_empty() {
+        "gateway"
+    } else {
+        req.caller.trim()
+    };
+    tx.execute(
+        "UPDATE evidence_handle SET read_bytes = read_bytes + ?1 WHERE handle = ?2",
+        params![i64::try_from(bytes_read).unwrap_or(i64::MAX), handle],
+    )?;
+    tx.execute(
+        "INSERT INTO evidence_read_log(
+            session_id, handle, caller, anchor, slice_start, slice_end, bytes_read, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            handle,
+            caller,
+            req.anchor.as_str(),
+            i64::try_from(slice_start).unwrap_or(i64::MAX),
+            i64::try_from(slice_end).unwrap_or(i64::MAX),
+            i64::try_from(bytes_read).unwrap_or(i64::MAX),
+            now,
+        ],
+    )?;
+    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row(
+        "SELECT COALESCE(SUM(bytes_read), 0), COUNT(*) FROM evidence_read_log WHERE session_id = ?1",
+        params![session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let meter_val = serde_json::json!({
+        "session_id": session_id,
+        "total_bytes": total_read_bytes,
+        "call_count": total_calls,
+        "last_handle": handle,
+        "last_caller": caller,
+        "updated_at_ms": now,
+    });
+    tx.execute(
+        "INSERT INTO meta(key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![format!("evidence_read_meter:{session_id}"), meter_val.to_string()],
+    )?;
+
+    Ok(HandleEvidenceSlice {
+        handle: handle.to_owned(),
+        anchor: req.anchor.as_str().to_owned(),
+        slice_start,
+        slice_end,
+        next_offset,
+        has_more,
+        captured_bytes: total_len,
+        text,
+        stdout_truncated,
+        stderr_truncated,
+        stdout_lossy,
+        stderr_lossy,
+        streams_merged_not_interleaved,
+        content_type: record.blob_ref.media_type,
+        clipped,
+        available: true,
+        error_code: None,
+        message: None,
+    })
+}
+
+
+fn record_evidence_read_in_tx(
+    tx: &Transaction<'_>,
+    session_id: &str,
+    handle_or_ref: &str,
+    caller: &str,
+    anchor: &str,
+    slice_start: usize,
+    slice_end: usize,
+    bytes_read: usize,
+) -> Result<(), StoreError> {
+    let now = now_ms_blobs();
+    let caller = if caller.trim().is_empty() {
+        "gateway"
+    } else {
+        caller.trim()
+    };
+    tx.execute(
+        "INSERT INTO evidence_read_log(
+            session_id, handle, caller, anchor, slice_start, slice_end, bytes_read, created_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+        params![
+            session_id,
+            handle_or_ref,
+            caller,
+            anchor,
+            i64::try_from(slice_start).unwrap_or(i64::MAX),
+            i64::try_from(slice_end).unwrap_or(i64::MAX),
+            i64::try_from(bytes_read).unwrap_or(i64::MAX),
+            now,
+        ],
+    )?;
+    let (total_read_bytes, total_calls): (i64, i64) = tx.query_row(
+        "SELECT COALESCE(SUM(bytes_read), 0), COUNT(*) FROM evidence_read_log WHERE session_id = ?1",
+        params![session_id],
+        |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    let meter_val = serde_json::json!({
+        "session_id": session_id,
+        "total_bytes": total_read_bytes,
+        "call_count": total_calls,
+        "last_handle": handle_or_ref,
+        "last_caller": caller,
+        "updated_at_ms": now,
+    });
+    tx.execute(
+        "INSERT INTO meta(key, value_json) VALUES (?1, ?2)
+         ON CONFLICT(key) DO UPDATE SET value_json = excluded.value_json",
+        params![format!("evidence_read_meter:{session_id}"), meter_val.to_string()],
+    )?;
+    Ok(())
+}
+
 pub fn read_evidence_slice_with_conn(
     conn: &Connection,
     root_dir: &Path,
@@ -419,6 +846,65 @@ pub fn read_evidence_slice_with_conn(
     blob_hash: &str,
     offset: usize,
     limit: Option<usize>,
+) -> Result<EvidenceSlice, StoreError> {
+    read_evidence_slice_core(conn, root_dir, session_id, blob_hash, offset, limit, None)
+}
+
+pub fn read_evidence_slice_in_tx(
+    tx: &Transaction<'_>,
+    root_dir: &Path,
+    session_id: &str,
+    blob_hash: &str,
+    offset: usize,
+    limit: Option<usize>,
+    caller: &str,
+    max_session_bytes: Option<usize>,
+) -> Result<EvidenceSlice, StoreError> {
+    let sid = session_id.trim();
+    let session_read_i64: i64 = tx.query_row(
+        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1",
+        params![sid],
+        |r| r.get(0),
+    )?;
+    let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
+    let max_session = max_session_bytes.unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
+    let rem_session = max_session.saturating_sub(session_read_bytes);
+    if rem_session == 0 {
+        return Err(StoreError::InvalidArgument(
+            "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session"
+                .to_owned(),
+        ));
+    }
+    let slice = read_evidence_slice_core(
+        tx,
+        root_dir,
+        session_id,
+        blob_hash,
+        offset,
+        limit,
+        Some(rem_session),
+    )?;
+    record_evidence_read_in_tx(
+        tx,
+        sid,
+        &format!("ref:{}", blob_hash.trim()),
+        caller,
+        "head",
+        slice.offset,
+        slice.offset.saturating_add(slice.len),
+        slice.len,
+    )?;
+    Ok(slice)
+}
+
+fn read_evidence_slice_core(
+    conn: &Connection,
+    root_dir: &Path,
+    session_id: &str,
+    blob_hash: &str,
+    offset: usize,
+    limit: Option<usize>,
+    rem_session_quota: Option<usize>,
 ) -> Result<EvidenceSlice, StoreError> {
     let session_id = session_id.trim();
     let blob_hash = blob_hash.trim();
@@ -428,8 +914,6 @@ pub fn read_evidence_slice_with_conn(
         ));
     }
 
-    // 1. Session ownership verification through event_blob -> event.stream_id.
-    // The error message must not leak whether the blob hash exists in another session or at all.
     let event_ids: Vec<String> = {
         let mut stmt = conn.prepare(
             "SELECT e.event_id
@@ -447,7 +931,6 @@ pub fn read_evidence_slice_with_conn(
         ));
     }
 
-    // 2. Blob existence and integrity verification.
     let Some(record) = get_blob_meta_with_conn(conn, blob_hash)? else {
         return Err(StoreError::NotFound {
             entity: "blob",
@@ -506,7 +989,6 @@ pub fn read_evidence_slice_with_conn(
         }
     };
 
-    // 3. Offset bounds check.
     let total_len = bytes.len();
     if (total_len == 0 && offset > 0) || (total_len > 0 && offset >= total_len) {
         return Err(StoreError::InvalidArgument(format!(
@@ -514,17 +996,15 @@ pub fn read_evidence_slice_with_conn(
         )));
     }
 
-    // 4. Limit clamping (max 8192 bytes).
-    let (effective_limit, clipped) = match limit {
-        Some(l) if l > MAX_EVIDENCE_SLICE_BYTES => (MAX_EVIDENCE_SLICE_BYTES, true),
-        Some(l) => (l, false),
-        None => (MAX_EVIDENCE_SLICE_BYTES, false),
+    let requested_limit = limit.unwrap_or(MAX_EVIDENCE_SLICE_BYTES);
+    let capped_limit = requested_limit.min(MAX_EVIDENCE_SLICE_BYTES);
+    let effective_limit = match rem_session_quota {
+        Some(q) => capped_limit.min(q),
+        None => capped_limit,
     };
+    let clipped = requested_limit > effective_limit;
 
-    // 5. UTF-8 boundary safe slicing.
     let (actual_offset, text, len, eof) = slice_utf8_safe(&bytes, offset, effective_limit);
-
-    // 6. Resolve source output truncation flag from output_meta.
     let truncated =
         resolve_evidence_truncated(conn, root_dir, session_id, blob_hash, &event_ids)?;
 
@@ -568,7 +1048,6 @@ fn slice_utf8_safe(
         let eof = end >= total_len;
         return (start, sub.to_owned(), len, eof);
     }
-
     let mut start = offset.min(total_len);
     let mut back = 0usize;
     while back < 3 && start > 0 && (bytes[start] & 0xC0) == 0x80 {
@@ -583,43 +1062,6 @@ fn slice_utf8_safe(
     let end = start + len;
     let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
     (start, text, len, end >= total_len)
-}
-
-fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
-    if buf.is_empty() || max_len == 0 {
-        return 0;
-    }
-    let end = buf.len().min(max_len);
-    let mut back = 0usize;
-    while back < 3 && back + 1 <= end {
-        let idx = end - 1 - back;
-        if (buf[idx] & 0xC0) == 0x80 {
-            back += 1;
-        } else {
-            break;
-        }
-    }
-    let lead_idx = end - 1 - back;
-    if (buf[lead_idx] & 0xC0) == 0x80 {
-        return end;
-    }
-    let b = buf[lead_idx];
-    let expected_len = if b < 0x80 {
-        1
-    } else if (0xC2..=0xDF).contains(&b) {
-        2
-    } else if (0xE0..=0xEF).contains(&b) {
-        3
-    } else if (0xF0..=0xF4).contains(&b) {
-        4
-    } else {
-        1
-    };
-    if lead_idx + expected_len <= end {
-        end
-    } else {
-        lead_idx
-    }
 }
 
 fn extract_truncated_from_meta_json(
@@ -663,12 +1105,9 @@ fn resolve_evidence_truncated(
     target_hash: &str,
     event_ids: &[String],
 ) -> Result<bool, StoreError> {
-    // 1. Check sibling event_blob rows on the same event(s) in this session.
     for ev_id in event_ids {
         let mut stmt = conn.prepare(
-            "SELECT eb.blob_hash
-             FROM event_blob eb
-             WHERE eb.event_id = ?1 AND eb.blob_hash != ?2",
+            "SELECT eb.blob_hash FROM event_blob eb WHERE eb.event_id = ?1 AND eb.blob_hash != ?2",
         )?;
         let hashes: Vec<String> = stmt
             .query_map(params![ev_id, target_hash], |r| r.get::<_, String>(0))?
@@ -676,16 +1115,13 @@ fn resolve_evidence_truncated(
         for cand_hash in hashes {
             if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, true)
-                    {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, true) {
                         return Ok(trunc);
                     }
                 }
             }
         }
     }
-
-    // 2. Check other event_blob rows in the same session with meta purpose or JSON media type.
     {
         let mut stmt = conn.prepare(
             "SELECT DISTINCT eb.blob_hash
@@ -699,16 +1135,13 @@ fn resolve_evidence_truncated(
         for cand_hash in hashes {
             if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false)
-                    {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false) {
                         return Ok(trunc);
                     }
                 }
             }
         }
     }
-
-    // 3. Check matched event payloads for truncation markers.
     for ev_id in event_ids {
         if let Some(raw_payload) = conn
             .query_row(
@@ -723,22 +1156,16 @@ fn resolve_evidence_truncated(
                     return Ok(trunc);
                 }
                 if let Some(err_obj) = payload.get("error") {
-                    if let Some(trunc) =
-                        extract_truncated_from_meta_json(err_obj, target_hash, true)
-                    {
+                    if let Some(trunc) = extract_truncated_from_meta_json(err_obj, target_hash, true) {
                         return Ok(trunc);
                     }
                 }
             }
         }
     }
-
-    // 4. Fallback: check recent application/json blobs referencing target_hash as output_ref.
     {
         let mut stmt = conn.prepare(
-            "SELECT hash FROM blob
-             WHERE media_type = 'application/json' AND hash != ?1
-             ORDER BY created_at_ms DESC LIMIT 32",
+            "SELECT hash FROM blob WHERE media_type = 'application/json' AND hash != ?1 ORDER BY created_at_ms DESC LIMIT 32",
         )?;
         let hashes: Vec<String> = stmt
             .query_map(params![target_hash], |r| r.get::<_, String>(0))?
@@ -746,19 +1173,135 @@ fn resolve_evidence_truncated(
         for cand_hash in hashes {
             if let Ok(Some(bytes)) = get_blob_with_conn(conn, root_dir, &cand_hash) {
                 if let Ok(meta) = serde_json::from_slice::<Value>(&bytes) {
-                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false)
-                    {
+                    if let Some(trunc) = extract_truncated_from_meta_json(&meta, target_hash, false) {
                         return Ok(trunc);
                     }
                 }
             }
         }
     }
-
     Ok(false)
 }
 
-#[cfg(windows)]
+fn slice_utf8_safe_anchored(
+    bytes: &[u8],
+    anchor: EvidenceAnchor,
+    offset: usize,
+    effective_limit: usize,
+) -> (usize, usize, String, bool, usize) {
+    let total_len = bytes.len();
+    if total_len == 0 {
+        return (0, 0, String::new(), false, 0);
+    }
+    match anchor {
+        EvidenceAnchor::Head => {
+            if let Ok(full_str) = std::str::from_utf8(bytes) {
+                let mut start = offset.min(total_len);
+                while start > 0 && !full_str.is_char_boundary(start) {
+                    start -= 1;
+                }
+                if effective_limit == 0 {
+                    return (start, start, String::new(), start < total_len, start);
+                }
+                let raw_end = start.saturating_add(effective_limit).min(total_len);
+                let mut end = raw_end;
+                while end > start && !full_str.is_char_boundary(end) {
+                    end -= 1;
+                }
+                let sub = &full_str[start..end];
+                return (start, end, sub.to_owned(), end < total_len, end);
+            }
+            let mut start = offset.min(total_len);
+            let mut back = 0usize;
+            while back < 3 && start > 0 && (bytes[start] & 0xC0) == 0x80 {
+                start -= 1;
+                back += 1;
+            }
+            if effective_limit == 0 {
+                return (start, start, String::new(), start < total_len, start);
+            }
+            let tail = &bytes[start..];
+            let len = utf8_safe_prefix_len(tail, effective_limit);
+            let end = start + len;
+            let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+            (start, end, text, end < total_len, end)
+        }
+        EvidenceAnchor::Tail => {
+            if let Ok(full_str) = std::str::from_utf8(bytes) {
+                let mut end = total_len.saturating_sub(offset);
+                while end > 0 && !full_str.is_char_boundary(end) {
+                    end -= 1;
+                }
+                if effective_limit == 0 {
+                    return (end, end, String::new(), end > 0, total_len - end);
+                }
+                let raw_start = end.saturating_sub(effective_limit);
+                let mut start = raw_start;
+                while start < end && !full_str.is_char_boundary(start) {
+                    start += 1;
+                }
+                let sub = &full_str[start..end];
+                return (start, end, sub.to_owned(), start > 0, total_len - start);
+            }
+            let mut end = total_len.saturating_sub(offset);
+            let mut back = 0usize;
+            while back < 3 && end > 0 && end < total_len && (bytes[end] & 0xC0) == 0x80 {
+                end -= 1;
+                back += 1;
+            }
+            if effective_limit == 0 {
+                return (end, end, String::new(), end > 0, total_len - end);
+            }
+            let mut start = end.saturating_sub(effective_limit);
+            let mut fwd = 0usize;
+            while fwd < 3 && start < end && (bytes[start] & 0xC0) == 0x80 {
+                start += 1;
+                fwd += 1;
+            }
+            let text = String::from_utf8_lossy(&bytes[start..end]).into_owned();
+            (start, end, text, start > 0, total_len - start)
+        }
+    }
+}
+
+fn utf8_safe_prefix_len(buf: &[u8], max_len: usize) -> usize {
+    if buf.is_empty() || max_len == 0 {
+        return 0;
+    }
+    let end = buf.len().min(max_len);
+    let mut back = 0usize;
+    while back < 3 && back + 1 <= end {
+        let idx = end - 1 - back;
+        if (buf[idx] & 0xC0) == 0x80 {
+            back += 1;
+        } else {
+            break;
+        }
+    }
+    let lead_idx = end - 1 - back;
+    if (buf[lead_idx] & 0xC0) == 0x80 {
+        return end;
+    }
+    let b = buf[lead_idx];
+    let expected_len = if b < 0x80 {
+        1
+    } else if (0xC2..=0xDF).contains(&b) {
+        2
+    } else if (0xE0..=0xEF).contains(&b) {
+        3
+    } else if (0xF0..=0xF4).contains(&b) {
+        4
+    } else {
+        1
+    };
+    if lead_idx + expected_len <= end {
+        end
+    } else {
+        lead_idx
+    }
+}
+
+
 pub(crate) fn available_disk_bytes(path: &Path) -> Result<u64, StoreError> {
     use std::os::windows::ffi::OsStrExt;
 

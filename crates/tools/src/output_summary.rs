@@ -71,6 +71,9 @@ pub struct StructuredOutputSummary {
     pub truncated: bool,
     /// 指向原始输出 Blob 的引用（可用 h.evidence_slice 回读）/ Reference to the raw output blob.
     pub evidence_ref: BlobRef,
+    /// 会话作用域的不透明证据句柄（可用 evidence_slice({ handle }) 回读）/ Opaque session-scoped evidence handle.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_handle: Option<String>,
     /// 原始捕获文本字符数 / Character count of the raw captured output.
     pub raw_chars: usize,
     /// 摘要后文本字符数 / Character count of the resulting output text.
@@ -175,6 +178,12 @@ pub fn project_bash_output_summary<'a>(
         return base;
     }
 
+    let evidence_handle = raw
+        .get("evidence_handle")
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
     let status_str = raw
         .get("status")
         .and_then(Value::as_str)
@@ -226,6 +235,7 @@ pub fn project_bash_output_summary<'a>(
 
     match parsed {
         Some(mut summary) => {
+            summary.evidence_handle = evidence_handle.clone();
             let mut rendered = render_structured_summary(&summary);
             if let Some(warnings) = raw.get("warnings").and_then(Value::as_array) {
                 for w in warnings {
@@ -262,6 +272,9 @@ pub fn project_bash_output_summary<'a>(
                 "evidence_ref".to_owned(),
                 serde_json::to_value(&summary.evidence_ref).unwrap_or(Value::Null),
             );
+            if let Some(ref h) = evidence_handle {
+                obj.insert("evidence_handle".to_owned(), Value::String(h.clone()));
+            }
             obj.insert("raw_chars".to_owned(), json!(summary.raw_chars));
             obj.insert("summary_chars".to_owned(), json!(summary.summary_chars));
             obj.insert(
@@ -291,6 +304,7 @@ pub fn project_bash_output_summary<'a>(
                 failures: Vec::new(),
                 truncated: capture_truncated,
                 evidence_ref: evidence_ref.clone(),
+                evidence_handle: evidence_handle.clone(),
                 raw_chars,
                 summary_chars: current_output_chars,
             };
@@ -299,6 +313,9 @@ pub fn project_bash_output_summary<'a>(
                 "evidence_ref".to_owned(),
                 serde_json::to_value(&evidence_ref).unwrap_or(Value::Null),
             );
+            if let Some(ref h) = evidence_handle {
+                obj.insert("evidence_handle".to_owned(), Value::String(h.clone()));
+            }
             obj.insert("raw_chars".to_owned(), json!(raw_chars));
             obj.insert("summary_chars".to_owned(), json!(current_output_chars));
             obj.insert(
@@ -316,8 +333,12 @@ fn render_structured_summary(s: &StructuredOutputSummary) -> String {
         None => "exit_code=null".to_owned(),
     };
     let mut lines = Vec::new();
+    let handle_part = match &s.evidence_handle {
+        Some(h) => format!(" | evidence_handle={h}"),
+        None => String::new(),
+    };
     lines.push(format!(
-        "[{} summary: status={} {} | passed={} failed={} skipped={} errors={} | truncated={} | raw_chars={}->summary_chars={} | evidence_ref={}]",
+        "[{} summary: status={} {} | passed={} failed={} skipped={} errors={} | truncated={} | raw_chars={}->summary_chars={} | evidence_ref={}{}]",
         s.kind,
         s.status,
         exit_part,
@@ -328,7 +349,8 @@ fn render_structured_summary(s: &StructuredOutputSummary) -> String {
         s.truncated,
         s.raw_chars,
         s.summary_chars,
-        s.evidence_ref.blake3
+        s.evidence_ref.blake3,
+        handle_part
     ));
     if !s.failed_tests.is_empty() {
         lines.push(format!("failed_tests: {}", s.failed_tests.join(", ")));
@@ -342,10 +364,17 @@ fn render_structured_summary(s: &StructuredOutputSummary) -> String {
         lines.push(format!("- {}{}: {}", f.id, loc, f.snippet));
     }
     if s.failures.len() > MAX_FAILURE_ITEMS {
-        lines.push(format!(
-            "... ({} more failures omitted; use h.evidence_slice with evidence_ref)",
-            s.failures.len() - MAX_FAILURE_ITEMS
-        ));
+        let hint = match &s.evidence_handle {
+            Some(h) => format!(
+                "... ({} more failures omitted; use h.evidence_slice with handle \"{h}\" or evidence_ref)",
+                s.failures.len() - MAX_FAILURE_ITEMS
+            ),
+            None => format!(
+                "... ({} more failures omitted; use h.evidence_slice with evidence_ref)",
+                s.failures.len() - MAX_FAILURE_ITEMS
+            ),
+        };
+        lines.push(hint);
     }
     lines.join("\n")
 }
@@ -901,6 +930,7 @@ pub(crate) fn parse_pytest_detailed(
         failures,
         truncated,
         evidence_ref: evidence_ref.clone(),
+        evidence_handle: None,
         raw_chars,
         summary_chars: 0,
     };
@@ -1053,6 +1083,7 @@ fn parse_compiler_output(
             failures: rustc_failures,
             truncated: capture_truncated,
             evidence_ref: evidence_ref.clone(),
+            evidence_handle: None,
             raw_chars,
             summary_chars: 0,
         });
@@ -1081,6 +1112,7 @@ fn parse_compiler_output(
             failures: tsc_failures,
             truncated: capture_truncated,
             evidence_ref: evidence_ref.clone(),
+            evidence_handle: None,
             raw_chars,
             summary_chars: 0,
         });

@@ -18,7 +18,9 @@ use serde_json::Value;
 use crate::blobs::{
     available_disk_bytes, cleanup_stale_tmp_files, get_blob_meta_with_conn, get_blob_with_conn,
     link_event_blob_in_tx, link_event_blobs_in_tx, put_blob_in_tx_with_budget,
-    read_evidence_slice_with_conn, BlobRecord, DiskSpaceBudget, EvidenceSlice,
+    issue_evidence_handle_in_tx, read_evidence_slice_by_handle_in_tx, read_evidence_slice_in_tx,
+    BlobRecord, DiskSpaceBudget, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest,
+    HandleEvidenceSlice,
 };
 use crate::migrate::apply_migrations;
 use crate::queries::{
@@ -899,6 +901,17 @@ impl Store {
         self.write_with(move |tx, _| link_event_blob_in_tx(tx, &ev, &hash, &purp))
     }
 
+    pub fn issue_evidence_handle(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        meta: EvidenceHandleMeta,
+    ) -> Result<String, StoreError> {
+        let sid = session_id.to_owned();
+        let hash = blob_hash.to_owned();
+        self.write_with(move |tx, _| issue_evidence_handle_in_tx(tx, &sid, &hash, &meta))
+    }
+
     pub fn read_evidence_slice(
         &self,
         session_id: &str,
@@ -906,9 +919,81 @@ impl Store {
         offset: usize,
         limit: Option<usize>,
     ) -> Result<EvidenceSlice, StoreError> {
+        self.read_evidence_slice_metered(session_id, blob_hash, offset, limit, "ref", None)
+    }
+
+    pub fn read_evidence_slice_metered(
+        &self,
+        session_id: &str,
+        blob_hash: &str,
+        offset: usize,
+        limit: Option<usize>,
+        caller: &str,
+        max_session_bytes: Option<usize>,
+    ) -> Result<EvidenceSlice, StoreError> {
         let root_dir = self.inner.config.root_dir.clone();
+        let sid = session_id.to_owned();
+        let hash = blob_hash.to_owned();
+        let caller = caller.to_owned();
+        self.write_with(move |tx, _| {
+            read_evidence_slice_in_tx(
+                tx,
+                &root_dir,
+                &sid,
+                &hash,
+                offset,
+                limit,
+                &caller,
+                max_session_bytes,
+            )
+        })
+    }
+
+    pub fn read_evidence_slice_by_handle(
+        &self,
+        req: EvidenceSliceRequest<'_>,
+    ) -> Result<HandleEvidenceSlice, StoreError> {
+        let root_dir = self.inner.config.root_dir.clone();
+        let session_id = req.session_id.to_owned();
+        let handle = req.handle.to_owned();
+        let anchor = req.anchor;
+        let offset = req.offset;
+        let limit = req.limit;
+        let caller = req.caller.to_owned();
+        let max_handle_bytes = req.max_handle_bytes;
+        let max_session_bytes = req.max_session_bytes;
+        self.write_with(move |tx, _| {
+            read_evidence_slice_by_handle_in_tx(
+                tx,
+                &root_dir,
+                &EvidenceSliceRequest {
+                    session_id: &session_id,
+                    handle: &handle,
+                    anchor,
+                    offset,
+                    limit,
+                    caller: &caller,
+                    max_handle_bytes,
+                    max_session_bytes,
+                },
+            )
+        })
+    }
+
+    pub fn evidence_read_meter(&self, session_id: &str) -> Result<Option<Value>, StoreError> {
+        let key = format!("evidence_read_meter:{}", session_id.trim());
         self.read_with(|conn| {
-            read_evidence_slice_with_conn(conn, &root_dir, session_id, blob_hash, offset, limit)
+            let raw: Option<String> = conn
+                .query_row(
+                    "SELECT value_json FROM meta WHERE key = ?1",
+                    params![key],
+                    |r| r.get(0),
+                )
+                .optional()?;
+            match raw {
+                Some(s) => Ok(Some(serde_json::from_str(&s)?)),
+                None => Ok(None),
+            }
         })
     }
 

@@ -31,6 +31,9 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {version:7,sql:include_str!("../migrations/0007_cache_keepalive.sql")}, Migration {
     version: 8,
     sql: include_str!("../migrations/0008_job_notification.sql"),
+}, Migration {
+    version: 9,
+    sql: include_str!("../migrations/0009_evidence_handles.sql"),
 }];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。

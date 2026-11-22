@@ -302,8 +302,7 @@ impl SessionRunCodeHost {
         }
         if name == "evidence_slice" {
             let gw = self.gateway.lock().expect("gateway");
-            let res = gw.evidence_slice_from_args(Some(&self.session_id), &args)?;
-            return Ok(serde_json::to_value(res)?);
+            return gw.evidence_slice_from_args_with_caller(Some(&self.session_id), &args, "ptc");
         }
         if matches!(tool, "browser" | "h.browser") {
             return browser::call_sync(self, args, cancel);
@@ -424,7 +423,7 @@ impl SessionRunCodeHost {
             gw.call_tool_with_images(tool, args, cancel)
                 .map(|(value, images)| {
                     self.images.extend(images);
-                    if (feat.pytest_summary || feat.trace_bundling)
+                    if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold)
                         && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
                     {
                         harness_tools::project_tool_result_with_context(

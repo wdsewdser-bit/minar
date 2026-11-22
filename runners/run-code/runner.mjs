@@ -394,24 +394,27 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       const { limit, only_errors, keyword } = opts;
       return invokeHost("h.session_logs", { limit, only_errors, keyword });
     },
-    evidence_slice: function evidence_slice(refOrOpts, optsOrOffset, maybeLimit) {
+    evidence_slice: function evidence_slice(handleOrOpts, optsOrOffset, maybeLimit) {
       let payload;
       if (
-        refOrOpts &&
-        typeof refOrOpts === "object" &&
-        !_Array_isArray(refOrOpts) &&
-        ("ref" in refOrOpts || !("blake3" in refOrOpts))
+        handleOrOpts &&
+        typeof handleOrOpts === "object" &&
+        !_Array_isArray(handleOrOpts) &&
+        ("handle" in handleOrOpts || "ref" in handleOrOpts || !("blake3" in handleOrOpts))
       ) {
         payload = {};
-        if (refOrOpts.ref !== undefined) payload.ref = refOrOpts.ref;
-        if (refOrOpts.offset !== undefined) payload.offset = refOrOpts.offset;
-        if (refOrOpts.limit !== undefined) payload.limit = refOrOpts.limit;
+        if (handleOrOpts.handle !== undefined) payload.handle = handleOrOpts.handle;
+        if (handleOrOpts.ref !== undefined) payload.ref = handleOrOpts.ref;
+        if (handleOrOpts.anchor !== undefined) payload.anchor = handleOrOpts.anchor;
+        if (handleOrOpts.offset !== undefined) payload.offset = handleOrOpts.offset;
+        if (handleOrOpts.limit !== undefined) payload.limit = handleOrOpts.limit;
       } else {
-        payload = { ref: refOrOpts };
+        payload = { handle: handleOrOpts };
         if (typeof optsOrOffset === "number") {
           payload.offset = optsOrOffset;
           if (maybeLimit !== undefined) payload.limit = maybeLimit;
         } else if (optsOrOffset && typeof optsOrOffset === "object") {
+          if (optsOrOffset.anchor !== undefined) payload.anchor = optsOrOffset.anchor;
           if (optsOrOffset.offset !== undefined) payload.offset = optsOrOffset.offset;
           if (optsOrOffset.limit !== undefined) payload.limit = optsOrOffset.limit;
         }

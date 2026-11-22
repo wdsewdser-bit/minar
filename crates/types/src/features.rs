@@ -70,6 +70,9 @@ pub struct HarnessFeatures {
     /// 补丁与验证证据版本绑定（默认关闭）/ Version-bound proof-carrying patch verification (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_proof_carrying_patch")]
     pub proof_carrying_patch: bool,
+    /// 失败 Bash 原始 stdout/stderr 折叠（默认关闭，仅在存在可用 evidence_handle 时生效）/ Fold raw stdout/stderr on failed bash when evidence_handle is available (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_failed_bash_fold")]
+    pub failed_bash_fold: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -93,6 +96,7 @@ impl HarnessFeatures {
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
+            failed_bash_fold: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -115,6 +119,7 @@ impl HarnessFeatures {
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
+            failed_bash_fold: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -137,6 +142,7 @@ impl HarnessFeatures {
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
+            failed_bash_fold: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -206,6 +212,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.proof_carrying_patch {
             self.proof_carrying_patch = v;
         }
+        if let Some(v) = patch.failed_bash_fold {
+            self.failed_bash_fold = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -251,6 +260,8 @@ pub struct HarnessFeaturesPatch {
     pub trace_bundling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_proof_carrying_patch")]
     pub proof_carrying_patch: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_failed_bash_fold")]
+    pub failed_bash_fold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -392,6 +403,24 @@ pub fn effort_tool_schema() -> Value {
     })
 }
 
+pub fn evidence_slice_tool_schema() -> Value {
+    json!({
+        "name": "evidence_slice",
+        "description": "Read a bounded UTF-8 slice (max 8192 bytes) from a session-scoped opaque evidence handle.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "handle": { "type": "string", "description": "Opaque session evidence handle issued by a prior tool result." },
+                "anchor": { "type": "string", "enum": ["head", "tail"], "description": "Slice anchor: 'head' (default) or 'tail'." },
+                "offset": { "type": "integer", "minimum": 0, "description": "Byte offset from the chosen anchor (default 0)." },
+                "limit": { "type": "integer", "minimum": 0, "maximum": 8192, "description": "Max bytes to read (clamped to 8192)." }
+            },
+            "required": ["handle"],
+            "additionalProperties": false
+        }
+    })
+}
+
 /// Feature-aware schema: validation remains authoritative for non-whitespace length.
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);
@@ -403,6 +432,9 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     }
     if features.proof_carrying_patch && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(patch_proof_tool_schema());
+    }
+    if features.failed_bash_fold && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
+        surface["tools"].as_array_mut().unwrap().push(evidence_slice_tool_schema());
     }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);

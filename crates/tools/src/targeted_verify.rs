@@ -80,6 +80,8 @@ pub struct VerifyTargetsResult {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub evidence_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_handle: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_ref: Option<BlobRef>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output_meta_ref: Option<BlobRef>,
@@ -449,6 +451,7 @@ pub fn execute_verify_targets(
         duration_ms: bash_res.duration_ms,
         output_truncated: capture_truncated,
         evidence_ref,
+        evidence_handle: bash_res.evidence_handle,
         output_ref: bash_res.output_ref,
         output_meta_ref: bash_res.output_meta_ref,
         warnings: bash_res.warnings,

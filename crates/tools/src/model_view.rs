@@ -14,6 +14,9 @@ use crate::trace_bundling::project_trace_bundle;
 /// Drop duplicate text only when the value proves it is safe. Borrow the exact
 /// original on an unrecognized tool, unexpected shape or incomplete result.
 pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a, Value> {
+    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
+        return Cow::Borrowed(raw_value);
+    }
     let Some(raw) = raw_value.as_object() else {
         return Cow::Borrowed(raw_value);
     };
@@ -48,16 +51,65 @@ pub fn project_tool_result_with_context<'a>(
     features: &HarnessFeatures,
     workspace_root: Option<&Path>,
 ) -> Cow<'a, Value> {
+    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
+        return Cow::Borrowed(raw_value);
+    }
     let base = project_tool_result(tool_name, raw_value);
-    let after_summary = if features.pytest_summary {
-        project_bash_output_summary(tool_name, raw_value, base)
+    let after_fold = if features.failed_bash_fold {
+        fold_failed_bash_streams(tool_name, raw_value, base)
     } else {
         base
+    };
+    let after_summary = if features.pytest_summary {
+        project_bash_output_summary(tool_name, raw_value, after_fold)
+    } else {
+        after_fold
     };
     if !features.trace_bundling {
         return after_summary;
     }
     project_trace_bundle(tool_name, raw_value, after_summary, workspace_root)
+}
+
+fn fold_failed_bash_streams<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    current: Cow<'a, Value>,
+) -> Cow<'a, Value> {
+    if !matches!(tool_name, "bash" | "h.bash") {
+        return current;
+    }
+    let Some(raw) = raw_value.as_object() else {
+        return current;
+    };
+    let status = raw.get("status").and_then(Value::as_str).unwrap_or("");
+    if !matches!(status, "failed" | "timed_out" | "cancelled") {
+        return current;
+    }
+    let has_handle = raw
+        .get("evidence_handle")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_blob = raw
+        .get("output_ref")
+        .and_then(|v| v.get("blake3"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_handle || !has_blob {
+        return current;
+    }
+    let Some(cur_obj) = current.as_object() else {
+        return current;
+    };
+    if !cur_obj.contains_key("stdout") && !cur_obj.contains_key("stderr") {
+        return current;
+    }
+    let mut owned = current.into_owned();
+    if let Some(obj) = owned.as_object_mut() {
+        obj.remove("stdout");
+        obj.remove("stderr");
+    }
+    Cow::Owned(owned)
 }
 
 fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
