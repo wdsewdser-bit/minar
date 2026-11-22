@@ -393,6 +393,18 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.evidence_slice", payload);
     },
+    verify_targets: function verify_targets(optsOrTargets, maybeTimeoutMs) {
+      let payload;
+      if (_Array_isArray(optsOrTargets)) {
+        payload = { targets: optsOrTargets };
+        if (maybeTimeoutMs !== undefined) payload.timeout_ms = maybeTimeoutMs;
+      } else if (optsOrTargets && typeof optsOrTargets === "object") {
+        payload = { ...optsOrTargets };
+      } else {
+        payload = { targets: optsOrTargets };
+      }
+      return invokeHost("h.verify_targets", payload);
+    },
     edit: function edit(filePathOrObj, edits, optsOrRev) {
       let payload;
       if (filePathOrObj && typeof filePathOrObj === "object" && !_Array_isArray(filePathOrObj)) {

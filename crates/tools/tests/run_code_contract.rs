@@ -786,3 +786,250 @@ if (mode === "v_pass") {
         .unwrap()
         .contains("plain non-pytest command output line 1"));
 }
+
+#[test]
+fn p3_targeted_verify_all_scenarios_baseline_timeout_nomatch_and_evidence_slice() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures};
+
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    // Mock pytest script in workspace: inspects selector args to simulate each scenario
+    let mock_js = r#"
+const args = process.argv.slice(2);
+const targets = args.filter(a => a !== "-v");
+if (targets.some(t => t.includes("test_sleep"))) {
+  setTimeout(() => { console.log("never"); process.exit(0); }, 5000);
+} else if (targets.some(t => t.includes("test_nomatch"))) {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 0 items");
+  console.log("============================ no tests ran in 0.01s ============================");
+  process.exit(5);
+} else if (targets.some(t => t.includes("test_new_fail"))) {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 3 items\n");
+  console.log("tests\\test_suite.py::test_ok PASSED                                    [ 33%]");
+  console.log("tests\\test_suite.py::test_old_fail FAILED                              [ 66%]");
+  console.log("tests\\test_suite.py::test_new_fail FAILED                              [100%]\n");
+  console.log("================================== FAILURES ===================================");
+  console.log("________________________________ test_old_fail ________________________________");
+  console.log("E       AssertionError: still failing");
+  console.log("tests\\test_suite.py:10: AssertionError");
+  console.log("________________________________ test_new_fail ________________________________");
+  console.log("E       AssertionError: newly broken");
+  console.log("tests\\test_suite.py:20: AssertionError");
+  console.log("=========================== short test summary info ===========================");
+  console.log("FAILED tests\\test_suite.py::test_old_fail - AssertionError: still failing");
+  console.log("FAILED tests\\test_suite.py::test_new_fail - AssertionError: newly broken");
+  console.log("========================= 2 failed, 1 passed in 0.04s =========================");
+  process.exit(1);
+} else if (targets.some(t => t.includes("test_turned_green"))) {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 2 items\n");
+  console.log("tests\\test_suite.py::test_ok PASSED                                    [ 50%]");
+  console.log("tests\\test_suite.py::test_turned_green PASSED                          [100%]\n");
+  console.log("============================== 2 passed in 0.02s ==============================");
+  process.exit(0);
+} else {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 2 items\n");
+  console.log("tests\\test_suite.py::test_a PASSED                                     [ 50%]");
+  console.log("tests\\test_suite.py::test_b PASSED                                     [100%]\n");
+  console.log("============================== 2 passed in 0.02s ==============================");
+  process.exit(0);
+}
+"#;
+    fs::write(ws.join("mock_pytest.js"), mock_js).unwrap();
+    if cfg!(windows) {
+        fs::write(ws.join("pytest.cmd"), "@echo off
+node mock_pytest.js %*
+").unwrap();
+    } else {
+        let sh_path = ws.join("pytest");
+        fs::write(&sh_path, "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n").unwrap();
+    }
+
+    // 1. Feature flag off (default): tool not in schema, h.verify_targets rejected, h.bash untouched
+    let off_classic = HarnessFeatures::vanilla_classic();
+    assert!(!off_classic.targeted_verify);
+    let schema_off = tool_surface_for_features(&off_classic);
+    assert!(!schema_off["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "verify_targets"));
+
+    let off_call = runner
+        .exec(
+            "p3-off",
+            r#"
+                try {
+                    await h.verify_targets({ targets: ["tests/test_suite.py::test_a"] });
+                    return { denied: false };
+                } catch (e) {
+                    return { denied: true, msg: String(e) };
+                }
+            "#,
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(off_call.ok);
+    assert_eq!(off_call.value["denied"], true);
+    assert!(off_call.value["msg"]
+        .as_str()
+        .unwrap()
+        .contains("CAPABILITY_UNSUPPORTED"));
+
+    // 2. Enable targeted_verify: schema includes verify_targets in ClassicTools
+    let mut on_classic = off_classic.clone();
+    on_classic.targeted_verify = true;
+    let schema_on = tool_surface_for_features(&on_classic);
+    assert!(schema_on["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|t| t["name"] == "verify_targets"));
+
+    let mut feat = gw.features().clone();
+    feat.targeted_verify = true;
+    gw.set_features(feat);
+
+    let bin = if cfg!(windows) { ".\\\\pytest.cmd" } else { "./pytest" };
+
+    // 3. All passed + unknown baseline + evidence_slice + scope="targeted"
+    let pass_res = runner
+        .exec(
+            "p3-pass",
+            &format!(r#"
+                const res = await h.verify_targets({{
+                    targets: ["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"],
+                    pytest_bin: "{bin}"
+                }});
+                const slice = await h.evidence_slice({{ ref: res.evidence_ref, offset: 0, limit: 8192 }});
+                return {{ res, sliceText: slice.text }};
+            "#),
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(pass_res.ok, "p3-pass failed: {:?}", pass_res.error);
+    let pr = &pass_res.value["res"];
+    assert_eq!(pr["status"], "passed");
+    assert_eq!(pr["scope"], "targeted");
+    assert_eq!(pr["is_full_suite"], false);
+    assert!(pr["scope_note"].as_str().unwrap().contains("子集结果"));
+    assert_eq!(pr["baseline"], "unknown");
+    assert!(pr.get("new_failures").is_none());
+    assert!(pr.get("baseline_changes").is_none());
+    assert_eq!(
+        pr["passed_targets"],
+        serde_json::json!(["tests/test_suite.py::test_a", "tests/test_suite.py::test_b"])
+    );
+    assert_eq!(pr["failed_targets"], serde_json::json!([]));
+    assert!(pass_res.value["sliceText"]
+        .as_str()
+        .unwrap()
+        .contains("2 passed in 0.02s"));
+
+    // 4. New failure + baseline still_red preserved (session baseline recorded on gateway)
+    gw.set_baseline_failures(Some(vec![
+        "tests\\test_suite.py::test_old_fail".to_owned(),
+        "tests\\test_suite.py::test_unrun_base".to_owned(),
+    ]));
+    let new_fail_res = runner
+        .exec(
+            "p3-new-fail",
+            &format!(r#"return await h.verify_targets({{
+                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_old_fail", "tests/test_suite.py::test_new_fail"],
+                pytest_bin: "{bin}"
+            }});"#),
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(new_fail_res.ok);
+    let nf = &new_fail_res.value;
+    assert_eq!(nf["status"], "failed");
+    assert_eq!(nf["scope"], "targeted");
+    assert_eq!(nf["is_full_suite"], false);
+    assert_eq!(nf["baseline"], "known");
+    assert_eq!(
+        nf["new_failures"],
+        serde_json::json!(["tests/test_suite.py::test_new_fail"])
+    );
+    assert_eq!(
+        nf["baseline_changes"]["still_red"],
+        serde_json::json!(["tests/test_suite.py::test_old_fail"])
+    );
+    assert_eq!(
+        nf["baseline_changes"]["not_run"],
+        serde_json::json!(["tests/test_suite.py::test_unrun_base"])
+    );
+    assert_eq!(nf["baseline_changes"]["turned_green"], serde_json::json!([]));
+
+    // 5. Baseline failure turned green
+    let green_res = runner
+        .exec(
+            "p3-green",
+            &format!(r#"return await h.verify_targets({{
+                targets: ["tests/test_suite.py::test_ok", "tests/test_suite.py::test_turned_green"],
+                baseline_failures: ["tests/test_suite.py::test_turned_green"],
+                pytest_bin: "{bin}"
+            }});"#),
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(green_res.ok);
+    let gr = &green_res.value;
+    assert_eq!(gr["status"], "passed");
+    assert_eq!(gr["scope"], "targeted");
+    assert_eq!(gr["is_full_suite"], false);
+    assert_eq!(gr["baseline"], "known");
+    assert_eq!(gr["new_failures"], serde_json::json!([]));
+    assert_eq!(
+        gr["baseline_changes"]["turned_green"],
+        serde_json::json!(["tests/test_suite.py::test_turned_green"])
+    );
+
+    // 6. Selector no match -> status="no_match" (never marked "passed")
+    let nomatch_res = runner
+        .exec(
+            "p3-nomatch",
+            &format!(r#"return await h.verify_targets({{ targets: ["tests/test_nomatch.py::test_missing"], pytest_bin: "{bin}" }});"#),
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(nomatch_res.ok);
+    assert_eq!(nomatch_res.value["status"], "no_match");
+    assert_eq!(nomatch_res.value["scope"], "targeted");
+    assert_eq!(nomatch_res.value["is_full_suite"], false);
+
+    // 7. Timeout
+    let timeout_res = runner
+        .exec(
+            "p3-timeout",
+            &format!(r#"return await h.verify_targets({{ targets: ["tests/test_sleep.py::test_slow"], timeout_ms: 150, pytest_bin: "{bin}" }});"#),
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(timeout_res.ok);
+    assert_eq!(timeout_res.value["status"], "timed_out");
+    assert_eq!(timeout_res.value["timed_out"], true);
+    assert_eq!(timeout_res.value["scope"], "targeted");
+    assert_eq!(timeout_res.value["is_full_suite"], false);
+}
+

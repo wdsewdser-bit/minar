@@ -2404,3 +2404,122 @@ process.exit(1);
     drop(runner);
     f.shutdown().await;
 }
+
+#[tokio::test]
+async fn p3_server_targeted_verify_toggle_byte_stability_and_evidence_slice_recovery() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures};
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(
+        root.join("mock_pytest.js"),
+        r#"
+console.log("============================= test session starts =============================");
+console.log("rootdir: D:\\repo");
+console.log("collected 2 items\n");
+console.log("tests\\pkg\\test_tv.py::test_fixed PASSED                                 [ 50%]");
+console.log("tests\\pkg\\test_tv.py::test_regressed FAILED                              [100%]\n");
+console.log("================================== FAILURES ===================================");
+console.log("________________________________ test_regressed _______________________________");
+console.log("E       AssertionError: regressed");
+console.log("tests\\pkg\\test_tv.py:12: AssertionError");
+console.log("=========================== short test summary info ===========================");
+console.log("FAILED tests\\pkg\\test_tv.py::test_regressed - AssertionError: regressed");
+console.log("========================= 1 failed, 1 passed in 0.05s =========================");
+process.exit(1);
+"#,
+    )
+    .unwrap();
+    if cfg!(windows) {
+        std::fs::write(
+            root.join("pytest.cmd"),
+            "@echo off
+node mock_pytest.js %*
+",
+        )
+        .unwrap();
+    } else {
+        std::fs::write(
+            root.join("pytest"),
+            "#!/bin/sh\nexec node mock_pytest.js \"$@\"\n",
+        )
+        .unwrap();
+    }
+
+    // 1. Flag off: schema byte-identical & verify_targets rejected
+    let off_a = serde_json::to_string(&tool_surface_for_features(&HarnessFeatures::vanilla_classic())).unwrap();
+    let mut off_b_feat = HarnessFeatures::vanilla_classic();
+    off_b_feat.targeted_verify = false;
+    let off_b = serde_json::to_string(&tool_surface_for_features(&off_b_feat)).unwrap();
+    assert_eq!(off_a, off_b);
+
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft.targeted_verify = false;
+        ft
+    }));
+    let runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let res_off = runner
+        .execute(
+            CallId::new("p3-srv-off"),
+            "verify_targets".into(),
+            json!({ "targets": ["tests/pkg/test_tv.py::test_fixed"] }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(res_off.is_error);
+    assert!(res_off.output.contains("CAPABILITY_UNSUPPORTED"));
+
+    let bin = if cfg!(windows) { ".\\\\pytest.cmd" } else { "./pytest" };
+
+    // 2. Flag on: run_code h.verify_targets + h.evidence_slice recovery
+    feat.lock().unwrap().targeted_verify = true;
+    let res_on = runner
+        .execute(
+            CallId::new("p3-srv-on"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"
+                    const v = await h.verify_targets({{
+                        targets: ["tests/pkg/test_tv.py::test_fixed", "tests/pkg/test_tv.py::test_regressed"],
+                        baseline_failures: ["tests/pkg/test_tv.py::test_fixed"],
+                        pytest_bin: "{bin}"
+                    }});
+                    const s = await h.evidence_slice({{ ref: v.evidence_ref, offset: 0, limit: 8192 }});
+                    return {{ v, sliceText: s.text }};
+                "#),
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res_on.is_error, "res_on failed: {}", res_on.output);
+    let out_on: Value = serde_json::from_str(&res_on.output).unwrap();
+    let v = &out_on["value"]["v"];
+    assert_eq!(v["status"], "failed");
+    assert_eq!(v["scope"], "targeted");
+    assert_eq!(v["is_full_suite"], false);
+    assert_eq!(v["baseline"], "known");
+    assert_eq!(v["new_failures"], json!(["tests/pkg/test_tv.py::test_regressed"]));
+    assert_eq!(v["baseline_changes"]["turned_green"], json!(["tests/pkg/test_tv.py::test_fixed"]));
+    assert!(out_on["value"]["sliceText"]
+        .as_str()
+        .unwrap()
+        .contains("1 failed, 1 passed in 0.05s"));
+
+    drop(runner);
+    f.shutdown().await;
+}
+

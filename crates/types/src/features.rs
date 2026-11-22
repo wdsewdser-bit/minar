@@ -61,6 +61,9 @@ pub struct HarnessFeatures {
     /// pytest/编译日志执行后结构化摘要投影（默认关闭）/ Post-execution structured summary projection for pytest/compile logs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_pytest_summary")]
     pub pytest_summary: bool,
+    /// 写后受控定向验证工具（默认关闭）/ Controlled post-write targeted verification (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_targeted_verify")]
+    pub targeted_verify: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -81,6 +84,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             pytest_summary: false,
+            targeted_verify: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -100,6 +104,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             pytest_summary: false,
+            targeted_verify: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -119,6 +124,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: false,
             pytest_summary: false,
+            targeted_verify: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -179,6 +185,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.pytest_summary {
             self.pytest_summary = v;
         }
+        if let Some(v) = patch.targeted_verify {
+            self.targeted_verify = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -218,6 +227,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_bash_compress: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_pytest_summary")]
     pub pytest_summary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_targeted_verify")]
+    pub targeted_verify: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -365,6 +376,9 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     if features.enable_browser && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(crate::browser::tool_schema());
     }
+    if features.targeted_verify && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
+        surface["tools"].as_array_mut().unwrap().push(verify_targets_tool_schema());
+    }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);
     }
@@ -480,6 +494,41 @@ fn glob_tool_schema() -> Value {
                 "max_files": { "type": "integer", "minimum": 1 }
             },
             "required": ["pattern"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn verify_targets_tool_schema() -> Value {
+    json!({
+        "name": "verify_targets",
+        "description": "Run controlled targeted pytest verification on specific test selectors after a write batch. Returns subset results (scope='targeted') and baseline comparison without claiming full-suite 0 regression.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "targets": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "minItems": 1,
+                    "description": "Pytest node IDs or file/test selectors to execute."
+                },
+                "timeout_ms": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 600000,
+                    "description": "Execution timeout in milliseconds (default 30000)."
+                },
+                "cwd": {
+                    "type": "string",
+                    "description": "Optional working directory relative to workspace root."
+                },
+                "baseline_failures": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Optional known baseline failing test IDs for comparison."
+                }
+            },
+            "required": ["targets"],
             "additionalProperties": false
         }
     })

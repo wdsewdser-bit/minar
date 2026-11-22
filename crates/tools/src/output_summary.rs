@@ -120,7 +120,7 @@ pub fn clamp_snippet_chars(raw: &str, max_chars: usize) -> String {
     }
 }
 
-fn strip_ansi(text: &str) -> String {
+pub(crate) fn strip_ansi(text: &str) -> String {
     static ANSI_RE: OnceLock<Regex> = OnceLock::new();
     let re = ANSI_RE.get_or_init(|| Regex::new(r"\x1b\[[0-9;]*[A-Za-z]").expect("ansi regex"));
     re.replace_all(text, "").into_owned()
@@ -427,6 +427,15 @@ struct RawBlock {
     lines: Vec<String>,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct PytestDetailedParse {
+    pub summary: StructuredOutputSummary,
+    pub passed_tests: Vec<String>,
+    pub skipped_tests: Vec<String>,
+    pub collected_items: Option<usize>,
+    pub no_tests_ran: bool,
+}
+
 fn parse_pytest_output(
     text: &str,
     status_str: &str,
@@ -435,6 +444,27 @@ fn parse_pytest_output(
     evidence_ref: &BlobRef,
     raw_chars: usize,
 ) -> Option<StructuredOutputSummary> {
+    parse_pytest_detailed(
+        text,
+        status_str,
+        exit_code,
+        capture_truncated,
+        evidence_ref,
+        raw_chars,
+        false,
+    )
+    .map(|d| d.summary)
+}
+
+pub(crate) fn parse_pytest_detailed(
+    text: &str,
+    status_str: &str,
+    exit_code: Option<i32>,
+    capture_truncated: bool,
+    evidence_ref: &BlobRef,
+    raw_chars: usize,
+    allow_empty_collection: bool,
+) -> Option<PytestDetailedParse> {
     static VERBOSE_TEST_RE: OnceLock<Regex> = OnceLock::new();
     static VERBOSE_PREFIX_RE: OnceLock<Regex> = OnceLock::new();
     static BLOCK_HEADER_RE: OnceLock<Regex> = OnceLock::new();
@@ -458,17 +488,20 @@ fn parse_pytest_output(
         Regex::new(r"^((?:[A-Za-z]:[\\/])?[^\s:]+\.py):(\d+):\s*(.*)$").expect("file_line_re")
     });
     let collected_re = COLLECTED_RE.get_or_init(|| {
-        Regex::new(r"^collected\s+\d+\s+items?(?:\s*/\s*(\d+)\s+errors?)?").expect("collected_re")
+        Regex::new(r"^collected\s+(\d+)\s+items?(?:\s*/\s*(\d+)\s+errors?)?").expect("collected_re")
     });
 
     let mut has_session_header = false;
     let mut has_collected_line = false;
+    let mut collected_items: Option<usize> = None;
     let mut collected_errors = 0usize;
     let mut has_internal_error = false;
     let mut rootdir: Option<String> = None;
     let mut footer_counts: Option<SummaryCounts> = None;
     let mut verbose_counts = SummaryCounts::default();
     let mut verbose_total = 0usize;
+    let mut passed_tests: Vec<String> = Vec::new();
+    let mut skipped_tests: Vec<String> = Vec::new();
     let mut failed_tests: Vec<String> = Vec::new();
     let mut short_summary_reasons: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut section = PytestSection::HeaderOrProgress;
@@ -557,7 +590,12 @@ fn parse_pytest_output(
                 }
                 if let Some(caps) = collected_re.captures(trimmed) {
                     has_collected_line = true;
-                    if let Some(err_m) = caps.get(1) {
+                    if let Some(item_m) = caps.get(1) {
+                        if let Ok(n) = item_m.as_str().parse::<usize>() {
+                            collected_items = Some(n);
+                        }
+                    }
+                    if let Some(err_m) = caps.get(2) {
                         if let Ok(n) = err_m.as_str().parse::<usize>() {
                             collected_errors = collected_errors.max(n);
                         }
@@ -570,14 +608,24 @@ fn parse_pytest_output(
                     let norm_id = normalize_summary_path(raw_id, rootdir.as_deref());
                     verbose_total += 1;
                     match status {
-                        "PASSED" | "XPASS" => verbose_counts.passed += 1,
+                        "PASSED" | "XPASS" => {
+                            verbose_counts.passed += 1;
+                            if !passed_tests.contains(&norm_id) {
+                                passed_tests.push(norm_id);
+                            }
+                        }
                         "FAILED" => {
                             verbose_counts.failed += 1;
                             if !failed_tests.contains(&norm_id) {
                                 failed_tests.push(norm_id);
                             }
                         }
-                        "SKIPPED" | "XFAIL" => verbose_counts.skipped += 1,
+                        "SKIPPED" | "XFAIL" => {
+                            verbose_counts.skipped += 1;
+                            if !skipped_tests.contains(&norm_id) {
+                                skipped_tests.push(norm_id);
+                            }
+                        }
                         "ERROR" => {
                             verbose_counts.errors += 1;
                             if !failed_tests.contains(&norm_id) {
@@ -644,8 +692,13 @@ fn parse_pytest_output(
 
     // Decide whether this is a valid recognizable pytest output.
     let has_footer = footer_counts.is_some();
-    let has_evidence_of_tests =
-        has_footer || verbose_total > 0 || !blocks.is_empty() || !short_summary_reasons.is_empty();
+    let empty_collection = allow_empty_collection
+        && (exit_code == Some(5) || (has_collected_line && collected_items == Some(0)));
+    let has_evidence_of_tests = has_footer
+        || verbose_total > 0
+        || !blocks.is_empty()
+        || !short_summary_reasons.is_empty()
+        || empty_collection;
     if !has_evidence_of_tests {
         return None;
     }
@@ -829,7 +882,12 @@ fn parse_pytest_output(
     let _ = has_session_header;
     let _ = has_collected_line;
 
-    Some(StructuredOutputSummary {
+    let no_tests_ran = (exit_code == Some(5))
+        || (collected_items == Some(0)
+            && counts.errors == 0
+            && counts.passed == 0
+            && counts.failed == 0);
+    let summary = StructuredOutputSummary {
         parsed_ok: true,
         kind: "pytest".to_owned(),
         status: status_str.to_owned(),
@@ -845,6 +903,13 @@ fn parse_pytest_output(
         evidence_ref: evidence_ref.clone(),
         raw_chars,
         summary_chars: 0,
+    };
+    Some(PytestDetailedParse {
+        summary,
+        passed_tests,
+        skipped_tests,
+        collected_items,
+        no_tests_ran,
     })
 }
 

@@ -1,0 +1,456 @@
+//! P3.1 TargetedVerify: controlled post-write targeted pytest verification.
+//! Reuses exec.rs process-tree execution with timeout and output budget,
+//! parses pytest results via output_summary.rs, compares against known
+//! baseline failures without discarding baseline state changes, and
+//! explicitly marks scope="targeted" so subset results are never mistaken
+//! for full-suite 0-regression.
+
+use std::collections::HashSet;
+use std::path::Path;
+
+use harness_store::Store;
+use harness_types::{BlobRef, HarnessFeatures};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+
+use crate::exec::{combine_streams, execute_bash, BashOptions, BashShell, ExecStatus};
+use crate::jobs::{CancelToken, JobRegistry};
+use crate::output_summary::{
+    normalize_summary_path, parse_pytest_detailed, strip_ansi, FailureSnippet, SummaryCounts,
+    MAX_FAILURE_ITEMS,
+};
+use crate::ToolsError;
+
+pub const DEFAULT_VERIFY_TARGETS_TIMEOUT_MS: u64 = 30_000;
+pub const MAX_VERIFY_TARGETS_TIMEOUT_MS: u64 = 600_000;
+pub const DEFAULT_VERIFY_MAX_CAPTURE_BYTES: usize = 512 * 1024;
+pub const TARGETED_VERIFY_SCOPE: &str = "targeted";
+pub const TARGETED_VERIFY_SCOPE_NOTE: &str =
+    "子集结果，不代表全量 0 回归 / Targeted subset result only; does not represent full-suite 0 regression.";
+
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct VerifyTargetsOptions {
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub cwd: Option<String>,
+    #[serde(default)]
+    pub timeout_ms: Option<u64>,
+    #[serde(default)]
+    pub max_capture_bytes: Option<usize>,
+    #[serde(default)]
+    pub baseline_failures: Option<Vec<String>>,
+    #[serde(skip)]
+    pub cancel: Option<CancelToken>,
+    #[serde(default)]
+    pub pytest_bin: Option<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineChanges {
+    pub turned_green: Vec<String>,
+    pub still_red: Vec<String>,
+    pub not_run: Vec<String>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VerifyTargetsResult {
+    pub status: String,
+    pub scope: String,
+    pub is_full_suite: bool,
+    pub scope_note: String,
+    pub targets: Vec<String>,
+    pub passed_targets: Vec<String>,
+    pub failed_targets: Vec<String>,
+    pub skipped_targets: Vec<String>,
+    pub counts: SummaryCounts,
+    pub baseline: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_failures: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub baseline_changes: Option<BaselineChanges>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub failure_snippets: Vec<FailureSnippet>,
+    pub parsed_ok: bool,
+    pub timed_out: bool,
+    pub cancelled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub exit_code: Option<i32>,
+    pub duration_ms: u64,
+    pub output_truncated: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub output_meta_ref: Option<BlobRef>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub warnings: Vec<String>,
+}
+
+fn validate_selector_token(raw: &str, field: &str) -> Result<String, ToolsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ToolsError::InvalidArgument(format!(
+            "verify_targets '{field}' entries must be non-empty"
+        )));
+    }
+    if trimmed.chars().any(|c| {
+        matches!(
+            c,
+            '\0' | '\r' | '\n' | '"' | '&' | '|' | ';' | '<' | '>' | '^' | '%' | '!' | '`' | '$'
+        )
+    }) {
+        return Err(ToolsError::InvalidArgument(format!(
+            "verify_targets '{field}' contains disallowed shell characters: {trimmed}"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
+fn quote_shell_arg(arg: &str) -> String {
+    if cfg!(windows) {
+        format!("\"{arg}\"")
+    } else {
+        let escaped = arg.replace('\'', "'\\''");
+        format!("'{escaped}'")
+    }
+}
+
+pub(crate) fn parse_verify_targets_args(
+    args: &Value,
+    cancel: Option<CancelToken>,
+) -> Result<VerifyTargetsOptions, ToolsError> {
+    let obj = args.as_object().ok_or_else(|| {
+        ToolsError::InvalidArgument("verify_targets requires an object argument".to_owned())
+    })?;
+    let targets_arr = obj
+        .get("targets")
+        .and_then(Value::as_array)
+        .ok_or_else(|| {
+            ToolsError::InvalidArgument(
+                "verify_targets requires a non-empty 'targets' string array".to_owned(),
+            )
+        })?;
+    if targets_arr.is_empty() {
+        return Err(ToolsError::InvalidArgument(
+            "verify_targets 'targets' array must not be empty".to_owned(),
+        ));
+    }
+    let mut targets = Vec::with_capacity(targets_arr.len());
+    for item in targets_arr {
+        let s = item.as_str().ok_or_else(|| {
+            ToolsError::InvalidArgument(
+                "verify_targets 'targets' entries must be strings".to_owned(),
+            )
+        })?;
+        targets.push(s.to_owned());
+    }
+
+    let cwd = match obj.get("cwd") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(ToolsError::InvalidArgument(
+                "verify_targets 'cwd' must be a string".to_owned(),
+            ))
+        }
+    };
+
+    let timeout_ms = match obj.get("timeout_ms") {
+        None | Some(Value::Null) => None,
+        Some(Value::Number(n)) => {
+            let v = n.as_u64().ok_or_else(|| {
+                ToolsError::InvalidArgument(
+                    "verify_targets 'timeout_ms' must be a positive integer".to_owned(),
+                )
+            })?;
+            Some(v)
+        }
+        Some(_) => {
+            return Err(ToolsError::InvalidArgument(
+                "verify_targets 'timeout_ms' must be an integer".to_owned(),
+            ))
+        }
+    };
+
+    let baseline_failures = match obj.get("baseline_failures") {
+        None | Some(Value::Null) => None,
+        Some(Value::Array(arr)) => {
+            let mut list = Vec::with_capacity(arr.len());
+            for item in arr {
+                let s = item.as_str().ok_or_else(|| {
+                    ToolsError::InvalidArgument(
+                        "verify_targets 'baseline_failures' entries must be strings".to_owned(),
+                    )
+                })?;
+                list.push(s.to_owned());
+            }
+            Some(list)
+        }
+        Some(_) => {
+            return Err(ToolsError::InvalidArgument(
+                "verify_targets 'baseline_failures' must be a string array".to_owned(),
+            ))
+        }
+    };
+
+    let pytest_bin = match obj.get("pytest_bin") {
+        None | Some(Value::Null) => None,
+        Some(Value::String(s)) => Some(s.clone()),
+        Some(_) => {
+            return Err(ToolsError::InvalidArgument(
+                "verify_targets 'pytest_bin' must be a string".to_owned(),
+            ))
+        }
+    };
+
+    Ok(VerifyTargetsOptions {
+        targets,
+        cwd,
+        timeout_ms,
+        max_capture_bytes: None,
+        baseline_failures,
+        cancel,
+        pytest_bin,
+    })
+}
+
+pub fn execute_verify_targets(
+    workspace_root: &Path,
+    opts: VerifyTargetsOptions,
+    features: &HarnessFeatures,
+    jobs: &JobRegistry,
+    store: Option<&Store>,
+) -> Result<VerifyTargetsResult, ToolsError> {
+    if opts.targets.is_empty() {
+        return Err(ToolsError::InvalidArgument(
+            "verify_targets requires at least one target selector".to_owned(),
+        ));
+    }
+
+    let mut validated_targets = Vec::with_capacity(opts.targets.len());
+    for raw_t in &opts.targets {
+        validated_targets.push(validate_selector_token(raw_t, "targets")?);
+    }
+    let normalized_targets: Vec<String> = validated_targets
+        .iter()
+        .map(|t| normalize_summary_path(t, None))
+        .collect();
+
+    let pytest_bin = match opts.pytest_bin.as_deref() {
+        Some(bin) => validate_selector_token(bin, "pytest_bin")?,
+        None => "pytest".to_owned(),
+    };
+
+    if opts.timeout_ms == Some(0) {
+        return Err(ToolsError::InvalidArgument(
+            "timeout_ms must be >= 1".to_owned(),
+        ));
+    }
+    let timeout_ms = opts
+        .timeout_ms
+        .unwrap_or(DEFAULT_VERIFY_TARGETS_TIMEOUT_MS)
+        .min(MAX_VERIFY_TARGETS_TIMEOUT_MS);
+    let max_capture_bytes = opts
+        .max_capture_bytes
+        .unwrap_or(DEFAULT_VERIFY_MAX_CAPTURE_BYTES)
+        .max(1024);
+
+    let mut cmd_parts = Vec::with_capacity(validated_targets.len() + 2);
+    let bin_needs_quote = pytest_bin.contains(' ');
+    cmd_parts.push(if bin_needs_quote {
+        quote_shell_arg(&pytest_bin)
+    } else {
+        pytest_bin.clone()
+    });
+    cmd_parts.push("-v".to_owned());
+    for t in &validated_targets {
+        cmd_parts.push(quote_shell_arg(t));
+    }
+    let joined = cmd_parts.join(" ");
+    let cmd = if cfg!(windows) && bin_needs_quote {
+        format!("\"{joined}\"")
+    } else {
+        joined
+    };
+
+    let bash_res = execute_bash(
+        workspace_root,
+        &cmd,
+        BashOptions {
+            cwd: opts.cwd,
+            timeout_ms: Some(timeout_ms),
+            shell: BashShell::Auto,
+            cancel: opts.cancel,
+            compress_override: Some(false),
+            compress_config: None,
+            max_capture_bytes: Some(max_capture_bytes),
+            cleanup_timeout: None,
+            hooks: Default::default(),
+        },
+        features,
+        jobs,
+        store,
+    )?;
+
+    let status_str = match bash_res.status {
+        ExecStatus::Succeeded => "succeeded",
+        ExecStatus::Failed => "failed",
+        ExecStatus::TimedOut => "timed_out",
+        ExecStatus::Cancelled => "cancelled",
+    };
+    let capture_truncated = bash_res.stdout_truncated || bash_res.stderr_truncated;
+    let full_text = combine_streams(&bash_res.stdout, &bash_res.stderr);
+    let raw_chars = full_text.chars().count();
+    let clean_text = strip_ansi(&full_text);
+    let dummy_ref = bash_res.output_ref.clone().unwrap_or_else(|| BlobRef {
+        blake3: String::new(),
+        rev_short: String::new(),
+        bytes: 0,
+        media_type: String::new(),
+    });
+
+    let detailed = parse_pytest_detailed(
+        &clean_text,
+        status_str,
+        bash_res.exit_code,
+        capture_truncated,
+        &dummy_ref,
+        raw_chars,
+        true,
+    );
+
+    let (
+        parsed_ok,
+        passed_targets,
+        failed_targets,
+        skipped_targets,
+        counts,
+        mut failure_snippets,
+        parsed_no_tests,
+    ) = match detailed {
+        Some(d) => (
+            true,
+            d.passed_tests,
+            d.summary.failed_tests,
+            d.skipped_tests,
+            d.summary.counts,
+            d.summary.failures,
+            d.no_tests_ran,
+        ),
+        None => (
+            false,
+            Vec::new(),
+            Vec::new(),
+            Vec::new(),
+            SummaryCounts::default(),
+            Vec::new(),
+            false,
+        ),
+    };
+    if failure_snippets.len() > MAX_FAILURE_ITEMS {
+        failure_snippets.truncate(MAX_FAILURE_ITEMS);
+    }
+
+    let text_lower = clean_text.to_ascii_lowercase();
+    let no_tests_ran = parsed_no_tests
+        || bash_res.exit_code == Some(5)
+        || (bash_res.exit_code == Some(4)
+            && counts.passed == 0
+            && counts.failed == 0)
+        || (counts.passed == 0
+            && counts.failed == 0
+            && counts.errors == 0
+            && (text_lower.contains("no tests ran") || text_lower.contains("collected 0 items")));
+
+    let status = if bash_res.timed_out {
+        "timed_out"
+    } else if bash_res.cancelled {
+        "cancelled"
+    } else if no_tests_ran {
+        "no_match"
+    } else if bash_res.exit_code == Some(0)
+        && counts.failed == 0
+        && counts.errors == 0
+        && (counts.passed > 0 || !passed_targets.is_empty())
+    {
+        "passed"
+    } else {
+        "failed"
+    };
+
+    let (baseline, new_failures, baseline_changes) = match opts.baseline_failures {
+        None => ("unknown".to_owned(), None, None),
+        Some(raw_baseline) => {
+            let mut baseline_list = Vec::new();
+            let mut baseline_set = HashSet::new();
+            for item in raw_baseline {
+                let trimmed = item.trim();
+                if trimmed.is_empty() {
+                    continue;
+                }
+                let norm = normalize_summary_path(trimmed, None);
+                if baseline_set.insert(norm.clone()) {
+                    baseline_list.push(norm);
+                }
+            }
+            let passed_set: HashSet<&str> = passed_targets.iter().map(String::as_str).collect();
+            let failed_set: HashSet<&str> = failed_targets.iter().map(String::as_str).collect();
+
+            let new_fails: Vec<String> = failed_targets
+                .iter()
+                .filter(|f| !baseline_set.contains(f.as_str()))
+                .cloned()
+                .collect();
+
+            let mut turned_green = Vec::new();
+            let mut still_red = Vec::new();
+            let mut not_run = Vec::new();
+            for b in baseline_list {
+                if passed_set.contains(b.as_str()) {
+                    turned_green.push(b);
+                } else if failed_set.contains(b.as_str()) {
+                    still_red.push(b);
+                } else {
+                    not_run.push(b);
+                }
+            }
+            (
+                "known".to_owned(),
+                Some(new_fails),
+                Some(BaselineChanges {
+                    turned_green,
+                    still_red,
+                    not_run,
+                }),
+            )
+        }
+    };
+
+    let evidence_ref = bash_res.output_ref.clone();
+    Ok(VerifyTargetsResult {
+        status: status.to_owned(),
+        scope: TARGETED_VERIFY_SCOPE.to_owned(),
+        is_full_suite: false,
+        scope_note: TARGETED_VERIFY_SCOPE_NOTE.to_owned(),
+        targets: normalized_targets,
+        passed_targets,
+        failed_targets,
+        skipped_targets,
+        counts,
+        baseline,
+        new_failures,
+        baseline_changes,
+        failure_snippets,
+        parsed_ok,
+        timed_out: bash_res.timed_out,
+        cancelled: bash_res.cancelled,
+        exit_code: bash_res.exit_code,
+        duration_ms: bash_res.duration_ms,
+        output_truncated: capture_truncated,
+        evidence_ref,
+        output_ref: bash_res.output_ref,
+        output_meta_ref: bash_res.output_meta_ref,
+        warnings: bash_res.warnings,
+    })
+}

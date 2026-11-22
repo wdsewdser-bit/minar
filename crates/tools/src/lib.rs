@@ -15,6 +15,7 @@ mod model_view;
 pub mod output_summary;
 pub mod preflight;
 pub mod run_code;
+pub mod targeted_verify;
 pub mod windows_process;
 
 use harness_store::StoreError;
@@ -52,6 +53,11 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{project_tool_result, project_tool_result_with_features};
+pub use targeted_verify::{
+    execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
+    DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS,
+    MAX_VERIFY_TARGETS_TIMEOUT_MS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
+};
 pub use output_summary::{
     clamp_snippet_chars, normalize_summary_path, project_bash_output_summary, FailureSnippet,
     StructuredOutputSummary, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,

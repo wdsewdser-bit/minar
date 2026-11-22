@@ -60,6 +60,14 @@ impl RunCodeHost for SessionRunCodeHost {
                 "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"
             )));
         }
+        if matches!(tool, "verify_targets" | "h.verify_targets") {
+            let enabled = self.gateway.lock().expect("gateway").features().targeted_verify;
+            if !enabled {
+                return Err(ToolsError::CapabilityUnsupported(
+                    "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
+                ));
+            }
+        }
 
         if is_mutating_tool(tool) {
             let action = canonical_permission_action(tool);

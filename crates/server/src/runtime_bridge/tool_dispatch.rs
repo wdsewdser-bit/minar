@@ -105,6 +105,8 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.session_logs"
             | "evidence_slice"
             | "h.evidence_slice"
+            | "verify_targets"
+            | "h.verify_targets"
             | "browser"
             | "h.browser"
     )
@@ -123,6 +125,8 @@ pub(super) fn is_mutating_tool(name: &str) -> bool {
             | "h.daemon_start"
             | "daemon_stop"
             | "h.daemon_stop"
+            | "verify_targets"
+            | "h.verify_targets"
     )
 }
 
@@ -840,6 +844,41 @@ impl SessionToolRunner {
                 return browser::execute(&self_subagent, &call_id, &name, input, cancel).await;
             }
 
+            if matches!(name.as_str(), "verify_targets" | "h.verify_targets")
+                && !features.targeted_verify
+            {
+                let msg = "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned();
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
+                append_observed_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": msg,
+                        "display": display,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                return ToolExecResult {
+                    images: Vec::new(),
+                    output: msg,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                };
+            }
+
             // 3. 写入/执行工具经权限门禁审批（除非 auto_approve 或已授 always 规则）
             // 3. Mutating/exec tools go through permission gate unless auto_approve or always-rule exists.
             if is_mutating_tool(&name)
@@ -884,8 +923,9 @@ impl SessionToolRunner {
                 let resources = input
                     .get("path")
                     .or_else(|| input.get("cmd"))
+                    .or_else(|| input.get("targets"))
                     .cloned()
-                    .map(|v| json!([v]))
+                    .map(|v| if v.is_array() { v } else { json!([v]) })
                     .unwrap_or_else(|| json!([]));
                 let Ok((perm_id, rx, deadline)) = permissions.request_permission_details(
                     &session_id,

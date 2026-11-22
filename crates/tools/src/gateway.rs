@@ -139,6 +139,7 @@ pub struct ToolGateway {
     daemons: DaemonManager,
     pub(crate) attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
+    baseline_failures: Option<Vec<String>>,
 }
 
 impl ToolGateway {
@@ -178,6 +179,7 @@ impl ToolGateway {
             jobs,
             daemons,
             attachment_session: None,
+            baseline_failures: None,
         }
     }
 
@@ -250,6 +252,61 @@ impl ToolGateway {
 
     /// h.bash：在工作区写租约与 Windows Job Object 保护下执行受控命令（支持超时、取消、exit 0 折叠与前后 10 行栈提取）。
     /// h.bash: execute a shell command under workspace write lease and Windows Job Object isolation.
+    /// 设置或清除当前会话/工作区已知基线失败集合 / Set or clear known baseline failures for TargetedVerify.
+    pub fn set_baseline_failures(&mut self, failures: Option<Vec<String>>) {
+        self.baseline_failures = failures;
+    }
+
+    /// 获取当前已记录的基线失败集合 / Get recorded baseline failures if known.
+    pub fn baseline_failures(&self) -> Option<&[String]> {
+        self.baseline_failures.as_deref()
+    }
+
+    /// h.verify_targets：写后受控定向验证（复用 exec.rs 执行器与工作区写租约）。
+    /// h.verify_targets: controlled post-write targeted pytest verification.
+    pub fn verify_targets(
+        &mut self,
+        mut opts: crate::targeted_verify::VerifyTargetsOptions,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        if !self.features.targeted_verify {
+            return Err(ToolsError::CapabilityUnsupported(
+                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
+            ));
+        }
+        let lock = Arc::clone(&self.write_lock);
+        let _guard = lock.try_lock().map_err(|_| {
+            ToolsError::rejected(
+                RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot execute h.verify_targets",
+                json!({ "targets": opts.targets }),
+            )
+        })?;
+        if opts.baseline_failures.is_none() {
+            opts.baseline_failures = self.baseline_failures.clone();
+        }
+        crate::targeted_verify::execute_verify_targets(
+            &self.workspace_root,
+            opts,
+            &self.features,
+            &self.jobs,
+            Some(&self.store),
+        )
+    }
+
+    pub fn verify_targets_from_args(
+        &mut self,
+        args: &Value,
+        cancel: Option<crate::jobs::CancelToken>,
+    ) -> Result<crate::targeted_verify::VerifyTargetsResult, ToolsError> {
+        if !self.features.targeted_verify {
+            return Err(ToolsError::CapabilityUnsupported(
+                "CAPABILITY_UNSUPPORTED: tool 'verify_targets' is disabled (HarnessFeatures::targeted_verify = false)".to_owned(),
+            ));
+        }
+        let opts = crate::targeted_verify::parse_verify_targets_args(args, cancel)?;
+        self.verify_targets(opts)
+    }
+
     pub fn bash(&mut self, cmd: &str, opts: BashOptions) -> Result<BashResult, ToolsError> {
         let lock = Arc::clone(&self.write_lock);
         let _guard = lock.try_lock().map_err(|_| {
@@ -1052,6 +1109,10 @@ impl ToolGateway {
             }
             "evidence_slice" | "h.evidence_slice" => {
                 let res = self.evidence_slice_from_args(None, &args)?;
+                Ok(serde_json::to_value(res)?)
+            }
+            "verify_targets" | "h.verify_targets" => {
+                let res = self.verify_targets_from_args(&args, cancel)?;
                 Ok(serde_json::to_value(res)?)
             }
             other => Err(ToolsError::InvalidArgument(format!(
