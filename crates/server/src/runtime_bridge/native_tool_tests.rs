@@ -135,6 +135,79 @@ fn model_view_wire_block<'a>(wire: &'a Value, id: &str) -> &'a Value {
         .unwrap_or_else(|| panic!("missing {id} in {wire}"))
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() {
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("create-ptc-model-view", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve",
+        "features_override":{"tool_surface_mode":"compact_2", "enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let sample = "fn ptc_answer() -> u32 {
+    // PTC model-view fixture: preserve raw access in script.
+    77
+}
+";
+    std::fs::write(root.join("ptc-fixture.rs"), sample).unwrap();
+    let (shell, cmd) = if cfg!(windows) {
+        ("power_shell", "[Console]::WriteLine('ptc-ok stdout line'); [Console]::Error.WriteLine('ptc-ok stderr notice')")
+    } else {
+        ("sh", "printf '%s\n' 'ptc-ok stdout line'; printf '%s\n' 'ptc-ok stderr notice' >&2")
+    };
+    let script = format!(
+        r#"
+        const r = await h.read("ptc-fixture.rs");
+        const b = await h.bash({cmd:?}, {{ shell: {shell:?} }});
+        if (!r.content.includes("preserve") || !b.stdout.includes("ptc-ok stdout")) {{
+            throw new Error("script must see raw content and stdout");
+        }}
+        await h.write("ptc-out.txt", "written from ptc\n");
+        console.log(r);
+        console.log({{ bash: b }});
+        return {{ read: r, nested: [{{ bash: b }}] }};
+        "#
+    );
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("ptc-run-1"),
+            name: "run_code".into(),
+            input: json!({ "code": script }),
+        }],
+        vec![ModelEvent::TextDelta { text: "ptc-dedupe-done".into() }],
+    ]);
+    f.service.turn_send(&f.admin, command("ptc-model-view-turn", json!({
+        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Run PTC fixture."}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "ptc-dedupe-done");
+
+    let req = f.model.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(req.tools_schema["mode"], "compact_2");
+    let wire = harness_providers::anthropic::build_anthropic_payload(&req, &Default::default()).unwrap();
+    let block = model_view_wire_block(&wire, "ptc-run-1");
+    let sent_text = block["content"].as_str().unwrap();
+    let sent_val: Value = serde_json::from_str(sent_text).unwrap();
+
+    assert_eq!(sent_val["ok"], true);
+    assert!(sent_val["value"]["read"].get("content").is_none());
+    assert!(sent_val["value"]["read"]["numbered_content"].as_str().unwrap().contains("ptc_answer"));
+    assert!(sent_val["value"]["nested"][0]["bash"].get("stdout").is_none());
+    assert!(sent_val["value"]["nested"][0]["bash"].get("stderr").is_none());
+    assert!(sent_val["value"]["nested"][0]["bash"]["output"].as_str().unwrap().contains("ptc-ok stdout line"));
+
+    let logs = sent_val["logs"].as_array().unwrap();
+    assert_eq!(logs.len(), 2);
+    let log0: Value = serde_json::from_str(logs[0].as_str().unwrap()).unwrap();
+    assert!(log0.get("content").is_none());
+    assert!(log0["numbered_content"].is_string());
+    let log1: Value = serde_json::from_str(logs[1].as_str().unwrap()).unwrap();
+    assert!(log1["bash"].get("stdout").is_none());
+    assert!(log1["bash"].get("stderr").is_none());
+    assert_eq!(sent_val["applied_changes"][0]["path"], "ptc-out.txt");
+
+    f.shutdown().await;
+}
+
+
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_mcp_effort_changes_next_turn_params() {

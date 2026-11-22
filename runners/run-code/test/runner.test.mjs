@@ -4,6 +4,7 @@ import path from "node:path";
 import readline from "node:readline";
 import test from "node:test";
 import { fileURLToPath } from "node:url";
+import { blake3Hex, projectToolResult } from "../model_view.mjs";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const RUNNER_PATH = path.resolve(__dirname, "../runner.mjs");
@@ -988,4 +989,307 @@ test("crypto.getRandomValues and crypto.subtle.digest match native Node semantic
   assert.equal(res.value.badAlgErr.name, "NotSupportedError");
   assert.equal(res.value.unsupportedMethodErr.code, "CAPABILITY_UNSUPPORTED");
   assert.match(res.value.unsupportedMethodErr.message, /not supported/i);
+});
+
+// === P0b: PTC default display deduplication (B01-B08) ===
+
+function makeReadFixture(overrides = {}) {
+  return {
+    path: "sample.rs",
+    start_line: 3,
+    end_line: 6,
+    total_lines: 8,
+    content: "first\r\n\r\n  中文: value\nlast",
+    rev_short: "12345678",
+    numbered_content: "3: first\n4: \n5:   中文: value\n6: last",
+    ...overrides,
+  };
+}
+
+function makeBashFixture(overrides = {}) {
+  const combined = "build complete\nlint notice";
+  const hash = blake3Hex(Buffer.from(combined, "utf8"));
+  return {
+    job_id: "test-job",
+    status: "succeeded",
+    exit_code: 0,
+    compressed: false,
+    timed_out: false,
+    cancelled: false,
+    stdout_truncated: false,
+    stderr_truncated: false,
+    stdout_lossy: false,
+    stderr_lossy: false,
+    cleanup_incomplete: false,
+    stdout: "build complete\r\n",
+    stderr: "lint notice\n",
+    output: combined,
+    output_ref: {
+      blake3: hash,
+      rev_short: hash.slice(0, 8),
+      bytes: Buffer.byteLength(combined, "utf8"),
+      media_type: "text/plain; charset=utf-8",
+    },
+    ...overrides,
+  };
+}
+
+test("P0b B01-B06: JS semantics preserved while console.log and return (including nested) deduplicate", async () => {
+  const readFix = makeReadFixture();
+  const bashFix = makeBashFixture({
+    warnings: ["first warning", "second warning"],
+    output: "build complete\nlint notice\n[warning: first warning]\n[warning: second warning]",
+  });
+
+  const runner = new RunnerHarness(async (rpc) => {
+    if (rpc.tool === "h.read") return structuredClone(readFix);
+    if (rpc.tool === "h.bash") return structuredClone(bashFix);
+    throw new Error("unexpected tool " + rpc.tool);
+  });
+
+  try {
+    const b01 = await runner.exec("p0b-b01-b02", `
+      const r = await h.read("sample.rs");
+      const b = await h.bash("echo ok");
+      const readKeys = Object.keys(r);
+      const bashKeys = Object.keys(b);
+      const readDesc = Object.getOwnPropertyDescriptor(r, "content");
+      const bashDesc = Object.getOwnPropertyDescriptor(b, "stdout");
+      const explicitJson = JSON.stringify(r);
+      const spreadRead = { ...r };
+      const spreadBash = { ...b };
+      return {
+        b01Arr: [b.stdout, b.stderr, b.output],
+        readContent: r.content,
+        readKeys,
+        bashKeys,
+        readDescEnum: readDesc.enumerable,
+        bashDescEnum: bashDesc.enumerable,
+        explicitJson,
+        spreadRead,
+        spreadBash,
+      };
+    `);
+    assert.equal(b01.ok, true, JSON.stringify(b01));
+    assert.deepEqual(b01.value.b01Arr, [bashFix.stdout, bashFix.stderr, bashFix.output]);
+    assert.equal(b01.value.readContent, readFix.content);
+    assert.ok(b01.value.readKeys.includes("content"));
+    assert.ok(b01.value.bashKeys.includes("stdout"));
+    assert.ok(b01.value.bashKeys.includes("stderr"));
+    assert.equal(b01.value.readDescEnum, true);
+    assert.equal(b01.value.bashDescEnum, true);
+    assert.deepEqual(JSON.parse(b01.value.explicitJson), readFix);
+    assert.deepEqual(b01.value.spreadRead, readFix);
+    assert.deepEqual(b01.value.spreadBash, bashFix);
+
+    const b03 = await runner.exec("p0b-b03", `return await h.read("sample.rs");`);
+    assert.equal(b03.ok, true);
+    assert.equal("content" in b03.value, false);
+    assert.equal(b03.value.numbered_content, readFix.numbered_content);
+    assert.equal(b03.value.rev_short, readFix.rev_short);
+
+    const b04 = await runner.exec("p0b-b04", `
+      const r = await h.read("sample.rs");
+      const b = await h.bash("echo ok");
+      if (typeof r.content !== "string" || typeof b.stdout !== "string") {
+        throw new Error("mutated original object");
+      }
+      return { a: [{ r: b }], read: r };
+    `);
+    assert.equal(b04.ok, true);
+    assert.equal("stdout" in b04.value.a[0].r, false);
+    assert.equal("stderr" in b04.value.a[0].r, false);
+    assert.equal(b04.value.a[0].r.output, bashFix.output);
+    assert.equal("content" in b04.value.read, false);
+    assert.equal(b04.value.read.numbered_content, readFix.numbered_content);
+
+    const b05 = await runner.exec("p0b-b05", `
+      const r = await h.read("sample.rs");
+      const b = await h.bash("echo ok");
+      console.log(r);
+      console.log({ r: b });
+      console.log(b.stdout);
+      return "ok";
+    `);
+    assert.equal(b05.ok, true);
+    assert.equal(b05.logs.length, 3);
+    const log0 = JSON.parse(b05.logs[0]);
+    assert.equal("content" in log0, false);
+    assert.equal(log0.numbered_content, readFix.numbered_content);
+    const log1 = JSON.parse(b05.logs[1]);
+    assert.equal("stdout" in log1.r, false);
+    assert.equal("stderr" in log1.r, false);
+    assert.equal(log1.r.output, bashFix.output);
+    assert.equal(b05.logs[2], bashFix.stdout);
+
+    const b06 = await runner.exec("p0b-b06", `
+      const r = await h.read("sample.rs");
+      return JSON.stringify(r);
+    `);
+    assert.equal(b06.ok, true);
+    assert.deepEqual(JSON.parse(b06.value), readFix);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("P0b B07-B08: isolation across calls, concurrent RPCs, fail-open on failures/mutations, and error semantics", async () => {
+  const readFix = makeReadFixture();
+  const bashFailed = makeBashFixture({ status: "failed", exit_code: 1, output: "err summary" });
+  const bashTimedOut = makeBashFixture({ timed_out: true });
+  const bashCancelled = makeBashFixture({ cancelled: true });
+  const bashTruncated = makeBashFixture({ stdout_truncated: true });
+  const bashLossy = makeBashFixture({ stderr_lossy: true });
+  const bashCompressed = makeBashFixture({ compressed: true });
+  const bashBadRef = makeBashFixture({
+    output_ref: {
+      blake3: "0".repeat(64),
+      rev_short: "00000000",
+      bytes: 10,
+      media_type: "text/plain; charset=utf-8",
+    },
+  });
+
+  let callCount = 0;
+  const runner = new RunnerHarness(async (rpc) => {
+    callCount += 1;
+    if (rpc.tool === "h.read") {
+      if (rpc.args.path === "outline.rs") {
+        return makeReadFixture({ path: "outline.rs", content: "", numbered_content: "1: fn a()", start_line: 1, end_line: 1 });
+      }
+      return makeReadFixture({ path: rpc.args.path || "sample.rs" });
+    }
+    if (rpc.tool === "h.bash") {
+      const cmd = rpc.args.cmd;
+      if (cmd === "fail") return bashFailed;
+      if (cmd === "timeout") return bashTimedOut;
+      if (cmd === "cancel") return bashCancelled;
+      if (cmd === "trunc") return bashTruncated;
+      if (cmd === "lossy") return bashLossy;
+      if (cmd === "comp") return bashCompressed;
+      if (cmd === "badref") return bashBadRef;
+      if (cmd === "err") {
+        throw Object.assign(new Error("command denied"), { code: "PERMISSION_DENIED" });
+      }
+      return makeBashFixture({ job_id: "job-" + callCount });
+    }
+    throw new Error("unexpected");
+  });
+
+  try {
+    const b07a = await runner.exec("p0b-b07a", `
+      const [r1, r2, b1, b2] = await Promise.all([
+        h.read("a.rs"),
+        h.read("b.rs"),
+        h.bash("ok1"),
+        h.bash("ok2"),
+      ]);
+      return { r1, r2, b1, b2 };
+    `);
+    assert.equal(b07a.ok, true);
+    assert.equal(b07a.value.r1.path, "a.rs");
+    assert.equal(b07a.value.r2.path, "b.rs");
+    assert.equal("content" in b07a.value.r1, false);
+    assert.equal("content" in b07a.value.r2, false);
+    assert.equal("stdout" in b07a.value.b1, false);
+    assert.equal("stdout" in b07a.value.b2, false);
+
+    const b07b = await runner.exec("p0b-b07b",
+      "const fakeRead = " + JSON.stringify(readFix) + ";\n" +
+      "const realRead = await h.read('c.rs');\n" +
+      "return { fakeRead, realRead };"
+    );
+    assert.equal(b07b.ok, true);
+    assert.equal(b07b.value.fakeRead.content, readFix.content);
+    assert.equal("content" in b07b.value.realRead, false);
+
+    const b08 = await runner.exec("p0b-b08-failopen", `
+      const outline = await h.read("outline.rs");
+      const failed = await h.bash("fail");
+      const timedOut = await h.bash("timeout");
+      const cancelled = await h.bash("cancel");
+      const trunc = await h.bash("trunc");
+      const lossy = await h.bash("lossy");
+      const comp = await h.bash("comp");
+      const badref = await h.bash("badref");
+      return { outline, failed, timedOut, cancelled, trunc, lossy, comp, badref };
+    `);
+    assert.equal(b08.ok, true);
+    assert.equal(b08.value.outline.content, "");
+    for (const k of ["failed", "timedOut", "cancelled", "trunc", "lossy", "comp", "badref"]) {
+      assert.equal(typeof b08.value[k].stdout, "string", k + " must preserve stdout");
+      assert.equal(typeof b08.value[k].stderr, "string", k + " must preserve stderr");
+    }
+
+    const mutated = await runner.exec("p0b-mutated", `
+      const rMod = await h.read("sample.rs");
+      rMod.content = "MODIFIED BY SCRIPT";
+      const bMod = await h.bash("ok");
+      bMod.stdout = "MODIFIED STDOUT";
+      const rExtra = await h.read("sample.rs");
+      rExtra.userNote = "keep-me";
+      console.log(rMod);
+      console.log(rExtra);
+      return { rMod, bMod, rExtra };
+    `);
+    assert.equal(mutated.ok, true);
+    assert.equal(mutated.value.rMod.content, "MODIFIED BY SCRIPT");
+    assert.equal(mutated.value.bMod.stdout, "MODIFIED STDOUT");
+    assert.equal("content" in mutated.value.rExtra, false);
+    assert.equal(mutated.value.rExtra.userNote, "keep-me");
+    assert.equal(JSON.parse(mutated.logs[0]).content, "MODIFIED BY SCRIPT");
+    assert.equal("content" in JSON.parse(mutated.logs[1]), false);
+    assert.equal(JSON.parse(mutated.logs[1]).userNote, "keep-me");
+
+    const circ = await runner.exec("p0b-circular", `
+      const r = await h.read("sample.rs");
+      r.self = r;
+      console.log(r);
+      return r;
+    `);
+    assert.equal(circ.ok, false);
+    assert.equal(circ.error.code, "SERIALIZATION_ERROR");
+    assert.equal(circ.logs[0], "[object Object]");
+
+    const customToJson = await runner.exec("p0b-tojson", `
+      const r = await h.read("sample.rs");
+      r.toJSON = () => ({ custom: r.content });
+      console.log(r);
+      return r;
+    `);
+    assert.equal(customToJson.ok, true);
+    assert.deepEqual(customToJson.value, { custom: readFix.content });
+    assert.deepEqual(JSON.parse(customToJson.logs[0]), { custom: readFix.content });
+
+    const rpcErr = await runner.exec("p0b-rpc-err", `await h.bash("err");`);
+    assert.equal(rpcErr.ok, false);
+    assert.equal(rpcErr.error.code, "PERMISSION_DENIED");
+  } finally {
+    await runner.close();
+  }
+});
+
+test("P0b projection edge cases: status/null/empty/array/crlf parity with Rust model_view", () => {
+  assert.equal(projectToolResult("h.read", null), null);
+  assert.deepEqual(projectToolResult("h.read", [1, 2]), [1, 2]);
+  assert.equal(projectToolResult("h.grep", makeReadFixture()).content, makeReadFixture().content);
+
+  const bareCr = makeReadFixture({ content: "first\n\n  中文: value\nlast\r" });
+  assert.equal(projectToolResult("h.read", bareCr).content, bareCr.content);
+
+  const nullWarnings = makeBashFixture({ warnings: null });
+  assert.equal(typeof projectToolResult("h.bash", nullWarnings).stdout, "string");
+
+  const emptyCombined = makeBashFixture({
+    stdout: "\r\n",
+    stderr: "\n",
+    output: "",
+    output_ref: {
+      blake3: blake3Hex(Buffer.from("")),
+      rev_short: blake3Hex(Buffer.from("")).slice(0, 8),
+      bytes: 0,
+      media_type: "text/plain; charset=utf-8",
+    },
+  });
+  assert.equal(typeof projectToolResult("h.bash", emptyCombined).stdout, "string");
 });

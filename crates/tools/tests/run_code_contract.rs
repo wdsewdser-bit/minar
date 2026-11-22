@@ -1293,3 +1293,234 @@ process.exit(0);
         "unexpected error for outside path: {esc_err:?}"
     );
 }
+
+
+#[test]
+fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_parity() {
+    let (_dir, root, mut gw) = new_gateway_harness();
+    let sample = "first\r\n\r\n  中文: value\nlast\n";
+    fs::write(root.join("p0b_sample.txt"), sample).unwrap();
+
+    let (shell, ok_cmd, fail_cmd) = if cfg!(windows) {
+        (
+            "power_shell",
+            "[Console]::WriteLine('build complete'); [Console]::Error.WriteLine('lint notice')",
+            "[Console]::WriteLine('failing stdout'); [Console]::Error.WriteLine('failing stderr'); exit 2",
+        )
+    } else {
+        (
+            "sh",
+            "printf '%s\n' 'build complete'; printf '%s\n' 'lint notice' >&2",
+            "printf '%s\n' 'failing stdout'; printf '%s\n' 'failing stderr' >&2; exit 2",
+        )
+    };
+
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    // 1. B01 + B02 + B06: JS access, Object.keys, spread, explicit JSON.stringify all see raw fields
+    let js_sem = runner
+        .exec(
+            "p0b-rust-b01-b02-b06",
+            &format!(
+                r#"
+                const r = await h.read("p0b_sample.txt");
+                const b = await h.bash({ok_cmd:?}, {{ shell: {shell:?} }});
+                return {{
+                    readContent: r.content,
+                    bashArr: [b.stdout, b.stderr, b.output],
+                    readHasContentKey: Object.keys(r).includes("content"),
+                    bashHasStdoutKey: Object.keys(b).includes("stdout"),
+                    bashHasStderrKey: Object.keys(b).includes("stderr"),
+                    spreadRead: {{ ...r }},
+                    spreadBash: {{ ...b }},
+                    explicitJson: JSON.stringify(r),
+                }};
+                "#
+            ),
+            Some(15000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(js_sem.ok, "js_sem failed: {:?}", js_sem.error);
+    assert_eq!(js_sem.value["readContent"], sample);
+    assert!(js_sem.value["bashArr"][0]
+        .as_str()
+        .unwrap()
+        .contains("build complete"));
+    assert!(js_sem.value["bashArr"][1]
+        .as_str()
+        .unwrap()
+        .contains("lint notice"));
+    assert_eq!(js_sem.value["readHasContentKey"], true);
+    assert_eq!(js_sem.value["bashHasStdoutKey"], true);
+    assert_eq!(js_sem.value["bashHasStderrKey"], true);
+    assert_eq!(js_sem.value["spreadRead"]["content"], sample);
+    assert!(js_sem.value["spreadBash"]["stdout"].is_string());
+    assert!(js_sem.value["spreadBash"]["stderr"].is_string());
+    let parsed_explicit: Value =
+        serde_json::from_str(js_sem.value["explicitJson"].as_str().unwrap()).unwrap();
+    assert_eq!(parsed_explicit["content"], sample);
+
+    // 2. B03 + B04 + B05: console.log and nested return deduplicate on real Gateway results
+    let deduped = runner
+        .exec(
+            "p0b-rust-b03-b04-b05",
+            &format!(
+                r#"
+                const r = await h.read("p0b_sample.txt");
+                const b = await h.bash({ok_cmd:?}, {{ shell: {shell:?} }});
+                console.log(r);
+                console.log({{ wrapped: b }});
+                console.log(b.stdout);
+                return {{ directRead: r, nested: [{{ bash: b }}] }};
+                "#
+            ),
+            Some(15000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(deduped.ok, "deduped failed: {:?}", deduped.error);
+    assert!(deduped.value["directRead"].get("content").is_none());
+    assert!(deduped.value["directRead"]["numbered_content"].is_string());
+    assert!(deduped.value["nested"][0]["bash"].get("stdout").is_none());
+    assert!(deduped.value["nested"][0]["bash"].get("stderr").is_none());
+    assert!(deduped.value["nested"][0]["bash"]["output"].is_string());
+
+    assert_eq!(deduped.logs.len(), 3);
+    let log0: Value = serde_json::from_str(&deduped.logs[0]).unwrap();
+    assert!(log0.get("content").is_none());
+    assert!(log0["numbered_content"].is_string());
+    let log1: Value = serde_json::from_str(&deduped.logs[1]).unwrap();
+    assert!(log1["wrapped"].get("stdout").is_none());
+    assert!(log1["wrapped"].get("stderr").is_none());
+    assert!(deduped.logs[2].contains("build complete"));
+
+    // 3. B07 + B08: warm reuse isolation, failed bash fail-open, and mutated object fail-open
+    let fail_open = runner
+        .exec(
+            "p0b-rust-b07-b08",
+            &format!(
+                r#"
+                const failed = await h.bash({fail_cmd:?}, {{ shell: {shell:?} }});
+                const modified = await h.read("p0b_sample.txt");
+                modified.content = "edited in script";
+                return {{ failed, modified }};
+                "#
+            ),
+            Some(15000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(fail_open.ok, "fail_open failed: {:?}", fail_open.error);
+    assert_eq!(fail_open.value["failed"]["status"], "failed");
+    assert!(fail_open.value["failed"]["stdout"]
+        .as_str()
+        .unwrap()
+        .contains("failing stdout"));
+    assert!(fail_open.value["failed"]["stderr"]
+        .as_str()
+        .unwrap()
+        .contains("failing stderr"));
+    assert_eq!(fail_open.value["modified"]["content"], "edited in script");
+
+    // 4. Rust project_tool_result vs Node model_view.mjs parity on identical fixtures
+    let combined = "build complete\nlint notice";
+    let bash_ref = harness_types::BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8");
+    let fixtures = vec![
+        (
+            "h.read",
+            serde_json::json!({
+                "path": "sample.rs", "start_line": 3, "end_line": 6, "total_lines": 8,
+                "content": "first\r\n\r\n  中文: value\nlast", "rev_short": "12345678",
+                "numbered_content": "3: first\n4: \n5:   中文: value\n6: last"
+            }),
+        ),
+        (
+            "h.read",
+            serde_json::json!({
+                "path": "bare-cr.rs", "start_line": 1, "end_line": 1, "total_lines": 1,
+                "content": "last\r", "rev_short": "12345678", "numbered_content": "1: last"
+            }),
+        ),
+        (
+            "h.read",
+            serde_json::json!({
+                "path": "outline.rs", "start_line": 1, "end_line": 1, "total_lines": 1,
+                "content": "", "rev_short": "12345678", "numbered_content": "1: fn a()"
+            }),
+        ),
+        (
+            "h.bash",
+            serde_json::json!({
+                "job_id": "j1", "status": "succeeded", "exit_code": 0, "compressed": false,
+                "timed_out": false, "cancelled": false, "stdout_truncated": false, "stderr_truncated": false,
+                "stdout_lossy": false, "stderr_lossy": false, "cleanup_incomplete": false,
+                "stdout": "build complete\r\n", "stderr": "lint notice\n",
+                "output": "build complete\nlint notice\n[warning: w1]",
+                "warnings": ["w1"],
+                "output_ref": bash_ref
+            }),
+        ),
+        (
+            "h.bash",
+            serde_json::json!({
+                "job_id": "j2", "status": "failed", "exit_code": 1, "compressed": false,
+                "timed_out": false, "cancelled": false, "stdout_truncated": false, "stderr_truncated": false,
+                "stdout_lossy": false, "stderr_lossy": false, "cleanup_incomplete": false,
+                "stdout": "build complete\r\n", "stderr": "lint notice\n",
+                "output": "err",
+                "output_ref": bash_ref
+            }),
+        ),
+        (
+            "h.bash",
+            serde_json::json!({
+                "job_id": "j3", "status": "succeeded", "exit_code": 0, "compressed": false,
+                "timed_out": false, "cancelled": false, "stdout_truncated": true, "stderr_truncated": false,
+                "stdout_lossy": false, "stderr_lossy": false, "cleanup_incomplete": false,
+                "stdout": "build complete\r\n", "stderr": "lint notice\n",
+                "output": combined,
+                "output_ref": bash_ref
+            }),
+        ),
+        ("h.read", serde_json::json!(null)),
+        ("h.bash", serde_json::json!([1, 2, 3])),
+    ];
+
+    let rust_projected: Vec<Value> = fixtures
+        .iter()
+        .map(|(tool, val)| harness_tools::project_tool_result(tool, val).into_owned())
+        .collect();
+
+    let model_view_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../runners/run-code/model_view.mjs");
+    let model_view_url = format!("file:///{}", model_view_path.to_string_lossy().replace('\\', "/"));
+    let fixtures_json = serde_json::to_string(
+        &fixtures
+            .iter()
+            .map(|(t, v)| serde_json::json!({ "tool": t, "val": v }))
+            .collect::<Vec<_>>(),
+    )
+    .unwrap();
+    let node_script = format!(
+        "import {{ projectToolResult }} from {url:?}; const items = JSON.parse(process.argv[1]); console.log(JSON.stringify(items.map(x => projectToolResult(x.tool, x.val))));",
+        url = model_view_url
+    );
+    let output = std::process::Command::new("node")
+        .arg("--input-type=module")
+        .arg("-e")
+        .arg(&node_script)
+        .arg(&fixtures_json)
+        .output()
+        .expect("run node parity check");
+    assert!(
+        output.status.success(),
+        "node parity script failed: {}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let node_projected: Vec<Value> = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(node_projected, rust_projected);
+}

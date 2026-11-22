@@ -3,6 +3,7 @@ import crypto from "node:crypto";
 import path from "node:path";
 import readline from "node:readline";
 import vm from "node:vm";
+import { getOmittedToolKeysKind, projectToolResult } from "./model_view.mjs";
 
 const hostTextEncoder = new TextEncoder();
 
@@ -272,7 +273,11 @@ const SANDBOX_BOOTSTRAP = `"use strict";
             resolve(undefined);
           } else {
             try {
-              resolve(_JSON_parse(resJson));
+              const parsed = _JSON_parse(resJson);
+              if ((tool === "h.read" || tool === "h.bash") && parsed !== null && typeof parsed === "object" && !_Array_isArray(parsed)) {
+                bridge("registerToolResult", tool, parsed);
+              }
+              resolve(parsed);
             } catch (parseErr) {
               reject(makeCodedError("IPC_ERROR", "failed to parse rpc result: " + _String(parseErr)));
             }
@@ -300,6 +305,18 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     return _Promise.reject(makeUnsupportedError(method, detail));
   }
 
+  function cloneOmit(obj, kind) {
+    const out = {};
+    const keys = _Object_keys(obj);
+    for (let i = 0; i < keys.length; i++) {
+      const k = keys[i];
+      if (kind === 1 && k === "content") continue;
+      if (kind === 2 && (k === "stdout" || k === "stderr")) continue;
+      out[k] = obj[k];
+    }
+    return out;
+  }
+
   function formatArg(val) {
     if (typeof val === "string") return val;
     if (val === null || val === undefined || typeof val === "number" || typeof val === "boolean" || typeof val === "bigint" || typeof val === "symbol") {
@@ -309,7 +326,15 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       return val.stack || val.message || _String(val);
     }
     try {
-      const s = _JSON_stringify(val);
+      const s = _JSON_stringify(val, function (_key, v) {
+        if (v !== null && typeof v === "object") {
+          const kind = bridge("omitToolKeys", v);
+          if (kind === 1 || kind === 2) {
+            return cloneOmit(v, kind);
+          }
+        }
+        return v;
+      });
       return s === undefined ? _String(val) : s;
     } catch {
       try {
@@ -2081,6 +2106,31 @@ function buildSandbox(state) {
         }
       }
 
+      case "registerToolResult": {
+        if (
+          state.active &&
+          !state.revoked &&
+          (a === "h.read" || a === "h.bash") &&
+          b !== null &&
+          typeof b === "object" &&
+          !Array.isArray(b)
+        ) {
+          state.toolResultViews.set(b, a);
+          return true;
+        }
+        return false;
+      }
+
+      case "omitToolKeys": {
+        if (a !== null && typeof a === "object") {
+          const tool = state.toolResultViews.get(a);
+          if (tool) {
+            return getOmittedToolKeysKind(tool, a);
+          }
+        }
+        return 0;
+      }
+
       default:
         return undefined;
     }
@@ -2196,6 +2246,7 @@ function handleExec(msg) {
     textDecoders: new Map(),
     timers: new Map(),
     pendingRpc: new Map(),
+    toolResultViews: new WeakMap(),
     guestAbortCb: null,
     drainTarget: null,
     settled: false,
@@ -2227,9 +2278,18 @@ function handleExec(msg) {
       Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
 
     if (ok) {
-      let jsonValue = payload === undefined ? null : payload;
+      const jsonValue = payload === undefined ? null : payload;
+      let projectedJson;
       try {
-        JSON.stringify(jsonValue);
+        projectedJson = JSON.stringify(jsonValue, (_key, v) => {
+          if (v !== null && typeof v === "object") {
+            const tool = state.toolResultViews.get(v);
+            if (tool) {
+              return projectToolResult(tool, v);
+            }
+          }
+          return v;
+        });
       } catch (serErr) {
         writeMsg({
           type: "exec_result",
@@ -2246,11 +2306,12 @@ function handleExec(msg) {
         });
         return;
       }
+      const projectedValue = projectedJson === undefined ? null : JSON.parse(projectedJson);
       writeMsg({
         type: "exec_result",
         call_id: callId,
         ok: true,
-        value: jsonValue,
+        value: projectedValue,
         logs: state.logs,
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
