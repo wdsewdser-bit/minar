@@ -1634,3 +1634,132 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
     assert_eq!(r_miss.value["has_more"], false);
     assert_eq!(r_miss.value["error_code"], "EVIDENCE_UNAVAILABLE");
 }
+
+#[test]
+fn p1b_receipt_facts_flag_off_preserves_byte_for_byte_output_and_on_projects_facts() {
+    use harness_tools::{project_tool_result, project_tool_result_with_context};
+    use harness_types::HarnessFeatures;
+
+    let features_off = HarnessFeatures::default();
+    assert!(!features_off.receipt_facts);
+
+    let bash_raw = serde_json::json!({
+        "job_id": "j1",
+        "status": "succeeded",
+        "exit_code": 0,
+        "compressed": false,
+        "timed_out": false,
+        "cancelled": false,
+        "stdout_truncated": false,
+        "stderr_truncated": false,
+        "stdout_lossy": false,
+        "stderr_lossy": false,
+        "cleanup_incomplete": false,
+        "stdout": "=== 2 passed in 0.05s ===\n",
+        "stderr": "",
+        "output": "=== 2 passed in 0.05s ===",
+        "evidence_handle": "evh_0123456789abcdef01234567"
+    });
+
+    // Default (receipt_facts = false): byte-for-byte identical to project_tool_result
+    let off_proj = project_tool_result_with_context("bash", &bash_raw, &features_off, None);
+    let base_proj = project_tool_result("bash", &bash_raw);
+    assert_eq!(
+        serde_json::to_string(off_proj.as_ref()).unwrap(),
+        serde_json::to_string(base_proj.as_ref()).unwrap()
+    );
+    assert!(off_proj.get("receipt_facts").is_none());
+
+    // Enabled (receipt_facts = true): projects objective receipt_facts without altering exit/status
+    let mut features_on = features_off;
+    features_on.receipt_facts = true;
+    let on_proj = project_tool_result_with_context("bash", &bash_raw, &features_on, None);
+    assert_eq!(on_proj["status"], "succeeded");
+    assert_eq!(on_proj["exit_code"], 0);
+    assert_eq!(on_proj["evidence_handle"], "evh_0123456789abcdef01234567");
+    let rf = on_proj.get("receipt_facts").expect("receipt_facts projected");
+    assert_eq!(rf["verified_coverage"][0]["counts"]["passed"], 2);
+    assert_eq!(rf["verified_coverage"][0]["is_full_suite"], false);
+    assert!(rf.get("judgment").is_none());
+}
+
+#[test]
+fn p1b_receipt_facts_offline_rebuild_from_real_workspace_and_tool_states() {
+    use harness_tools::{
+        capture_workspace_snapshot, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states,
+        ChangeAttribution, FactCertainty, ReceiptRebuildInput, ReceiptToolRecord,
+    };
+    use serde_json::json;
+    use tempfile::tempdir;
+
+    let dir = tempdir().unwrap();
+    let src_dir = dir.path().join("src");
+    fs::create_dir_all(&src_dir).unwrap();
+    fs::write(src_dir.join("app.py"), "def f():\n    return 1\n").unwrap();
+
+    let before = capture_workspace_snapshot(dir.path()).unwrap();
+    let app_hash_v1 = before.files.get("src/app.py").unwrap().clone();
+
+    // Simulate bash modifying src/app.py externally + creating .pytest_cache artifact
+    fs::write(src_dir.join("app.py"), "def f():\n    return 2\n").unwrap();
+    fs::create_dir_all(dir.path().join(".pytest_cache")).unwrap();
+    fs::write(dir.path().join(".pytest_cache").join("CACHEDIR.TAG"), "Signature").unwrap();
+    let after = capture_workspace_snapshot(dir.path()).unwrap();
+
+    // Case B + Case C via rebuild_receipt_facts
+    let facts = rebuild_receipt_facts(&ReceiptRebuildInput {
+        records: vec![
+            ReceiptToolRecord {
+                tool_name: "read".to_owned(),
+                args: json!({ "path": "src/app.py", "start": 1, "end": 2 }),
+                result: json!({
+                    "path": "src/app.py",
+                    "start_line": 1,
+                    "end_line": 2,
+                    "blake3": app_hash_v1,
+                    "rev_short": &app_hash_v1[..8]
+                }),
+                ..Default::default()
+            },
+            ReceiptToolRecord {
+                tool_name: "bash".to_owned(),
+                args: json!({ "command": "python fix.py" }),
+                result: json!({ "status": "succeeded", "exit_code": 0, "output": "done" }),
+                exit_code: Some(0),
+                status: Some("succeeded".to_owned()),
+                ..Default::default()
+            },
+        ],
+        workspace_before: Some(before.clone()),
+        workspace_after: Some(after.clone()),
+    });
+    assert!(facts.tool_accessed_ranges[0].stale);
+    assert_eq!(facts.tool_accessed_ranges[0].certainty, FactCertainty::Stale);
+    let chg = facts.file_changes.iter().find(|c| c.path == "src/app.py").unwrap();
+    assert_eq!(chg.attribution, ChangeAttribution::UnattributedBashOrExternal);
+    assert!(facts.file_changes.iter().all(|c| !c.path.contains(".pytest_cache")));
+
+    // Offline rebuild from tool.state event list
+    let events = vec![
+        json!({
+            "state": "completed",
+            "name": "read",
+            "meta": { "path": "src/app.py", "start_line": 1, "end_line": 2, "blake3": app_hash_v1 },
+            "output": serde_json::to_string(&json!({ "path": "src/app.py", "start_line": 1, "end_line": 2, "blake3": app_hash_v1 })).unwrap(),
+            "output_truncated": false
+        }),
+        json!({
+            "state": "completed",
+            "name": "bash",
+            "meta": { "command": "pytest -k test_f" },
+            "output": serde_json::to_string(&json!({ "status": "succeeded", "exit_code": 0, "output": "=== 1 passed in 0.01s ===" })).unwrap(),
+            "output_truncated": false
+        }),
+    ];
+    let from_events = rebuild_receipt_facts_from_tool_states(&events, Some(&before), Some(&after));
+    assert_eq!(from_events.tool_accessed_ranges.len(), 1);
+    assert!(from_events.tool_accessed_ranges[0].stale);
+    assert_eq!(from_events.verified_coverage.len(), 1);
+    assert_eq!(from_events.verified_coverage[0].counts.unwrap().passed, 1);
+    assert!(from_events.verified_coverage[0].env_conditions.is_scoped_check);
+}

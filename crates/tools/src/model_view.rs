@@ -9,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::exec::combine_streams;
 use crate::output_summary::project_bash_output_summary;
+use crate::receipt_facts::project_receipt_facts_for_tool;
 use crate::trace_bundling::project_trace_bundle;
 
 /// Drop duplicate text only when the value proves it is safe. Borrow the exact
@@ -65,10 +66,15 @@ pub fn project_tool_result_with_context<'a>(
     } else {
         after_fold
     };
-    if !features.trace_bundling {
-        return after_summary;
+    let after_bundle = if features.trace_bundling {
+        project_trace_bundle(tool_name, raw_value, after_summary, workspace_root)
+    } else {
+        after_summary
+    };
+    if !features.receipt_facts {
+        return after_bundle;
     }
-    project_trace_bundle(tool_name, raw_value, after_summary, workspace_root)
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
 }
 
 fn fold_failed_bash_streams<'a>(

@@ -73,6 +73,9 @@ pub struct HarnessFeatures {
     /// 失败 Bash 原始 stdout/stderr 折叠（默认关闭，仅在存在可用 evidence_handle 时生效）/ Fold raw stdout/stderr on failed bash when evidence_handle is available (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_failed_bash_fold")]
     pub failed_bash_fold: bool,
+    /// P1b 事实验证回执投影（默认关闭）/ P1b fact-backed receipt projection (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_receipt_facts")]
+    pub receipt_facts: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -97,6 +100,7 @@ impl HarnessFeatures {
             trace_bundling: false,
             proof_carrying_patch: false,
             failed_bash_fold: false,
+            receipt_facts: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -120,6 +124,7 @@ impl HarnessFeatures {
             trace_bundling: false,
             proof_carrying_patch: false,
             failed_bash_fold: false,
+            receipt_facts: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -143,6 +148,7 @@ impl HarnessFeatures {
             trace_bundling: false,
             proof_carrying_patch: false,
             failed_bash_fold: false,
+            receipt_facts: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -215,6 +221,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.failed_bash_fold {
             self.failed_bash_fold = v;
         }
+        if let Some(v) = patch.receipt_facts {
+            self.receipt_facts = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -262,6 +271,8 @@ pub struct HarnessFeaturesPatch {
     pub proof_carrying_patch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_failed_bash_fold")]
     pub failed_bash_fold: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_receipt_facts")]
+    pub receipt_facts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }

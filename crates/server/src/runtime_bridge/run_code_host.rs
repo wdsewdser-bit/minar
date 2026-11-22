@@ -423,7 +423,7 @@ impl SessionRunCodeHost {
             gw.call_tool_with_images(tool, args, cancel)
                 .map(|(value, images)| {
                     self.images.extend(images);
-                    if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold)
+                    if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold || feat.receipt_facts)
                         && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
                     {
                         harness_tools::project_tool_result_with_context(

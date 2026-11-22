@@ -2846,3 +2846,30 @@ process.exit(1);
     drop(runner);
     f.shutdown().await;
 }
+
+#[tokio::test]
+async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
+    use harness_types::features::tool_surface_for_features;
+    use harness_types::{FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, ToolSurfaceMode};
+
+    // 1. All presets keep receipt_facts off by default
+    assert!(!HarnessFeatures::default().receipt_facts);
+    assert!(!HarnessFeatures::ultra_saver().receipt_facts);
+    assert!(!HarnessFeatures::balanced().receipt_facts);
+    assert!(!HarnessFeatures::vanilla_classic().receipt_facts);
+    assert!(!HarnessFeatures::from_preset(FeaturePreset::Balanced).receipt_facts);
+
+    // 2. Enabling receipt_facts does not alter tool_surface_for_features (cache prefix stays stable)
+    let mut off = HarnessFeatures::default();
+    let mut on = off.clone();
+    on.apply_patch(&HarnessFeaturesPatch {
+        receipt_facts: Some(true),
+        ..Default::default()
+    });
+    assert!(on.receipt_facts);
+    assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
+
+    off.tool_surface_mode = ToolSurfaceMode::ClassicTools;
+    on.tool_surface_mode = ToolSurfaceMode::ClassicTools;
+    assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
+}

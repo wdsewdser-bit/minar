@@ -15,6 +15,7 @@ mod model_view;
 pub mod output_summary;
 pub mod preflight;
 pub mod proof_carrying_patch;
+pub mod receipt_facts;
 pub mod run_code;
 pub mod targeted_verify;
 pub mod trace_bundling;
@@ -73,6 +74,14 @@ pub use targeted_verify::{
     execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS,
     MAX_VERIFY_TARGETS_TIMEOUT_MS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
+};
+pub use receipt_facts::{
+    capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact,
+    project_receipt_facts_for_tool, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states,
+    sanitize_command, sanitize_env_map, AccessedRange, ChangeAttribution,
+    ExecutionEnvironmentFact, FactBackedReceipt, FactCertainty, FileChangeFact,
+    ModelVisibilityStatus, ModelVisibleRange, PtcHostCallRecord, ReceiptFacts, ReceiptJudgment,
+    ReceiptRebuildInput, ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
 };
 pub use output_summary::{
     clamp_snippet_chars, normalize_summary_path, project_bash_output_summary, FailureSnippet,
