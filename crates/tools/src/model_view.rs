@@ -1,0 +1,234 @@
+//! Loss-checked projection for classic tool results, not for gateway or audit consumers.
+
+use std::borrow::Cow;
+
+use harness_types::BlobRef;
+use serde::Deserialize;
+use serde_json::{Map, Value};
+
+use crate::exec::combine_streams;
+
+/// Drop duplicate text only when the value proves it is safe. Borrow the exact
+/// original on an unrecognized tool, unexpected shape or incomplete result.
+pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a, Value> {
+    let Some(raw) = raw_value.as_object() else {
+        return Cow::Borrowed(raw_value);
+    };
+    let omit: &[&str] = match tool_name {
+        "read" | "h.read" if read_body_matches(raw) == Some(()) => &["content"],
+        "bash" | "h.bash" if bash_output_matches(raw) == Some(()) => &["stdout", "stderr"],
+        _ => return Cow::Borrowed(raw_value),
+    };
+    Cow::Owned(Value::Object(
+        raw.iter()
+            .filter(|(key, _)| !omit.contains(&key.as_str()))
+            .map(|(key, value)| (key.clone(), value.clone()))
+            .collect(),
+    ))
+}
+
+fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {
+    let content = raw.get("content")?.as_str()?;
+    let numbered = raw.get("numbered_content")?.as_str()?;
+    let start = raw.get("start_line")?.as_u64()?;
+    let end = raw.get("end_line")?.as_u64()?;
+    // Ordinary read slices the same lines for both fields. Outline and empty
+    // reads have no duplicated body. Normalize LF/CRLF, but keep a bare final CR.
+    if content.is_empty() || numbered.is_empty() || start == 0 {
+        return None;
+    }
+    let count = end.checked_sub(start)?.checked_add(1)?;
+    let mut numbered_lines = numbered.split('\n');
+    let mut seen = 0;
+    for line in content.split_inclusive('\n') {
+        let (number, body) = numbered_lines.next()?.split_once(": ")?;
+        let line = line
+            .strip_suffix('\n')
+            .map_or(line, |line| line.strip_suffix('\r').unwrap_or(line));
+        if number != start.checked_add(seen)?.to_string() || body != line {
+            return None;
+        }
+        seen += 1;
+    }
+    (seen == count && numbered_lines.next().is_none()).then_some(())
+}
+
+fn bash_output_matches(raw: &Map<String, Value>) -> Option<()> {
+    if raw.get("status")?.as_str()? != "succeeded"
+        || raw.get("exit_code")?.as_i64()? != 0
+        || [
+            "compressed",
+            "timed_out",
+            "cancelled",
+            "stdout_truncated",
+            "stderr_truncated",
+            "stdout_lossy",
+            "stderr_lossy",
+            "cleanup_incomplete",
+        ]
+        .iter()
+        .any(|&flag| raw.get(flag).and_then(Value::as_bool) != Some(false))
+    {
+        return None;
+    }
+    let reference = BlobRef::deserialize(raw.get("output_ref")?).ok()?;
+    let combined = combine_streams(raw.get("stdout")?.as_str()?, raw.get("stderr")?.as_str()?);
+    if combined.is_empty()
+        || reference != BlobRef::from_bytes(combined.as_bytes(), "text/plain; charset=utf-8")
+    {
+        return None;
+    }
+    // exec adds warnings after the uncompressed combined text. Check the
+    // exact suffix, not substring membership (which can hide missing lines).
+    let mut suffix = raw.get("output")?.as_str()?.strip_prefix(&combined)?;
+    if let Some(warnings) = raw.get("warnings") {
+        for warning in warnings.as_array()? {
+            suffix = suffix
+                .strip_prefix("\n[warning: ")?
+                .strip_prefix(warning.as_str()?)?
+                .strip_prefix(']')?;
+        }
+    }
+    suffix.is_empty().then_some(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn read_fixture() -> Value {
+        json!({"path":"sample.rs", "start_line":3, "end_line":6, "total_lines":8,
+            "content":"first\r\n\r\n  中文: value\nlast", "rev_short":"12345678",
+            "numbered_content":"3: first\n4: \n5:   中文: value\n6: last"})
+    }
+
+    fn bash_fixture() -> Value {
+        json!({"job_id":"test", "status":"succeeded", "exit_code":0, "compressed":false,
+            "timed_out":false,"cancelled":false,"stdout_truncated":false,"stderr_truncated":false,
+            "stdout_lossy":false,"stderr_lossy":false,"cleanup_incomplete":false,
+            "stdout":"build complete\r\n", "stderr":"lint notice\n", "output":"build complete\nlint notice",
+            "output_ref":BlobRef::from_bytes(b"build complete\nlint notice", "text/plain; charset=utf-8")})
+    }
+
+    fn assert_passthrough(name: &str, raw: &Value) {
+        assert!(
+            matches!(project_tool_result(name, raw), Cow::Borrowed(value) if std::ptr::eq(value, raw))
+        );
+    }
+
+    #[test]
+    fn read_deduplicates_only_matching_numbered_lines() {
+        let raw = read_fixture();
+        let mut expected = raw.clone();
+        expected.as_object_mut().unwrap().remove("content");
+        for name in ["read", "h.read"] {
+            assert_eq!(project_tool_result(name, &raw).as_ref(), &expected);
+        }
+        assert!(raw["content"].is_string());
+        let mut final_newline = raw;
+        final_newline["content"] = json!("first\r\n\r\n  中文: value\nlast\n");
+        assert_eq!(
+            project_tool_result("read", &final_newline).as_ref(),
+            &expected
+        );
+    }
+
+    #[test]
+    fn read_keeps_outline_empty_or_disagreeing_body() {
+        let mut raw = read_fixture();
+        for content in [
+            "",
+            "first\n\n  中文: value\nlast\r",
+            "first\n\n  中文: value\nLAST",
+        ] {
+            raw["content"] = json!(content);
+            assert_passthrough("read", &raw);
+        }
+        for numbered in [
+            json!(""),
+            json!("3: first\n4: \n5:   中文: value"),
+            json!(42),
+        ] {
+            let mut raw = read_fixture();
+            raw["numbered_content"] = numbered;
+            assert_passthrough("read", &raw);
+        }
+    }
+
+    #[test]
+    fn bash_deduplicates_complete_unfolded_output_even_with_warnings() {
+        let mut raw = bash_fixture();
+        for warnings in [false, true] {
+            if warnings {
+                raw["warnings"] = json!(["one", "two"]);
+                raw["output"] =
+                    json!("build complete\nlint notice\n[warning: one]\n[warning: two]");
+            }
+            let mut expected = raw.clone();
+            expected.as_object_mut().unwrap().remove("stdout");
+            expected.as_object_mut().unwrap().remove("stderr");
+            for name in ["bash", "h.bash"] {
+                assert_eq!(project_tool_result(name, &raw).as_ref(), &expected);
+            }
+        }
+    }
+
+    #[test]
+    fn bash_keeps_folded_failed_timed_out_and_cancelled_results() {
+        let mut raw = bash_fixture();
+        raw["compressed"] = json!(true);
+        assert_passthrough("bash", &raw);
+        for status in ["failed", "timed_out", "cancelled"] {
+            let mut raw = bash_fixture();
+            raw["status"] = json!(status);
+            assert_passthrough("bash", &raw);
+        }
+    }
+
+    #[test]
+    fn projection_fails_open_on_loss_unknown_or_malformed_evidence() {
+        for flag in [
+            "stdout_truncated",
+            "stderr_truncated",
+            "stdout_lossy",
+            "stderr_lossy",
+            "cleanup_incomplete",
+            "timed_out",
+            "cancelled",
+        ] {
+            let mut raw = bash_fixture();
+            raw[flag] = json!(true);
+            assert_passthrough("bash", &raw);
+        }
+        for field in [
+            "output_ref",
+            "stdout",
+            "stderr",
+            "compressed",
+            "stdout_lossy",
+        ] {
+            let mut raw = bash_fixture();
+            raw.as_object_mut().unwrap().remove(field);
+            assert_passthrough("bash", &raw);
+        }
+        for (field, value) in [
+            ("output", json!("build complete")),
+            ("output", json!("build complete\nlint notice extra")),
+            ("output_ref", json!({})),
+            (
+                "output_ref",
+                json!(BlobRef::from_bytes(b"other", "text/plain; charset=utf-8")),
+            ),
+            ("status", json!("unknown")),
+            ("warnings", json!(["missing notice"])),
+        ] {
+            let mut raw = bash_fixture();
+            raw[field] = value;
+            assert_passthrough("bash", &raw);
+        }
+        assert_passthrough("read", &json!({"error":"gone"}));
+        assert_passthrough("read", &json!("raw text"));
+        assert_passthrough("run_code", &read_fixture());
+    }
+}

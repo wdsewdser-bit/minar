@@ -1064,9 +1064,17 @@ impl SessionToolRunner {
                         auth::now_ms(),
                     );
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
+                    // The raw value/string above feeds display and audit. New model text is
+                    // stored in the tool message as sent, so replay never reprojects history.
+                    let output = match harness_tools::project_tool_result(&name, &val) {
+                        std::borrow::Cow::Borrowed(_) => out_str,
+                        std::borrow::Cow::Owned(projected) => {
+                            serde_json::to_string(&projected).unwrap_or(out_str)
+                        }
+                    };
                     ToolExecResult {
                         images,
-                        output: out_str,
+                        output,
                         is_error: slump_signal.is_some(),
                         applied_file_changes: applied_changes,
                         squash_requested: false,

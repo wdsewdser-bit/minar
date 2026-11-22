@@ -428,7 +428,7 @@ pub fn extract_error_context(text: &str, radius: usize) -> ErrorExtract {
     }
 }
 
-fn combine_streams(stdout: &str, stderr: &str) -> String {
+pub(crate) fn combine_streams(stdout: &str, stderr: &str) -> String {
     match (
         stdout.trim_end_matches(&['\r', '\n'][..]),
         stderr.trim_end_matches(&['\r', '\n'][..]),

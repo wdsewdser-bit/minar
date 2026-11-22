@@ -467,6 +467,55 @@ async fn anti_slump_subagent_timeout_persists_reason_and_main_continues() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let marker = "subagent-read-unique-body";
+    std::fs::write(root.join("timeout-evidence.txt"), format!("{marker}\n")).unwrap();
+
+    provider.push_low(tool_call_events(
+        "evidence-subagent", "subagent",
+        json!({"brief":"Inspect the fixture", "allow_write":false, "timeout_ms":2_000}),
+    ));
+    provider.push_med(tool_call_events(
+        "evidence-read", "read", json!({"path":"timeout-evidence.txt"}),
+    ));
+    let cancelled = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(cancelled.clone());
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent continued".into() }]);
+    f.service.turn_send(&f.admin, command("subagent-model-view", json!({
+        "session_id":sid, "skip_prefetch":true,
+        "content":[{"type":"text","text":"Inspect the fixture."}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "parent continued");
+    assert!(cancelled.load(Ordering::SeqCst), "timeout must cancel the second child request");
+
+    let requests = provider.take_requests();
+    let sent = requests.iter().filter(|r| r.run_id.as_str().contains("subagent"))
+        .flat_map(|r| &r.messages).flat_map(|m| &m.blocks)
+        .find_map(|b| match b {
+            Block::ToolResult { call_id, content, is_error: false, .. }
+                if call_id.as_str() == "evidence-read" => Some(content.as_str()),
+            _ => None,
+        }).expect("child provider must receive the read result before the timeout");
+    let projected: Value = serde_json::from_str(sent).unwrap();
+    assert!(projected.get("content").is_none());
+    assert_eq!(projected["numbered_content"], format!("1: {marker}"));
+
+    let event = f.events(&sid, "tool.state").into_iter()
+        .find(|e| e["call_id"] == "evidence-subagent" && e["state"] == "completed")
+        .expect("the timed-out child must report partial findings");
+    assert_eq!(event["timed_out"], true);
+    assert_eq!(event["partial"], true);
+    let output = event["output"].as_str().unwrap();
+    let (_, evidence) = output.split_once("已收集只读工具证据：\n").unwrap();
+    let (call, excerpt) = evidence.split_once('\n').unwrap();
+    assert!(call.starts_with("[read("));
+    assert_eq!(excerpt, sent, "the timeout excerpt must use the same projected text as the child request");
+    assert_eq!(output.matches(marker).count(), 1, "no duplicate file body in the timeout excerpt");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     let (f, provider, sid) = setup_tiered_fixture("ask").await;
 

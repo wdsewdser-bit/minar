@@ -1,6 +1,141 @@
 use super::*;
 use super::w11_review_tests::{Fixture,command};
 
+// Use the real session actor, gateway and native provider boundary. Model records
+// the PreparedRequest; the Anthropic renderer below exposes the actual wire blocks.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_bytes() {
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("create-model-view", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve",
+        "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let sample = "fn answer() -> u32 {\r\n    // Model-view fixture: preserve indentation and line numbers.\r\n    42\r\n}\r\n";
+    std::fs::write(root.join("model-view.rs"), sample).unwrap();
+    let (shell, cmd) = if cfg!(windows) {
+        ("power_shell", "[Console]::WriteLine('compiled model-view fixture'); [Console]::Error.WriteLine('lint notice from model-view fixture')")
+    } else {
+        ("sh", "printf '%s\n' 'compiled model-view fixture'; printf '%s\n' 'lint notice from model-view fixture' >&2")
+    };
+    let read_input = json!({"path":"model-view.rs"});
+    let bash_input = json!({"cmd":cmd,"shell":shell});
+    f.model.scripts.lock().unwrap().extend([
+        vec![
+            ModelEvent::ToolCall { call_id: CallId::new("new-read"), name: "read".into(), input: read_input.clone() },
+            ModelEvent::ToolCall { call_id: CallId::new("new-bash"), name: "bash".into(), input: bash_input.clone() },
+        ],
+        vec![ModelEvent::TextDelta { text: "new-results-complete".into() }],
+    ]);
+    f.service.turn_send(&f.admin, command("model-view-turn", json!({
+        "session_id":sid, "skip_prefetch":true, "content":[{"type":"text","text":"Check the fixture."}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "new-results-complete");
+
+    let new_request = f.model.requests.lock().unwrap().last().unwrap().clone();
+    assert_eq!(new_request.tools_schema["mode"], "classic_tools");
+    let new_wire = harness_providers::anthropic::build_anthropic_payload(&new_request, &Default::default()).unwrap();
+    let completed = f.events(&sid, "tool.state");
+    let mut legacy = Vec::new();
+    for (id, name, input, omit) in [
+        ("new-read", "read", read_input, &["content"][..]),
+        ("new-bash", "bash", bash_input, &["stdout", "stderr"][..]),
+    ] {
+        let event = completed.iter().find(|e| e["call_id"] == id && e["state"] == "completed").unwrap();
+        assert_eq!(event["output_truncated"], false);
+        assert!(event["display"]["body"].is_string());
+        let raw_text = event["output"].as_str().unwrap();
+        let mut expected: Value = serde_json::from_str(raw_text).unwrap();
+        if name == "read" {
+            assert_eq!(expected["content"], sample);
+            assert_eq!(expected["numbered_content"], "1: fn answer() -> u32 {\n2:     // Model-view fixture: preserve indentation and line numbers.\n3:     42\n4: }");
+        } else {
+            assert_eq!(expected["status"], "succeeded");
+            assert_eq!(expected["compressed"], false);
+            assert!(expected["stdout"].as_str().unwrap().contains("compiled model-view fixture"));
+            assert!(expected["stderr"].as_str().unwrap().contains("lint notice from model-view fixture"));
+            assert!(expected["output"].as_str().unwrap().starts_with("compiled model-view fixture\nlint notice from model-view fixture"));
+        }
+        for key in omit {
+            assert!(expected.as_object_mut().unwrap().remove(*key).unwrap().is_string());
+        }
+        let block = model_view_wire_block(&new_wire, id);
+        let sent_text = block["content"].as_str().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(sent_text).unwrap(), expected);
+        let mut old_block = block.clone();
+        old_block["content"] = json!(raw_text);
+        eprintln!("model-view {name}: {} -> {} UTF-8 text bytes; {} -> {} wire block bytes",
+            raw_text.len(), sent_text.len(), serde_json::to_vec(&old_block).unwrap().len(),
+            serde_json::to_vec(block).unwrap().len());
+        legacy.push((id, name, input, raw_text.to_owned(), old_block));
+    }
+
+    // Seed a separate pre-upgrade session through the real event/blob format.
+    // Its complete legacy tool strings are exactly the old serialization above.
+    let old_sid = f.service.session_create(&f.admin, command("create-legacy-model-view", json!({
+        "workspace_id":"isolated", "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let uses = legacy.iter().map(|(id, name, input, _, _)| Block::ToolUse {
+        call_id: CallId::new(*id), name: (*name).into(), input: input.clone(), rationale: None,
+    }).collect();
+    let results = legacy.iter().map(|(id, _, _, text, _)| Block::ToolResult {
+        call_id: CallId::new(*id), content: text.clone(), is_error: false, images: Vec::new(), artifact_ref: None,
+    }).collect();
+    let mut legacy_prefix = Vec::new();
+    for (message_id, role, blocks) in [
+        ("legacy-user", Role::User, vec![Block::Text { text: "Check the legacy fixture.".into() }]),
+        ("legacy-uses", Role::Assistant, uses),
+        ("legacy-results", Role::Tool, results),
+        ("legacy-answer", Role::Assistant, vec![Block::Text { text: "Legacy run complete.".into() }]),
+    ] {
+        let msg = Message {
+            id: harness_types::MessageId::new(message_id), seq: f.seq(&old_sid).parse::<u64>().unwrap() + 1,
+            role, blocks, extracted_notes: Vec::new(), skeletal_summary: String::new(),
+            canonical_bytes_ref: None, source: Provenance::CoreSynthetic, is_pinned: false,
+            complete: true, native_items: Vec::new(),
+        };
+        let content_ref = f.service.store.put_blob(&serde_json::to_vec(&msg).unwrap(), "application/json").unwrap();
+        super::persistence::commit_persistent_event(&f.service.dispatcher, &old_sid, None,
+            &PersistentEvent::MessageFinalized { message_id: msg.id.clone(), role, content_ref,
+                extracted_notes: Vec::new(), finish: "stop".into(), complete: true }).unwrap();
+        legacy_prefix.push(msg);
+    }
+    let restarted = f.restart();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta { text: "replayed-legacy".into() }]);
+    restarted.turn_send(&f.admin, command("replay-legacy-model-view", json!({
+        "session_id":old_sid, "skip_prefetch":true, "content":[{"type":"text","text":"Continue."}]
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&old_sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("legacy session must finish a new turn");
+    assert_eq!(f.finalized(&old_sid).await["text"], "replayed-legacy");
+    let replay = f.model.requests.lock().unwrap().last().unwrap().clone();
+    let replay_wire = harness_providers::anthropic::build_anthropic_payload(&replay, &Default::default()).unwrap();
+    assert!(replay.messages.len() > legacy_prefix.len());
+    let mut baseline = replay.clone();
+    baseline.messages.splice(..legacy_prefix.len(), legacy_prefix);
+    let legacy_wire = harness_providers::anthropic::build_anthropic_payload(&baseline, &Default::default()).unwrap();
+    assert_eq!(serde_json::to_vec(&replay_wire).unwrap(), serde_json::to_vec(&legacy_wire).unwrap());
+    for (id, name, _, _, old_block) in legacy {
+        let old_bytes = serde_json::to_vec(&old_block).unwrap();
+        assert_eq!(serde_json::to_vec(model_view_wire_block(&replay_wire, id)).unwrap(), old_bytes);
+        eprintln!("model-view legacy {name}: {} wire block bytes unchanged after content_ref recovery", old_bytes.len());
+    }
+    f.shutdown().await;
+}
+
+fn model_view_wire_block<'a>(wire: &'a Value, id: &str) -> &'a Value {
+    wire["messages"].as_array().unwrap().iter()
+        .flat_map(|m| m["content"].as_array().into_iter().flatten())
+        .find(|b| b["type"] == "tool_result" && b["tool_use_id"] == id)
+        .unwrap_or_else(|| panic!("missing {id} in {wire}"))
+}
+
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_mcp_effort_changes_next_turn_params() {
     let f = Fixture::new();
