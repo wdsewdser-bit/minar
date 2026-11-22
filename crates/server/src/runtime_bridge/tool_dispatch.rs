@@ -107,6 +107,8 @@ pub(super) fn is_supported_gateway_tool(name: &str) -> bool {
             | "h.evidence_slice"
             | "verify_targets"
             | "h.verify_targets"
+            | "patch_proof"
+            | "h.patch_proof"
             | "browser"
             | "h.browser"
     )
@@ -138,7 +140,7 @@ fn tool_effect_class(name: &str) -> &'static str {
     match name {
         "read" | "h.read" | "grep" | "h.grep" | "glob" | "h.glob" | "daemon_logs"
         | "h.daemon_logs" | "session_logs" | "h.session_logs" | "evidence_slice"
-        | "h.evidence_slice" => "read",
+        | "h.evidence_slice" | "patch_proof" | "h.patch_proof" => "read",
         "edit" | "h.edit" | "write" | "h.write" => "mutate",
         _ => "exec",
     }
@@ -844,6 +846,41 @@ impl SessionToolRunner {
                 return browser::execute(&self_subagent, &call_id, &name, input, cancel).await;
             }
 
+            if matches!(name.as_str(), "patch_proof" | "h.patch_proof")
+                && !features.proof_carrying_patch
+            {
+                let msg = "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned();
+                let display = super::tool_display::build_tool_error_display(&name, &msg);
+                append_observed_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "failed",
+                        "name": name,
+                        "error": msg,
+                        "display": display,
+                        "effect_class": effect_class,
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                return ToolExecResult {
+                    images: Vec::new(),
+                    output: msg,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                };
+            }
+
             if matches!(name.as_str(), "verify_targets" | "h.verify_targets")
                 && !features.targeted_verify
             {
@@ -1114,7 +1151,7 @@ impl SessionToolRunner {
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
-                    let output = match harness_tools::project_tool_result_with_features(&name, &val, &features) {
+                    let output = match harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root)) {
                         std::borrow::Cow::Borrowed(_) => out_str,
                         std::borrow::Cow::Owned(projected) => {
                             serde_json::to_string(&projected).unwrap_or(out_str)

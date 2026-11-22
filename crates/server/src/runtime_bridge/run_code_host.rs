@@ -68,6 +68,14 @@ impl RunCodeHost for SessionRunCodeHost {
                 ));
             }
         }
+        if matches!(tool, "patch_proof" | "h.patch_proof") {
+            let enabled = self.gateway.lock().expect("gateway").features().proof_carrying_patch;
+            if !enabled {
+                return Err(ToolsError::CapabilityUnsupported(
+                    "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned(),
+                ));
+            }
+        }
 
         if is_mutating_tool(tool) {
             let action = canonical_permission_action(tool);
@@ -163,9 +171,16 @@ impl RunCodeHost for SessionRunCodeHost {
             gw.call_tool_with_images(tool, args, cancel)
                 .map(|(value, images)| {
                     self.images.extend(images);
-                    if feat.pytest_summary && matches!(tool, "bash" | "h.bash") {
-                        harness_tools::project_tool_result_with_features(tool, &value, &feat)
-                            .into_owned()
+                    if (feat.pytest_summary || feat.trace_bundling)
+                        && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
+                    {
+                        harness_tools::project_tool_result_with_context(
+                            tool,
+                            &value,
+                            &feat,
+                            Some(gw.workspace_root()),
+                        )
+                        .into_owned()
                     } else {
                         value
                     }

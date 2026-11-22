@@ -14,8 +14,10 @@ pub mod mcp;
 mod model_view;
 pub mod output_summary;
 pub mod preflight;
+pub mod proof_carrying_patch;
 pub mod run_code;
 pub mod targeted_verify;
+pub mod trace_bundling;
 pub mod windows_process;
 
 use harness_store::StoreError;
@@ -52,7 +54,17 @@ pub use exec::{
     DEFAULT_ERROR_CONTEXT_RADIUS,
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
-pub use model_view::{project_tool_result, project_tool_result_with_features};
+pub use model_view::{
+    project_tool_result, project_tool_result_with_context, project_tool_result_with_features,
+};
+pub use proof_carrying_patch::{
+    create_patch_proof, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,
+    PatchProof, PatchProofCheckResult, PatchVerifyBinding, StaleFileInfo, VerifyPatchProofOptions,
+};
+pub use trace_bundling::{
+    build_trace_bundle, extract_trace_frames, project_trace_bundle, TraceBundle,
+    TraceBundleOptions, TraceFrameSnippet,
+};
 pub use targeted_verify::{
     execute_verify_targets, BaselineChanges, VerifyTargetsOptions, VerifyTargetsResult,
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS,

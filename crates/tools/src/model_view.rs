@@ -1,6 +1,7 @@
 //! Loss-checked projection for classic tool results, not for gateway or audit consumers.
 
 use std::borrow::Cow;
+use std::path::Path;
 
 use harness_types::{BlobRef, HarnessFeatures};
 use serde::Deserialize;
@@ -8,6 +9,7 @@ use serde_json::{Map, Value};
 
 use crate::exec::combine_streams;
 use crate::output_summary::project_bash_output_summary;
+use crate::trace_bundling::project_trace_bundle;
 
 /// Drop duplicate text only when the value proves it is safe. Borrow the exact
 /// original on an unrecognized tool, unexpected shape or incomplete result.
@@ -35,11 +37,27 @@ pub fn project_tool_result_with_features<'a>(
     raw_value: &'a Value,
     features: &HarnessFeatures,
 ) -> Cow<'a, Value> {
+    project_tool_result_with_context(tool_name, raw_value, features, None)
+}
+
+/// Apply P0a deduplication, optional P1b pytest/compiler summary, and optional
+/// P3 7.2 trace-bundled source context (only when features.trace_bundling is enabled).
+pub fn project_tool_result_with_context<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    features: &HarnessFeatures,
+    workspace_root: Option<&Path>,
+) -> Cow<'a, Value> {
     let base = project_tool_result(tool_name, raw_value);
-    if !features.pytest_summary {
-        return base;
+    let after_summary = if features.pytest_summary {
+        project_bash_output_summary(tool_name, raw_value, base)
+    } else {
+        base
+    };
+    if !features.trace_bundling {
+        return after_summary;
     }
-    project_bash_output_summary(tool_name, raw_value, base)
+    project_trace_bundle(tool_name, raw_value, after_summary, workspace_root)
 }
 
 fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {

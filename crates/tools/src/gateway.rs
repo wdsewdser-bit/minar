@@ -140,6 +140,8 @@ pub struct ToolGateway {
     pub(crate) attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
     baseline_failures: Option<Vec<String>>,
+    last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
+    patch_proofs: std::collections::HashMap<String, crate::proof_carrying_patch::PatchProof>,
 }
 
 impl ToolGateway {
@@ -180,6 +182,8 @@ impl ToolGateway {
             daemons,
             attachment_session: None,
             baseline_failures: None,
+            last_verify_result: None,
+            patch_proofs: std::collections::HashMap::new(),
         }
     }
 
@@ -284,13 +288,57 @@ impl ToolGateway {
         if opts.baseline_failures.is_none() {
             opts.baseline_failures = self.baseline_failures.clone();
         }
-        crate::targeted_verify::execute_verify_targets(
+        let res = crate::targeted_verify::execute_verify_targets(
             &self.workspace_root,
             opts,
             &self.features,
             &self.jobs,
             Some(&self.store),
-        )
+        )?;
+        self.last_verify_result = Some(res.clone());
+        Ok(res)
+    }
+
+    pub fn last_verify_result(&self) -> Option<&crate::targeted_verify::VerifyTargetsResult> {
+        self.last_verify_result.as_ref()
+    }
+
+    pub fn patch_proof_from_args(&mut self, args: &Value) -> Result<Value, ToolsError> {
+        if !self.features.proof_carrying_patch {
+            return Err(ToolsError::CapabilityUnsupported(
+                "CAPABILITY_UNSUPPORTED: tool 'patch_proof' is disabled (HarnessFeatures::proof_carrying_patch = false)".to_owned(),
+            ));
+        }
+        match crate::proof_carrying_patch::parse_patch_proof_args(args)? {
+            crate::proof_carrying_patch::PatchProofAction::Create(opts) => {
+                let proof = crate::proof_carrying_patch::create_patch_proof(
+                    &self.workspace_root,
+                    opts,
+                    self.last_verify_result.as_ref(),
+                    Some(&self.store),
+                )?;
+                self.patch_proofs.insert(proof.patch_id.clone(), proof.clone());
+                Ok(serde_json::to_value(proof)?)
+            }
+            crate::proof_carrying_patch::PatchProofAction::Verify(opts) => {
+                let proof = if let Some(p) = opts.proof {
+                    p
+                } else if let Some(id) = opts.patch_id.as_deref() {
+                    self.patch_proofs.get(id).cloned().ok_or_else(|| {
+                        ToolsError::InvalidArgument(format!("unknown patch_id '{id}'"))
+                    })?
+                } else {
+                    return Err(ToolsError::InvalidArgument(
+                        "patch_proof verify requires 'patch_id' or 'proof'".to_owned(),
+                    ));
+                };
+                let check = crate::proof_carrying_patch::verify_patch_proof(
+                    &self.workspace_root,
+                    &proof,
+                );
+                Ok(serde_json::to_value(check)?)
+            }
+        }
     }
 
     pub fn verify_targets_from_args(
@@ -1115,6 +1163,7 @@ impl ToolGateway {
                 let res = self.verify_targets_from_args(&args, cancel)?;
                 Ok(serde_json::to_value(res)?)
             }
+            "patch_proof" | "h.patch_proof" => self.patch_proof_from_args(&args),
             other => Err(ToolsError::InvalidArgument(format!(
                 "unknown tool name: {other}"
             ))),

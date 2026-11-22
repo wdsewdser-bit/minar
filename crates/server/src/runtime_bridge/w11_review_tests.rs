@@ -2523,3 +2523,148 @@ node mock_pytest.js %*
     f.shutdown().await;
 }
 
+#[tokio::test]
+async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
+    use harness_types::features::HarnessFeatures;
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::create_dir_all(root.join("tests")).unwrap();
+    std::fs::write(
+        root.join("src/calc.py"),
+        "def div_zero():\n    x = 1\n    return x / 0\n",
+    )
+    .unwrap();
+    std::fs::write(root.join("tests/test_calc.py"), "def test_ok(): pass\n").unwrap();
+    std::fs::write(
+        root.join("mock_pytest_w11.js"),
+        "console.log('============================= test session starts =============================');\nconsole.log('collected 1 item');\nconsole.log('tests/test_calc.py::test_ok PASSED                                        [100%]');\nconsole.log('============================== 1 passed in 0.01s ==============================');\nprocess.exit(0);\n",
+    )
+    .unwrap();
+    let bin = if cfg!(windows) {
+        std::fs::write(
+            root.join("pytest_w11.cmd"),
+            "@echo off\r\nnode mock_pytest_w11.js %*\r\n",
+        )
+        .unwrap();
+        ".\\\\pytest_w11.cmd"
+    } else {
+        std::fs::write(
+            root.join("pytest_w11.sh"),
+            "#!/bin/sh\nexec node mock_pytest_w11.js \"$@\"\n",
+        )
+        .unwrap();
+        "sh ./pytest_w11.sh"
+    };
+
+    // 1. Flags off: patch_proof rejected, bash failure has no trace_bundle
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft.targeted_verify = false;
+        ft.trace_bundling = false;
+        ft.proof_carrying_patch = false;
+        ft
+    }));
+    let runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let denied = runner
+        .execute(
+            CallId::new("p3-pp-off"),
+            "patch_proof".into(),
+            json!({ "action": "create", "paths": ["src/calc.py"] }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(denied.is_error);
+    assert!(denied.output.contains("CAPABILITY_UNSUPPORTED"));
+
+    let fail_cmd = if cfg!(windows) {
+        "echo File \"src/calc.py\", line 3, in div_zero 1>&2 && exit /b 1"
+    } else {
+        "echo '  File \"src/calc.py\", line 3, in div_zero' >&2; exit 1"
+    };
+    let bash_off = runner
+        .execute(
+            CallId::new("p3-tb-off"),
+            "bash".into(),
+            json!({ "cmd": fail_cmd }),
+            CancellationToken::new(),
+        )
+        .await;
+    let bash_off_json: Value = serde_json::from_str(&bash_off.output).unwrap();
+    assert!(bash_off_json.get("trace_bundle").is_none());
+
+    // 2. Flags on: bash failure includes trace_bundle; run_code verify_targets + patch_proof + invalidation
+    {
+        let mut guard = feat.lock().unwrap();
+        guard.targeted_verify = true;
+        guard.trace_bundling = true;
+        guard.proof_carrying_patch = true;
+    }
+    let bash_on = runner
+        .execute(
+            CallId::new("p3-tb-on"),
+            "bash".into(),
+            json!({ "cmd": fail_cmd }),
+            CancellationToken::new(),
+        )
+        .await;
+    let bash_on_json: Value = serde_json::from_str(&bash_on.output).unwrap();
+    let tb = &bash_on_json["trace_bundle"];
+    assert_eq!(tb["frames"][0]["path"], "src/calc.py");
+    assert_eq!(tb["frames"][0]["line"], 3);
+    assert!(tb["evidence_ref"]["blake3"].as_str().is_some());
+
+    let rc = runner
+        .execute(
+            CallId::new("p3-pp-on"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"
+                    const v = await h.verify_targets({{ targets: ["tests/test_calc.py::test_ok"], pytest_bin: "{bin}" }});
+                    const p = await h.patch_proof({{ action: "create", paths: ["src/calc.py"] }});
+                    const c1 = await h.patch_proof({{ action: "verify", patch_id: p.patch_id }});
+                    return {{ p, c1 }};
+                "#)
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!rc.is_error, "run_code failed: {}", rc.output);
+    let rc_json: Value = serde_json::from_str(&rc.output).unwrap();
+    assert_eq!(rc_json["value"]["p"]["valid"], true);
+    assert_eq!(rc_json["value"]["c1"]["valid"], true);
+    assert_eq!(rc_json["value"]["c1"]["is_full_suite"], false);
+
+    // Mutate file and verify proof invalidates
+    std::fs::write(root.join("src/calc.py"), "def div_zero(): return 1\n").unwrap();
+    let patch_id = rc_json["value"]["p"]["patch_id"].as_str().unwrap();
+    let c2 = runner
+        .execute(
+            CallId::new("p3-pp-stale"),
+            "patch_proof".into(),
+            json!({ "action": "verify", "patch_id": patch_id }),
+            CancellationToken::new(),
+        )
+        .await;
+    let c2_json: Value = serde_json::from_str(&c2.output).unwrap();
+    assert_eq!(c2_json["valid"], false);
+    assert_eq!(c2_json["version_matches"], false);
+    assert_eq!(c2_json["stale_files"][0]["path"], "src/calc.py");
+
+    drop(runner);
+    f.shutdown().await;
+}
+

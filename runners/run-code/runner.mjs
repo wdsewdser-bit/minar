@@ -405,6 +405,10 @@ const SANDBOX_BOOTSTRAP = `"use strict";
       }
       return invokeHost("h.verify_targets", payload);
     },
+    patch_proof: function patch_proof(opts) {
+      const payload = opts && typeof opts === "object" ? { ...opts } : {};
+      return invokeHost("h.patch_proof", payload);
+    },
     edit: function edit(filePathOrObj, edits, optsOrRev) {
       let payload;
       if (filePathOrObj && typeof filePathOrObj === "object" && !_Array_isArray(filePathOrObj)) {

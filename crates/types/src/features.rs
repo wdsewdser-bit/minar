@@ -64,6 +64,12 @@ pub struct HarnessFeatures {
     /// 写后受控定向验证工具（默认关闭）/ Controlled post-write targeted verification (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_targeted_verify")]
     pub targeted_verify: bool,
+    /// 失败堆栈帧源码上下文自动抽取（默认关闭）/ Automatic source context bundling for failure stack frames (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_trace_bundling")]
+    pub trace_bundling: bool,
+    /// 补丁与验证证据版本绑定（默认关闭）/ Version-bound proof-carrying patch verification (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_proof_carrying_patch")]
+    pub proof_carrying_patch: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -85,6 +91,8 @@ impl HarnessFeatures {
             enable_bash_compress: true,
             pytest_summary: false,
             targeted_verify: false,
+            trace_bundling: false,
+            proof_carrying_patch: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -105,6 +113,8 @@ impl HarnessFeatures {
             enable_bash_compress: true,
             pytest_summary: false,
             targeted_verify: false,
+            trace_bundling: false,
+            proof_carrying_patch: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -125,6 +135,8 @@ impl HarnessFeatures {
             enable_bash_compress: false,
             pytest_summary: false,
             targeted_verify: false,
+            trace_bundling: false,
+            proof_carrying_patch: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -188,6 +200,12 @@ impl HarnessFeatures {
         if let Some(v) = patch.targeted_verify {
             self.targeted_verify = v;
         }
+        if let Some(v) = patch.trace_bundling {
+            self.trace_bundling = v;
+        }
+        if let Some(v) = patch.proof_carrying_patch {
+            self.proof_carrying_patch = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -229,6 +247,10 @@ pub struct HarnessFeaturesPatch {
     pub pytest_summary: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_targeted_verify")]
     pub targeted_verify: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_trace_bundling")]
+    pub trace_bundling: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_proof_carrying_patch")]
+    pub proof_carrying_patch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -378,6 +400,9 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     }
     if features.targeted_verify && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(verify_targets_tool_schema());
+    }
+    if features.proof_carrying_patch && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
+        surface["tools"].as_array_mut().unwrap().push(patch_proof_tool_schema());
     }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);
@@ -529,6 +554,46 @@ fn verify_targets_tool_schema() -> Value {
                 }
             },
             "required": ["targets"],
+            "additionalProperties": false
+        }
+    })
+}
+
+fn patch_proof_tool_schema() -> Value {
+    json!({
+        "name": "patch_proof",
+        "description": "Create or verify a version-bound Proof-Carrying Patch linking workspace file BLAKE3 hashes with TargetedVerify results and explicit scope.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "action": {
+                    "type": "string",
+                    "enum": ["create", "verify"],
+                    "description": "Whether to create a new proof or verify an existing proof against current file versions."
+                },
+                "paths": {
+                    "type": "array",
+                    "items": { "type": "string" },
+                    "description": "Workspace-relative file paths to bind (required for action='create')."
+                },
+                "diff_summary": {
+                    "type": "string",
+                    "description": "Optional summary of changes covered by this proof."
+                },
+                "verify_result": {
+                    "type": "object",
+                    "description": "Optional VerifyTargetsResult object; defaults to the latest verify_targets result in this session."
+                },
+                "patch_id": {
+                    "type": "string",
+                    "description": "Proof ID to verify against current workspace files (for action='verify')."
+                },
+                "proof": {
+                    "type": "object",
+                    "description": "Full PatchProof object to verify against current workspace files (for action='verify')."
+                }
+            },
+            "required": ["action"],
             "additionalProperties": false
         }
     })
