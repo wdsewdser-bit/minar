@@ -630,3 +630,159 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
         .unwrap()
         .contains("EVIDENCE_BLOB_MISSING"));
 }
+
+#[test]
+fn p1b_pytest_summary_in_run_code_and_evidence_slice_roundtrip() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    // Write a helper script in workspace that outputs realistic pytest logs for each case and exits with the right code
+    let gen_script = r#"
+const mode = process.argv[2];
+if (mode === "v_pass") {
+  console.log("============================= test session starts =============================");
+  console.log("platform win32 -- Python 3.12.2, pytest-8.3.2");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 2 items\n");
+  console.log("tests\\test_ok.py::test_a PASSED                                         [ 50%]");
+  console.log("tests\\test_ok.py::test_b SKIPPED (reason)                               [100%]\n");
+  console.log("======================== 1 passed, 1 skipped in 0.03s =========================");
+  process.exit(0);
+} else if (mode === "q_fail") {
+  console.log(".F                                                                       [100%]");
+  console.log("================================== FAILURES ===================================");
+  console.log("_________________________________ test_broken _________________________________");
+  console.log("    def test_broken():");
+  console.log(">       assert 1 == 2, 'mismatch in test_broken'");
+  console.log("E       AssertionError: mismatch in test_broken");
+  console.log("E       assert 1 == 2");
+  console.log("tests\\sub\\test_mod.py:27: AssertionError");
+  console.log("=========================== short test summary info ===========================");
+  console.log("FAILED tests\\sub\\test_mod.py::test_broken - AssertionError: mismatch in test_broken");
+  console.log("1 failed, 1 passed in 0.05s");
+  process.exit(1);
+} else if (mode === "collect_err") {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 0 items / 1 error\n");
+  console.log("=================================== ERRORS ====================================");
+  console.log("___________________ ERROR collecting tests\\bad\\test_syntax.py _________________");
+  console.log("tests\\bad\\test_syntax.py:9: in <module>");
+  console.log("    import missing_pkg");
+  console.log("E   ModuleNotFoundError: No module named 'missing_pkg'");
+  console.log("=========================== short test summary info ===========================");
+  console.log("ERROR tests\\bad\\test_syntax.py");
+  console.log("============================== 1 error in 0.04s ===============================");
+  process.exit(2);
+} else if (mode === "truncated") {
+  console.log("============================= test session starts =============================");
+  console.log("rootdir: D:\\repo");
+  console.log("collected 4 items\n");
+  console.log("tests\\test_trunc.py::test_1 PASSED                                      [ 25%]");
+  console.log("tests\\test_trunc.py::test_2 FAILED                                      [ 50%]");
+  console.log("================================== FAILURES ===================================");
+  console.log("___________________________________ test_2 ____________________________________");
+  console.log(">       assert False");
+  console.log("E       AssertionError");
+  console.log("tests\\test_trunc.py:14: AssertionError");
+  process.exit(1);
+} else {
+  console.log("plain non-pytest command output line 1\nline 2");
+  process.exit(1);
+}
+"#;
+    fs::write(ws.join("emit_pytest.js"), gen_script).unwrap();
+
+    // 1. With pytest_summary = false (default): no summary fields are injected
+    let off_res = runner
+        .exec(
+            "p1b-off",
+            r#"return await h.bash("node emit_pytest.js q_fail");"#,
+            Some(10000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(off_res.ok);
+    assert!(off_res.value.get("parsed_ok").is_none());
+    assert!(off_res.value.get("summary").is_none());
+    assert_eq!(off_res.value["status"], "failed");
+    assert_eq!(off_res.value["exit_code"], 1);
+
+    // 2. Enable pytest_summary = true and verify all 6 scenarios + evidence_slice recovery
+    let mut feat = gw.features().clone();
+    feat.pytest_summary = true;
+    gw.set_features(feat);
+
+    let on_res = runner
+        .exec(
+            "p1b-on",
+            r#"
+                const vPass = await h.bash("node emit_pytest.js v_pass");
+                const qFail = await h.bash("node emit_pytest.js q_fail");
+                const collErr = await h.bash("node emit_pytest.js collect_err");
+                const trunc = await h.bash("node emit_pytest.js truncated");
+                const unparsed = await h.bash("node emit_pytest.js unparsed");
+                const slice = await h.evidence_slice({ ref: qFail.evidence_ref, offset: 0, limit: 8192 });
+                return { vPass, qFail, collErr, trunc, unparsed, sliceText: slice.text };
+            "#,
+            Some(25000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(on_res.ok, "p1b-on failed: {:?}", on_res.error);
+    let v = &on_res.value;
+
+    // v_pass
+    assert_eq!(v["vPass"]["status"], "succeeded");
+    assert_eq!(v["vPass"]["exit_code"], 0);
+    assert_eq!(v["vPass"]["parsed_ok"], true);
+    assert_eq!(v["vPass"]["summary"]["passed"], 1);
+    assert_eq!(v["vPass"]["summary"]["skipped"], 1);
+    assert_eq!(v["vPass"]["summary"]["failed"], 0);
+
+    // q_fail + evidence_slice recovery
+    assert_eq!(v["qFail"]["status"], "failed");
+    assert_eq!(v["qFail"]["exit_code"], 1);
+    assert_eq!(v["qFail"]["parsed_ok"], true);
+    assert_eq!(v["qFail"]["summary"]["passed"], 1);
+    assert_eq!(v["qFail"]["summary"]["failed"], 1);
+    assert_eq!(
+        v["qFail"]["summary"]["failed_tests"],
+        serde_json::json!(["tests/sub/test_mod.py::test_broken"])
+    );
+    assert!(v["qFail"]["raw_chars"].as_u64().unwrap() > 0);
+    assert!(v["qFail"]["summary_chars"].as_u64().unwrap() > 0);
+    assert!(v["sliceText"]
+        .as_str()
+        .unwrap()
+        .contains("_______________________________ test_broken _______________________________"));
+
+    // collect_err
+    assert_eq!(v["collErr"]["status"], "failed");
+    assert_eq!(v["collErr"]["exit_code"], 2);
+    assert_eq!(v["collErr"]["parsed_ok"], true);
+    assert_eq!(v["collErr"]["summary"]["errors"], 1);
+    assert_eq!(
+        v["collErr"]["summary"]["failed_tests"],
+        serde_json::json!(["tests/bad/test_syntax.py"])
+    );
+
+    // truncated
+    assert_eq!(v["trunc"]["parsed_ok"], true);
+    assert_eq!(v["trunc"]["summary"]["truncated"], true);
+    assert_eq!(
+        v["trunc"]["summary"]["failed_tests"],
+        serde_json::json!(["tests/test_trunc.py::test_2"])
+    );
+
+    // unparsed -> fail-open
+    assert_eq!(v["unparsed"]["parsed_ok"], false);
+    assert_eq!(v["unparsed"]["status"], "failed");
+    assert_eq!(v["unparsed"]["exit_code"], 1);
+    assert!(v["unparsed"]["output"]
+        .as_str()
+        .unwrap()
+        .contains("plain non-pytest command output line 1"));
+}

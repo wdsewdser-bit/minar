@@ -2301,3 +2301,106 @@ async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_
     drop(runner_b);
     f.shutdown().await;
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn p1b_server_pytest_summary_toggle_byte_stability_and_evidence_slice_recovery() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(
+        root.join("fake_pytest.js"),
+        r#"
+console.log("============================= test session starts =============================");
+console.log("rootdir: D:\\repo");
+console.log("collected 2 items\n");
+console.log("tests\\pkg\\test_run.py::test_pass PASSED                                [ 50%]");
+console.log("tests\\pkg\\test_run.py::test_fail FAILED                                [100%]\n");
+console.log("================================== FAILURES ===================================");
+console.log("__________________________________ test_fail __________________________________");
+console.log("    def test_fail():");
+console.log(">       assert 'got' == 'expected'");
+console.log("E       AssertionError: assert 'got' == 'expected'");
+console.log("tests\\pkg\\test_run.py:15: AssertionError");
+console.log("=========================== short test summary info ===========================");
+console.log("FAILED tests\\pkg\\test_run.py::test_fail - AssertionError: assert 'got' == 'expected'");
+console.log("========================= 1 failed, 1 passed in 0.07s =========================");
+process.exit(1);
+"#,
+    )
+    .unwrap();
+
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft.pytest_summary = false;
+        ft
+    }));
+    let runner = SessionToolRunner::new(
+        sid.clone(),
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    // 1. Flag off: classic bash output matches P0a project_tool_result byte-for-byte
+    let res_off = runner
+        .execute(
+            CallId::new("p1b-srv-off"),
+            "bash".into(),
+            json!({ "cmd": "node fake_pytest.js" }),
+            CancellationToken::new(),
+        )
+        .await;
+    let val_off: Value = serde_json::from_str(&res_off.output).unwrap();
+    assert!(val_off.get("parsed_ok").is_none());
+    assert!(val_off.get("summary").is_none());
+    assert_eq!(val_off["status"], "failed");
+    assert_eq!(val_off["exit_code"], 1);
+
+    // 2. Flag on: classic bash projects structured summary, and run_code h.evidence_slice recovers full raw text
+    feat.lock().unwrap().pytest_summary = true;
+    let res_on = runner
+        .execute(
+            CallId::new("p1b-srv-on"),
+            "bash".into(),
+            json!({ "cmd": "node fake_pytest.js" }),
+            CancellationToken::new(),
+        )
+        .await;
+    let val_on: Value = serde_json::from_str(&res_on.output).unwrap();
+    assert_eq!(val_on["status"], "failed");
+    assert_eq!(val_on["exit_code"], 1);
+    assert_eq!(val_on["parsed_ok"], true);
+    assert_eq!(val_on["summary"]["passed"], 1);
+    assert_eq!(val_on["summary"]["failed"], 1);
+    assert_eq!(
+        val_on["summary"]["failed_tests"],
+        json!(["tests/pkg/test_run.py::test_fail"])
+    );
+    let ev_hash = val_on["evidence_ref"]["blake3"].as_str().unwrap().to_owned();
+
+    let res_slice = runner
+        .execute(
+            CallId::new("p1b-srv-slice"),
+            "run_code".into(),
+            json!({
+                "code": format!(r#"return await h.evidence_slice({{ ref: "{ev_hash}", offset: 0, limit: 8192 }});"#),
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res_slice.is_error, "res_slice failed: {}", res_slice.output);
+    let out_slice: Value = serde_json::from_str(&res_slice.output).unwrap();
+    assert!(out_slice["value"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("========================= 1 failed, 1 passed in 0.07s ========================="));
+
+    drop(runner);
+    f.shutdown().await;
+}

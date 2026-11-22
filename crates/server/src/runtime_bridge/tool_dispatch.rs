@@ -974,12 +974,13 @@ impl SessionToolRunner {
                 tool_cancel.cancel();
             }
             let worker_cancel = tool_cancel.clone();
+            let worker_features = features.clone();
             let mut worker = tokio::task::spawn_blocking(move || {
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
                 let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
                 let mut gw = gateway.lock().expect("gateway");
-                gw.set_features(features);
+                gw.set_features(worker_features);
                 if is_write {
                     gw.begin_batch(BatchOptions::with_two_tier())?;
                     match gw.call_tool(&exec_name, exec_input) {
@@ -1069,7 +1070,7 @@ impl SessionToolRunner {
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
-                    let output = match harness_tools::project_tool_result(&name, &val) {
+                    let output = match harness_tools::project_tool_result_with_features(&name, &val, &features) {
                         std::borrow::Cow::Borrowed(_) => out_str,
                         std::borrow::Cow::Owned(projected) => {
                             serde_json::to_string(&projected).unwrap_or(out_str)

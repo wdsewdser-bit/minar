@@ -58,6 +58,9 @@ pub struct HarnessFeatures {
     pub anti_slump_mode: AntiSlumpMode,
     /// bash exit 0 日志静默折叠 / Silent folding of clean bash exit-0 output.
     pub enable_bash_compress: bool,
+    /// pytest/编译日志执行后结构化摘要投影（默认关闭）/ Post-execution structured summary projection for pytest/compile logs.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_pytest_summary")]
+    pub pytest_summary: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -77,6 +80,7 @@ impl HarnessFeatures {
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
+            pytest_summary: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -95,6 +99,7 @@ impl HarnessFeatures {
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
+            pytest_summary: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -113,6 +118,7 @@ impl HarnessFeatures {
             enable_anti_slump: false,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: false,
+            pytest_summary: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -170,6 +176,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_bash_compress {
             self.enable_bash_compress = v;
         }
+        if let Some(v) = patch.pytest_summary {
+            self.pytest_summary = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -207,6 +216,8 @@ pub struct HarnessFeaturesPatch {
     pub anti_slump_mode: Option<AntiSlumpMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_bash_compress: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_pytest_summary")]
+    pub pytest_summary: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }

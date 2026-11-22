@@ -2,11 +2,12 @@
 
 use std::borrow::Cow;
 
-use harness_types::BlobRef;
+use harness_types::{BlobRef, HarnessFeatures};
 use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::exec::combine_streams;
+use crate::output_summary::project_bash_output_summary;
 
 /// Drop duplicate text only when the value proves it is safe. Borrow the exact
 /// original on an unrecognized tool, unexpected shape or incomplete result.
@@ -25,6 +26,20 @@ pub fn project_tool_result<'a>(tool_name: &str, raw_value: &'a Value) -> Cow<'a,
             .map(|(key, value)| (key.clone(), value.clone()))
             .collect(),
     ))
+}
+
+/// Apply P0a deduplication first, then (only when features.pytest_summary is enabled)
+/// append P1b post-execution structured summary projection for bash/h.bash results.
+pub fn project_tool_result_with_features<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    features: &HarnessFeatures,
+) -> Cow<'a, Value> {
+    let base = project_tool_result(tool_name, raw_value);
+    if !features.pytest_summary {
+        return base;
+    }
+    project_bash_output_summary(tool_name, raw_value, base)
 }
 
 fn read_body_matches(raw: &Map<String, Value>) -> Option<()> {

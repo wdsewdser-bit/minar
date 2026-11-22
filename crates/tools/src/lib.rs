@@ -12,6 +12,7 @@ pub mod jobs;
 pub mod journal;
 pub mod mcp;
 mod model_view;
+pub mod output_summary;
 pub mod preflight;
 pub mod run_code;
 pub mod windows_process;
@@ -50,7 +51,11 @@ pub use exec::{
     DEFAULT_ERROR_CONTEXT_RADIUS,
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
-pub use model_view::project_tool_result;
+pub use model_view::{project_tool_result, project_tool_result_with_features};
+pub use output_summary::{
+    clamp_snippet_chars, normalize_summary_path, project_bash_output_summary, FailureSnippet,
+    StructuredOutputSummary, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
+};
 pub use preflight::{
     classify_node_output, classify_rustfmt_output, detect_rust_edition,
     run_command_with_deadline, run_command_with_timeout, run_command_with_timeout_clock, run_preflight_gate,

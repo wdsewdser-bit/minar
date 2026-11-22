@@ -106,7 +106,13 @@ impl RunCodeHost for ToolGateway {
         args: Value,
         cancel: Option<CancelToken>,
     ) -> Result<Value, ToolsError> {
-        self.call_tool_with_cancel(tool, args, cancel)
+        let val = self.call_tool_with_cancel(tool, args, cancel)?;
+        let feat = self.features().clone();
+        if feat.pytest_summary && matches!(tool, "bash" | "h.bash") {
+            Ok(crate::project_tool_result_with_features(tool, &val, &feat).into_owned())
+        } else {
+            Ok(val)
+        }
     }
 }
 

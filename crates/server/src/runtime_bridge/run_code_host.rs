@@ -151,10 +151,16 @@ impl RunCodeHost for SessionRunCodeHost {
         let recorded_args = args.clone();
         let result = {
             let mut gw = self.gateway.lock().expect("gateway");
+            let feat = gw.features().clone();
             gw.call_tool_with_images(tool, args, cancel)
                 .map(|(value, images)| {
                     self.images.extend(images);
-                    value
+                    if feat.pytest_summary && matches!(tool, "bash" | "h.bash") {
+                        harness_tools::project_tool_result_with_features(tool, &value, &feat)
+                            .into_owned()
+                    } else {
+                        value
+                    }
                 })
         };
         let signal = gateway_slump_signal(tool, result.as_ref());
