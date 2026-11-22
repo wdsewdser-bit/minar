@@ -203,6 +203,10 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn on_turn_start(&self) {}
     fn has_background_work(&self)->bool {false}
     fn on_turn_context(&self, _user_input:String, _tier:Tier) {}
+    /// Sync active context epoch and model ID so stateful read caches invalidate on switch.
+    fn on_turn_session_state(&self, _epoch_no: u64, _model_id: &str) {}
+    /// Invalidate stateful read caches when context is compacted, truncated, squashed, or reverted.
+    fn on_context_invalidated(&self, _reason: &str) {}
     /// 返回已连接 MCP 服务器的工具定义（已规范化）。
     fn mcp_tools_schema(&self) -> Vec<Value> { Vec::new() }
     /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
@@ -1633,6 +1637,7 @@ where
                 self.cache_keeper.pause("configuration_changed");
                 self.publish_cache_status(self.active_turn.is_some());
                 self.tier_router.notify_all_context_compacted();
+                self.tools.on_context_invalidated("notify_context_compacted");
                 let _ = reply.send(Ok(()));
                 None
             }
@@ -1965,6 +1970,7 @@ where
         }
         self.tools.on_turn_start();
         self.tools.on_turn_context(queued.request.user_input.clone(), self.tier_router.active().tier);
+        self.tools.on_turn_session_state(self.current_epoch_no(), &self.tier_router.active().model_id);
 
         let active = self.tier_router.active().clone();
         initial_events.push(PersistentEvent::RunStarted {
@@ -2192,6 +2198,7 @@ where
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
                             self.tier_router.notify_all_context_compacted();
+                            self.tools.on_context_invalidated("pre_request_skeletal_handoff");
                             self.hot_cache_preserved = false;
                             turn.pre_request_handoff_decision = Some(decision);
                         }
@@ -2235,6 +2242,7 @@ where
                 self.last_assembled = Some(assembled);
                 (layers, msgs, schema)
             } else {
+                self.tools.on_turn_session_state(self.current_epoch_no(), &self.tier_router.active().model_id);
                 let mut schema = tool_surface_for_features(&self.features);
                 harness_context::sandwich::append_sorted_extra_tools(
                     &mut schema,
@@ -2818,6 +2826,7 @@ where
         let squash_triggered = squash_decision.should_squash();
         if squash_triggered {
             self.tier_router.notify_all_context_compacted();
+            self.tools.on_context_invalidated("rewind_squash");
         }
         self.completed_turns += 1;
 
@@ -3251,6 +3260,7 @@ where
                             self.estimated_window_tokens = 0;
                             self.window_usage_source = WindowUsageSource::LocalEstimated;
                             self.tier_router.notify_all_context_compacted();
+                            self.tools.on_context_invalidated("post_turn_skeletal_handoff");
                             hot_cache_preserved = false;
                         }
                     }
@@ -3496,6 +3506,7 @@ where
                     self.window_usage_source = WindowUsageSource::LocalEstimated;
                     self.last_assembled = None;
                     self.tier_router.notify_all_context_compacted();
+                    self.tools.on_context_invalidated("store_revert");
                     self.hot_cache_preserved = false;
                 }
             }
@@ -3593,6 +3604,7 @@ where
         }
         self.last_assembled = None;
         self.tier_router.notify_all_context_compacted();
+        self.tools.on_context_invalidated("in_memory_revert");
         self.hot_cache_preserved = false;
 
         Ok(RevertOutcome {
@@ -3789,6 +3801,7 @@ where
                         estimate_local_window_tokens(self.tower_engine.as_ref(), &self.window_messages);
                     self.window_usage_source = WindowUsageSource::LocalEstimated;
                     self.tier_router.notify_all_context_compacted();
+                    self.tools.on_context_invalidated("compact_squash");
                     self.hot_cache_preserved = false;
                 }
                 squash_outcome = Some(out);
@@ -3833,6 +3846,7 @@ where
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
                 self.last_assembled = None;
                 self.tier_router.notify_all_context_compacted();
+                self.tools.on_context_invalidated("compact_skeletal_handoff");
                 self.hot_cache_preserved = false;
                 handoff_result = Some(handoff);
             }
@@ -3912,6 +3926,7 @@ where
         self.last_cache_activity_ms = reconstructed.last_cache_activity_ms;
         self.exploration_basis_checkpoint = None;
         self.window_messages = reconstructed.window_messages;
+        self.tools.on_context_invalidated("reconstruct");
         self.checkpoints = reconstructed.checkpoints;
         self.active_checkpoint = reconstructed
             .active_checkpoint_id

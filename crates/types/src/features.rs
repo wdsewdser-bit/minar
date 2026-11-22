@@ -76,6 +76,9 @@ pub struct HarnessFeatures {
     /// P1b 事实验证回执投影（默认关闭）/ P1b fact-backed receipt projection (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_receipt_facts")]
     pub receipt_facts: bool,
+    /// P2 同会话状态化增量读取去重（默认关闭）/ P2 stateful delta-read deduplication (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_delta_read")]
+    pub delta_read: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -101,6 +104,7 @@ impl HarnessFeatures {
             proof_carrying_patch: false,
             failed_bash_fold: false,
             receipt_facts: false,
+            delta_read: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -125,6 +129,7 @@ impl HarnessFeatures {
             proof_carrying_patch: false,
             failed_bash_fold: false,
             receipt_facts: false,
+            delta_read: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -149,6 +154,7 @@ impl HarnessFeatures {
             proof_carrying_patch: false,
             failed_bash_fold: false,
             receipt_facts: false,
+            delta_read: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -224,6 +230,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.receipt_facts {
             self.receipt_facts = v;
         }
+        if let Some(v) = patch.delta_read {
+            self.delta_read = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -273,6 +282,8 @@ pub struct HarnessFeaturesPatch {
     pub failed_bash_fold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_receipt_facts")]
     pub receipt_facts: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_delta_read")]
+    pub delta_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -446,6 +457,16 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     }
     if features.failed_bash_fold && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(evidence_slice_tool_schema());
+    }
+    if features.delta_read && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
+        if let Some(read_tool) = surface["tools"]
+            .as_array_mut()
+            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "read"))
+        {
+            let props = &mut read_tool["parameters"]["properties"];
+            props["force"] = json!({ "type": "boolean" });
+            props["fresh"] = json!({ "type": "boolean" });
+        }
     }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);

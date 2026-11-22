@@ -15,7 +15,7 @@ impl Stream for LiveBridgeStream {
                     &self.session_id,
                     "context.usage",
                     Some(&self.run_id),
-                    json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()}),
+                    json!({"provider_id":self.provider_id,"model_id":self.model_id,"context_tokens":tokens,"context_window":self.context_window,"context_window_source":self.context_window_source,"physical_window":self.physical_window,"clamped":self.clamped,"used_percent":self.context_window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":"reported_canonical","observed_at_ms":auth::now_ms()}),
                     None,
                     auth::now_ms(),
                 );

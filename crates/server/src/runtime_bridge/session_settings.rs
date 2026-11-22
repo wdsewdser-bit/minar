@@ -395,6 +395,7 @@ impl RuntimeService {
         });
         if scope == "machine" {
             out["model_overrides"] = json!(self.registry.meta_model_overrides());
+            out["global_context_window"] = json!(self.registry.global_context_window());
         }
         Ok(out)
     }
@@ -438,6 +439,17 @@ impl RuntimeService {
             let patch: HarnessFeaturesPatch = serde_json::from_value(patch_val.clone())?;
             features.apply_patch(&patch);
         }
+        let mut next_global_window: Option<Option<u64>> = None;
+        if scope == "machine" {
+            if let Some(gw) = params.get("global_context_window") {
+                if gw.is_null() {
+                    next_global_window = Some(None);
+                } else {
+                    let tokens = gw.as_u64().ok_or_else(Error::invalid)?;
+                    next_global_window = Some(Some(crate::runtime_bridge::context_usage::validate_context_window(tokens)?));
+                }
+            }
+        }
 
         let now = auth::now_ms();
         let acceptance = json!({
@@ -447,6 +459,9 @@ impl RuntimeService {
         let acceptance_str = serde_json::to_string(&acceptance)?;
         let cmd_clone = cmd.clone();
 
+        if let Some(gw_opt) = next_global_window {
+            self.registry.set_global_context_window(gw_opt)?;
+        }
         if scope == "session" {
             browser::validate_feature_change(initial_browser, &features)?;
         }

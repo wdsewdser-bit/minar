@@ -517,24 +517,35 @@ impl RuntimeService {
             None,
         )
         .map_err(runtime_rpc_error)?;
-        let (tokens, source) = if let Some(usage) = context.last_canonical_input_usage {
-            (usage.total_input_tokens, "reported_canonical")
-        } else {
-            (
-                context
-                    .window_messages
-                    .iter()
-                    .map(|m| harness_context::estimate_tokens(&message_text(m)))
-                    .sum(),
+        let backend = resp["summary"]["backend"].as_str().unwrap_or("");
+        let model = resp["summary"]["model"].as_str().unwrap_or("");
+        let has_request = context.completed_turns > 0
+            || context
+                .window_messages
+                .iter()
+                .any(|m| m.role == harness_types::Role::Assistant);
+        resp["context_usage"] = if let Some(usage) = context.last_canonical_input_usage {
+            self.registry.context_usage_value(
+                backend,
+                model,
+                usage.total_input_tokens,
+                "reported_canonical",
+            )
+        } else if has_request {
+            let estimated: u64 = context
+                .window_messages
+                .iter()
+                .map(|m| harness_context::estimate_tokens(&message_text(m)))
+                .sum();
+            self.registry.context_usage_value(
+                backend,
+                model,
+                estimated,
                 "local_estimated",
             )
+        } else {
+            self.registry.empty_context_usage_value(backend, model)
         };
-        resp["context_usage"] = self.registry.context_usage_value(
-            resp["summary"]["backend"].as_str().unwrap_or(""),
-            resp["summary"]["model"].as_str().unwrap_or(""),
-            tokens,
-            source,
-        );
         resp["context_usage"]["observed_at_ms"] = resp["summary"]["last_active_at_ms"].clone();
         if resp["summary"]["state"] == "running" {
             let latest=self.store.read_with(|c|Ok(c.query_row("SELECT payload_json FROM event WHERE stream_id=?1 AND type='context.usage' AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND type='context.activated'),0) ORDER BY seq DESC LIMIT 1",[&session_id],|r|r.get::<_,String>(0)).ok()))?;

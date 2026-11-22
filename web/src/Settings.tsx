@@ -32,7 +32,8 @@ import {
   type SaveItem,
   type SaveResult,
 } from "./settingsSave.ts";
-import type { FeaturePreset, HarnessFeatures, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
+import { parseContextWindowInput } from "./turnCore.ts";
+import type { FeaturePreset, HarnessFeatures, ModelListResponse, ModelPoolItem, ProviderDeleteResult, ThinkingLevel, Tier, TierBindingInfo, TierBindingTarget } from "./types.ts";
 import { Icon, Select, Toggle } from "./ui.tsx";
 
 export type SettingsSection = "features" | "tiers" | "decision" | "providers" | "mcp" | "devices" | "appearance";
@@ -77,8 +78,12 @@ export interface SettingsProps {
   availableModels: ModelPoolItem[];
   /** 已启用的共享模型池（聊天栏与档位选择共用）/ Enabled shared model pool. */
   pool?: ModelPoolItem[];
-  listModels?: () => Promise<ModelPoolItem[]>;
+  listModels?: () => Promise<ModelPoolItem[] | ModelListResponse>;
   setModelEnabled?: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
+  setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
+  setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
+  globalContextWindow?: number;
+  onSaveGlobalContextWindow?: (tokens: number | null) => Promise<void>;
   deleteProvider?: (providerId: string, force: boolean) => Promise<ProviderDeleteResult>;
   deleteDecisionKey?: (keyId: string) => Promise<DecisionConfig>;
   features: HarnessFeatures;
@@ -101,6 +106,8 @@ export function Settings(props: SettingsProps) {
   const [tierDrafts, setTierDrafts] = createSignal<Partial<Record<Tier, TierBindingInfo>>>({});
   const [featureDraft, setFeatureDraft] = createSignal<HarnessFeatures | null>(null);
   const [presetDraft, setPresetDraft] = createSignal<FeaturePreset | null>(null);
+  const [globalWindowInput, setGlobalWindowInput] = createSignal<string | null>(null);
+  const [globalWindowError, setGlobalWindowError] = createSignal("");
   const [decisionSaved, setDecisionSaved] = createSignal<DecisionConfig>();
   const [decisionDraft, setDecisionDraft] = createSignal<DecisionConfig>();
   const [decisionKey, setDecisionKey] = createSignal("");
@@ -153,10 +160,25 @@ export function Settings(props: SettingsProps) {
     return JSON.stringify(decisionPatch(d)) !== JSON.stringify(decisionPatch(s)) || decisionKey().trim().length > 0;
   });
   const scopeLabel = () => (scope() === "machine" ? "本机" : "项目");
+  const savedGlobalWindowText = () => {
+    const w = props.globalContextWindow ?? 256_000;
+    return w >= 1000 && w % 1000 === 0 ? `${w / 1000}k` : String(w);
+  };
+  const globalWindowParsed = createMemo(() => {
+    const raw = globalWindowInput();
+    if (raw === null) return null;
+    const parsed = parseContextWindowInput(raw);
+    if (!parsed.ok) return parsed;
+    const next = parsed.value ?? 256_000;
+    if (next === (props.globalContextWindow ?? 256_000)) return null;
+    return parsed;
+  });
+  const globalWindowDirty = createMemo(() => globalWindowParsed() !== null);
   const dirtyLabels = createMemo(() => [
     ...(decisionDirty() ? ["决策 API"] : []),
     ...dirtyTiers().map((t) => `档位 ${t}（${scopeLabel()}）`),
     ...(featureReq() ? [presetDraft() && featureReq()?.kind === "preset" ? "功能预设" : "功能开关"] : []),
+    ...(globalWindowDirty() ? ["全局上下文上限"] : []),
   ]);
   createEffect(() => props.onDirtyChange?.(dirtyLabels().length > 0));
 
@@ -164,6 +186,8 @@ export function Settings(props: SettingsProps) {
     setTierDrafts({});
     setFeatureDraft(null);
     setPresetDraft(null);
+    setGlobalWindowInput(null);
+    setGlobalWindowError("");
     const s = decisionSaved();
     if (s) setDecisionDraft({ ...s });
     setDecisionKey("");
@@ -210,6 +234,22 @@ export function Settings(props: SettingsProps) {
           await props.onSaveFeatures(req, next);
           setFeatureDraft(null);
           setPresetDraft(null);
+        },
+      });
+    }
+    const gwParsed = globalWindowParsed();
+    if (gwParsed && props.onSaveGlobalContextWindow) {
+      if (!gwParsed.ok) {
+        setGlobalWindowError(gwParsed.error);
+        return;
+      }
+      setGlobalWindowError("");
+      items.push({
+        key: "global_context_window",
+        label: "全局上下文上限",
+        run: async () => {
+          await props.onSaveGlobalContextWindow!(gwParsed.value);
+          setGlobalWindowInput(null);
         },
       });
     }
@@ -303,6 +343,26 @@ export function Settings(props: SettingsProps) {
                   <Select ariaLabel="工具面模式" placement="bottom-end" disabled={featuresUnavailable()} value={features().tool_surface_mode} onChange={(v) => { setFeatureDraft({ ...features(), tool_surface_mode: v as HarnessFeatures["tool_surface_mode"] }); setPresetDraft(null); }}
                     options={[{ value: "compact_2", label: "极限双工具" }, { value: "classic_tools", label: "经典 8 工具" }]} />
                 </div>
+                <div class="row">
+                  <div class="row-l"><div>全局默认上下文上限</div><div class="row-d">未配置供应商或模型单独上限时的兜底上限（支持 k 后缀，留空恢复默认 256k）</div></div>
+                  <div>
+                    <input
+                      class="ctx-win-input"
+                      type="text"
+                      aria-label="全局默认上下文上限"
+                      placeholder="默认 256k"
+                      disabled={featuresUnavailable()}
+                      value={globalWindowInput() ?? savedGlobalWindowText()}
+                      onInput={(e) => {
+                        const raw = e.currentTarget.value;
+                        setGlobalWindowInput(raw);
+                        const p = parseContextWindowInput(raw);
+                        setGlobalWindowError(p.ok ? "" : p.error);
+                      }}
+                    />
+                    <Show when={globalWindowError()}><div class="inline-alert">{globalWindowError()}</div></Show>
+                  </div>
+                </div>
               </div>
               <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
               <details class="advanced">
@@ -326,7 +386,7 @@ export function Settings(props: SettingsProps) {
                 </div>
                 <Show when={props.listModels && props.setModelEnabled}>
                   <div class="row">
-                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
                   </div>
                 </Show>
               </div>

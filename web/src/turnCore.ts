@@ -228,14 +228,47 @@ export function fmtTokens(n: number): string {
 /**
  * 上下文圆环的展示数据：窗口未知时不画伪百分比 / Context ring data; no fake percentage when the window is unknown.
  */
+export const MIN_CONTEXT_WINDOW_TOKENS = 1_000;
+export const MAX_CONTEXT_WINDOW_TOKENS = 10_000_000;
+
+/** 解析上下文上限输入：支持纯数字或 k/K 后缀，留空返回 null 表示继承上一级。 */
+export function parseContextWindowInput(raw: string): { ok: true; value: number | null } | { ok: false; error: string } {
+  const s = raw.trim();
+  if (!s) return { ok: true, value: null };
+  const m = /^([0-9]+(?:\.[0-9]+)?)\s*([kK])?$/.exec(s);
+  if (!m) return { ok: false, error: "请输入正整数或带 k 后缀的数值（如 256k）" };
+  const num = Number(m[1]);
+  const scaled = m[2] ? num * 1000 : num;
+  if (!Number.isFinite(scaled) || Math.round(scaled) !== scaled) {
+    return { ok: false, error: "换算后的 token 数必须是整数" };
+  }
+  if (scaled < MIN_CONTEXT_WINDOW_TOKENS || scaled > MAX_CONTEXT_WINDOW_TOKENS) {
+    return { ok: false, error: "范围需在 1k ~ 10M token（1000 ~ 10000000）之间" };
+  }
+  return { ok: true, value: scaled };
+}
+
+function windowSourceLabel(src?: ContextUsage["context_window_source"]): string {
+  if (src === "model") return "（来自：模型设置）";
+  if (src === "provider") return "（来自：供应商设置）";
+  if (src === "global") return "（来自：全局默认）";
+  return "";
+}
+
 export function contextRingInfo(u: ContextUsage | null | undefined): { percent: number | null; label: string; tone: "ok" | "warn" | "danger" | "unknown" } | null {
-  if (!u || typeof u.context_tokens !== "number") return null;
+  if (!u) return null;
+  const winSrc = windowSourceLabel(u.context_window_source);
+  const clampNote = u.clamped && u.physical_window != null ? `（受模型上限 ${fmtTokens(u.physical_window)} 限制）` : "";
+  if (u.source === "none" || typeof u.context_tokens !== "number") {
+    const win = u.context_window != null ? `，共 ${fmtTokens(u.context_window)}${winSrc}${clampNote}` : "";
+    return { percent: null, label: `上下文窗口：暂无数据${win}`, tone: "unknown" };
+  }
   const est = u.source === "local_estimated" ? "（本地估算）" : "";
   if (u.context_window == null || u.used_percent == null) {
-    return { percent: null, label: `上下文：已用约 ${fmtTokens(u.context_tokens)} 标记，窗口大小未知${est}`, tone: "unknown" };
+    return { percent: null, label: `上下文：已用约 ${fmtTokens(u.context_tokens)} token，窗口大小未知${est}`, tone: "unknown" };
   }
   const used = Math.max(0, u.used_percent);
   const left = Math.max(0, 100 - Math.round(used));
-  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${fmtTokens(u.context_tokens)} 标记，共 ${fmtTokens(u.context_window)}${est}${used > 100 ? "；已超出窗口" : ""}`;
+  const label = `上下文窗口：已用 ${Math.round(used)}%（剩余 ${Math.round(left)}%），已用 ${fmtTokens(u.context_tokens)} token，共 ${fmtTokens(u.context_window)}${winSrc}${clampNote}${est}${used > 100 ? "；已超出窗口" : ""}`;
   return { percent: Math.min(100, used), label, tone: used >= 90 ? "danger" : used >= 70 ? "warn" : "ok" };
 }

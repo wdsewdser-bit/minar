@@ -65,6 +65,14 @@ pub(super) const ROUTES: &[Route] = &[
         }),
     ),
     Route::runtime(
+        ProviderSetContextWindow,
+        Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => rt.provider_set_context_window(device, params).await,
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
         DecisionKeyDelete,
         Manage,
         handler!(|server, device, _, params| match &server.runtime {

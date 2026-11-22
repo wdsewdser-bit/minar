@@ -52,11 +52,31 @@ impl RuntimeService {
             m.provider_id.as_str() == provider && m.model_id == canonical
         });
         let model = matched.map(|m| m.model_id).ok_or_else(Error::not_found)?;
+        let existing_override = self.registry.meta_model_overrides()
+            .get(provider)
+            .and_then(|m| m.get(&model))
+            .cloned();
         let override_json = override_param.map(|value| -> Result<Option<String>> {
             if value.is_null() { return Ok(None); }
-            let patch: harness_providers::ModelCapabilityOverride = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
-            if patch.context_window == Some(0) || patch.max_output_tokens == Some(0) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
+            let obj = value.as_object().ok_or_else(Error::invalid)?;
+            let mut patch: harness_providers::ModelCapabilityOverride = serde_json::from_value(value.clone()).map_err(|_| Error::invalid())?;
+            if let Some(cw) = patch.context_window {
+                crate::runtime_bridge::context_usage::validate_context_window(cw)?;
+            }
+            if patch.max_output_tokens == Some(0) || patch.prices.as_ref().is_some_and(|p| !p.valid()) {
                 return Err(Error::invalid());
+            }
+            if let Some(prev) = existing_override.as_ref() {
+                if !obj.contains_key("context_window") { patch.context_window = prev.context_window; }
+                if !obj.contains_key("max_output_tokens") { patch.max_output_tokens = prev.max_output_tokens; }
+                if !obj.contains_key("supports_vision") { patch.supports_vision = prev.supports_vision; }
+                if !obj.contains_key("supported_thinking_levels") { patch.supported_thinking_levels = prev.supported_thinking_levels.clone(); }
+                if !obj.contains_key("default_thinking") { patch.default_thinking = prev.default_thinking; }
+                if !obj.contains_key("prices") { patch.prices = prev.prices.clone(); }
+                if !obj.contains_key("default_cache_ttl_secs") { patch.default_cache_ttl_secs = prev.default_cache_ttl_secs; }
+            }
+            if patch == harness_providers::ModelCapabilityOverride::default() {
+                return Ok(None);
             }
             Ok(Some(serde_json::to_string(&patch)?))
         }).transpose()?;
@@ -94,7 +114,56 @@ impl RuntimeService {
         let table = self.registry.capability_table();
         let kind = self.registry.get_provider(provider).map(|e| e.kind).unwrap_or_default();
         let cap = table.resolve(provider, &kind, &model).cloned();
-        Ok(json!({"provider_id":provider,"model_id":model,"enabled":enabled_now,"capability":cap}))
+        let resolved = self.registry.resolve_context_window(provider, &model);
+        let cw_override = self.registry.model_context_window_override(provider, &model);
+        Ok(json!({
+            "provider_id": provider,
+            "model_id": model,
+            "enabled": enabled_now,
+            "capability": cap,
+            "context_window": resolved.tokens,
+            "context_window_source": resolved.source.as_str(),
+            "context_window_override": cw_override
+        }))
+    }
+    pub async fn provider_set_context_window(&self, device: &Device, params: Value) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let _guard = self.update_gate.lock().await;
+        let provider = params["provider_id"].as_str().filter(|s| !s.is_empty()).ok_or_else(Error::invalid)?;
+        if self.registry.provider_deleted(provider) {
+            return Err(Error::not_found());
+        }
+        let exists = self.registry.list_entries().into_iter().any(|p| p.id == provider);
+        if !exists {
+            return Err(Error::not_found());
+        }
+        let cw_val = params.get("context_window").ok_or_else(Error::invalid)?;
+        let stored = if cw_val.is_null() {
+            "null".to_owned()
+        } else {
+            let tokens = cw_val.as_u64().ok_or_else(Error::invalid)?;
+            crate::runtime_bridge::context_usage::validate_context_window(tokens)?.to_string()
+        };
+        let key = format!("provider_context_window:{provider}");
+        self.store.write_with(move |tx, _| {
+            tx.execute(
+                "INSERT INTO meta(key,value_json) VALUES(?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                (key, stored),
+            )?;
+            Ok(())
+        })?;
+        let provider_override = self.registry.provider_context_window_override(provider);
+        let global = self.registry.global_context_window();
+        let (effective, source) = match provider_override {
+            Some(w) => (w, "provider"),
+            None => (global, "global"),
+        };
+        Ok(json!({
+            "provider_id": provider,
+            "context_window": provider_override,
+            "effective_window": effective,
+            "source": source
+        }))
     }
     pub async fn provider_delete(&self, device:&Device, params:Value)->Result<Value> {
         device.require(harness_types::DeviceScope::Manage)?;

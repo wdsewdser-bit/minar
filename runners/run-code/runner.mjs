@@ -369,6 +369,8 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.start !== undefined) payload.start = opts.start;
         if (opts.end !== undefined) payload.end = opts.end;
         if (opts.outline_only !== undefined) payload.outline_only = _Boolean(opts.outline_only);
+        if (opts.force !== undefined) payload.force = _Boolean(opts.force);
+        if (opts.fresh !== undefined) payload.fresh = _Boolean(opts.fresh);
       }
       return invokeHost("h.read", payload);
     },

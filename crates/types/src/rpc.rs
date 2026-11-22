@@ -200,6 +200,7 @@ rpc_methods! {
     ModelList => "model.list",
     ModelSetEnabled => "model.set_enabled",
     ProviderDelete => "provider.delete",
+    ProviderSetContextWindow => "provider.set_context_window",
     DecisionKeyDelete => "decision.key.delete",
     ProviderSave => "provider.save",
     ProviderCheck => "provider.check",

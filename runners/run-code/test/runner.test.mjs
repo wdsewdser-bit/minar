@@ -1293,3 +1293,27 @@ test("P0b projection edge cases: status/null/empty/array/crlf parity with Rust m
   });
   assert.equal(typeof projectToolResult("h.bash", emptyCombined).stdout, "string");
 });
+
+test("h.read forwards force and fresh options to host RPC payload", async () => {
+  const seen = [];
+  const runner = new RunnerHarness(async (rpc) => {
+    seen.push(rpc);
+    return makeReadFixture({ path: rpc.args.path });
+  });
+  try {
+    const res = await runner.exec("delta-read-opts", `
+      await h.read("sample.rs", { start: 1, end: 4 });
+      await h.read("sample.rs", { start: 1, end: 4, force: true });
+      await h.read("sample.rs", { start: 1, end: 4, fresh: true });
+      return 3;
+    `);
+    assert.equal(res.ok, true);
+    assert.equal(seen.length, 3);
+    assert.equal(seen[0].args.force, undefined);
+    assert.equal(seen[0].args.fresh, undefined);
+    assert.equal(seen[1].args.force, true);
+    assert.equal(seen[2].args.fresh, true);
+  } finally {
+    await runner.close();
+  }
+});

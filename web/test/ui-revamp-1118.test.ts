@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
-import { contextRingInfo, eventsByTurn, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
+import { contextRingInfo, eventsByTurn, parseContextWindowInput, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
 import { zhOnly, zhReason } from "../src/prefs.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 import type { DurableEvent } from "../src/types.ts";
@@ -84,9 +84,53 @@ test("prefetch completion independently describes exact misses, ranked hits and 
 test("context ring never draws a fake percentage when the window is unknown", () => {
   assert.equal(contextRingInfo({ context_tokens: 52000, context_window: null, used_percent: null, source: "reported_canonical", provider_id: "p", model_id: "m", observed_at_ms: 1 })!.percent, null);
   const known = contextRingInfo({ context_tokens: 126000, context_window: 475000, used_percent: 26.5, source: "reported_canonical", provider_id: "p", model_id: "m", observed_at_ms: 1 })!;
-  assert.match(known.label, /已用 27%（剩余 73%），已用 126k 标记，共 475k/);
+  assert.match(known.label, /已用 27%（剩余 73%），已用 126k token，共 475k/);
   assert.equal(contextRingInfo(null), null);
 });
+
+test("context ring shows 暂无数据 before first request and only labels 本地估算 on fallback", () => {
+  const noData = contextRingInfo({ context_tokens: null, context_window: 256000, used_percent: null, source: "none", provider_id: "harness", model_id: "m", observed_at_ms: 0 })!;
+  assert.equal(noData.percent, null);
+  assert.equal(noData.tone, "unknown");
+  assert.equal(noData.label, "上下文窗口：暂无数据，共 256k");
+  assert(!noData.label.includes("本地估算"));
+  assert(!noData.label.includes("0%"));
+
+  const noDataNoWin = contextRingInfo({ context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: "p", model_id: "m", observed_at_ms: 0 })!;
+  assert.equal(noDataNoWin.label, "上下文窗口：暂无数据");
+
+  const agyReported = contextRingInfo({ context_tokens: 128000, context_window: 512000, used_percent: 25, source: "reported_canonical", provider_id: "agy", model_id: "gemini-4-hydrogen", observed_at_ms: 1 })!;
+  assert.equal(agyReported.label, "上下文窗口：已用 25%（剩余 75%），已用 128k token，共 512k");
+
+  const estimated = contextRingInfo({ context_tokens: 32000, context_window: 256000, used_percent: 12.5, source: "local_estimated", provider_id: "p", model_id: "m", observed_at_ms: 1 })!;
+  assert.equal(estimated.label, "上下文窗口：已用 13%（剩余 87%），已用 32k token，共 256k（本地估算）");
+
+  const withSrcModel = contextRingInfo({ context_tokens: 64000, context_window: 128000, context_window_source: "model", used_percent: 50, source: "reported_canonical", provider_id: "p", model_id: "m", observed_at_ms: 1 })!;
+  assert.equal(withSrcModel.label, "上下文窗口：已用 50%（剩余 50%），已用 64k token，共 128k（来自：模型设置）");
+
+  const withSrcProv = contextRingInfo({ context_tokens: null, context_window: 512000, context_window_source: "provider", used_percent: null, source: "none", provider_id: "agy", model_id: "gemini-4-hydrogen", observed_at_ms: 1 })!;
+  assert.equal(withSrcProv.label, "上下文窗口：暂无数据，共 512k（来自：供应商设置）");
+
+  const withSrcGlobal = contextRingInfo({ context_tokens: null, context_window: 256000, context_window_source: "global", used_percent: null, source: "none", provider_id: "p", model_id: "m", observed_at_ms: 1 })!;
+  assert.equal(withSrcGlobal.label, "上下文窗口：暂无数据，共 256k（来自：全局默认）");
+
+  const clampedClaude = contextRingInfo({ context_tokens: 100000, context_window: 200000, context_window_source: "global", physical_window: 200000, clamped: true, used_percent: 50, source: "reported_canonical", provider_id: "claude-bridge", model_id: "claude-sonnet-5-5", observed_at_ms: 1 })!;
+  assert.equal(clampedClaude.label, "上下文窗口：已用 50%（剩余 50%），已用 100k token，共 200k（来自：全局默认）（受模型上限 200k 限制）");
+});
+
+test("parseContextWindowInput supports k suffix, blank inheritance, and range validation", () => {
+  assert.deepEqual(parseContextWindowInput(""), { ok: true, value: null });
+  assert.deepEqual(parseContextWindowInput("  "), { ok: true, value: null });
+  assert.deepEqual(parseContextWindowInput("256k"), { ok: true, value: 256_000 });
+  assert.deepEqual(parseContextWindowInput("512K"), { ok: true, value: 512_000 });
+  assert.deepEqual(parseContextWindowInput("128.5k"), { ok: true, value: 128_500 });
+  assert.deepEqual(parseContextWindowInput("300000"), { ok: true, value: 300_000 });
+  assert.equal(parseContextWindowInput("999").ok, false);
+  assert.equal(parseContextWindowInput("10000001").ok, false);
+  assert.equal(parseContextWindowInput("abc").ok, false);
+});
+
+
 
 test("top bar follows the current provider: Claude bucket for Claude, cache only for custom API", () => {
   const buckets = {

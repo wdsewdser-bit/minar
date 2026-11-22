@@ -22,7 +22,7 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,rev:0,text:String::new(),reasoning:String::new()}));
-    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),run_id:"ui2-run".into()};
+    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into()};
     use futures_util::StreamExt;
     stream.next().await;stream.next().await;
     append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"tool","state":"running","name":"read"}),None,auth::now_ms());
@@ -38,10 +38,25 @@ async fn ui2_context_usage_event_and_query_reuse_canonical_input() {
  let observed=f.events(&sid,"context.usage");assert!(!observed.is_empty());assert_eq!(observed[0]["context_tokens"],350);assert_eq!(observed[0]["source"],"reported_canonical");
  let result=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(result["context_usage"]["context_tokens"],350);assert_eq!(result["context_usage"]["source"],"reported_canonical");
  let window=f.service.registry.model_window("claude-bridge","claude-haiku-5-5").unwrap();assert!(window>0);assert_eq!(f.service.registry.context_usage_value("claude-bridge","claude-haiku-5-5",window/2,"reported_canonical")["used_percent"],50.0);
+ assert_eq!(f.service.registry.model_window("agy","gemini-4-hydrogen"),Some(512_000));
+ assert_eq!(f.service.registry.model_window("openai","gpt-6.1-sol"),Some(256_000));
+}
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_turn() {
+ let f=Fixture::new();let sid=f.create();
+ let before=f.service.usage_get(json!({"session_id":sid})).unwrap();
+ assert_eq!(before["context_usage"]["source"],"none");
+ assert!(before["context_usage"]["context_tokens"].is_null());
+ f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::TextDelta{text:"done without usage".into()},ModelEvent::Finished{finish_reason:"stop".into(),native_finish_reason:None}]);
+ f.service.turn_send(&f.admin,ui2_command("ui2-no-usage",json!({"session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true}))).await.unwrap();
+ ui2_wait(&f,&sid).await;
+ let after=f.service.usage_get(json!({"session_id":sid})).unwrap();
+ assert_eq!(after["context_usage"]["source"],"local_estimated");
+ assert!(after["context_usage"]["context_tokens"].as_u64().unwrap_or(0)>0);
 }
 #[tokio::test]
 async fn ui2_context_and_provider_class_queries() {
- let f=Fixture::new();let sid=f.create();let value=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(value["current_provider"]["provider_class"],"custom_api");assert_eq!(value["current_provider"]["cache_only"],true);assert!(value["current_provider"]["quota_bucket_ids"].as_array().unwrap().is_empty());assert_eq!(value["context_usage"]["source"],"local_estimated");assert!(value["context_usage"]["context_window"].is_null());
+ let f=Fixture::new();let sid=f.create();let value=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(value["current_provider"]["provider_class"],"custom_api");assert_eq!(value["current_provider"]["cache_only"],true);assert!(value["current_provider"]["quota_bucket_ids"].as_array().unwrap().is_empty());assert_eq!(value["context_usage"]["source"],"none");assert!(value["context_usage"]["context_tokens"].is_null());assert!(value["context_usage"]["used_percent"].is_null());assert_eq!(value["context_usage"]["context_window"],256_000);assert_eq!(value["context_usage"]["context_window_source"],"global");assert!(value["context_usage"]["physical_window"].is_null());assert_eq!(value["context_usage"]["clamped"],false);
  assert_eq!(crate::usage::provider_class("claude-bridge"),"claude-bridge");assert_eq!(crate::usage::provider_class("chatgpt"),"gpt");assert_eq!(crate::usage::provider_class("agy"),"agy");
  let gpt=value["quota_buckets"].as_array().unwrap().iter().find(|b|b["provider_id"]=="chatgpt").unwrap();assert!(gpt["five_hour"]["used_percent"].is_null());assert_eq!(gpt["unavailable_reason"],"暂无数据");
  f.shutdown().await;
@@ -166,7 +181,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     });
     // 1. Builtin
     assert_eq!(
-        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        f.service.registry.capability_table().context_window_for("openai", "responses", "gpt-6.1-sol"),
         Some(256_000)
     );
     // 2. Dynamic beats Builtin
@@ -186,7 +201,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
         }),
     );
     assert_eq!(
-        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        f.service.registry.capability_table().context_window_for("openai", "responses", "gpt-6.1-sol"),
         Some(384_000)
     );
     // 3. Config override beats Dynamic
@@ -202,7 +217,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     cfg_ovr.insert("openai".to_owned(), inner);
     f.service.registry.set_config_model_overrides(cfg_ovr);
     assert_eq!(
-        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        f.service.registry.capability_table().context_window_for("openai", "responses", "gpt-6.1-sol"),
         Some(500_000)
     );
     // 4. Meta override via model.set_enabled beats Config + Dynamic + Builtin and persists
@@ -234,7 +249,9 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
     assert_eq!(updated["capability"]["display_name"], "GPT-6.1 Sol Custom");
     assert_eq!(updated["capability"]["source"], "override");
     let listed = f.service.model_list(json!({"provider_id": "openai"}));
-    assert_eq!(listed["items"][0]["context_window"], 900_000);
+    assert_eq!(listed["items"][0]["context_window"], 384_000);
+    assert_eq!(listed["items"][0]["physical_window"], 384_000);
+    assert_eq!(listed["items"][0]["clamped"], true);
     assert_eq!(listed["items"][0]["default_cache_ttl_secs"], 1800);
     assert_eq!(listed["items"][0]["prices"]["input"], 3.0);
     let decision = f.service.registry.decision.config();
@@ -265,7 +282,7 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
         1_024_000
     );
     assert_eq!(
-        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        f.service.registry.capability_table().context_window_for("openai", "responses", "gpt-6.1-sol"),
         Some(1_024_000)
     );
     // Clear meta override -> falls back to Config (500_000)
@@ -281,7 +298,97 @@ async fn unified_table_override_precedence_and_rpc_persistence() {
         .await
         .unwrap();
     assert_eq!(
-        f.service.registry.model_window("openai", "gpt-6.1-sol"),
+        f.service.registry.capability_table().context_window_for("openai", "responses", "gpt-6.1-sol"),
         Some(500_000)
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn three_tier_context_window_inheritance_validation_and_restart_persistence() {
+    let f = Fixture::new();
+    let sid = f.create();
+
+    // 1. 默认：全局 256k，AGY 512k，其他供应商/模型继承全局 256k（不互相影响）
+    let u0 = f.service.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u0["context_usage"]["context_window"], 256_000);
+    assert_eq!(u0["context_usage"]["context_window_source"], "global");
+    let r_agy = f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen");
+    assert_eq!(r_agy.tokens, 512_000);
+    assert_eq!(r_agy.source.as_str(), "provider");
+    // Claude 物理 200k：全局设 256k 时生效 200k 且 clamped = true
+    let r_claude = f.service.registry.resolve_context_window("claude-bridge", "claude-sonnet-5-5");
+    assert_eq!(r_claude.tokens, 200_000);
+    assert_eq!(r_claude.source.as_str(), "global");
+    assert_eq!(r_claude.physical_window, Some(200_000));
+    assert!(r_claude.clamped);
+    // Claude 模型单独设 150k 时生效 150k 且 clamped = false
+    f.service.registry.register(ProviderEntry {
+        id: "claude-bridge".into(),
+        kind: "claude-bridge".into(),
+        base_url: "".into(),
+        models: vec!["claude-sonnet-5-5".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+    f.service.model_set_enabled(&f.admin, json!({"provider_id": "claude-bridge", "model_id": "claude-sonnet-5-5", "override": {"context_window": 150_000}})).await.unwrap();
+    let r_claude_150 = f.service.registry.resolve_context_window("claude-bridge", "claude-sonnet-5-5");
+    assert_eq!(r_claude_150.tokens, 150_000);
+    assert_eq!(r_claude_150.source.as_str(), "model");
+    assert_eq!(r_claude_150.physical_window, Some(200_000));
+    assert!(!r_claude_150.clamped);
+    // AGY 物理 512k、供应商设 512k 时不截断
+    assert_eq!(r_agy.physical_window, Some(512_000));
+    assert!(!r_agy.clamped);
+
+    // 2. 范围校验：低于 1000 或高于 10_000_000 必须拒绝
+    assert!(f.service.features_set(&f.admin, ui2_command("gw-bad-low", json!({"scope": "machine", "global_context_window": 999}))).await.is_err());
+    assert!(f.service.features_set(&f.admin, ui2_command("gw-bad-high", json!({"scope": "machine", "global_context_window": 10_000_001}))).await.is_err());
+    assert!(f.service.provider_set_context_window(&f.admin, json!({"provider_id": "test", "context_window": 500})).await.is_err());
+    assert!(f.service.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"context_window": 10_000_001}})).await.is_err());
+
+    // 3. 全局改为 300k：未覆盖的 test/one 变为 300k (global)，AGY 仍保持 512k (provider)
+    f.service.features_set(&f.admin, ui2_command("gw-300k", json!({"scope": "machine", "global_context_window": 300_000}))).await.unwrap();
+    assert_eq!(f.service.features_get(json!({"scope": "machine"})).unwrap()["global_context_window"], 300_000);
+    let u1 = f.service.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u1["context_usage"]["context_window"], 300_000);
+    assert_eq!(u1["context_usage"]["context_window_source"], "global");
+    assert_eq!(f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen").tokens, 512_000);
+
+    // 4. 供应商通用设置覆盖全局：test 设为 400k -> test/one & test/two 均为 400k (provider)
+    f.service.provider_set_context_window(&f.admin, json!({"provider_id": "test", "context_window": 400_000})).await.unwrap();
+    let u2 = f.service.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u2["context_usage"]["context_window"], 400_000);
+    assert_eq!(u2["context_usage"]["context_window_source"], "provider");
+    assert_eq!(f.service.registry.resolve_context_window("test", "two").tokens, 400_000);
+
+    // 5. 模型单独设置覆盖供应商：test/one 设为 128k -> test/one=128k (model)，test/two 仍为 400k (provider)
+    f.service.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"context_window": 128_000}})).await.unwrap();
+    let u3 = f.service.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u3["context_usage"]["context_window"], 128_000);
+    assert_eq!(u3["context_usage"]["context_window_source"], "model");
+    assert_eq!(f.service.registry.resolve_context_window("test", "two").tokens, 400_000);
+
+    // 6. 重启后持久化仍然有效，且 model.list 返回三级结果
+    let restarted = f.restart();
+    let u4 = restarted.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u4["context_usage"]["context_window"], 128_000);
+    assert_eq!(u4["context_usage"]["context_window_source"], "model");
+    let ml = restarted.model_list(json!({"include_disabled": true}));
+    assert_eq!(ml["global_context_window"], 300_000);
+    assert_eq!(ml["provider_windows"]["test"]["effective_window"], 400_000);
+    let one_item = ml["items"].as_array().unwrap().iter().find(|i| i["provider_id"] == "test" && i["model_id"] == "one").unwrap();
+    assert_eq!(one_item["context_window"], 128_000);
+    assert_eq!(one_item["context_window_source"], "model");
+    assert_eq!(one_item["context_window_override"], 128_000);
+
+    // 7. 留空清除模型覆盖 -> 回落到供应商 400k；再留空清除供应商 -> 回落到全局 300k
+    restarted.model_set_enabled(&f.admin, json!({"provider_id": "test", "model_id": "one", "override": {"context_window": null}})).await.unwrap();
+    let u5 = restarted.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u5["context_usage"]["context_window"], 400_000);
+    assert_eq!(u5["context_usage"]["context_window_source"], "provider");
+
+    restarted.provider_set_context_window(&f.admin, json!({"provider_id": "test", "context_window": null})).await.unwrap();
+    let u6 = restarted.usage_get(json!({"session_id": sid})).unwrap();
+    assert_eq!(u6["context_usage"]["context_window"], 300_000);
+    assert_eq!(u6["context_usage"]["context_window_source"], "global");
 }

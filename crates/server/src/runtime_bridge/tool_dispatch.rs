@@ -35,6 +35,7 @@ impl SessionToolRunner {
             slump_context: Default::default(),
             observations: Default::default(),
             touched_files: Default::default(),
+            delta_read: Default::default(),
             #[cfg(test)]
             subagent_timeout_override_ms: Arc::new(Mutex::new(None)),
         }
@@ -236,6 +237,19 @@ impl ToolRunner for SessionToolRunner {
             .expect("rationale repairs")
             .clear();
         self.slump_context.lock().expect("slump context").consulted = false;
+        self.delta_read.lock().expect("delta_read").on_turn_start();
+    }
+    fn on_turn_session_state(&self, epoch_no: u64, model_id: &str) {
+        self.delta_read
+            .lock()
+            .expect("delta_read")
+            .sync_session_state(epoch_no, model_id);
+    }
+    fn on_context_invalidated(&self, reason: &str) {
+        self.delta_read
+            .lock()
+            .expect("delta_read")
+            .invalidate(reason);
     }
     fn on_turn_context(&self, user_input: String, tier: Tier) {
         let mut context = self.slump_context.lock().expect("slump context");
@@ -547,6 +561,7 @@ impl SessionToolRunner {
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
                         h_summary: Default::default(),
+                        delta_read: Arc::clone(&self_subagent.delta_read),
                     };
                     let exec_res = runner.exec(
                         &call_id_str,
@@ -1159,10 +1174,30 @@ impl SessionToolRunner {
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
-                    let output = match harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root)) {
-                        std::borrow::Cow::Borrowed(_) => out_str,
-                        std::borrow::Cow::Owned(projected) => {
-                            serde_json::to_string(&projected).unwrap_or(out_str)
+                    let projected_val = harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root));
+                    let output = if features.delta_read && matches!(name.as_str(), "read" | "h.read") {
+                        match self_subagent
+                            .delta_read
+                            .lock()
+                            .expect("delta_read")
+                            .project_read(&input, projected_val.as_ref())
+                        {
+                            std::borrow::Cow::Borrowed(_) => match projected_val {
+                                std::borrow::Cow::Borrowed(_) => out_str,
+                                std::borrow::Cow::Owned(projected) => {
+                                    serde_json::to_string(&projected).unwrap_or(out_str)
+                                }
+                            },
+                            std::borrow::Cow::Owned(delta_proj) => {
+                                serde_json::to_string(&delta_proj).unwrap_or(out_str)
+                            }
+                        }
+                    } else {
+                        match projected_val {
+                            std::borrow::Cow::Borrowed(_) => out_str,
+                            std::borrow::Cow::Owned(projected) => {
+                                serde_json::to_string(&projected).unwrap_or(out_str)
+                            }
                         }
                     };
                     ToolExecResult {

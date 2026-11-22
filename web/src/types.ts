@@ -25,7 +25,8 @@ export interface HarnessFeatures {
 export type SelectionStatus = "valid" | "provider_deleted";
 export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
-export interface ContextUsage {context_tokens:number;context_window:number|null;used_percent:number|null;source:"reported_canonical"|"local_estimated";provider_id:string;model_id:string;observed_at_ms:number}
+export type ContextWindowSource = "model" | "provider" | "global";
+export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number}
 export interface ToolResultDisplay {summary:string;body:string;kind:string}
 export interface TurnUsageSummary {input_tokens:number;uncached_input_tokens:number;output_tokens:number;cache_read_tokens:number;cache_write_tokens?:number|null;cache_hit_rate:number}
 export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
@@ -63,11 +64,17 @@ export interface ModelPoolItem {
   supported_thinking_levels?: ThinkingLevel[];
   supports_vision: boolean;
   context_window: number;
+  context_window_source?: ContextWindowSource;
+  physical_window?: number | null;
+  clamped?: boolean;
+  context_window_override?: number | null;
   max_output_tokens: number;
   default_cache_ttl_secs?: number;
   prices?: ModelPrices;
   source?: "builtin" | "dynamic" | "override";
 }
+export interface ProviderWindowInfo { context_window: number | null; effective_window: number; source: "provider" | "global"; }
+export interface ModelListResponse { items: ModelPoolItem[]; global_context_window?: number; provider_windows?: Record<string, ProviderWindowInfo>; }
 
 export interface Cursor {
   subscription_key: string;

@@ -1168,6 +1168,12 @@ impl ToolGateway {
                     end: Option<usize>,
                     #[serde(default)]
                     outline_only: bool,
+                    #[allow(dead_code)]
+                    #[serde(default, alias = "force_full")]
+                    force: bool,
+                    #[allow(dead_code)]
+                    #[serde(default)]
+                    fresh: bool,
                 }
                 let a: Args = serde_json::from_value(args)?;
                 let res = self.read_with_cancel(

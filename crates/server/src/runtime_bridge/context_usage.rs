@@ -1,19 +1,264 @@
 use super::*;
+
+pub(crate) const MIN_CONTEXT_WINDOW_TOKENS: u64 = 1_000;
+pub(crate) const MAX_CONTEXT_WINDOW_TOKENS: u64 = 10_000_000;
+pub(crate) const AGY_DEFAULT_CONTEXT_WINDOW_TOKENS: u64 = 512_000;
+
+pub(crate) fn validate_context_window(tokens: u64) -> Result<u64> {
+    if (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(&tokens) {
+        Ok(tokens)
+    } else {
+        Err(Error::invalid())
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ContextWindowSource {
+    Model,
+    Provider,
+    Global,
+}
+
+impl ContextWindowSource {
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Model => "model",
+            Self::Provider => "provider",
+            Self::Global => "global",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ResolvedContextWindow {
+    pub(crate) tokens: u64,
+    pub(crate) source: ContextWindowSource,
+    pub(crate) physical_window: Option<u64>,
+    pub(crate) clamped: bool,
+}
+
 impl ProviderRegistry {
-    pub(crate) fn model_window(&self, provider: &str, model: &str) -> Option<u64> {
-        let entry = self.list_entries().into_iter().find(|p| p.id == provider);
-        let kind = entry.as_ref().map(|p| p.kind.as_str()).unwrap_or("");
+    pub(crate) fn global_context_window(&self) -> u64 {
+        let configured = self
+            .store()
+            .and_then(|s| {
+                s.read_with(|c| {
+                    Ok(c.query_row(
+                        "SELECT value_json FROM meta WHERE key='global_context_window'",
+                        [],
+                        |r| r.get::<_, String>(0),
+                    )
+                    .ok())
+                })
+                .ok()
+                .flatten()
+            })
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok())
+            .and_then(|v| v.as_u64())
+            .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n));
+        configured.unwrap_or_else(|| harness_types::features::ContextLimits::default().limit_tokens)
+    }
+
+    pub(crate) fn set_global_context_window(&self, window: Option<u64>) -> Result<u64> {
+        let store = self.store().ok_or_else(Error::internal)?;
+        match window {
+            Some(tokens) => {
+                let valid = validate_context_window(tokens)?;
+                store.write_with(move |tx, _| {
+                    tx.execute(
+                        "INSERT INTO meta(key,value_json) VALUES('global_context_window',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+                        [valid.to_string()],
+                    )?;
+                    Ok(())
+                })?;
+                Ok(valid)
+            }
+            None => {
+                store.write_with(|tx, _| {
+                    tx.execute("DELETE FROM meta WHERE key='global_context_window'", [])?;
+                    Ok(())
+                })?;
+                Ok(harness_types::features::ContextLimits::default().limit_tokens)
+            }
+        }
+    }
+
+    pub(crate) fn provider_context_window_override(&self, provider: &str) -> Option<u64> {
+        if provider.is_empty() {
+            return None;
+        }
+        let stored = self.store().and_then(|s| {
+            s.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT value_json FROM meta WHERE key=?1",
+                    [format!("provider_context_window:{provider}")],
+                    |r| r.get::<_, String>(0),
+                )
+                .ok())
+            })
+            .ok()
+            .flatten()
+        });
+        if let Some(raw) = stored {
+            if let Ok(val) = serde_json::from_str::<Value>(&raw) {
+                if val.is_null() {
+                    return None;
+                }
+                if let Some(n) = val
+                    .as_u64()
+                    .filter(|n| (MIN_CONTEXT_WINDOW_TOKENS..=MAX_CONTEXT_WINDOW_TOKENS).contains(n))
+                {
+                    return Some(n);
+                }
+            }
+        }
+        let is_agy = provider == "agy"
+            || self
+                .list_entries()
+                .into_iter()
+                .find(|p| p.id == provider)
+                .is_some_and(|p| p.kind == "agy");
+        if is_agy {
+            Some(AGY_DEFAULT_CONTEXT_WINDOW_TOKENS)
+        } else {
+            None
+        }
+    }
+
+    pub(crate) fn model_context_window_override(&self, provider: &str, model: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
         let table = self.capability_table();
-        if let Some(w) = table.context_window_for(provider, kind, model) {
-            return Some(w);
+        let kind = self
+            .list_entries()
+            .into_iter()
+            .find(|p| p.id == provider)
+            .map(|p| p.kind)
+            .unwrap_or_default();
+        let canonical = table
+            .resolve(provider, &kind, model)
+            .map(|e| e.model_id.as_str())
+            .unwrap_or(model);
+        let meta = self.meta_model_overrides();
+        if let Some(map) = meta.get(provider) {
+            if let Some(w) = map
+                .get(model)
+                .and_then(|o| o.context_window)
+                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
+                .filter(|n| *n > 0)
+            {
+                return Some(w);
+            }
+        }
+        let cfg = self
+            .config_model_overrides
+            .lock()
+            .expect("config_model_overrides")
+            .clone();
+        if let Some(map) = cfg.get(provider) {
+            if let Some(w) = map
+                .get(model)
+                .and_then(|o| o.context_window)
+                .or_else(|| map.get(canonical).and_then(|o| o.context_window))
+                .filter(|n| *n > 0)
+            {
+                return Some(w);
+            }
         }
         if kind == "agy" {
-            return self.agy_bridge().map(|b| b.context_window(model));
+            if let Some(agy) = self.agy_bridge() {
+                if let Some(w) = agy
+                    .config()
+                    .context_windows
+                    .get(model)
+                    .or_else(|| agy.config().context_windows.get(canonical))
+                    .copied()
+                    .filter(|n| *n > 0)
+                {
+                    return Some(w);
+                }
+            }
+        }
+        if let Some(cap) = table.resolve(provider, &kind, model) {
+            if cap.source == harness_providers::capabilities::ModelCapabilitySource::Dynamic && cap.context_window > 0 {
+                return Some(cap.context_window);
+            }
         }
         None
     }
+
+    pub(crate) fn physical_context_window(&self, provider: &str, model: &str) -> Option<u64> {
+        if provider.is_empty() || model.is_empty() {
+            return None;
+        }
+        let kind = self
+            .list_entries()
+            .into_iter()
+            .find(|p| p.id == provider)
+            .map(|p| p.kind)
+            .unwrap_or_default();
+        self.physical_capability_table()
+            .context_window_for(provider, &kind, model)
+            .filter(|&w| w > 0)
+    }
+
+    /// 唯一的三级上下文窗口解析函数：先按 模型 > 供应商 > 全局 解析设置值，再与已知物理上限取较小值。
+    pub(crate) fn resolve_context_window(&self, provider: &str, model: &str) -> ResolvedContextWindow {
+        let (configured, source) = if let Some(tokens) = self.model_context_window_override(provider, model) {
+            (tokens, ContextWindowSource::Model)
+        } else if let Some(tokens) = self.provider_context_window_override(provider) {
+            (tokens, ContextWindowSource::Provider)
+        } else {
+            (self.global_context_window(), ContextWindowSource::Global)
+        };
+        let physical_window = self.physical_context_window(provider, model);
+        let (tokens, clamped) = match physical_window {
+            Some(phys) if configured > phys => (phys, true),
+            _ => (configured, false),
+        };
+        ResolvedContextWindow {
+            tokens,
+            source,
+            physical_window,
+            clamped,
+        }
+    }
+
+    pub(crate) fn model_window(&self, provider: &str, model: &str) -> Option<u64> {
+        Some(self.resolve_context_window(provider, model).tokens)
+    }
+
     pub(crate) fn context_usage_value(&self, provider: &str, model: &str, tokens: u64, source: &str) -> Value {
-        let window = self.model_window(provider, model);
-        json!({"context_tokens":tokens,"context_window":window,"used_percent":window.filter(|w|*w>0).map(|w|tokens as f64/w as f64*100.0),"source":source,"provider_id":provider,"model_id":model,"observed_at_ms":auth::now_ms()})
+        let resolved = self.resolve_context_window(provider, model);
+        let window = resolved.tokens;
+        json!({
+            "context_tokens": tokens,
+            "context_window": window,
+            "context_window_source": resolved.source.as_str(),
+            "physical_window": resolved.physical_window,
+            "clamped": resolved.clamped,
+            "used_percent": if window > 0 { Some(tokens as f64 / window as f64 * 100.0) } else { None },
+            "source": source,
+            "provider_id": provider,
+            "model_id": model,
+            "observed_at_ms": auth::now_ms()
+        })
+    }
+
+    pub(crate) fn empty_context_usage_value(&self, provider: &str, model: &str) -> Value {
+        let resolved = self.resolve_context_window(provider, model);
+        json!({
+            "context_tokens": Value::Null,
+            "context_window": resolved.tokens,
+            "context_window_source": resolved.source.as_str(),
+            "physical_window": resolved.physical_window,
+            "clamped": resolved.clamped,
+            "used_percent": Value::Null,
+            "source": "none",
+            "provider_id": provider,
+            "model_id": model,
+            "observed_at_ms": auth::now_ms()
+        })
     }
 }

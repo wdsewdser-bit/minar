@@ -1,6 +1,7 @@
 import { For, Show, createMemo, createSignal } from "solid-js";
-import type { ModelPoolItem } from "./types.ts";
+import type { ModelListResponse, ModelPoolItem, ProviderWindowInfo } from "./types.ts";
 import { modelLabel } from "./providerCore.ts";
+import { fmtTokens, parseContextWindowInput } from "./turnCore.ts";
 import { Icon, Popover, Toggle } from "./ui.tsx";
 
 /** 启用开关的错误码转成可操作的中文 / Actionable Chinese text for model.set_enabled errors. */
@@ -17,19 +18,40 @@ export function modelToggleError(err: unknown): string {
  * 状态存服务端（CLI 与网页共用），改完重读 model.list / tier.list /
  * One dropdown listing every model with a switch; disabled models are hidden from chat and tier pickers.
  */
+function formatWindowValue(n: number | null | undefined): string {
+  if (n == null) return "";
+  return n >= 1000 && n % 1000 === 0 ? `${n / 1000}k` : String(n);
+}
+
 export function ModelPoolDropdown(props: {
-  load: () => Promise<ModelPoolItem[]>;
+  load: () => Promise<ModelPoolItem[] | ModelListResponse>;
   setEnabled: (providerId: string, modelId: string, enabled: boolean) => Promise<void>;
+  setProviderContextWindow?: (providerId: string, contextWindow: number | null) => Promise<void>;
+  setModelContextWindow?: (providerId: string, modelId: string, contextWindow: number | null) => Promise<void>;
   /** 被档位绑定的模型 provider/model 集合，开关旁标“档位使用中” / Models referenced by tier bindings. */
   bound: Set<string>;
 }) {
   const [items, setItems] = createSignal<ModelPoolItem[] | null>(null);
+  const [globalWindow, setGlobalWindow] = createSignal<number>(256_000);
+  const [providerWindows, setProviderWindows] = createSignal<Record<string, ProviderWindowInfo>>({});
   const [query, setQuery] = createSignal("");
   const [busy, setBusy] = createSignal("");
   const [error, setError] = createSignal("");
   const [loadError, setLoadError] = createSignal("");
   const reload = async () => {
-    try { setItems(await props.load()); setLoadError(""); } catch (e) { setLoadError(e instanceof Error ? e.message : String(e)); }
+    try {
+      const res = await props.load();
+      if (Array.isArray(res)) {
+        setItems(res);
+      } else {
+        setItems(res.items ?? []);
+        if (typeof res.global_context_window === "number") setGlobalWindow(res.global_context_window);
+        if (res.provider_windows) setProviderWindows(res.provider_windows);
+      }
+      setLoadError("");
+    } catch (e) {
+      setLoadError(e instanceof Error ? e.message : String(e));
+    }
   };
   void reload();
   const enabledCount = () => (items() ?? []).filter((m) => m.enabled !== false).length;
@@ -56,6 +78,35 @@ export function ModelPoolDropdown(props: {
   };
   const setGroup = async (provider: string, enabled: boolean) => {
     for (const m of (items() ?? []).filter((x) => x.provider_id === provider && (x.enabled !== false) !== enabled && !(enabled === false && props.bound.has(`${x.provider_id}/${x.model_id}`)))) await toggle(m, enabled);
+  };
+  const saveProviderWindow = async (provider: string, raw: string) => {
+    if (!props.setProviderContextWindow) return;
+    const parsed = parseContextWindowInput(raw);
+    if (!parsed.ok) { setError(`${provider}：${parsed.error}`); return; }
+    const cur = providerWindows()[provider]?.context_window ?? null;
+    if (parsed.value === cur) { setError(""); return; }
+    setBusy(`provider:${provider}`); setError("");
+    try {
+      await props.setProviderContextWindow(provider, parsed.value);
+      await reload();
+    } catch (e) {
+      setError(`${provider}：${modelToggleError(e)}`);
+    } finally { setBusy(""); }
+  };
+  const saveModelWindow = async (m: ModelPoolItem, raw: string) => {
+    if (!props.setModelContextWindow) return;
+    const parsed = parseContextWindowInput(raw);
+    if (!parsed.ok) { setError(`${m.model_id}：${parsed.error}`); return; }
+    const cur = m.context_window_override ?? null;
+    if (parsed.value === cur) { setError(""); return; }
+    const key = `${m.provider_id}/${m.model_id}`;
+    setBusy(key); setError("");
+    try {
+      await props.setModelContextWindow(m.provider_id, m.model_id, parsed.value);
+      await reload();
+    } catch (e) {
+      setError(`${m.model_id}：${modelToggleError(e)}`);
+    } finally { setBusy(""); }
   };
   return (
     <div class="pool-row">
@@ -85,18 +136,45 @@ export function ModelPoolDropdown(props: {
                       <span>{provider}</span>
                       <span class="muted">{list.filter((m) => m.enabled !== false).length}/{list.length}</span>
                       <span class="spacer" />
+                      <Show when={props.setProviderContextWindow}>
+                        <input
+                          class="ctx-win-input"
+                          type="text"
+                          aria-label={`${provider} 通用上下文上限`}
+                          title="供应商通用上下文上限（支持 k 后缀，留空继承全局）"
+                          placeholder={`继承 ${fmtTokens(globalWindow())}`}
+                          value={formatWindowValue(providerWindows()[provider]?.context_window)}
+                          disabled={busy() === `provider:${provider}`}
+                          onBlur={(e) => void saveProviderWindow(provider, e.currentTarget.value)}
+                          onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveProviderWindow(provider, e.currentTarget.value); } }}
+                        />
+                      </Show>
                       <button type="button" class="btn-link" onClick={() => void setGroup(provider, true)}>全开</button>
                       <button type="button" class="btn-link" onClick={() => void setGroup(provider, false)}>全关</button>
                     </div>
                     <For each={list}>
                       {(m) => {
                         const key = `${m.provider_id}/${m.model_id}`;
+                        const pEff = providerWindows()[provider]?.effective_window ?? globalWindow();
                         return (
                           <div class={`pool-item${m.enabled === false ? " off" : ""}`}>
                             <span class="pool-name"><span class="truncate">{m.display_name || modelLabel(m.model_id)}</span>
                               <Show when={props.bound.has(key)}><span class="tag">档位使用中</span></Show>
                               <Show when={m.supports_vision}><span class="tag">图片</span></Show>
                             </span>
+                            <Show when={props.setModelContextWindow}>
+                              <input
+                                class="ctx-win-input"
+                                type="text"
+                                aria-label={`${m.model_id} 上下文上限`}
+                                title="模型单独上下文上限（支持 k 后缀，留空继承供应商/全局）"
+                                placeholder={`继承 ${fmtTokens(pEff)}`}
+                                value={formatWindowValue(m.context_window_override)}
+                                disabled={busy() === key}
+                                onBlur={(e) => void saveModelWindow(m, e.currentTarget.value)}
+                                onKeyDown={(e) => { if (e.key === "Enter") { e.preventDefault(); void saveModelWindow(m, e.currentTarget.value); } }}
+                              />
+                            </Show>
                             <Toggle label={`启用 ${m.model_id}`} checked={m.enabled !== false} disabled={busy() === key || (m.enabled !== false && props.bound.has(key))} onChange={(v) => void toggle(m, v)} />
                           </div>
                         );

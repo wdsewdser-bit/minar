@@ -243,11 +243,9 @@ impl ProviderRegistry {
         out
     }
 
-    /// 统一能力表快照（优先级：Meta Override > Config Override > Dynamic > Builtin）。
-    /// Build unified capability table snapshot combining Builtin + Dynamic + Local Overrides.
-    pub fn capability_table(&self) -> CapabilityTable {
+    /// 物理能力表快照（仅 Builtin + Dynamic，不含用户覆盖）。
+    pub fn physical_capability_table(&self) -> CapabilityTable {
         let mut table = CapabilityTable::default();
-        let builtin_prices = table.default_prices();
         let entries = self.list_entries();
         let keepalive_providers = self
             .cache_keepalive
@@ -291,6 +289,16 @@ impl ProviderRegistry {
                 ttl_override,
             );
         }
+
+        table
+    }
+
+    /// 统一能力表快照（优先级：Meta Override > Config Override > Dynamic > Builtin）。
+    /// Build unified capability table snapshot combining Builtin + Dynamic + Local Overrides.
+    pub fn capability_table(&self) -> CapabilityTable {
+        let mut table = self.physical_capability_table();
+        let builtin_prices = table.default_prices();
+        let entries = self.list_entries();
 
         // Legacy decision prices are user settings too. Ignore generated builtin
         // values so that they don't mask newer dynamic metadata.
@@ -407,6 +415,18 @@ impl ProviderRegistry {
             if let Some(prices) = &cap.prices {
                 v["prices"] = json!(prices);
             }
+        }
+        let resolved = self.resolve_context_window(item.provider_id.as_str(), &item.model_id);
+        v["context_window"] = json!(resolved.tokens);
+        v["context_window_source"] = json!(resolved.source.as_str());
+        if let Some(pw) = resolved.physical_window {
+            v["physical_window"] = json!(pw);
+        }
+        if resolved.clamped {
+            v["clamped"] = json!(true);
+        }
+        if let Some(ovr) = self.model_context_window_override(item.provider_id.as_str(), &item.model_id) {
+            v["context_window_override"] = json!(ovr);
         }
         v
     }
@@ -559,10 +579,35 @@ impl RuntimeService {
                 v
             })
             .collect();
+        let global_window = self.registry.global_context_window();
+        let mut provider_windows = serde_json::Map::new();
+        for entry in self.registry.list_entries() {
+            if self.registry.provider_deleted(&entry.id) {
+                continue;
+            }
+            if filter_provider.is_some_and(|p| p != entry.id) {
+                continue;
+            }
+            let p_override = self.registry.provider_context_window_override(&entry.id);
+            let (effective, source) = match p_override {
+                Some(w) => (w, "provider"),
+                None => (global_window, "global"),
+            };
+            provider_windows.insert(
+                entry.id,
+                json!({
+                    "context_window": p_override,
+                    "effective_window": effective,
+                    "source": source,
+                }),
+            );
+        }
         json!({
             "items": items,
             "source": "config",
             "stale": false,
+            "global_context_window": global_window,
+            "provider_windows": provider_windows,
         })
     }
 }

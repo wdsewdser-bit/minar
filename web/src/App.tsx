@@ -68,6 +68,7 @@ export function App() {
   /** usage.get 返回的当前供应商归属与上下文用量 / Current-provider attribution and context usage from usage.get. */
   const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
   const [usageContext,setUsageContext]=createSignal<ContextUsage|null>(null);
+  const [globalContextWindow,setGlobalContextWindow]=createSignal<number>(256_000);
   const applyUsage=(res:Partial<UsageResult>&{cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus})=>{setCacheKeepalive(res.cache_keepalive??null);setCurrentProvider(res.current_provider??null);setUsageContext(res.context_usage??null);};
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
@@ -323,7 +324,11 @@ export function App() {
         const featRes = await client.call<{
           features: HarnessFeatures;
           active_preset?: FeaturePreset;
+          global_context_window?: number;
         }>("features.get", { scope: "machine" });
+        if (typeof featRes?.global_context_window === "number") {
+          setGlobalContextWindow(featRes.global_context_window);
+        }
         if (featRes?.features) {
           dispatch({
             type: "features.updated",
@@ -1192,8 +1197,12 @@ export function App() {
                 saveMcp={async (config) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.set", { config })}
                 reconnectMcp={async (server) => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.reconnect", server ? { server } : {})}
                 pool={state().availableModels}
-                listModels={async () => (await client.listModels(undefined, true)).items}
+                listModels={async () => await client.listModels(undefined, true)}
                 setModelEnabled={async (providerId, modelId, enabled) => { await client.setModelEnabled(providerId, modelId, enabled); await refreshProviders(); }}
+                setProviderContextWindow={async (providerId, cw) => { await client.setProviderContextWindow(providerId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
+                setModelContextWindow={async (providerId, modelId, cw) => { await client.setModelContextWindow(providerId, modelId, cw); await refreshProviders(); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
+                globalContextWindow={globalContextWindow()}
+                onSaveGlobalContextWindow={async (tokens) => { await client.mutate("features.set", { scope: "machine", global_context_window: tokens }); setGlobalContextWindow(tokens ?? 256_000); const sid = state().activeSessionId; if (sid) { const u = await client.usage(sid); applyUsage(u); } }}
                 deleteProvider={async (providerId, force) => { const r = await client.deleteProvider(providerId, force); if (r.deleted) await refreshProviders(); return r; }}
                 deleteDecisionKey={async (keyId) => { const s = await client.deleteDecisionKey(keyId) as DecisionSettings; setAutoConfig(s); return s; }}
                 loadDecision={async () => { const s = await client.call<DecisionSettings>("decision.get", {}); setAutoConfig(s); return s; }}
@@ -1268,7 +1277,7 @@ export function App() {
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
                     left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
-                    right={<><Show when={activeSession()}><ModelThinkingPill {...pillProps()} /></Show><ContextRing usage={contextUsage()} /></>}
+                    right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /><ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} /></Show>}
                   />
                   <div class="composer-status" role="status">{statusLine()}</div>
                 </div>

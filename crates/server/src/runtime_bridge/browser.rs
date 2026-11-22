@@ -298,6 +298,7 @@ mod tests {
             slump_outcomes: vec![],
             observations: Default::default(),
             h_summary: Default::default(),
+            delta_read: runner.delta_read.clone(),
         };
         let gateway_guard = runner.gateway.lock().unwrap();
         let task = tokio::task::spawn_blocking(move || {

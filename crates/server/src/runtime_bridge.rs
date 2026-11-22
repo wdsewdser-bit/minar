@@ -162,6 +162,9 @@ struct LiveBridgeStream {
     provider_id: String,
     model_id: String,
     context_window: Option<u64>,
+    context_window_source: Option<String>,
+    physical_window: Option<u64>,
+    clamped: bool,
     run_id: String,
 }
 
@@ -326,6 +329,7 @@ pub struct SessionToolRunner {
     observations: crate::prefetch_outcome::TurnObservations,
     /// 本会话读写过的文件相对路径列表（去重保序），供预取递归候选收集使用。
     touched_files: Arc<Mutex<Vec<String>>>,
+    delta_read: Arc<Mutex<harness_tools::DeltaReadLedger>>,
     #[cfg(test)]
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }
@@ -346,6 +350,7 @@ struct SessionRunCodeHost {
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
     observations: crate::prefetch_outcome::TurnObservations,
     pub(super) h_summary: run_code_host::HSummaryTracker,
+    delta_read: Arc<Mutex<harness_tools::DeltaReadLedger>>,
 }
 
 struct RpcCancelHookGuard {

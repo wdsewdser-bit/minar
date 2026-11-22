@@ -370,9 +370,13 @@ impl RuntimeBackend for ProviderRegistry {
                         .is_some_and(|level| level != ThinkingLevel::Off)
                 }, |capability| capability["supports_effort"] == true)
         });
-        let context_window = provider.as_ref().and_then(|entry| {
-            cap_table.context_window_for(&entry.id, &entry.kind, &expanded_model)
-        });
+        let resolved_window = provider
+            .as_ref()
+            .map(|entry| self.resolve_context_window(&entry.id, &request.model_id));
+        let context_window = resolved_window.map(|r| r.tokens);
+        let context_window_source = resolved_window.map(|r| r.source.as_str().to_owned());
+        let physical_window = resolved_window.and_then(|r| r.physical_window);
+        let clamped = resolved_window.is_some_and(|r| r.clamped);
 
         Box::pin(async move {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
@@ -388,7 +392,7 @@ impl RuntimeBackend for ProviderRegistry {
             }
             agy_mcp.set_image_delivery(request.session_id.as_str(), resume_store.clone(), vision);
             let cache_ttl_secs = keeper_policy.ttl_secs;
-            let cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window,"thinking":request.thinking});
+            let cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking});
 
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
@@ -697,6 +701,9 @@ impl RuntimeBackend for ProviderRegistry {
                     provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
                     model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
                     context_window: cache_identity["context_window"].as_u64(),
+                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
+                    physical_window: cache_identity["physical_window"].as_u64(),
+                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
@@ -839,6 +846,9 @@ impl RuntimeBackend for ProviderRegistry {
                     provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
                     model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
                     context_window: cache_identity["context_window"].as_u64(),
+                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
+                    physical_window: cache_identity["physical_window"].as_u64(),
+                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
@@ -906,6 +916,9 @@ impl RuntimeBackend for ProviderRegistry {
                 provider_id: cache_identity["provider_id"].as_str().unwrap_or("").into(),
                 model_id: cache_identity["model_id"].as_str().unwrap_or("").into(),
                 context_window: cache_identity["context_window"].as_u64(),
+                    context_window_source: cache_identity["context_window_source"].as_str().map(str::to_owned),
+                    physical_window: cache_identity["physical_window"].as_u64(),
+                    clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                 run_id: run_id_ev.clone(),
             });
             Ok(with_request_backend(wrapped, cache_identity))
