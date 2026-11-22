@@ -56,10 +56,11 @@ pub fn project_tool_result_with_context<'a>(
         return Cow::Borrowed(raw_value);
     }
     let base = project_tool_result(tool_name, raw_value);
+    let after_hint = strip_unreachable_evidence_hint(tool_name, features, base);
     let after_fold = if features.failed_bash_fold {
-        fold_failed_bash_streams(tool_name, raw_value, base)
+        fold_failed_bash_streams(tool_name, raw_value, after_hint)
     } else {
-        base
+        after_hint
     };
     let after_summary = if features.pytest_summary {
         project_bash_output_summary(tool_name, raw_value, after_fold)
@@ -75,6 +76,32 @@ pub fn project_tool_result_with_context<'a>(
         return after_bundle;
     }
     project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+}
+
+fn strip_unreachable_evidence_hint<'a>(
+    tool_name: &str,
+    features: &HarnessFeatures,
+    current: Cow<'a, Value>,
+) -> Cow<'a, Value> {
+    if tool_name != "bash" {
+        return current;
+    }
+    let evidence_slice_reachable = features.failed_bash_fold
+        || features.tool_surface_mode != harness_types::ToolSurfaceMode::ClassicTools;
+    if evidence_slice_reachable {
+        return current;
+    }
+    let Some(obj) = current.as_object() else {
+        return current;
+    };
+    if !obj.contains_key("evidence_hint") {
+        return current;
+    }
+    let mut owned = current.into_owned();
+    if let Some(m) = owned.as_object_mut() {
+        m.remove("evidence_hint");
+    }
+    Cow::Owned(owned)
 }
 
 fn fold_failed_bash_streams<'a>(

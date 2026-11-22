@@ -2745,7 +2745,27 @@ process.exit(1);
     assert!(val_off.get("stderr").is_some());
     let handle = val_off["evidence_handle"].as_str().unwrap().to_owned();
     assert!(handle.starts_with("evh_"));
-    assert!(val_off["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
+    assert!(
+        val_off.get("evidence_hint").is_none(),
+        "classic mode with failed_bash_fold=false must not emit unreachable evidence_hint"
+    );
+
+    // In PTC (run_code), h.evidence_slice is always reachable even when failed_bash_fold=false
+    let ptc_fail_off = runner
+        .execute(
+            CallId::new("p1a-ptc-fail-off"),
+            "run_code".into(),
+            json!({
+                "code": r#"return await h.bash("node fail_big.js");"#,
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ptc_fail_off.is_error, "ptc_fail_off failed: {}", ptc_fail_off.output);
+    let ptc_fail_val: Value = serde_json::from_str(&ptc_fail_off.output).unwrap();
+    assert!(ptc_fail_val["value"]["evidence_handle"].as_str().unwrap().starts_with("evh_"));
+    assert!(ptc_fail_val["value"]["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
 
     // Enable failed_bash_fold = true: stdout/stderr folded, evidence_handle + evidence_hint still present
     feat.lock().unwrap().failed_bash_fold = true;
