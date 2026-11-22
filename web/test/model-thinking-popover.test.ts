@@ -1,6 +1,7 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { popoverInteractions } from "../src/uiCore.ts";
+import { readFileSync } from "node:fs";
+import { listHighlight, popoverInteractions } from "../src/uiCore.ts";
 
 function setup(explicitDismissal: boolean) {
   const trigger = new EventTarget(), panel = new EventTarget(), other = new EventTarget();
@@ -52,4 +53,54 @@ test("shared popovers still dismiss on viewport changes unless opted in", () => 
   p.actions.viewport(p.other);
   assert.equal(p.open(), false);
   assert.equal(p.moves(), 0);
+});
+
+test("model list highlight follows mouse, stays consistent with arrow keys, and clears or falls back on leave", () => {
+  const keys = ["anthropic\u0001haiku-5.5", "anthropic\u0001sonnet-4", "openai\u0001gpt-5"];
+  const h = listHighlight();
+
+  // 打开弹窗时不预设常驻高亮项
+  assert.equal(h.active(keys), null);
+
+  // 悬停高亮跟随鼠标
+  h.hover(keys[1]);
+  assert.equal(h.active(keys), keys[1]);
+  h.hover(keys[2]);
+  assert.equal(h.active(keys), keys[2]);
+
+  // 鼠标移出列表且之前未用键盘时，不显示高亮
+  h.leave();
+  assert.equal(h.active(keys), null);
+
+  // 键盘上下键从当前活动项继续移动，最后一次操作为准
+  h.hover(keys[1]);
+  assert.equal(h.active(keys), keys[1]);
+  assert.equal(h.move(keys, 1), keys[2]);
+  assert.equal(h.active(keys), keys[2]);
+
+  // 鼠标再次移入另一项，覆盖键盘高亮
+  h.hover(keys[0]);
+  assert.equal(h.active(keys), keys[0]);
+
+  // 鼠标移出列表后回到最近的键盘活动项
+  h.leave();
+  assert.equal(h.active(keys), keys[2]);
+
+  // 向上键正常回绕；搜索过滤掉当前活动项时不返回无效 key
+  assert.equal(h.move(keys, -1), keys[1]);
+  assert.equal(h.active([keys[0], keys[2]]), null);
+});
+
+test("selected model option uses check/color without permanent background and wires hover/keyboard handlers", () => {
+  const css = readFileSync(new URL("../src/styles.css", import.meta.url), "utf8");
+  assert.equal(/\.menu-item\.on\s*\{[^}]*background:/m.test(css), false);
+  assert.match(css, /\.select-option\.on\s*\{[^}]*color:\s*var\(--ac-text\)/);
+  assert.match(css, /\.mt-models\s+\.select-option\.active:not\(:disabled\)\s*\{[^}]*background:/);
+
+  const mc = readFileSync(new URL("../src/ModelChoice.tsx", import.meta.url), "utf8");
+  assert.match(mc, /listHighlight\(\)/);
+  assert.match(mc, /onMouseEnter=/);
+  assert.match(mc, /onMouseLeave=/);
+  assert.match(mc, /ArrowDown/);
+  assert.match(mc, /ArrowUp/);
 });

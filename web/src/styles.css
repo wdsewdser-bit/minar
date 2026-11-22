@@ -747,7 +747,14 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .select-panel, .mt-popover, .pool-popover { padding: 4px; }
 .select-group { display: flex; align-items: center; gap: 6px; padding: 8px 8px 4px; font-size: var(--fs-xs); color: var(--mute); position: sticky; top: -4px; background: var(--raised); z-index: 1; }
 .select-option { min-height: 32px; }
-.select-option.on { color: var(--text); }
+.select-option.on { color: var(--ac-text); }
+.popover .menu-item:hover:not(:disabled),
+.popover .menu-item:focus-visible,
+.popover .menu-item.active:not(:disabled),
+.pool-item:hover { background: color-mix(in srgb, var(--text) 8%, transparent); outline: none; }
+.mt-models .select-option:hover:not(:disabled),
+.mt-models .select-option:focus-visible { background: transparent; }
+.mt-models .select-option.active:not(:disabled) { background: color-mix(in srgb, var(--text) 8%, transparent); outline: none; }
 .select-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .select-check { color: var(--ac-text); }
 .menu-item .menu-hint { white-space: nowrap; }
@@ -788,7 +795,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .perm-text { display: flex; flex-direction: column; gap: 2px; flex: 1; }
 .perm-text small { color: var(--mute); font-size: var(--fs-xs); }
 .perm-item.danger b { color: var(--danger); }
-.menu-item.on { background: color-mix(in srgb, var(--text) 5%, transparent); }
+.perm-item.on { background: color-mix(in srgb, var(--text) 5%, transparent); }
 
 /* 运行中排队 / 插话 */
 .segmented.mini { padding: 2px; }

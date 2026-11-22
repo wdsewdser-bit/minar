@@ -2,6 +2,7 @@ import { For, Show, createSignal } from "solid-js";
 import type { ModelPoolItem, ThinkingLevel, TierBindingInfo, TierBindingTarget } from "./types.ts";
 import { autoThinkingReason, displayTarget, modelChoices, modelLabel, modelOptionLabel, normalizeTarget, thinkingChoices, type ProviderStatus } from "./providerCore.ts";
 import { Icon, Popover, Select, type SelectOption } from "./ui.tsx";
+import { listHighlight } from "./uiCore.ts";
 import { zhReason as zhOnly } from "./prefs.ts";
 
 export const THINKING_LABELS: Record<ThinkingLevel, string> = { off: "关闭", low: "低", medium: "中", high: "高", xhigh: "极高" };
@@ -162,6 +163,8 @@ export interface ModelThinkingProps {
 /** 弹层内容：已启用模型（按供应商分组）、当前模型的思考强度、档位 / Panel: enabled models, thinking for the current model, tier. */
 export function ModelThinkingPanel(props: ModelThinkingProps) {
   const [query, setQuery] = createSignal("");
+  const highlight = listHighlight();
+  const optionRefs = new Map<string, HTMLButtonElement>();
   const selected = () => props.providers.find((p) => p.provider_id === props.target.provider_id);
   const target = () => displayTarget(props.target, selected());
   const levels = () => thinkingChoices(selected(), target().model_id, props.pool);
@@ -177,15 +180,38 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
   const pick = (p: ProviderStatus, m: string) => {
     props.onModel(normalizeTarget({ ...props.target, provider_id: p.provider_id, model_id: m }, p, props.pool));
   };
+  const enabledOptions = () => props.disabled
+    ? []
+    : groups().flatMap((g) => (g.p.available ? g.list.map((m) => ({ key: optionKey(g.p.provider_id, m), p: g.p, m })) : []));
+  const enabledKeys = () => enabledOptions().map((o) => o.key);
+  const activeKey = () => highlight.active(enabledKeys());
+  const onListKeyDown = (e: KeyboardEvent) => {
+    if (e.key === "ArrowDown" || e.key === "ArrowUp") {
+      const keys = enabledKeys();
+      if (keys.length === 0) return;
+      e.preventDefault();
+      const nextKey = highlight.move(keys, e.key === "ArrowDown" ? 1 : -1);
+      if (nextKey) optionRefs.get(nextKey)?.scrollIntoView?.({ block: "nearest" });
+      return;
+    }
+    if (e.key === "Enter") {
+      const key = activeKey();
+      const hit = key ? enabledOptions().find((o) => o.key === key) : undefined;
+      if (hit) {
+        e.preventDefault();
+        pick(hit.p, hit.m);
+      }
+    }
+  };
   const tierList = () => props.tiers.map((t) => t.tier);
   return (
     <div class="mt-panel">
       <div class="mt-sec">
         <div class="mt-h"><span>模型</span><button type="button" class="btn-link" onClick={props.onManageModels}>管理模型</button></div>
         <Show when={total() > 8}>
-          <input class="mt-search" type="search" aria-label="搜索模型" placeholder="搜索模型" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} />
+          <input class="mt-search" type="search" aria-label="搜索模型" placeholder="搜索模型" value={query()} onInput={(e) => setQuery(e.currentTarget.value)} onKeyDown={onListKeyDown} />
         </Show>
-        <div class="mt-models" role="listbox" aria-label="已启用模型">
+        <div class="mt-models" role="listbox" aria-label="已启用模型" onMouseLeave={() => highlight.leave()} onKeyDown={onListKeyDown}>
           <For each={groups()} fallback={<p class="empty-hint">没有可用模型。<button type="button" class="btn-link" onClick={props.onConfigure}>去配置供应商</button></p>}>
             {(g) => (
               <>
@@ -196,9 +222,22 @@ export function ModelThinkingPanel(props: ModelThinkingProps) {
                 </div>
                 <For each={g.list}>
                   {(m) => {
+                    const key = optionKey(g.p.provider_id, m);
                     const on = () => g.p.provider_id === props.target.provider_id && m === target().model_id;
+                    const isActive = () => activeKey() === key;
+                    const isDisabled = () => props.disabled || !g.p.available;
                     return (
-                      <button type="button" role="option" aria-selected={on()} class={on() ? "menu-item select-option on" : "menu-item select-option"} disabled={props.disabled || !g.p.available} onClick={() => pick(g.p, m)}>
+                      <button
+                        ref={(el) => { optionRefs.set(key, el); }}
+                        type="button"
+                        role="option"
+                        aria-selected={on()}
+                        class={`menu-item select-option${on() ? " on" : ""}${isActive() ? " active" : ""}`}
+                        disabled={isDisabled()}
+                        onMouseEnter={() => { if (!isDisabled()) highlight.hover(key); }}
+                        onMouseMove={() => { if (!isDisabled()) highlight.hover(key); }}
+                        onClick={() => pick(g.p, m)}
+                      >
                         <span class="select-label">{shortModelLabel(m, props.pool, g.p.provider_id, g.p)}</span>
                         <Show when={on() && props.invalid}><small class="warn-text">已失效</small></Show>
                         <Show when={g.p.models_supplemental?.includes(m)}><small class="menu-hint">列表未收录</small></Show>
