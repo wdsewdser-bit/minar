@@ -331,7 +331,8 @@ pub fn apply_bridge_tool_surface(system_layers: &mut [String], tools: &[Value]) 
     let end = layer[start + line.len()..].find('\n')
         .map_or(layer.len(), |end| start + line.len() + end);
     let names: Vec<_> = tools.iter().filter_map(|tool| tool["name"].as_str()).collect();
-    layer.replace_range(start..end, &tool_surface_mode_line("classic_tools", &names));
+    let mode = if names.iter().any(|n| matches!(*n, "read" | "bash" | "edit" | "write")) { "classic_tools" } else { "compact_2" };
+    layer.replace_range(start..end, &tool_surface_mode_line(mode, &names));
 }
 
 #[cfg(test)]

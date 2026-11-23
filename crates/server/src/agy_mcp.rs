@@ -277,6 +277,12 @@ impl AgyMcpServer {
                 .is_some_and(|required| required.iter().any(|v| v == "rationale")))
         };
         let mut tools = reg.builtins(rationale_required);
+        // 按会话工具面过滤内置工具：compact_2 只留 run_code，classic 全留。
+        // Honour the session tool surface: compact_2 exposes run_code only (477111a 起桥固定发传统工具是遗漏)。
+        if !builtin_defs.is_empty() {
+            let wanted: std::collections::HashSet<&str> = builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
+            tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "run_code" || wanted.contains(n)));
+        }
         // 会话开了 run_code_desc_v2 时，桥目录也要用 v2 说明；否则固定内置定义会把它静默换回 v1。
         // Carry the session's v2 run_code description into the bridge catalog (readonly keeps its own text).
         let v2 = harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end();
@@ -663,7 +669,12 @@ mod tests {
         headers.insert("x-harness-mcp-catalog", pinned.id.parse().unwrap());
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
+        // ultra_saver 是 compact_2：桥只下发 run_code（477111a 起固定发传统工具是遗漏）。
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["run_code"]);
+        let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
+        classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
+        let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
+        assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
             ["read", "edit", "write", "grep", "bash", "glob", "run_code"]);
         for tool in tools {
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["minLength"], 15);

@@ -230,8 +230,8 @@ for await (const line of readline.createInterface({input: process.stdin})) {
     const headers = {'X-Harness-Mcp-Token':env.HARNESS_MCP_TOKEN,'X-Harness-Mcp-Catalog':env.HARNESS_MCP_CATALOG};
     const catalog = await (await fetch(env.HARNESS_MCP_ENDPOINT,{headers})).json();
     const names = catalog.tools.map(tool => tool.name);
-    assert(names.includes('effort') && names.includes('read') && names.includes('run_code'));
-    assert(p.system_prompt.includes('工具面模式: classic_tools [' + names.join(', ') + ']'));
+    assert(names.includes('effort') && names.includes('run_code'));
+    assert(p.system_prompt.includes('工具面模式: compact_2 [' + names.join(', ') + ']'));
     round++;
     if (round === 1) {
       assert.equal(p.effort, 'low');
