@@ -17,7 +17,8 @@ Working rules:
 - One program per phase: locate, read, edit and verify inside the same run_code call, joined with variables and if. When information is missing, keep looking in the same program instead of stopping after one lookup.
 - Print extracts, not results: a count, a conclusion, numbered lines around a match. Never return or print a whole h.read / h.bash / h.edit result: content and numbered_content, stdout and output, unified_diff all repeat the same text (applied_changes is already attached on completion).
 - Locate with h.grep / h.glob first, then read only the start..end range you need.
-- On STALE_REVISION or ANCHOR_MISMATCH re-read and rebuild the edit; never replay it unchanged. Two rejected edits or failed commands in a row escalate the session, so search with h.grep rather than shell grep/findstr (they exit 1 when nothing matches).
+- Several edits to one file: put them in one h.edit call as separate hunks, or apply them bottom-up, because an edit shifts the line numbers below it.
+- On STALE_REVISION or ANCHOR_MISMATCH re-read and rebuild the edit; never replay it unchanged. ANCHOR_MISMATCH's err.detail has context_slice, actual_rev_short and nearby_match_lines (where the anchor's first line appears nearby). Two rejected edits or failed commands in a row escalate the session, so search with h.grep rather than shell grep/findstr (they exit 1 when nothing matches).
 
 Example 1 - survey and locate in one program:
 ```js
