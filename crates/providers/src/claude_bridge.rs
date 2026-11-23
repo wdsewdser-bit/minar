@@ -802,8 +802,10 @@ impl ClaudeStreamParser {
                         if let Some(u) = data
                             .get("usage")
                             .and_then(|u| {
-                                u.get("lastRequest").filter(|v| v.is_object())
-                                    .or_else(|| u.get("resultUsage").filter(|v| v.is_object()))
+                                u.get("resultUsage").filter(|v| v.is_object()).or_else(|| {
+                                    // A single last request cannot replace an observed turn total.
+                                    u.get("lastRequest").filter(|v| self.usage_by_message_id.is_empty() && v.is_object())
+                                })
                             })
                         {
                             self.emitted_usage_any = true;
@@ -923,7 +925,7 @@ impl ClaudeStreamParser {
         }
         let actual = v["message"]["model"].as_str().or_else(||v["model"].as_str())
             .map(str::to_owned).or_else(||v["modelUsage"].as_object().filter(|m|m.len()==1).and_then(|m|m.keys().next().cloned()));
-        if let Some(model)=actual {
+        if let Some(model)=actual.filter(|_| v["parent_tool_use_id"].is_null()) {
             out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured {item: NativeItem {
                 backend:"claude-bridge".into(),kind:"actual_model".into(),payload:json!({"model":model}),
             }})));
@@ -1036,9 +1038,12 @@ impl ClaudeStreamParser {
                         u["input_tokens"].is_u64() && u["output_tokens"].is_u64()
                     }),
                 ) {
-                    if !mid.is_empty() && v["parent_tool_use_id"].is_null() && message["model"] != "<synthetic>" {
-                        self.usage_by_message_id
-                            .insert(mid.to_owned(), parse_claude_usage(usage, &self.quota_bucket_id));
+                    if !self.emitted_usage_any && !mid.is_empty() && v["parent_tool_use_id"].is_null() && message["model"] != "<synthetic>" {
+                        let usage = parse_claude_usage(usage, &self.quota_bucket_id);
+                        if self.usage_by_message_id.get(mid) != Some(&usage) {
+                            self.usage_by_message_id.insert(mid.to_owned(), usage);
+                            out.extend(self.partial_usage().map(Ok));
+                        }
                     }
                 }
 
@@ -1144,13 +1149,9 @@ impl ClaudeStreamParser {
     // Anthropic assistant snapshots report individual requests, sometimes with
     // several snapshots of the same message. Use the latest snapshot per ID;
     // never add this lower bound to an authoritative result or use it as context.
-    fn take_partial_usage(&mut self) -> Option<BackendEvent> {
-        if self.emitted_usage_any || self.usage_by_message_id.is_empty() {
-            return None;
-        }
-        self.emitted_usage_any = true;
-        let mut samples = self.usage_by_message_id.drain().map(|(_, usage)| usage);
-        let mut total = samples.next().expect("nonempty usage cache");
+    fn partial_usage(&self) -> Option<BackendEvent> {
+        let mut samples = self.usage_by_message_id.values();
+        let mut total = samples.next()?.clone();
         let sum_known = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
         for sample in samples {
             total.input_tokens = total.input_tokens.saturating_add(sample.input_tokens);
@@ -1199,7 +1200,6 @@ impl ClaudeStreamParser {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| "claude-bridge stream ended unexpectedly before Idle/result".to_owned());
-        out.extend(self.take_partial_usage().map(Ok));
         out.push(Err(ProviderError::Transport {
             message: msg,
             retryable: true,
@@ -2784,9 +2784,6 @@ impl ClaudeBridge {
                                     retryable: true,
                                 }
                             };
-                            if let Some(usage) = parser.take_partial_usage() {
-                                let _ = ev_tx.send(Ok(usage));
-                            }
                             let _ = ev_tx.send(Err(error));
                             break;
                         }
@@ -2838,9 +2835,6 @@ impl ClaudeBridge {
                             for item in parsed {
                                 if item.is_err() {
                                     saw_fatal_err = true;
-                                    if let Some(usage) = parser.take_partial_usage() {
-                                        let _ = ev_tx.send(Ok(usage));
-                                    }
                                 }
                                 let _ = ev_tx.send(item);
                             }
@@ -2921,9 +2915,6 @@ impl ClaudeBridge {
                                 } else if !parser.has_finished() {
                                     reached_idle = false;
                                     // Idle without result/turn_completed must fail explicitly, never end as a silent empty turn.
-                                    if let Some(usage) = parser.take_partial_usage() {
-                                        let _ = ev_tx.send(Ok(usage));
-                                    }
                                     let _ = ev_tx.send(Err(ProviderError::Transport {
                                         message: "claude-bridge reached Idle without a result/turn_completed (refusing silent truncation)".to_owned(),
                                         retryable: true,

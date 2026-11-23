@@ -79,6 +79,69 @@ async fn failed_run_persists_partial_usage_without_a_context_sample() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn live_usage_replaces_one_row_and_survives_cancellation() {
+    for cancel in [false, true] {
+        let f = Fixture::new();
+        let sid = f.create();
+        let gate = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+        let usage = |input_tokens, output_tokens| TokenUsage { input_tokens, output_tokens, ..Default::default() };
+        f.model.scripts.lock().unwrap().push_back(vec![
+            ModelEvent::PartialUsage { usage: usage(10, 3) },
+            ModelEvent::PartialUsage { usage: usage(30, 12) },
+            // Use a smaller authoritative value to catch max() as well as summation.
+            ModelEvent::Usage { usage: usage(25, 10) },
+        ]);
+        f.service.turn_send(&f.admin, command("live-meter", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+        let snapshots = async |count| {
+            tokio::time::timeout(Duration::from_secs(10), async {
+                loop {
+                    let events = f.events(&sid, "usage.recorded");
+                    if events.len() >= count { break events; }
+                    tokio::time::sleep(Duration::from_millis(10)).await;
+                }
+            }).await.unwrap()
+        };
+        let ledger = || f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT count(*) OVER (),input_uncached,output_total,COALESCE(json_extract(native_json,'$.partial'),0) FROM usage WHERE purpose='main'", [],
+            |r| Ok((r.get::<_, u64>(0)?,r.get::<_, u64>(1)?,r.get::<_, u64>(2)?,r.get::<_, bool>(3)?)),
+        )?)).unwrap();
+        let first = snapshots(1).await;
+        assert_eq!(first[0]["normalized"]["in"], 10);
+        assert_eq!(first[0]["normalized"]["partial"], true);
+        assert_eq!(ledger(), (1, 10, 3, true));
+        gate.notify_one();
+        let second = snapshots(2).await;
+        assert_eq!(second[1]["normalized"]["in"], 30);
+        assert_eq!(second[1]["usage_id"], first[0]["usage_id"]);
+        assert_eq!(second[1]["request_key"], first[0]["request_key"]);
+        assert_eq!(ledger(), (1, 30, 12, true));
+        assert!(f.events(&sid, "run.finished").is_empty());
+        if cancel {
+            f.service.turn_interrupt(&f.admin, command("interrupt-live-meter", json!({"session_id":sid,"run_id":first[0]["run_id"]}))).await.unwrap();
+        } else {
+            gate.notify_one();
+            let final_events = snapshots(3).await;
+            assert_eq!(final_events[2]["normalized"]["partial"], false);
+            assert_eq!(final_events[2]["normalized"]["in"], 25);
+            assert_eq!(final_events[2]["usage_id"], first[0]["usage_id"]);
+            assert_eq!(ledger(), (1, 25, 10, false));
+            assert!(f.events(&sid, "run.finished").is_empty());
+            gate.notify_one();
+        }
+        let finished = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                if let Some(event) = f.events(&sid, "run.finished").into_iter().next() { break event; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert_eq!(finished["status"], if cancel { "cancelled" } else { "succeeded" });
+        assert_eq!(f.events(&sid, "usage.recorded").len(), if cancel { 2 } else { 3 });
+        assert_eq!(ledger(), if cancel { (1, 30, 12, true) } else { (1, 25, 10, false) });
+    }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     let f = Fixture::new();
     let sid = f.create();

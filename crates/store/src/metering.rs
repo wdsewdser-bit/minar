@@ -169,9 +169,12 @@ impl RequestMeter {
         }
         meter
     }
-}
-impl Drop for RequestMeter {
-    fn drop(&mut self) {
+    /// Durably replace the request snapshot and publish the same cumulative counters.
+    pub fn checkpoint(&self) {
+        self.persist(true);
+    }
+
+    fn persist(&self, publish: bool) {
         if let Some(store) = &self.store {
             let req = self.request.clone();
             let usage = self.usage.clone();
@@ -181,6 +184,7 @@ impl Drop for RequestMeter {
                 .clone()
                 .unwrap_or_else(|| req.model_id.clone());
             if let Err(e) = store.write_with(move |tx, _| {
+                let at = now_ms();
                 record_usage_in_tx(
                     tx,
                     req.run_id.as_str(),
@@ -190,20 +194,57 @@ impl Drop for RequestMeter {
                     &model,
                     req.quota_bucket_id.as_str(),
                     usage.as_ref(),
-                    now_ms(),
+                    at,
                 )?;
                 if partial {
                     tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
                         params![req.run_id.as_str(), req.step_id.as_str()])?;
                 }
+                if let Some(usage) = usage.as_ref().filter(|_| publish) {
+                    let sid = req.session_id.as_str();
+                    let run = req.run_id.as_str();
+                    let key = req.step_id.as_str();
+                    let quota = usage.quota_bucket_id.as_ref().unwrap_or(&req.quota_bucket_id);
+                    let payload = json!({
+                        "usage_id": format!("usage:{run}:{key}"), "run_id": run,
+                        "request_key": key, "quota_bucket_id": quota, "source": "reported",
+                        "normalized": {
+                            "quota_bucket_id": quota, "source": "reported",
+                            "in": usage.input_tokens, "out": usage.output_tokens,
+                            "cache_read": usage.cache_read_tokens,
+                            "cache_write": usage.cache_write_known.then_some(usage.cache_write_tokens),
+                            "cache_write_known": usage.cache_write_known,
+                            "cache_write_5m": usage.cache_write_5m_tokens,
+                            "cache_write_1h": usage.cache_write_1h_tokens,
+                            "reasoning_tokens": usage.reasoning_tokens,
+                            // Every event replaces the prior snapshot with this request key.
+                            "cumulative": true, "partial": partial,
+                        },
+                    });
+                    let seq: i64 = tx.query_row(
+                        "UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq",
+                        [sid], |row| row.get(0),
+                    )?;
+                    tx.execute(
+                        "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+                         VALUES ('evt_' || lower(hex(randomblob(16))),?1,?2,'usage.recorded',1,?3,?4,?5)",
+                        params![sid, seq, at, run, payload.to_string()],
+                    )?;
+                }
                 Ok(())
             }) {
                 eprintln!(
-                    "metering request finalize failed for {}: {e}",
+                    "metering request checkpoint/finalization failed for {}: {e}",
                     self.request.run_id.as_str()
                 );
             }
         }
+    }
+}
+
+impl Drop for RequestMeter {
+    fn drop(&mut self) {
+        self.persist(false);
     }
 }
 

@@ -74,7 +74,7 @@ const USAGE: &str = "Harness CLI
   harness [tui] [--session ID | --new [--cwd DIR]] [--url URL]
   harness serve [server options]
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
-  harness run \"prompt\" [--session ID] [--json] [--url URL]
+  harness run \"prompt\" [--session ID] [--json [--no-stream]] [--url URL]
   harness sessions [--url URL]
   harness session create [--cwd DIR] [--title TITLE] [--features k=v] [--features-json JSON] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--json] [--url URL] [--no-autostart]
   harness session set <ID> [--title TITLE] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--features k=v] [--features-json JSON] [--json] [--url URL] [--no-autostart]
@@ -107,6 +107,7 @@ struct Options {
     features: Vec<String>,
     features_json: Option<String>,
     json: bool,
+    no_stream: bool,
     no_autostart: bool,
     url: String,
 }
@@ -132,6 +133,7 @@ impl Options {
             features: Vec::new(),
             features_json: None,
             json: false,
+            no_stream: false,
             no_autostart: false,
             url: std::env::var("HARNESS_URL")
                 .unwrap_or(crate::paths::default_url().map_err(Error::usage)?),
@@ -154,6 +156,7 @@ impl Options {
                         options.new = true
                     }
                     "--json" if matches!(options.command.as_str(), "run" | "session") => options.json = true,
+                    "--no-stream" if options.command == "run" => options.no_stream = true,
                     "--no-autostart" => options.no_autostart = true,
                     "--no-auto-tier" if options.command == "session" => options.no_auto_tier = true,
                     "--url" | "--session" | "--cwd" | "--title" | "--tier" | "--effort" | "--policy" | "--features" | "--features-json" => {
@@ -187,6 +190,9 @@ impl Options {
             } else {
                 return Err(Error::usage("Unexpected argument"));
             }
+        }
+        if options.no_stream && !options.json {
+            return Err(Error::usage("--no-stream requires --json"));
         }
         if options.command == "run" && options.prompt.as_ref().is_none_or(|p| p.trim().is_empty()) {
             return Err(Error::usage("run requires a nonempty prompt"));
@@ -423,7 +429,7 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
     eprintln!("Session: {}", one_line(&session));
     if options.command == "run" {
         let endpoint = RunEndpoint { url: &options.url, token };
-        return turn(rpc, input, &session, options.prompt.unwrap(), options.json, endpoint).await;
+        return turn(rpc, input, &session, options.prompt.unwrap(), options.json, options.no_stream, endpoint).await;
     }
     chat(rpc, input, &session).await
 }
@@ -603,6 +609,7 @@ async fn turn(
     sid: &str,
     prompt: String,
     json_output: bool,
+    no_stream: bool,
     endpoint: RunEndpoint<'_>,
 ) -> Result<i32> {
     let (mut cursor, mut live_blocks) = rpc.subscribe(sid).await?;
@@ -703,7 +710,7 @@ async fn turn(
                         _ => {}
                     }
                 } else if matches!(method.as_str(), "stream.snapshot" | "stream.delta") && params["session_id"] == sid {
-                    if !json_output { continue; }
+                    if !json_output || no_stream { continue; }
                     let is_delta = method == "stream.delta";
                     let block = if is_delta { live_blocks.delta(params) } else { live_blocks.snapshot(params) };
                     let Some(block) = block else { continue; };
@@ -961,7 +968,12 @@ mod tests {
         }
         let implicit=Options::parse(None,vec!["--new".into(),"--cwd".into(),".".into()]).unwrap();
         assert_eq!(implicit.command,"tui"); assert!(implicit.new);
-        assert!(parse("run", &["hello", "--json"]).unwrap().json);
+        let json = parse("run", &["hello", "--json"]).unwrap();
+        assert!(json.json && !json.no_stream);
+        assert!(parse("run", &["--no-stream", "hello", "--json"]).unwrap().no_stream);
+        assert!(parse("run", &["hello", "--no-stream"]).is_err());
+        assert!(parse("session", &["get", "ses_123", "--json", "--no-stream"]).is_err());
+        assert!(parse("run", &["hello", "--json", "--no-stream", "--no-stream"]).is_err());
         for (cmd, args) in [
             ("run", vec![]),
             ("chat", vec!["--cwd", "."]),

@@ -1399,6 +1399,41 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
 }
 
 #[tokio::test]
+async fn active_agy_turn_outlives_the_original_turn_deadline() {
+    let tmp = TempDir::new("active-deadline");
+    let runner = Arc::new(MockRunner::new());
+    let progress = r#"{"event":"step_update","step_update":{"conversation_id":"active","step_index":1,"state":"ACTIVE","step_type":"agent_response","text_delta":"progress "}}"#;
+    let mut lines = vec![progress.to_owned(); 16];
+    lines.push(r#"{"event":"result","result":{"conversation_id":"active","status":"SUCCESS","response":"done"}}"#.to_owned());
+    runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+        lines,
+        delay_between_lines: Duration::from_millis(50),
+        hold_open_after_lines: false,
+        finish_tool_after: None,
+        exit_code: Some(0),
+        stderr: String::new(),
+    });
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        agents_dir: None,
+        auto_register_mcp: false,
+        idle_timeout: Duration::from_secs(2),
+        turn_timeout: Duration::from_millis(500),
+        ..Default::default()
+    }, runner.clone());
+    let mut stream = bridge.run_turn("active-deadline", "run1", "gemini-4-hydrogen-medium",
+        tmp.path.to_string_lossy().as_ref(), vec![], "long task", None, CancellationToken::new()).await.unwrap();
+    let finished = tokio::time::timeout(Duration::from_secs(10), async {
+        let mut finished = false;
+        while let Some(item) = next_item(&mut stream).await {
+            finished |= matches!(item.unwrap(), BackendEvent::Model(ModelEvent::Finished { .. }));
+        }
+        finished
+    }).await.unwrap();
+    assert!(finished);
+    assert_eq!(runner.kill_count.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
 async fn initialization_wait_is_bounded_without_blocking_tokio() {
  struct SlowVersion;
  impl AgyCommandRunner for SlowVersion {

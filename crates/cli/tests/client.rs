@@ -170,7 +170,7 @@ fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Rece
             100
         }));
     }
-    if prompt.contains("DISCONNECT_TEST") {
+    if prompt.contains("DISCONNECT_TEST") || prompt.contains("JSON_NO_STREAM") {
         let _ = write!(stream, "data: {}\n\n", json!({
             "id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[],
             "usage":{"prompt_tokens":37,"completion_tokens":11,"total_tokens":48}
@@ -659,6 +659,18 @@ async fn real_serve_cli_roundtrip_and_demo() {
             assert!(!again.2.contains("[approval:"));
         }
     }
+    let ws = f.dir.path().join("ws-no-stream");
+    std::fs::create_dir(&ws).unwrap();
+    let sid = f.session(&ws).await;
+    let result = f.cli(&["run", "APPROVE_TEST JSON_NO_STREAM", "--session", &sid, "--json", "--no-stream"], "once\n");
+    assert_eq!(result.0, 0, "{}", result.2);
+    let events: Vec<Value> = result.1.lines().map(|line| serde_json::from_str(line).unwrap()).collect();
+    assert!(events.iter().all(|event| !matches!(event["method"].as_str(), Some("stream.snapshot" | "stream.delta"))));
+    for kind in ["run.started", "tool.state", "message.finalized", "run.finished"] {
+        assert!(events.iter().any(|event| event["params"]["type"] == kind), "missing {kind}: {events:?}");
+    }
+    assert!(events.iter().any(|event| event["params"]["type"] == "run.finished" && event["params"]["data"]["usage"].is_object()));
+    assert!(ws.join("approved.txt").exists());
     let cwd = f.dir.path().to_string_lossy().into_owned();
     let result = f.cli(&["chat", "--new", "--cwd", &cwd], "CHAT_TEST\n/exit\n");
     println!(

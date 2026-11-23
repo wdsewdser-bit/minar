@@ -296,7 +296,7 @@ pub enum ModelEvent {
     Usage {
         usage: TokenUsage,
     },
-    /// Reported lower bound for an aborted backend turn; not a context-window sample.
+    /// Cumulative snapshot of reported usage so far; replaced by final Usage, not a context-window sample.
     PartialUsage {
         usage: TokenUsage,
     },

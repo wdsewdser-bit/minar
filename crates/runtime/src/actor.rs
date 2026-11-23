@@ -4120,6 +4120,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let mut native_items = Vec::new();
     let mut tool_calls = Vec::new();
     let mut last_usage: Option<TokenUsage> = None;
+    let mut has_usage_checkpoints = false;
     let mut finished_normally = false;
 
     loop {
@@ -4160,13 +4161,19 @@ async fn execute_backend_step<B: RuntimeBackend>(
                         quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
+                let changed = meter.usage_is_partial || meter.usage != last_usage;
                 meter.usage = last_usage.clone();
                 meter.usage_is_partial = false;
+                if has_usage_checkpoints && changed {
+                    meter.checkpoint();
+                }
             }
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
-                if last_usage.is_none() {
+                if last_usage.is_none() && meter.usage.as_ref() != Some(&usage) {
                     meter.usage = Some(usage);
                     meter.usage_is_partial = true;
+                    has_usage_checkpoints = true;
+                    meter.checkpoint();
                 }
             }
             Some(Ok(ModelEvent::ToolCall {

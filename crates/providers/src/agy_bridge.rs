@@ -42,6 +42,7 @@ pub struct AgyBridgeConfig {
     pub usage_cache_ttl: Duration,
     pub startup_timeout: Duration,
     pub idle_timeout: Duration,
+    /// Output inactivity limit, combined with the (normally shorter) idle timeout.
     pub turn_timeout: Duration,
     pub agy_bin: Option<PathBuf>,
     pub agents_dir: Option<PathBuf>,
@@ -1919,7 +1920,7 @@ impl AgyBridge {
                 let _permit = permit;
                 let mut attempt = 0usize;
                 let mut current_conv = conv_id;
-                let turn_deadline=tokio::time::Instant::now()+config.turn_timeout;
+                let mut turn_deadline=tokio::time::Instant::now()+config.turn_timeout;
 
                 loop {
                     let args = match build_turn_argv(
@@ -1998,7 +1999,12 @@ impl AgyBridge {
                             maybe_line = stdout_lines.recv(), if !stdout_closed => {
                                 match maybe_line {
                                     Some(line) => {
-                                        idle_deadline=tokio::time::Instant::now()+config.idle_timeout;
+                                        // Only child output is activity, not the local thinking poll.
+                                        if !timed_out && !we_killed && cancel_signal_count == 0 {
+                                            let activity = tokio::time::Instant::now();
+                                            turn_deadline = activity + config.turn_timeout;
+                                            idle_deadline = activity + config.idle_timeout;
+                                        }
                                         let was_tool_active = parser.active_tool.is_some();
                                         let events = parser.feed_line(&line);
                                         if let Some(ref cid) = parser.conversation_id {

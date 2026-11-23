@@ -1063,7 +1063,7 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
                 regression_init(req, emit);
             } else if req["op"] == "send_turn" {
                 regression_ack(req, emit);
-                for (id, input, output, parent) in [("m1", 10, 1, None), ("m1", 10, 5, None), ("m2", 20, 7, None), ("child", 99, 99, Some("tool"))] {
+                for (id, input, output, parent) in [("m1", 10, 1, None), ("m1", 10, 5, None), ("m1", 10, 5, None), ("m2", 20, 7, None), ("child", 99, 99, Some("tool"))] {
                     emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"usage":{"input_tokens":input,"output_tokens":output}}}}));
                 }
                 if has_result {
@@ -1085,7 +1085,12 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
             Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage })) => Some((true, usage.input_tokens, usage.output_tokens)),
             _ => None,
         }).collect::<Vec<_>>();
-        assert_eq!(usage, if has_result { vec![(false, 40, 15)] } else { vec![(true, 30, 12)] });
+        // The duplicate and child emit no checkpoint; the same ID's changed counters replace its prior value.
+        let mut expected = vec![(true, 10, 1), (true, 10, 5), (true, 30, 12)];
+        if has_result {
+            expected.push((false, 40, 15));
+        }
+        assert_eq!(usage, expected);
         assert!(matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out")));
     }
 }
