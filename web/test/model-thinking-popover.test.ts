@@ -104,3 +104,9 @@ test("selected model option uses check/color without permanent background and wi
   assert.match(mc, /ArrowDown/);
   assert.match(mc, /ArrowUp/);
 });
+
+test("model pool popover with inputs stays open when the mobile keyboard resizes or scrolls the viewport", () => {
+  const src = readFileSync(new URL("../src/ModelPool.tsx", import.meta.url), "utf8");
+  const pool = src.slice(src.indexOf('ariaLabel="管理可用模型"'), src.indexOf("label={", src.indexOf('ariaLabel="管理可用模型"')));
+  assert.match(pool, /explicitDismissal/);
+});

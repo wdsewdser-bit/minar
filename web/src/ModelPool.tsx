@@ -121,6 +121,8 @@ export function ModelPoolDropdown(props: {
         placement="bottom-end"
         width={420}
         focusSelector="input"
+        // 面板含搜索框和上限输入框：手机弹出软键盘会触发 resize/scroll，不能因此关闭
+        explicitDismissal
         label={<><span class="select-v">{items() ? `已启用 ${enabledCount()} / ${items()!.length} 个模型` : "正在读取模型…"}</span><Icon name="down" size={13} class="select-caret" /></>}
       >
         {() => (
