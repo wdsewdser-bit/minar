@@ -2791,7 +2791,14 @@ impl ClaudeBridge {
                             break;
                         }
                         maybe_frame = frame_rx.recv() => match maybe_frame {
-                            Some(f) => f,
+                            Some(f) => {
+                                // 超时按空闲计：桥还在出帧（模型在跑多步工具）就顺延，避免长任务在第 10 分钟被硬杀。
+                                // Idle-based turn timeout: any bridge frame extends the deadline unless cancelling or faulted.
+                                if !was_cancelled && !terminal_fault {
+                                    turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
+                                }
+                                f
+                            }
                             None => BridgeOutputFrame::StdoutClosed(None),
                         }
                     };

@@ -1857,3 +1857,29 @@ fn split_thinking_entries_are_not_public_rewind_anchors() {
         );
     }
 }
+
+/// 回合超时按空闲计：桥持续出帧时，总时长超过 turn_timeout 也不能被杀。
+#[tokio::test]
+async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+        if req["op"] == "initialize" {
+            regression_init(req, emit);
+        } else if req["op"] == "send_turn" {
+            regression_ack(req, emit);
+            for i in 0..6 {
+                std::thread::sleep(std::time::Duration::from_millis(100));
+                emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","message":{"id":format!("m{i}"),"usage":{"input_tokens":1,"output_tokens":1}}}}));
+            }
+            regression_complete(emit, "anchor-idle");
+        }
+    })));
+    let mut config = regression_config();
+    config.turn_timeout = std::time::Duration::from_millis(250);
+    let bridge = ClaudeBridge::with_runner(config, runner);
+    let stream = bridge.run_turn_with_options(
+        "idle-timeout", "run", "haiku", ".", vec![], "go",
+        ClaudeTurnOptions::default(), CancellationToken::new(),
+    ).await.unwrap();
+    let items = regression_drain(stream).await;
+    assert!(!items.iter().any(|i| matches!(i, Err(ProviderError::Transport { message, .. }) if message.contains("timed out"))), "{items:?}");
+}
