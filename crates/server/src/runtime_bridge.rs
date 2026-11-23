@@ -337,6 +337,7 @@ pub struct SessionToolRunner {
     behavior_gate_context_tokens: Arc<std::sync::atomic::AtomicU64>,
     behavior_gate_subagent_exposed: Arc<std::sync::atomic::AtomicBool>,
     behavior_gate_forbids_delegation: Arc<std::sync::atomic::AtomicBool>,
+    behavior_gate_readonly_intent: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }

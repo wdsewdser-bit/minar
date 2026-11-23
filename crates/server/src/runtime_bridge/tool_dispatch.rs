@@ -53,6 +53,7 @@ impl SessionToolRunner {
             behavior_gate_context_tokens: Default::default(),
             behavior_gate_subagent_exposed: Default::default(),
             behavior_gate_forbids_delegation: Default::default(),
+            behavior_gate_readonly_intent: Default::default(),
             #[cfg(test)]
             subagent_timeout_override_ms: Arc::new(Mutex::new(None)),
         }
@@ -272,6 +273,10 @@ impl ToolRunner for SessionToolRunner {
         if self.features.lock().expect("features").soft_gate {
             self.behavior_gate_forbids_delegation.store(
                 text_forbids_delegation(&user_input),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+            self.behavior_gate_readonly_intent.store(
+                text_is_readonly_intent(&user_input),
                 std::sync::atomic::Ordering::Relaxed,
             );
         }
@@ -1863,6 +1868,9 @@ impl SessionToolRunner {
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: forbids_delegation,
+            user_readonly_intent: self
+                .behavior_gate_readonly_intent
+                .load(std::sync::atomic::Ordering::Relaxed),
             now_ms,
         };
         if !permission_ok {
@@ -1928,18 +1936,15 @@ impl SessionToolRunner {
         // 2) HighContextStall
         let streak = gate.no_write_streak(&self.session_id);
         if context_tokens >= 90_000 && streak >= 6 {
-            let suggested = if subagent_exposed {
-                Some("subagent".to_owned())
-            } else {
-                Some("h.edit / h.write".to_owned())
-            };
+            // 不硬塞 h.edit：分析型任务会被诱导去改本不该改的文件
+            let suggested = subagent_exposed.then(|| "subagent".to_owned());
             match gate.evaluate_pre_exec(
                 features,
                 &self.session_id,
                 harness_runtime::RuleId::HighContextStall,
                 signature.clone(),
                 true,
-                "高上下文（>=90k tokens）下连续多步未产生有效文件修改；请先收敛目标并推进修改或验证，避免持续只读空转。",
+                "高上下文（>=90k tokens）下连续多步未产生文件修改；若是编码任务，请收敛目标、合并写入并验证；若是只读分析或审查，忽略本提示。",
                 suggested,
                 ctx,
             ) {
@@ -2049,6 +2054,9 @@ impl SessionToolRunner {
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: forbids_delegation,
+            user_readonly_intent: self
+                .behavior_gate_readonly_intent
+                .load(std::sync::atomic::Ordering::Relaxed),
             now_ms,
         };
         let mut gate = gate_arc.lock().expect("behavior_gate lock");
@@ -2136,6 +2144,30 @@ fn emit_behavior_soft_reject_state(
         None,
         auth::now_ms(),
     );
+}
+
+/// 用户明确要求本会话只读（只分析/只审查/不改文件）。只认明确说法，避免“不要改动已有测试”这类局部限制误判。
+fn text_is_readonly_intent(user_input: &str) -> bool {
+    let lower = user_input.to_ascii_lowercase();
+    ["只读", "不改文件", "不要改文件", "不要修改文件", "不修改文件", "不要修改任何", "不改任何", "仅分析", "只分析", "只做分析", "仅审查", "只审查", "只做审查"]
+        .iter()
+        .any(|k| user_input.contains(k))
+        || ["read-only", "readonly", "analysis only", "review only", "do not modify any", "don't modify any", "no file changes", "do not edit any", "don't edit any"]
+            .iter()
+            .any(|k| lower.contains(k))
+}
+
+#[cfg(test)]
+mod readonly_intent_tests {
+    use super::text_is_readonly_intent;
+    #[test]
+    fn detects_explicit_readonly_requests_only() {
+        assert!(text_is_readonly_intent("只读分析这个仓库，不要提交"));
+        assert!(text_is_readonly_intent("Please do a Read-Only review"));
+        assert!(text_is_readonly_intent("离线分析任务（只读，不跑任何实验）"));
+        assert!(!text_is_readonly_intent("补 pytest 测试，不要改动已有的测试文件"));
+        assert!(!text_is_readonly_intent("修复这个 bug 并跑测试"));
+    }
 }
 
 fn text_forbids_delegation(user_input: &str) -> bool {

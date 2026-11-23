@@ -192,6 +192,8 @@ pub struct PrecheckContext {
     pub in_ptc_inner: bool,
     /// 用户是否明确要求由主模型亲自执行、不委派 / User explicitly forbids delegation.
     pub user_forbids_delegation: bool,
+    /// 用户明确要求只读/只分析/只审查，不改文件 / User explicitly asked for a read-only session.
+    pub user_readonly_intent: bool,
     pub now_ms: u64,
 }
 
@@ -202,6 +204,7 @@ impl PrecheckContext {
             params_and_rationale_ok: true,
             in_ptc_inner: false,
             user_forbids_delegation: false,
+            user_readonly_intent: false,
             now_ms,
         }
     }
@@ -338,6 +341,14 @@ impl BehaviorGate {
 
         // 尊重用户明确不委派要求
         if ctx.user_forbids_delegation && rule_id == RuleId::SubagentDelegation {
+            return PreExecDecision::Allow {
+                consumed_retry_grant: false,
+                pending_hint: None,
+            };
+        }
+
+        // 只读会话没有可写的目标，“连续未写入”不是空转
+        if ctx.user_readonly_intent && rule_id == RuleId::HighContextStall {
             return PreExecDecision::Allow {
                 consumed_retry_grant: false,
                 pending_hint: None,

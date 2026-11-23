@@ -631,6 +631,23 @@ fn matrix_10_user_forbids_delegation_respected() {
     }
 }
 
+/// 10b. 用户明确要求只读时，HighContextStall 既不提示也不软拒绝；其他规则不受影响。
+#[test]
+fn matrix_10b_readonly_intent_exempts_high_context_stall() {
+    let features = soft_gate_on();
+    let mut gate = BehaviorGate::new();
+    let sig = ActionSignature::new("run_code", "read");
+    let mut ctx = PrecheckContext::ok(1_000);
+    ctx.user_readonly_intent = true;
+    for i in 0..5 {
+        ctx.now_ms = 1_000 + i * 1_000;
+        let d = gate.evaluate_pre_exec(&features, "s10b", RuleId::HighContextStall, sig.clone(), true, "stall", None, ctx);
+        assert_eq!(d, PreExecDecision::Allow { consumed_retry_grant: false, pending_hint: None });
+    }
+    let d = gate.evaluate_pre_exec(&features, "s10b", RuleId::NoStateChangeRepeat, sig.clone(), true, "repeat", None, ctx);
+    assert!(matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }), "{d:?}");
+}
+
 struct MatrixBackend {
     fake: FakeBackend,
     results: Mutex<Vec<(CallId, String, ToolExecResult)>>,
