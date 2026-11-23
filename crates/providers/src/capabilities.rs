@@ -871,24 +871,26 @@ impl CapabilityTable {
                 ],
             ),
             (
-                "gemini-4-argon",
-                "Gemini 4 Argon",
-                512_000_u64,
-                16_384_u64,
-                "agy:argon",
-                ThinkingLevel::Medium,
-                vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
-                vec![("gemini-4-argon-medium", 512_000_u64)],
-            ),
-            (
                 "gemini-4-carbon",
                 "Gemini 4 Carbon",
                 512_000_u64,
                 16_384_u64,
                 "agy:gemini",
                 ThinkingLevel::High,
-                vec![ThinkingLevel::High],
+                vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
                 vec![("gemini-4-carbon-high", 512_000_u64)],
+            ),
+            (
+                // Neon：AGY 内最强，且比 Carbon 便宜（2026-11-23 用户确认）；与 Gemini 共用额度池。
+                // Neon: strongest AGY model, cheaper than Carbon; shares the Gemini quota pool.
+                "gemini-4-neon",
+                "Gemini 4 Neon",
+                512_000_u64,
+                16_384_u64,
+                "agy:gemini",
+                ThinkingLevel::High,
+                vec![ThinkingLevel::Low, ThinkingLevel::Medium, ThinkingLevel::High],
+                vec![("gemini-4-neon-high", 512_000_u64)],
             ),
         ];
 
@@ -1646,9 +1648,10 @@ mod tests {
             table.expand_model("custom", "responses", "gemini-4-argon", ThinkingLevel::High),
             "gemini-4-argon-high"
         );
+        assert!(table.get("agy", "gemini-4-argon").is_none());
         assert_eq!(
-            table.expand_model("agy", "agy", "gemini-4-argon", ThinkingLevel::Medium),
-            "gemini-4-argon-medium"
+            table.expand_model("agy", "agy", "gemini-4-hydrogen", ThinkingLevel::Medium),
+            "gemini-4-hydrogen-medium"
         );
     }
 
@@ -1665,17 +1668,17 @@ mod tests {
         assert_eq!(table.expand_model("other", "responses", "demo-high", Low), "demo-high");
         assert_eq!(table.expand_model("other", "responses", "standalone-high", Low), "standalone-high");
         assert!(table.get("other", "demo-medium").is_none());
-        assert_eq!(table.expand_model("agy", "agy", "gemini-4-argon", XHigh), "gemini-4-argon-medium");
+        assert_eq!(table.expand_model("agy", "agy", "gemini-4-hydrogen", XHigh), "gemini-4-hydrogen-high");
         assert_eq!(table.expand_model("agy", "agy", "unlisted", High), "unlisted");
-        table.apply_wire_context_window("agy", "gemini-4-argon-high", 400_000);
-        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-argon-high"), Some(400_000));
-        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-argon-low"), Some(256_000));
-        table.apply_override("agy", "agy", "gemini-4-argon", &ModelCapabilityOverride {
+        table.apply_wire_context_window("agy", "gemini-4-hydrogen-high", 400_000);
+        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-hydrogen-high"), Some(400_000));
+        assert_eq!(table.context_window_for("agy", "agy", "gemini-4-hydrogen-medium"), Some(256_000));
+        table.apply_override("agy", "agy", "gemini-4-hydrogen", &ModelCapabilityOverride {
             supported_thinking_levels: Some(vec![Low, XHigh]),
             default_thinking: Some(XHigh),
             ..Default::default()
         });
-        let row = table.get("agy", "gemini-4-argon").unwrap();
+        let row = table.get("agy", "gemini-4-hydrogen").unwrap();
         assert_eq!(row.supported_thinking_levels, vec![Low]);
         assert_eq!(row.default_thinking, Low);
     }

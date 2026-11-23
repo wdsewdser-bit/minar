@@ -114,11 +114,91 @@ fn agy_credentials_exist() -> bool {
     if let Some(home)=home {for suffix in [".gemini/oauth_creds.json",".config/agy/auth.json",".gemini/antigravity-cli/auth.json","AppData/Roaming/Antigravity/credential-user-scope"] {paths.push(home.join(suffix));}}
     paths.into_iter().any(|p|p.is_file())
 }
+/// 解析 `agy models` 输出，仅保留 `gemini-4-*` 模型 ID 并去重保序。
+/// Parse `agy models` output (`<id>\t<display_name>`), keeping only `gemini-4-*` IDs.
+pub fn parse_agy_models_output(raw: &str) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut ids = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let id = trimmed
+            .split('\t')
+            .next()
+            .unwrap_or("")
+            .split_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim();
+        if id.starts_with("gemini-4-") && !id.starts_with("gemini-4-argon-") && seen.insert(id.to_owned()) {
+            ids.push(id.to_owned());
+        }
+    }
+    ids
+}
+
+/// 将新发现的 AGY 模型合并进现有配置列表，去重保序、不丢失已有项。
+pub fn merge_agy_models(existing: &[String], discovered: &[String]) -> Vec<String> {
+    let mut seen = std::collections::BTreeSet::new();
+    let mut merged = Vec::new();
+    for id in existing.iter().chain(discovered.iter()) {
+        if !id.is_empty() && !id.starts_with("gemini-4-argon-") && seen.insert(id.clone()) {
+            merged.push(id.clone());
+        }
+    }
+    merged
+}
+
+fn parse_agy_models_command_result(
+    output: std::result::Result<std::io::Result<std::process::Output>, tokio::time::error::Elapsed>,
+) -> std::result::Result<Vec<String>, String> {
+    match output {
+        Err(_) => Err("AGY 模型列表拉取超时，请检查 AGY 服务或网络 / AGY model discovery timed out".into()),
+        Ok(Err(e)) => Err(format!("AGY 不可用，无法执行 agy models：{e} / AGY unavailable")),
+        Ok(Ok(out)) if !out.status.success() => {
+            let code = out
+                .status
+                .code()
+                .map(|c| c.to_string())
+                .unwrap_or_else(|| "unknown".into());
+            Err(format!("AGY 不可用，agy models 执行失败（退出码 {code}）/ AGY models command failed"))
+        }
+        Ok(Ok(out)) => {
+            let stdout = String::from_utf8_lossy(&out.stdout);
+            let models = parse_agy_models_output(&stdout);
+            if models.is_empty() {
+                Err("AGY 模型列表为空，未发现 gemini-4 模型，已保留现有列表 / Empty AGY model list".into())
+            } else {
+                Ok(models)
+            }
+        }
+    }
+}
+
+/// 执行 `agy models` 拉取 `gemini-4-*` 模型 ID（仅在手动重新检测时调用）。
+pub async fn discover_agy_models() -> std::result::Result<Vec<String>, String> {
+    let mut command = tokio::process::Command::from(harness_process::command(crate::agy_bridge::resolve_agy_bin(None)));
+    command.arg("models").kill_on_drop(true);
+    let output = tokio::time::timeout(Duration::from_secs(12), command.output()).await;
+    parse_agy_models_command_result(output)
+}
+
 pub async fn inspect(p: &ProviderConfig) -> Value {
     inspect_with_clock(p, &harness_types::SystemClock).await
 }
 
 pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
+    inspect_with_clock_options(p, clock, false).await
+}
+
+/// 重新检测入口：对 AGY 额外执行 `agy models` 拉取最新模型列表。
+pub async fn inspect_recheck_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
+    inspect_with_clock_options(p, clock, true).await
+}
+
+async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool) -> Value {
     let checked = clock.now_ms();
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
     if p.kind=="agy" {
@@ -126,8 +206,35 @@ pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::C
         command.arg("--version").kill_on_drop(true);
         let output=tokio::time::timeout(Duration::from_secs(5),command.output()).await;
         let timed_out=output.is_err();let version_ok=output.as_ref().ok().and_then(|r|r.as_ref().ok()).is_some_and(|o|o.status.success());
-        if let Some(reason)=agy_login_reason(version_ok,agy_credentials_exist(),timed_out) {result["reason"]=json!(reason);}
-        else {result["available"]=json!(true);result["connectivity"]=json!("reachable");result["conversation_status"]=json!("ready");result["key_set"]=json!(true);result["reason"]=json!("AGY 已安装且登录凭证存在 / Version and credentials present");result["models_source"]=json!("builtin");}
+        if let Some(reason)=agy_login_reason(version_ok,agy_credentials_exist(),timed_out) {
+            result["reason"]=json!(reason);
+            if discover_agy {
+                result["models_error"]=json!(reason);
+            }
+        } else {
+            result["available"]=json!(true);
+            result["connectivity"]=json!("reachable");
+            result["conversation_status"]=json!("ready");
+            result["key_set"]=json!(true);
+            result["reason"]=json!("AGY 已安装且登录凭证存在 / Version and credentials present");
+            result["models_source"]=json!("builtin");
+            if discover_agy {
+                match discover_agy_models().await {
+                    Ok(discovered) => {
+                        let merged = merge_agy_models(&p.models, &discovered);
+                        result["reason"]=json!(format!("AGY 已安装且登录凭证存在，已同步 {} 个模型 / Version, credentials and {} models present", merged.len(), merged.len()));
+                        result["models"]=json!(merged);
+                        result["models_source"]=json!("discovered");
+                        result["models_error"]=Value::Null;
+                    }
+                    Err(err) => {
+                        // 失败时保留现有模型列表，不清空，并上报中文错误 / Keep existing models on failure.
+                        result["models_error"]=json!(err);
+                        result["reason"]=json!(format!("AGY 模型列表刷新失败：{err}"));
+                    }
+                }
+            }
+        }
         return result;
     }
     if p.kind.starts_with("claude") {
@@ -280,4 +387,67 @@ pub fn agy_model(model:&str,thinking:harness_types::ThinkingLevel)->String {
     }
  }
  #[test] fn discovery_paths_and_agy_single_source(){let mut p=ProviderConfig{id:"x".into(),kind:"responses".into(),base_url:"https://example.test/provider/v1/".into(),api_key_env:"X".into(),models:vec![]};assert_eq!(models_url(&p),"https://example.test/provider/v1/models");p.kind="deepseek".into();p.base_url="https://api.deepseek.com".into();assert_eq!(models_url(&p),"https://api.deepseek.com/models");assert_eq!(agy_model("gemini-4-hydrogen-medium",harness_types::ThinkingLevel::High),"gemini-4-hydrogen-high");}
+ #[test] fn agy_models_parse_filters_gemini4_and_merges_without_duplicates() {
+    let fake_stdout = "gemini-4-neon-high\tGemini 4 Neon (High)
+gemini-4-neon-xhigh\tGemini 4 Neon (XHigh)
+gemini-4-neon-medium\tGemini 4 Neon (Medium)
+gemini-4-neon-low\tGemini 4 Neon (Low)
+gemini-4-carbon-medium\tGemini 4 Carbon (Medium)
+gemini-4-carbon-high\tGemini 4 Carbon (High)
+gemini-4-carbon-low\tGemini 4 Carbon (Low)
+gemini-4-argon-medium\tGemini 4 Argon (Medium)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-4-hydrogen-low\tGemini 4 Hydrogen (Low)
+gemini-pro-orchestrator-neon\tOrchestrator (Neon)
+gemini-3.8-flash-high\tGemini 3.8 Flash (High)
+claude-opus-5-5-low\tClaude Opus 5.5 (Low)
+gpt-oss-120b-medium\tGPT-OSS 120B (Medium)
+";
+    let parsed = parse_agy_models_output(fake_stdout);
+    assert!(parsed.iter().all(|id| !id.starts_with("gemini-4-argon-")));
+    assert_eq!(
+        parsed,
+        vec![
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+            "gemini-4-hydrogen-low",
+        ]
+    );
+    let existing = vec!["gemini-4-hydrogen-low".to_owned(), "gemini-4-argon-low".to_owned()];
+    let merged = merge_agy_models(&existing, &parsed);
+    assert!(merged.iter().all(|id| !id.starts_with("gemini-4-argon-")));
+    assert_eq!(
+        merged,
+        vec![
+            "gemini-4-hydrogen-low",
+            "gemini-4-neon-high",
+            "gemini-4-neon-xhigh",
+            "gemini-4-neon-medium",
+            "gemini-4-neon-low",
+            "gemini-4-carbon-medium",
+            "gemini-4-carbon-high",
+            "gemini-4-carbon-low",
+        ]
+    );
+ }
+ #[test] fn agy_models_command_failure_returns_chinese_error() {
+    let spawn_err = parse_agy_models_command_result(Ok(Err(std::io::Error::new(
+        std::io::ErrorKind::NotFound,
+        "agy not found",
+    ))));
+    let err_msg = spawn_err.unwrap_err();
+    assert!(err_msg.contains("不可用"), "expected Chinese error, got: {err_msg}");
+
+    let empty_err = parse_agy_models_command_result(Ok(Ok(std::process::Output {
+        status: std::process::ExitStatus::default(),
+        stdout: b"claude-opus-5-5-low\tClaude Opus 5.5 (Low)\n".to_vec(),
+        stderr: Vec::new(),
+    })));
+    assert!(empty_err.unwrap_err().contains("未发现 gemini-4"));
+ }
 }

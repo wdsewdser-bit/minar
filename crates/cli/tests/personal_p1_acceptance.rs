@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            12,
+            13,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -1045,6 +1045,22 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .contains("system_squash"),
                             enabled
                         );
+                    }
+                    "soft_gate" => {
+                        let large_content: String =
+                            (1..=210).map(|i| format!("line {i} payload\n")).collect();
+                        std::fs::write(work.join("large.txt"), large_content).unwrap();
+                        let (_, requests) = behavior_turn(
+                            &h,
+                            &mut ws,
+                            &sid,
+                            "soft-gate",
+                            vec![call("sg-read", "read", json!({"path": "large.txt"}))],
+                            "ok",
+                        )
+                        .await;
+                        let outputs = tool_outputs(requests.last().unwrap()).join("\n");
+                        assert_eq!(outputs.contains("_harness_hint"), enabled);
                     }
                     _ => panic!("missing behavioral coverage: {key}"),
                 }

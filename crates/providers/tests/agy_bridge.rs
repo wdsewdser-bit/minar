@@ -25,10 +25,10 @@ use tokio_util::sync::CancellationToken;
 #[test]
 fn model_capacity_table_overrides_and_unknown_fallback() {
     use harness_providers::agy_bridge::{model_context_window, conversation_data_bytes};
-    for model in ["gemini-4-carbon-high", "gemini-4-argon-medium", "gemini-4-hydrogen-high"] {
+    for model in ["gemini-4-carbon-high", "gemini-4-neon-high", "gemini-4-hydrogen-high"] {
         assert_eq!(model_context_window(model),512_000);
     }
-    for model in ["gemini-4-hydrogen-medium", "unknown", "gemini-4-hydrogen-high-unknown"] {
+    for model in ["gemini-4-hydrogen-medium", "gemini-4-argon-medium", "unknown", "gemini-4-hydrogen-high-unknown"] {
         assert_eq!(model_context_window(model),256_000);
     }
     let mut cfg=AgyBridgeConfig::default();

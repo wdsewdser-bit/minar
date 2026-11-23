@@ -6,6 +6,8 @@ test("model pool and tiers are supplied by the server, not a browser model list"
   const initial = createInitialState();
   assert.deepEqual(initial.tiers, []);
   assert.deepEqual(initial.availableModels, []);
+  assert.equal("agy:argon" in initial.quotaBuckets, false);
+  assert.equal("agy:gemini" in initial.quotaBuckets, true);
 });
 test("unsupported quota stays silent while other unsupported commands stay visible", () => {
   const initial=createInitialState();

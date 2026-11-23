@@ -1,6 +1,6 @@
 //! 供应商管理持久化与运行时检测 / Persistent provider management and runtime health checks.
 use std::{collections::BTreeMap, path::PathBuf, sync::{Arc,Mutex}};
-use harness_providers::catalog::{ProviderConfig,assemble,inspect_with_clock};
+use harness_providers::catalog::{ProviderConfig,assemble,inspect_recheck_with_clock,inspect_with_clock};
 use serde_json::{json,Value};
 use crate::{auth::Device, runtime_bridge::{ProviderEntry,ProviderRegistry}, Error,Result};
 
@@ -62,15 +62,44 @@ impl ProviderRegistry {
         let specs=self.catalog.specs.lock().unwrap();let states=self.catalog.states.lock().unwrap();
         json!({"items": specs.values().filter(|p|p.id!="chatgpt").chain(specs.values().filter(|p|p.id=="chatgpt")).map(|p|states.get(&p.id).cloned().unwrap_or_else(||json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"reason":"检测中 / Checking","checked_at_ms":null,"models_source":"fallback","models_supplemental":p.models.iter().filter(|id|p.kind.starts_with("claude") && harness_providers::catalog::CLAUDE_KNOWN_AVAILABLE.contains(&id.as_str())).collect::<Vec<_>>()}))).collect::<Vec<_>>()})
     }
+    pub(crate) fn persist_provider_models(&self, id: &str, models: &[String]) -> Result<()> {
+        let _save = self.catalog.save_lock.lock().unwrap();
+        let mut specs = self.catalog.specs.lock().unwrap();
+        if let Some(spec) = specs.get_mut(id) {
+            spec.models = models.to_vec();
+        }
+        let path = self.catalog.path.lock().unwrap().clone();
+        if let Some(path) = path.filter(|p| p.is_file()) {
+            let mut value: Value = serde_json::from_slice(&std::fs::read(&path).map_err(|_| Error::internal())?)?;
+            value["providers"] = json!(specs.values().filter(|p| p.id != "chatgpt").collect::<Vec<_>>());
+            let tmp = path.with_extension("json.provider-models-tmp");
+            std::fs::write(&tmp, serde_json::to_string_pretty(&value)?).map_err(|_| Error::internal())?;
+            std::fs::rename(&tmp, &path).map_err(|_| Error::internal())?;
+        }
+        Ok(())
+    }
+
     pub async fn check_provider(&self,id:&str)->Result<Value> {
-        let p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
+        self.check_provider_inner(id, false).await
+    }
+
+    async fn check_provider_inner(&self,id:&str, recheck: bool)->Result<Value> {
+        let mut p=self.catalog.specs.lock().unwrap().get(id).cloned().ok_or_else(Error::not_found)?;
         if p.kind == "chatgpt" { return Ok(self.check_chatgpt().await); }
-        let mut state=inspect_with_clock(&p, self.clock.as_ref()).await;
+        let mut state = if recheck {
+            inspect_recheck_with_clock(&p, self.clock.as_ref()).await
+        } else {
+            inspect_with_clock(&p, self.clock.as_ref()).await
+        };
         let fingerprint=self.catalog.fingerprint(id);
         let failure=self.catalog.auth_failures.lock().unwrap().get(id).cloned().or_else(||self.store().and_then(|s|s.read_with(|c|{let mut q=c.prepare("SELECT value_json FROM meta WHERE key=?1")?;let mut rows=q.query([format!("provider_auth:{id}")])?;Ok(if let Some(r)=rows.next()?{Some(r.get::<_,String>(0)?)}else{None})}).ok().flatten().and_then(|v|serde_json::from_str(&v).ok())));
         if let Some(failure)=failure.filter(|v|v["fingerprint"].as_str()==Some(fingerprint.as_str())) {state["available"]=json!(false);state["conversation_status"]=json!("auth_invalid");state["reason"]=failure["reason"].clone();state["last_error"]=failure["detail"].clone();}
-        let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
         let discovered:Vec<String>=serde_json::from_value(state["models"].clone()).unwrap_or_default();
+        if recheck && p.kind == "agy" && state["models_error"].is_null() && !discovered.is_empty() && discovered != p.models {
+            self.persist_provider_models(id, &discovered)?;
+            p.models = discovered.clone();
+        }
+        let mut entry=self.get_provider(id).unwrap_or(ProviderEntry{id:p.id.clone(),kind:p.kind.clone(),base_url:p.base_url.clone(),models:p.models.clone(),has_key:false,provider:None});
         // Keep the registry metadata and the assembled adapter on the same protocol.
         // In particular provider.save may change the kind of an existing API provider.
         entry.kind = p.kind.clone();
@@ -84,7 +113,7 @@ impl ProviderRegistry {
     pub async fn recheck_provider(&self,id:&str)->Result<Value>{
         self.catalog.auth_failures.lock().unwrap().remove(id);
         if let Some(store)=self.store(){let key=format!("provider_auth:{id}");store.write_with(move|tx,_|{tx.execute("DELETE FROM meta WHERE key=?1",[key])?;Ok(())})?;}
-        self.check_provider(id).await
+        self.check_provider_inner(id, true).await
     }
     pub async fn check_all(self:&Arc<Self>){
         let ids:Vec<_>=self.catalog.specs.lock().unwrap().keys().cloned().collect();
@@ -161,5 +190,68 @@ impl futures_util::Stream for HealthStream {
         let result=self.inner.as_mut().poll_next(cx);
         if let std::task::Poll::Ready(Some(item))=&result{self.catalog.observe(&self.provider_id,&self.fingerprint,item,self.store.as_ref(),&self.dispatcher,&self.session_id);}
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use harness_providers::catalog::{merge_agy_models, parse_agy_models_output};
+
+    #[test]
+    fn agy_merge_and_persist_updates_config_json_and_preserves_existing_on_failure() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg_path = dir.path().join("config.json");
+        let agy = ProviderConfig {
+            id: "agy".into(),
+            kind: "agy".into(),
+            base_url: "agy://cli".into(),
+            api_key_env: String::new(),
+            models: vec![
+                "gemini-4-hydrogen-low".into(),
+                "gemini-4-argon-low".into(),
+            ],
+        };
+        std::fs::write(
+            &cfg_path,
+            serde_json::to_string_pretty(&json!({ "providers": [agy] })).unwrap(),
+        )
+        .unwrap();
+
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(dir.path())).unwrap();
+        let dispatcher = crate::replay::Dispatcher::new(store).unwrap();
+        let registry = ProviderRegistry::new(dispatcher);
+        registry.configure_catalog(cfg_path.clone(), vec![agy.clone()]);
+
+        // 1. 假 agy models 输出：仅保留 gemini-4-* 并合并持久化 / Fake agy models output merges & persists gemini-4-* only.
+        let fake_output = "gemini-4-neon-high	Gemini 4 Neon (High)
+gemini-4-carbon-medium	Gemini 4 Carbon (Medium)
+gemini-4-argon-medium	Gemini 4 Argon (Medium)
+gemini-3.8-flash-high	Gemini 3.8 Flash (High)
+claude-opus-5-5-low	Claude Opus 5.5 (Low)
+";
+        let discovered = parse_agy_models_output(fake_output);
+        let merged = merge_agy_models(&agy.models, &discovered);
+        registry.persist_provider_models("agy", &merged).unwrap();
+
+        let saved: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        let saved_models: Vec<String> = serde_json::from_value(saved["providers"][0]["models"].clone()).unwrap();
+        assert!(saved_models.iter().all(|id| !id.starts_with("gemini-4-argon-")));
+        assert_eq!(
+            saved_models,
+            vec![
+                "gemini-4-hydrogen-low",
+                "gemini-4-neon-high",
+                "gemini-4-carbon-medium",
+            ]
+        );
+
+        // 2. 失败（解析为空）时不调用 persist_provider_models，现有列表不清空 / Failure does not clear existing list.
+        let empty = parse_agy_models_output("claude-opus-5-5-low	Claude
+");
+        assert!(empty.is_empty());
+        let after_fail: Value = serde_json::from_slice(&std::fs::read(&cfg_path).unwrap()).unwrap();
+        let after_models: Vec<String> = serde_json::from_value(after_fail["providers"][0]["models"].clone()).unwrap();
+        assert_eq!(after_models, saved_models);
     }
 }

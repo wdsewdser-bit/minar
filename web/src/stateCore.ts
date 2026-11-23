@@ -248,12 +248,6 @@ export function createDefaultQuotaBuckets(): Record<string, QuotaBucketStatus> {
       label: "agy:gemini",
       windows: [],
     },
-    "agy:argon": {
-      quota_bucket_id: "agy:argon",
-      provider_id: "agy",
-      label: "agy:argon",
-      windows: [],
-    },
     "claude:weekly": {
       quota_bucket_id: "claude:weekly",
       provider_id: "claude",

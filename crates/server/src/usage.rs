@@ -61,7 +61,6 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     let mut buckets = Vec::new();
     for (id, label, quota) in [
         ("agy:gemini", "AGY Gemini", snapshot.map(|s| &s.gemini)),
-        ("agy:argon", "AGY Argon", snapshot.map(|s| &s.argon)),
     ] {
         let windows: Vec<Value> = quota.into_iter().flat_map(|q| [q.five_hour.as_ref(), q.weekly.as_ref()]).flatten().map(|w| json!({
             "id": w.id, "source":"agy:/usage", "observed_at_ms":crate::auth::now_ms(), "used_percent": (1.0 - w.remaining_fraction).clamp(0.0, 1.0) * 100.0,
@@ -72,7 +71,7 @@ fn report(snapshot: Option<&AgyQuotaSnapshot>) -> Value {
     // 订阅没有可靠配额来源；空窗口明确表示未知 / No reliable subscription quota source: empty windows mean unknown.
     buckets.push(json!({"quota_bucket_id":"claude:weekly", "provider_id":"claude-bridge", "label":"Claude", "windows":[]}));
     json!({"reported":{}, "estimated":{}, "saved_by_squash":0, "saved_by_prefetch":0,
-        "quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none_or(|s| s.gemini.five_hour.is_none() && s.gemini.weekly.is_none() || s.argon.five_hour.is_none() && s.argon.weekly.is_none()), "claude":true}})
+        "quota_buckets":buckets, "unknown_fields":{"agy":snapshot.is_none_or(|s| s.gemini.five_hour.is_none() && s.gemini.weekly.is_none()), "claude":true}})
 }
 
 #[cfg(test)]
@@ -108,25 +107,29 @@ mod tests {
         bridge.shutdown(std::time::Duration::from_secs(1)).await;
     }
     #[test]
-    fn malformed_window_is_unknown_and_other_bucket_survives() {
+    fn malformed_window_is_unknown_and_argon_bucket_is_excluded() {
         let raw = json!({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-5h","window":"5h","remaining_fraction":null}]},{"name":"Argon Models","buckets":[{"id":"argon-weekly","window":"weekly","remaining_fraction":0.75}]}]}}});
         let snapshot =
             harness_providers::agy_bridge::parse_agy_usage_json(&raw.to_string()).unwrap();
         let r = report(Some(&snapshot));
+        let buckets = r["quota_buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert!(buckets.iter().all(|b| b["quota_bucket_id"] != "agy:argon"));
         assert_eq!(r["quota_buckets"][0]["windows"], json!([]));
-        assert_eq!(r["quota_buckets"][1]["windows"][0]["used_percent"], 25.0);
         assert_eq!(r["unknown_fields"]["agy"], true);
     }
     #[test]
     fn usage_unknown_is_not_an_rpc_error() {
         let r = report(None);
-        assert_eq!(r["quota_buckets"].as_array().unwrap().len(), 3);
+        let buckets = r["quota_buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert!(buckets.iter().all(|b| b["quota_bucket_id"] != "agy:argon"));
         assert_eq!(r["quota_buckets"][0]["windows"], json!([]));
         assert_eq!(r["unknown_fields"]["agy"], true);
         assert!(r.get("error").is_none());
     }
     #[test]
-    fn usage_maps_both_buckets_and_keeps_claude_unknown() {
+    fn usage_maps_gemini_bucket_excludes_argon_and_keeps_claude_unknown() {
         use harness_providers::agy_bridge::{AgyBucketQuota, QuotaWindow};
         use harness_types::QuotaBucketId;
         let bucket = |id: &str, remaining| AgyBucketQuota {
@@ -146,8 +149,12 @@ mod tests {
             raw_groups: Value::Null,
         };
         let r = report(Some(&s));
+        let buckets = r["quota_buckets"].as_array().unwrap();
+        assert_eq!(buckets.len(), 2);
+        assert!(buckets.iter().all(|b| b["quota_bucket_id"] != "agy:argon"));
+        assert_eq!(r["quota_buckets"][0]["quota_bucket_id"], "agy:gemini");
         assert_eq!(r["quota_buckets"][0]["windows"][0]["used_percent"], 25.0);
-        assert_eq!(r["quota_buckets"][1]["windows"][0]["used_percent"], 50.0);
-        assert_eq!(r["quota_buckets"][2]["windows"], json!([]));
+        assert_eq!(r["quota_buckets"][1]["quota_bucket_id"], "claude:weekly");
+        assert_eq!(r["quota_buckets"][1]["windows"], json!([]));
     }
 }
