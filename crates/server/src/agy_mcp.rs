@@ -251,6 +251,16 @@ impl AgyMcpServer {
                 .is_some_and(|required| required.iter().any(|v| v == "rationale")))
         };
         let mut tools = reg.builtins(rationale_required);
+        // 会话开了 run_code_desc_v2 时，桥目录也要用 v2 说明；否则固定内置定义会把它静默换回 v1。
+        // Carry the session's v2 run_code description into the bridge catalog (readonly keeps its own text).
+        let v2 = harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end();
+        let wants_v2 = schema["tools"].as_array().into_iter().flatten()
+            .any(|t| t["name"] == "run_code" && t["description"] == v2);
+        if wants_v2 && reg.tool_runner.readonly_tool_access().is_none() {
+            if let Some(rc) = tools.iter_mut().find(|t| t["name"] == "run_code") {
+                rc["description"] = json!(v2);
+            }
+        }
         if reg.tool_runner.readonly_tool_access().is_none() {
             if supports_effort && reg.effort_handler.is_some() {
                 let mut effort = effort_tool_schema();
@@ -456,6 +466,21 @@ mod tests {
             .and_then(|s| s.parse::<u16>().ok())
             .unwrap_or(0);
         (status, body.to_owned())
+    }
+
+    #[tokio::test]
+    async fn pinned_catalog_follows_session_run_code_desc_v2() {
+        let srv = AgyMcpServer::new();
+        srv.register_session("v2", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        let desc = |features: &harness_types::HarnessFeatures| {
+            let pinned = srv.pin_tools("v2", &harness_types::features::tool_surface_for_features(features)).unwrap();
+            pinned.tools.iter().find(|t| t["name"] == "run_code").unwrap()["description"].as_str().unwrap().to_owned()
+        };
+        let mut on = harness_types::HarnessFeatures::ultra_saver();
+        on.run_code_desc_v2 = true;
+        let off = harness_types::HarnessFeatures::ultra_saver();
+        assert_eq!(desc(&on), harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end());
+        assert_ne!(desc(&off), desc(&on));
     }
 
     #[tokio::test]
