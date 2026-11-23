@@ -79,6 +79,12 @@ pub struct HarnessFeatures {
     /// P2 同会话状态化增量读取去重（默认关闭）/ P2 stateful delta-read deduplication (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_delta_read")]
     pub delta_read: bool,
+    /// D4 动态软闸门（默认关闭）/ D4 dynamic soft behavior gate (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_soft_gate")]
+    pub soft_gate: bool,
+    /// D0 run_code v2 行为范式说明（默认关闭，用于 A/B 归因）/ D0 run_code v2 behavioral paradigm description (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_run_code_desc_v2")]
+    pub run_code_desc_v2: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -105,6 +111,8 @@ impl HarnessFeatures {
             failed_bash_fold: false,
             receipt_facts: false,
             delta_read: false,
+            soft_gate: false,
+            run_code_desc_v2: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -130,6 +138,8 @@ impl HarnessFeatures {
             failed_bash_fold: false,
             receipt_facts: false,
             delta_read: false,
+            soft_gate: false,
+            run_code_desc_v2: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -155,6 +165,8 @@ impl HarnessFeatures {
             failed_bash_fold: false,
             receipt_facts: false,
             delta_read: false,
+            soft_gate: false,
+            run_code_desc_v2: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -233,6 +245,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.delta_read {
             self.delta_read = v;
         }
+        if let Some(v) = patch.soft_gate {
+            self.soft_gate = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -284,6 +299,8 @@ pub struct HarnessFeaturesPatch {
     pub receipt_facts: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_delta_read")]
     pub delta_read: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_soft_gate")]
+    pub soft_gate: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -468,6 +485,14 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
             props["fresh"] = json!({ "type": "boolean" });
         }
     }
+    if features.run_code_desc_v2 {
+        if let Some(rc) = surface["tools"]
+            .as_array_mut()
+            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "run_code"))
+        {
+            rc["description"] = json!(RUN_CODE_DESCRIPTION_V2.trim_end());
+        }
+    }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);
     }
@@ -524,7 +549,7 @@ pub fn bridge_tool_definitions(
     if readonly {
         let logs = if allow_session_logs { ", and h.session_logs({limit?, only_errors?, keyword?})" } else { "" };
         run_code["description"] = json!(format!(
-            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
+            "Run an async JavaScript body in a readonly sandbox. Only h.read(path, {{start?, end?, outline_only?}}), h.grep(regex, {{path?, glob?, context_lines?, max_matches?}}), h.glob(pattern, {{path?, max_files?}}), h.evidence_slice({{ref?, handle?, anchor?, offset?, limit?}}){logs} are allowed. Always await h.* helpers. All other helpers are denied. Only console.log lines and the return value are returned."
         ));
         run_code["parameters"]["properties"].as_object_mut().unwrap().remove("squash_transaction");
     }
@@ -538,6 +563,8 @@ pub fn bridge_tool_definitions(
 /// run_code 工具说明：接口、规则与示例（示例由服务端测试真跑）。
 /// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
 pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
+/// run_code v2 行为范式说明（默认关闭，由服务端测试真跑）/ run_code v2 behavioral paradigm description (default off, examples executed by server test).
+pub const RUN_CODE_DESCRIPTION_V2: &str = include_str!("run_code_desc_v2.md");
 
 fn run_code_tool_schema() -> Value {
     json!({

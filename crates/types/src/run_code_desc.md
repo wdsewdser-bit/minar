@@ -1,21 +1,21 @@
 Run an async JavaScript body in a sandbox. Host helpers live on `h`; every h.* call returns a Promise, so always await it (independent reads can share Promise.all). Only console.log lines (up to 500) and the return value come back to you.
 
 Files (paths relative to the workspace):
-- h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines.
+- h.read(path, {start?, end?, outline_only?}) -> {path, rev_short, blake3, bytes, total_lines, start_line, end_line, content, numbered_content, outline}. start/end are 1-based inclusive lines.
 - h.grep(regex, {path?, glob?, context_lines?, max_matches?}) -> {matches: [{path, line, text, rev_short, before, after}], total_matches, truncated}. path may be a directory or one file.
 - h.glob(pattern, {path?, max_files?}) -> {files, total_files, truncated}.
-- h.edit(path, [{start, end, old_anchor, new_text}], expected_rev) -> {path, after_rev_short, unified_diff, ...}. Every hunk uses line numbers of the file as it is now and hunks must not overlap; old_anchor must occur exactly once inside lines start..end, and only that text is replaced. expected_rev is the rev_short from h.read or h.grep; the next edit of the same file uses the returned after_rev_short.
-- h.write(path, content, {expected_rev?, force?}) creates a file; overwriting an existing file needs its expected_rev (force: true only for scratch files you own).
+- h.edit(path, [{start, end, old_anchor, new_text}], expected_rev) -> {change_id, path, operation, after_rev_short, after_blake3, unified_diff, ...}. Every hunk uses line numbers of the file as it is now and hunks must not overlap; old_anchor must occur exactly once inside lines start..end, and only that text is replaced. expected_rev is the rev_short (or blake3) from h.read or h.grep; the next edit of the same file uses the returned after_rev_short.
+- h.write(path, content, {expected_rev?, force?}) -> {change_id, path, operation, after_rev_short, after_blake3, unified_diff, ...} creates a file; overwriting an existing file needs its expected_rev (missing/stale throws STALE_REVISION unless force: true for scratch files you own).
 
 Commands:
-- h.bash(cmd, {cwd?, timeout_ms?, shell?: 'cmd'|'power_shell'|'sh'}) -> {status, exit_code, timed_out, output, stdout, stderr}. Default timeout 30000 ms; the default shell on Windows is cmd.exe. A nonzero exit returns status 'failed' instead of throwing. output is already trimmed (folded on success, error context on failure): read it rather than stdout/stderr.
-- h.daemon_start(id, cmd, {cwd?, port?}), h.daemon_logs(id, {lines?}), h.daemon_stop(id) for servers and other long-running processes.
+- h.bash(cmd, {cwd?, timeout_ms?, shell?: 'cmd'|'power_shell'|'sh'}) -> {status, exit_code, timed_out, cancelled, output, stdout, stderr}. Default timeout 30000 ms; the default shell on Windows is cmd.exe. status is 'succeeded'|'failed'|'timed_out'|'cancelled' (nonzero exit, timeout, or cancel returns status instead of throwing). output is already trimmed (folded on success, error context on failure): read it rather than stdout/stderr.
+- h.daemon_start(id, cmd, {cwd?, shell?, max_log_lines?, port?}), h.daemon_logs(id, {lines?}), h.daemon_stop(id) for servers and other long-running processes.
 
-Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVISION, ANCHOR_MISMATCH); catch it to carry on. Writes made before a throw stay on disk. The whole program gets timeout_ms (default 30000); raise it when a command needs longer.
+Errors and time: a rejected call throws an error with err.code (e.g. STALE_REVISION, ANCHOR_MISMATCH, INVALID_ARGUMENT, PERMISSION_DENIED) and optional err.detail (on STALE_REVISION, err.detail has actual_rev_short and slice); catch it to carry on. Writes made before a throw—or when batch preflight fails (PREFLIGHT_FAILED_NO_SQUASH)—stay on disk; there is no automatic rollback, so inspect applied_changes. The whole program gets timeout_ms (default 30000); raise it when a command needs longer.
 
 Working rules:
 - One program per phase: locate, read, edit and verify inside the same run_code call, joined with variables and if. When information is missing, keep looking in the same program instead of stopping after one lookup.
-- Print extracts, not results: a count, a conclusion, numbered lines around a match. Never return or print a whole h.read / h.bash / h.edit result: content and numbered_content, stdout and output, unified_diff all repeat the same text.
+- Print extracts, not results: a count, a conclusion, numbered lines around a match. Never return or print a whole h.read / h.bash / h.edit result: content and numbered_content, stdout and output, unified_diff all repeat the same text (applied_changes is already attached on completion).
 - Locate with h.grep / h.glob first, then read only the start..end range you need.
 - On STALE_REVISION or ANCHOR_MISMATCH re-read and rebuild the edit; never replay it unchanged. Two rejected edits or failed commands in a row escalate the session, so search with h.grep rather than shell grep/findstr (they exit 1 when nothing matches).
 

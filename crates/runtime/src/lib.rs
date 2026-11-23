@@ -5,6 +5,7 @@
 //! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
 
 pub mod actor;
+pub mod behavior_gate;
 mod user_content;
 pub mod early_stop;
 pub mod cache_guard;
@@ -55,6 +56,14 @@ pub use rewind::{
     ReconstructedSessionContext, RestoreApplyHook, RevertOutcome, RevertRequest, RevertTarget,
     StoreHandoffOutcome, StoreRewindSquashOutcome, StoreRewindSquashRequest,
     StoreTurnCommitRequest, TurnCommitOutcome, TxAuditStatus,
+};
+pub use behavior_gate::{
+    apply_hint_to_output, normalize_backend_event, verify_history_stability, ActionSignature,
+    BehaviorGate, BehaviorSoftReject, GateBackendKind, GatePhase, MessageBlockKind,
+    NormalizedHistoryBlock, NormalizedToolEvent, PendingRetryGrant, PreExecDecision,
+    PrecheckContext, RuleId, RulePolicy, RuleState, SoftGateHint, ToolEventKind,
+    BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, DEFAULT_RETRY_GRANT_TTL_MS,
+    DEFAULT_ROLLING_WINDOW_MS, MAX_TEXT_HINT_CHARS,
 };
 pub use slump_guard::{
     SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER,

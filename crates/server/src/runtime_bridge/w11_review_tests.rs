@@ -2175,6 +2175,90 @@ async fn run_code_description_examples_execute_against_real_helpers() {
     assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
 }
 
+// D0: run_code v2 行为范式说明里的每个示例也在真实沙箱和宿主工具上跑一遍，并校验三套 Schema 一致性。
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_code_description_v2_examples_execute_against_real_helpers() {
+    use harness_types::features::{
+        bridge_tool_definitions, readonly_tool_allowed, tool_surface_for_features,
+        RUN_CODE_DESCRIPTION, RUN_CODE_DESCRIPTION_V2,
+    };
+
+    // 1. Verify v2 flag default-off and schema switching
+    let off = HarnessFeatures::ultra_saver();
+    assert!(!off.run_code_desc_v2);
+    let mut on = off.clone();
+    on.run_code_desc_v2 = true;
+    let s_off = tool_surface_for_features(&off);
+    let s_on = tool_surface_for_features(&on);
+    let rc_off = s_off["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_code").unwrap();
+    let rc_on = s_on["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_code").unwrap();
+    assert_eq!(rc_off["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION.trim_end());
+    assert_eq!(rc_on["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION_V2.trim_end());
+
+    // 2. Verify bridge & readonly schemas are consistent with readonly_tool_allowed
+    let bridge_rw = bridge_tool_definitions(false, true, false, false, false);
+    let bridge_ro = bridge_tool_definitions(true, false, true, true, false);
+    let rw_rc = bridge_rw.iter().find(|t| t["name"] == "run_code").unwrap();
+    let ro_rc = bridge_ro.iter().find(|t| t["name"] == "run_code").unwrap();
+    assert_eq!(rw_rc["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION.trim_end());
+    assert!(readonly_tool_allowed("evidence_slice", true));
+    assert!(ro_rc["description"].as_str().unwrap().contains("h.evidence_slice("));
+
+    // 3. Execute all v2 JS examples against the real sandbox
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::create_dir_all(root.join("src")).unwrap();
+    std::fs::write(root.join("src/a.mjs"), "export const a = 'OLD_A';\n").unwrap();
+    std::fs::write(root.join("src/b.mjs"), "export const b = 'OLD_B';\n").unwrap();
+    std::fs::write(root.join("src/util.mjs"), "export function a() {}\nexport async function b() {}\n").unwrap();
+    std::fs::write(root.join("src/config.mjs"), "export default {\n  timeout: 30,\n};\n").unwrap();
+    std::fs::write(root.join("src/counter.mjs"), "export let v = 1;\n").unwrap();
+    std::fs::write(
+        root.join("src/ok.test.mjs"),
+        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
+    )
+    .unwrap();
+
+    let runner = SessionToolRunner::new(
+        sid,
+        "isolated".into(),
+        root.clone(),
+        f.service.store.clone(),
+        Arc::new(Mutex::new({
+            let mut feat = HarnessFeatures::ultra_saver();
+            feat.enable_rationale = false;
+            feat.run_code_desc_v2 = true;
+            feat
+        })),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let blocks: Vec<&str> = RUN_CODE_DESCRIPTION_V2
+        .split("```js\n")
+        .skip(1)
+        .map(|b| b.split("\n```").next().unwrap())
+        .collect();
+    assert_eq!(blocks.len(), 5, "v2 description examples changed; update this test");
+    for (i, code) in blocks.iter().enumerate() {
+        let res = runner
+            .execute(
+                CallId::new(format!("v2-example-{i}")),
+                "run_code".into(),
+                json!({"code": code, "timeout_ms": 60000}),
+                CancellationToken::new(),
+            )
+            .await;
+        assert!(!res.is_error, "v2 example {} failed: {}", i + 1, res.output);
+    }
+    assert!(std::fs::read_to_string(root.join("src/a.mjs")).unwrap().contains("NEW_A"));
+    assert!(std::fs::read_to_string(root.join("src/b.mjs")).unwrap().contains("NEW_B"));
+    assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
+    assert!(std::fs::read_to_string(root.join("src/counter.mjs")).unwrap().contains("v = 2"));
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_and_integrity() {
     let f = Fixture::new();

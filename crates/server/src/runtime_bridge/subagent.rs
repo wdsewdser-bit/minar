@@ -190,7 +190,7 @@ impl SessionToolRunner {
                 .execute_once(call_id.clone(), name.clone(), input.clone(), cancel.clone())
                 .await;
             crate::runtime_bridge::tool_images::retain(&runner,&call_id,&name,&mut result);
-            if name == "subagent" {
+            if name == "subagent" || result.is_behavior_soft_reject() {
                 return result;
             }
             let features = runner.features.lock().expect("features").clone();

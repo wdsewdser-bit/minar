@@ -187,6 +187,28 @@ impl ToolExecResult {
         self
     }
 
+    /// 构造 D4 行为软拒绝结果（独立分类，不计入工具失败或防滑坡升级）。
+    /// Construct an isolated D4 BehaviorSoftReject result.
+    pub fn behavior_soft_reject(reject: &crate::behavior_gate::BehaviorSoftReject) -> Self {
+        let payload = serde_json::json!({
+            "status": "behavior_soft_reject",
+            "code": reject.code,
+            "rule_id": reject.rule_id,
+            "message": reject.message,
+            "retry_hint": reject.retry_hint,
+            "grant_id": reject.grant_id,
+        });
+        Self::ok_readonly(payload.to_string())
+            .with_harness_note("behavior_gate_soft_reject", reject.code.clone())
+    }
+
+    /// 判断是否为 D4 行为软拒绝结果。
+    pub fn is_behavior_soft_reject(&self) -> bool {
+        self.harness_notes
+            .iter()
+            .any(|(src, _)| src == "behavior_gate_soft_reject")
+    }
+
     /// 标记本次调用（例如 `Compact2` 下的 `run_code`）内部执行了成功的 `h.edit`/`h.bash` 操作。
     /// Mark that this tool call executed a successful tracked op (`h.edit`/`h.bash`).
     // TODO(W12): W12 工具层接入 `Compact2` 时在此设置真实内部受追踪操作成功信号。
@@ -2528,6 +2550,7 @@ where
     }
 
     fn observe_tool_slump(&mut self, turn: &mut ActiveTurn, name: &str, res: &mut ToolExecResult) -> Option<SlumpEscalation> {
+        if res.is_behavior_soft_reject() { return None; }
         if self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Subagent { return None; }
                     let mut escalation_record = None;
                     // 逐条重放内部结果，经典工具仍走原判定。/ Replay inner outcomes; preserve classic tool rules.
