@@ -237,6 +237,19 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
     /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
     fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
+    /// 挂载（或卸载）Actor 持有的 D4 BehaviorGate 状态机。
+    fn attach_behavior_gate(
+        &self,
+        _gate: Option<Arc<std::sync::Mutex<crate::behavior_gate::BehaviorGate>>>,
+        _clock: Option<Arc<dyn Clock>>,
+    ) {
+    }
+    /// 同步 Actor 计算的上下文 token 估算及子代理工具面暴露状态。
+    fn on_behavior_gate_context(&self, _context_tokens: u64, _subagent_exposed: bool) {}
+    /// 返回用于流式用量实时回写的原子槽（仅 soft_gate 开启时使用）。
+    fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        None
+    }
     fn execute(
         &self,
         call_id: CallId,
@@ -910,10 +923,20 @@ impl SessionActorHandle {
 
         let pending_slump: bool = config.store.as_ref().map(|store| store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key=?1)", [format!("pending_slump:{}", config.session_id.as_str())], |r|r.get(0))?))).transpose()?.unwrap_or(false);
         let auto_slump_protection=config.store.as_ref().and_then(|s|s.read_with(|c|Ok(c.query_row("SELECT value_json FROM meta WHERE key=?1",[format!("auto_slump_protection:{}",config.session_id.as_str())],|r|r.get::<_,String>(0)).ok())).ok().flatten()).and_then(|s|s.parse().ok()).unwrap_or(0);
+        let behavior_gate = if config.features.soft_gate {
+            let gate = Arc::new(std::sync::Mutex::new(
+                crate::behavior_gate::BehaviorGate::new(),
+            ));
+            tools.attach_behavior_gate(Some(Arc::clone(&gate)), Some(Arc::clone(&config.clock)));
+            Some(gate)
+        } else {
+            None
+        };
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
             features: config.features,
+            behavior_gate,
             tier_router: router,
             slump_guard: SlumpGuard::new(),
             estimated_window_tokens,
@@ -1368,6 +1391,7 @@ struct SessionActor<B, T> {
     session_id: SessionId,
     state: SessionActorState,
     features: HarnessFeatures,
+    behavior_gate: Option<Arc<std::sync::Mutex<crate::behavior_gate::BehaviorGate>>>,
     tier_router: TierRouter,
     slump_guard: SlumpGuard,
     estimated_window_tokens: u64,
@@ -1677,6 +1701,19 @@ where
                 {
                     self.slump_guard.reset();
                     self.set_pending_slump(false);
+                }
+                if features.soft_gate {
+                    if self.behavior_gate.is_none() {
+                        let gate = Arc::new(std::sync::Mutex::new(
+                            crate::behavior_gate::BehaviorGate::new(),
+                        ));
+                        self.tools
+                            .attach_behavior_gate(Some(Arc::clone(&gate)), Some(Arc::clone(&self.clock)));
+                        self.behavior_gate = Some(gate);
+                    }
+                } else if self.behavior_gate.is_some() {
+                    self.behavior_gate = None;
+                    self.tools.attach_behavior_gate(None, None);
                 }
                 self.features = features;
                 let _ = reply.send(Ok(()));
@@ -2301,6 +2338,25 @@ where
                 ));
             }
         }
+        let bg_context_sink = if self.features.soft_gate {
+            let context_tokens = turn
+                .last_usage
+                .as_ref()
+                .map(|u| compute_handoff_input_usage(u).total_input_tokens)
+                .unwrap_or_else(|| self.effective_window_input_tokens().0);
+            let subagent_exposed = tools_schema
+                .get("tools")
+                .and_then(Value::as_array)
+                .is_some_and(|list| {
+                    list.iter()
+                        .any(|t| t.get("name").and_then(Value::as_str) == Some("subagent"))
+                });
+            self.tools
+                .on_behavior_gate_context(context_tokens, subagent_exposed);
+            self.tools.behavior_gate_context_sink()
+        } else {
+            None
+        };
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
@@ -2324,7 +2380,7 @@ where
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no()));
+        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no(), bg_context_sink));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
@@ -4143,6 +4199,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     cancel: CancellationToken,
     store: Option<Arc<Store>>,
     epoch: u64,
+    bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>,
 ) -> Result<StepModelOutput, ProviderError> {
     let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
     if cancel.is_cancelled() {
@@ -4202,6 +4259,12 @@ async fn execute_backend_step<B: RuntimeBackend>(
                         quota_bucket_id: usage.quota_bucket_id.or(prev.quota_bucket_id),
                     },
                 });
+                if let (Some(sink), Some(usage)) = (&bg_context_sink, &last_usage) {
+                    sink.store(
+                        compute_handoff_input_usage(usage).total_input_tokens,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 let changed = meter.usage_is_partial || meter.usage != last_usage;
                 meter.usage = last_usage.clone();
                 meter.usage_is_partial = false;
@@ -4210,6 +4273,12 @@ async fn execute_backend_step<B: RuntimeBackend>(
                 }
             }
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
+                if let Some(sink) = &bg_context_sink {
+                    sink.store(
+                        compute_handoff_input_usage(&usage).total_input_tokens,
+                        std::sync::atomic::Ordering::Relaxed,
+                    );
+                }
                 if last_usage.is_none() && meter.usage.as_ref() != Some(&usage) {
                     meter.usage = Some(usage);
                     meter.usage_is_partial = true;

@@ -588,9 +588,15 @@ output,
                 child.slump_context = Default::default();
                 child.rationale_repairs = Default::default();
                 child.observations = Default::default();
+                child.behavior_gate = Default::default();
+                child.behavior_gate_clock = Default::default();
+                child.behavior_gate_context_tokens = Default::default();
+                child.behavior_gate_subagent_exposed = Default::default();
+                child.behavior_gate_forbids_delegation = Default::default();
                 child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled());
                 let mut features = child.features.lock().expect("features").clone();
                 features.enable_anti_slump = false;
+                features.soft_gate = false;
                 features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
                 features.enable_browser = child.browser.enabled();
                 child.features = Arc::new(Mutex::new(features.clone()));

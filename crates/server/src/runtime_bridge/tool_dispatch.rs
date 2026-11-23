@@ -48,6 +48,11 @@ impl SessionToolRunner {
             observations: Default::default(),
             touched_files: Default::default(),
             delta_read: Default::default(),
+            behavior_gate: Default::default(),
+            behavior_gate_clock: Default::default(),
+            behavior_gate_context_tokens: Default::default(),
+            behavior_gate_subagent_exposed: Default::default(),
+            behavior_gate_forbids_delegation: Default::default(),
             #[cfg(test)]
             subagent_timeout_override_ms: Arc::new(Mutex::new(None)),
         }
@@ -264,12 +269,35 @@ impl ToolRunner for SessionToolRunner {
             .invalidate(reason);
     }
     fn on_turn_context(&self, user_input: String, tier: Tier) {
+        if self.features.lock().expect("features").soft_gate {
+            self.behavior_gate_forbids_delegation.store(
+                text_forbids_delegation(&user_input),
+                std::sync::atomic::Ordering::Relaxed,
+            );
+        }
         let mut context = self.slump_context.lock().expect("slump context");
         context.user_input = user_input;
         context.tier = tier;
         if tier != Tier::Low {
             context.failures.clear();
         }
+    }
+    fn attach_behavior_gate(
+        &self,
+        gate: Option<Arc<Mutex<harness_runtime::BehaviorGate>>>,
+        clock: Option<Arc<dyn harness_runtime::Clock>>,
+    ) {
+        *self.behavior_gate.lock().expect("behavior_gate") = gate;
+        *self.behavior_gate_clock.lock().expect("behavior_gate_clock") = clock;
+    }
+    fn on_behavior_gate_context(&self, context_tokens: u64, subagent_exposed: bool) {
+        self.behavior_gate_context_tokens
+            .store(context_tokens, std::sync::atomic::Ordering::Relaxed);
+        self.behavior_gate_subagent_exposed
+            .store(subagent_exposed, std::sync::atomic::Ordering::Relaxed);
+    }
+    fn behavior_gate_context_sink(&self) -> Option<Arc<std::sync::atomic::AtomicU64>> {
+        Some(Arc::clone(&self.behavior_gate_context_tokens))
     }
     fn readonly_tool_access(&self) -> Option<bool> { self.readonly_tool_access }
 
@@ -343,10 +371,12 @@ impl ToolRunner for SessionToolRunner {
             let repairs = self.rationale_repairs.clone();
             return Box::pin(async move {
                 let result = future.await;
-                repairs
-                    .lock()
-                    .expect("rationale repairs")
-                    .insert(key, Some(result.clone()));
+                let mut map = repairs.lock().expect("rationale repairs");
+                if result.is_behavior_soft_reject() {
+                    map.remove(&key);
+                } else {
+                    map.insert(key, Some(result.clone()));
+                }
                 result
             });
         }
@@ -465,10 +495,28 @@ impl SessionToolRunner {
             }
 
             if name == "subagent" {
+                if features.soft_gate {
+                    self_subagent.behavior_gate_record_subagent_adoption();
+                }
                 return self_subagent.execute_subagent(call_id, input, cancel).await;
             }
 
             if matches!(name.as_str(), "session_logs" | "h.session_logs") {
+                let bg_hint = if features.soft_gate {
+                    match self_subagent.behavior_gate_precheck(
+                        &features,
+                        &call_id,
+                        &name,
+                        &input,
+                        effect_class,
+                        true,
+                    ) {
+                        Ok(hint) => hint,
+                        Err(soft_reject) => return soft_reject,
+                    }
+                } else {
+                    None
+                };
                 let out_val = super::run_code_host::session_logs_result(&self_subagent.store, &session_id, &input);
                 let out_str = serde_json::to_string_pretty(&out_val)
                     .unwrap_or_else(|_| "{}".to_owned());
@@ -490,9 +538,19 @@ impl SessionToolRunner {
                     None,
                     auth::now_ms(),
                 );
+                let model_output = if features.soft_gate {
+                    self_subagent.behavior_gate_postprocess_classic(
+                        &features,
+                        0,
+                        bg_hint.as_ref(),
+                        out_str,
+                    )
+                } else {
+                    out_str
+                };
                 return ToolExecResult {
                     images: Vec::new(),
-                    output: out_str,
+                    output: model_output,
                     is_error: false,
                     applied_file_changes: 0,
                     squash_requested: false,
@@ -506,9 +564,6 @@ impl SessionToolRunner {
 
             // 2. W12 常驻 Node run_code 执行器（独立 vm.createContext + h.* 回调网关与权限门禁）
             if name == "run_code" {
-                let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
-                };
                 let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned)
                 else {
                     let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
@@ -542,6 +597,24 @@ impl SessionToolRunner {
                         harness_notes: Vec::new(),
                     };
                 };
+                let run_code_macro_hint = if features.soft_gate {
+                    match self_subagent.behavior_gate_precheck(
+                        &features,
+                        &call_id,
+                        &name,
+                        &input,
+                        effect_class,
+                        true,
+                    ) {
+                        Ok(hint) => hint,
+                        Err(soft_reject) => return soft_reject,
+                    }
+                } else {
+                    None
+                };
+                let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
+                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
+                };
                 let readonly_tool_access = self_subagent.readonly_tool_access;
                 let squash_transaction = readonly_tool_access.is_none()
                     && input["squash_transaction"].as_bool().unwrap_or(false);
@@ -564,13 +637,17 @@ impl SessionToolRunner {
                 let observations_clone = observations.clone();
                 let managed_id = running_job.as_ref().map(|job| job.id.clone());
 
+                let worker_features = features.clone();
+                let worker_browser = self_subagent.browser.clone();
+                let worker_store = self_subagent.store.clone();
+                let worker_delta_read = Arc::clone(&self_subagent.delta_read);
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
                     // hold the gateway lock while waiting for the runner or a host callback.
                     let mut runner = run_code_runner.lock().expect("run_code_runner");
                     {
                         let mut gw = gateway_clone.lock().expect("gateway");
-                        gw.set_features(features);
+                        gw.set_features(worker_features);
                         let mut b_opts = BatchOptions::with_two_tier();
                         b_opts.squash_transaction = squash_transaction;
                         gw.begin_batch(b_opts)?;
@@ -583,15 +660,15 @@ impl SessionToolRunner {
                         policy: policy_lock,
                         permissions: permissions_clone,
                         gateway: Arc::clone(&gateway_clone),
-                        browser: self_subagent.browser.clone(),
-                        store: self_subagent.store.clone(),
+                        browser: worker_browser,
+                        store: worker_store,
                         tokio_handle,
                         async_cancel,
                         tracked_op_succeeded: false,
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
                         h_summary: Default::default(),
-                        delta_read: Arc::clone(&self_subagent.delta_read),
+                        delta_read: worker_delta_read,
                     };
                     let exec_res = runner.exec(
                         &call_id_str,
@@ -725,9 +802,20 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
+                                let model_output = if features.soft_gate {
+                                    self_subagent.behavior_gate_postprocess_run_code(
+                                        &features,
+                                        report.changes.len(),
+                                        Some(&summary),
+                                        run_code_macro_hint,
+                                        out_str,
+                                    )
+                                } else {
+                                    out_str
+                                };
                                 ToolExecResult {
                                     images: images.clone(),
-                                    output: out_str,
+                                    output: model_output,
                                     is_error: false,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: squash_transaction && report.squash_allowed,
@@ -768,9 +856,20 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
+                                let model_output = if features.soft_gate {
+                                    self_subagent.behavior_gate_postprocess_run_code(
+                                        &features,
+                                        report.changes.len(),
+                                        Some(&summary),
+                                        run_code_macro_hint,
+                                        out_str,
+                                    )
+                                } else {
+                                    out_str
+                                };
                                 ToolExecResult {
                                     images: images.clone(),
-                                    output: out_str,
+                                    output: model_output,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: false,
@@ -804,9 +903,20 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
+                                let model_output = if features.soft_gate {
+                                    self_subagent.behavior_gate_postprocess_run_code(
+                                        &features,
+                                        report.changes.len(),
+                                        Some(&summary),
+                                        run_code_macro_hint,
+                                        out_str,
+                                    )
+                                } else {
+                                    out_str
+                                };
                                 ToolExecResult {
                                     images: images.clone(),
-                                    output: out_str,
+                                    output: model_output,
                                     is_error: true,
                                     applied_file_changes: report.changes.len(),
                                     squash_requested: false,
@@ -838,9 +948,20 @@ impl SessionToolRunner {
                             None,
                             auth::now_ms(),
                         );
+                        let model_output = if features.soft_gate {
+                            self_subagent.behavior_gate_postprocess_run_code(
+                                &features,
+                                0,
+                                None,
+                                run_code_macro_hint,
+                                out_str,
+                            )
+                        } else {
+                            out_str
+                        };
                         ToolExecResult {
                             images: Vec::new(),
-                            output: out_str,
+                            output: model_output,
                             is_error: true,
                             applied_file_changes: 0,
                             squash_requested: false,
@@ -1104,6 +1225,40 @@ impl SessionToolRunner {
                 }
             }
 
+            // 3.5 D4 BehaviorGate（严格位于权限/路径校验及参数/rationale 校验之后、真实执行之前）
+            let classic_bg_hint = if features.soft_gate {
+                let path_safe = if matches!(
+                    canonical_permission_action(&name),
+                    "read" | "write" | "edit" | "grep" | "glob"
+                ) {
+                    input
+                        .get("path")
+                        .and_then(Value::as_str)
+                        .is_none_or(|p| {
+                            harness_tools::files::resolve_workspace_path(
+                                &self_subagent.workspace_root,
+                                p,
+                            )
+                            .is_ok()
+                        })
+                } else {
+                    true
+                };
+                match self_subagent.behavior_gate_precheck(
+                    &features,
+                    &call_id,
+                    &name,
+                    &input,
+                    effect_class,
+                    path_safe,
+                ) {
+                    Ok(hint) => hint,
+                    Err(soft_reject) => return soft_reject,
+                }
+            } else {
+                None
+            };
+
             // 4. 调用真实 ToolGateway（含沙箱边界校验与批次双层静默预检）
             // 4. Execute through real ToolGateway (workspace sandbox + two-tier silent preflight).
             let exec_name = name.clone();
@@ -1262,6 +1417,16 @@ impl SessionToolRunner {
                             }
                         }
                     };
+                    let output = if features.soft_gate {
+                        self_subagent.behavior_gate_postprocess_classic(
+                            &features,
+                            applied_changes,
+                            classic_bg_hint.as_ref(),
+                            output,
+                        )
+                    } else {
+                        output
+                    };
                     ToolExecResult {
                         images,
                         output,
@@ -1310,6 +1475,14 @@ impl SessionToolRunner {
                         None,
                         auth::now_ms(),
                     );
+                    if features.soft_gate
+                        && !matches!(
+                            err,
+                            ToolsError::PermissionDenied(_) | ToolsError::PathEscape { .. }
+                        )
+                    {
+                        self_subagent.behavior_gate_record_no_write();
+                    }
                     ToolExecResult {
                         images: Vec::new(),
                         output: msg,
@@ -1429,6 +1602,23 @@ async fn execute_mcp_tool(
         }
     }
 
+    let features = runner.features.lock().expect("features").clone();
+    let mcp_bg_hint = if features.soft_gate {
+        match runner.behavior_gate_precheck(
+            &features,
+            call_id,
+            qualified_name,
+            &input,
+            effect_class,
+            true,
+        ) {
+            Ok(hint) => hint,
+            Err(soft_reject) => return soft_reject,
+        }
+    } else {
+        None
+    };
+
     let mcp_cancel = harness_tools::jobs::CancelToken::new();
     let mcp_cancel_trigger = mcp_cancel.clone();
     let call_fut = host.call_tool(
@@ -1464,9 +1654,19 @@ async fn execute_mcp_tool(
                 None,
                 auth::now_ms(),
             );
+            let model_output = if features.soft_gate {
+                runner.behavior_gate_postprocess_classic(
+                    &features,
+                    0,
+                    mcp_bg_hint.as_ref(),
+                    out.output,
+                )
+            } else {
+                out.output
+            };
             ToolExecResult {
                 images: out.images,
-                output: out.output,
+                output: model_output,
                 is_error: out.is_error,
                 applied_file_changes: 0,
                 squash_requested: false,
@@ -1581,5 +1781,493 @@ fn build_tool_state_meta(
         }
         _ => None,
     }
+}
+
+impl SessionToolRunner {
+    fn behavior_gate_now_ms(&self) -> u64 {
+        if let Some(clock) = self
+            .behavior_gate_clock
+            .lock()
+            .expect("behavior_gate_clock")
+            .as_ref()
+        {
+            clock.now_ms().max(0) as u64
+        } else {
+            auth::now_ms().max(0) as u64
+        }
+    }
+
+    fn ensure_behavior_gate(&self) -> Arc<Mutex<harness_runtime::BehaviorGate>> {
+        let mut slot = self.behavior_gate.lock().expect("behavior_gate");
+        if let Some(existing) = slot.as_ref() {
+            return Arc::clone(existing);
+        }
+        let created = Arc::new(Mutex::new(harness_runtime::BehaviorGate::new()));
+        *slot = Some(Arc::clone(&created));
+        created
+    }
+
+    pub(super) fn behavior_gate_record_subagent_adoption(&self) {
+        let gate_arc = self.ensure_behavior_gate();
+        let mut gate = gate_arc.lock().expect("behavior_gate lock");
+        gate.record_positive_adoption(
+            &self.session_id,
+            &harness_runtime::RuleId::SubagentDelegation,
+        );
+    }
+
+    fn behavior_gate_record_no_write(&self) {
+        let gate_arc = self.ensure_behavior_gate();
+        let mut gate = gate_arc.lock().expect("behavior_gate lock");
+        gate.record_no_write_step(&self.session_id);
+    }
+
+    pub(super) fn behavior_gate_precheck(
+        &self,
+        features: &HarnessFeatures,
+        call_id: &CallId,
+        name: &str,
+        input: &Value,
+        effect_class: &str,
+        permission_ok: bool,
+    ) -> std::result::Result<Option<harness_runtime::SoftGateHint>, ToolExecResult> {
+        if !features.soft_gate {
+            return Ok(None);
+        }
+        let gate_arc = self.ensure_behavior_gate();
+        let now_ms = self.behavior_gate_now_ms();
+        let signature = build_action_signature(name, input);
+        let repeat_key = build_repeat_key(name, input);
+        let context_tokens = self
+            .behavior_gate_context_tokens
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let subagent_exposed = self
+            .behavior_gate_subagent_exposed
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let forbids_delegation = self
+            .behavior_gate_forbids_delegation
+            .load(std::sync::atomic::Ordering::Relaxed);
+
+        let ctx = harness_runtime::PrecheckContext {
+            permission_ok,
+            params_and_rationale_ok: true,
+            in_ptc_inner: false,
+            user_forbids_delegation: forbids_delegation,
+            now_ms,
+        };
+        if !permission_ok {
+            return Ok(None);
+        }
+
+        let mut gate = gate_arc.lock().expect("behavior_gate lock");
+        if let Some(matching_rule) =
+            gate.has_matching_pending_retry(&self.session_id, &signature, now_ms)
+        {
+            let _ = gate.evaluate_pre_exec(
+                features,
+                &self.session_id,
+                matching_rule,
+                signature,
+                true,
+                "",
+                None,
+                ctx,
+            );
+            if let Some(k) = repeat_key {
+                gate.record_executed_key(&self.session_id, k);
+            }
+            return Ok(None);
+        }
+
+        let mut hint: Option<harness_runtime::SoftGateHint> = None;
+
+        // 1) NoStateChangeRepeat
+        if let Some(ref key) = repeat_key {
+            if gate.check_repeat_since_write(&self.session_id, key) {
+                match gate.evaluate_pre_exec(
+                    features,
+                    &self.session_id,
+                    harness_runtime::RuleId::NoStateChangeRepeat,
+                    signature.clone(),
+                    true,
+                    "自上次文件写入以来重复调用了相同参数操作；建议先调整参数范围或改用更直接的工具路径。",
+                    Some(canonical_permission_action(name).to_owned()),
+                    ctx,
+                ) {
+                    harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
+                        emit_behavior_soft_reject_state(
+                            &self.dispatcher,
+                            &self.session_id,
+                            call_id,
+                            name,
+                            effect_class,
+                            &rej,
+                        );
+                        return Err(ToolExecResult::behavior_soft_reject(&rej));
+                    }
+                    harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
+                        if hint.is_none() {
+                            hint = pending_hint;
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // 2) HighContextStall
+        let streak = gate.no_write_streak(&self.session_id);
+        if context_tokens >= 90_000 && streak >= 6 {
+            let suggested = if subagent_exposed {
+                Some("subagent".to_owned())
+            } else {
+                Some("h.edit / h.write".to_owned())
+            };
+            match gate.evaluate_pre_exec(
+                features,
+                &self.session_id,
+                harness_runtime::RuleId::HighContextStall,
+                signature.clone(),
+                true,
+                "高上下文（>=90k tokens）下连续多步未产生有效文件修改；请先收敛目标并推进修改或验证，避免持续只读空转。",
+                suggested,
+                ctx,
+            ) {
+                harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
+                    emit_behavior_soft_reject_state(
+                        &self.dispatcher,
+                        &self.session_id,
+                        call_id,
+                        name,
+                        effect_class,
+                        &rej,
+                    );
+                    return Err(ToolExecResult::behavior_soft_reject(&rej));
+                }
+                harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
+                    if hint.is_none() {
+                        hint = pending_hint;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 3) SubagentDelegation
+        if subagent_exposed
+            && !forbids_delegation
+            && !is_mutating_tool(name)
+            && name != "subagent"
+            && context_tokens >= 60_000
+            && streak >= 8
+        {
+            match gate.evaluate_pre_exec(
+                features,
+                &self.session_id,
+                harness_runtime::RuleId::SubagentDelegation,
+                signature.clone(),
+                true,
+                "高上下文多步只读侦察可委派只读 subagent 隔离上下文；如仍需亲自确认，可直接重试原调用。",
+                Some("subagent".to_owned()),
+                ctx,
+            ) {
+                harness_runtime::PreExecDecision::BehaviorSoftReject(rej) => {
+                    emit_behavior_soft_reject_state(
+                        &self.dispatcher,
+                        &self.session_id,
+                        call_id,
+                        name,
+                        effect_class,
+                        &rej,
+                    );
+                    return Err(ToolExecResult::behavior_soft_reject(&rej));
+                }
+                harness_runtime::PreExecDecision::Allow { pending_hint, .. } => {
+                    if hint.is_none() {
+                        hint = pending_hint;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 4) Classic tool MicroHintOnly (non-run_code)
+        if name != "run_code" && hint.is_none() {
+            let micro = classic_micro_hint_spec(name, input);
+            if let Some((msg, api)) = micro {
+                if let harness_runtime::PreExecDecision::Allow { pending_hint, .. } = gate
+                    .evaluate_pre_exec(
+                        features,
+                        &self.session_id,
+                        harness_runtime::RuleId::MicroHintOnly,
+                        signature,
+                        true,
+                        msg,
+                        Some(api.to_owned()),
+                        ctx,
+                    )
+                {
+                    hint = pending_hint;
+                }
+            }
+        }
+
+        if let Some(k) = repeat_key {
+            gate.record_executed_key(&self.session_id, k);
+        }
+        Ok(hint)
+    }
+
+    fn behavior_gate_postprocess_run_code(
+        &self,
+        features: &HarnessFeatures,
+        applied_changes: usize,
+        h_summary: Option<&super::run_code_host::HSummary>,
+        macro_hint: Option<harness_runtime::SoftGateHint>,
+        output: String,
+    ) -> String {
+        if !features.soft_gate {
+            return output;
+        }
+        let gate_arc = self.ensure_behavior_gate();
+        let now_ms = self.behavior_gate_now_ms();
+        let forbids_delegation = self
+            .behavior_gate_forbids_delegation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ctx = harness_runtime::PrecheckContext {
+            permission_ok: true,
+            params_and_rationale_ok: true,
+            in_ptc_inner: false,
+            user_forbids_delegation: forbids_delegation,
+            now_ms,
+        };
+        let mut gate = gate_arc.lock().expect("behavior_gate lock");
+        if applied_changes > 0 {
+            gate.record_effective_write(&self.session_id);
+        } else {
+            gate.record_no_write_step(&self.session_id);
+        }
+        let micro_hint = if let Some(summary) = h_summary {
+            let spec = run_code_micro_hint_spec(summary);
+            match spec {
+                Some((msg, api)) => gate.evaluate_post_result(
+                    features,
+                    &self.session_id,
+                    harness_runtime::RuleId::MicroHintOnly,
+                    harness_runtime::ActionSignature::new("run_code", "micro"),
+                    true,
+                    msg,
+                    Some(api.to_owned()),
+                    ctx,
+                ),
+                None => gate.evaluate_post_result(
+                    features,
+                    &self.session_id,
+                    harness_runtime::RuleId::MicroHintOnly,
+                    harness_runtime::ActionSignature::new("run_code", "micro"),
+                    false,
+                    "",
+                    None,
+                    ctx,
+                ),
+            }
+        } else {
+            None
+        };
+        let final_hint = macro_hint.as_ref().or(micro_hint.as_ref());
+        harness_runtime::apply_hint_to_output(features, &output, final_hint, false)
+    }
+
+    pub(super) fn behavior_gate_postprocess_classic(
+        &self,
+        features: &HarnessFeatures,
+        applied_changes: usize,
+        pending_hint: Option<&harness_runtime::SoftGateHint>,
+        output: String,
+    ) -> String {
+        if !features.soft_gate {
+            return output;
+        }
+        let gate_arc = self.ensure_behavior_gate();
+        {
+            let mut gate = gate_arc.lock().expect("behavior_gate lock");
+            if applied_changes > 0 {
+                gate.record_effective_write(&self.session_id);
+            } else {
+                gate.record_no_write_step(&self.session_id);
+            }
+        }
+        harness_runtime::apply_hint_to_output(features, &output, pending_hint, false)
+    }
+}
+
+fn emit_behavior_soft_reject_state(
+    dispatcher: &Dispatcher,
+    session_id: &str,
+    call_id: &CallId,
+    name: &str,
+    effect_class: &str,
+    reject: &harness_runtime::BehaviorSoftReject,
+) {
+    append_observed_event(
+        dispatcher,
+        session_id,
+        "tool.state",
+        None,
+        json!({
+            "call_id": call_id.as_str(),
+            "state": "behavior_soft_reject",
+            "name": name,
+            "effect_class": effect_class,
+            "code": reject.code,
+            "rule_id": reject.rule_id,
+            "message": reject.message,
+        }),
+        None,
+        auth::now_ms(),
+    );
+}
+
+fn text_forbids_delegation(user_input: &str) -> bool {
+    let lower = user_input.to_ascii_lowercase();
+    user_input.contains("不要委派")
+        || user_input.contains("别委派")
+        || user_input.contains("不要使用子代理")
+        || user_input.contains("不用子代理")
+        || user_input.contains("亲自执行")
+        || lower.contains("do not delegate")
+        || lower.contains("don't delegate")
+        || lower.contains("no subagent")
+        || lower.contains("without delegating")
+}
+
+fn build_action_signature(name: &str, input: &Value) -> harness_runtime::ActionSignature {
+    let canonical = canonical_permission_action(name);
+    match canonical {
+        "run_code" => harness_runtime::ActionSignature::new("run_code", "main"),
+        "read" => harness_runtime::ActionSignature::new(
+            "read_file",
+            input.get("path").and_then(Value::as_str).unwrap_or(""),
+        ),
+        "grep" => harness_runtime::ActionSignature::new(
+            "grep_search",
+            input
+                .get("path")
+                .or_else(|| input.get("pattern"))
+                .and_then(Value::as_str)
+                .unwrap_or(""),
+        ),
+        "glob" => harness_runtime::ActionSignature::new(
+            "glob_search",
+            input.get("pattern").and_then(Value::as_str).unwrap_or(""),
+        ),
+        "bash" => harness_runtime::ActionSignature::new(
+            "bash_exec",
+            input
+                .get("cmd")
+                .or_else(|| input.get("command"))
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .split_whitespace()
+                .next()
+                .unwrap_or(""),
+        ),
+        "edit" | "write" => harness_runtime::ActionSignature::new(
+            "file_write",
+            input.get("path").and_then(Value::as_str).unwrap_or(""),
+        ),
+        other => harness_runtime::ActionSignature::new(other, ""),
+    }
+}
+
+fn build_repeat_key(name: &str, input: &Value) -> Option<String> {
+    let canonical = canonical_permission_action(name);
+    if canonical == "run_code" {
+        let code = input.get("code").and_then(Value::as_str)?.trim();
+        if code.is_empty() {
+            return None;
+        }
+        return Some(format!(
+            "run_code:{}",
+            blake3::hash(code.as_bytes()).to_hex()
+        ));
+    }
+    let mut normalized = input.clone();
+    if let Some(obj) = normalized.as_object_mut() {
+        obj.remove("rationale");
+        obj.remove("timeout_ms");
+        obj.remove("background");
+    }
+    Some(format!("{canonical}:{normalized}"))
+}
+
+fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &'static str)> {
+    match canonical_permission_action(name) {
+        "grep" => {
+            let has_ctx = input
+                .get("context_lines")
+                .and_then(Value::as_u64)
+                .is_some_and(|n| n > 0)
+                || input
+                    .get("before")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0)
+                || input
+                    .get("after")
+                    .and_then(Value::as_u64)
+                    .is_some_and(|n| n > 0);
+            (!has_ctx).then_some((
+                "grep 未传 context_lines；传 context_lines: 3 可直接获得命中上下文与 rev_short。",
+                "grep({ pattern, path, context_lines: 3 })",
+            ))
+        }
+        "read" => {
+            let has_range = input.get("start").is_some_and(|v| !v.is_null())
+                || input.get("end").is_some_and(|v| !v.is_null())
+                || input
+                    .get("outline_only")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(false);
+            (!has_range).then_some((
+                "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
+                "read({ path, start, end })",
+            ))
+        }
+        _ => None,
+    }
+}
+
+fn run_code_micro_hint_spec(
+    summary: &super::run_code_host::HSummary,
+) -> Option<(&'static str, &'static str)> {
+    if summary.grep.calls > 0
+        && summary.grep.context_lines_calls == 0
+        && summary.grep.before_calls == 0
+        && summary.grep.after_calls == 0
+    {
+        return Some((
+            "h.grep 未带 context_lines；传 context_lines: 3 可直接获得命中上下文与 rev_short，省去额外 h.read 往返。",
+            "h.grep(pattern, { path, context_lines: 3 })",
+        ));
+    }
+    if summary.read.whole_file_calls > 0 {
+        return Some((
+            "h.read 读取了整文件；如已知目标区域，可用 start/end 分段或 outline_only: true 减少上下文开销。",
+            "h.read(path, { start, end })",
+        ));
+    }
+    if summary.read.overlap_calls > 0 {
+        return Some((
+            "本次 run_code 内存在重叠区间重复 h.read；可复用已有行号切片并合并读取范围。",
+            "h.read(path, { start, end })",
+        ));
+    }
+    if summary.total_calls == 1 {
+        return Some((
+            "本次 run_code 仅执行了 1 次 h.* 调用；可在同一段脚本内组合搜索、读取与校验以减少往返轮次。",
+            "await h.grep(...); await h.read(...);",
+        ));
+    }
+    None
 }
 

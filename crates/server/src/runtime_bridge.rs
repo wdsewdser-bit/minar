@@ -332,6 +332,11 @@ pub struct SessionToolRunner {
     /// 本会话读写过的文件相对路径列表（去重保序），供预取递归候选收集使用。
     touched_files: Arc<Mutex<Vec<String>>>,
     delta_read: Arc<Mutex<harness_tools::DeltaReadLedger>>,
+    behavior_gate: Arc<Mutex<Option<Arc<Mutex<harness_runtime::BehaviorGate>>>>>,
+    behavior_gate_clock: Arc<Mutex<Option<Arc<dyn harness_runtime::Clock>>>>,
+    behavior_gate_context_tokens: Arc<std::sync::atomic::AtomicU64>,
+    behavior_gate_subagent_exposed: Arc<std::sync::atomic::AtomicBool>,
+    behavior_gate_forbids_delegation: Arc<std::sync::atomic::AtomicBool>,
     #[cfg(test)]
     subagent_timeout_override_ms: Arc<Mutex<Option<u64>>>,
 }
@@ -543,6 +548,8 @@ mod thinking_tests;
 #[cfg(test)]
 #[path = "runtime_bridge/tool_image_tests.rs"]
 mod tool_image_tests;
+#[cfg(test)]
+mod d4_behavior_gate_tests;
 #[cfg(test)]
 mod w11_review_tests;
 #[cfg(test)]

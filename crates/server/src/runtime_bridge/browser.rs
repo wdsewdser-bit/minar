@@ -120,6 +120,15 @@ pub(super) async fn execute(
     {
         return record(runner, call, name, failure(e.to_string()));
     }
+    let features = runner.features.lock().expect("features").clone();
+    let bg_hint = if features.soft_gate {
+        match runner.behavior_gate_precheck(&features, call, name, &args, "exec", true) {
+            Ok(hint) => hint,
+            Err(soft_reject) => return soft_reject,
+        }
+    } else {
+        None
+    };
     let browser = runner.browser.clone();
     let store = runner.store.clone();
     let c = CancelToken::new();
@@ -137,7 +146,11 @@ pub(super) async fn execute(
         Ok(Err(e)) => failure(e.to_string()),
         Err(e) => failure(e.to_string()),
     };
-    record(runner, call, name, result)
+    let mut out = record(runner, call, name, result);
+    if features.soft_gate {
+        out.output = runner.behavior_gate_postprocess_classic(&features, 0, bg_hint.as_ref(), out.output);
+    }
+    out
 }
 fn record(
     runner: &SessionToolRunner,

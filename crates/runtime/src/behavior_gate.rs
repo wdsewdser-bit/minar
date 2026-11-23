@@ -7,7 +7,7 @@
 //! - 前置严格次序：权限/路径安全校验 -> 参数结构与 `enable_rationale` -> BehaviorGate -> 实际工具执行。
 //! - `BehaviorSoftReject` 与 `ToolsError/PreflightFailed`、`observe_tool_slump`、子代理 `execute_observed` 完全隔离。
 
-use std::collections::{HashMap, VecDeque};
+use std::collections::{HashMap, HashSet, VecDeque};
 
 use harness_types::HarnessFeatures;
 use serde::{Deserialize, Serialize};
@@ -227,6 +227,8 @@ pub struct BehaviorGate {
     states: HashMap<(String, RuleId), RuleState>,
     policies: HashMap<RuleId, RulePolicy>,
     next_grant_id: u64,
+    no_write_streak: HashMap<String, u32>,
+    seen_since_write: HashMap<String, HashSet<String>>,
 }
 
 impl BehaviorGate {
@@ -447,6 +449,95 @@ impl BehaviorGate {
             if state.phase == GatePhase::PendingRetry {
                 state.phase = GatePhase::Warned;
             }
+        }
+    }
+
+    /// 记录一次未产生有效文件修改的顶层工具执行，返回当前连续无写入步数。
+    pub fn record_no_write_step(&mut self, session_id: &str) -> u32 {
+        let entry = self.no_write_streak.entry(session_id.to_owned()).or_insert(0);
+        *entry = entry.saturating_add(1);
+        *entry
+    }
+
+    /// 获取当前会话连续无有效文件修改步数。
+    pub fn no_write_streak(&self, session_id: &str) -> u32 {
+        self.no_write_streak.get(session_id).copied().unwrap_or(0)
+    }
+
+    /// 记录一次有效文件修改：清零无写入计数与重复操作集合，并重置滞留/重复规则 streak。
+    pub fn record_effective_write(&mut self, session_id: &str) {
+        self.no_write_streak.insert(session_id.to_owned(), 0);
+        self.seen_since_write.remove(session_id);
+        self.record_positive_adoption(session_id, &RuleId::HighContextStall);
+        self.record_positive_adoption(session_id, &RuleId::NoStateChangeRepeat);
+    }
+
+    /// 判断逻辑键自上次有效文件修改以来是否已经执行过（只读判定，不记录）。
+    pub fn check_repeat_since_write(&self, session_id: &str, key: &str) -> bool {
+        self.seen_since_write
+            .get(session_id)
+            .is_some_and(|set| set.contains(key))
+    }
+
+    /// 在确认允许执行后记录已执行的逻辑键（软拒绝时不调用，避免污染重复计数）。
+    pub fn record_executed_key(&mut self, session_id: &str, key: String) {
+        self.seen_since_write
+            .entry(session_id.to_owned())
+            .or_default()
+            .insert(key);
+    }
+
+    /// 查找是否存在匹配当前动作签名的未过期一次性放行凭证。
+    pub fn has_matching_pending_retry(
+        &self,
+        session_id: &str,
+        signature: &ActionSignature,
+        now_ms: u64,
+    ) -> Option<RuleId> {
+        self.states.iter().find_map(|((sid, rule_id), state)| {
+            if sid != session_id || state.phase != GatePhase::PendingRetry {
+                return None;
+            }
+            let grant = state.pending_retry.as_ref()?;
+            if now_ms >= grant.expires_at_ms {
+                return None;
+            }
+            grant.signature.matches(signature).then(|| rule_id.clone())
+        })
+    }
+
+    /// 执行后结果评价（用于 `MicroHintOnly` 等仅提示规则，绝不触发软拒绝）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn evaluate_post_result(
+        &mut self,
+        features: &HarnessFeatures,
+        session_id: &str,
+        rule_id: RuleId,
+        signature: ActionSignature,
+        hit_detected: bool,
+        hint_message: impl Into<String>,
+        suggested_api: Option<String>,
+        ctx: PrecheckContext,
+    ) -> Option<SoftGateHint> {
+        if !features.soft_gate {
+            return None;
+        }
+        if !hit_detected {
+            self.record_positive_adoption(session_id, &rule_id);
+            return None;
+        }
+        match self.evaluate_pre_exec(
+            features,
+            session_id,
+            rule_id,
+            signature,
+            true,
+            hint_message,
+            suggested_api,
+            ctx,
+        ) {
+            PreExecDecision::Allow { pending_hint, .. } => pending_hint,
+            _ => None,
         }
     }
 }
