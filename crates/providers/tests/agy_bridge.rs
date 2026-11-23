@@ -1497,3 +1497,108 @@ fn thinking_transcript_poll_is_visible_before_done_and_not_replayed() {
  std::fs::write(logs.join("transcript_full.jsonl"),r#"{"step_index":1,"type":"PLANNER_RESPONSE","thinking":"public thought","content":"answer"}"#).unwrap();
  let events=parser.poll_thinking();assert!(events.iter().any(|e|matches!(e,Ok(BackendEvent::Model(ModelEvent::ReasoningDelta{text})) if text=="public thought")));assert!(!parser.saw_result);assert!(parser.poll_thinking().is_empty());
 }
+
+#[test]
+fn d4_agy_history_restore_stable_after_soft_reject_and_hint() {
+    let lines = vec![
+        json!({"event": "init", "conversation_id": "conv-d4-restore-1"}).to_string(),
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-d4-restore-1",
+                "step_index": 1,
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_code",
+                "tool_info": {"parameters": {"code": "await h.write('x.txt', '1')"}}
+            }
+        }).to_string(),
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-d4-restore-1",
+                "step_index": 1,
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "run_code",
+                "tool_info": {
+                    "output": json!({
+                        "status": "behavior_soft_reject",
+                        "code": "BEHAVIOR_SOFT_REJECT",
+                        "rule": "high_context_stall"
+                    }).to_string()
+                }
+            }
+        }).to_string(),
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-d4-restore-1",
+                "step_index": 2,
+                "step_type": "tool",
+                "state": "ACTIVE",
+                "tool_name": "run_code",
+                "tool_info": {"parameters": {"code": "return await h.read('a.txt')"}}
+            }
+        }).to_string(),
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-d4-restore-1",
+                "step_index": 2,
+                "step_type": "tool",
+                "state": "DONE",
+                "tool_name": "run_code",
+                "tool_info": {
+                    "output": json!({
+                        "ok": true,
+                        "value": {"lines": 1},
+                        "_harness_hint": {"rule": "micro_hint_only", "phase": "warned"}
+                    }).to_string()
+                }
+            }
+        }).to_string(),
+        json!({
+            "event": "step_update",
+            "step_update": {
+                "conversation_id": "conv-d4-restore-1",
+                "step_index": 3,
+                "step_type": "agent_response",
+                "state": "DONE",
+                "text_delta": "done"
+            }
+        }).to_string(),
+        json!({
+            "event": "result",
+            "result": {"conversation_id": "conv-d4-restore-1", "status": "SUCCESS", "response": "done"}
+        }).to_string(),
+    ];
+
+    let replay = |raw_lines: &[String]| {
+        let mut parser = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+        let mut events = Vec::new();
+        for line in raw_lines {
+            events.extend(parser.feed_line(line).into_iter().map(|r| format!("{r:?}")));
+        }
+        (events, parser.active_tool.clone(), parser.had_tool_step, parser.conversation_id.clone())
+    };
+
+    let (ev1, active1, had1, conv1) = replay(&lines);
+    let (ev2, active2, had2, conv2) = replay(&lines);
+    assert_eq!(ev1, ev2, "reloaded AGY history events must be identical");
+    assert_eq!(active1, None, "all AGY tool steps must be closed");
+    assert_eq!(active2, None);
+    assert!(had1 && had2);
+    assert_eq!(conv1, conv2);
+
+    let mut p_check = AgyStreamParser::new("gemini-4-hydrogen-low", "1.5.9", None);
+    let tool_calls: Vec<String> = lines
+        .iter()
+        .flat_map(|l| p_check.feed_line(l))
+        .filter_map(|ev| match ev {
+            Ok(BackendEvent::Model(ModelEvent::ToolCall { call_id, .. })) => Some(call_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls, vec!["conv-d4-restore-1:1".to_owned(), "conv-d4-restore-1:2".to_owned()]);
+}

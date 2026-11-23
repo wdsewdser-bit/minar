@@ -1666,3 +1666,115 @@ async fn n3_base_url_endpoint_joining_supports_root_v1_and_full_url() {
         );
     }
 }
+
+#[test]
+fn d4_native_history_restore_stable_after_soft_reject_and_hint() {
+    let provider = AnthropicProvider::new(anthropic_test_config());
+    let mut req = base_prepared_request("anthropic", "claude-sonnet-5-5");
+    req.messages = vec![
+        sample_message("u1", 1, Role::User, vec![Block::Text { text: "inspect files".into() }], true, false),
+        sample_message(
+            "a1",
+            2,
+            Role::Assistant,
+            vec![
+                Block::Reasoning { text: "step 1".into(), signature: Some("sig-d4-1".into()) },
+                Block::ToolUse {
+                    call_id: CallId::new("call_soft_1"),
+                    name: "run_code".into(),
+                    input: json!({"code": "await h.write('x.txt', '1')"}),
+                    rationale: None,
+                },
+            ],
+            true,
+            false,
+        ),
+        sample_message(
+            "t1",
+            3,
+            Role::Tool,
+            vec![Block::ToolResult {
+                call_id: CallId::new("call_soft_1"),
+                content: json!({
+                    "status": "behavior_soft_reject",
+                    "code": "BEHAVIOR_SOFT_REJECT",
+                    "rule": "high_context_stall",
+                    "message": "soft reject"
+                })
+                .to_string(),
+                is_error: false,
+                images: Vec::new(),
+                artifact_ref: None,
+            }],
+            true,
+            false,
+        ),
+        sample_message(
+            "a2",
+            4,
+            Role::Assistant,
+            vec![Block::ToolUse {
+                call_id: CallId::new("call_hint_2"),
+                name: "run_code".into(),
+                input: json!({"code": "return await h.read('a.txt')"}),
+                rationale: None,
+            }],
+            true,
+            false,
+        ),
+        sample_message(
+            "t2",
+            5,
+            Role::Tool,
+            vec![Block::ToolResult {
+                call_id: CallId::new("call_hint_2"),
+                content: json!({
+                    "ok": true,
+                    "value": {"lines": 1},
+                    "_harness_hint": {"rule": "micro_hint_only", "phase": "warned", "message": "combine reads"}
+                })
+                .to_string(),
+                is_error: false,
+                images: Vec::new(),
+                artifact_ref: None,
+            }],
+            true,
+            false,
+        ),
+        sample_message("a3", 6, Role::Assistant, vec![Block::Text { text: "done".into() }], true, false),
+        sample_message("u2", 7, Role::User, vec![Block::Text { text: "continue".into() }], false, false),
+    ];
+
+    let p1 = provider.build_payload(&req).unwrap();
+    let p2 = provider.build_payload(&req).unwrap();
+    assert_eq!(p1["messages"], p2["messages"], "reloaded native history must stay identical");
+
+    let msgs = p1["messages"].as_array().unwrap();
+    let mut tool_use_ids = Vec::new();
+    let mut tool_result_ids = Vec::new();
+    for (idx, msg) in msgs.iter().enumerate() {
+        let blocks = msg["content"].as_array().unwrap();
+        let uses: Vec<&str> = blocks
+            .iter()
+            .filter(|b| b["type"] == "tool_use")
+            .filter_map(|b| b["id"].as_str())
+            .collect();
+        if !uses.is_empty() {
+            assert_eq!(msg["role"], "assistant");
+            let next_blocks = msgs[idx + 1]["content"].as_array().unwrap();
+            assert_eq!(msgs[idx + 1]["role"], "user");
+            let next_results: Vec<&str> = next_blocks
+                .iter()
+                .filter(|b| b["type"] == "tool_result")
+                .filter_map(|b| b["tool_use_id"].as_str())
+                .collect();
+            assert_eq!(uses, next_results, "tool_use/tool_result pairing broken at msg {idx}");
+            tool_use_ids.extend(uses.iter().map(|s| (*s).to_owned()));
+        }
+        for b in blocks.iter().filter(|b| b["type"] == "tool_result") {
+            tool_result_ids.push(b["tool_use_id"].as_str().unwrap().to_owned());
+        }
+    }
+    assert_eq!(tool_use_ids, vec!["call_soft_1".to_owned(), "call_hint_2".to_owned()]);
+    assert_eq!(tool_result_ids, tool_use_ids, "tool_result must not duplicate or orphan");
+}

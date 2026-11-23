@@ -1913,3 +1913,105 @@ async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
     let items = regression_drain(stream).await;
     assert!(!items.iter().any(|i| matches!(i, Err(ProviderError::Transport { message, .. }) if message.contains("timed out"))), "{items:?}");
 }
+
+#[test]
+fn d4_claude_history_restore_stable_after_soft_reject_and_hint() {
+    let lines = vec![
+        json!({"type": "system", "subtype": "init", "session_id": "claude-d4-restore-1"}).to_string(),
+        json!({
+            "type": "assistant",
+            "uuid": "u-asst-1",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_1",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    {"type": "thinking", "thinking": "step 1", "signature": "sig-c-1"},
+                    {"type": "tool_use", "id": "tu_soft_1", "name": "mcp__harness__run_code", "input": {"code": "await h.write('x.txt','1')"}}
+                ]
+            }
+        }).to_string(),
+        json!({
+            "type": "user",
+            "uuid": "u-user-1",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu_soft_1",
+                    "is_error": false,
+                    "content": json!({
+                        "status": "behavior_soft_reject",
+                        "code": "BEHAVIOR_SOFT_REJECT",
+                        "rule": "high_context_stall"
+                    }).to_string()
+                }]
+            }
+        }).to_string(),
+        json!({
+            "type": "assistant",
+            "uuid": "u-asst-2",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_2",
+                "model": "claude-sonnet-5-5",
+                "content": [
+                    {"type": "tool_use", "id": "tu_hint_2", "name": "mcp__harness__run_code", "input": {"code": "return await h.read('a.txt')"}}
+                ]
+            }
+        }).to_string(),
+        json!({
+            "type": "user",
+            "uuid": "u-user-2",
+            "message": {
+                "content": [{
+                    "type": "tool_result",
+                    "tool_use_id": "tu_hint_2",
+                    "is_error": false,
+                    "content": json!({
+                        "ok": true,
+                        "value": {"lines": 1},
+                        "_harness_hint": {"rule": "micro_hint_only", "phase": "warned"}
+                    }).to_string()
+                }]
+            }
+        }).to_string(),
+        json!({
+            "type": "assistant",
+            "uuid": "u-asst-3",
+            "parent_tool_use_id": null,
+            "message": {
+                "id": "msg_3",
+                "model": "claude-sonnet-5-5",
+                "content": [{"type": "text", "text": "done"}]
+            }
+        }).to_string(),
+        json!({"type": "result", "subtype": "success", "is_error": false, "result": "done"}).to_string(),
+    ];
+
+    let replay = |raw_lines: &[String]| {
+        let mut parser = ClaudeStreamParser::new();
+        let mut events = Vec::new();
+        for line in raw_lines {
+            events.extend(parser.feed_line(line).into_iter().map(|r| format!("{r:?}")));
+        }
+        (events, parser.safe_rewind_anchor().map(str::to_owned), parser.claude_session_id().map(str::to_owned))
+    };
+
+    let (ev1, anchor1, sid1) = replay(&lines);
+    let (ev2, anchor2, sid2) = replay(&lines);
+    assert_eq!(ev1, ev2, "reloaded Claude history events must be identical");
+    assert_eq!(anchor1, anchor2);
+    assert_eq!(sid1, sid2);
+    assert_eq!(anchor1.as_deref(), Some("u-asst-3"), "closed tool_use/tool_result pairs must advance safe anchor");
+
+    let mut p_check = ClaudeStreamParser::new();
+    let tool_calls: Vec<String> = lines
+        .iter()
+        .flat_map(|l| p_check.feed_line(l))
+        .filter_map(|ev| match ev {
+            Ok(BackendEvent::Model(ModelEvent::ToolCall { call_id, .. })) => Some(call_id.as_str().to_owned()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(tool_calls, vec!["tu_soft_1".to_owned(), "tu_hint_2".to_owned()]);
+}
