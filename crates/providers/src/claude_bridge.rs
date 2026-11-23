@@ -233,6 +233,19 @@ pub fn resolve_node_bin(configured: Option<&Path>) -> PathBuf {
     PathBuf::from("node")
 }
 
+pub const CLAUDE_BRIDGE_DEPS_MISSING_HINT: &str =
+    "Claude 桥依赖未安装：在 bridge/claude 下运行 npm ci";
+
+/// 检查 Claude 桥依赖目录（`bridge/claude/node_modules`）是否存在。
+/// Check whether the Claude bridge dependency directory (`bridge/claude/node_modules`) exists.
+pub fn check_bridge_dependencies(bridge_script: Option<&Path>) -> Option<String> {
+    let dir = bridge_script.and_then(|p| p.parent())?;
+    if !dir.join("node_modules").is_dir() {
+        return Some(CLAUDE_BRIDGE_DEPS_MISSING_HINT.to_owned());
+    }
+    None
+}
+
 /// 定位 `bridge/claude/main.mjs` / Locate `bridge/claude/main.mjs`.
 pub fn default_claude_bridge_script() -> Option<PathBuf> {
     let candidates = [
@@ -1855,6 +1868,10 @@ impl ClaudeBridge {
     }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config
+    }
+
+    pub fn check_dependencies(&self) -> Option<String> {
+        check_bridge_dependencies(self.config.bridge_script.as_deref())
     }
 
     pub fn capabilities(&self) -> RequestCapabilities {

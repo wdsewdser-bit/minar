@@ -16,6 +16,11 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 . (Join-Path $PSScriptRoot 'instance-tools.ps1')
+try {
+    & (Join-Path $PSScriptRoot 'disk-check.ps1') -WarnThresholdGB 15 -Port $Port
+} catch {
+    Write-Host "[$([DateTime]::UtcNow.ToString('o'))] WARNING: Disk check failed: $_" -ForegroundColor Yellow
+}
 $env:GIT_TERMINAL_PROMPT = '0'
 $env:npm_config_yes = 'true'
 $env:npm_config_audit = 'false'

@@ -168,10 +168,7 @@ impl Server {
     fn router_with(self, lan: bool) -> Router {
         let local_routes = if lan { Router::new() } else { Router::new().route("/auth/local/cli", post(local_cli)) };
         let router = Router::new().merge(local_routes)
-            .route(
-                "/healthz",
-                get(|| async { Json(json!({"ok":true,"protocol_major":1,"backend_commit":env!("HARNESS_BUILD_COMMIT")})) }),
-            )
+            .route("/healthz", get(healthz))
             .route("/", get(index))
             .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
@@ -318,6 +315,23 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
     response
 }
 const CSP_HEADER: &str = "default-src 'self'; img-src 'self' blob: data:; script-src 'self'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
+
+async fn healthz(State(server): State<Server>) -> Json<Value> {
+    let mut body = json!({
+        "ok": true,
+        "protocol_major": 1,
+        "backend_commit": env!("HARNESS_BUILD_COMMIT"),
+    });
+    if let Some(warnings) = server
+        .runtime
+        .as_ref()
+        .map(|rt| rt.startup_warnings())
+        .filter(|w| !w.is_empty())
+    {
+        body["warnings"] = json!(warnings);
+    }
+    Json(body)
+}
 
 async fn index(State(server): State<Server>) -> Response {
     if let Some(dist) = &server.web_dist {

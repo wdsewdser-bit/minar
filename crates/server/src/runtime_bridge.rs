@@ -395,6 +395,7 @@ pub struct RuntimeService {
     update_gate: Arc<tokio::sync::Mutex<()>>,
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
     rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
+    startup_warnings: Vec<String>,
 }
 
 mod config_tiers;
@@ -429,6 +430,13 @@ impl RuntimeService {
                     .collect()
             })
         }));
+        let mut startup_warnings = Vec::new();
+        if let Some(claude) = registry.claude_bridge() {
+            if let Some(warning) = claude.check_dependencies() {
+                eprintln!("Warning: {warning}");
+                startup_warnings.push(warning);
+            }
+        }
         let svc = Self {
             store,
             dispatcher,
@@ -441,6 +449,7 @@ impl RuntimeService {
             update_gate: Arc::new(tokio::sync::Mutex::new(())),
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
             rewinding: Default::default(),
+            startup_warnings,
         };
         svc.seed_tiers_if_empty()?;
         svc.backfill_legacy_session_titles()?;
@@ -455,6 +464,10 @@ impl RuntimeService {
     /// 服务退出时关闭 AGY / Claude 两个桥接的全部会话与子进程，并等待清理完成（带超时）。
     /// 返回 (agy 会话数, claude 会话数)。
     /// Shut down both backend bridges and their child processes on service exit, bounded by timeout.
+    pub fn startup_warnings(&self) -> &[String] {
+        &self.startup_warnings
+    }
+
     pub async fn shutdown(&self) {
         self.registry.stop_child_keepers();
         let sessions: Vec<_> = {
