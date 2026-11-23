@@ -63,7 +63,7 @@ pub use behavior_gate::{
     NormalizedHistoryBlock, NormalizedToolEvent, PendingRetryGrant, PreExecDecision,
     PrecheckContext, RuleId, RulePolicy, RuleState, SoftGateHint, ToolEventKind,
     BEHAVIOR_SOFT_REJECT_CODE, DEFAULT_GRACE_DURATION_MS, DEFAULT_RETRY_GRANT_TTL_MS,
-    DEFAULT_ROLLING_WINDOW_MS, MAX_TEXT_HINT_CHARS,
+    DEFAULT_ROLLING_WINDOW_MS, MAX_TEXT_HINT_CHARS, MICRO_HINT_MAX_PER_SESSION,
 };
 pub use slump_guard::{
     SlumpEscalation, SlumpGuard, SlumpSignal, DEFAULT_SLUMP_THRESHOLD, SLUMP_HEADER,

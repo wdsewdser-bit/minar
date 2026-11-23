@@ -506,7 +506,7 @@ bridge line 2
         }
     };
 
-    // 1..6 via MCP bridge (Claude/AGY bridge loopback): also verifies MicroHintOnly hint appears in MCP output!
+    // 1..6 via MCP bridge (Claude/AGY bridge loopback): MicroHintOnly hint appears for first 3, then suppressed by cap!
     for i in 1..=6 {
         let body = call_mcp(
             &format!("mcp-{i}"),
@@ -515,7 +515,14 @@ bridge line 2
         .await;
         assert_eq!(body["ok"], true);
         let out_json: Value = serde_json::from_str(body["output"].as_str().unwrap()).unwrap();
-        assert_eq!(out_json["_harness_hint"]["rule"], "micro_hint_only");
+        if i <= harness_runtime::MICRO_HINT_MAX_PER_SESSION {
+            assert_eq!(out_json["_harness_hint"]["rule"], "micro_hint_only");
+        } else {
+            assert!(
+                out_json.get("_harness_hint").is_none(),
+                "expected no micro_hint_only after cap on step {i}: {out_json}"
+            );
+        }
     }
 
     // 7: HighContextStall Warned over MCP bridge
@@ -554,4 +561,111 @@ bridge line 2
     let completed = f.service.registry.agy_mcp().take_completed(&sid);
     let soft_entry = completed.iter().find(|(_, name, res)| name == "run_code" && res.is_behavior_soft_reject());
     assert!(soft_entry.is_some(), "MCP completed tools must preserve is_behavior_soft_reject() for actor slump isolation");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d4_micro_hint_only_capped_at_three_per_session_and_stall_unaffected() {
+    let f = Fixture::new();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("cap.txt"), "line1
+line2
+line3
+").unwrap();
+
+    let sid = create_isolated_session(&f, "d4-micro-cap", true, "auto_approve", false, false);
+
+    // Phase 1: 10 consecutive run_code calls that trigger MicroHintOnly (whole-file h.read without start/end).
+    // Only the first MICRO_HINT_MAX_PER_SESSION (3) should inject _harness_hint into model_view.
+    let mut script = Vec::new();
+    for i in 1..=10 {
+        script.push(vec![ModelEvent::ToolCall {
+            call_id: CallId::new(format!("cap-{i}")),
+            name: "run_code".into(),
+            input: json!({
+                "code": format!(r#"const r = await h.read("cap.txt"); return {{ step: {i}, lines: r.total_lines }};"#)
+            }),
+        }]);
+    }
+    script.push(vec![ModelEvent::TextDelta { text: "phase1-done".into() }]);
+    f.model.scripts.lock().unwrap().extend(script);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command(
+                "turn-cap-1",
+                json!({
+                    "session_id": sid,
+                    "skip_prefetch": true,
+                    "content": [{"type": "text", "text": "read cap.txt repeatedly"}]
+                }),
+            ),
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "phase1-done");
+
+    let req1 = f
+        .model
+        .requests
+        .lock()
+        .unwrap()
+        .iter()
+        .rfind(|r| r.session_id.as_str() == sid)
+        .unwrap()
+        .clone();
+
+    for i in 1..=10 {
+        let cid = format!("cap-{i}");
+        let model_out = find_tool_result_content(&req1, &cid);
+        let parsed: Value = serde_json::from_str(&model_out).expect("model_view must remain valid JSON");
+        assert_eq!(parsed["ok"], true);
+        if i <= harness_runtime::MICRO_HINT_MAX_PER_SESSION {
+            assert_eq!(
+                parsed["_harness_hint"]["rule"], "micro_hint_only",
+                "expected micro_hint_only on call {i}: {model_out}"
+            );
+        } else {
+            assert!(
+                parsed.get("_harness_hint").is_none(),
+                "expected no _harness_hint after cap on call {i}: {model_out}"
+            );
+        }
+    }
+
+    // Phase 2: HighContextStall reminder and soft-reject must remain unaffected after MicroHintOnly cap.
+    let runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        Arc::clone(&sessions.get(&sid).unwrap().session_tool_runner)
+    };
+    runner.on_behavior_gate_context(95_000, false);
+
+    // no_write_streak is already 10 (>= 6), so next run_code triggers HighContextStall Warned,
+    // and the one after triggers HighContextStall BehaviorSoftReject.
+    let warn_res = runner
+        .execute(
+            CallId::new("stall-warn"),
+            "run_code".into(),
+            json!({ "code": r#"const r = await h.read("cap.txt", { start: 1, end: 1 }); return { warn: true };"# }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!warn_res.is_error);
+    let warn_out: Value = serde_json::from_str(&warn_res.output).unwrap();
+    assert_eq!(warn_out["_harness_hint"]["rule"], "high_context_stall");
+    assert_eq!(warn_out["_harness_hint"]["phase"], "warned");
+
+    let rej_res = runner
+        .execute(
+            CallId::new("stall-reject"),
+            "run_code".into(),
+            json!({ "code": r#"await h.write("blocked_by_stall.txt", "x"); return { ran: true };"# }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(rej_res.is_behavior_soft_reject());
+    assert!(!root.join("blocked_by_stall.txt").exists(), "HighContextStall soft-reject must block execution");
+    let rej_out: Value = serde_json::from_str(&rej_res.output).unwrap();
+    assert_eq!(rej_out["status"], "behavior_soft_reject");
+    assert_eq!(rej_out["rule_id"], "high_context_stall");
 }

@@ -7,7 +7,7 @@ use harness_runtime::behavior_gate::{
     apply_hint_to_output, normalize_backend_event, verify_history_stability, ActionSignature,
     BehaviorGate, GateBackendKind, GatePhase, MessageBlockKind, NormalizedHistoryBlock,
     PreExecDecision, PrecheckContext, RuleId, ToolEventKind, BEHAVIOR_SOFT_REJECT_CODE,
-    DEFAULT_GRACE_DURATION_MS,
+    DEFAULT_GRACE_DURATION_MS, MICRO_HINT_MAX_PER_SESSION,
 };
 use std::sync::Mutex;
 use harness_runtime::actor::{BoxFuture, ModelStream, RuntimeBackend};
@@ -916,7 +916,7 @@ fn matrix_14_micro_behavior_is_hint_only_and_positive_adoption_resets_streak() {
     let mut gate = BehaviorGate::new();
     let micro_sig = ActionSignature::new("grep_search", "src/");
 
-    for i in 0..5 {
+    for i in 0..5u64 {
         let d = gate.evaluate_pre_exec(
             &features,
             "s14",
@@ -927,11 +927,21 @@ fn matrix_14_micro_behavior_is_hint_only_and_positive_adoption_resets_streak() {
             None,
             PrecheckContext::ok(1_000 + i * 1_000),
         );
-        assert!(
-            matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }),
-            "micro behavior must only hint, never soft-reject"
-        );
+        if i < MICRO_HINT_MAX_PER_SESSION as u64 {
+            assert!(
+                matches!(d, PreExecDecision::Allow { pending_hint: Some(_), .. }),
+                "micro behavior must hint before cap on step {i}"
+            );
+        } else {
+            assert!(
+                matches!(d, PreExecDecision::Allow { pending_hint: None, .. }),
+                "micro behavior must suppress hint after cap on step {i}, never soft-reject"
+            );
+        }
     }
+    let micro_state = gate.state("s14", &RuleId::MicroHintOnly).unwrap();
+    assert_eq!(micro_state.streak, 5);
+    assert_eq!(micro_state.hint_emit_count, MICRO_HINT_MAX_PER_SESSION);
 
     // 正向替代清零 streak
     let macro_sig = ActionSignature::new("read_file", "big.rs");

@@ -23,6 +23,8 @@ pub const DEFAULT_RETRY_GRANT_TTL_MS: u64 = 5 * 60 * 1000;
 pub const BEHAVIOR_SOFT_REJECT_CODE: &str = "BEHAVIOR_SOFT_REJECT";
 /// 纯文本有界提示最大长度（字符）/ Max bounded plain-text hint length in chars.
 pub const MAX_TEXT_HINT_CHARS: usize = 240;
+/// 每会话 MicroHintOnly 最大提示注入次数 / Max MicroHintOnly hints injected per session.
+pub const MICRO_HINT_MAX_PER_SESSION: u32 = 3;
 
 /// 软闸门规则标识 / Behavior gate rule identifier.
 #[derive(Clone, Debug, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -156,6 +158,8 @@ pub struct RuleState {
     pub grace_until_ms: Option<u64>,
     pub last_warned_ms: Option<u64>,
     pub short_backoff_until_ms: Option<u64>,
+    #[serde(default)]
+    pub hint_emit_count: u32,
 }
 
 /// 附加给模型的简短可操作提示 / Brief actionable hint attached to tool result.
@@ -372,21 +376,35 @@ impl BehaviorGate {
             suggested_api: suggested_api.clone(),
         };
 
+        let take_hint_slot = |rule: &RuleId, st: &mut RuleState| -> bool {
+            if *rule == RuleId::MicroHintOnly
+                && st.hint_emit_count >= MICRO_HINT_MAX_PER_SESSION
+            {
+                return false;
+            }
+            st.hint_emit_count = st.hint_emit_count.saturating_add(1);
+            true
+        };
+
         match state.phase {
             GatePhase::Grace => {
                 // 30 分钟宽限期内允许提示，绝不触发同规则再次软拒绝
+                let pending_hint = take_hint_slot(&rule_id, state)
+                    .then(|| make_hint(GatePhase::Grace));
                 PreExecDecision::Allow {
                     consumed_retry_grant: false,
-                    pending_hint: Some(make_hint(GatePhase::Grace)),
+                    pending_hint,
                 }
             }
             GatePhase::Normal => {
                 // Normal -> Warned：首次命中正常执行并附带简短可操作提示
                 state.phase = GatePhase::Warned;
                 state.last_warned_ms = Some(ctx.now_ms);
+                let pending_hint = take_hint_slot(&rule_id, state)
+                    .then(|| make_hint(GatePhase::Warned));
                 PreExecDecision::Allow {
                     consumed_retry_grant: false,
-                    pending_hint: Some(make_hint(GatePhase::Warned)),
+                    pending_hint,
                 }
             }
             GatePhase::Warned => {
@@ -419,9 +437,11 @@ impl BehaviorGate {
                         grant_id,
                     })
                 } else {
+                    let pending_hint = take_hint_slot(&rule_id, state)
+                        .then(|| make_hint(GatePhase::Warned));
                     PreExecDecision::Allow {
                         consumed_retry_grant: false,
-                        pending_hint: Some(make_hint(GatePhase::Warned)),
+                        pending_hint,
                     }
                 }
             }
