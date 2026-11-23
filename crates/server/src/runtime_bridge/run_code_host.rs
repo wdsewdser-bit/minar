@@ -418,10 +418,21 @@ impl SessionRunCodeHost {
 
         let recorded_args = args.clone();
         let result = {
-            let mut gw = self.gateway.lock().expect("gateway");
-            let feat = gw.features().clone();
-            gw.call_tool_with_images(tool, args, cancel)
-                .map(|(value, images)| {
+            let (feat, root, result) = if matches!(tool, "bash" | "h.bash") {
+                let (feat, root, execute) = {
+                    let gw = self.gateway.lock().expect("gateway");
+                    (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)
+                };
+                let result = execute().and_then(|mut output| {
+                    self.gateway.lock().expect("gateway").finish_bash(&mut output);
+                    Ok((serde_json::to_value(output)?, Vec::new()))
+                });
+                (feat, root, result)
+            } else {
+                let mut gw = self.gateway.lock().expect("gateway");
+                (gw.features().clone(), gw.workspace_root().to_owned(), gw.call_tool_with_images(tool, args, cancel))
+            };
+            result.map(|(value, images)| {
                     self.images.extend(images);
                     let val = if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold || feat.receipt_facts)
                         && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
@@ -430,7 +441,7 @@ impl SessionRunCodeHost {
                             tool,
                             &value,
                             &feat,
-                            Some(gw.workspace_root()),
+                            Some(&root),
                         )
                         .into_owned()
                     } else {

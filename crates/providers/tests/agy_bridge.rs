@@ -1399,6 +1399,48 @@ async fn silent_agy_deadline_kills_child_and_allows_next_turn() {
 }
 
 #[tokio::test]
+async fn agy_silent_host_tool_pauses_idle_but_not_cancellation() {
+    for abort in [false, true] {
+        let tmp = TempDir::new("silent-tool");
+        let runner = Arc::new(MockRunner::new());
+        runner.spawns.lock().unwrap().push_back(ScriptedSpawn {
+            lines: vec![], delay_between_lines: Duration::ZERO, hold_open_after_lines: true,
+            finish_tool_after: None, exit_code: Some(0), stderr: String::new(),
+        });
+        let idle = Duration::from_millis(250);
+        let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+            agents_dir: None, auto_register_mcp: false, idle_timeout: idle,
+            turn_timeout: Duration::from_secs(5), ..Default::default()
+        }, runner.clone());
+        let activity = harness_providers::tool_activity::ToolActivity::default();
+        let mut guard = Some(activity.start());
+        let cancel = CancellationToken::new();
+        let mut stream = bridge.run_turn("silent-tool", "run", "gemini-4-hydrogen-medium",
+            tmp.path.to_string_lossy().as_ref(), vec![], "go",
+            Some(AgyMcpSessionEnv {tool_activity: activity, ..Default::default()}), cancel.clone()).await.unwrap();
+        assert!(tokio::time::timeout(idle * 2, next_item(&mut stream)).await.is_err());
+        assert_eq!(runner.kill_count.load(Ordering::SeqCst), 0);
+        if abort { cancel.cancel(); } else {
+            drop(guard.take());
+            assert!(tokio::time::timeout(idle / 2, next_item(&mut stream)).await.is_err());
+        }
+        let err = tokio::time::timeout(Duration::from_secs(3), async {
+            while let Some(item) = next_item(&mut stream).await {
+                match item {
+                    Ok(BackendEvent::StateChanged { .. }) => continue,
+                    Err(error) => return error,
+                    other => panic!("unexpected result while waiting for termination: {other:?}"),
+                }
+            }
+            panic!("stream closed without a terminal error");
+        }).await.unwrap();
+        if abort { assert!(matches!(err, ProviderError::Cancelled)); }
+        else { assert!(err.to_string().contains("AGY_TIMEOUT")); }
+        assert!(runner.kill_count.load(Ordering::SeqCst) > 0);
+    }
+}
+
+#[tokio::test]
 async fn active_agy_turn_outlives_the_original_turn_deadline() {
     let tmp = TempDir::new("active-deadline");
     let runner = Arc::new(MockRunner::new());

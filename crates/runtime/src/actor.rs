@@ -55,10 +55,10 @@ use crate::policy::{
 use crate::rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note,
     execute_store_revert, execute_store_rewind_squash, execute_store_skeletal_handoff,
-    execute_store_upsert_hot_file, next_uid, persist_turn_commit, query_tx_writes_and_preflight,
+    execute_store_upsert_hot_file, next_uid, persist_turn_commit_with_notifications, query_tx_writes_and_preflight,
     reconstruct_session_context_from_events, CheckpointEntry, ContextRevertMode, PinToggleOutcome,
     ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
-    StoreRewindSquashRequest, StoreTurnCommitRequest,
+    NotificationTurnCommit, StoreRewindSquashRequest, StoreTurnCommitRequest,
 };
 use crate::slump_guard::{SlumpEscalation, SlumpGuard, SlumpSignal};
 use crate::tier_router::{
@@ -234,6 +234,7 @@ pub trait ToolRunner: Send + Sync + 'static {
     /// Some(allow_session_logs) denotes a readonly tool runner; None permits normal policy checks.
     fn readonly_tool_access(&self) -> Option<bool> { None }
     fn bridge_rationale_required(&self) -> bool { false }
+    fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
     /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
     fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
     fn execute(
@@ -499,6 +500,9 @@ pub struct TurnRequest {
     pub harness_notes: Vec<(String, String)>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub job_notification_meta: Option<serde_json::Value>,
+    /// Trusted durable receipt IDs, supplied only by notification admission.
+    #[serde(skip)]
+    pub job_notification_ids: Vec<String>,
 }
 
 impl TurnRequest {
@@ -519,6 +523,7 @@ impl TurnRequest {
             user_steer_notes: Vec::new(),
             harness_notes: Vec::new(),
             job_notification_meta: None,
+            job_notification_ids: Vec::new(),
         }
     }
 
@@ -1462,6 +1467,9 @@ where
                     }
                 }
             }
+            if self.state == SessionActorState::Closed {
+                break;
+            }
         }
 
         self.shutdown_and_drain(&mut rx).await;
@@ -2052,6 +2060,7 @@ where
             ));
         }
         let cancel = CancellationToken::new();
+        let notified_changes = queued.request.job_notification_meta.as_ref().and_then(|value| value["applied_file_changes"].as_u64()).unwrap_or(0) as usize;
         let explicit_squash = queued.request.explicit_squash_requested;
         let mut turn = ActiveTurn {
             run_id,
@@ -2070,7 +2079,7 @@ where
             last_assembled: None,
             pre_request_handoff_decision: None,
             steps_executed: 0,
-            applied_file_changes: 0,
+            applied_file_changes: notified_changes,
             explicit_squash_requested: explicit_squash,
             preflight_status: None,
             step_provider_id: active.provider_id,
@@ -2856,7 +2865,44 @@ where
         let mut squash_outcome: Option<SquashOutcome> = None;
         let mut handoff_decision: Option<HandoffDecision> = None;
 
-        if status == RunStatus::Succeeded && self.tower_engine.is_some() {
+        let is_empty_response = status == RunStatus::Succeeded
+            && turn.assistant_text.trim().is_empty()
+            && turn.tool_outputs.is_empty();
+        let finish_reason = match status {
+            RunStatus::Succeeded if is_empty_response => {
+                RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
+            }
+            RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
+            RunStatus::Cancelled => error
+                .clone()
+                .unwrap_or_else(|| RUN_FINISHED_REASON_CANCELLED.to_string()),
+            RunStatus::Failed | RunStatus::Uncertain => error
+                .clone()
+                .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
+        };
+
+        let pending_input_ids = self
+            .pending_turns
+            .iter()
+            .map(|q| q.input_id.clone())
+            .collect();
+        let mut terminal = PersistentEvent::RunFinished {
+            run_id: turn.run_id.clone(),
+            status,
+            reason: finish_reason,
+            pending_input_ids,
+            reverted_to_baseline_tier: reverted_tier_name,
+            usage: None,
+        };
+        let notification_turn = !turn.request.job_notification_ids.is_empty();
+        if notification_turn && (self.store.is_none() || self.tower_engine.is_none()) {
+            self.state = SessionActorState::Closed;
+            if let Some(reply) = turn.reply.take() {
+                let _ = reply.send(Err(RuntimeError::Store("notification checkpoint requires a store and context tower".into())));
+            }
+            return;
+        }
+        if (status == RunStatus::Succeeded || notification_turn) && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
             // 最终助手消息与流式活块共享 ID / Final assistant and live block share an ID.
             if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
@@ -3003,7 +3049,13 @@ where
                     context_hash: context_hash.clone(),
                     at_ms: now_unix_ms_actor(),
                 };
-                match persist_turn_commit(&store, &mut commit_req) {
+                let notification = notification_turn.then(|| NotificationTurnCommit {
+                    ids: std::mem::take(&mut turn.request.job_notification_ids),
+                    started: turn.events.iter().find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
+                        .expect("active turn always has a start event").clone(),
+                    finished: terminal.clone(),
+                });
+                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification) {
                     Ok(outcome) => {
                         turn_messages = commit_req.messages;
                         if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
@@ -3036,6 +3088,15 @@ where
                         }
                     }
                     Err(err) => {
+                        if notification_turn {
+                            // No queued user turn may seal ahead of an uncommitted wake.
+                            // The durable notice remains pending for recovery.
+                            self.state = SessionActorState::Closed;
+                            if let Some(reply) = turn.reply.take() {
+                                let _ = reply.send(Err(err));
+                            }
+                            return;
+                        }
                         turn.warnings.push(EphemeralNotification::ServerWarning {
                             code: "TURN_PERSIST_SKIPPED".to_string(),
                             message: format!("store turn commit skipped: {err}"),
@@ -3088,7 +3149,9 @@ where
                 }
             }
             self.window_messages.extend(turn_messages);
+        }
 
+        if status == RunStatus::Succeeded && self.tower_engine.is_some() {
             if squash_triggered {
                 if let Some(tx_cp) = self.tx_start_checkpoint.clone() {
                     let through_seq = self
@@ -3296,30 +3359,9 @@ where
         }
         self.hot_cache_preserved = hot_cache_preserved;
 
-        let is_empty_response = status == RunStatus::Succeeded
-            && turn.assistant_text.trim().is_empty()
-            && turn.tool_outputs.is_empty();
-        let finish_reason = match status {
-            RunStatus::Succeeded if is_empty_response => {
-                RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
-            }
-            RunStatus::Succeeded => RUN_FINISHED_REASON_SUCCEEDED.to_string(),
-            RunStatus::Cancelled => error
-                .clone()
-                .unwrap_or_else(|| RUN_FINISHED_REASON_CANCELLED.to_string()),
-            RunStatus::Failed | RunStatus::Uncertain => error
-                .clone()
-                .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
-        };
-
-        let pending_input_ids = self
-            .pending_turns
-            .iter()
-            .map(|q| q.input_id.clone())
-            .collect();
 
         let mut turn_usage = None;
-        if let Some(store) = &self.store {
+        if let Some(store) = self.store.as_ref().filter(|_| !notification_turn) {
             let sid = self.session_id.to_string();
             let rid = turn.run_id.to_string();
             let payload = serde_json::json!({"status": status});
@@ -3340,14 +3382,12 @@ where
                 }
             }
         }
-        turn.events.push(PersistentEvent::RunFinished {
-            run_id: turn.run_id.clone(),
-            status,
-            reason: finish_reason,
-            pending_input_ids,
-            reverted_to_baseline_tier: reverted_tier_name,
-            usage: turn_usage,
-        });
+        if !notification_turn {
+            if let PersistentEvent::RunFinished { usage, .. } = &mut terminal {
+                *usage = turn_usage;
+            }
+            turn.events.push(terminal);
+        }
 
         self.state = SessionActorState::Idle;
         self.cache_keeper.background(self.tools.has_background_work());
@@ -3776,7 +3816,7 @@ where
                         .expect("checked")
                         .state()
                         .clone();
-                    let s_out = execute_store_rewind_squash(
+                    let s_out = crate::rewind::execute_store_rewind_squash_with_job_withdrawal(
                         &store,
                         &StoreRewindSquashRequest {
                             session_id: self.session_id.clone(),
@@ -3786,6 +3826,7 @@ where
                             rebuild_layer3: false,
                             features: self.features.clone(),
                         },
+                        tx_through,
                     )?;
                     persisted_events.extend(s_out.persisted_events);
                     if let Some(entry) = s_out.sealed_checkpoint {

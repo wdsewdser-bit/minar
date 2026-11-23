@@ -429,24 +429,28 @@ impl ToolGateway {
     }
 
     pub fn bash(&mut self, cmd: &str, opts: BashOptions) -> Result<BashResult, ToolsError> {
-        let lock = Arc::clone(&self.write_lock);
-        let _guard = lock.try_lock().map_err(|_| {
-            ToolsError::rejected(
-                RejectionCode::WorkspaceLocked,
-                "workspace write lease is held; cannot execute h.bash",
-                json!({ "cmd": cmd }),
-            )
-        })?;
-        let mut res = execute_bash(
-            &self.workspace_root,
-            cmd,
-            opts,
-            &self.features,
-            &self.jobs,
-            Some(&self.store),
-        )?;
-        self.maybe_issue_bash_evidence_handle(&mut res, "bash");
+        let mut res = self.prepare_bash(cmd.to_owned(), opts)()?;
+        self.finish_bash(&mut res);
         Ok(res)
+    }
+
+    /// Snapshot execution dependencies while holding the gateway lock, then run without it.
+    pub fn prepare_bash(&self, cmd: String, opts: BashOptions) -> impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static {
+        let (lock, root, features, jobs, store) = (self.write_lock(), self.workspace_root.clone(), self.features.clone(), self.jobs.clone(), self.store.clone());
+        move || {
+            let _guard = lock.try_lock().map_err(|_| ToolsError::rejected(RejectionCode::WorkspaceLocked,
+                "workspace write lease is held; cannot execute h.bash", json!({"cmd":cmd})))?;
+            execute_bash(&root, &cmd, opts, &features, &jobs, Some(&store))
+        }
+    }
+
+    pub fn finish_bash(&self, res: &mut BashResult) { self.maybe_issue_bash_evidence_handle(res, "bash"); }
+
+    pub fn prepare_bash_call(&self, args: Value, cancel: Option<crate::CancelToken>) -> Result<impl FnOnce() -> Result<BashResult, ToolsError> + Send + 'static, ToolsError> {
+        #[derive(Deserialize)]
+        struct Args { cmd: String, cwd: Option<String>, timeout_ms: Option<u64>, #[serde(default)] shell: BashShell }
+        let a: Args = serde_json::from_value(args)?;
+        Ok(self.prepare_bash(a.cmd, BashOptions { cwd:a.cwd,timeout_ms:a.timeout_ms,shell:a.shell,cancel,cleanup_timeout:Some(Duration::from_secs(2)),..Default::default() }))
     }
 
     /// h.daemon_start：启动长驻后台开发服务 / h.daemon_start: start a long-lived background daemon.

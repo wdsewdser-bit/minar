@@ -617,6 +617,7 @@ impl RuntimeService {
             .map(decimal)
             .transpose()?
             .ok_or_else(Error::invalid)?;
+        self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
         let mut selection = patch
             .get("auto_tier_selection")
@@ -904,6 +905,7 @@ impl RuntimeService {
             }
         }
         if archived_upd == Some(true) {
+            self.registry.agy_mcp().cancel_background(&session_id, None).await;
             self.registry.agy_mcp().unregister_session(&session_id);
             if let Some(agy) = self.registry.agy_bridge() {
                 agy.close_session(&session_id);

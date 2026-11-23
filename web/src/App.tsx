@@ -435,6 +435,16 @@ export function App() {
   });
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
+  const backgroundJobs = createMemo(() => {
+    const jobs = new Map<string, Record<string, unknown>>();
+    for (const { type, data } of activeSession()?.events ?? []) {
+      if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
+        jobs.set(data.job_id, { ...jobs.get(data.job_id), ...data });
+      }
+    }
+    return [...jobs.values()].reverse();
+  });
+  const backgroundJobState = (status: string) => ({ running: "正在运行", succeeded: "已完成", failed: "失败", timed_out: "超时", cancelled: "已取消", interrupted: "重启中断" } as Record<string, string>)[status] ?? status;
   const activeSessions = createMemo(() => partitionedSessions().active);
   const archivedSessions = createMemo(() => partitionedSessions().archived);
 
@@ -1242,6 +1252,12 @@ export function App() {
               <div class="chat-col">
                 <div class="messages-scroll" ref={timelineContainer}>
                   <div class="timeline-content col" ref={attachTimeline}>
+                    <Show when={backgroundJobs().length > 0}>
+                      <details class="fold" aria-label="后台作业">
+                        <summary>后台作业（{backgroundJobs().filter(job => job.state === "running").length} 个正在运行）</summary>
+                        <ul><For each={backgroundJobs()}>{job => <li><strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> · {backgroundJobState(String(job.state))}<code> {String(job.job_id)}</code><Show when={typeof job.output_summary === "string" && job.output_summary}><pre>{String(job.output_summary)}</pre></Show></li>}</For></ul>
+                      </details>
+                    </Show>
                     <MessageList
                       session={activeSession()}
                       live={liveBlockList()}

@@ -316,6 +316,8 @@ pub struct SessionToolRunner {
     permissions: Arc<PermissionManager>,
     gateway: Arc<Mutex<ToolGateway>>,
     browser: harness_tools::browser::BrowserSession,
+    jobs: harness_tools::JobRegistry,
+    execution_slot: Arc<tokio::sync::Mutex<()>>,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
@@ -386,6 +388,7 @@ pub struct RuntimeService {
     prefetch_slots: Arc<tokio::sync::Semaphore>,
     update_gate: Arc<tokio::sync::Mutex<()>>,
     pending_submissions: Arc<Mutex<HashMap<String, usize>>>,
+    rewinding: Arc<Mutex<std::collections::HashSet<String>>>,
 }
 
 mod config_tiers;
@@ -431,10 +434,12 @@ impl RuntimeService {
             prefetch_slots: Arc::new(tokio::sync::Semaphore::new(2)),
             update_gate: Arc::new(tokio::sync::Mutex::new(())),
             pending_submissions: Arc::new(Mutex::new(HashMap::new())),
+            rewinding: Default::default(),
         };
         svc.seed_tiers_if_empty()?;
         svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None)?;
+        job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
         if tokio::runtime::Handle::try_current().is_ok() {
             svc.resume_pending_job_notifications()?;
         }
@@ -455,6 +460,10 @@ impl RuntimeService {
             let _ = st.handle.shutdown().await;
         }
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
+        // Mark jobs interrupted before process teardown so cancellation cannot overwrite restart recovery.
+        if let Err(error) = job_notifications::recover_bridge_jobs(&self.store, &self.dispatcher) {
+            eprintln!("bridge job shutdown recovery failed: {error}");
+        }
         self.registry.agy_mcp.shutdown();
         self.registry.mcp_host.shutdown();
     }

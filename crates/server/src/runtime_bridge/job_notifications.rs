@@ -53,15 +53,36 @@ impl NotificationWorker {
         let registry = Arc::clone(&svc.registry);
         let submissions = Arc::clone(&svc.pending_submissions);
         let update_gate = Arc::clone(&svc.update_gate);
+        let rewinding = Arc::clone(&svc.rewinding);
+        let max_wakes = std::env::var("HARNESS_MAX_JOB_WAKES_PER_INPUT").ok().and_then(|v| v.parse::<u64>().ok()).unwrap_or(20);
         #[cfg(test)]
         let (round_tx, rounds) = tokio::sync::watch::channel(0);
         let task = tokio::spawn(async move {
             while wake.recv().await.is_some() {
                 let result: Result<()> = async {
-                    for row in store.list_undelivered_job_notifications(Some(&sid))? {
+                    // Briefly debounce native completions without merging legacy notifications.
+                    let mut rows = store.list_undelivered_job_notifications(Some(&sid))?;
+                    if rows.iter().any(|row| row.kind == "job.bridge") {
+                        tokio::time::sleep(Duration::from_millis(120)).await;
+                        rows = store.list_undelivered_job_notifications(Some(&sid))?;
+                    }
+                    let mut groups = Vec::new();
+                    let mut native = Vec::new();
+                    for row in rows {
+                        if row.kind == "job.bridge" { native.push(row); } else { groups.push(vec![row]); }
+                    }
+                    if !native.is_empty() { groups.push(native); }
+                    for rows in groups {
+
                         let gate = update_gate.lock().await;
+                        if rewinding.lock().unwrap().contains(&sid) { break; }
+                        let pending_ids: BTreeSet<_> = store.list_undelivered_job_notifications(Some(&sid))?.into_iter().map(|row| row.id).collect();
+                        let rows: Vec<_> = rows.into_iter().filter(|row| pending_ids.contains(&row.id)).collect();
+                        if rows.is_empty() { continue; }
+                        let available = store.read_with(|c| Ok(c.query_row("SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state NOT IN ('archived','deleted'))",[&sid],|r| r.get::<_,bool>(0))?))?;
+                        if !available { break; }
                         let pending = turns::PendingSubmission::new(Arc::clone(&submissions), sid.clone());
-                        let Some(request) = accept_notification(&store, &dispatcher, &row)? else {
+                        let Some(request) = accept_notifications(&store, &dispatcher, &rows, max_wakes)? else {
                             continue;
                         };
                         let reply = handle.submit_turn_channel(request).await.map_err(runtime_rpc_error)?;
@@ -71,7 +92,7 @@ impl NotificationWorker {
                         let features = features.lock().expect("features").clone();
                         turns::finalize_turn_outcome(
                             &dispatcher, &store, &registry, &sid, &run_id, &features,
-                            &mut outcome, pending, Some(&row.id),
+                            &mut outcome, pending, true,
                         )?;
                     }
                     Ok(())
@@ -87,16 +108,48 @@ impl NotificationWorker {
     }
 }
 
-fn accept_notification(
-    store: &Store,
-    dispatcher: &Dispatcher,
-    row: &JobNotificationRecord,
-) -> Result<Option<TurnRequest>> {
-    let payload: JobNotificationPayload = serde_json::from_str(&row.payload)?;
+/// A persisted native job has no process owner after service restart.
+pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Result<()> {
+    let interrupted = store.write_with(|tx, _| {
+        let jobs = {
+            let mut query = tx.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,json_extract(j.spec_json,'$.command') FROM job j JOIN session s ON s.id=j.session_id WHERE j.state='running' AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'")?;
+            let rows = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
+            rows.collect::<std::result::Result<Vec<_>,_>>()?
+        };
+        let now = auth::now_ms();
+        for (id, sid, run, kind, command) in &jobs {
+            let payload = json!({"version":1,"job_id":id,"job_kind":kind,"status":"interrupted","command":command,
+                "origin_run_id":run,"attribution":"pending","summary":"The service restarted while the background job was running. No final output is available."});
+            tx.execute("UPDATE job SET state='uncertain',result_json=?2,updated_at_ms=?3 WHERE id=?1", (id,payload.to_string(),now))?;
+            harness_store::enqueue_job_notification_in_tx(tx,&format!("notif-job-{id}"),sid,"job.bridge",&payload.to_string(),now)?;
+        }
+        Ok(jobs)
+    })?;
+    for (id, sid, run, kind, command) in interrupted {
+        append_observed_event(dispatcher,&sid,"job.changed",Some(&run),json!({"job_id":id,"kind":kind,"state":"interrupted","background":true,"origin_run_id":run,"command_summary":command}),None,auth::now_ms());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+fn accept_notification(store: &Store, dispatcher: &Dispatcher, row: &JobNotificationRecord) -> Result<Option<TurnRequest>> {
+    accept_notifications(store, dispatcher, std::slice::from_ref(row), 20)
+}
+
+fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotificationRecord], max_wakes: u64) -> Result<Option<TurnRequest>> {
+    let row = &rows[0];
+    let mut prompt = String::new();
+    let mut notifications = Vec::new();
+    let mut summaries = Vec::new();
+    let mut changes = 0u64;
+    for completion in rows {
+    let payload: JobNotificationPayload = serde_json::from_str(&completion.payload)?;
+    let raw: Value = serde_json::from_str(&completion.payload)?;
+    changes = changes.saturating_add(raw["applied_file_changes"].as_u64().unwrap_or(0));
     let summary = payload.summary.clone().unwrap_or_else(|| {
         format!("后台作业 {} 已结束，状态：{}。", payload.job_id, payload.status)
     });
-    let mut prompt = String::from("<task-notification>\n");
+    prompt.push_str("<task-notification>\n");
     let mut field = |tag: &str, value: &str| {
         let value = value.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
         prompt.push_str(&format!("<{tag}>{value}</{tag}>\n"));
@@ -109,13 +162,22 @@ fn accept_notification(
     if let Some(port) = payload.port { field("port", &port.to_string()); }
     if let Some(error) = &payload.error { field("error", error); }
     field("summary", &summary);
-    prompt.push_str("</task-notification>");
+    if completion.kind == "job.bridge" && payload.output_refs.as_ref().is_some_and(|refs| !refs.is_empty()) {
+        field("output-access", &format!("job(action: wait, job_id: {}) returns full output", payload.job_id));
+    }
+    prompt.push_str("</task-notification>\n");
+    summaries.push(summary);
+    notifications.push(raw);
+    }
+    let summary = summaries.join(" · ");
     let blocks = vec![Block::Text { text: prompt.clone() }];
     let content_ref = store.put_blob(&serde_json::to_vec(&blocks)?, "application/json")?;
     let input_id = format!("jinp_{}", row.id);
     let message_id = MessageId::new(format!("jmsg_{}", row.id));
     let event_id = format!("evt_jnotif_{}", row.id);
-    let mut notification = serde_json::to_value(payload)?;
+    let mut notification = notifications[0].clone();
+    notification["applied_file_changes"] = json!(changes);
+    if notifications.len() > 1 { notification["jobs"] = json!(notifications); }
     notification["id"] = json!(row.id);
     notification["kind"] = json!(row.kind);
     notification["created_at"] = json!(row.created_at);
@@ -131,15 +193,22 @@ fn accept_notification(
         "notification": notification,
     });
     let sid = row.session_id.clone();
-    let id = row.id.clone();
+    let ids: Vec<_> = rows.iter().map(|row| row.id.clone()).collect();
+    let receipt_ids = ids.clone();
     let message_id_tx = message_id.clone();
     let now = auth::now_ms();
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
-        let pending: bool = tx.query_row(
-            "SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND delivered_at IS NULL)",
-            [&id], |r| r.get(0),
-        )?;
-        if !pending { return Ok(false); }
+        for id in &ids {
+            let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL)", (id,&sid), |r| r.get(0))?;
+            if !pending { return Ok(false); }
+        }
+        let existing: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE event_id=?1)", [&event_id], |r| r.get(0))?;
+        if !existing {
+            let wakes: u64 = tx.query_row("SELECT COUNT(*) FROM event WHERE stream_id=?1 AND type='input.enqueued'
+                AND json_extract(payload_json,'$.role')='system_notification' AND seq>COALESCE((SELECT MAX(seq) FROM event
+                WHERE stream_id=?1 AND type='input.enqueued' AND COALESCE(json_extract(payload_json,'$.role'),'user')='user'),0)", [&sid], |r| r.get(0))?;
+            if wakes >= max_wakes { return Ok(false); }
+        }
         // A restart after the card was written reuses the same input and message IDs.
         let inserted = tx.execute(
             "INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
@@ -165,6 +234,7 @@ fn accept_notification(
     let mut request = TurnRequest::new(prompt).with_input_id(input_id).with_content(blocks);
     request.accepted_message_id = Some(message_id);
     request.job_notification_meta = Some(notification);
+    request.job_notification_ids = receipt_ids;
     Ok(Some(request))
 }
 
@@ -209,6 +279,433 @@ mod tests {
         ]);
     }
 
+    fn seed_origin(f: &Fixture, sid: &str, run: &str) {
+        append_internal_event(&f.service.dispatcher, sid, "run.started", Some(run), json!({"tier":"med"}), None, auth::now_ms()).unwrap();
+        append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run), json!({"status":"succeeded"}), None, auth::now_ms()).unwrap();
+    }
+
+    #[tokio::test]
+    async fn bridge_completions_coalesce_and_recovery_emits_interrupted() {
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "origin");
+        script_reply(&f);
+        let ids: Vec<_> = ["cargo", "npm"].into_iter().map(|name| {
+            let id = jobs.register_bridge_job(JobKind::Exec, name.into(), CancelToken::new(), "origin");
+            assert!(jobs.promote(&id).unwrap());
+            id
+        }).collect();
+        for id in &ids {
+            let output = f.service.store.put_blob(b"complete build output", "text/plain").unwrap();
+            jobs.finish_job_with_result(id, JobState::Succeeded, Some(0), vec![output], None, Some("complete build output".into()), 0);
+        }
+        wait_round(&mut rounds, 1).await;
+        let inputs = f.events(&sid,"input.enqueued");
+        assert_eq!(inputs.len(), 1);
+        assert_eq!(inputs[0]["notification"]["jobs"].as_array().unwrap().len(), 2);
+        for id in &ids {
+            assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().unwrap().delivered_at.is_some());
+        }
+        assert!(f.model.requests.lock().unwrap()[0].messages.iter().any(|m| m.blocks.iter().any(|b| matches!(b, Block::Text {text} if text.contains("job(action: wait") && text.contains("complete build output")))));
+        let interrupted = jobs.register_bridge_job(JobKind::RunCode,"lost process".into(),CancelToken::new(),"origin");
+        assert!(jobs.promote(&interrupted).unwrap());
+        script_reply(&f);
+        let restarted = f.restart();
+        let (_, mut restarted_rounds) = worker_state(&restarted, &sid);
+        wait_round(&mut restarted_rounds, 1).await;
+        recover_bridge_jobs(&f.service.store, &f.service.dispatcher).unwrap();
+        let receipt = f.service.store.get_job_notification(&format!("notif-job-{interrupted}")).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["status"], "interrupted");
+        assert!(receipt.delivered_at.is_some());
+        assert_eq!(f.events(&sid,"job.changed").iter().filter(|e| e["state"]=="interrupted").count(), 1);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn native_completion_queues_behind_busy_turn() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "detached-origin");
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        script_reply(&f);
+        script_reply(&f);
+        let busy = handle.submit_turn_channel(TurnRequest::new("another user turn")).await.unwrap();
+        let id = jobs.register_bridge_job(JobKind::Exec,"busy completion".into(),CancelToken::new(),"detached-origin");
+        assert!(jobs.promote(&id).unwrap());
+        jobs.finish_job(&id,JobState::Succeeded,Some(0),vec![],None);
+        let pending = f.service.store.list_undelivered_job_notifications(Some(&sid)).unwrap();
+        assert!(pending.iter().any(|row| row.id == format!("notif-job-{id}")));
+        assert!(f.events(&sid, "input.enqueued").is_empty());
+        assert_eq!(handle.snapshot().await.unwrap().state, SessionActorState::Running);
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        assert_eq!(*rounds.borrow(), 0);
+        release.notify_one();
+        assert_eq!(busy.await.unwrap().unwrap().status, RunStatus::Succeeded);
+        wait_round(&mut rounds, 1).await;
+        assert_eq!(f.model.requests.lock().unwrap().len(), 2);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn revert_cancels_pending_origin_jobs_before_the_checkpoint_change() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        script_reply(&f);
+        let outcome = handle.submit_turn_channel(TurnRequest::new("checkpoint before job")).await.unwrap().await.unwrap().unwrap();
+        assert_eq!(outcome.status, RunStatus::Succeeded);
+        let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+        let (jobs, _) = worker_state(&f.service, &sid);
+        script_reply(&f);
+        let later = handle.submit_turn_channel(TurnRequest::new("context that will be reverted")).await.unwrap().await.unwrap().unwrap();
+        assert_eq!(later.status, RunStatus::Succeeded);
+        let (cancelled_tx, cancelled_rx) = tokio::sync::oneshot::channel();
+        let cancel = CancelToken::new();
+        cancel.register_abort_hook(move || { let _ = cancelled_tx.send(()); });
+        let id = jobs.register_bridge_job(JobKind::Exec,"must settle before revert".into(),cancel,later.run_id.as_str());
+        assert!(jobs.promote(&id).unwrap());
+        let already_queued = "success-before-revert";
+        let data=json!({"job_id":already_queued,"job_kind":"exec","status":"succeeded","origin_run_id":later.run_id});
+        f.service.store.enqueue_job_notification(already_queued,&sid,"job.bridge",&data.to_string(),auth::now_ms()).unwrap();
+        let completed_race = jobs.register_bridge_job(JobKind::Exec,"finishes during rewind".into(),CancelToken::new(),later.run_id.as_str());
+        assert!(jobs.promote(&completed_race).unwrap());
+        let (stopping_tx, stopping_rx) = tokio::sync::oneshot::channel();
+        let (finish_tx, finish_rx) = tokio::sync::oneshot::channel();
+        let exec_jobs = jobs.clone();
+        let exec_id = id.clone();
+        let race_id = completed_race.clone();
+        let worker = tokio::spawn(async move {
+            cancelled_rx.await.unwrap();
+            let _ = stopping_tx.send(());
+            finish_rx.await.unwrap();
+            exec_jobs.finish_job(&exec_id, JobState::Cancelled, None, vec![], None);
+            exec_jobs.finish_job(&race_id, JobState::Succeeded, Some(0), vec![], None);
+        });
+        let params = w11_review_tests::command("revert-job-origin",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"}));
+        let other = f.service.session_create(&f.admin,w11_review_tests::command("create-independent",json!({"workspace_id":"isolated"}))).unwrap()["session_id"].as_str().unwrap().to_owned();
+        assert_ne!(sid,other);
+        let undo = f.service.session_context_mutate(&f.admin,"session.revert",params);
+        let concurrent = async {
+            stopping_rx.await.unwrap();
+            let input = |id: &str, session: &str| w11_review_tests::command(id,json!({"session_id":session,"skip_prefetch":true,"content":[{"type":"text","text":"independent submission"}]}));
+            assert!(f.service.turn_send(&f.admin,input("same-blocked",&sid)).await.is_err());
+            f.service.turn_send(&f.admin,input("other-not-blocked",&other)).await.unwrap();
+            finish_tx.send(()).unwrap();
+        };
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10),async {tokio::join!(undo,concurrent)}).await.unwrap();
+        outcome.unwrap();
+        worker.await.unwrap();
+        for job in [&id,&completed_race] {
+            let notice = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
+            assert!(notice.delivered_at.is_some());
+            assert_eq!(serde_json::from_str::<Value>(&notice.payload).unwrap()["withdrawn"], true);
+        }
+        assert_eq!(jobs.get(&id).unwrap().state, JobState::Cancelled);
+        assert!(jobs.is_settled(&id));
+        let withdrawn=f.service.store.get_job_notification(already_queued).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&withdrawn.payload).unwrap()["withdrawn"],true);
+        assert!(f.events(&sid,"input.enqueued").iter().all(|event| event["role"]!="system_notification"));
+        f.shutdown().await;
+    }
+
+    #[tokio::test(flavor="multi_thread", worker_threads=2)]
+    async fn real_bash_jobs_report_terminal_status_and_queued_cancel_does_not_wait_for_holder() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        seed_origin(&f,&sid,"bash-origin");
+        let mcp = f.service.registry.agy_mcp();
+        mcp.set_bridge_turn(&sid,"bash-origin".into(),&CancellationToken::new(),CancellationToken::new());
+        let (url,token,_) = mcp.session_env(&sid).unwrap();
+        let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let invoke = |call: Value| {
+            let token = &token;
+            async move {
+                let body = call.to_string();
+                let mut stream = tokio::net::TcpStream::connect(addr).await.unwrap();
+                stream.write_all(format!("POST /mcp/tool HTTP/1.1\r\nHost: {addr}\r\nContent-Type: application/json\r\nX-Harness-Mcp-Token: {token}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).as_bytes()).await.unwrap();
+                let mut raw = String::new();
+                stream.read_to_string(&mut raw).await.unwrap();
+                let reply: Value=serde_json::from_str(raw.split_once("\r\n\r\n").unwrap().1).unwrap();
+                assert_eq!(reply["ok"],true,"{reply}");
+                serde_json::from_str::<Value>(reply["output"].as_str().unwrap()).unwrap()
+            }
+        };
+        let start = |cmd: &str, shell: &str, ms: u64| invoke(json!({"tool":"bash","arguments":{"cmd":cmd,"shell":shell,"background":true,"timeout_ms":ms,"rationale":"Exercise managed command completion and cancellation"}}));
+        let action = |id: &str, action: &str| invoke(json!({"tool":"job","arguments":{"job_id":id,"action":action}}));
+        let (sleep, shell) = if cfg!(windows) { ("Start-Sleep -Seconds 30","power_shell") } else { ("sleep 30","sh") };
+        let timed = start(sleep,shell,500).await;
+        assert_eq!(action(timed["job_id"].as_str().unwrap(),"wait").await["job"]["state"],"timed_out");
+        let nonzero = start(if cfg!(windows) {"exit /b 7"} else {"exit 7"},if cfg!(windows) {"cmd"} else {"sh"},4000).await;
+        let result = action(nonzero["job_id"].as_str().unwrap(),"wait").await;
+        assert_eq!(result["job"]["state"],"failed");
+        assert_eq!(result["job"]["exit_code"],7);
+        let holder = start(sleep,shell,60_000).await;
+        let holder_id = holder["job_id"].as_str().unwrap();
+        tokio::time::timeout(Duration::from_secs(6),async {
+            while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {tokio::time::sleep(Duration::from_millis(10)).await;}
+        }).await.unwrap();
+        assert!(runner.gateway.try_lock().is_ok(),"Bash must release the gateway while its child exists");
+        let queued = start(sleep,shell,60_000).await;
+        let queued_id = queued["job_id"].as_str().unwrap();
+        assert_eq!(action(queued_id,"cancel").await["cancellation_requested"],true);
+        let result = tokio::time::timeout(Duration::from_secs(4),action(queued_id,"wait")).await.unwrap();
+        assert_eq!(result["job"]["state"],"cancelled");
+        assert!(result["job"]["pid"].is_null());
+        assert_eq!(action(holder_id,"status").await["job"]["state"],"running");
+        action(holder_id,"cancel").await;
+        assert_eq!(action(holder_id,"wait").await["job"]["state"],"cancelled");
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn no_op_files_rewind_preserves_cancelled_job_notification() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        script_reply(&f);
+        assert_eq!(handle.submit_turn_channel(TurnRequest::new("before job")).await.unwrap().await.unwrap().unwrap().status, RunStatus::Succeeded);
+        let target = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+        script_reply(&f);
+        let later = handle.submit_turn_channel(TurnRequest::new("later turn with no file writes")).await.unwrap().await.unwrap().unwrap();
+        assert_eq!(later.status, RunStatus::Succeeded);
+        let (stopped, stopping) = tokio::sync::oneshot::channel();
+        let cancel = CancelToken::new();
+        cancel.register_abort_hook(move || { let _ = stopped.send(()); });
+        let job = jobs.register_bridge_job(JobKind::Exec, "no file writes".into(), cancel, later.run_id.as_str());
+        assert!(jobs.promote(&job).unwrap());
+        script_reply(&f);
+        let settle = async {
+            stopping.await.unwrap();
+            jobs.finish_job(&job, JobState::Cancelled, None, vec![], None);
+        };
+        let params = w11_review_tests::command("no-op-job-revert",json!({"session_id":sid,"target_checkpoint_id":target,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        let (outcome, ()) = tokio::time::timeout(Duration::from_secs(10), async {
+            tokio::join!(f.service.session_context_mutate(&f.admin,"session.revert",params), settle)
+        }).await.unwrap();
+        assert_eq!(outcome.unwrap_err().message, "NOTHING_TO_REVERT");
+        wait_round(&mut rounds, 1).await;
+        let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
+        assert!(receipt.delivered_at.is_some());
+        let payload: Value = serde_json::from_str(&receipt.payload).unwrap();
+        assert_eq!(payload["status"], "cancelled");
+        assert_eq!(payload["origin_run_id"], later.run_id.as_str());
+        assert!(payload["withdrawn"].is_null());
+        assert!(f.events(&sid, "input.enqueued").iter().any(|e| e["role"] == "system_notification"));
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bridge_job_cache_evicts_lru_and_wait_reads_persisted_blob() {
+        let f = Fixture::new();
+        let sid = f.create();
+        seed_origin(&f, &sid, "cache-origin");
+        // Exercise the real store without starting a worker to consume the notices.
+        let store = &f.service.store;
+        let jobs = JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        let register = || jobs.register_bridge_job(JobKind::Exec, "cache test".into(), CancelToken::new(), "cache-origin");
+        for _ in 0..140 {
+            let foreground = register();
+            jobs.finish_job(&foreground, JobState::Succeeded, Some(0), vec![], None);
+            assert!(jobs.get(&foreground).is_none());
+            assert!(!jobs.promote(&foreground).unwrap());
+        }
+        let running = register();
+        assert!(jobs.promote(&running).unwrap());
+        let oldest = register();
+        assert!(jobs.promote(&oldest).unwrap());
+        jobs.finish_job(&oldest, JobState::Succeeded, Some(0), vec![], None);
+        let evicted = register();
+        assert!(jobs.promote(&evicted).unwrap());
+        let args = json!({"job_id":evicted,"action":"wait"});
+        let wait = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new());
+        tokio::pin!(wait);
+        // Poll wait while the job is still running, then evict it before polling again.
+        tokio::select! {
+            biased;
+            _ = &mut wait => panic!("wait returned before settlement"),
+            _ = std::future::ready(()) => {},
+        }
+        let output = "日志".repeat(1000);
+        jobs.finish_job_with_result(&evicted, JobState::TimedOut, None, vec![], None, Some(output.clone()), 0);
+        assert!(jobs.get(&oldest).is_some());
+        for _ in 0..127 {
+            let id = register();
+            assert!(jobs.promote(&id).unwrap());
+            jobs.finish_job(&id, JobState::Succeeded, Some(0), vec![], None);
+        }
+        assert_eq!(jobs.list().len(), 129); // 128 durable terminal + one running
+        assert_eq!(jobs.get(&running).unwrap().state, JobState::Running);
+        assert!(jobs.get(&oldest).is_some());
+        assert!(jobs.get(&evicted).is_none());
+        let result = tokio::time::timeout(Duration::from_secs(2), &mut wait).await.unwrap();
+        assert!(!result.is_error, "{}", result.output);
+        let data: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(data["job"]["state"], "timed_out");
+        assert_eq!(data["output"], output);
+        // A new wait also finds the evicted job, but not from another session.
+        let result = crate::agy_mcp::jobs::control(Some(store), &sid, &jobs, &args, CancellationToken::new()).await;
+        assert!(!result.is_error);
+        assert_eq!(serde_json::from_str::<Value>(&result.output).unwrap()["output"], output);
+        let result = crate::agy_mcp::jobs::control(Some(store), "wrong-session", &jobs, &args, CancellationToken::new()).await;
+        assert!(result.is_error);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn failed_wake_keeps_late_writes_revertible_and_assigns_with_receipt() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "before-B");
+        let job = jobs.register_bridge_job(JobKind::RunCode, "late write".into(), CancelToken::new(), "before-B");
+        assert!(jobs.promote(&job).unwrap());
+
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
+
+        assert_eq!(result.applied_file_changes,1,"{}",result.output);
+
+
+        script_reply(&f);
+        assert_eq!(handle.submit_turn_channel(TurnRequest::new("checkpoint B")).await.unwrap().await.unwrap().unwrap().status,RunStatus::Succeeded);
+        let checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+        let (checkpoint_cut, prepared, completed): (i64, i64, i64) = f.service.store.read_with(|c| {
+            Ok(c.query_row("SELECT cp.file_change_cut, fc.prepared_gseq, fc.completed_gseq FROM checkpoint cp CROSS JOIN file_change fc WHERE cp.id=?1 AND json_extract(fc.metadata_json,'$.bridge_job_id')=?2", (checkpoint.as_str(), job.as_str()), |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+        }).unwrap();
+        assert!(prepared <= checkpoint_cut && completed <= checkpoint_cut);
+        script_reply(&f);
+        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"notification failed".into(),retryable:false });
+        jobs.finish_job_with_result(&job,JobState::Succeeded,Some(0),vec![],None,Some("wrote late.txt".into()),1);
+        wait_round(&mut rounds,1).await;
+        let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
+        assert!(receipt.delivered_at.is_some());
+        let data: String = f.service.store.read_with(|c|Ok(c.query_row("SELECT result_json FROM job WHERE id=?1",[job.as_str()],|r|r.get(0))?)).unwrap();
+        let data: Value = serde_json::from_str(&data).unwrap();
+        assert_eq!(data["attribution"],"assigned");
+        let wake_run = data["notification_run_id"].as_str().unwrap();
+        let wake_checkpoint = data["checkpoint_id"].as_str().unwrap();
+        let (status, wake_cut, membership): (String, i64, i64) = f.service.store.read_with(|c| {
+            Ok(c.query_row("SELECT json_extract(f.payload_json,'$.status'), cp.file_change_cut, fc.checkpoint_gseq
+                FROM event f JOIN checkpoint cp ON cp.session_id=f.stream_id CROSS JOIN file_change fc
+                WHERE f.stream_id=?1 AND f.run_id=?2 AND f.type='run.finished' AND cp.id=?3
+                AND json_extract(fc.metadata_json,'$.bridge_job_id')=?4", (&sid, wake_run, wake_checkpoint, job.as_str()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?)
+        }).unwrap();
+        assert_eq!(status, "failed");
+        assert!(wake_cut > checkpoint_cut);
+        assert_eq!(membership, wake_cut);
+        let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
+        assert!(workspace.join("late.txt").is_file());
+        let params = w11_review_tests::command("late-revert",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        f.service.session_context_mutate(&f.admin,"session.revert",params).await.unwrap();
+        assert!(!workspace.join("late.txt").exists());
+        let result = runner.execute(CallId::new("another-write"), "run_code".into(),
+            json!({"code":"return await h.write('another.txt', 'after first rewind');","rationale":"Exercise another journalled write before the second rewind"}),
+            CancellationToken::new()).await;
+        assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+        assert!(workspace.join("another.txt").is_file());
+        let params = w11_review_tests::command("late-revert-again",json!({"session_id":sid,"target_checkpoint_id":checkpoint,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        f.service.session_context_mutate(&f.admin,"session.revert",params).await.unwrap();
+        assert!(!workspace.join("late.txt").exists());
+        assert!(!workspace.join("another.txt").exists());
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_user_checkpoint_follows_failed_wake_and_keeps_its_write() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "before-wake");
+        let job = jobs.register_bridge_job(JobKind::RunCode, "wake write".into(), CancelToken::new(), "before-wake");
+        assert!(jobs.promote(&job).unwrap());
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
+            json!({"code":"return await h.write('wake.txt', 'keep this');","rationale":"Journal a background write before the wake starts"}), CancellationToken::new())).await;
+        assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"wake failed".into(), retryable:false });
+        script_reply(&f);
+        script_reply(&f);
+        jobs.finish_job_with_result(&job, JobState::Succeeded, Some(0), vec![], None, Some("wrote wake.txt".into()), 1);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let c = handle.submit_turn_channel(TurnRequest::new("queued user input C").with_input_id("input-C")).await.unwrap();
+        let queued = handle.snapshot().await.unwrap();
+        assert_eq!(queued.state, SessionActorState::Running);
+        assert_eq!(queued.pending_turns, 1);
+        assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        release.notify_one();
+        let c = tokio::time::timeout(Duration::from_secs(5), c).await.unwrap().unwrap().unwrap();
+        assert_eq!(c.status, RunStatus::Succeeded);
+        wait_round(&mut rounds, 1).await;
+        let checkpoint_c = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+        let (wake_cut, c_cut, wake_finished, c_sealed, status): (i64, i64, i64, i64, String) = f.service.store.read_with(|db| {
+            Ok(db.query_row("SELECT w.file_change_cut, c.file_change_cut, e.gseq, c.through_gseq, json_extract(e.payload_json,'$.status')
+                FROM job j JOIN checkpoint w ON w.id=json_extract(j.result_json,'$.checkpoint_id')
+                JOIN event e ON e.stream_id=j.session_id AND e.run_id=json_extract(j.result_json,'$.notification_run_id') AND e.type='run.finished'
+                CROSS JOIN checkpoint c WHERE j.id=?1 AND c.id=?2", (job.as_str(), checkpoint_c.as_str()),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)))?)
+        }).unwrap();
+        assert_eq!(status, "failed");
+        assert!(wake_cut < c_cut && wake_finished < c_sealed);
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap().delivered_at.is_some());
+        let result = runner.execute(CallId::new("after-c"), "run_code".into(),
+            json!({"code":"return await h.write('after-c.txt', 'revert this');","rationale":"Verify C keeps the background write while reverting a later regular write"}),
+            CancellationToken::new()).await;
+        assert_eq!(result.applied_file_changes, 1, "{}", result.output);
+        let params = w11_review_tests::command("revert-to-c", json!({"session_id":sid,"target_checkpoint_id":checkpoint_c,"expected_seq":f.seq(&sid),"mode":"files_only"}));
+        f.service.session_context_mutate(&f.admin, "session.revert", params).await.unwrap();
+        let workspace = f.service.sessions.lock().unwrap()[&sid].workspace_root.clone();
+        assert_eq!(std::fs::read_to_string(workspace.join("wake.txt")).unwrap(), "keep this");
+        assert!(!workspace.join("after-c.txt").exists());
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn system_wakes_do_not_reset_limit_and_stale_batch_is_refused() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let notice = |id: &str| {
+            let payload = json!({"job_id":id,"job_kind":"exec","status":"succeeded"});
+            f.service.store.enqueue_job_notification(id,&sid,"job.bridge",&payload.to_string(),1).unwrap();
+            f.service.store.get_job_notification(id).unwrap().unwrap()
+        };
+        let first = notice("limited-1");
+        let second = notice("limited-2");
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[first],1).unwrap().is_some());
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second.clone()],1).unwrap().is_none());
+        assert!(f.service.store.get_job_notification("limited-2").unwrap().unwrap().delivered_at.is_none());
+        append_internal_event(&f.service.dispatcher,&sid,"input.enqueued",None,json!({"role":"user","input_id":"real-user"}),None,auth::now_ms()).unwrap();
+        let stale = notice("withdrawn-member");
+        f.service.store.write_with(|tx,_| { harness_store::mark_job_notification_delivered_in_tx(tx,"withdrawn-member",2)?; Ok(()) }).unwrap();
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second.clone(),stale],1).unwrap().is_none());
+        assert!(accept_notifications(&f.service.store,&f.service.dispatcher,&[second],1).unwrap().is_some());
+        f.shutdown().await;
+    }
+
     #[tokio::test]
     async fn idle_actor_is_woken_by_job_completion() {
         let f = Fixture::new();
@@ -249,7 +746,7 @@ mod tests {
     async fn failed_delivery_receipt_rolls_back_the_metered_terminal_event() {
         let f = Fixture::new();
         let sid = f.create();
-        f.service.ensure_session(&sid).unwrap();
+        let handle = f.service.ensure_session(&sid).unwrap();
         let (jobs, mut rounds) = worker_state(&f.service, &sid);
         f.service.store.write_with(|tx, _| {
             tx.execute_batch(
@@ -258,15 +755,56 @@ mod tests {
             )?;
             Ok(())
         }).unwrap();
-        script_metered_reply(&f);
+        let release = Arc::new(tokio::sync::Notify::new());
+        *f.model.pause_after_first.lock().unwrap() = Some(release.clone());
+        f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::Usage {
+            usage: TokenUsage { input_tokens: 96, output_tokens: 17, ..Default::default() },
+        }]);
         let job = jobs.register_job(JobKind::Exec, "metered job", CancelToken::default());
         jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        let queued = handle.submit_turn_channel(TurnRequest::new("must not start before receipt")).await.unwrap();
+        assert_eq!(handle.snapshot().await.unwrap().pending_turns, 1);
+        // One usage item, followed by the gated terminal item.
+        release.notify_one();
         wait_round(&mut rounds, 1).await;
+        assert!(matches!(queued.await.unwrap(), Err(harness_runtime::RuntimeError::ActorClosed)));
 
         let id = format!("notif-job-{}", job.as_str());
         assert!(f.service.store.get_job_notification(&id).unwrap().unwrap().delivered_at.is_none());
         assert!(f.events(&sid, "run.finished").is_empty());
+        assert!(f.events(&sid, "checkpoint.sealed").is_empty());
         assert_eq!(f.model.requests.lock().unwrap().len(), 1);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn cancelled_wake_seals_checkpoint_with_receipt() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        seed_origin(&f, &sid, "cancel-wake-origin");
+        let job = jobs.register_bridge_job(JobKind::Exec, "cancel wake".into(), CancelToken::new(), "cancel-wake-origin");
+        assert!(jobs.promote(&job).unwrap());
+        *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+        script_reply(&f);
+        jobs.finish_job(&job, JobState::Succeeded, Some(0), vec![], None);
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
+        }).await.unwrap();
+        assert!(handle.cancel_active_turn().await.unwrap());
+        wait_round(&mut rounds, 1).await;
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap().delivered_at.is_some());
+        let terminal_status = f.service.store.read_with(|db| {
+            Ok(db.query_row("SELECT json_extract(e.payload_json,'$.status') FROM job j
+                JOIN checkpoint c ON c.id=json_extract(j.result_json,'$.checkpoint_id')
+                JOIN event e ON e.stream_id=c.session_id AND e.run_id=json_extract(j.result_json,'$.notification_run_id')
+                WHERE j.id=?1 AND e.type='run.finished' AND e.gseq>c.through_gseq", [job.as_str()], |r| r.get::<_, String>(0))?)
+        }).unwrap();
+        assert_eq!(terminal_status, "cancelled");
         f.shutdown().await;
     }
 

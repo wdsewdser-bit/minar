@@ -1571,7 +1571,8 @@ impl Store {
                      after_blake3 = ?3,
                      unified_diff = ?4,
                      phase = 'applied',
-                     completed_gseq = ?5
+                     completed_gseq = ?5,
+                     attributed_gseq = ?5
                  WHERE id = ?6 AND phase = 'prepared'",
                 params![
                     after_exists,

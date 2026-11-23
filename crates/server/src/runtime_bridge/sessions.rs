@@ -653,6 +653,7 @@ impl RuntimeService {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
         }
 
+        self.reject_while_rewinding(&session_id)?;
         let live_handle = {
             let map = self.sessions.lock().expect("sessions");
             map.get(&session_id).map(|st| st.handle.clone())
@@ -669,6 +670,13 @@ impl RuntimeService {
         let now = auth::now_ms();
         let evt_id = format!("evt_{}", auth::random_secret()?);
 
+        if let Some(expected) = expected_seq {
+            let actual = self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get::<_,u64>(0))?))?;
+            if expected != actual { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }
+        }
+        let expected_seq = if self.registry.agy_mcp().cancel_background(&session_id, None).await && expected_seq.is_some() {
+            Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
+        } else { expected_seq };
         let (out, blob_files) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {

@@ -21,7 +21,7 @@ pub use blobs::{
     DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES, INLINE_BLOB_THRESHOLD, MAX_EVIDENCE_SLICE_BYTES,
 };
 pub use job_notifications::{
-    enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, JobNotificationRecord,
+    enqueue_job_notification_in_tx, mark_job_notification_delivered_in_tx, withdraw_reverted_job_notifications, JobNotificationRecord,
 };
 pub use migrate::{apply_migrations, apply_migrations_with, sql_checksum, Migration, MIGRATIONS};
 pub use session_cleanup::{delete_session_in_tx, remove_blob_files, DeleteSessionResult};

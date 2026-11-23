@@ -27,6 +27,39 @@ use tempfile::TempDir;
 #[path = "support/windows_job_fixture.rs"]
 mod windows_job_fixture;
 
+#[test]
+fn promoted_bash_keeps_the_original_process_and_captured_output() {
+    use harness_tools::{execute_bash, jobs::JobOutputTail, JobKind, JobRegistry};
+    let temp = TempDir::new().unwrap();
+    let jobs = JobRegistry::default();
+    let token = CancelToken::new();
+    let id = jobs.register_bridge_job(JobKind::Exec, "promote same executable".into(), token.clone(), "test-run");
+    let tail = JobOutputTail::default();
+    let (shell, cmd) = if cfg!(windows) {
+        (BashShell::PowerShell, "Write-Output promotion-ready; Start-Sleep -Milliseconds 1800; Write-Output promotion-finished")
+    } else {
+        (BashShell::Sh, "echo promotion-ready; sleep 2; echo promotion-finished")
+    };
+    std::thread::scope(|scope| {
+        let opts = BashOptions { shell, timeout_ms: Some(20_000), cancel: Some(token.with_job_output(tail.clone(), Some(id.clone()))), ..Default::default() };
+        let worker = scope.spawn(|| execute_bash(temp.path(), cmd, opts, &HarnessFeatures::default(), &jobs, None).unwrap());
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while !tail.summary().is_some_and(|s| s.contains("promotion-ready")) {
+            assert!(Instant::now() < deadline, "worker did not emit a progress line");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let pid = jobs.get(&id).unwrap().pid.unwrap();
+        assert!(is_process_alive(pid));
+        assert!(jobs.promote(&id).unwrap());
+        assert_eq!(jobs.get(&id).unwrap().pid, Some(pid));
+        let finished = worker.join().unwrap();
+        assert_eq!(finished.job_id, id);
+        assert_eq!(finished.status, ExecStatus::Succeeded);
+        assert!(tail.summary().unwrap().contains("promotion-finished"));
+        assert_eq!(jobs.list().len(), 1);
+    });
+}
+
 struct TestFixture {
     _temp: TempDir,
     workspace_root: PathBuf,

@@ -180,6 +180,17 @@ test("warm runner wakeup latency and persistent reuse", async (t) => {
   assert.ok(avgMs < 50, `expected warm exec to be fast, got avg=${avgMs}ms`);
 });
 
+test("large multibyte return is explicitly truncated before host transit", async (t) => {
+  const runner = new RunnerHarness();
+  t.after(() => runner.close());
+  await runner.ready();
+  const result = await runner.exec("large-return", "return '中'.repeat(100000);");
+  assert.equal(result.ok, true);
+  assert.equal(result.value.truncated, true);
+  assert.equal(result.value.original_bytes, 300002);
+  assert.equal((await runner.exec("small-return", "return 'ok';")).value, "ok");
+});
+
 test("vm.createContext isolates globals, prototypes, and host process", async (t) => {
   const runner = new RunnerHarness();
   t.after(() => runner.close());

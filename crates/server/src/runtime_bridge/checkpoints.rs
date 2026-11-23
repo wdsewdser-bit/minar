@@ -118,7 +118,20 @@ pub(super) fn checkpoint_native_ref(
     }).ok().flatten()
 }
 
+struct RewindBarrier<'a> { service: &'a RuntimeService, sid: &'a str }
+impl Drop for RewindBarrier<'_> {
+    fn drop(&mut self) {
+        self.service.rewinding.lock().unwrap().remove(self.sid);
+        self.service.registry.agy_mcp.wake_jobs(self.sid);
+    }
+}
+
 impl RuntimeService {
+    pub(super) fn reject_while_rewinding(&self, sid: &str) -> Result<()> {
+        if self.rewinding.lock().unwrap().contains(sid) { return Err(Error::rpc(-32006,"SESSION_BUSY")); }
+        Ok(())
+    }
+
     /// 三向回退与显式压缩；持久事件直接由 replay 补发 / Revert and compact; replay the runtime's durable events.
     pub async fn session_context_mutate(
         &self,
@@ -126,12 +139,15 @@ impl RuntimeService {
         method: &str,
         params: Value,
     ) -> Result<Value> {
-        let _guard = self.update_gate.lock().await;
+        let mut gate = self.update_gate.clone().lock_owned().await;
         let cmd = parse_idempotent_command(device, method, &params)?;
         if let Some(prior) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(prior);
         }
         let sid = params["session_id"].as_str().ok_or_else(Error::invalid)?;
+        self.reject_while_rewinding(sid)?;
+        self.rewinding.lock().unwrap().insert(sid.to_owned());
+        let _barrier = RewindBarrier {service:self,sid};
         let expected = params["expected_seq"]
             .as_str()
             .ok_or_else(Error::invalid)
@@ -204,6 +220,12 @@ impl RuntimeService {
                     )?;
                 }
             }
+            let cutoff = match &revert_target {
+                RevertTarget::Seq(seq) => *seq,
+                _ => cp.map(|c| c.through_seq).unwrap_or(0),
+            };
+            let expected;
+            (gate, expected) = self.cancel_rewound_jobs(sid, cutoff, params["expected_seq"].as_str().map(decimal).transpose()?.unwrap(), gate).await?;
             let out = handle
                 .revert(ActorRevertRequest {
                     target: revert_target,
@@ -233,6 +255,12 @@ impl RuntimeService {
                         .and_then(|cp| cp.backend_checkpoint_ref.as_deref()),
                 )?;
             }
+            let expected = if mode == harness_types::rpc::CompactMode::RewindSquash {
+                let basis = harness_runtime::rewind::resolve_squash_checkpoint(&context.checkpoints, context.tx_start_checkpoint_id.as_ref(), target.map(harness_types::CheckpointId::new).as_ref()).map_err(runtime_rpc_error)?;
+                let refreshed;
+                (gate, refreshed) = self.cancel_rewound_jobs(sid, basis.map(|c| c.through_seq).unwrap_or(0), expected, gate).await?;
+                refreshed
+            } else { expected };
             let out = handle
                 .compact_checked(
                     ActorCompactRequest {
@@ -270,6 +298,7 @@ impl RuntimeService {
             }
             result = json!({"job_id":op,"operation_id":op,"epoch_id":epoch_id,"squash_outcome":out.squash_outcome});
         }
+        let _gate = gate;
         let seq: u64 = self.store.read_with(|c| {
             Ok(
                 c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| {
@@ -290,6 +319,27 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
         Ok(result)
+    }
+
+    async fn cancel_rewound_jobs(&self, sid: &str, cutoff: u64, expected: u64, gate: tokio::sync::OwnedMutexGuard<()>) -> Result<(tokio::sync::OwnedMutexGuard<()>,u64)> {
+        let (seq, runs) = self.store.read_with(|c| {
+            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get::<_,u64>(0))?;
+            let mut q = c.prepare("SELECT DISTINCT run_id FROM event WHERE stream_id=?1 AND seq>?2 AND type='run.started' AND run_id IS NOT NULL")?;
+            let runs = q.query_map((sid, cutoff), |r| r.get::<_,String>(0))?.collect::<std::result::Result<std::collections::HashSet<_>,_>>()?;
+            Ok((seq, runs))
+        })?;
+        if seq != expected { return Err(Error::rpc(-32005, "REVISION_CONFLICT")); }
+        drop(gate);
+        self.registry.agy_mcp.cancel_background(sid, Some(&runs)).await;
+        let gate = self.update_gate.clone().lock_owned().await;
+        let (seq, changed) = self.store.read_with(|c| {
+            let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[sid],|r| r.get(0))?;
+            // Only tool settlement telemetry may advance the stream while admission is sealed.
+            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (sid,expected), |r| r.get::<_,bool>(0))?;
+            Ok((seq, changed))
+        })?;
+        if changed { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }
+        Ok((gate,seq))
     }
 
     pub(super) fn validate_native_target(

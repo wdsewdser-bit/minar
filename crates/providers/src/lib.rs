@@ -17,6 +17,7 @@ pub mod chatgpt;
 pub mod responses;
 pub mod stream;
 pub(crate) mod process_job;
+pub mod tool_activity;
 
 use std::collections::VecDeque;
 use std::future::Future;

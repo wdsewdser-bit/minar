@@ -442,6 +442,7 @@ impl RunCodeRunner {
             "call_id": call_id,
             "code": code,
             "timeout_ms": js_timeout_ms,
+            "live_logs": cancel.as_ref().is_some_and(|token| token.job_output.is_some()),
         });
 
         let mut reused_warm_process = was_alive;
@@ -464,7 +465,10 @@ impl RunCodeRunner {
         let proc = self.process.as_mut().expect("runner started");
         let runner_pid = proc.root_pid;
         let kill_handle = Arc::clone(&proc.kill_handle);
-        let exec_cancel = CancelToken::new();
+        let exec_cancel = match cancel.as_ref().and_then(|token| token.job_output.clone()) {
+            Some(tail) => CancelToken::new().with_job_output(tail, None),
+            None => CancelToken::new(),
+        };
         let timed_out_by_watchdog = Arc::new(AtomicBool::new(false));
         let hook_id = cancel.as_ref().and_then(|c| {
             let kh = Arc::clone(&kill_handle);
@@ -558,6 +562,12 @@ impl RunCodeRunner {
 
             match event {
                 Ok(RunnerEvent::Message(msg)) => match msg["type"].as_str() {
+                    Some("exec_log") if msg["call_id"].as_str() == Some(call_id) => {
+                        if let (Some(tail), Some(text)) = (cancel.as_ref().and_then(|token| token.job_output.as_ref()), msg["text"].as_str()) {
+                            tail.push(text.as_bytes());
+                            tail.push(b"\n");
+                        }
+                    }
                     Some("rpc_call") => {
                         let msg_call_id = msg["call_id"].as_str().unwrap_or("");
                         if msg_call_id != call_id {

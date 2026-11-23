@@ -175,14 +175,15 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const conclusion=()=>isFailed()?(tool().error??tool().output):(tool().output??tool().summary??tool().error);
   const usageText=()=>isSubagent()?usageLabel(tool().usage):null;
   const foldId=()=>`tool:${String(tool().call_id??"")}`;
-  const elapsed=()=>isPrefetch()&&isRunning()?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
+  const elapsed=()=>isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number")?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
-  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),firstLine(tool().rationale)].filter(Boolean).join(" · ");
-  const showTime=()=>isPrefetch()?(isRunning()||typeof tool().duration_ms==="number"):typeof tool().duration_ms==="number";
+  const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),isRunning()?firstLine(tool().command_summary):null,firstLine(tool().rationale)].filter(Boolean).join(" · ");
+  const showTime=()=>typeof tool().duration_ms==="number" || isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number");
+  const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
   const pass=()=>isPrefetch()&&final()?.action==="pass";
   return <div class="fold-wrap">
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>setFoldOpen(foldId(),e.currentTarget.open)}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{`${elapsed()} ms`}</span></Show></summary>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show></summary>
       <Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>

@@ -1694,6 +1694,7 @@ function buildSandbox(state) {
         const text = typeof b === "string" ? b : String(b ?? "");
         const line = level === "log" ? text : `[${level}] ${text}`;
         state.logs.push(line);
+        if (state.liveLogs) writeMsg({ type: "exec_log", call_id: state.callId, text: line.slice(0, 2048) });
         state.logChars += line.length;
         return true;
       }
@@ -2237,6 +2238,7 @@ function handleExec(msg) {
   const startNs = process.hrtime.bigint();
   const state = {
     callId,
+    liveLogs: msg.live_logs === true,
     active: true,
     draining: false,
     revoked: false,
@@ -2312,7 +2314,12 @@ function handleExec(msg) {
         });
         return;
       }
-      const projectedValue = projectedJson === undefined ? null : JSON.parse(projectedJson);
+      const MAX_RETURN_BYTES = 256 * 1024;
+      const size = projectedJson === undefined ? 0 : Buffer.byteLength(projectedJson, "utf8");
+      const projectedValue = size > MAX_RETURN_BYTES
+        ? { truncated: true, original_bytes: size, max_return_bytes: MAX_RETURN_BYTES,
+            note: "run_code return value exceeded the JSON byte limit; return a smaller summary" }
+        : projectedJson === undefined ? null : JSON.parse(projectedJson);
       writeMsg({
         type: "exec_result",
         call_id: callId,

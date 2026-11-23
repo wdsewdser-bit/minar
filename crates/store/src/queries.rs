@@ -212,7 +212,7 @@ pub fn query_revert_plan(
              JOIN event e ON e.gseq = fc.prepared_gseq
              WHERE fc.workspace_id = ?1
                AND fc.phase != 'restored'
-               AND (fc.prepared_gseq > ?2 OR (fc.completed_gseq IS NOT NULL AND fc.completed_gseq > ?2))
+               AND fc.checkpoint_gseq > ?2
                AND (e.stream_id = ?3 OR e.stream_id = 'global')
              ORDER BY fc.prepared_gseq DESC, fc.id DESC",
         )?;

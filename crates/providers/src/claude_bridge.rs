@@ -35,7 +35,7 @@ pub const DEFAULT_CLAUDE_INIT_TIMEOUT: Duration = Duration::from_secs(20);
 /// 控制 RPC 默认超时 / Default timeout for control RPCs (strip_tail, interrupt, steer, shutdown).
 pub const DEFAULT_CLAUDE_RPC_TIMEOUT: Duration = Duration::from_secs(15);
 /// 单回合流式等待默认超时 / Default turn stream timeout.
-pub const DEFAULT_CLAUDE_TURN_TIMEOUT: Duration = Duration::from_secs(600);
+pub const DEFAULT_CLAUDE_TURN_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 /// 优雅停机超时 / Graceful shutdown wait before process-tree kill.
 pub const DEFAULT_CLAUDE_SHUTDOWN_TIMEOUT: Duration = Duration::from_secs(3);
 
@@ -95,6 +95,7 @@ pub struct ClaudeMcpSessionEnv {
     pub allow_session_logs: bool,
     pub disable_browser: bool,
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
+    pub tool_activity: crate::tool_activity::ToolActivity,
 }
 
 impl std::fmt::Debug for ClaudeMcpSessionEnv {
@@ -2732,6 +2733,7 @@ impl ClaudeBridge {
             let capabilities_bg = Arc::clone(&capabilities_arc);
             let active_turns_bg = Arc::clone(&active_turns);
             let session_id_bg = session_id.clone();
+            let activity = options.mcp_env.as_ref().map(|mcp| mcp.tool_activity.clone()).unwrap_or_default();
 
             tokio::spawn(async move {
                 let _permit = permit;
@@ -2769,7 +2771,13 @@ impl ClaudeBridge {
                                 continue;
                             }
                         }
-                        _ = tokio::time::sleep_until(turn_deadline) => {
+                        _ = async {
+                            if was_cancelled || terminal_fault {
+                                tokio::time::sleep_until(turn_deadline).await;
+                            } else {
+                                activity.idle_until(turn_deadline, config.turn_timeout).await;
+                            }
+                        } => {
                             turn_tool_cancel.cancel();
                             client.kill();
                             let error = if was_cancelled {

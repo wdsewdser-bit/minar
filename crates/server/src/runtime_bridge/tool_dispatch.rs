@@ -2,7 +2,17 @@
 
 use super::*;
 
+fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name: &str) -> ToolExecResult {
+    let output = "CANCELLED: tool cancelled while waiting for the execution slot";
+    append_observed_event(dispatcher,sid,"tool.state",None,json!({"call_id":call,"name":name,"state":"cancelled","error":output}),None,auth::now_ms());
+    ToolExecResult {is_error:true,..ToolExecResult::ok_readonly(output)}
+}
+
 impl SessionToolRunner {
+    async fn acquire_execution_slot(&self, cancel: &CancellationToken) -> Option<tokio::sync::OwnedMutexGuard<()>> {
+        tokio::select! { biased; _ = cancel.cancelled() => None, slot = self.execution_slot.clone().lock_owned() => Some(slot) }
+    }
+
     pub fn new(
         session_id: String,
         workspace_id: String,
@@ -24,6 +34,8 @@ impl SessionToolRunner {
             dispatcher,
             permissions,
             browser: gateway.browser(),
+            jobs: gateway.jobs().clone(),
+            execution_slot: Arc::new(tokio::sync::Mutex::new(())),
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
@@ -210,9 +222,9 @@ fn rationale_retry_result(retryable: bool) -> ToolExecResult {
 
 impl ToolRunner for SessionToolRunner {
     fn has_background_work(&self) -> bool {
-        let gateway = self.gateway.lock().expect("gateway");
-        gateway.jobs().list().iter().any(|j| !j.state.is_terminal())
-            || gateway
+        if self.jobs.list().iter().any(|j| !j.state.is_terminal()) { return true; }
+        let Ok(gateway) = self.gateway.try_lock() else { return true; };
+        gateway
                 .daemon_list()
                 .iter()
                 .any(|d| matches!(d.state, harness_types::events::DaemonState::Running))
@@ -261,6 +273,10 @@ impl ToolRunner for SessionToolRunner {
     }
     fn readonly_tool_access(&self) -> Option<bool> { self.readonly_tool_access }
 
+    fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
+        self.readonly_tool_access.is_none().then(|| self.jobs.clone())
+    }
+
     fn bridge_rationale_required(&self) -> bool {
         self.features.lock().expect("features").enable_rationale
     }
@@ -284,6 +300,10 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        if name == "job" && self.readonly_tool_access.is_none() {
+            let (store, sid, jobs) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
+            return Box::pin(async move { crate::agy_mcp::jobs::control(Some(&store), &sid, &jobs, &input, cancel).await });
+        }
         let enabled = self.features.lock().expect("features").enable_rationale;
         if !enabled || harness_tools::mcp::is_mcp_tool_name(&name) {
             return self.execute_observed(call_id, name, input, cancel);
@@ -359,6 +379,7 @@ impl SessionToolRunner {
         let mcp_host = self.mcp_host.clone();
 
         Box::pin(async move {
+            let running_job = crate::agy_mcp::jobs::RUNNING_JOB.try_with(Clone::clone).ok();
             let features = features_lock.lock().expect("features").clone();
             let policy = policy_lock.lock().expect("policy").clone();
             let is_mcp = harness_tools::mcp::is_mcp_tool_name(&name);
@@ -400,6 +421,8 @@ impl SessionToolRunner {
                         "name": name,
                         "rationale": rationale_opt,
                         "effect_class": effect_class,
+                        "started_at_ms": auth::now_ms(),
+                        "command_summary": crate::agy_mcp::command_summary(&name, &input),
                     }),
                     None,
                     auth::now_ms(),
@@ -483,6 +506,9 @@ impl SessionToolRunner {
 
             // 2. W12 常驻 Node run_code 执行器（独立 vm.createContext + h.* 回调网关与权限门禁）
             if name == "run_code" {
+                let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
+                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
+                };
                 let Some(code) = input.get("code").and_then(Value::as_str).map(str::to_owned)
                 else {
                     let msg = "INVALID_ARGUMENT: run_code requires a 'code' string".to_owned();
@@ -521,7 +547,10 @@ impl SessionToolRunner {
                     && input["squash_transaction"].as_bool().unwrap_or(false);
                 let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
 
-                let tool_cancel = CancelToken::new();
+                let tool_cancel = match &running_job {
+                    Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None),
+                    None => CancelToken::new(),
+                };
                 if cancel.is_cancelled() {
                     tool_cancel.cancel();
                 }
@@ -533,6 +562,7 @@ impl SessionToolRunner {
                 let gateway_clone = Arc::clone(&gateway);
                 let permissions_clone = Arc::clone(&permissions);
                 let observations_clone = observations.clone();
+                let managed_id = running_job.as_ref().map(|job| job.id.clone());
 
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
@@ -582,6 +612,15 @@ impl SessionToolRunner {
                             return Err(e);
                         }
                     };
+                    if let Some(id) = managed_id {
+                        let ids: Vec<_> = report.changes.iter().map(|change| change.change_id.clone()).collect();
+                        if !ids.is_empty() {
+                            host.store.write_with(move |tx, _| {
+                                for change in ids { tx.execute("UPDATE file_change SET metadata_json=json_set(metadata_json,'$.bridge_job_id',?2) WHERE id=?1", (change, id.as_str()))?; }
+                                Ok(())
+                            })?;
+                        }
+                    }
                     Ok((
                         exec_res,
                         report,
@@ -1069,13 +1108,35 @@ impl SessionToolRunner {
             // 4. Execute through real ToolGateway (workspace sandbox + two-tier silent preflight).
             let exec_name = name.clone();
             let exec_input = input.clone();
-            let tool_cancel = harness_tools::CancelToken::new();
+            let tool_cancel = match &running_job {
+                Some(job) => CancelToken::new().with_job_output(job.progress.clone(), Some(job.id.clone())),
+                None => CancelToken::new(),
+            };
             if cancel.is_cancelled() {
                 tool_cancel.cancel();
             }
             let worker_cancel = tool_cancel.clone();
             let worker_features = features.clone();
+            let _slot = if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
+                let Some(slot) = self_subagent.acquire_execution_slot(&cancel).await else {
+                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
+                };
+                Some(slot)
+            } else { None };
+            if cancel.is_cancelled() { tool_cancel.cancel(); }
+            let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
             let mut worker = tokio::task::spawn_blocking(move || {
+                if matches!(exec_name.as_str(), "bash" | "h.bash") {
+                    let execute = {
+                        let mut gw = gateway.lock().expect("gateway");
+                        gw.set_features(worker_features);
+                        gw.prepare_bash_call(exec_input, Some(worker_cancel))?
+                    };
+                    let mut result = execute()?;
+                    if let Some(terminal) = terminal { *terminal.lock().unwrap() = Some((result.status, result.exit_code)); }
+                    gateway.lock().expect("gateway").finish_bash(&mut result);
+                    return Ok((serde_json::to_value(result)?, 0usize, None, Vec::new()));
+                }
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
                 let _batch_guard = is_write.then(|| run_code_runner.lock().expect("run_code_runner"));
@@ -1174,6 +1235,7 @@ impl SessionToolRunner {
                     let slump_signal = gateway_slump_signal(&name, Ok(&val));
                     // The raw value/string above feeds display and audit. New model text is
                     // stored in the tool message as sent, so replay never reprojects history.
+                    if let Some(job) = &running_job { *job.full_output.lock().unwrap() = Some(out_str.clone()); }
                     let projected_val = harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root));
                     let output = if features.delta_read && matches!(name.as_str(), "read" | "h.read") {
                         match self_subagent

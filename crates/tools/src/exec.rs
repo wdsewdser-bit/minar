@@ -468,7 +468,8 @@ pub fn execute_bash(
     let cancel = opts.cancel.unwrap_or_default();
     let max_capture_bytes = opts.max_capture_bytes.unwrap_or(DEFAULT_MAX_CAPTURE_BYTES);
 
-    let job_id = jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone());
+    let owns_job = cancel.managed_bash.is_none();
+    let job_id = cancel.managed_bash.clone().unwrap_or_else(|| jobs.register_foreground_job(JobKind::Exec, cmd_str, cancel.clone()));
     let job_id_for_pid = job_id.clone();
     let on_pid = move |pid: u32| {
         jobs.set_pid(&job_id_for_pid, pid);
@@ -489,13 +490,13 @@ pub fn execute_bash(
         Some(&on_pid),
     )
     .map_err(|err| {
-        jobs.finish_job(
+        if owns_job { jobs.finish_job(
             &job_id,
             JobState::Failed,
             None,
             Vec::new(),
             Some(json!({ "spawn_error": err.to_string() })),
-        );
+        ); }
         ToolsError::Io(err)
     })?;
 
@@ -626,7 +627,7 @@ pub fn execute_bash(
     if let Some(m) = &output_meta_ref {
         refs.push(m.clone());
     }
-    jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err);
+    if owns_job { jobs.finish_job(&job_id, job_state, outcome.exit_code, refs, job_err); }
 
     Ok(BashResult {
         job_id,

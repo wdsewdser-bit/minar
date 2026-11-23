@@ -1865,6 +1865,31 @@ fn split_thinking_entries_are_not_public_rewind_anchors() {
 
 /// 回合超时按空闲计：桥持续出帧时，总时长超过 turn_timeout 也不能被杀。
 #[tokio::test]
+async fn claude_idle_pauses_for_silent_host_tool_and_restarts_after_it() {
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+        match req["op"].as_str() {
+            Some("initialize") => regression_init(req, emit),
+            Some("send_turn") => regression_ack(req, emit),
+            _ => {},
+        }
+    })));
+    let idle = std::time::Duration::from_millis(250);
+    let mut config = regression_config();
+    config.turn_timeout = idle;
+    let bridge = ClaudeBridge::with_runner(config, runner);
+    let activity = harness_providers::tool_activity::ToolActivity::default();
+    let tool = activity.start();
+    let mut options = ClaudeTurnOptions::default();
+    options.mcp_env = Some(ClaudeMcpSessionEnv { tool_activity: activity, ..Default::default() });
+    let mut stream = bridge.run_turn_with_options("silent-tool", "run", "haiku", ".", vec![], "go", options, CancellationToken::new()).await.unwrap();
+    assert!(tokio::time::timeout(idle * 2, next_item(&mut stream)).await.is_err());
+    drop(tool);
+    assert!(tokio::time::timeout(idle / 2, next_item(&mut stream)).await.is_err());
+    let result = tokio::time::timeout(std::time::Duration::from_secs(3), next_item(&mut stream)).await.unwrap().unwrap();
+    assert!(matches!(result, Err(ProviderError::Transport { message, .. }) if message.contains("timed out")));
+}
+
+#[tokio::test]
 async fn turn_timeout_is_idle_based_while_frames_keep_arriving() {
     let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
         if req["op"] == "initialize" {

@@ -832,6 +832,7 @@ output,
                 allow_session_logs: readonly,
                 disable_browser: readonly || !self.browser.enabled(),
                 on_turn_tool_cancel: None,
+                tool_activity: registry.agy_mcp().tool_activity(&child_id),
                 ..Default::default()
             });
             let mut stream = bridge
@@ -887,6 +888,7 @@ output,
                 token,
                 tool_cancel: Some(cancel.clone()),
                 on_turn_tool_cancel: None,
+                tool_activity: registry.agy_mcp().tool_activity(&child_id),
             };
 
             let mut stream = agy

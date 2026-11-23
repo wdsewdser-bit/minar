@@ -66,8 +66,8 @@ impl Default for AgyBridgeConfig {
             usage_timeout: Duration::from_secs(20),
             usage_cache_ttl: Duration::from_secs(30),
             startup_timeout: Duration::from_secs(20),
-            idle_timeout: Duration::from_secs(60),
-            turn_timeout: Duration::from_secs(600),
+            idle_timeout: Duration::from_secs(30 * 60),
+            turn_timeout: Duration::from_secs(30 * 60),
             agy_bin: None,
             agents_dir: default_agents_dir(),
             agent_owner: None,
@@ -119,6 +119,7 @@ pub struct AgyMcpSessionEnv {
     pub tool_cancel: Option<CancellationToken>,
     /// 回调更新当前活跃工具取消令牌（每次回合更新）。
     pub on_turn_tool_cancel: Option<Arc<dyn Fn(CancellationToken) + Send + Sync>>,
+    pub tool_activity: crate::tool_activity::ToolActivity,
 }
 
 impl std::fmt::Debug for AgyMcpSessionEnv {
@@ -1921,6 +1922,8 @@ impl AgyBridge {
                 let mut attempt = 0usize;
                 let mut current_conv = conv_id;
                 let mut turn_deadline=tokio::time::Instant::now()+config.turn_timeout;
+                let activity = mcp_env.as_ref().map(|mcp| mcp.tool_activity.clone()).unwrap_or_default();
+                let idle_timeout = config.turn_timeout.min(config.idle_timeout);
 
                 loop {
                     let args = match build_turn_argv(
@@ -1941,6 +1944,7 @@ impl AgyBridge {
                     parser.conversation_id=current_conv.clone();
                     // Resumed transcripts contain earlier turns: never replay their thinking as new output.
                     let _=parser.poll_thinking();
+                    let host_generation = activity.generation();
                     let (spawn_tx,spawn_rx)=tokio::sync::oneshot::channel();
                     let spawn_runner=Arc::clone(&runner);let spawn_bin=bin.clone();let spawn_cwd=cwd.clone();
                     let spawn_payload=stdin_payload.clone();let spawn_env=env_vars.clone();
@@ -1990,7 +1994,8 @@ impl AgyBridge {
                             _=thinking_poll.tick(), if !timed_out => {
                                 for item in parser.poll_thinking() {let _=ev_tx.send(item);}
                             }
-                            _=tokio::time::sleep_until(turn_deadline.min(idle_deadline)), if !timed_out => {
+                            _ = activity.idle_until(turn_deadline.min(idle_deadline), idle_timeout),
+                                if !timed_out && !we_killed && cancel_signal_count == 0 => {
                                 timed_out=true;we_killed=true;turn_tool_cancel.cancel();kill_fn(pid);
                                 reap_deadline=Some(tokio::time::Instant::now()+Duration::from_secs(2));
                                 let _=ev_tx.send(Err(ProviderError::Transport{message:"AGY_TIMEOUT: no output or turn deadline exceeded，回合失败，可重试".into(),retryable:true}));
@@ -2020,6 +2025,7 @@ impl AgyBridge {
                                                 }
                                             }
                                             kill_fn(pid);
+                                            reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                         }
                                         if let Some(rl) = parser.rate_limited_message.take() {
                                             pending_rate_limit = Some(rl);
@@ -2050,6 +2056,7 @@ impl AgyBridge {
                                     we_killed = true;
                                     turn_tool_cancel.cancel();
                                     kill_fn(pid);
+                                    reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 } else {
                                     grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
                                 }
@@ -2066,6 +2073,7 @@ impl AgyBridge {
                                         }
                                     }
                                     kill_fn(pid);
+                                    reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 } else if grace_deadline.is_none() {
                                     grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
                                 }
@@ -2085,6 +2093,7 @@ impl AgyBridge {
                                         }
                                     }
                                     kill_fn(pid);
+                                    reap_deadline = Some(tokio::time::Instant::now() + Duration::from_secs(2));
                                 }
                             }
                         }
@@ -2140,7 +2149,7 @@ impl AgyBridge {
                         // 此时不自动重试，改为标记 Interrupted，由下一回合的续接前缀恢复。
                         // Side effects already happened, so never replay the same payload;
                         // mark the turn interrupted and let the resume prefix continue it.
-                        let had_side_effects = parser.had_tool_step;
+                        let had_side_effects = parser.had_tool_step || activity.generation() != host_generation;
                         if !exhausted
                             && !had_side_effects
                             && attempt < config.rate_limit_max_retries

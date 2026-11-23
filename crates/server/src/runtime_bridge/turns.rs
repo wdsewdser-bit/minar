@@ -43,6 +43,7 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .ok_or_else(Error::invalid)?
             .to_owned();
+        self.reject_while_rewinding(&session_id)?;
         let (blocks, attachments) =
             crate::attachments::resolve(&self.store, &session_id, &params, auth::now_ms())?;
         let display_blocks: Vec<Block> = serde_json::from_value(params["content"].clone())?;
@@ -686,13 +687,14 @@ impl RuntimeService {
                     &features,
                     &mut outcome,
                     pending,
-                    None,
+                    false,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
                 }
             });
         }
 
+        self.registry.agy_mcp.wake_jobs(&session_id);
         Ok(acceptance)
     }
 }
@@ -707,7 +709,7 @@ pub(super) fn finalize_turn_outcome(
     features: &HarnessFeatures,
     outcome: &mut harness_runtime::TurnOutcome,
     pending_guard: PendingSubmission,
-    job_notification: Option<&str>,
+    terminal_committed: bool,
 ) -> Result<()> {
     let (msg_id, already_started, partial_text) = registry
         .take_message_id(run_id_str)
@@ -731,7 +733,7 @@ pub(super) fn finalize_turn_outcome(
         ) {
             continue;
         }
-        if already_started && matches!(ev, PersistentEvent::RunStarted { .. }) {
+        if (already_started || terminal_committed) && matches!(ev, PersistentEvent::RunStarted { .. }) {
             continue;
         }
         if let Err(e) = commit_persistent_event(dispatcher, sid, Some(run_id_str), ev) {
@@ -745,7 +747,7 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
-    if outcome.status == RunStatus::Succeeded
+    if (terminal_committed || outcome.status == RunStatus::Succeeded)
         && outcome.events.iter().any(|e| {
             matches!(
                 e,
@@ -757,7 +759,7 @@ pub(super) fn finalize_turn_outcome(
         })
     {
         let _ = dispatcher.clear_live_message(sid, &msg_id);
-        return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, job_notification);
+        return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, terminal_committed);
     }
 
     let valid_seqs = load_session_seqs(store, sid);
@@ -941,7 +943,7 @@ pub(super) fn finalize_turn_outcome(
         }
     }
     let _ = dispatcher.clear_live_message(sid, &msg_id);
-    finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, job_notification)
+    finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, terminal_committed)
 }
 
 fn finish_turn(
@@ -950,16 +952,13 @@ fn finish_turn(
     run: &str,
     outcome: &harness_runtime::TurnOutcome,
     pending: PendingSubmission,
-    job_notification: Option<&str>,
+    terminal_committed: bool,
 ) -> Result<()> {
-    if job_notification.is_some() {
-        // Keep recovery from racing the receipt transaction after the actor goes idle.
-        let result = persistence::persist_terminal(dispatcher, sid, run, &outcome.events, job_notification);
-        drop(pending);
-        result
+    drop(pending);
+    if terminal_committed {
+        Ok(())
     } else {
-        drop(pending);
-        persistence::persist_terminal(dispatcher, sid, run, &outcome.events, None)
+        persistence::persist_terminal(dispatcher, sid, run, &outcome.events)
     }
 }
 
@@ -982,6 +981,7 @@ impl RuntimeService {
             .ok_or_else(Error::invalid)?
             .to_owned();
 
+        self.reject_while_rewinding(&session_id)?;
         // Stopping a historical run must not instantiate its backend/model: that
         // configuration may no longer exist, and its process-local actor is gone.
         let _update_guard = self.update_gate.lock().await;

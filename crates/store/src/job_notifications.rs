@@ -50,6 +50,15 @@ pub fn mark_job_notification_delivered_in_tx(
     Ok(changed > 0)
 }
 
+/// Prevent replay of notifications from turns removed by a committed context rewind.
+pub fn withdraw_reverted_job_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')) WHERE session_id=?1 AND parent_run_id IN
+        (SELECT run_id FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2)", params![sid,cutoff])?;
+    tx.execute("UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.withdrawn',json('true')) WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.bridge' AND
+        json_extract(payload,'$.origin_run_id') IN (SELECT run_id FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2)", params![sid,cutoff,at])?;
+    Ok(())
+}
+
 impl Store {
     /// 写入待送达作业通知，若 id 已存在则返回 false（去重）。
     /// Persist a pending job notification; returns false if id already exists.

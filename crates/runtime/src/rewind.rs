@@ -795,7 +795,7 @@ fn query_file_changes_after_cut(
                  JOIN event e ON e.gseq = fc.prepared_gseq
                  WHERE fc.workspace_id = ?1
                    AND fc.phase != 'restored'
-                   AND (fc.prepared_gseq > ?2 OR (fc.completed_gseq IS NOT NULL AND fc.completed_gseq > ?2))
+                   AND fc.checkpoint_gseq > ?2
                    AND (e.stream_id = ?3 OR e.stream_id = 'global')
                  ORDER BY fc.prepared_gseq ASC, fc.id ASC",
             )?;
@@ -1334,11 +1334,9 @@ pub fn execute_store_revert_with_hook(
             "SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
              WHERE fc.workspace_id=?1 AND fc.phase='restored' AND fc.completed_gseq>?2
              AND (source.stream_id=?3 OR source.stream_id='global')
-             AND EXISTS(SELECT 1 FROM event applied WHERE applied.gseq<=?2 AND applied.type='file.change'
-                 AND json_extract(applied.payload_json,'$.change_id')=fc.id
-                 AND json_extract(applied.payload_json,'$.phase')='applied'))",
-            (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
-        )?))?;
+              AND fc.checkpoint_gseq <= ?2)",
+             (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
+         )?))?;
         if unreachable {
             return Err(RuntimeError::InvalidArgument("UNREACHABLE_FILE_CHECKPOINT: target includes already restored writes".into()));
         }
@@ -1585,6 +1583,7 @@ pub fn execute_store_revert_with_hook(
             let mut sealed_cp_out: Option<CheckpointEntry> = None;
 
             if commit_context {
+                harness_store::withdraw_reverted_job_notifications(tx, sid.as_str(), through_seq, now_ms)?;
                 // is_squashed also archives context discarded by explicit revert, including text-only turns.
                 // It is not an assertion that automatic write-triggered Rewind-Squash ran.
                 tx.execute(
@@ -1832,6 +1831,18 @@ pub fn execute_store_rewind_squash(
     store: &Store,
     req: &StoreRewindSquashRequest,
 ) -> Result<StoreRewindSquashOutcome, RuntimeError> {
+    execute_store_rewind_squash_inner(store,req,None)
+}
+
+pub(crate) fn execute_store_rewind_squash_with_job_withdrawal(
+    store: &Store, req: &StoreRewindSquashRequest, cutoff: u64,
+) -> Result<StoreRewindSquashOutcome, RuntimeError> {
+    execute_store_rewind_squash_inner(store,req,Some(cutoff))
+}
+
+fn execute_store_rewind_squash_inner(
+    store: &Store, req: &StoreRewindSquashRequest, withdraw_after: Option<u64>,
+) -> Result<StoreRewindSquashOutcome, RuntimeError> {
     let mut input = req.squash_input.clone();
     if input.file_diffs.is_empty() {
         let (workspace,cut): (String,u64) = store.read_with(|c| Ok(c.query_row("SELECT workspace_id,COALESCE((SELECT file_change_cut FROM checkpoint WHERE id=?2 AND session_id=?1),0) FROM session WHERE id=?1",(req.session_id.as_str(),input.tx_start_checkpoint_id.as_ref().map(|c|c.as_str())),|r|Ok((r.get(0)?,r.get(1)?)))?))?;
@@ -1936,6 +1947,9 @@ pub fn execute_store_rewind_squash(
 
         let mut events_out = Vec::new();
 
+        if let Some(cutoff) = withdraw_after {
+            harness_store::withdraw_reverted_job_notifications(tx,sid.as_str(),cutoff,now_ms)?;
+        }
         // 标记被折叠的区间消息为 is_squashed = 1（保留 Pin 与配对存活消息）。
         let mut m_stmt = tx.prepare(
             "SELECT id FROM message WHERE session_id = ?1 AND finalized_seq >= ?2 AND finalized_seq <= ?3 AND is_pinned = 0",
@@ -2775,6 +2789,20 @@ pub fn persist_turn_commit(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
 ) -> Result<TurnCommitOutcome, RuntimeError> {
+    persist_turn_commit_with_notifications(store, req, None)
+}
+
+pub(crate) struct NotificationTurnCommit {
+    pub ids: Vec<String>,
+    pub started: PersistentEvent,
+    pub finished: PersistentEvent,
+}
+
+pub(crate) fn persist_turn_commit_with_notifications(
+    store: &Store,
+    req: &mut StoreTurnCommitRequest,
+    notification: Option<NotificationTurnCommit>,
+) -> Result<TurnCommitOutcome, RuntimeError> {
     let sid = req.session_id.clone();
     let run_id = req.run_id.clone();
     let now_ms = req.at_ms;
@@ -2818,6 +2846,22 @@ pub fn persist_turn_commit(
                 tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("cache_activity:{}",sid.as_str()),record.to_string()))?;
             }
             let mut events_out = Vec::new();
+            // Provider ingress usually persists run.started. Early failures may not reach it.
+            if let Some(wake) = &notification {
+                let started: bool = tx.query_row(
+                    "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='run.started')",
+                    (sid.as_str(), run_id.as_str()), |row| row.get(0),
+                )?;
+                if !started {
+                    next_seq += 1;
+                    let event_id = next_uid("ev-wake-start");
+                    append_persistent_event_in_tx!(tx, sid.as_str(), next_seq, event_id.as_str(), now_ms,
+                        None::<&str>, Some(run_id.as_str()), wake.started)?;
+                    let started_event = serde_json::to_value(&wake.started)?;
+                    harness_store::metering::project_event_in_tx(tx, sid.as_str(), "run.started",
+                        Some(run_id.as_str()), &started_event["data"], now_ms)?;
+                }
+            }
             let mut max_gseq: u64 = tx.query_row(
                 "SELECT COALESCE(MAX(gseq), 0) FROM event",
                 (),
@@ -3107,7 +3151,47 @@ pub fn persist_turn_commit(
                 preflight_status,
             };
 
-            Ok((cp_through_seq, events_out, messages, entry))
+            if let Some(wake) = notification {
+                for id in wake.ids {
+                    let job_id: Option<String> = tx.query_row(
+                        "UPDATE job_notification SET delivered_at=?3 WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL
+                         RETURNING CASE WHEN kind='job.bridge' THEN json_extract(payload,'$.job_id') END",
+                        (&id, sid.as_str(), now_ms), |row| row.get(0),
+                    )?;
+                    if let Some(job_id) = job_id {
+                        tx.execute(
+                            "UPDATE file_change SET attributed_gseq=?3 WHERE phase='applied'
+                             AND json_extract(metadata_json,'$.bridge_job_id')=?1
+                             AND EXISTS(SELECT 1 FROM job WHERE id=?1 AND session_id=?2)
+                             AND EXISTS(SELECT 1 FROM event WHERE gseq=file_change.prepared_gseq AND stream_id IN (?2,'global'))",
+                            (&job_id, sid.as_str(), max_gseq),
+                        )?;
+                        tx.execute(
+                            "UPDATE job SET result_json=json_set(result_json,
+                             '$.attribution','assigned','$.notification_run_id',?3,'$.checkpoint_id',?4)
+                             WHERE id=?1 AND session_id=?2 AND result_json IS NOT NULL",
+                            (&job_id, sid.as_str(), run_id.as_str(), entry.checkpoint_id.as_str()),
+                        )?;
+                    }
+                }
+                let mut finished = wake.finished;
+                if let PersistentEvent::RunFinished { status, usage, .. } = &mut finished {
+                    harness_store::metering::project_event_in_tx(tx, sid.as_str(), "run.finished",
+                        Some(run_id.as_str()), &json!({"status":status}), now_ms)?;
+                    *usage = harness_store::metering::summarize_run_usage_in_tx(tx, run_id.as_str())?;
+                }
+                next_seq += 1;
+                let event_id = next_uid("ev-wake-finish");
+                append_persistent_event_in_tx!(tx, sid.as_str(), next_seq, event_id.as_str(), now_ms,
+                    None::<&str>, Some(run_id.as_str()), finished)?;
+                tx.execute("UPDATE stream SET last_seq=?2 WHERE id=?1", (sid.as_str(), next_seq))?;
+                tx.execute("UPDATE session SET active_tier=baseline_tier,state=CASE WHEN EXISTS(SELECT 1 FROM event e
+                    WHERE e.stream_id=?1 AND e.type='run.started' AND NOT EXISTS(SELECT 1 FROM event f
+                    WHERE f.stream_id=e.stream_id AND f.run_id=e.run_id AND f.type='run.finished')) THEN 'running' ELSE 'idle' END,
+                    updated_at_ms=?2 WHERE id=?1 AND state IN ('idle','running')", (sid.as_str(), now_ms))?;
+                events_out.push((next_seq, finished));
+            }
+            Ok((next_seq, events_out, messages, entry))
         })?;
 
     req.messages = updated_messages;

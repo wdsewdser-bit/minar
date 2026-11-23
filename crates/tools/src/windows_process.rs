@@ -174,6 +174,7 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
     max_bytes: usize,
     cancelled: &AtomicBool,
     handle_slot: &Mutex<Option<usize>>,
+    progress: Option<crate::jobs::JobOutputTail>,
 ) -> (Vec<u8>, bool) {
     let mut out = Vec::new();
     let mut truncated = false;
@@ -185,6 +186,7 @@ pub(crate) fn read_pipe_bounded_with_cancel<R: Read>(
         match pipe.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
+                if let Some(tail) = &progress { tail.push(&buf[..n]); }
                 if out.len() < max_bytes {
                     let remaining = max_bytes - out.len();
                     let take = n.min(remaining);
@@ -603,6 +605,7 @@ mod win_impl {
         pub(crate) fn spawn<R: Read + AsRawHandle + Send + 'static>(
             pipe: R,
             max_bytes: usize,
+            progress: Option<crate::jobs::JobOutputTail>,
         ) -> Self {
             let raw = pipe.as_raw_handle() as usize;
             let cancelled = Arc::new(AtomicBool::new(false));
@@ -612,7 +615,7 @@ mod win_impl {
             let c_flag = Arc::clone(&cancelled);
             let slot = Arc::clone(&handle_slot);
             let join = std::thread::spawn(move || {
-                let res = read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot);
+                let res = read_pipe_bounded_with_cancel(pipe, max_bytes, &c_flag, &slot, progress);
                 let _ = tx.send(res);
             });
 
@@ -919,11 +922,11 @@ mod win_impl {
         let stdout_pipe = child
             .stdout
             .take()
-            .map(|p| PipeReaderHandle::spawn(p, max_bytes));
+            .map(|p| PipeReaderHandle::spawn(p, max_bytes, cancel.job_output.clone()));
         let stderr_pipe = child
             .stderr
             .take()
-            .map(|p| PipeReaderHandle::spawn(p, max_bytes));
+            .map(|p| PipeReaderHandle::spawn(p, max_bytes, cancel.job_output.clone()));
 
         let cancel_ev = Arc::new(WinEvent::new_manual_reset()?);
         let hook_id = {
@@ -1244,12 +1247,14 @@ mod unix_impl {
         let stdout_handle = child.stdout.take().map(|pipe| {
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_out);
-            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s))
+            let progress = cancel.job_output.clone();
+            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress))
         });
         let stderr_handle = child.stderr.take().map(|pipe| {
             let c = Arc::clone(&cancelled);
             let s = Arc::clone(&slot_err);
-            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s))
+            let progress = cancel.job_output.clone();
+            std::thread::spawn(move || read_pipe_bounded_with_cancel(pipe, max_bytes, &c, &s, progress))
         });
 
         let (status, exit_status) = loop {

@@ -469,7 +469,9 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
-                let catalog = agy_mcp.pin_tools_for_backend(&session_id, &request.tools_schema, claude_supports_effort)
+                let run_cb = run_id_ev.clone();
+                let turn_cancel_cb = cancel.clone();
+                let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
                     .map_err(|message| ProviderError::Protocol { message })?;
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = ClaudeMcpSessionEnv {
@@ -477,8 +479,9 @@ impl RuntimeBackend for ProviderRegistry {
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
                     endpoint,
                     token,
+                    tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                        agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
                     })),
                     ..Default::default()
                 };
@@ -734,9 +737,11 @@ impl RuntimeBackend for ProviderRegistry {
                     .map_err(|message| ProviderError::Protocol { message })?;
                 let agy_mcp_cb = Arc::clone(&agy_mcp);
                 let sid_cb = session_id.clone();
+                let run_cb = run_id_ev.clone();
+                let turn_cancel_cb = cancel.clone();
                 // 每回合按思考档位展开模型 ID 传给 --model；实测续接 --conversation 时采用新档位，故可下发 effort。
                 // Each turn passes the level-expanded model ID; resumed conversations honor it (verified 2026-11-18).
-                let catalog = agy_mcp.pin_tools_for_backend(&session_id, &request.tools_schema, true)
+                let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, true)
                     .map_err(|message| ProviderError::Protocol { message })?;
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = AgyMcpSessionEnv {
@@ -745,8 +750,9 @@ impl RuntimeBackend for ProviderRegistry {
                     endpoint,
                     token,
                     tool_cancel: None,
+                    tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                        agy_mcp_cb.set_turn_cancel(&sid_cb, tc);
+                        agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
                     })),
                 };
                 let user_prompt = native_user_text(&request.messages);
@@ -852,6 +858,12 @@ impl RuntimeBackend for ProviderRegistry {
                     run_id: run_id_ev.clone(),
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
+            }
+            if resume_store.as_ref().is_some_and(|store| store.read_with(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.bridge_background')=1)",
+                [request.session_id.as_str()], |r| r.get::<_,bool>(0),
+            )?)).unwrap_or(false)) {
+                if let Some(tools) = request.tools_schema["tools"].as_array_mut() { tools.push(crate::agy_mcp::jobs::job_schema()); }
             }
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("API key missing for provider {}", entry.id),
