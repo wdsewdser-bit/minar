@@ -1,7 +1,9 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import { featurePatch, featureSaveRequest, runSaveItems, summarizeSave, validateProviderDraft } from "../src/settingsSave.ts";
-import { applyPreset } from "../src/settingsCore.ts";
+import { readFileSync } from "node:fs";
+import { applyPreset, detectPreset, FEATURE_FLAGS_META, normalizeFeatures, PRESET_FEATURES } from "../src/settingsCore.ts";
+import { createInitialState, reduceState } from "../src/stateCore.ts";
 import { filterSessions, towerDigest, worstQuotaPercent, activityGroup } from "../src/uiCore.ts";
 import { resolveTheme, zhOnly } from "../src/prefs.ts";
 import { createEmptySession } from "../src/stateCore.ts";
@@ -83,4 +85,102 @@ test("Chinese-only display strips the trailing English half but keeps Chinese pa
   assert.equal(zhOnly("session.revert: path a / b"), "session.revert: path a / b");
   assert.equal(resolveTheme("system", true), "light");
   assert.equal(resolveTheme("dark", true), "dark");
+});
+
+test("all HarnessFeatures flags including browser, soft_gate and experimental flags support presets, normalization, and patch read/write", () => {
+  assert.equal(PRESET_FEATURES.ultra_saver.enable_browser, true);
+  assert.equal(PRESET_FEATURES.ultra_saver.soft_gate, true);
+  assert.equal(PRESET_FEATURES.balanced.enable_browser, true);
+  assert.equal(PRESET_FEATURES.balanced.soft_gate, false);
+  assert.equal(PRESET_FEATURES.vanilla_classic.enable_browser, true);
+  assert.equal(PRESET_FEATURES.vanilla_classic.soft_gate, false);
+
+  const experimentalKeys = [
+    "pytest_summary",
+    "targeted_verify",
+    "trace_bundling",
+    "proof_carrying_patch",
+    "failed_bash_fold",
+    "receipt_facts",
+    "delta_read",
+    "run_code_desc_v2",
+  ] as const;
+  for (const preset of ["ultra_saver", "balanced", "vanilla_classic"] as const) {
+    for (const k of experimentalKeys) {
+      assert.equal(PRESET_FEATURES[preset][k], false, `${preset}.${k} should default to false`);
+    }
+  }
+
+  const sparseFromBackend = {
+    enable_browser: true,
+    enable_prefetch: true,
+    enable_rationale: true,
+    enable_rewind_squash: true,
+    enable_thinking_tail_strip: true,
+    enable_silent_preflight: true,
+    enable_skeletal_handoff: true,
+    enable_inline_notes: true,
+    enable_anti_slump: true,
+    anti_slump_mode: "subagent",
+    enable_bash_compress: true,
+    soft_gate: true,
+    tool_surface_mode: "compact_2",
+  } as unknown as ReturnType<typeof applyPreset>;
+
+  assert.equal(detectPreset(sparseFromBackend), "ultra_saver");
+  assert.deepEqual(featurePatch(sparseFromBackend, applyPreset("ultra_saver")), {});
+
+  const nextState = reduceState(createInitialState(), {
+    type: "features.updated",
+    features: sparseFromBackend,
+  });
+  assert.equal(nextState.activePreset, "ultra_saver");
+  assert.equal(nextState.features.delta_read, false);
+  assert.equal(nextState.features.soft_gate, true);
+
+  const base = applyPreset("ultra_saver");
+  const draft = {
+    ...base,
+    enable_browser: false,
+    soft_gate: false,
+    pytest_summary: true,
+    targeted_verify: true,
+    trace_bundling: true,
+    proof_carrying_patch: true,
+    failed_bash_fold: true,
+    receipt_facts: true,
+    delta_read: true,
+    run_code_desc_v2: true,
+  };
+  const req = featureSaveRequest(base, draft, null);
+  assert.deepEqual(req, {
+    kind: "patch",
+    patch: {
+      enable_browser: false,
+      soft_gate: false,
+      pytest_summary: true,
+      targeted_verify: true,
+      trace_bundling: true,
+      proof_carrying_patch: true,
+      failed_bash_fold: true,
+      receipt_facts: true,
+      delta_read: true,
+      run_code_desc_v2: true,
+    },
+  });
+
+  const keys = new Set(FEATURE_FLAGS_META.map((f) => f.key));
+  for (const k of ["enable_browser", "soft_gate", ...experimentalKeys]) {
+    assert.ok(keys.has(k as any), `FEATURE_FLAGS_META missing ${k}`);
+  }
+  const settingsSrc = readFileSync(new URL("../src/Settings.tsx", import.meta.url), "utf8");
+  assert.ok(settingsSrc.includes("实验功能"), "Settings.tsx should include 实验功能 group");
+  assert.ok(settingsSrc.includes("实验性，long4 对照未见收益，建议关"), "delta_read description mismatch");
+  assert.ok(settingsSrc.includes("A/B 归因用"), "run_code_desc_v2 description mismatch");
+  assert.ok(settingsSrc.includes("默认开"), "soft_gate / enable_browser default-on note missing");
+  for (const f of FEATURE_FLAGS_META) {
+    assert.ok(settingsSrc.includes(`${f.key}:`), `FLAG_DESC missing ${f.key}`);
+  }
+  assert.equal(normalizeFeatures({}).soft_gate, true);
+  assert.equal(normalizeFeatures({}).enable_browser, true);
 });

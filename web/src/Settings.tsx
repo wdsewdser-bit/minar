@@ -22,6 +22,7 @@ import {
   applyPreset,
   buildTierSetParams,
   detectPreset,
+  normalizeFeatures,
   updateTierBinding,
 } from "./settingsCore.ts";
 import {
@@ -47,8 +48,9 @@ export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
   ["appearance", "外观与语言"],
 ];
 
-/** 九个开关的中文说明；原始 key 只在“高级”里显示 / Chinese descriptions; raw keys live under Advanced. */
+/** 各功能开关的中文说明；原始 key 只在“高级”里显示 / Chinese descriptions; raw keys live under Advanced. */
 const FLAG_DESC: Record<string, string> = {
+  enable_browser: "允许会话使用内置浏览器工具（默认开；在会话创建时固定）",
   enable_prefetch: "回答前先定位相关源码切片，减少主模型自己读文件",
   enable_rationale: "要求模型给出简短理由，并结晶冗长的思考",
   enable_rewind_squash: "回退时把检查点之间的微事务折叠成摘要",
@@ -58,6 +60,15 @@ const FLAG_DESC: Record<string, string> = {
   enable_inline_notes: "从回复正文的 <note> 中流式提取账本笔记",
   enable_anti_slump: "low 档模型表现下滑时启用防滑坡保护",
   enable_bash_compress: "bash 退出码为 0 时静默折叠日志",
+  soft_gate: "根据任务进展动态触发行为软闸门，减少无效循环（默认开）",
+  pytest_summary: "pytest 或编译日志执行后提取结构化摘要投影（默认关）",
+  targeted_verify: "修改文件后启用受控的定向验证工具（默认关）",
+  trace_bundling: "报错时自动抽取失败堆栈帧附近的源码上下文（默认关）",
+  proof_carrying_patch: "将补丁修改与验证证据进行版本绑定校验（默认关）",
+  failed_bash_fold: "Bash 失败且存在可用 evidence_handle 时折叠原始 stdout/stderr（默认关）",
+  receipt_facts: "生成基于事实验证的操作回执投影（默认关）",
+  delta_read: "同会话内对已读文件做状态化增量读取去重（默认关；实验性，long4 对照未见收益，建议关）",
+  run_code_desc_v2: "启用新版 run_code v2 行为范式说明，A/B 归因用（默认关）",
 };
 
 export interface SettingsProps {
@@ -151,8 +162,8 @@ export function Settings(props: SettingsProps) {
     setTierDrafts((d) => ({ ...d, [tier]: next }));
   };
   const dirtyTiers = createMemo(() => TIER_ORDER.filter((t) => tierDrafts()[t] && !sameBinding(tierDrafts()[t], savedBinding(t))));
-  const features = () => featureDraft() ?? props.features;
-  const featureReq = createMemo(() => (featureDraft() ? featureSaveRequest(props.features, featureDraft()!, presetDraft()) : null));
+  const features = () => featureDraft() ?? normalizeFeatures(props.features);
+  const featureReq = createMemo(() => (featureDraft() ? featureSaveRequest(normalizeFeatures(props.features), featureDraft()!, presetDraft()) : null));
   const decisionDirty = createMemo(() => {
     const d = decisionDraft();
     const s = decisionSaved();
@@ -325,7 +336,7 @@ export function Settings(props: SettingsProps) {
               </div>
               <Show when={presetDraft() && featureReq()?.kind === "preset"}><p class="muted">已在草稿里应用预设“{PRESET_META.find((p) => p.id === presetDraft())?.zh}”，保存后生效。</p></Show>
               <div class="card">
-                <For each={FEATURE_FLAGS_META}>
+                <For each={FEATURE_FLAGS_META.filter((f) => f.group === "core")}>
                   {(flag) => (
                     <div class="row">
                       <div class="row-l"><div>{flag.zh}</div><div class="row-d">{FLAG_DESC[flag.key] ?? ""}</div></div>
@@ -363,6 +374,17 @@ export function Settings(props: SettingsProps) {
                     <Show when={globalWindowError()}><div class="inline-alert">{globalWindowError()}</div></Show>
                   </div>
                 </div>
+              </div>
+              <h3 class="group-h">实验功能</h3>
+              <div class="card">
+                <For each={FEATURE_FLAGS_META.filter((f) => f.group === "experimental")}>
+                  {(flag) => (
+                    <div class="row">
+                      <div class="row-l"><div>{flag.zh}</div><div class="row-d">{FLAG_DESC[flag.key] ?? ""}</div></div>
+                      <Toggle label={flag.zh} disabled={featuresUnavailable()} checked={Boolean(features()[flag.key])} onChange={(v) => { setFeatureDraft({ ...features(), [flag.key]: v }); setPresetDraft(null); }} />
+                    </div>
+                  )}
+                </For>
               </div>
               <Show when={props.loadCacheKeepalive}><CacheKeepaliveSettings load={props.loadCacheKeepalive} save={props.saveCacheKeepalive}/></Show>
               <details class="advanced">

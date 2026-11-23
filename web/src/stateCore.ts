@@ -1,5 +1,5 @@
 import type { AssembledBaseline } from "./rpcCore.ts";
-import { PRESET_FEATURES, detectPreset } from "./settingsCore.ts";
+import { PRESET_FEATURES, detectPreset, normalizeFeatures } from "./settingsCore.ts";
 import type {
   AppState,
   Cursor,
@@ -997,13 +997,14 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     }
 
     case "features.updated": {
+      const normalized = normalizeFeatures(action.features);
       return {
         ...state,
-        features: { ...action.features },
+        features: normalized,
         activePreset:
           action.activePreset !== undefined
             ? action.activePreset
-            : detectPreset(action.features),
+            : detectPreset(normalized),
       };
     }
 

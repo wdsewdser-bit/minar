@@ -9,6 +9,7 @@ export type RevertMode = "context_only" | "files_only" | "both";
 export type PermissionDecision = "once" | "always" | "reject";
 
 export interface HarnessFeatures {
+  enable_browser: boolean;
   enable_prefetch: boolean;
   enable_rationale: boolean;
   enable_rewind_squash: boolean;
@@ -19,6 +20,15 @@ export interface HarnessFeatures {
   enable_anti_slump: boolean;
   anti_slump_mode: AntiSlumpMode;
   enable_bash_compress: boolean;
+  pytest_summary: boolean;
+  targeted_verify: boolean;
+  trace_bundling: boolean;
+  proof_carrying_patch: boolean;
+  failed_bash_fold: boolean;
+  receipt_facts: boolean;
+  delta_read: boolean;
+  soft_gate: boolean;
+  run_code_desc_v2: boolean;
   tool_surface_mode: ToolSurfaceMode;
 }
 

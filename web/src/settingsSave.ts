@@ -1,4 +1,4 @@
-import { applyPreset } from "./settingsCore.ts";
+import { applyPreset, normalizeFeatures } from "./settingsCore.ts";
 import type { FeaturePreset, HarnessFeatures, TierBindingInfo } from "./types.ts";
 
 /**
@@ -56,9 +56,11 @@ export function summarizeSave(results: SaveResult[]): SaveSummary {
 
 /** 草稿与已保存值的差异 / Keys that differ between saved and draft features. */
 export function featurePatch(saved: HarnessFeatures, draft: HarnessFeatures): Partial<HarnessFeatures> {
+  const s = normalizeFeatures(saved);
+  const d = normalizeFeatures(draft);
   const patch: Record<string, unknown> = {};
-  for (const key of Object.keys(draft) as Array<keyof HarnessFeatures>) {
-    if (draft[key] !== saved[key]) patch[key] = draft[key];
+  for (const key of Object.keys(d) as Array<keyof HarnessFeatures>) {
+    if (d[key] !== s[key]) patch[key] = d[key];
   }
   return patch as Partial<HarnessFeatures>;
 }
