@@ -574,6 +574,23 @@ async fn real_serve_cli_roundtrip_and_demo() {
         .any(|v| v["params"]["type"] == "run.finished"
             && v["params"]["data"]["status"] == "succeeded"));
     assert!(events.iter().any(|v| v["method"] == "stream.snapshot"));
+    let mut live = None::<harness_types::events::LiveBlock>;
+    let mut deltas = 0;
+    for event in &events {
+        match event["method"].as_str() {
+            Some("stream.snapshot") => {
+                live = Some(serde_json::from_value(event["params"].clone()).unwrap());
+            }
+            Some("stream.delta") => {
+                let delta = serde_json::from_value(event["params"].clone()).unwrap();
+                assert!(live.as_mut().expect("delta requires a prior snapshot").apply_delta(delta));
+                deltas += 1;
+            }
+            _ => {}
+        }
+    }
+    assert!(deltas > 0, "the opted-in JSON CLI must emit deltas, not re-expanded snapshots");
+    assert_eq!(live.unwrap().text, "hello from mock");
     for event in events
         .iter()
         .filter(|v| v["params"]["type"] == "run.finished")

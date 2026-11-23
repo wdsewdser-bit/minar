@@ -807,6 +807,64 @@ async fn http_bad_content_type_origin_kind_and_static_path_are_rejected() {
 }
 
 #[test]
+fn live_deltas_bound_long_stream_bytes_and_reconstruct_every_revision() {
+    use harness_types::events::LiveBlockDelta;
+
+    let f = Fixture::new();
+    let begin = |enabled| {
+        f.server
+            .dispatcher
+            .begin_with_live_deltas(&f.admin, f.request("baseline", None), enabled)
+            .unwrap()
+            .subscription
+    };
+    let mut legacy = begin(false);
+    let mut compact = begin(true);
+    let mut current = LiveBlock {
+        session_id: "s-a".into(),
+        message_id: "long".into(),
+        rev: "1".into(),
+        text: "开始".into(),
+        reasoning: "思考".into(),
+    };
+    f.server.dispatcher.set_live(current.clone()).unwrap();
+    let poll = |sub: &mut harness_server::replay::Subscription| {
+        let batch = f.server.dispatcher.poll(sub).unwrap();
+        assert_eq!(batch.len(), 1, "{batch:?}");
+        batch.into_iter().next().unwrap()
+    };
+    let first = poll(&mut compact);
+    assert_eq!(first["method"], "stream.snapshot");
+    let mut reconstructed: LiveBlock = serde_json::from_value(first["params"].clone()).unwrap();
+    let mut compact_bytes = first.to_string().len();
+    let mut snapshot_bytes = poll(&mut legacy).to_string().len();
+    for rev in 2..=2144 {
+        current.rev = rev.to_string();
+        if rev % 4 == 0 {
+            current.text.push_str("结果🙂\n");
+        } else {
+            current.reasoning.push_str("reasoning with a quoted \"string\" and Unicode 思考\n");
+        }
+        f.server.dispatcher.set_live(current.clone()).unwrap();
+        let snapshot = poll(&mut legacy);
+        assert_eq!(snapshot["method"], "stream.snapshot");
+        let delta = poll(&mut compact);
+        assert_eq!(delta["method"], "stream.delta");
+        assert_eq!(delta["params"].get("text").is_some(), rev % 4 == 0);
+        assert_eq!(delta["params"].get("reasoning").is_some(), rev % 4 != 0);
+        compact_bytes += delta.to_string().len();
+        snapshot_bytes += snapshot.to_string().len();
+        let delta: LiveBlockDelta = serde_json::from_value(delta["params"].clone()).unwrap();
+        assert!(reconstructed.apply_delta(delta));
+        assert_eq!(reconstructed, serde_json::from_value::<LiveBlock>(snapshot["params"].clone()).unwrap());
+    }
+    assert_eq!(reconstructed, current);
+    println!("live wire bytes (2144 revisions): snapshot={snapshot_bytes}, delta={compact_bytes}");
+    assert!(compact_bytes < 2144 * 256);
+    assert!(compact_bytes * 10 < snapshot_bytes);
+}
+
+#[test]
 fn baseline_barrier_captures_all_live_revisions_and_acceptance_first() {
     let f = Fixture::new();
     f.append("s-a", "message.started", json!({"message_id":"m-a"}));
@@ -1356,6 +1414,90 @@ async fn closed_code(ws: &mut Ws) -> u16 {
             return u16::from(c.code);
         }
     }
+}
+
+#[tokio::test]
+async fn websocket_live_delta_opt_in_resumes_with_fresh_snapshot() {
+    use harness_types::events::{LiveBlockDelta, LIVE_BLOCK_DELTA_V1};
+
+    let f = Fixture::new();
+    let running = Running::start(&f).await;
+    let mut old = running.connect(Some(&f.token), None, true).await.unwrap();
+    let mut current = running.connect(Some(&f.token), None, true).await.unwrap();
+    assert!(initialize(&mut old).await["error"].is_null());
+    async fn opt_in(ws: &mut Ws) {
+        let init = call(ws, "init", "initialize", json!({
+            "client":{"name":"test","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},
+            "features":[LIVE_BLOCK_DELTA_V1],"client_instance_id":"test"
+        })).await;
+        assert_eq!(init["result"]["capabilities"][LIVE_BLOCK_DELTA_V1], true);
+    }
+    opt_in(&mut current).await;
+    live(&f, "1", "before");
+    let mut cursor = Value::Null;
+    for ws in [&mut old, &mut current] {
+        let accepted = call(ws, "sub", "event.subscribe", json!({
+            "session_ids":["s-a"],"include_global":true,"mode":"baseline"
+        })).await;
+        assert!(accepted["result"].is_object());
+        let baseline = recv(ws).await;
+        assert_eq!(baseline["method"], "subscription.snapshot");
+        assert_eq!(baseline["params"]["live_blocks"][0]["text"], "before");
+        let synced = recv(ws).await;
+        assert_eq!(synced["method"], "subscription.synced");
+        cursor = synced["params"].clone();
+    }
+    live(&f, "3", "before disconnect");
+    let full = recv(&mut old).await;
+    assert_eq!(full["method"], "stream.snapshot");
+    assert_eq!(full["params"]["text"], "before disconnect");
+    let delta = recv(&mut current).await;
+    assert_eq!(delta["method"], "stream.delta");
+    assert_eq!(delta["params"]["base_rev"], "1");
+    assert_eq!(delta["params"]["rev"], "3");
+    assert_eq!(delta["params"]["text"], json!({"append":" disconnect"}));
+    drop(current);
+    drop(old);
+
+    live(&f, "5", "recovered");
+    let mut resumed = running.connect(Some(&f.token), None, true).await.unwrap();
+    opt_in(&mut resumed).await;
+    let accepted = call(&mut resumed, "resume", "event.subscribe", json!({
+        "session_ids":["s-a"],"include_global":true,"mode":"resume","cursor":cursor.clone(),
+    })).await;
+    assert!(accepted["result"].is_object());
+    let snapshot = recv(&mut resumed).await;
+    assert_eq!(snapshot["method"], "stream.snapshot");
+    let mut block: LiveBlock = serde_json::from_value(snapshot["params"].clone()).unwrap();
+    assert_eq!(block.rev, "5");
+    assert_eq!(block.text, "recovered");
+    assert_eq!(recv(&mut resumed).await["method"], "subscription.synced");
+
+    live(&f, "6", "changed");
+    let next = recv(&mut resumed).await;
+    assert_eq!(next["method"], "stream.delta");
+    assert_eq!(next["params"]["base_rev"], "5");
+    assert_eq!(next["params"]["text"], json!({"replace":"changed"}));
+    let change: LiveBlockDelta = serde_json::from_value(next["params"].clone()).unwrap();
+    assert!(block.apply_delta(change.clone()));
+    assert!(!block.apply_delta(change));
+    assert_eq!(block.text, "changed");
+
+    cursor["log_epoch"] = json!("stale-epoch");
+    let invalid = call(&mut resumed, "invalid", "event.subscribe", json!({
+        "session_ids":["s-a"],"include_global":true,"mode":"resume","cursor":cursor,
+    })).await;
+    assert_eq!(invalid["error"]["code"], -32011);
+    let accepted = call(&mut resumed, "reset", "event.subscribe", json!({
+        "session_ids":["s-a"],"include_global":true,"mode":"baseline",
+    })).await;
+    assert!(accepted["result"].is_object());
+    let reset = recv(&mut resumed).await;
+    assert_eq!(reset["method"], "subscription.snapshot");
+    assert_eq!(reset["params"]["live_blocks"][0]["text"], "changed");
+    assert_eq!(recv(&mut resumed).await["method"], "subscription.synced");
+    drop(resumed);
+    running.stop().await;
 }
 
 #[tokio::test]

@@ -6,7 +6,9 @@ mod rpc;
 pub mod tui;
 use chat::chat;
 use harness_server::replay::Cursor;
+use harness_types::events::{LiveBlock, LiveBlockDelta};
 use rpc::Rpc;
+use serde::Deserialize;
 use serde_json::{json, Value};
 use std::{
     collections::{HashMap, HashSet, VecDeque},
@@ -449,6 +451,27 @@ impl Output {
         Ok(())
     }
 }
+#[derive(Default)]
+struct LiveBlocks(HashMap<String, LiveBlock>);
+
+impl LiveBlocks {
+    fn snapshot(&mut self, params: &Value) -> Option<&LiveBlock> {
+        let block = LiveBlock::deserialize(params).ok()?;
+        let id = block.message_id.clone();
+        Some(self.0.entry(id).insert_entry(block).into_mut())
+    }
+
+    fn delta(&mut self, params: &Value) -> Option<&LiveBlock> {
+        let delta = LiveBlockDelta::deserialize(params).ok()?;
+        let block = self.0.get_mut(&delta.message_id)?;
+        block.apply_delta(delta).then_some(block)
+    }
+
+    fn retire(&mut self, id: &str) {
+        self.0.remove(id);
+    }
+}
+
 async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
     read_full_message(rpc, sid, data, None).await
 }
@@ -558,12 +581,15 @@ impl RunEndpoint<'_> {
 async fn next_run_event(rpc: &mut Rpc, timeline: &mut VecDeque<Value>) -> Option<Value> {
     loop {
         if let Some(event) = timeline.pop_front() {
-            return Some(json!({"jsonrpc":"2.0","method":"event","params":event}));
+            return Some(event);
         }
         let mut event = rpc.events.recv().await?;
         if event["method"] == "subscription.snapshot" {
             if let Value::Array(events) = event["params"]["timeline"].take() {
-                timeline.extend(events);
+                timeline.extend(events.into_iter().map(|event| json!({"jsonrpc":"2.0","method":"event","params":event})));
+            }
+            if let Value::Array(blocks) = event["params"]["live_blocks"].take() {
+                timeline.extend(blocks.into_iter().map(|block| json!({"jsonrpc":"2.0","method":"stream.snapshot","params":block})));
             }
         } else {
             return Some(event);
@@ -579,7 +605,8 @@ async fn turn(
     json_output: bool,
     endpoint: RunEndpoint<'_>,
 ) -> Result<i32> {
-    let mut cursor = rpc.subscribe(sid).await?;
+    let (mut cursor, mut live_blocks) = rpc.subscribe(sid).await?;
+    let mut written_live_revs = HashMap::new();
     let mut timeline = VecDeque::new();
     let summary = endpoint.call(rpc, "session.get", json!({"session_id":sid})).await?;
     let accepted = endpoint.mutate(rpc, "turn.send", json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":prompt}],"delivery":"queue"})).await?;
@@ -619,6 +646,7 @@ async fn turn(
             event = next_run_event(rpc, &mut timeline) => {
                 let Some(event) = event else {
                     endpoint.resubscribe(rpc, sid, &mut cursor).await?;
+                    live_blocks = LiveBlocks::default();
                     continue;
                 };
                 let method = string(&event,"method");
@@ -633,6 +661,12 @@ async fn turn(
                 }
                 if method == "event" && params["stream_id"] == sid {
                     let kind = string(params,"type"); let data = &params["data"];
+                    if kind == "message.finalized" {
+                        if let Some(id) = data["message_id"].as_str() {
+                            live_blocks.retire(id);
+                            written_live_revs.remove(id);
+                        }
+                    }
                     if kind == "run.started" && data["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id == &input_id)) {
                         output.run = Some(string(data,"run_id"));
                         if output.stopped { endpoint.mutate(rpc, "turn.interrupt", json!({"session_id":sid,"run_id":output.run})).await?; }
@@ -669,9 +703,19 @@ async fn turn(
                         _ => {}
                     }
                 } else if matches!(method.as_str(), "stream.snapshot" | "stream.delta") && params["session_id"] == sid {
-                    // Current server emits full snapshots; delta text_append is supported for compatible servers.
+                    if !json_output { continue; }
+                    let is_delta = method == "stream.delta";
+                    let block = if is_delta { live_blocks.delta(params) } else { live_blocks.snapshot(params) };
+                    let Some(block) = block else { continue; };
                     if output.run.is_none() { continue; }
-                    if json_output { println!("{event}"); std::io::stdout().flush()?; }
+                    if is_delta && written_live_revs.get(&block.message_id).map(String::as_str) != params["base_rev"].as_str() {
+                        // An initial live block may have been filtered before our run started.
+                        println!("{}", json!({"jsonrpc":"2.0","method":"stream.snapshot","params":block}));
+                    } else {
+                        println!("{event}");
+                    }
+                    written_live_revs.insert(block.message_id.clone(), block.rev.clone());
+                    std::io::stdout().flush()?;
                 } else if method == "server.warning" { eprintln!("Server warning received; inspect daemon logs."); }
             }
         }

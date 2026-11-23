@@ -207,7 +207,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
     protocol: { major: 1, minor: 0 },
     device: { id: "dev-1", scopes: ["read", "send", "approve", "manage", "exec"] },
     limits: { max_frame_bytes: 1048576 },
-    capabilities: { methods: ["event.subscribe", "session.events"], ephemeral_blocks_v1: true },
+    capabilities: { methods: ["event.subscribe", "session.events"], ephemeral_blocks_v1: true, live_block_delta_v1: true },
     log_epoch: "epoch-1",
   };
   ws1.receiveJson({ jsonrpc: "2.0", id: initReq1.id, result: initRes });
@@ -233,7 +233,7 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
       chunk_index: "0",
       complete: true,
       timeline: [],
-      live_blocks: [],
+      live_blocks: [{ session_id: "sess-1", message_id: "msg-live-2", rev: "1", text: "Old output" }],
     },
   });
   ws1.receiveJson({
@@ -242,6 +242,11 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
     params: { subscription_key: "sub-k", gseq: "10", log_epoch: "epoch-1" },
   });
 
+  ws1.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: {
+    session_id: "sess-1", message_id: "msg-live-2", base_rev: "1", rev: "2",
+    text: { append: " before disconnect" },
+  } });
+  assert.equal(notifications.at(-1)?.block?.text, "Old output before disconnect");
   assert.equal(client.appliedCursor?.gseq, "10");
 
   // Simulate disconnect and manual reconnect
@@ -264,6 +269,14 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
   });
   await subP2;
 
+  // The old connection's base must not be usable before a resume snapshot.
+  const beforeResume = notifications.length;
+  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: {
+    session_id: "sess-1", message_id: "msg-live-2", base_rev: "2", rev: "3",
+    text: { append: " without a new baseline" },
+  } });
+  assert.equal(notifications.length, beforeResume);
+
   // Server sends frozen live block via stream.snapshot
   ws2.receiveJson({
     jsonrpc: "2.0",
@@ -281,16 +294,34 @@ test("3. reconnect uses resume with cursor and recovers live blocks via stream.s
     params: { subscription_key: "sub-k", gseq: "12", log_epoch: "epoch-1" },
   });
 
+  assert.ok(initReq2.params.features.includes("live_block_delta_v1"));
+  // The view can clear live blocks when a previous queued run finally ends.
+  ws2.receiveJson({ jsonrpc: "2.0", method: "event", params: makeEvent("13", "1", "run.finished", { run_id: "previous" }) });
+  const beforeDelta = notifications.length;
+  const delta = {
+    session_id: "sess-1", message_id: "msg-live-2", base_rev: "7", rev: "10",
+    text: { append: " 🌍" }, reasoning: { replace: "Recovered reasoning" },
+  };
+  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: delta });
+  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: delta });
+  ws2.receiveJson({ jsonrpc: "2.0", method: "stream.delta", params: { ...delta, base_rev: "8", rev: "11" } });
+
+  assert.equal(notifications.length, beforeDelta + 1);
   let state = createInitialState();
   for (const n of notifications) {
     if (n.type === "baseline.commit") {
       state = reduceState(state, { type: "baseline.commit", baseline: n.baseline, logEpoch: n.logEpoch });
     } else if (n.type === "stream.snapshot") {
       state = reduceState(state, { type: "stream.snapshot", block: n.block });
+    } else if (n.type === "event") {
+      state = reduceState(state, { type: "event.received", event: n.event });
     }
   }
-  assert.equal(state.sessions["sess-1"].liveBlocks["msg-live-2"].text, "Recovered live output");
-  assert.equal(state.sessions["sess-1"].liveBlocks["msg-live-2"].rev, "7");
+  const block = state.sessions["sess-1"].liveBlocks["msg-live-2"];
+  assert.equal(block.text, "Recovered live output 🌍");
+  assert.equal(block.reasoning, "Recovered reasoning");
+  assert.equal(block.rev, "10");
+  assert.equal(client.appliedCursor?.gseq, "13");
   client.disconnect();
 });
 

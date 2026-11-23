@@ -6,6 +6,7 @@ import type {
   DurableEvent,
   InitializeResult,
   LiveBlock,
+  LiveBlockDelta,
   SnapshotChunk,
   ModelPoolItem,
   TierBindingInfo,
@@ -228,6 +229,9 @@ export class HarnessRpcClient {
   private pending = new Map<string, PendingRequest>();
   private inFlightMutations = new Map<string, Promise<unknown>>();
   private assembler = new BaselineAssembler();
+  // Wire bases belong to the subscription, not the UI projection. E.g. a late
+  // run.finished may clear the displayed live blocks while the next run streams.
+  private liveBases = new Map<string, LiveBlock>();
 
   private manualClose = false;
   private reconnectAttempts = 0;
@@ -292,6 +296,7 @@ export class HarnessRpcClient {
           protocol: { major: 1, min_minor: 0, max_minor: 0 },
           features: [
             "ephemeral_blocks_v1",
+            "live_block_delta_v1",
             "skeletal_tower_v1",
             "tier_matrix_v1",
             "feature_flags_v1",
@@ -328,8 +333,9 @@ export class HarnessRpcClient {
 
       const onClose = (ev: { code?: number; reason?: string }) => {
         if(this.ws!==ws){if(!settled){settled=true;reject(new Error("Connection replaced"));}return;}
-        // Discard any incomplete baseline chunks on disconnect
+        // Discard any incomplete baseline chunks and live wire bases on disconnect
         this.assembler.discard();
+        this.liveBases.clear();
         this.subscribePhase = "idle";
         this.timelineSync?.reject(new Error("WebSocket closed during subscription"));
         this.initResult = null;
@@ -378,6 +384,7 @@ export class HarnessRpcClient {
     for (const [, pending] of this.pending) pending.reject(new Error("Connection disconnected"));
     this.pending.clear();
     this.inFlightMutations.clear();
+    this.liveBases.clear();
     if (this.ws) {
       try {
         this.ws.close(1000, "client disconnect");
@@ -645,6 +652,7 @@ export class HarnessRpcClient {
         }
         req.reject(err);
       } else {
+        if (req.method === "event.subscribe") this.liveBases.clear();
         req.resolve(msg.result);
       }
       return;
@@ -655,6 +663,30 @@ export class HarnessRpcClient {
     }
   }
 
+  private rememberLive(block: LiveBlock): void {
+    if (this.initResult?.capabilities.live_block_delta_v1) {
+      this.liveBases.set(block.message_id, block);
+    }
+  }
+
+  private applyLiveDelta(d: LiveBlockDelta): void {
+    const prev = this.liveBases.get(d.message_id);
+    if (!prev || prev.session_id !== d.session_id || prev.rev !== d.base_rev) return;
+    // The server sends canonical decimal strings. Compare without JS number rounding.
+    if (!/^(0|[1-9][0-9]*)$/.test(d.rev) || d.rev.length < prev.rev.length ||
+        (d.rev.length === prev.rev.length && d.rev <= prev.rev)) return;
+    const apply = (value: string, change: typeof d.text) =>
+      !change ? value : "append" in change ? value + change.append : change.replace;
+    const block: LiveBlock = {
+      ...prev,
+      rev: d.rev,
+      text: apply(prev.text, d.text),
+      reasoning: d.reasoning ? apply(prev.reasoning ?? "", d.reasoning) : prev.reasoning,
+    };
+    this.rememberLive(block);
+    this.opts.onNotification?.({ type: "stream.snapshot", block });
+  }
+
   private handleNotification(method: string, params: any): void {
     const logEpoch = this.initResult?.log_epoch ?? this.appliedCursor?.log_epoch ?? "";
     switch (method) {
@@ -662,6 +694,7 @@ export class HarnessRpcClient {
         this.assembler.pushChunk(params as SnapshotChunk);
         if (this.assembler.isReady()) {
           const baseline = this.assembler.commit();
+          for (const block of baseline.liveBlocks) this.rememberLive(block);
           this.subscribePhase = "live";
           this.appliedCursor = {
             subscription_key: baseline.subscriptionKey,
@@ -681,6 +714,7 @@ export class HarnessRpcClient {
           this.assembler.markSynced(subKey, gseq);
           if (this.assembler.isReady()) {
             const baseline = this.assembler.commit();
+            for (const block of baseline.liveBlocks) this.rememberLive(block);
             this.subscribePhase = "live";
             this.appliedCursor = {
               subscription_key: baseline.subscriptionKey,
@@ -723,6 +757,9 @@ export class HarnessRpcClient {
       }
       case "event": {
         const evt = params as DurableEvent;
+        if (evt.type === "message.finalized" && typeof evt.data.message_id === "string") {
+          this.liveBases.delete(evt.data.message_id);
+        }
         if (this.subscribePhase === "live" && this.appliedCursor && evt.gseq) {
           if (BigInt(evt.gseq) > BigInt(this.appliedCursor.gseq)) {
             this.appliedCursor = {
@@ -735,11 +772,17 @@ export class HarnessRpcClient {
         break;
       }
       case "stream.snapshot": {
-        this.opts.onNotification?.({ type: "stream.snapshot", block: params as LiveBlock });
+        const block = params as LiveBlock;
+        this.rememberLive(block);
+        this.opts.onNotification?.({ type: "stream.snapshot", block });
         break;
       }
       case "stream.delta": {
-        this.opts.onNotification?.({ type: "stream.delta", delta: params as StreamDelta });
+        if (typeof params.base_rev === "string") {
+          this.applyLiveDelta(params as LiveBlockDelta);
+        } else {
+          this.opts.onNotification?.({ type: "stream.delta", delta: params as StreamDelta });
+        }
         break;
       }
       case "server.warning": {

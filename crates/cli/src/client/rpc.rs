@@ -1,6 +1,7 @@
 //! Native RPC transport: same handshake and command envelope as the web client.
 use super::{Error, ErrorKind, Result};
 use harness_server::replay::Cursor;
+use harness_types::events::LIVE_BLOCK_DELTA_V1;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -114,7 +115,7 @@ impl Rpc {
             next_id: 0,
             log_epoch: String::new(),
         };
-        let initialized = rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1"],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
+        let initialized = rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1",LIVE_BLOCK_DELTA_V1],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
         rpc.log_epoch = super::string(&initialized, "log_epoch");
         Ok(rpc)
     }
@@ -158,17 +159,23 @@ impl Rpc {
         )
         .await
     }
-    pub async fn subscribe(&mut self, session: &str) -> Result<Cursor> {
+    pub(super) async fn subscribe(&mut self, session: &str) -> Result<(Cursor, super::LiveBlocks)> {
         self.start_subscription(session, None).await?;
+        let mut live_blocks = super::LiveBlocks::default();
         // Drain the baseline before submitting input. Historical turns must not end a new run.
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
                 .await
                 .map_err(|_| Error::client("Subscription timed out"))?
                 .ok_or_else(|| Error::client("Subscription connection closed"))?;
-            if event["method"] == "subscription.synced" {
-                return serde_json::from_value(event["params"].clone())
-                    .map_err(|_| Error::client("Invalid subscription cursor"));
+            if event["method"] == "subscription.snapshot" {
+                for block in event["params"]["live_blocks"].as_array().into_iter().flatten() {
+                    live_blocks.snapshot(block);
+                }
+            } else if event["method"] == "subscription.synced" {
+                let cursor = serde_json::from_value(event["params"].clone())
+                    .map_err(|_| Error::client("Invalid subscription cursor"))?;
+                return Ok((cursor, live_blocks));
             }
         }
     }

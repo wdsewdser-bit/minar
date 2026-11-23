@@ -159,12 +159,18 @@ impl State {
         }
     }
     pub fn live(&mut self, block: &Value) {
-        let sid = s(block, "session_id");
-        let session = self.sessions.entry(sid.clone()).or_insert_with(|| Session {
-            id: sid,
+        self.live_content(
+            block["session_id"].as_str().unwrap_or_default(),
+            block["message_id"].as_str().unwrap_or_default(),
+            block["text"].as_str().unwrap_or_default(),
+            block["reasoning"].as_str().unwrap_or_default(),
+        );
+    }
+    pub(super) fn live_content(&mut self, sid: &str, id: &str, text: &str, reasoning: &str) {
+        let session = self.sessions.entry(sid.to_owned()).or_insert_with(|| Session {
+            id: sid.to_owned(),
             ..Default::default()
         });
-        let id = s(block, "message_id");
         if session
             .rows
             .iter()
@@ -172,13 +178,7 @@ impl State {
         {
             return;
         }
-        assistant(
-            session,
-            &id,
-            &s(block, "text"),
-            &s(block, "reasoning"),
-            false,
-        );
+        assistant(session, id, text, reasoning, false);
     }
     pub fn select(&mut self, offset: isize) {
         if self.order.is_empty() {

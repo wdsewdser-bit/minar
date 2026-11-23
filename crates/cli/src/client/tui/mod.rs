@@ -17,6 +17,7 @@ use std::time::Duration;
 /// Transport/controller shared by the real terminal and TestBackend integration tests.
 pub struct Driver {
     rpc: Rpc,
+    live_blocks: LiveBlocks,
     pub state: State,
     subscribed: Vec<String>,
     dirty: bool,
@@ -31,6 +32,7 @@ impl Driver {
     async fn new(rpc: Rpc, selected: Option<String>, cwd: Option<PathBuf>) -> Result<Self> {
         let mut driver = Self {
             rpc,
+            live_blocks: LiveBlocks::default(),
             state: State {
                 selected,
                 connected: true,
@@ -58,6 +60,7 @@ impl Driver {
                     json!({"session_ids":ids,"include_global":true,"mode":"baseline"}),
                 )
                 .await?;
+            self.live_blocks = LiveBlocks::default();
             self.subscribed = ids;
             self.state.synced = false;
         }
@@ -178,6 +181,7 @@ impl Driver {
                     self.state.event(&event);
                 }
                 for block in params["live_blocks"].as_array().into_iter().flatten() {
+                    self.live_blocks.snapshot(block);
                     self.state.live(block);
                 }
             }
@@ -187,6 +191,11 @@ impl Driver {
             "event" => {
                 let mut event = params.clone();
                 self.hydrate(&mut event).await?;
+                if event["type"] == "message.finalized" {
+                    if let Some(id) = event["data"]["message_id"].as_str() {
+                        self.live_blocks.retire(id);
+                    }
+                }
                 self.state.event(&event);
                 self.dirty = true;
                 if event["type"] == "run.started"
@@ -202,7 +211,20 @@ impl Driver {
                     }
                 }
             }
-            "stream.snapshot" => self.state.live(params),
+            "stream.snapshot" => {
+                self.live_blocks.snapshot(params);
+                self.state.live(params);
+            }
+            "stream.delta" => {
+                if let Some(block) = self.live_blocks.delta(params) {
+                    self.state.live_content(
+                        &block.session_id,
+                        &block.message_id,
+                        &block.text,
+                        &block.reasoning,
+                    );
+                }
+            }
             "server.warning" => self.state.notice = "Server warning; inspect daemon logs".into(),
             _ => {}
         }

@@ -4,6 +4,7 @@ use crate::{
     Error, Result,
 };
 use harness_store::Store;
+pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
@@ -31,13 +32,17 @@ pub struct Subscribe {
     pub mode: String,
     pub cursor: Option<Cursor>,
 }
-#[derive(Clone, Debug, Serialize)]
-pub struct LiveBlock {
-    pub session_id: String,
-    pub message_id: String,
-    pub rev: String,
-    pub text: String,
-    pub reasoning: String,
+enum LiveBase {
+    SnapshotOnly(String),
+    Delta(Arc<LiveBlock>),
+}
+impl LiveBase {
+    fn rev(&self) -> &str {
+        match self {
+            Self::SnapshotOnly(rev) => rev,
+            Self::Delta(block) => &block.rev,
+        }
+    }
 }
 struct State {
     live: BTreeMap<String, Arc<LiveBlock>>,
@@ -77,7 +82,8 @@ pub struct Subscription {
     manage: bool,
     pub key: String,
     pub through: u64,
-    revs: BTreeMap<String, String>,
+    live_deltas: bool,
+    live_bases: BTreeMap<String, LiveBase>,
     pending: Option<Pending>,
     pub metrics: ReplayMetrics,
 }
@@ -102,6 +108,15 @@ pub fn decimal(s: &str) -> Result<u64> {
 impl Subscription {
     fn sees_live(&self, b: &LiveBlock) -> bool {
         self.sessions.contains(&b.session_id)
+    }
+    fn remember_live(&mut self, block: Arc<LiveBlock>) {
+        let id = block.message_id.clone();
+        let base = if self.live_deltas {
+            LiveBase::Delta(block)
+        } else {
+            LiveBase::SnapshotOnly(block.rev.clone())
+        };
+        self.live_bases.insert(id, base);
     }
     pub fn replay_pending(&self) -> bool {
         self.pending.is_some()
@@ -252,7 +267,9 @@ impl Dispatcher {
     ) -> Result<VecDeque<Arc<LiveBlock>>> {
         let mut out = VecDeque::new();
         for b in state.live.values().filter(|b| subscription.sees_live(b)) {
-            if changed && subscription.revs.get(&b.message_id) == Some(&b.rev) {
+            if changed
+                && subscription.live_bases.get(&b.message_id).map(LiveBase::rev) == Some(b.rev.as_str())
+            {
                 continue;
             }
             if out.len() == LIVE_HANDLES {
@@ -263,6 +280,15 @@ impl Dispatcher {
         Ok(out)
     }
     pub fn begin(&self, device: &Device, request: Subscribe) -> Result<Replay> {
+        self.begin_with_live_deltas(device, request, false)
+    }
+
+    pub fn begin_with_live_deltas(
+        &self,
+        device: &Device,
+        request: Subscribe,
+        live_deltas: bool,
+    ) -> Result<Replay> {
         device.require(DeviceScope::Read)?;
         if request.session_ids.len() > 500
             || request
@@ -291,7 +317,8 @@ impl Dispatcher {
             manage: device.scopes.contains(&DeviceScope::Manage),
             key: key.clone(),
             through: 0,
-            revs: BTreeMap::new(),
+            live_deltas,
+            live_bases: BTreeMap::new(),
             pending: None,
             metrics: ReplayMetrics::default(),
         };
@@ -468,7 +495,8 @@ impl Dispatcher {
             manage: true,
             key: String::new(),
             through: after,
-            revs: BTreeMap::new(),
+            live_deltas: false,
+            live_bases: BTreeMap::new(),
             pending: None,
             metrics: ReplayMetrics::default(),
         };
@@ -582,7 +610,7 @@ impl Dispatcher {
                     size += n;
                     live.push(value);
                     let block = pending.live.pop_front().expect("live front");
-                    sub.revs.insert(block.message_id.clone(), block.rev.clone());
+                    sub.remember_live(block);
                 }
             }
             if !events.is_empty()
@@ -602,7 +630,17 @@ impl Dispatcher {
             }
             if pending.events_done {
                 while let Some(block) = pending.live.front() {
-                    let message = notify("stream.snapshot", serde_json::to_value(block.as_ref())?);
+                    let delta = match sub.live_bases.get(&block.message_id) {
+                        Some(LiveBase::Delta(base)) if pending.mode == Mode::Tail => {
+                            block.delta_from(base)
+                        }
+                        _ => None,
+                    };
+                    let message = if let Some(delta) = delta {
+                        notify("stream.delta", serde_json::to_value(delta)?)
+                    } else {
+                        notify("stream.snapshot", serde_json::to_value(block.as_ref())?)
+                    };
                     let n = message.to_string().len();
                     if bytes + n > BATCH_BYTES - 1024 {
                         break;
@@ -610,14 +648,14 @@ impl Dispatcher {
                     bytes += n;
                     out.push(message);
                     let block = pending.live.pop_front().expect("live front");
-                    sub.revs.insert(block.message_id.clone(), block.rev.clone());
+                    sub.remember_live(block);
                 }
             }
         }
         if pending.events_done && pending.live.is_empty() {
             {
                 let state = self.state.lock().expect("dispatcher");
-                sub.revs.retain(|id, _| state.live.contains_key(id));
+                sub.live_bases.retain(|id, _| state.live.contains_key(id));
             }
             if pending.mode != Mode::Tail {
                 out.push(notify("subscription.synced",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));

@@ -849,6 +849,100 @@ pub enum PersistentEvent {
     },
 }
 
+/// RPC initialize feature for revision-based live block updates.
+pub const LIVE_BLOCK_DELTA_V1: &str = "live_block_delta_v1";
+
+/// Live projection carried by RPC stream.snapshot and subscription.snapshot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveBlock {
+    pub session_id: String,
+    pub message_id: String,
+    pub rev: String,
+    pub text: String,
+    #[serde(default)]
+    pub reasoning: String,
+}
+
+/// RPC stream.delta params for live_block_delta_v1, distinct from the
+/// original channel-based EphemeralNotification::StreamDelta envelope.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LiveBlockDelta {
+    pub session_id: String,
+    pub message_id: String,
+    pub base_rev: String,
+    pub rev: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub text: Option<LiveFieldChange>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reasoning: Option<LiveFieldChange>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LiveFieldChange {
+    Append(String),
+    Replace(String),
+}
+
+impl LiveFieldChange {
+    fn between(old: &str, new: &str) -> Option<Self> {
+        match new.strip_prefix(old) {
+            Some("") => None,
+            Some(suffix) => Some(Self::Append(suffix.to_owned())),
+            None => Some(Self::Replace(new.to_owned())),
+        }
+    }
+
+    fn apply(self, field: &mut String) {
+        match self {
+            Self::Append(suffix) => field.push_str(&suffix),
+            Self::Replace(value) => *field = value,
+        }
+    }
+}
+
+fn advances_rev(base: &str, next: &str) -> bool {
+    matches!((base.parse::<u64>(), next.parse::<u64>()), (Ok(a), Ok(b)) if a < b)
+}
+
+impl LiveBlock {
+    pub fn delta_from(&self, base: &Self) -> Option<LiveBlockDelta> {
+        if self.session_id != base.session_id
+            || self.message_id != base.message_id
+            || !advances_rev(&base.rev, &self.rev)
+        {
+            return None;
+        }
+        Some(LiveBlockDelta {
+            session_id: self.session_id.clone(),
+            message_id: self.message_id.clone(),
+            base_rev: base.rev.clone(),
+            rev: self.rev.clone(),
+            text: LiveFieldChange::between(&base.text, &self.text),
+            reasoning: LiveFieldChange::between(&base.reasoning, &self.reasoning),
+        })
+    }
+
+    /// Do not guess when the baseline is missing or a delta is duplicated.
+    pub fn apply_delta(&mut self, delta: LiveBlockDelta) -> bool {
+        if self.session_id != delta.session_id
+            || self.message_id != delta.message_id
+            || self.rev != delta.base_rev
+            || !advances_rev(&self.rev, &delta.rev)
+        {
+            return false;
+        }
+        if let Some(change) = delta.text {
+            change.apply(&mut self.text);
+        }
+        if let Some(change) = delta.reasoning {
+            change.apply(&mut self.reasoning);
+        }
+        self.rev = delta.rev;
+        true
+    }
+}
+
 /// 非持久瞬时通知（SPEC 1.5）/ Non-persistent ephemeral notifications (SPEC 1.5).
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "type", content = "data")]

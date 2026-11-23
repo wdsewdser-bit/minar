@@ -90,6 +90,7 @@ export interface InitializeResult {
   capabilities: {
     methods: string[];
     ephemeral_blocks_v1?: boolean;
+    live_block_delta_v1?: boolean;
   };
   log_epoch: string;
 }
@@ -107,6 +108,17 @@ export interface LiveBlock {
   rev: string;
   text: string;
   role?: string;
+}
+
+export type LiveFieldChange = { append: string } | { replace: string };
+
+export interface LiveBlockDelta {
+  session_id: string;
+  message_id: string;
+  base_rev: string;
+  rev: string;
+  text?: LiveFieldChange;
+  reasoning?: LiveFieldChange;
 }
 
 export interface StreamDelta {

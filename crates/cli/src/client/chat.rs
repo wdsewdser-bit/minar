@@ -4,6 +4,7 @@ use super::*;
 struct View {
     output: Output,
     finalized: HashSet<String>,
+    live_blocks: LiveBlocks,
     users: HashSet<String>,
     approvals: VecDeque<Value>,
 }
@@ -53,6 +54,7 @@ impl View {
             }
             "message.finalized" if data["role"] == "assistant" => {
                 let id = string(data, "message_id");
+                self.live_blocks.retire(&id);
                 if self.finalized.insert(id.clone()) {
                     self.thinking(&id, data);
                     self.output
@@ -103,13 +105,18 @@ impl View {
             eprintln!("[thinking]");
         }
     }
-    fn live(&mut self, block: &Value) -> Result<()> {
-        let id = string(block, "message_id");
-        if self.finalized.contains(&id) {
+    fn live(&mut self, params: &Value, delta: bool) -> Result<()> {
+        if params["message_id"].as_str().is_some_and(|id| self.finalized.contains(id)) {
             return Ok(());
         }
-        self.thinking(&id, block);
-        self.output.render(&id, &string(block, "text"))
+        let block = if delta { self.live_blocks.delta(params) } else { self.live_blocks.snapshot(params) };
+        if let Some(block) = block {
+            if !block.reasoning.is_empty() && self.output.thinking.insert(block.message_id.clone()) {
+                eprintln!("[thinking]");
+            }
+            self.output.render(&block.message_id, &block.text)?;
+        }
+        Ok(())
     }
 }
 pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<i32> {
@@ -145,7 +152,7 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                         for event in params["timeline"].as_array().into_iter().flatten() {
                             view.event(rpc,sid,event,true).await?;
                         }
-                        for block in params["live_blocks"].as_array().into_iter().flatten() { view.live(block)?; }
+                        for block in params["live_blocks"].as_array().into_iter().flatten() { view.live(block, false)?; }
                     }
                     "subscription.synced" => {
                         baseline=false;
@@ -165,7 +172,8 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                         if params["type"]=="input.cancelled" && pending_input.as_deref()==params["data"]["input_id"].as_str() {pending_input=None;}
                         if params["type"]=="run.finished" {eprint!("> ");}
                     }
-                    "stream.snapshot" if params["session_id"]==sid => {view.live(params)?;}
+                    "stream.snapshot" if params["session_id"]==sid => {view.live(params, false)?;}
+                    "stream.delta" if params["session_id"]==sid => {view.live(params, true)?;}
                     "server.warning" => eprintln!("Server warning received; inspect daemon logs."),
                     _=>{}
                 }
