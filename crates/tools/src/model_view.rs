@@ -8,7 +8,7 @@ use serde::Deserialize;
 use serde_json::{Map, Value};
 
 use crate::exec::combine_streams;
-use crate::output_summary::project_bash_output_summary;
+use crate::output_summary::{append_bash_output_summary, project_bash_output_summary};
 use crate::receipt_facts::project_receipt_facts_for_tool;
 use crate::trace_bundling::project_trace_bundle;
 
@@ -76,6 +76,104 @@ pub fn project_tool_result_with_context<'a>(
         return after_bundle;
     }
     project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+}
+
+/// JS 宿主视图投影：只追加结构化辅助字段（pytest_summary / trace_bundling / receipt_facts），
+/// 绝不删除或改写 stdout/stderr/error_context/content 等原字段（双视图硬约束）。
+pub fn project_tool_result_js_additive<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    features: &HarnessFeatures,
+    workspace_root: Option<&Path>,
+) -> Cow<'a, Value> {
+    if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
+        return Cow::Borrowed(raw_value);
+    }
+    let after_summary = if features.pytest_summary {
+        append_bash_output_summary(tool_name, raw_value, Cow::Borrowed(raw_value))
+    } else {
+        Cow::Borrowed(raw_value)
+    };
+    let after_bundle = if features.trace_bundling {
+        project_trace_bundle(tool_name, raw_value, after_summary, workspace_root)
+    } else {
+        after_summary
+    };
+    if !features.receipt_facts {
+        return after_bundle;
+    }
+    project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+}
+
+fn is_foldable_failed_bash_obj(obj: &Map<String, Value>) -> bool {
+    let status = obj.get("status").and_then(Value::as_str).unwrap_or("");
+    if !matches!(status, "failed" | "timed_out" | "cancelled") {
+        return false;
+    }
+    let has_handle = obj
+        .get("evidence_handle")
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    let has_blob = obj
+        .get("output_ref")
+        .and_then(|v| v.get("blake3"))
+        .and_then(Value::as_str)
+        .is_some_and(|s| !s.trim().is_empty());
+    if !has_handle || !has_blob {
+        return false;
+    }
+    obj.contains_key("stdout") || obj.contains_key("stderr")
+}
+
+/// 模型视图出口：在 failed_bash_fold 开启时，递归折叠 run_code 返回值中的失败 bash stdout/stderr。
+/// 仅在存在可用 evidence_handle 与 output_ref.blake3 时折叠，否则 fail-open 保留原文。
+pub fn fold_failed_bash_in_run_code_value(val: &mut Value) -> bool {
+    match val {
+        Value::Array(arr) => {
+            let mut changed = false;
+            for item in arr {
+                if fold_failed_bash_in_run_code_value(item) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        Value::Object(map) => {
+            let mut changed = false;
+            if is_foldable_failed_bash_obj(map) {
+                map.remove("stdout");
+                map.remove("stderr");
+                changed = true;
+            }
+            for (_, v) in map.iter_mut() {
+                if fold_failed_bash_in_run_code_value(v) {
+                    changed = true;
+                }
+            }
+            changed
+        }
+        _ => false,
+    }
+}
+
+/// 模型视图出口：在 failed_bash_fold 开启时，折叠 run_code logs 中序列化了失败 bash 对象的 JSON 字符串。
+pub fn fold_failed_bash_in_run_code_logs(logs: &[String]) -> Vec<String> {
+    logs.iter()
+        .map(|line| {
+            let trimmed = line.trim();
+            if !(trimmed.starts_with('{') || trimmed.starts_with('[')) {
+                return line.clone();
+            }
+            if let Ok(mut parsed) = serde_json::from_str::<Value>(trimmed) {
+                if fold_failed_bash_in_run_code_value(&mut parsed) {
+                    if let Ok(folded) = serde_json::to_string(&parsed) {
+                        return folded;
+                    }
+                }
+            }
+            line.clone()
+        })
+        .collect()
 }
 
 fn strip_unreachable_evidence_hint<'a>(

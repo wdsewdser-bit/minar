@@ -2873,6 +2873,43 @@ process.exit(1);
     let handle2 = val_on["evidence_handle"].as_str().unwrap().to_owned();
     assert!(val_on["evidence_hint"].as_str().unwrap().contains(&handle2));
 
+    // In PTC (run_code) with failed_bash_fold = true:
+    // JS inside run_code still reads full b.stdout / b.stderr, while the model-visible output
+    // folds stdout/stderr (both in return value and console.log JSON) and keeps evidence_handle.
+    let ptc_fail_on = runner
+        .execute(
+            CallId::new("p1a-ptc-fail-on"),
+            "run_code".into(),
+            json!({
+                "code": r#"
+                    const b = await h.bash("node fail_big.js");
+                    console.log(JSON.stringify(b));
+                    return {
+                        b,
+                        stdoutLen: b.stdout.length,
+                        stderrLen: b.stderr.length,
+                        hasFatal: b.stderr.includes("FATAL_TAIL_MARKER"),
+                    };
+                "#,
+                "timeout_ms": 15000
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!ptc_fail_on.is_error, "ptc_fail_on failed: {}", ptc_fail_on.output);
+    let ptc_on_val: Value = serde_json::from_str(&ptc_fail_on.output).unwrap();
+    assert!(ptc_on_val["value"]["stdoutLen"].as_u64().unwrap() > 0);
+    assert!(ptc_on_val["value"]["stderrLen"].as_u64().unwrap() > 0);
+    assert_eq!(ptc_on_val["value"]["hasFatal"], true);
+    assert!(ptc_on_val["value"]["b"].get("stdout").is_none());
+    assert!(ptc_on_val["value"]["b"].get("stderr").is_none());
+    assert!(ptc_on_val["value"]["b"]["evidence_handle"].as_str().unwrap().starts_with("evh_"));
+    assert!(ptc_on_val["value"]["b"]["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
+    let log_json: Value = serde_json::from_str(ptc_on_val["logs"][0].as_str().unwrap()).unwrap();
+    assert!(log_json.get("stdout").is_none());
+    assert!(log_json.get("stderr").is_none());
+    assert!(log_json["evidence_handle"].as_str().unwrap().starts_with("evh_"));
+
     // 2. Classic evidence_slice tail read + verify result is NOT re-archived into a new handle
     let classic_tail = runner
         .execute(
@@ -2952,6 +2989,75 @@ process.exit(1);
     assert!(oq_val["value"]["message"].as_str().unwrap().contains("QUOTA_EXCEEDED"));
 
     let _ = ToolSurfaceMode::ClassicTools;
+    drop(runner);
+    f.shutdown().await;
+}
+
+#[tokio::test]
+async fn p1a_failed_bash_fold_toggle_preserves_js_stdout_length() {
+    use harness_types::features::HarnessFeatures;
+
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(
+        root.join("dual_view_fail.js"),
+        "console.log('STDOUT_DATA_12345'); console.error('STDERR_DATA_67890'); process.exit(1);
+",
+    )
+    .unwrap();
+
+    let mut base_feat = HarnessFeatures::balanced();
+    base_feat.enable_rationale = false;
+    base_feat.failed_bash_fold = false;
+    let feat = Arc::new(Mutex::new(base_feat));
+    let runner = SessionToolRunner::new(
+        sid,
+        "isolated".into(),
+        root,
+        f.service.store.clone(),
+        feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())),
+        f.service.dispatcher.clone(),
+        f.service.permissions.clone(),
+    );
+
+    let js_code = r#"
+        const b = await h.bash("node dual_view_fail.js");
+        return b.stdout.length;
+    "#;
+
+    let off_res = runner
+        .execute(
+            CallId::new("dv-off"),
+            "run_code".into(),
+            json!({ "code": js_code, "timeout_ms": 15000 }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!off_res.is_error, "dv-off failed: {}", off_res.output);
+    let off_val: Value = serde_json::from_str(&off_res.output).unwrap();
+    let off_len = off_val["value"].as_u64().unwrap();
+    assert!(off_len > 0);
+
+    feat.lock().unwrap().failed_bash_fold = true;
+    let on_res = runner
+        .execute(
+            CallId::new("dv-on"),
+            "run_code".into(),
+            json!({ "code": js_code, "timeout_ms": 15000 }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!on_res.is_error, "dv-on failed: {}", on_res.output);
+    let on_val: Value = serde_json::from_str(&on_res.output).unwrap();
+    let on_len = on_val["value"].as_u64().unwrap();
+
+    assert_eq!(
+        off_len, on_len,
+        "JS return b.stdout.length must be identical regardless of failed_bash_fold toggle"
+    );
+
     drop(runner);
     f.shutdown().await;
 }

@@ -108,11 +108,11 @@ impl RunCodeHost for ToolGateway {
     ) -> Result<Value, ToolsError> {
         let val = self.call_tool_with_cancel(tool, args, cancel)?;
         let feat = self.features().clone();
-        if (feat.pytest_summary || feat.trace_bundling || feat.failed_bash_fold)
+        if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
             && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
         {
             Ok(
-                crate::project_tool_result_with_context(
+                crate::project_tool_result_js_additive(
                     tool,
                     &val,
                     &feat,

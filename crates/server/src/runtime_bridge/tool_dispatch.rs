@@ -807,14 +807,26 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
-                                // 模型只看 applied_changes 的精简视图；事件与界面保留完整 diff。
-                                // The model sees the compact applied_changes view; events and UI keep the full diff.
-                                let out_str = if report.changes.is_empty() {
+                                // 模型只看 applied_changes 的精简视图与 failed_bash_fold 折叠视图；事件与界面保留完整信息。
+                                // The model sees the compact applied_changes view and folded failed-bash view; events and UI keep full data.
+                                let need_model_view = !report.changes.is_empty() || features.failed_bash_fold;
+                                let out_str = if !need_model_view {
                                     out_str
                                 } else {
                                     let mut model_val = out_val.clone();
-                                    model_val["applied_changes"] =
-                                        super::run_code_host::model_view_applied_changes(&report.changes);
+                                    if !report.changes.is_empty() {
+                                        model_val["applied_changes"] =
+                                            super::run_code_host::model_view_applied_changes(&report.changes);
+                                    }
+                                    if features.failed_bash_fold {
+                                        if let Some(v) = model_val.get_mut("value") {
+                                            harness_tools::fold_failed_bash_in_run_code_value(v);
+                                        }
+                                        if !outcome.logs.is_empty() {
+                                            let folded_logs = harness_tools::fold_failed_bash_in_run_code_logs(&outcome.logs);
+                                            model_val["logs"] = json!(folded_logs);
+                                        }
+                                    }
                                     serde_json::to_string(&model_val).unwrap_or(out_str)
                                 };
                                 let model_output = if features.soft_gate {
@@ -850,9 +862,14 @@ impl SessionToolRunner {
                                     detail: None,
                                 });
                                 let err_summary = format!("{}: {}", err.code, err.message);
+                                let model_logs = if features.failed_bash_fold {
+                                    harness_tools::fold_failed_bash_in_run_code_logs(&outcome.logs)
+                                } else {
+                                    outcome.logs.clone()
+                                };
                                 let out_str = format_run_code_failure_json(
                                     &err,
-                                    &outcome.logs,
+                                    &model_logs,
                                     Some(&report),
                                 );
                                 append_observed_event(

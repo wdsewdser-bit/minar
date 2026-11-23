@@ -162,6 +162,24 @@ pub fn project_bash_output_summary<'a>(
     raw_value: &'a Value,
     base: Cow<'a, Value>,
 ) -> Cow<'a, Value> {
+    project_bash_output_summary_inner(tool_name, raw_value, base, false)
+}
+
+/// 仅向 JS 宿主视图追加结构化摘要字段，不删除或改写 stdout/stderr/error_context/output 等原字段。
+pub fn append_bash_output_summary<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    base: Cow<'a, Value>,
+) -> Cow<'a, Value> {
+    project_bash_output_summary_inner(tool_name, raw_value, base, true)
+}
+
+fn project_bash_output_summary_inner<'a>(
+    tool_name: &str,
+    raw_value: &'a Value,
+    base: Cow<'a, Value>,
+    additive_only: bool,
+) -> Cow<'a, Value> {
     if !matches!(tool_name, "bash" | "h.bash") {
         return base;
     }
@@ -263,10 +281,12 @@ pub fn project_bash_output_summary<'a>(
             }
             summary.summary_chars = final_rendered.chars().count();
 
-            obj.remove("stdout");
-            obj.remove("stderr");
-            obj.remove("error_context");
-            obj.insert("output".to_owned(), Value::String(final_rendered));
+            if !additive_only {
+                obj.remove("stdout");
+                obj.remove("stderr");
+                obj.remove("error_context");
+                obj.insert("output".to_owned(), Value::String(final_rendered));
+            }
             obj.insert("parsed_ok".to_owned(), Value::Bool(true));
             obj.insert(
                 "evidence_ref".to_owned(),

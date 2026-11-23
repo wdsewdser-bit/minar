@@ -1581,7 +1581,8 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
     assert!(r_fail_off.value.get("stdout").is_some());
     assert!(r_fail_off.value.get("stderr").is_some());
 
-    // Enable failed_bash_fold = true: stdout/stderr folded on failed bash, evidence_handle still recovers tail
+    // Enable failed_bash_fold = true: JS still receives full stdout/stderr (dual-view invariant),
+    // while model-view folding folds stdout/stderr on exit when evidence_handle + output_ref exist.
     let mut feat = gw.features().clone();
     feat.failed_bash_fold = true;
     gw.set_features(feat);
@@ -1591,7 +1592,7 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
             r#"
                 const b = await h.bash("node p1a_fail.js");
                 const t = await h.evidence_slice({ handle: b.evidence_handle, anchor: "tail", limit: 64 });
-                return { b, t };
+                return { b, t, stdoutLen: b.stdout.length, stderrLen: b.stderr.length };
             "#,
             Some(10000),
             None,
@@ -1599,10 +1600,16 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
         )
         .unwrap();
     assert!(r_fail_on.ok);
-    assert!(r_fail_on.value["b"].get("stdout").is_none());
-    assert!(r_fail_on.value["b"].get("stderr").is_none());
+    assert!(r_fail_on.value["b"].get("stdout").is_some());
+    assert!(r_fail_on.value["b"].get("stderr").is_some());
+    assert!(r_fail_on.value["stdoutLen"].as_u64().unwrap() > 0);
+    assert!(r_fail_on.value["stderrLen"].as_u64().unwrap() > 0);
     assert!(r_fail_on.value["t"]["text"].as_str().unwrap().contains("TAIL_FAIL"));
     assert_eq!(r_fail_on.value["t"]["streams_merged_not_interleaved"], true);
+    let mut folded_model_val = r_fail_on.value.clone();
+    assert!(harness_tools::fold_failed_bash_in_run_code_value(&mut folded_model_val));
+    assert!(folded_model_val["b"].get("stdout").is_none());
+    assert!(folded_model_val["b"].get("stderr").is_none());
 
     // Big blob missing -> fail-open EVIDENCE_UNAVAILABLE
     let r_big = runner

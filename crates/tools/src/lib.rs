@@ -61,7 +61,9 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{
-    project_tool_result, project_tool_result_with_context, project_tool_result_with_features,
+    fold_failed_bash_in_run_code_logs, fold_failed_bash_in_run_code_value, project_tool_result,
+    project_tool_result_js_additive, project_tool_result_with_context,
+    project_tool_result_with_features,
 };
 pub use proof_carrying_patch::{
     create_patch_proof, verify_patch_proof, CreatePatchProofOptions, FileVersionStamp,
