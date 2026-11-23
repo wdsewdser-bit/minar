@@ -180,11 +180,9 @@ impl ProviderRegistry {
                 }
             }
         }
-        if let Some(cap) = table.resolve(provider, &kind, model) {
-            if cap.source == harness_providers::capabilities::ModelCapabilitySource::Dynamic && cap.context_window > 0 {
-                return Some(cap.context_window);
-            }
-        }
+        // 动态目录报的 context_window 是物理窗口，只在 physical_context_window 里用于截断，不算用户设置；
+        // 否则 Claude 目录报 1M 会绕过全局 256k 默认。
+        // Dynamic catalog windows are physical limits (clamp only), never a user override.
         None
     }
 

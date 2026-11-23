@@ -412,6 +412,21 @@ async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
     assert_eq!(r_opus_global.physical_window, Some(1_000_000));
     assert!(!r_opus_global.clamped);
 
+    // 1b. 动态目录报 1M（生产里 Claude 桥的实际来源）只是物理窗口，不能变成模型单独设置
+    f.service.registry.catalog.set_test_state(
+        "claude-bridge",
+        json!({
+            "available": true,
+            "models": ["claude-opus-5-5", "claude-haiku-4-5"],
+            "model_capabilities": {"claude-opus-5-5": {"context_window": 1_000_000}}
+        }),
+    );
+    let r_opus_dyn = f.service.registry.resolve_context_window("claude-bridge", "claude-opus-5-5");
+    assert_eq!(r_opus_dyn.tokens, 256_000);
+    assert_eq!(r_opus_dyn.source.as_str(), "global");
+    assert_eq!(r_opus_dyn.physical_window, Some(1_000_000));
+    assert_eq!(f.service.registry.model_context_window_override("claude-bridge", "claude-opus-5-5"), None);
+
     // 2. Opus 5.5 模型单独设 800k 时生效 800k、不截断
     f.service.model_set_enabled(&f.admin, json!({
         "provider_id": "claude-bridge",
