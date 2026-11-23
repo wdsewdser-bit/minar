@@ -56,6 +56,9 @@ const USAGE: &str = "Harness CLI
   harness chat [--session ID | --new [--cwd DIR]] [--url URL]
   harness run \"prompt\" [--session ID] [--json] [--url URL]
   harness sessions [--url URL]
+  harness session create [--cwd DIR] [--title TITLE] [--features k=v] [--features-json JSON] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--json] [--url URL] [--no-autostart]
+  harness session set <ID> [--title TITLE] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--features k=v] [--features-json JSON] [--json] [--url URL] [--no-autostart]
+  harness session get <ID> [--json] [--url URL] [--no-autostart]
   harness cache-keepalive [JSON_PATCH] [--url URL] [--no-autostart]
   harness chatgpt login [--device] [--url URL] [--no-autostart]
   harness chatgpt status|import|logout [--url URL]
@@ -72,9 +75,17 @@ struct Options {
     command: String,
     device: bool,
     prompt: Option<String>,
+    target_id: Option<String>,
     session: Option<String>,
     new: bool,
     cwd: Option<PathBuf>,
+    title: Option<String>,
+    tier: Option<String>,
+    effort: Option<String>,
+    policy: Option<String>,
+    no_auto_tier: bool,
+    features: Vec<String>,
+    features_json: Option<String>,
     json: bool,
     no_autostart: bool,
     url: String,
@@ -82,17 +93,24 @@ struct Options {
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.unwrap_or_else(|| "tui".into());
-        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "chatgpt" | "cache-keepalive") {
-
+        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "session" | "chatgpt" | "cache-keepalive") {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
             command,
             device: false,
             prompt: None,
+            target_id: None,
             session: None,
             new: false,
             cwd: None,
+            title: None,
+            tier: None,
+            effort: None,
+            policy: None,
+            no_auto_tier: false,
+            features: Vec::new(),
+            features_json: None,
             json: false,
             no_autostart: false,
             url: std::env::var("HARNESS_URL")
@@ -107,7 +125,7 @@ impl Options {
                 continue;
             }
             if !positional && arg.starts_with("--") {
-                if !seen.insert(arg.clone()) {
+                if arg != "--features" && !seen.insert(arg.clone()) {
                     return Err(Error::usage("Duplicate option"));
                 }
                 match arg.as_str() {
@@ -115,29 +133,37 @@ impl Options {
                     "--new" if matches!(options.command.as_str(), "chat" | "tui") => {
                         options.new = true
                     }
-                    "--json" if options.command == "run" => options.json = true,
+                    "--json" if matches!(options.command.as_str(), "run" | "session") => options.json = true,
                     "--no-autostart" => options.no_autostart = true,
-                    "--url" | "--session" | "--cwd" => {
+                    "--no-auto-tier" if options.command == "session" => options.no_auto_tier = true,
+                    "--url" | "--session" | "--cwd" | "--title" | "--tier" | "--effort" | "--policy" | "--features" | "--features-json" => {
                         let value = args
                             .next()
                             .filter(|v| !v.is_empty() && !v.starts_with("--"))
                             .ok_or_else(|| Error::usage("Missing option value"))?;
                         match arg.as_str() {
                             "--url" => options.url = value,
-                            "--session" if matches!(options.command.as_str(),"tui"|"chat"|"run") => {
+                            "--session" if matches!(options.command.as_str(),"tui"|"chat"|"run"|"session") => {
                                 options.session = Some(value)
                             }
-                            "--cwd" if matches!(options.command.as_str(), "chat" | "tui") => {
+                            "--cwd" if matches!(options.command.as_str(), "chat" | "tui" | "session") => {
                                 options.cwd = Some(value.into())
                             }
+                            "--title" if options.command == "session" => options.title = Some(value),
+                            "--tier" if options.command == "session" => options.tier = Some(value),
+                            "--effort" if options.command == "session" => options.effort = Some(value),
+                            "--policy" if options.command == "session" => options.policy = Some(value),
+                            "--features" if options.command == "session" => options.features.push(value),
+                            "--features-json" if options.command == "session" => options.features_json = Some(value),
                             _ => return Err(Error::usage("Option not supported for this command")),
                         }
                     }
                     _ => return Err(Error::usage("Unknown option; use harness --help")),
                 }
-            } else if matches!(options.command.as_str(),"run"|"chatgpt"|"cache-keepalive") && options.prompt.is_none() {
-
+            } else if matches!(options.command.as_str(),"run"|"chatgpt"|"cache-keepalive"|"session") && options.prompt.is_none() {
                 options.prompt = Some(arg);
+            } else if options.command == "session" && options.target_id.is_none() {
+                options.target_id = Some(arg);
             } else {
                 return Err(Error::usage("Unexpected argument"));
             }
@@ -145,10 +171,35 @@ impl Options {
         if options.command == "run" && options.prompt.as_ref().is_none_or(|p| p.trim().is_empty()) {
             return Err(Error::usage("run requires a nonempty prompt"));
         }
-        if options.session.is_some() && options.new || options.cwd.is_some() && !options.new {
+        if options.session.is_some() && options.new || (options.cwd.is_some() && options.command != "session" && !options.new) {
             return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
         }
         if options.command == "chatgpt" && !matches!(options.prompt.as_deref(),Some("login"|"status"|"import"|"logout")) {return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));}
+        if options.command == "session" {
+            let sub = options.prompt.as_deref().ok_or_else(|| Error::usage("Use harness session create|set|get"))?;
+            match sub {
+                "create" => {
+                    if options.session.is_some() || options.target_id.is_some() {
+                        return Err(Error::usage("session create does not take a session ID"));
+                    }
+                }
+                "set" | "get" => {
+                    if options.cwd.is_some() {
+                        return Err(Error::usage("--cwd is only supported for session create"));
+                    }
+                    if options.session.is_some() && options.target_id.is_some() {
+                        return Err(Error::usage("Pass session ID once (positional or --session)"));
+                    }
+                    if options.session.is_none() && options.target_id.is_none() {
+                        return Err(Error::usage("session set|get requires a session ID"));
+                    }
+                    if sub == "get" && (options.title.is_some() || options.tier.is_some() || options.effort.is_some() || options.policy.is_some() || options.no_auto_tier || !options.features.is_empty() || options.features_json.is_some()) {
+                        return Err(Error::usage("session get does not accept update flags"));
+                    }
+                }
+                _ => return Err(Error::usage("Use harness session create|set|get")),
+            }
+        }
         options.url = auth::normalize_url(&options.url)?;
         Ok(options)
     }
@@ -298,6 +349,9 @@ async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i
         }};
         return tokio::select!{r=tokio::time::timeout(std::time::Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
 
+    }
+    if options.command == "session" {
+        return execute_session(options, rpc).await;
     }
     if options.command == "sessions" {
         let list = rpc.call("session.list", json!({"limit":500})).await?;
@@ -513,6 +567,198 @@ async fn reply(rpc: &mut Rpc, data: &Value, decision: &str) -> Result<bool> {
         .await?;
     Ok(accepted["decision"] == "reject")
 }
+fn parse_feature_value(raw: &str) -> Value {
+    match raw {
+        "true" => Value::Bool(true),
+        "false" => Value::Bool(false),
+        "null" => Value::Null,
+        _ => raw
+            .parse::<i64>()
+            .map(Value::from)
+            .unwrap_or_else(|_| Value::String(raw.to_owned())),
+    }
+}
+fn parse_features_map(features: &[String], features_json: Option<&str>) -> Result<Option<Value>> {
+    if features.is_empty() && features_json.is_none() {
+        return Ok(None);
+    }
+    let mut map = match features_json {
+        Some(raw) => match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(obj)) => obj,
+            _ => return Err(Error::usage("--features-json expects a JSON object")),
+        },
+        None => serde_json::Map::new(),
+    };
+    for item in features {
+        for pair in item.split(',') {
+            let pair = pair.trim();
+            if pair.is_empty() {
+                continue;
+            }
+            let (k, v) = pair
+                .split_once('=')
+                .ok_or_else(|| Error::usage("Invalid --features entry; expected key=value"))?;
+            let key = k.trim();
+            if key.is_empty() {
+                return Err(Error::usage("Invalid --features key"));
+            }
+            map.insert(key.to_owned(), parse_feature_value(v.trim()));
+        }
+    }
+    Ok(Some(Value::Object(map)))
+}
+async fn execute_session(options: Options, rpc: &mut Rpc) -> Result<i32> {
+    let sub = options.prompt.as_deref().unwrap_or("");
+    let features_val = parse_features_map(&options.features, options.features_json.as_deref())?;
+    match sub {
+        "create" => {
+            let cwd = options.cwd.unwrap_or(std::env::current_dir()?);
+            let cwd = std::fs::canonicalize(cwd)?;
+            let mut params = json!({
+                "workspace_path": cwd,
+                "title": options.title.unwrap_or_else(|| "CLI".into()),
+            });
+            if let Some(fv) = features_val {
+                params["features_override"] = fv;
+            }
+            if let Some(t) = &options.tier {
+                params["baseline_tier"] = json!(t);
+            }
+            if let Some(p) = &options.policy {
+                params["policy_id"] = json!(p);
+            }
+            let created = rpc.mutate("session.create", params).await?;
+            let sid = created["session_id"]
+                .as_str()
+                .ok_or_else(|| Error::client("session.create returned no session_id"))?
+                .to_owned();
+            if options.effort.is_some() || options.no_auto_tier {
+                let mut patch = serde_json::Map::new();
+                if let Some(t) = &options.tier {
+                    patch.insert("baseline_tier".into(), json!(t));
+                }
+                if let Some(e) = &options.effort {
+                    patch.insert("thinking".into(), json!(e));
+                }
+                if options.no_auto_tier {
+                    patch.insert(
+                        "auto_tier_selection".into(),
+                        json!({
+                            "tier_auto": false,
+                            "effort_auto": false,
+                            "baseline_tier": options.tier.as_deref().unwrap_or("low"),
+                            "baseline_effort": options.effort.as_deref().unwrap_or("low"),
+                        }),
+                    );
+                }
+                rpc.mutate(
+                    "session.update",
+                    json!({
+                        "session_id": sid,
+                        "expected_seq": created["seq"].as_str().unwrap_or("1"),
+                        "patch": Value::Object(patch),
+                    }),
+                )
+                .await?;
+            }
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&created)
+                        .map_err(|e| Error::client(e.to_string()))?
+                );
+            } else {
+                println!("{sid}");
+            }
+            Ok(0)
+        }
+        "set" => {
+            let sid = options
+                .session
+                .or(options.target_id)
+                .ok_or_else(|| Error::usage("session set requires a session ID"))?;
+            let current = rpc.call("session.get", json!({"session_id": sid})).await?;
+            let expected_seq = current["view_revision"]
+                .as_str()
+                .ok_or_else(|| Error::client("session.get returned no view_revision"))?
+                .to_owned();
+            let mut patch = serde_json::Map::new();
+            if let Some(t) = &options.title {
+                patch.insert("title".into(), json!(t));
+            }
+            if let Some(t) = &options.tier {
+                patch.insert("baseline_tier".into(), json!(t));
+            }
+            if let Some(e) = &options.effort {
+                patch.insert("thinking".into(), json!(e));
+            }
+            if let Some(p) = &options.policy {
+                patch.insert("policy_id".into(), json!(p));
+            }
+            if let Some(fv) = features_val {
+                patch.insert("features_patch".into(), fv);
+            }
+            if options.no_auto_tier {
+                let cur_tier = options
+                    .tier
+                    .as_deref()
+                    .or_else(|| current["summary"]["baseline_tier"].as_str())
+                    .unwrap_or("low");
+                let cur_effort = options
+                    .effort
+                    .as_deref()
+                    .or_else(|| current["summary"]["thinking"].as_str())
+                    .unwrap_or("low");
+                patch.insert(
+                    "auto_tier_selection".into(),
+                    json!({
+                        "tier_auto": false,
+                        "effort_auto": false,
+                        "baseline_tier": cur_tier,
+                        "baseline_effort": cur_effort,
+                    }),
+                );
+            }
+            if patch.is_empty() {
+                return Err(Error::usage("session set requires at least one option to update"));
+            }
+            let updated = rpc
+                .mutate(
+                    "session.update",
+                    json!({
+                        "session_id": sid,
+                        "expected_seq": expected_seq,
+                        "patch": Value::Object(patch),
+                    }),
+                )
+                .await?;
+            if options.json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&updated)
+                        .map_err(|e| Error::client(e.to_string()))?
+                );
+            } else {
+                println!("Updated {sid}");
+            }
+            Ok(0)
+        }
+        "get" => {
+            let sid = options
+                .session
+                .or(options.target_id)
+                .ok_or_else(|| Error::usage("session get requires a session ID"))?;
+            let result = rpc.call("session.get", json!({"session_id": sid})).await?;
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&result)
+                    .map_err(|e| Error::client(e.to_string()))?
+            );
+            Ok(0)
+        }
+        _ => Err(Error::usage("Use harness session create|set|get")),
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -555,5 +801,59 @@ mod tests {
         assert_eq!(decision(" 2 "), Some("always"));
         assert_eq!(decision("yes"), None);
         assert_eq!(one_line("a\n\x1bb"), "a b");
+    }
+    #[test]
+    fn session_subcommand_arguments() {
+        let create = parse(
+            "session",
+            &[
+                "create",
+                "--cwd",
+                ".",
+                "--title",
+                "smoke",
+                "--features",
+                "tool_surface_mode=compact_2,enable_prefetch=false",
+                "--features",
+                "run_code_desc_v2=true",
+                "--tier",
+                "low",
+                "--effort",
+                "low",
+                "--policy",
+                "auto_approve",
+                "--no-auto-tier",
+                "--json",
+            ],
+        )
+        .unwrap();
+        assert_eq!(create.prompt.as_deref(), Some("create"));
+        assert_eq!(create.tier.as_deref(), Some("low"));
+        assert_eq!(create.effort.as_deref(), Some("low"));
+        assert_eq!(create.policy.as_deref(), Some("auto_approve"));
+        assert!(create.no_auto_tier);
+        assert!(create.json);
+        let parsed = parse_features_map(&create.features, None).unwrap().unwrap();
+        assert_eq!(parsed["tool_surface_mode"], json!("compact_2"));
+        assert_eq!(parsed["enable_prefetch"], json!(false));
+        assert_eq!(parsed["run_code_desc_v2"], json!(true));
+
+        let set = parse("session", &["set", "ses_123", "--tier", "low", "--no-auto-tier"]).unwrap();
+        assert_eq!(set.prompt.as_deref(), Some("set"));
+        assert_eq!(set.target_id.as_deref(), Some("ses_123"));
+        assert!(set.no_auto_tier);
+
+        let get = parse("session", &["get", "--session", "ses_123", "--json"]).unwrap();
+        assert_eq!(get.prompt.as_deref(), Some("get"));
+        assert_eq!(get.session.as_deref(), Some("ses_123"));
+
+        for args in [
+            vec!["create", "--session", "ses_123"],
+            vec!["set"],
+            vec!["get", "ses_123", "--tier", "low"],
+            vec!["set", "ses_123", "--cwd", "."],
+        ] {
+            assert!(parse("session", &args).is_err());
+        }
     }
 }

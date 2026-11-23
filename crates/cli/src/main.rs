@@ -32,6 +32,10 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let mut save_lan = false;
     let mut lan_overrides: Vec<String> = Vec::new();
     while let Some(arg) = args.next() {
+        if arg == "--help" || arg == "-h" {
+            println!("Usage: harness serve [--port PORT] [--data-dir DIR] [--auth-dir DIR] [--config FILE] [--web-dist DIR] [--host HOST] [--origin ORIGIN] [--lan] [--lan-address IP] [--save-lan] [--no-open]");
+            return Ok(());
+        }
         // 布尔开关不带值 / Boolean switches take no value.
         if arg == "--lan" {
             lan_enabled = true;

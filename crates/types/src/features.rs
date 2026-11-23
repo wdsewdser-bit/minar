@@ -248,6 +248,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.soft_gate {
             self.soft_gate = v;
         }
+        if let Some(v) = patch.run_code_desc_v2 {
+            self.run_code_desc_v2 = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -301,6 +304,8 @@ pub struct HarnessFeaturesPatch {
     pub delta_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_soft_gate")]
     pub soft_gate: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_run_code_desc_v2")]
+    pub run_code_desc_v2: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -853,5 +858,20 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                 }
             ]
         }),
+    }
+}
+
+#[cfg(test)]
+mod patch_completeness_tests {
+    use super::*;
+    /// 补丁必须能设 run_code_desc_v2（D1 A/B 依赖 session.create 的 features_override）。
+    #[test]
+    fn patch_applies_run_code_desc_v2() {
+        let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"run_code_desc_v2": true})).unwrap();
+        let mut f = HarnessFeatures::default();
+        f.apply_patch(&patch);
+        assert!(f.run_code_desc_v2);
+        let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_run_code_desc_v2": true})).unwrap();
+        assert_eq!(alias.run_code_desc_v2, Some(true));
     }
 }
