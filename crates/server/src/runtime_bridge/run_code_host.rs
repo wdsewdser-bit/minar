@@ -479,6 +479,46 @@ impl SessionRunCodeHost {
     }
 }
 
+/// applied_changes 的模型视图：去掉 unified_diff 全文和 blake3（模型刚写过这些改动，回显全文是重复上下文），
+/// 只留路径、操作、版本与改动行范围；界面/事件仍用完整结构。
+/// Model view of applied_changes: drop the full unified_diff and blake3 hashes, keep path/op/revs and hunk ranges.
+pub(super) fn model_view_applied_changes(changes: &[harness_tools::FileMutationResult]) -> Value {
+    Value::Array(
+        changes
+            .iter()
+            .map(|c| {
+                let (mut added, mut removed) = (0usize, 0usize);
+                let mut hunks: Vec<String> = Vec::new();
+                for line in c.unified_diff.lines() {
+                    if let Some(rest) = line.strip_prefix("@@") {
+                        if let Some(end) = rest.find("@@") {
+                            hunks.push(rest[..end].trim().to_owned());
+                        }
+                    } else if line.starts_with('+') && !line.starts_with("+++") {
+                        added += 1;
+                    } else if line.starts_with('-') && !line.starts_with("---") {
+                        removed += 1;
+                    }
+                }
+                let mut o = serde_json::Map::new();
+                o.insert("change_id".to_owned(), json!(c.change_id));
+                o.insert("path".to_owned(), json!(c.path));
+                o.insert("operation".to_owned(), json!(c.operation));
+                if let Some(b) = &c.before_rev_short {
+                    o.insert("before_rev_short".to_owned(), json!(b));
+                }
+                o.insert("after_rev_short".to_owned(), json!(c.after_rev_short));
+                o.insert("lines_added".to_owned(), json!(added));
+                o.insert("lines_removed".to_owned(), json!(removed));
+                if !hunks.is_empty() {
+                    o.insert("hunks".to_owned(), json!(hunks));
+                }
+                Value::Object(o)
+            })
+            .collect(),
+    )
+}
+
 pub(super) fn format_run_code_failure_json(
     err: &RunCodeErrorInfo,
     logs: &[String],
@@ -504,7 +544,7 @@ pub(super) fn format_run_code_failure_json(
     }
     if let Some(report) = report {
         if !report.changes.is_empty() {
-            out_obj.insert("applied_changes".to_owned(), json!(report.changes));
+            out_obj.insert("applied_changes".to_owned(), model_view_applied_changes(&report.changes));
             out_obj.insert("applied_writes_retained".to_owned(), Value::Bool(true));
             out_obj.insert(
                 "note".to_owned(),
@@ -790,5 +830,27 @@ mod tests {
         assert_eq!(fail_ev["h_summary"]["total_calls"], 1);
         assert_eq!(fail_ev["h_summary"]["by_tool"]["read"], 1);
         assert_eq!(fail_ev["h_summary"]["error_count"], 0);
+    }
+}
+
+#[cfg(test)]
+mod model_view_changes_tests {
+    use super::*;
+    #[test]
+    fn model_view_drops_diff_keeps_revs_and_hunks() {
+        let c: harness_tools::FileMutationResult = serde_json::from_value(json!({
+            "change_id": "c1", "path": "a.py", "operation": "replace",
+            "before_rev_short": "r0", "before_blake3": "b0",
+            "after_rev_short": "r1", "after_blake3": "b1",
+            "unified_diff": "--- a/a.py\n+++ b/a.py\n@@ -3,2 +3,3 @@\n x\n-y\n+y2\n+z\n"
+        })).unwrap();
+        let v = model_view_applied_changes(&[c]);
+        let o = &v[0];
+        assert!(o.get("unified_diff").is_none() && o.get("after_blake3").is_none());
+        assert_eq!(o["after_rev_short"], "r1");
+        assert_eq!(o["before_rev_short"], "r0");
+        assert_eq!(o["lines_added"], 2);
+        assert_eq!(o["lines_removed"], 1);
+        assert_eq!(o["hunks"][0], "-3,2 +3,3");
     }
 }

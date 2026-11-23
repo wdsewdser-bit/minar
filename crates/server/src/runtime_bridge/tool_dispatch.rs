@@ -802,6 +802,16 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
+                                // 模型只看 applied_changes 的精简视图；事件与界面保留完整 diff。
+                                // The model sees the compact applied_changes view; events and UI keep the full diff.
+                                let out_str = if report.changes.is_empty() {
+                                    out_str
+                                } else {
+                                    let mut model_val = out_val.clone();
+                                    model_val["applied_changes"] =
+                                        super::run_code_host::model_view_applied_changes(&report.changes);
+                                    serde_json::to_string(&model_val).unwrap_or(out_str)
+                                };
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(
                                         &features,
