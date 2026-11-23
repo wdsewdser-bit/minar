@@ -40,13 +40,41 @@ pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()>
         }
     } else if data["role"]=="assistant" {
         data["thinking_status"]=json!(thinking_status(data["raw_thinking_tokens"].as_u64(),data["reasoning"].as_str().unwrap_or("")));
-        let parts=store.read_with(|c|{
-            let mut q=c.prepare("SELECT seq,payload_json FROM event WHERE stream_id=?1 AND type='message.part' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq")?;
-            let rows=q.query_map((sid,&id),|r|Ok((r.get::<_,u64>(0)?,r.get::<_,String>(1)?)))?.collect::<std::result::Result<Vec<_>,_>>()?;
-            Ok(rows)
+        // This index duplicates durable message.part events for older consumers.
+        // Keep small indexes inline, but never make terminal delivery depend on
+        // the number of chunks in a turn. The timeline retains every chunk.
+        const INLINE_PARTS_BYTES: usize = 16 * 1024;
+        let parts = store.read_with(|c| {
+            let mut q = c.prepare("SELECT seq,json_remove(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq")?;
+            let mut rows = q.query((sid, &id))?;
+            let mut parts = Vec::new();
+            let mut bytes = 2;
+            while let Some(row) = rows.next()? {
+                let seq: u64 = row.get(0)?;
+                let raw: String = row.get(1)?;
+                let mut part: Value = serde_json::from_str(&raw)?;
+                part["seq"] = json!(seq.to_string());
+                bytes += serde_json::to_vec(&part)?.len() + 1;
+                if bytes > INLINE_PARTS_BYTES {
+                    return Ok(None);
+                }
+                parts.push(part);
+            }
+            Ok(Some(parts))
         })?;
-        data["order_source"]=json!(if parts.is_empty(){"legacy_aggregated"}else{"durable_parts"});
-        data["parts"]=json!(parts.into_iter().map(|(seq,raw)|{let mut p:Value=serde_json::from_str(&raw).unwrap_or_default();p.as_object_mut().map(|o|o.remove("text"));p["seq"]=json!(seq.to_string());p}).collect::<Vec<_>>());
+        data["order_source"] = json!(if parts.as_ref().is_some_and(Vec::is_empty) {
+            "legacy_aggregated"
+        } else {
+            "durable_parts"
+        });
+        if let Some(parts) = parts {
+            data["parts"] = json!(parts);
+        } else {
+            if let Some(object) = data.as_object_mut() {
+                object.remove("parts");
+            }
+            data["parts_deferred"] = json!(true);
+        }
     }
     Ok(())
 }

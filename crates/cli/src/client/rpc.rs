@@ -1,5 +1,6 @@
 //! Native RPC transport: same handshake and command envelope as the web client.
-use super::{Error, Result};
+use super::{Error, ErrorKind, Result};
+use harness_server::replay::Cursor;
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -25,6 +26,7 @@ pub struct Rpc {
     pub events: mpsc::Receiver<Value>,
     reader: JoinHandle<()>,
     next_id: u64,
+    pub log_epoch: String,
 }
 impl Drop for Rpc {
     fn drop(&mut self) {
@@ -52,14 +54,14 @@ impl Rpc {
         let (socket, response) =
             tokio::time::timeout(Duration::from_secs(15), connect_async(request))
                 .await
-                .map_err(|_| Error::client("Connection timed out"))?
+                .map_err(|_| Error::transport("Connection timed out"))?
                 .map_err(|error| match error {
                     tokio_tungstenite::tungstenite::Error::Http(response)
                         if matches!(response.status().as_u16(), 401 | 403) =>
                     {
                         Error::client("LOCAL_AUTH_REQUIRED")
                     }
-                    _ => Error::client(
+                    _ => Error::transport(
                         "Cannot connect/authenticate; check serve, URL and saved token",
                     ),
                 })?;
@@ -87,7 +89,7 @@ impl Rpc {
                             if let Some(reply) = reader_pending.lock().unwrap().remove(&id) {
                                 let result = if value.get("error").is_some() {
                                     let code = value["error"]["code"].as_i64().unwrap_or(0);
-                                    Err(Error::client(format!("RPC rejected (code {code}); check permissions, session and configuration")))
+                                    Err(Error { kind: ErrorKind::Rpc(code), ..Error::client(format!("RPC rejected (code {code}); check permissions, session and configuration")) })
                                 } else {
                                     Ok(value["result"].clone())
                                 };
@@ -110,8 +112,10 @@ impl Rpc {
             events,
             reader,
             next_id: 0,
+            log_epoch: String::new(),
         };
-        rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1"],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
+        let initialized = rpc.call("initialize", json!({"client":{"name":"CLI","version":env!("CARGO_PKG_VERSION")},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":["ephemeral_blocks_v1"],"client_instance_id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?})).await?;
+        rpc.log_epoch = super::string(&initialized, "log_epoch");
         Ok(rpc)
     }
     pub async fn call(&mut self, method: &str, params: Value) -> Result<Value> {
@@ -127,28 +131,35 @@ impl Rpc {
                         .into(),
                 ))
                 .await
-                .map_err(|_| Error::client("RPC connection closed"))?;
+                .map_err(|_| Error::transport("RPC connection closed"))?;
             tokio::time::timeout(Duration::from_secs(30), rx)
                 .await
                 .map_err(|_| {
-                    Error::client("RPC timed out; command outcome may be unknown; not retried")
+                    Error::transport("RPC timed out; command outcome may be unknown")
                 })?
-                .map_err(|_| Error::client("RPC connection closed"))?
+                .map_err(|_| Error::transport("RPC connection closed"))?
         }
         .await;
         self.pending.lock().unwrap().remove(&id);
         result
     }
     pub async fn mutate(&mut self, method: &str, mut params: Value) -> Result<Value> {
-        params["command"] = json!({"id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?,"created_at_ms":harness_server::auth::now_ms()});
+        Self::add_command(&mut params)?;
         self.call(method, params).await
     }
-    pub async fn subscribe(&mut self, session: &str) -> Result<()> {
+    pub fn add_command(params: &mut Value) -> Result<()> {
+        params["command"] = json!({"id":harness_server::auth::random_secret().map_err(|_| Error::client("Random generation failed"))?,"created_at_ms":harness_server::auth::now_ms()});
+        Ok(())
+    }
+    pub async fn start_subscription(&mut self, session: &str, cursor: Option<&Cursor>) -> Result<Value> {
         self.call(
             "event.subscribe",
-            json!({"session_ids":[session],"include_global":false,"mode":"baseline"}),
+            json!({"session_ids":[session],"include_global":false,"mode":if cursor.is_some() { "resume" } else { "baseline" },"cursor":cursor}),
         )
-        .await?;
+        .await
+    }
+    pub async fn subscribe(&mut self, session: &str) -> Result<Cursor> {
+        self.start_subscription(session, None).await?;
         // Drain the baseline before submitting input. Historical turns must not end a new run.
         loop {
             let event = tokio::time::timeout(Duration::from_secs(30), self.events.recv())
@@ -156,7 +167,8 @@ impl Rpc {
                 .map_err(|_| Error::client("Subscription timed out"))?
                 .ok_or_else(|| Error::client("Subscription connection closed"))?;
             if event["method"] == "subscription.synced" {
-                return Ok(());
+                return serde_json::from_value(event["params"].clone())
+                    .map_err(|_| Error::client("Invalid subscription cursor"));
             }
         }
     }

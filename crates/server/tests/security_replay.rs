@@ -2849,3 +2849,57 @@ fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {
     f.server.dispatcher.clear_live_message("s-a", "m-a").unwrap();
     assert_eq!(f.server.dispatcher.live_message_ids("s-a"), vec!["m-b".to_owned()]);
 }
+
+#[test]
+fn lagging_subscription_reaches_terminal_after_thousands_of_message_parts() {
+    let f = Fixture::new();
+    f.append("s-a", "run.started", json!({"run_id":"long-run"}));
+    let mut sub = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap().subscription;
+    const PARTS: u64 = 6000;
+    f.server.auth.store.write_with(|tx, _| {
+        let mut q = tx.prepare("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'s-a',?2,'message.part',1,1000,?3)")?;
+        let data = json!({"message_id":"long-message","step_id":"long-step","kind":"text","text":"a small chunk"}).to_string();
+        for i in 0..PARTS {
+            q.execute((format!("part-{i}"), i + 2, &data))?;
+        }
+        tx.execute("UPDATE stream SET last_seq=?1 WHERE id='s-a'", [PARTS + 1])?;
+        Ok(())
+    }).unwrap();
+    let body = f.server.auth.store.put_blob(b"long answer", "text/plain").unwrap();
+    f.append("s-a", "message.finalized", json!({"message_id":"long-message","role":"assistant","content_ref":body}));
+    let terminal = f.append("s-a", "run.finished", json!({"run_id":"long-run","status":"succeeded"}));
+
+    let mut received = 0;
+    let mut saw_finalized = false;
+    let mut saw_terminal = false;
+    while sub.through < terminal {
+        let batch = f.server.dispatcher.poll(&mut sub).unwrap();
+        assert!(!batch.is_empty(), "the tail must keep advancing");
+        bounded_batch(&sub, &batch);
+        for frame in batch {
+            let event = &frame["params"];
+            match event["type"].as_str() {
+                Some("message.part") => {
+                    received += 1;
+                    assert_eq!(event["seq"], (received + 1).to_string());
+                }
+                Some("message.finalized") => {
+                    assert_eq!(received, PARTS);
+                    assert_eq!(event["data"]["order_source"], "durable_parts");
+                    assert_eq!(event["data"]["parts_deferred"], true);
+                    assert!(event["data"].get("parts").is_none());
+                    assert_eq!(event["data"]["text"], "long answer");
+                    saw_finalized = true;
+                }
+                Some("run.finished") => {
+                    assert!(saw_finalized);
+                    assert_eq!(event["data"]["status"], "succeeded");
+                    saw_terminal = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    assert_eq!(received, PARTS);
+    assert!(saw_terminal);
+}

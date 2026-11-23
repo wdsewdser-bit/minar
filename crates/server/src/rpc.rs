@@ -98,7 +98,7 @@ enum CloseReason {
     SendTimeout,
     SendError,
     InitTimeout,
-    SubscriptionPollError,
+    SubscriptionPollError { error: Error, through: u64 },
     Unauthenticated,
     Protocol,
 }
@@ -115,7 +115,7 @@ impl CloseReason {
             Self::SendTimeout => "send timeout",
             Self::SendError => "send error",
             Self::InitTimeout => "init timeout",
-            Self::SubscriptionPollError => "subscription poll error",
+            Self::SubscriptionPollError { .. } => "subscription poll error",
             Self::Unauthenticated => "unauthenticated",
             Self::Protocol => "protocol",
         }
@@ -171,6 +171,12 @@ impl Connection<'_> {
     }
 
     async fn close(&mut self, reason: CloseReason) {
+        if let CloseReason::SubscriptionPollError { error, through } = &reason {
+            eprintln!(
+                "WebSocket subscription poll failed: device_id={:?} through={through} code={} error={}",
+                self.device.id, error.code, error.message,
+            );
+        }
         let reason = if self.is_revoked() {
             CloseReason::Unauthenticated
         } else {
@@ -243,7 +249,7 @@ async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Resul
                     return Err(CloseReason::Unauthenticated);
                 }
                 if let Some(sub) = subscription.as_mut() {
-                    let messages = server.dispatcher.poll(sub).map_err(|_| CloseReason::SubscriptionPollError)?;
+                    let messages = server.dispatcher.poll(sub).map_err(|error| CloseReason::SubscriptionPollError { error, through: sub.through })?;
                     for message in messages {
                         conn.send(message).await?;
                     }
@@ -299,7 +305,7 @@ async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Resul
                             let mut sub = replay.subscription;
                             while sub.replay_pending() {
                                 // Fetch the next page only after sending this bounded batch.
-                                let messages = server.dispatcher.poll(&mut sub).map_err(|_| CloseReason::SubscriptionPollError)?;
+                                let messages = server.dispatcher.poll(&mut sub).map_err(|error| CloseReason::SubscriptionPollError { error, through: sub.through })?;
                                 for message in messages {
                                     conn.send(message).await?;
                                 }

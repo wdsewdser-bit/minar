@@ -142,6 +142,7 @@ pub struct RequestMeter {
     store: Option<std::sync::Arc<Store>>,
     request: PreparedRequest,
     pub usage: Option<TokenUsage>,
+    pub usage_is_partial: bool,
     pub actual_model: Option<String>,
 }
 impl RequestMeter {
@@ -154,6 +155,7 @@ impl RequestMeter {
             store,
             request: request.clone(),
             usage: None,
+            usage_is_partial: false,
             actual_model: None,
         };
         if let Some(store) = &meter.store {
@@ -173,6 +175,7 @@ impl Drop for RequestMeter {
         if let Some(store) = &self.store {
             let req = self.request.clone();
             let usage = self.usage.clone();
+            let partial = self.usage_is_partial;
             let model = self
                 .actual_model
                 .clone()
@@ -188,7 +191,12 @@ impl Drop for RequestMeter {
                     req.quota_bucket_id.as_str(),
                     usage.as_ref(),
                     now_ms(),
-                )
+                )?;
+                if partial {
+                    tx.execute("UPDATE usage SET native_json=json_set(native_json,'$.partial',json('true')) WHERE run_id=?1 AND request_key=?2",
+                        params![req.run_id.as_str(), req.step_id.as_str()])?;
+                }
+                Ok(())
             }) {
                 eprintln!(
                     "metering request finalize failed for {}: {e}",

@@ -801,7 +801,10 @@ impl ClaudeStreamParser {
                     if !self.emitted_usage_any {
                         if let Some(u) = data
                             .get("usage")
-                            .and_then(|u| u.get("lastRequest").or_else(|| u.get("resultUsage")))
+                            .and_then(|u| {
+                                u.get("lastRequest").filter(|v| v.is_object())
+                                    .or_else(|| u.get("resultUsage").filter(|v| v.is_object()))
+                            })
                         {
                             self.emitted_usage_any = true;
                             out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
@@ -1028,11 +1031,15 @@ impl ClaudeStreamParser {
                 }
 
                 if let (Some(mid), Some(usage)) = (
-                    message.get("id").and_then(Value::as_str),
-                    message.get("usage"),
+                    message["id"].as_str(),
+                    message.get("usage").filter(|u| {
+                        u["input_tokens"].is_u64() && u["output_tokens"].is_u64()
+                    }),
                 ) {
-                    self.usage_by_message_id
-                        .insert(mid.to_owned(), parse_claude_usage(usage, &self.quota_bucket_id));
+                    if !mid.is_empty() && v["parent_tool_use_id"].is_null() && message["model"] != "<synthetic>" {
+                        self.usage_by_message_id
+                            .insert(mid.to_owned(), parse_claude_usage(usage, &self.quota_bucket_id));
+                    }
                 }
 
                 if let Some(uuid) = v.get("uuid").and_then(Value::as_str) {
@@ -1071,7 +1078,7 @@ impl ClaudeStreamParser {
             }
             "result" => {
                 let is_error = v.get("is_error").and_then(Value::as_bool).unwrap_or(false);
-                if let Some(u) = v.get("usage") {
+                if let Some(u) = v.get("usage").filter(|v| v.is_object()) {
                     self.emitted_usage_any = true;
                     out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
                         usage: parse_claude_usage(u, &self.quota_bucket_id),
@@ -1134,6 +1141,30 @@ impl ClaudeStreamParser {
         }
     }
 
+    // Anthropic assistant snapshots report individual requests, sometimes with
+    // several snapshots of the same message. Use the latest snapshot per ID;
+    // never add this lower bound to an authoritative result or use it as context.
+    fn take_partial_usage(&mut self) -> Option<BackendEvent> {
+        if self.emitted_usage_any || self.usage_by_message_id.is_empty() {
+            return None;
+        }
+        self.emitted_usage_any = true;
+        let mut samples = self.usage_by_message_id.drain().map(|(_, usage)| usage);
+        let mut total = samples.next().expect("nonempty usage cache");
+        let sum_known = |a: Option<u64>, b: Option<u64>| Some(a?.saturating_add(b?));
+        for sample in samples {
+            total.input_tokens = total.input_tokens.saturating_add(sample.input_tokens);
+            total.output_tokens = total.output_tokens.saturating_add(sample.output_tokens);
+            total.cache_read_tokens = total.cache_read_tokens.saturating_add(sample.cache_read_tokens);
+            total.cache_write_tokens = total.cache_write_tokens.saturating_add(sample.cache_write_tokens);
+            total.cache_write_known &= sample.cache_write_known;
+            total.reasoning_tokens = sum_known(total.reasoning_tokens, sample.reasoning_tokens);
+            total.cache_write_5m_tokens = sum_known(total.cache_write_5m_tokens, sample.cache_write_5m_tokens);
+            total.cache_write_1h_tokens = sum_known(total.cache_write_1h_tokens, sample.cache_write_1h_tokens);
+        }
+        Some(BackendEvent::Model(ModelEvent::PartialUsage { usage: total }))
+    }
+
     /// 当桥接状态机回到 `Idle` 时刷新缓冲的 `Finished`。
     pub fn flush_on_idle(&mut self) -> Option<Result<BackendEvent, ProviderError>> {
         if self.emitted_finished {
@@ -1168,6 +1199,7 @@ impl ClaudeStreamParser {
             .filter(|s| !s.trim().is_empty())
             .map(str::to_owned)
             .unwrap_or_else(|| "claude-bridge stream ended unexpectedly before Idle/result".to_owned());
+        out.extend(self.take_partial_usage().map(Ok));
         out.push(Err(ProviderError::Transport {
             message: msg,
             retryable: true,
@@ -2752,6 +2784,9 @@ impl ClaudeBridge {
                                     retryable: true,
                                 }
                             };
+                            if let Some(usage) = parser.take_partial_usage() {
+                                let _ = ev_tx.send(Ok(usage));
+                            }
                             let _ = ev_tx.send(Err(error));
                             break;
                         }
@@ -2796,6 +2831,9 @@ impl ClaudeBridge {
                             for item in parsed {
                                 if item.is_err() {
                                     saw_fatal_err = true;
+                                    if let Some(usage) = parser.take_partial_usage() {
+                                        let _ = ev_tx.send(Ok(usage));
+                                    }
                                 }
                                 let _ = ev_tx.send(item);
                             }
@@ -2876,6 +2914,9 @@ impl ClaudeBridge {
                                 } else if !parser.has_finished() {
                                     reached_idle = false;
                                     // Idle without result/turn_completed must fail explicitly, never end as a silent empty turn.
+                                    if let Some(usage) = parser.take_partial_usage() {
+                                        let _ = ev_tx.send(Ok(usage));
+                                    }
                                     let _ = ev_tx.send(Err(ProviderError::Transport {
                                         message: "claude-bridge reached Idle without a result/turn_completed (refusing silent truncation)".to_owned(),
                                         retryable: true,

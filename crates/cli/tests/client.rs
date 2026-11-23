@@ -28,6 +28,7 @@ struct Provider {
     port: u16,
     stop: Arc<AtomicBool>,
     worker: Option<thread::JoinHandle<()>>,
+    disconnect_continue: std::sync::mpsc::Sender<()>,
 }
 impl Provider {
     fn start() -> Self {
@@ -36,10 +37,11 @@ impl Provider {
         listener.set_nonblocking(true).unwrap();
         let stop = Arc::new(AtomicBool::new(false));
         let flag = stop.clone();
+        let (disconnect_continue, disconnect_gate) = std::sync::mpsc::channel();
         let worker = thread::spawn(move || {
             while !flag.load(Ordering::Relaxed) {
                 match listener.accept() {
-                    Ok((stream, _)) => serve_provider(stream),
+                    Ok((stream, _)) => serve_provider(stream, &disconnect_gate),
                     Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
                         thread::sleep(Duration::from_millis(5))
                     }
@@ -51,6 +53,7 @@ impl Provider {
             port,
             stop,
             worker: Some(worker),
+            disconnect_continue,
         }
     }
 }
@@ -60,7 +63,7 @@ impl Drop for Provider {
         let _ = self.worker.take().unwrap().join();
     }
 }
-fn serve_provider(mut stream: TcpStream) {
+fn serve_provider(mut stream: TcpStream, disconnect_gate: &std::sync::mpsc::Receiver<()>) {
     stream
         .set_read_timeout(Some(Duration::from_secs(10)))
         .unwrap();
@@ -149,19 +152,28 @@ fn serve_provider(mut stream: TcpStream) {
         stream,
         "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nConnection: close\r\n\r\n"
     );
-    for delta in deltas {
+    for (i, delta) in deltas.into_iter().enumerate() {
         let _ = write!(
             stream,
             "data: {}\n\n",
             json!({"id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[{"index":0,"delta":delta,"finish_reason":null}]})
         );
         let _ = stream.flush();
+        if i == 0 && prompt.contains("DISCONNECT_TEST") {
+            disconnect_gate.recv_timeout(Duration::from_secs(10)).unwrap();
+        }
         thread::sleep(Duration::from_millis(if prompt.contains("CTRL_C") {
             6000
         } else if prompt.contains("SLOW_TEST") {
             1500
         } else {
             100
+        }));
+    }
+    if prompt.contains("DISCONNECT_TEST") {
+        let _ = write!(stream, "data: {}\n\n", json!({
+            "id":"cli","object":"chat.completion.chunk","model":"cli-mock","choices":[],
+            "usage":{"prompt_tokens":37,"completion_tokens":11,"total_tokens":48}
         }));
     }
     let _ = write!(
@@ -407,6 +419,131 @@ impl TestRpc {
 include!("support/client_sync.rs");
 include!("support/local_cli.rs");
 include!("support/tui_sync.rs");
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_resumes_after_disconnect_and_persists_reported_usage() {
+    run_through_disconnect(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_recovers_through_baseline_when_resume_cursor_expires() {
+    run_through_disconnect(true).await;
+}
+
+async fn run_through_disconnect(expire_cursor: bool) {
+    use tokio_tungstenite::{
+        accept_hdr_async,
+        tungstenite::{client::IntoClientRequest, handshake::server::{Request, Response}, Message},
+    };
+
+    let mut f = Fixture::start();
+    f.setup().await;
+    assert_eq!(f.cli(&["sessions"], "").0, 0);
+    let sid = f.session(f.dir.path()).await;
+    let mut credential: Value = serde_json::from_slice(&std::fs::read(&f.token).unwrap()).unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream = format!("{}/rpc", f.url.replacen("http", "ws", 1));
+    f.url = format!("http://{}", listener.local_addr().unwrap());
+    credential["url"] = json!(f.url);
+    f.token = f.dir.path().join("proxy-token");
+    std::fs::write(&f.token, credential.to_string()).unwrap();
+    let store = f.store.clone();
+    let stream = sid.clone();
+    let continue_run = f._provider.disconnect_continue.clone();
+    let proxy = tokio::spawn(async move {
+        let mut last_delivered = Value::Null;
+        for reconnecting in [false, true] {
+            let (tcp, _) = listener.accept().await.unwrap();
+            let mut request = upstream.as_str().into_client_request().unwrap();
+            let mut client = accept_hdr_async(tcp, |incoming: &Request, mut result: Response| {
+                request.headers_mut().insert("Authorization", incoming.headers()["Authorization"].clone());
+                result.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+                Ok(result)
+            }).await.unwrap();
+            request.headers_mut().insert("Sec-WebSocket-Protocol", "harness.rpc.v1".parse().unwrap());
+            let (mut server, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+            let mut saw_resume = false;
+            let mut saw_fallback = false;
+            loop {
+                tokio::select! {
+                    frame = client.next() => {
+                        let frame = frame.unwrap().unwrap();
+                        if let Message::Text(text) = &frame {
+                            let rpc: Value = serde_json::from_str(text).unwrap();
+                            if reconnecting && rpc["method"] == "event.subscribe" {
+                                match rpc["params"]["mode"].as_str() {
+                                    Some("resume") => {
+                                        assert_eq!(rpc["params"]["cursor"]["gseq"], last_delivered);
+                                        saw_resume = true;
+                                        if expire_cursor {
+                                            client.send(Message::Text(json!({"jsonrpc":"2.0","id":rpc["id"],"error":{"code":-32012,"message":"CURSOR_EXPIRED"}}).to_string().into())).await.unwrap();
+                                            continue;
+                                        }
+                                    }
+                                    Some("baseline") => { assert!(saw_resume && expire_cursor); saw_fallback = true; }
+                                    _ => panic!("invalid subscription mode"),
+                                }
+                            }
+                        }
+                        server.send(frame).await.unwrap();
+                    }
+                    frame = server.next() => {
+                        let frame = frame.unwrap().unwrap();
+                        let payload = match &frame {
+                            Message::Text(text) => serde_json::from_str::<Value>(text).unwrap(),
+                            _ => Value::Null,
+                        };
+                        client.send(frame).await.unwrap();
+                        let params = &payload["params"];
+                        if !reconnecting && params["type"] == "message.part" {
+                            last_delivered = params["gseq"].clone();
+                            break;
+                        }
+                        let terminal = params["type"] == "run.finished"
+                            || params["timeline"].as_array().is_some_and(|events| events.iter().any(|e| e["type"] == "run.finished"));
+                        if reconnecting && terminal {
+                            assert!(saw_resume);
+                            assert_eq!(saw_fallback, expire_cursor);
+                            return;
+                        }
+                    }
+                }
+            }
+            drop(client);
+            drop(server);
+            let finished = || store.read_with(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND type='run.finished')", [&stream], |r| r.get::<_, bool>(0),
+            )?)).unwrap();
+            assert!(!finished(), "the original client must disconnect before the provider completes");
+            continue_run.send(()).unwrap();
+            // Do not reconnect upstream until the run has finished without any subscriber.
+            tokio::time::timeout(Duration::from_secs(10), async {
+                while !finished() { tokio::time::sleep(Duration::from_millis(20)).await; }
+            }).await.unwrap();
+        }
+        panic!("did not deliver replayed run.finished");
+    });
+
+    let result = f.cli(&["run", "DISCONNECT_TEST", "--session", &sid, "--json", "--no-autostart"], "");
+    assert_eq!(result.0, 0, "{}", result.2);
+    assert!(result.2.contains("subscription disconnected"), "{}", result.2);
+    proxy.await.unwrap();
+    let events: Vec<Value> = result.1.lines().map(|l| serde_json::from_str(l).unwrap()).collect();
+    assert_eq!(events.iter().filter(|v| v["params"]["type"] == "run.started").count(), 1);
+    assert_eq!(events.iter().filter(|v| v["params"]["type"] == "run.finished").count(), 1);
+    assert!(events.iter().any(|v| v["params"]["type"] == "run.finished" && v["params"]["data"]["status"] == "succeeded"));
+    let mut ids = std::collections::HashSet::new();
+    assert!(events.iter().filter_map(|v| v["params"]["event_id"].as_str()).all(|id| ids.insert(id)));
+    let (inputs, usage) = f.store.read_with(|c| {
+        let inputs: u64 = c.query_row("SELECT count(*) FROM event WHERE stream_id=?1 AND type='input.enqueued'", [&sid], |r| r.get(0))?;
+        let usage = c.query_row("SELECT u.source,u.input_uncached,u.output_total FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1", [&sid], |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, u64>(1)?, r.get::<_, u64>(2)?))
+        })?;
+        Ok((inputs, usage))
+    }).unwrap();
+    assert_eq!(inputs, 1);
+    assert_eq!(usage, ("reported".to_owned(), 37, 11));
+}
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn real_serve_cli_roundtrip_and_demo() {

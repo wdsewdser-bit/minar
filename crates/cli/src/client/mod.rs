@@ -5,6 +5,7 @@ mod chat;
 mod rpc;
 pub mod tui;
 use chat::chat;
+use harness_server::replay::Cursor;
 use rpc::Rpc;
 use serde_json::{json, Value};
 use std::{
@@ -12,6 +13,7 @@ use std::{
     fmt,
     io::{BufRead, Write},
     path::PathBuf,
+    time::Duration,
 };
 use tokio::sync::mpsc;
 type Result<T> = std::result::Result<T, Error>;
@@ -19,24 +21,40 @@ type Result<T> = std::result::Result<T, Error>;
 pub struct Error {
     code: i32,
     message: String,
+    kind: ErrorKind,
+}
+#[derive(Debug, PartialEq, Eq)]
+enum ErrorKind {
+    Other,
+    Transport,
+    Rpc(i64),
 }
 impl Error {
+    fn transport(message: &str) -> Self {
+        Self {
+            kind: ErrorKind::Transport,
+            ..Self::client(message)
+        }
+    }
     fn client(message: impl Into<String>) -> Self {
         Self {
             code: 1,
             message: message.into(),
+            kind: ErrorKind::Other,
         }
     }
     fn usage(message: impl Into<String>) -> Self {
         Self {
             code: 2,
             message: message.into(),
+            kind: ErrorKind::Other,
         }
     }
     fn interrupted() -> Self {
         Self {
             code: 130,
             message: "Interrupted".into(),
+            kind: ErrorKind::Other,
         }
     }
 }
@@ -276,14 +294,14 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
             Input::start()
         };
         bootstrap::ensure_server(&options.url, options.no_autostart).await?;
-        let token = auth::credential(&options.url, &mut input, false).await?;
+        let mut token = auth::credential(&options.url, &mut input, false).await?;
         let mut rpc = match Rpc::connect(&options.url, &token).await {
             Ok(rpc) => rpc,
             Err(error)
                 if auth::is_loopback(&options.url) && error.message == "LOCAL_AUTH_REQUIRED" =>
             {
-                let renewed = auth::credential(&options.url, &mut input, true).await?;
-                Rpc::connect(&options.url, &renewed).await?
+                token = auth::credential(&options.url, &mut input, true).await?;
+                Rpc::connect(&options.url, &token).await?
             }
             Err(error) if error.message == "LOCAL_AUTH_REQUIRED" => {
                 return Err(Error::client(
@@ -295,7 +313,7 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
         if options.command == "tui" {
             return tui::terminal(rpc, options.session, options.new, options.cwd).await;
         }
-        execute(options, &mut rpc, &mut input).await
+        execute(options, &token, &mut rpc, &mut input).await
     }
     .await;
     match result {
@@ -317,7 +335,7 @@ fn one_line(text: &str) -> String {
 fn string(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or("").to_owned()
 }
-async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
+async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input) -> Result<i32> {
     if options.command=="cache-keepalive" {
         let value=if let Some(raw)=options.prompt {
             let config:Value=serde_json::from_str(&raw).map_err(|_|Error::usage("cache-keepalive expects a JSON settings patch"))?;
@@ -402,8 +420,8 @@ async fn execute(options: Options, rpc: &mut Rpc, input: &mut Input) -> Result<i
     };
     eprintln!("Session: {}", one_line(&session));
     if options.command == "run" {
-        rpc.subscribe(&session).await?;
-        return turn(rpc, input, &session, options.prompt.unwrap(), options.json).await;
+        let endpoint = RunEndpoint { url: &options.url, token };
+        return turn(rpc, input, &session, options.prompt.unwrap(), options.json, endpoint).await;
     }
     chat(rpc, input, &session).await
 }
@@ -432,13 +450,26 @@ impl Output {
     }
 }
 async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> {
+    read_full_message(rpc, sid, data, None).await
+}
+
+async fn read_full_message(
+    rpc: &mut Rpc,
+    sid: &str,
+    data: &Value,
+    endpoint: Option<&RunEndpoint<'_>>,
+) -> Result<String> {
     if data["content_deferred"] != true {
         return Ok(string(data, "text"));
     }
     let mut text = String::new();
     let mut offset = 0;
     loop {
-        let page = rpc.call("message.content", json!({"session_id":sid,"message_id":data["message_id"],"offset":offset,"limit":32768})).await?;
+        let params = json!({"session_id":sid,"message_id":data["message_id"],"offset":offset,"limit":32768});
+        let page = match endpoint {
+            Some(endpoint) => endpoint.call(rpc, "message.content", params).await?,
+            None => rpc.call("message.content", params).await?,
+        };
         text.push_str(&string(&page, "text"));
         match page["next_offset"].as_u64() {
             Some(next) if next > offset => offset = next,
@@ -447,15 +478,111 @@ async fn full_message(rpc: &mut Rpc, sid: &str, data: &Value) -> Result<String> 
         }
     }
 }
+struct RunEndpoint<'a> {
+    url: &'a str,
+    token: &'a str,
+}
+
+async fn retry_transport<T>(mut attempt: impl AsyncFnMut() -> Result<T>) -> Result<T> {
+    let mut delay = Duration::from_millis(250);
+    loop {
+        let result = tokio::select! {
+            _ = tokio::signal::ctrl_c() => return Err(Error::interrupted()),
+            result = async {
+                tokio::time::sleep(delay).await;
+                attempt().await
+            } => result,
+        };
+        match result {
+            Err(e) if e.kind == ErrorKind::Transport => {
+                delay = (delay * 2).min(Duration::from_secs(5));
+            }
+            result => return result,
+        }
+    }
+}
+
+impl RunEndpoint<'_> {
+    async fn call(&self, rpc: &mut Rpc, method: &str, params: Value) -> Result<Value> {
+        match rpc.call(method, params.clone()).await {
+            Err(e) if e.kind == ErrorKind::Transport => {}
+            result => return result,
+        }
+        // Use an unsubscribed socket for the reply, so replay traffic cannot
+        // fill the notification queue while we are waiting on this command.
+        retry_transport(async || {
+            let mut replacement = Rpc::connect(self.url, self.token).await?;
+            replacement.call(method, params.clone()).await
+        }).await
+    }
+
+    async fn mutate(&self, rpc: &mut Rpc, method: &str, mut params: Value) -> Result<Value> {
+        // Retries carry the same envelope; in particular turn.send must not enqueue twice.
+        Rpc::add_command(&mut params)?;
+        self.call(rpc, method, params).await
+    }
+
+    async fn reply(&self, rpc: &mut Rpc, data: &Value, decision: &str) -> Result<bool> {
+        match self.mutate(rpc, "permission.reply", json!({"permission_id":data["permission_id"],"decision":decision})).await {
+            Ok(result) => Ok(result["decision"] == "reject"),
+            // A replayed permission may no longer exist after a daemon restart.
+            Err(e) if e.kind == ErrorKind::Rpc(-32004) => Ok(false),
+            Err(e) => Err(e),
+        }
+    }
+
+    async fn resubscribe(&self, rpc: &mut Rpc, sid: &str, cursor: &mut Cursor) -> Result<()> {
+        eprintln!("Run subscription disconnected; reconnecting (Ctrl+C exits while waiting).");
+        *rpc = retry_transport(async || {
+            let mut replacement = Rpc::connect(self.url, self.token).await?;
+            match replacement.start_subscription(sid, Some(cursor)).await {
+                Ok(_) => {}
+                Err(e) if matches!(e.kind, ErrorKind::Rpc(-32011 | -32012 | -32013)) => {
+                    let accepted = replacement.start_subscription(sid, None).await?;
+                    cursor.subscription_key = string(&accepted, "subscription_key");
+                    // Keep de-duplication for expired cursors in the same log,
+                    // not when this log has been rolled back or replaced.
+                    if e.kind == ErrorKind::Rpc(-32013) || cursor.log_epoch != replacement.log_epoch {
+                        cursor.log_epoch = replacement.log_epoch.clone();
+                        cursor.gseq = "0".to_owned();
+                    }
+                }
+                Err(e) => return Err(e),
+            }
+            Ok(replacement)
+        }).await?;
+        Ok(())
+    }
+}
+
+async fn next_run_event(rpc: &mut Rpc, timeline: &mut VecDeque<Value>) -> Option<Value> {
+    loop {
+        if let Some(event) = timeline.pop_front() {
+            return Some(json!({"jsonrpc":"2.0","method":"event","params":event}));
+        }
+        let mut event = rpc.events.recv().await?;
+        if event["method"] == "subscription.snapshot" {
+            if let Value::Array(events) = event["params"]["timeline"].take() {
+                timeline.extend(events);
+            }
+        } else {
+            return Some(event);
+        }
+    }
+}
+
 async fn turn(
     rpc: &mut Rpc,
     input: &mut Input,
     sid: &str,
     prompt: String,
     json_output: bool,
+    endpoint: RunEndpoint<'_>,
 ) -> Result<i32> {
-    let summary = rpc.call("session.get", json!({"session_id":sid})).await?;
-    let accepted = rpc.mutate("turn.send", json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":prompt}],"delivery":"queue"})).await?;
+    let mut cursor = rpc.subscribe(sid).await?;
+    let mut timeline = VecDeque::new();
+    let summary = endpoint.call(rpc, "session.get", json!({"session_id":sid})).await?;
+    let accepted = endpoint.mutate(rpc, "turn.send", json!({"session_id":sid,"expected_seq":summary["view_revision"],"content":[{"type":"text","text":prompt}],"delivery":"queue"})).await?;
     let input_id = accepted["input_id"]
         .as_str()
         .ok_or_else(|| Error::client("No input_id in acceptance"))?
@@ -470,7 +597,7 @@ async fn turn(
                 output.stopped = true;
                 approvals.clear();
                 if let Some(run) = &output.run {
-                    rpc.mutate("turn.interrupt", json!({"session_id":sid,"run_id":run})).await?;
+                    endpoint.mutate(rpc, "turn.interrupt", json!({"session_id":sid,"run_id":run})).await?;
                     eprintln!("Stopping turn; Ctrl+C again exits.");
                 } else { eprintln!("Stopping as soon as the queued turn starts; Ctrl+C again exits."); }
             }
@@ -478,26 +605,37 @@ async fn turn(
                 let Some(line) = line else {
                     input.eof = true;
                     // EOF cannot leave a script hanging on an approval.
-                    while let Some(approval) = approvals.pop_front() { output.denied |= reply(rpc, &approval, "reject").await?; }
+                    while let Some(approval) = approvals.pop_front() { output.denied |= endpoint.reply(rpc, &approval, "reject").await?; }
                     continue;
                 };
                 if let Some(approval) = approvals.front() {
                     if let Some(decision) = decision(&line) {
-                        output.denied |= reply(rpc, approval, decision).await?;
+                        output.denied |= endpoint.reply(rpc, approval, decision).await?;
                         approvals.pop_front();
                         if let Some(next) = approvals.front() { approval_prompt(next); }
                     } else { eprintln!("Choose once / always / reject (1 / 2 / 3)."); }
                 }
             }
-            event = rpc.events.recv() => {
-                let event = event.ok_or_else(|| Error::client("Connection lost before run.finished; outcome unknown"))?;
+            event = next_run_event(rpc, &mut timeline) => {
+                let Some(event) = event else {
+                    endpoint.resubscribe(rpc, sid, &mut cursor).await?;
+                    continue;
+                };
                 let method = string(&event,"method");
                 let params = &event["params"];
+                if matches!(method.as_str(), "event" | "subscription.synced" | "subscription.watermark") {
+                    if let Some(gseq) = params["gseq"].as_str() {
+                        let seq = gseq.parse::<u64>().map_err(|_| Error::client("Invalid event sequence"))?;
+                        let seen = cursor.gseq.parse::<u64>().map_err(|_| Error::client("Invalid subscription cursor"))?;
+                        if method == "event" && seq <= seen { continue; }
+                        if seq > seen { cursor.gseq = gseq.to_owned(); }
+                    }
+                }
                 if method == "event" && params["stream_id"] == sid {
                     let kind = string(params,"type"); let data = &params["data"];
                     if kind == "run.started" && data["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id == &input_id)) {
                         output.run = Some(string(data,"run_id"));
-                        if output.stopped { rpc.mutate("turn.interrupt", json!({"session_id":sid,"run_id":output.run})).await?; }
+                        if output.stopped { endpoint.mutate(rpc, "turn.interrupt", json!({"session_id":sid,"run_id":output.run})).await?; }
                     }
                     if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
                     if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
@@ -507,7 +645,7 @@ async fn turn(
                     if json_output { println!("{event}"); std::io::stdout().flush()?; }
                     match kind.as_str() {
                         "permission.requested" => {
-                            if input.eof || output.stopped { output.denied |= reply(rpc, data, "reject").await?; }
+                            if input.eof || output.stopped { output.denied |= endpoint.reply(rpc, data, "reject").await?; }
                             else { if approvals.is_empty() { approval_prompt(data); } approvals.push_back(data.clone()); }
                         }
                         "permission.resolved" => {
@@ -519,8 +657,8 @@ async fn turn(
                                 if let Some(next) = approvals.front() { approval_prompt(next); }
                             }
                         }
-                        "message.finalized" if data["role"] == "assistant" => {
-                            output.last_reply = full_message(rpc, sid, data).await?;
+                        "message.finalized" if !json_output && data["role"] == "assistant" => {
+                            output.last_reply = read_full_message(rpc, sid, data, Some(&endpoint)).await?;
                         }
                         "run.finished" => {
                             output.terminal = Some(if output.stopped || data["status"] == "cancelled" {130} else if output.denied {3} else if data["status"] == "succeeded" {0} else {1});

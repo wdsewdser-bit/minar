@@ -181,6 +181,7 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
             ModelEvent::NativeItemCaptured { item } => native_items.push(item),
             ModelEvent::ReasoningDelta { .. }
             | ModelEvent::ToolCall { .. }
+            | ModelEvent::PartialUsage { .. }
             | ModelEvent::Finished { .. } => {}
         }
     }

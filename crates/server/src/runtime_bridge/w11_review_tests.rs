@@ -12,6 +12,7 @@ pub(super) struct Model {
     pub(super) requests: Mutex<Vec<PreparedRequest>>,
     pub(super) scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
     failure: Mutex<Option<ProviderError>>,
+    pub(super) failure_after_script: Mutex<Option<ProviderError>>,
     pub(super) pause_after_first: Mutex<Option<Arc<tokio::sync::Notify>>>,
     pub(super) caps: Mutex<Option<RequestCapabilities>>,
 }
@@ -37,16 +38,17 @@ impl RequestProvider for Model {
         if let Some(error) = self.failure.lock().unwrap().take() {
             return Box::pin(async move { Err(error) });
         }
-        let mut events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
-        events.push(ModelEvent::Finished {
-            finish_reason: "stop".into(),
-            native_finish_reason: None,
-        });
+        let events = self.scripts.lock().unwrap().pop_front().unwrap_or_default();
+        let terminal = match self.failure_after_script.lock().unwrap().take() {
+            Some(error) => Err(error),
+            None => Ok(ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None }),
+        };
+        let events = events.into_iter().map(Ok).chain(std::iter::once(terminal));
         let gate = self.pause_after_first.lock().unwrap().take();
         Box::pin(async move {
-            let stream = futures_util::stream::unfold((events.into_iter(), gate, false), |(mut events, gate, yielded)| async move {
+            let stream = futures_util::stream::unfold((events, gate, false), |(mut events, gate, yielded)| async move {
                 if yielded { if let Some(gate) = &gate { gate.notified().await; } }
-                events.next().map(|event| (Ok(event), (events, gate, true)))
+                events.next().map(|event| (event, (events, gate, true)))
             });
             Ok(Box::pin(stream) as ProviderStream)
         })

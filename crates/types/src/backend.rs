@@ -296,6 +296,10 @@ pub enum ModelEvent {
     Usage {
         usage: TokenUsage,
     },
+    /// Reported lower bound for an aborted backend turn; not a context-window sample.
+    PartialUsage {
+        usage: TokenUsage,
+    },
     Finished {
         finish_reason: String,
         #[serde(default, skip_serializing_if = "Option::is_none")]

@@ -55,6 +55,30 @@ async fn metering_every_round_has_usage_and_terminal_run() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn failed_run_persists_partial_usage_without_a_context_sample() {
+    let f = Fixture::new();
+    let sid = f.create();
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::PartialUsage {
+        usage: TokenUsage { input_tokens: 30, output_tokens: 12, ..Default::default() },
+    }]);
+    *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport {
+        message: "mock bridge timeout".into(), retryable: false,
+    });
+    f.service.turn_send(&f.admin, command("partial-meter", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").is_empty() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let (state, source, input, output, partial) = f.service.store.read_with(|c| Ok(c.query_row(
+        "SELECT r.state,u.source,u.input_uncached,u.output_total,json_extract(u.native_json,'$.partial') FROM usage u JOIN run r ON r.id=u.run_id WHERE r.session_id=?1", [&sid],
+        |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, i64>(2)?, r.get::<_, i64>(3)?, r.get::<_, bool>(4)?)),
+    )?)).unwrap();
+    assert_eq!((state.as_str(), source.as_str(), input, output, partial), ("failed", "reported", 30, 12, true));
+    assert!(!f.events(&sid, "context.usage").iter().any(|e| e["source"] == "reported_canonical"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     let f = Fixture::new();
     let sid = f.create();

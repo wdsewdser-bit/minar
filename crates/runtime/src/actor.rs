@@ -4161,6 +4161,13 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     },
                 });
                 meter.usage = last_usage.clone();
+                meter.usage_is_partial = false;
+            }
+            Some(Ok(ModelEvent::PartialUsage { usage })) => {
+                if last_usage.is_none() {
+                    meter.usage = Some(usage);
+                    meter.usage_is_partial = true;
+                }
             }
             Some(Ok(ModelEvent::ToolCall {
                 call_id,

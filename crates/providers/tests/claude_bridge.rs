@@ -1056,6 +1056,41 @@ async fn regression_drain(
 }
 
 #[tokio::test]
+async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_result() {
+    for has_result in [false, true] {
+        let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(move |req, emit| {
+            if req["op"] == "initialize" {
+                regression_init(req, emit);
+            } else if req["op"] == "send_turn" {
+                regression_ack(req, emit);
+                for (id, input, output, parent) in [("m1", 10, 1, None), ("m1", 10, 5, None), ("m2", 20, 7, None), ("child", 99, 99, Some("tool"))] {
+                    emit(json!({"type":"event","event":"stream_message","data":{"type":"assistant","parent_tool_use_id":parent,"message":{"id":id,"usage":{"input_tokens":input,"output_tokens":output}}}}));
+                }
+                if has_result {
+                    emit(json!({"type":"event","event":"stream_message","data":{"type":"result","usage":{"input_tokens":40,"output_tokens":15}}}));
+                }
+                // No Idle: the assembled turn fails rather than silently succeeding.
+            }
+        })));
+        let mut config = regression_config();
+        config.turn_timeout = std::time::Duration::from_millis(250);
+        let bridge = ClaudeBridge::with_runner(config, runner);
+        let stream = bridge.run_turn_with_options(
+            "timeout-meter", "run", "haiku", ".", vec![], "go",
+            ClaudeTurnOptions::default(), CancellationToken::new(),
+        ).await.unwrap();
+        let items = regression_drain(stream).await;
+        let usage = items.iter().filter_map(|item| match item {
+            Ok(BackendEvent::Model(ModelEvent::Usage { usage })) => Some((false, usage.input_tokens, usage.output_tokens)),
+            Ok(BackendEvent::Model(ModelEvent::PartialUsage { usage })) => Some((true, usage.input_tokens, usage.output_tokens)),
+            _ => None,
+        }).collect::<Vec<_>>();
+        assert_eq!(usage, if has_result { vec![(false, 40, 15)] } else { vec![(true, 30, 12)] });
+        assert!(matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out")));
+    }
+}
+
+#[tokio::test]
 async fn old_turn_timeout_kills_and_reaps_before_channel_handoff() {
     let killed = Arc::new(AtomicBool::new(false));
     let check_killed = killed.clone();
