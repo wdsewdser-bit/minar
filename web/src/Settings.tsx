@@ -13,7 +13,7 @@ import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisi
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import { describeScopes } from "./pairingCore.ts";
-import { langPref, setLangPref, setThemePref, themePref, type ThemePref } from "./prefs.ts";
+import { langPref, notifyPref, setLangPref, setNotifyPref, setThemePref, themePref, type ThemePref } from "./prefs.ts";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -203,6 +203,28 @@ export function Settings(props: SettingsProps) {
     if (s) setDecisionDraft({ ...s });
     setDecisionKey("");
     setResults([]);
+  };
+
+  const readNotifyPermission = (): NotificationPermission | "unsupported" =>
+    typeof Notification === "undefined" ? "unsupported" : Notification.permission;
+  const [notifyPerm, setNotifyPerm] = createSignal<NotificationPermission | "unsupported">(readNotifyPermission());
+  const onToggleNotify = async (enabled: boolean) => {
+    setNotifyPref(enabled);
+    if (!enabled) return;
+    if (typeof Notification === "undefined") {
+      setNotifyPerm("unsupported");
+      return;
+    }
+    const current = Notification.permission;
+    setNotifyPerm(current);
+    if (current === "default" && typeof Notification.requestPermission === "function") {
+      try {
+        const next = await Notification.requestPermission();
+        setNotifyPerm(next);
+      } catch {
+        setNotifyPerm(readNotifyPermission());
+      }
+    }
   };
 
   const save = async () => {
@@ -506,6 +528,19 @@ export function Settings(props: SettingsProps) {
                   <div class="row-l"><div>语言</div><div class="row-d">界面只用中文；英文界面将在这里切换，目前尚未提供</div></div>
                   <Select ariaLabel="界面语言" placement="bottom-end" value={langPref()} onChange={(v) => setLangPref(v as "zh" | "en")}
                     options={[{ value: "zh", label: "中文" }, { value: "en", label: "English", hint: "暂未提供", disabled: true }]} />
+                </div>
+                <div class="row">
+                  <div class="row-l">
+                    <div>完成通知</div>
+                    <div class="row-d">页面隐藏期间，回合完成、出错或需要确认权限时发送浏览器桌面通知</div>
+                    <Show when={notifyPerm() === "denied"}>
+                      <div class="row-d danger-text">浏览器已拒绝通知权限，请在浏览器网站设置中允许通知后再开启。</div>
+                    </Show>
+                    <Show when={notifyPerm() === "unsupported"}>
+                      <div class="row-d">当前浏览器环境不支持桌面通知。</div>
+                    </Show>
+                  </div>
+                  <Toggle label="完成通知" checked={notifyPref()} onChange={(v) => void onToggleNotify(v)} />
                 </div>
               </div>
             </Show>

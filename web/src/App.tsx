@@ -12,7 +12,8 @@ import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
 import { LedgerPanel, type TowerSnapshot } from "./Ledger.tsx";
 import { ModelThinkingPill, thinkingLabel } from "./ModelChoice.tsx";
-import { applyTheme, themePref, zhOnly, zhReason } from "./prefs.ts";
+import { applyTheme, notifyPref, themePref, zhOnly, zhReason } from "./prefs.ts";
+import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "./awayNotifyCore.ts";
 import type { SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
@@ -142,6 +143,17 @@ export function App() {
   const [openedArchive, setOpenedArchive] = createSignal<string | null>(null);
   let directoryGseq: string | undefined;
   let directoryWanted = 0n;
+  let unreadCount = 0;
+  const baseTitle =
+    typeof document !== "undefined"
+      ? document.title.replace(/^\(\d+\)\s+/, "").trim() || "Harness"
+      : "Harness";
+  const setUnreadCount = (next: number) => {
+    unreadCount = next;
+    if (typeof document !== "undefined") {
+      document.title = formatDocumentTitle(baseTitle, unreadCount);
+    }
+  };
   let directoryTimer: ReturnType<typeof setTimeout> | undefined;
   let directoryInFlight = false;
 
@@ -175,6 +187,27 @@ export function App() {
           scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
         case "event": {
+          const awayDecision = evaluateAwayNotification({
+            event: note.event,
+            hidden: typeof document !== "undefined" ? document.hidden : false,
+            notifyEnabled: notifyPref(),
+            permission: typeof Notification === "undefined" ? "unsupported" : Notification.permission,
+            sessionTitle: state().sessions[note.event.stream_id]?.title,
+          });
+          if (awayDecision?.countUnread && typeof document !== "undefined") {
+            setUnreadCount(nextUnreadCount(unreadCount, { hidden: document.hidden, decision: awayDecision }));
+          }
+          if (awayDecision?.shouldNotify && typeof Notification === "function") {
+            try {
+              const notification = new Notification(awayDecision.title, { body: awayDecision.body });
+              notification.onclick = () => {
+                try { window.focus(); } catch { /* ignore */ }
+                dispatch({ type: "session.select", sessionId: awayDecision.sessionId });
+                setSheet(null);
+                notification.close();
+              };
+            } catch { /* 忽略通知创建异常 / Ignore notification constructor error. */ }
+          }
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在收尾|finalizing/.test(prev)?"已停止":prev);
           dispatch({ type: "event.received", event: note.event });
@@ -417,11 +450,17 @@ export function App() {
       } catch { /* 离线保留重连机会 / Keep reconnect possible while offline. */ }
     };
     const authTimer = setInterval(() => void refreshAuth(), 12 * 60 * 60 * 1000);
-    const visible = () => { if (document.visibilityState === "visible") void refreshAuth(); };
+    const visible = () => {
+      if (document.visibilityState === "visible" || !document.hidden) {
+        setUnreadCount(nextUnreadCount(unreadCount, { hidden: false, decision: null }));
+        void refreshAuth();
+      }
+    };
     document.addEventListener("visibilitychange", visible);
     onCleanup(() => {
       fragments.dispose(); clearInterval(authTimer);
       document.removeEventListener("visibilitychange", visible);
+      setUnreadCount(0);
     });
     if (await fragments.initial) return;
     try {

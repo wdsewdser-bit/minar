@@ -6,6 +6,7 @@ export type LangPref = "zh" | "en";
 
 const THEME_KEY = "harness.theme";
 const LANG_KEY = "harness.lang";
+const NOTIFY_KEY = "harness.notify";
 
 function readPref<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -16,9 +17,21 @@ function readPref<T extends string>(key: string, allowed: readonly T[], fallback
   }
 }
 
+function readBoolPref(key: string, fallback: boolean): boolean {
+  try {
+    const value = globalThis.localStorage?.getItem(key);
+    if (value === "true" || value === "1") return true;
+    if (value === "false" || value === "0") return false;
+    return fallback;
+  } catch {
+    return fallback;
+  }
+}
+
 const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, ["dark", "light", "system"] as const, "dark"));
 const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
-export { themePref, langPref };
+const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
+export { themePref, langPref, notifyPref };
 
 /** 跟随系统时按 prefers-color-scheme 取值 / Resolve "system" to the OS colour scheme. */
 export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "light" {
@@ -43,6 +56,12 @@ export function setThemePref(pref: ThemePref): void {
 export function setLangPref(pref: LangPref): void {
   setLangSignal(pref);
   try { globalThis.localStorage?.setItem(LANG_KEY, pref); } catch { /* ignore */ }
+}
+
+/** 离开模式桌面通知开关：默认关闭，存在本机浏览器 / Desktop notification toggle persisted in localStorage. */
+export function setNotifyPref(enabled: boolean): void {
+  setNotifySignal(enabled);
+  try { globalThis.localStorage?.setItem(NOTIFY_KEY, enabled ? "true" : "false"); } catch { /* ignore */ }
 }
 
 /**
