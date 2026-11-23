@@ -104,6 +104,9 @@ export const LEAN_ENV = Object.freeze({
   CLAUDE_CODE_DISABLE_AUTO_MEMORY: '1',
   CLAUDE_CODE_DISABLE_ATTACHMENTS: '1',
   CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS: '1',
+  // SDK 默认把 MCP 工具说明截到 4096 字符，run_code 说明（v1 约 5k、v2 约 6.9k）会被截掉示例和规则。
+  // The SDK truncates MCP tool descriptions at 4096 chars by default; run_code's own description is longer.
+  CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: '16384',
 });
 
 export const LEAN_SDK_BASELINE = Object.freeze({
