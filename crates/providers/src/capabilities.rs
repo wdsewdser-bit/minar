@@ -369,8 +369,8 @@ impl CapabilityTable {
             (
                 "claude-fable-5-2",
                 "claude/fable",
-                200_000_u64,
-                64_000_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
                     max_effort: AnthropicMaxEffort::Max,
@@ -381,8 +381,8 @@ impl CapabilityTable {
             (
                 "claude-opus-5-5",
                 "claude/opus",
-                200_000_u64,
-                32_000_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
                     max_effort: AnthropicMaxEffort::Max,
@@ -393,8 +393,8 @@ impl CapabilityTable {
             (
                 "claude-sonnet-5-5",
                 "claude/sonnet",
-                200_000_u64,
-                64_000_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::BetweenTools,
                     max_effort: AnthropicMaxEffort::High,
@@ -405,8 +405,8 @@ impl CapabilityTable {
             (
                 "claude-haiku-5-5",
                 "claude/haiku",
-                200_000_u64,
-                16_384_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Disabled,
                     max_effort: AnthropicMaxEffort::High,
@@ -447,9 +447,20 @@ impl CapabilityTable {
         // 2. Claude 订阅桥接模型（TTL 3600s）
         let claude_bridge_models = [
             (
+                "claude-fable-5",
+                1_000_000_u64,
+                128_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
+                },
+                None,
+                vec![],
+            ),
+            (
                 "claude-fable-5-1",
-                200_000_u64,
-                64_000_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
                     max_effort: AnthropicMaxEffort::Max,
@@ -459,8 +470,8 @@ impl CapabilityTable {
             ),
             (
                 "claude-fable-5-2",
-                200_000_u64,
-                64_000_u64,
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
                     max_effort: AnthropicMaxEffort::Max,
@@ -469,9 +480,53 @@ impl CapabilityTable {
                 vec!["fable".to_owned()],
             ),
             (
-                "claude-opus-5-5",
-                200_000_u64,
+                "claude-opus-4-6",
+                1_000_000_u64,
                 32_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
+                },
+                Some(TokenPrices::from_io(15.0, 75.0)),
+                vec![],
+            ),
+            (
+                "claude-opus-4-7",
+                1_000_000_u64,
+                32_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
+                },
+                Some(TokenPrices::from_io(15.0, 75.0)),
+                vec![],
+            ),
+            (
+                "claude-opus-4-8",
+                1_000_000_u64,
+                32_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
+                },
+                Some(TokenPrices::from_io(15.0, 75.0)),
+                vec![],
+            ),
+            (
+                "claude-opus-5",
+                1_000_000_u64,
+                128_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Unsupported,
+                    max_effort: AnthropicMaxEffort::Max,
+                },
+                Some(TokenPrices::from_io(15.0, 75.0)),
+                vec![],
+            ),
+            (
+                "claude-opus-5-5",
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
                     max_effort: AnthropicMaxEffort::Max,
@@ -480,9 +535,31 @@ impl CapabilityTable {
                 vec!["opus".to_owned()],
             ),
             (
-                "claude-sonnet-5-5",
-                200_000_u64,
+                "claude-sonnet-4-6",
+                1_000_000_u64,
                 64_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::BetweenTools,
+                    max_effort: AnthropicMaxEffort::High,
+                },
+                Some(TokenPrices::from_io(3.0, 15.0)),
+                vec![],
+            ),
+            (
+                "claude-sonnet-5",
+                1_000_000_u64,
+                128_000_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::BetweenTools,
+                    max_effort: AnthropicMaxEffort::High,
+                },
+                Some(TokenPrices::from_io(3.0, 15.0)),
+                vec![],
+            ),
+            (
+                "claude-sonnet-5-5",
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::BetweenTools,
                     max_effort: AnthropicMaxEffort::High,
@@ -491,9 +568,20 @@ impl CapabilityTable {
                 vec!["sonnet".to_owned()],
             ),
             (
-                "claude-haiku-5-5",
+                "claude-haiku-4-5",
                 200_000_u64,
                 16_384_u64,
+                AnthropicThinkingMode::Adaptive {
+                    off_behavior: AnthropicOffBehavior::Disabled,
+                    max_effort: AnthropicMaxEffort::High,
+                },
+                Some(TokenPrices::from_io(1.0, 5.0)),
+                vec![],
+            ),
+            (
+                "claude-haiku-5-5",
+                1_000_000_u64,
+                128_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Disabled,
                     max_effort: AnthropicMaxEffort::High,
@@ -1679,5 +1767,74 @@ mod tests {
             1.0
         );
         assert_eq!(table.normalize_claude_model("haiku"), "claude-haiku-5-5");
+    }
+
+    #[test]
+    fn claude_physical_windows_and_output_limits_match_official_spec() {
+        let table = CapabilityTable::default();
+        for model in [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-opus-4-8",
+            "claude-opus-4-7",
+            "claude-opus-4-6",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-sonnet-4-6",
+            "claude-haiku-5-5",
+        ] {
+            assert_eq!(
+                table.context_window_for("claude-bridge", "claude-bridge", model),
+                Some(1_000_000),
+                "expected 1M context_window for {model}"
+            );
+            assert_eq!(
+                table.context_window_for("anthropic", "anthropic", model),
+                Some(1_000_000),
+                "expected 1M context_window via anthropic for {model}"
+            );
+        }
+        assert_eq!(
+            table.context_window_for("claude-bridge", "claude-bridge", "claude-haiku-4-5"),
+            Some(200_000)
+        );
+        assert_eq!(
+            table.context_window_for("anthropic", "anthropic", "claude-haiku-4-5"),
+            Some(200_000)
+        );
+
+        for model in [
+            "claude-fable-5-2",
+            "claude-fable-5-1",
+            "claude-fable-5",
+            "claude-opus-5-5",
+            "claude-opus-5",
+            "claude-sonnet-5-5",
+            "claude-sonnet-5",
+            "claude-haiku-5-5",
+        ] {
+            let entry = table.resolve("claude-bridge", "claude-bridge", model).unwrap();
+            assert_eq!(entry.max_output_tokens, 128_000, "expected 128K max_output_tokens for {model}");
+        }
+
+        for (alias, canonical) in [
+            ("fable", "claude-fable-5-2"),
+            ("opus", "claude-opus-5-5"),
+            ("sonnet", "claude-sonnet-5-5"),
+            ("haiku", "claude-haiku-5-5"),
+        ] {
+            assert_eq!(table.normalize_claude_model(alias), canonical);
+            assert_eq!(
+                table.context_window_for("claude-bridge", "claude-bridge", alias),
+                Some(1_000_000)
+            );
+            let entry = table.resolve("anthropic", "anthropic", alias).unwrap();
+            assert_eq!(entry.model_id, canonical);
+            assert_eq!(entry.context_window, 1_000_000);
+            assert_eq!(entry.max_output_tokens, 128_000);
+        }
     }
 }

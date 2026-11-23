@@ -315,18 +315,18 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     let r_agy = f.service.registry.resolve_context_window("agy", "gemini-4-hydrogen");
     assert_eq!(r_agy.tokens, 512_000);
     assert_eq!(r_agy.source.as_str(), "provider");
-    // Claude 物理 200k：全局设 256k 时生效 200k 且 clamped = true
+    // Claude Sonnet 5.5 物理 1M：全局设 256k 时生效 256k 且 clamped = false
     let r_claude = f.service.registry.resolve_context_window("claude-bridge", "claude-sonnet-5-5");
-    assert_eq!(r_claude.tokens, 200_000);
+    assert_eq!(r_claude.tokens, 256_000);
     assert_eq!(r_claude.source.as_str(), "global");
-    assert_eq!(r_claude.physical_window, Some(200_000));
-    assert!(r_claude.clamped);
+    assert_eq!(r_claude.physical_window, Some(1_000_000));
+    assert!(!r_claude.clamped);
     // Claude 模型单独设 150k 时生效 150k 且 clamped = false
     f.service.registry.register(ProviderEntry {
         id: "claude-bridge".into(),
         kind: "claude-bridge".into(),
         base_url: "".into(),
-        models: vec!["claude-sonnet-5-5".into()],
+        models: vec!["claude-sonnet-5-5".into(), "claude-opus-5-5".into(), "claude-haiku-4-5".into()],
         has_key: true,
         provider: Some(f.model.clone()),
     });
@@ -334,7 +334,7 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     let r_claude_150 = f.service.registry.resolve_context_window("claude-bridge", "claude-sonnet-5-5");
     assert_eq!(r_claude_150.tokens, 150_000);
     assert_eq!(r_claude_150.source.as_str(), "model");
-    assert_eq!(r_claude_150.physical_window, Some(200_000));
+    assert_eq!(r_claude_150.physical_window, Some(1_000_000));
     assert!(!r_claude_150.clamped);
     // AGY 物理 512k、供应商设 512k 时不截断
     assert_eq!(r_agy.physical_window, Some(512_000));
@@ -392,3 +392,54 @@ async fn three_tier_context_window_inheritance_validation_and_restart_persistenc
     assert_eq!(u6["context_usage"]["context_window"], 300_000);
     assert_eq!(u6["context_usage"]["context_window_source"], "global");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_opus_5_5_and_haiku_4_5_context_window_resolution() {
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "claude-bridge".into(),
+        kind: "claude-bridge".into(),
+        base_url: "".into(),
+        models: vec!["claude-opus-5-5".into(), "claude-haiku-4-5".into()],
+        has_key: true,
+        provider: Some(f.model.clone()),
+    });
+
+    // 1. Opus 5.5 在全局 256k 时生效 256k、不截断
+    let r_opus_global = f.service.registry.resolve_context_window("claude-bridge", "claude-opus-5-5");
+    assert_eq!(r_opus_global.tokens, 256_000);
+    assert_eq!(r_opus_global.source.as_str(), "global");
+    assert_eq!(r_opus_global.physical_window, Some(1_000_000));
+    assert!(!r_opus_global.clamped);
+
+    // 2. Opus 5.5 模型单独设 800k 时生效 800k、不截断
+    f.service.model_set_enabled(&f.admin, json!({
+        "provider_id": "claude-bridge",
+        "model_id": "claude-opus-5-5",
+        "override": {"context_window": 800_000}
+    })).await.unwrap();
+    let r_opus_800 = f.service.registry.resolve_context_window("claude-bridge", "claude-opus-5-5");
+    assert_eq!(r_opus_800.tokens, 800_000);
+    assert_eq!(r_opus_800.source.as_str(), "model");
+    assert_eq!(r_opus_800.physical_window, Some(1_000_000));
+    assert!(!r_opus_800.clamped);
+
+    // 3. Haiku 4.5 设 256k（继承全局 256k 及模型单独设 256k）时截断到 200k
+    let r_haiku_global = f.service.registry.resolve_context_window("claude-bridge", "claude-haiku-4-5");
+    assert_eq!(r_haiku_global.tokens, 200_000);
+    assert_eq!(r_haiku_global.source.as_str(), "global");
+    assert_eq!(r_haiku_global.physical_window, Some(200_000));
+    assert!(r_haiku_global.clamped);
+
+    f.service.model_set_enabled(&f.admin, json!({
+        "provider_id": "claude-bridge",
+        "model_id": "claude-haiku-4-5",
+        "override": {"context_window": 256_000}
+    })).await.unwrap();
+    let r_haiku_model = f.service.registry.resolve_context_window("claude-bridge", "claude-haiku-4-5");
+    assert_eq!(r_haiku_model.tokens, 200_000);
+    assert_eq!(r_haiku_model.source.as_str(), "model");
+    assert_eq!(r_haiku_model.physical_window, Some(200_000));
+    assert!(r_haiku_model.clamped);
+}
+
