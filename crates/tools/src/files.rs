@@ -1006,11 +1006,23 @@ pub fn prepare_edit(
                 let ctx_end = hunk.end.max(clamped_start).saturating_add(3).min(total_lines);
                 format_numbered_slice(&lines, ctx_start, ctx_end)
             };
+            let nearby_match_lines =
+                find_nearby_match_lines(&lines, hunk.start, hunk.end, total_lines, &hunk.old_anchor);
+            let hint = if nearby_match_lines.is_empty() {
+                "hint: check total_lines and actual_rev_short in error detail".to_owned()
+            } else {
+                let joined = nearby_match_lines
+                    .iter()
+                    .map(|n| n.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("hint: anchor first line found near line(s) [{joined}]")
+            };
             return Err(ToolsError::rejected(
                 RejectionCode::AnchorMismatch,
                 format!(
-                    "edit range [{}, {}] out of bounds for {} (total lines: {})",
-                    hunk.start, hunk.end, wp.display, total_lines
+                    "edit range [{}, {}] out of bounds for {} (total lines: {}); {}",
+                    hunk.start, hunk.end, wp.display, total_lines, hint
                 ),
                 json!({
                     "path": wp.display,
@@ -1018,6 +1030,8 @@ pub fn prepare_edit(
                     "end": hunk.end,
                     "total_lines": total_lines,
                     "context_slice": numbered,
+                    "actual_rev_short": before_rev_short,
+                    "nearby_match_lines": nearby_match_lines,
                 }),
             ));
         }
@@ -1029,27 +1043,33 @@ pub fn prepare_edit(
             range_text.matches(&hunk.old_anchor).count()
         };
 
-        if match_count != 1 {
-            let ctx_start = hunk.start.saturating_sub(3).max(1);
-            let ctx_end = (hunk.end + 3).min(total_lines);
-            let numbered = format_numbered_slice(&lines, ctx_start, ctx_end);
-            return Err(ToolsError::rejected(
-                RejectionCode::AnchorMismatch,
-                format!(
-                    "anchor mismatch on {} lines [{}, {}]: matched {} times (must be exactly 1)",
-                    wp.display, hunk.start, hunk.end, match_count
-                ),
-                json!({
-                    "path": wp.display,
-                    "start": hunk.start,
-                    "end": hunk.end,
-                    "match_count": match_count,
-                    "context_slice": numbered,
-                }),
+        let updated_slice = if match_count == 1 {
+            range_text.replacen(&hunk.old_anchor, &hunk.new_text, 1)
+        } else if match_count == 0 {
+            if let Some(fallback_slice) =
+                replace_anchor_with_eol_fallback(&range_text, &hunk.old_anchor, &hunk.new_text)
+            {
+                fallback_slice
+            } else {
+                return Err(build_anchor_mismatch_error(
+                    &wp.display,
+                    hunk,
+                    match_count,
+                    &lines,
+                    total_lines,
+                    &before_rev_short,
+                ));
+            }
+        } else {
+            return Err(build_anchor_mismatch_error(
+                &wp.display,
+                hunk,
+                match_count,
+                &lines,
+                total_lines,
+                &before_rev_short,
             ));
-        }
-
-        let updated_slice = range_text.replacen(&hunk.old_anchor, &hunk.new_text, 1);
+        };
         replacements.push((hunk.start - 1, hunk.end, updated_slice));
     }
 
@@ -1378,6 +1398,144 @@ fn split_lines_preserve_ending(text: &str) -> Vec<&str> {
     }
 }
 
+fn normalize_crlf_with_map(text: &str) -> (String, Vec<usize>) {
+    let mut norm = String::with_capacity(text.len());
+    let mut map = Vec::with_capacity(text.len() + 1);
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\r' && i + 1 < bytes.len() && bytes[i + 1] == b'\n' {
+            map.push(i);
+            norm.push('\n');
+            i += 2;
+        } else {
+            let ch = text[i..].chars().next().expect("valid utf-8 boundary");
+            let clen = ch.len_utf8();
+            for b in 0..clen {
+                map.push(i + b);
+            }
+            norm.push(ch);
+            i += clen;
+        }
+    }
+    map.push(bytes.len());
+    (norm, map)
+}
+
+fn replace_anchor_with_eol_fallback(
+    range_text: &str,
+    old_anchor: &str,
+    new_text: &str,
+) -> Option<String> {
+    if old_anchor.is_empty() {
+        return None;
+    }
+    let norm_anchor = old_anchor.replace("\r\n", "\n");
+    let (norm_range, norm_to_orig) = normalize_crlf_with_map(range_text);
+    let mut matches = norm_range.match_indices(&norm_anchor);
+    let (norm_start, matched) = matches.next()?;
+    if matches.next().is_some() {
+        return None;
+    }
+    let norm_end = norm_start + matched.len();
+    let orig_start = norm_to_orig[norm_start];
+    let orig_end = norm_to_orig[norm_end];
+
+    let crlf_count = range_text.matches("\r\n").count();
+    let total_lf = range_text.bytes().filter(|&b| b == b'\n').count();
+    let lf_only_count = total_lf.saturating_sub(crlf_count);
+    let normalized_new = if crlf_count > lf_only_count {
+        new_text.replace("\r\n", "\n").replace('\n', "\r\n")
+    } else {
+        new_text.replace("\r\n", "\n")
+    };
+
+    let mut out = String::with_capacity(
+        range_text.len() - (orig_end - orig_start) + normalized_new.len(),
+    );
+    out.push_str(&range_text[..orig_start]);
+    out.push_str(&normalized_new);
+    out.push_str(&range_text[orig_end..]);
+    Some(out)
+}
+
+fn find_nearby_match_lines(
+    lines: &[&str],
+    start: usize,
+    end: usize,
+    total_lines: usize,
+    old_anchor: &str,
+) -> Vec<usize> {
+    if total_lines == 0 || old_anchor.is_empty() {
+        return Vec::new();
+    }
+    let norm_anchor = old_anchor.replace("\r\n", "\n");
+    let first_line = norm_anchor.split('\n').next().unwrap_or("");
+    if first_line.is_empty() {
+        return Vec::new();
+    }
+    let win_start = start.saturating_sub(15).max(1);
+    let win_end = end.saturating_add(15).min(total_lines);
+    if win_start > win_end {
+        return Vec::new();
+    }
+    let mut hits = Vec::new();
+    for ln in win_start..=win_end {
+        if strip_line_ending(lines[ln - 1]).contains(first_line) {
+            hits.push(ln);
+        }
+    }
+    hits
+}
+
+fn build_anchor_mismatch_error(
+    display_path: &str,
+    hunk: &EditHunk,
+    match_count: usize,
+    lines: &[&str],
+    total_lines: usize,
+    actual_rev_short: &str,
+) -> ToolsError {
+    let ctx_start = hunk.start.saturating_sub(3).max(1);
+    let ctx_end = (hunk.end + 3).min(total_lines);
+    let numbered = format_numbered_slice(lines, ctx_start, ctx_end);
+    let nearby_match_lines = if match_count == 0 {
+        find_nearby_match_lines(lines, hunk.start, hunk.end, total_lines, &hunk.old_anchor)
+    } else {
+        Vec::new()
+    };
+
+    let hint = if match_count > 1 {
+        "hint: narrow [start, end] or include more context lines in old_anchor".to_owned()
+    } else if !nearby_match_lines.is_empty() {
+        let joined = nearby_match_lines
+            .iter()
+            .map(|n| n.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        format!("hint: anchor first line found near line(s) [{joined}]")
+    } else {
+        "hint: check context_slice and actual_rev_short in error detail".to_owned()
+    };
+
+    ToolsError::rejected(
+        RejectionCode::AnchorMismatch,
+        format!(
+            "anchor mismatch on {} lines [{}, {}]: matched {} times (must be exactly 1); {}",
+            display_path, hunk.start, hunk.end, match_count, hint
+        ),
+        json!({
+            "path": display_path,
+            "start": hunk.start,
+            "end": hunk.end,
+            "match_count": match_count,
+            "context_slice": numbered,
+            "actual_rev_short": actual_rev_short,
+            "nearby_match_lines": nearby_match_lines,
+        }),
+    )
+}
+
 fn strip_line_ending(line: &str) -> &str {
     let line = line.strip_suffix('\n').unwrap_or(line);
     line.strip_suffix('\r').unwrap_or(line)
@@ -1669,5 +1827,148 @@ mod tests {
             assert!(matches!(err, ToolsError::Cancelled(_)), "unexpected err: {err:?}");
             assert_eq!(scanned.load(AtomicOrdering::SeqCst), 3);
         }
+    }
+
+    #[test]
+    fn prepare_edit_eol_fallback_crlf_file_with_lf_anchor() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("crlf.txt");
+        let initial = b"alpha\r\nbeta\r\ngamma\r\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+
+        let prepared = prepare_edit(
+            tmp.path(),
+            "crlf.txt",
+            vec![EditHunk {
+                start: 1,
+                end: 3,
+                old_anchor: "alpha\nbeta".to_owned(),
+                new_text: "alpha\nbeta_updated".to_owned(),
+            }],
+            &rev,
+        )
+        .expect("CRLF file with LF anchor should succeed via EOL fallback");
+
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "alpha\r\nbeta_updated\r\ngamma\r\n"
+        );
+    }
+
+    #[test]
+    fn prepare_edit_eol_fallback_mixed_eol_preserves_untouched_lines() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("mixed.txt");
+        // Line 1: LF, Line 2: CRLF, Line 3: CRLF, Line 4: LF.
+        let initial = b"line1\nline2\r\nline3\r\nline4\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+
+        // Slice [1, 3] has 2 CRLF ("line2\r\n", "line3\r\n") and 1 LF ("line1\n") -> dominant CRLF.
+        // Matching "line2\nline3" via EOL fallback must preserve line1's LF and line4's LF untouched.
+        let prepared = prepare_edit(
+            tmp.path(),
+            "mixed.txt",
+            vec![EditHunk {
+                start: 1,
+                end: 3,
+                old_anchor: "line2\nline3".to_owned(),
+                new_text: "line2_new\nline3_new".to_owned(),
+            }],
+            &rev,
+        )
+        .expect("mixed EOL slice with unique normalized match should succeed");
+
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "line1\nline2_new\r\nline3_new\r\nline4\n"
+        );
+    }
+
+    #[test]
+    fn prepare_edit_eol_fallback_rejects_ambiguous_normalized_matches() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("dup.txt");
+        let initial = b"foo\r\nbar\r\nfoo\r\nbar\r\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+
+        let err = prepare_edit(
+            tmp.path(),
+            "dup.txt",
+            vec![EditHunk {
+                start: 1,
+                end: 4,
+                old_anchor: "foo\nbar".to_owned(),
+                new_text: "baz\nqux".to_owned(),
+            }],
+            &rev,
+        )
+        .expect_err("multiple normalized matches in [start, end] must still fail");
+
+        assert_eq!(err.rejection_code(), Some(RejectionCode::AnchorMismatch));
+        let detail = err.rejection_detail().expect("detail");
+        assert_eq!(detail["actual_rev_short"], rev);
+    }
+
+    #[test]
+    fn prepare_edit_exact_match_preserves_bytes_unchanged() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("exact.txt");
+        // Mixed EOL: exact match with LF new_text must NOT be altered to CRLF.
+        let initial = b"head\r\ntarget\r\nkeep\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+
+        let prepared = prepare_edit(
+            tmp.path(),
+            "exact.txt",
+            vec![EditHunk {
+                start: 1,
+                end: 3,
+                old_anchor: "target\r\n".to_owned(),
+                new_text: "replaced\n".to_owned(),
+            }],
+            &rev,
+        )
+        .expect("exact match should succeed");
+
+        assert_eq!(
+            String::from_utf8(prepared.after_bytes).unwrap(),
+            "head\r\nreplaced\nkeep\n"
+        );
+    }
+
+    #[test]
+    fn prepare_edit_anchor_mismatch_includes_rev_and_nearby_match_lines() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("nearby.txt");
+        let initial = b"l1\r\nl2\r\nl3\r\nl4\r\nl5\r\nl6\r\nl7\r\nfn target_fn() {\r\n    body();\r\n}\r\nl11\r\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+
+        let err = prepare_edit(
+            tmp.path(),
+            "nearby.txt",
+            vec![EditHunk {
+                start: 1,
+                end: 3,
+                old_anchor: "fn target_fn() {\n    body();".to_owned(),
+                new_text: "fn other() {}".to_owned(),
+            }],
+            &rev,
+        )
+        .expect_err("out-of-range anchor must fail");
+
+        assert_eq!(err.rejection_code(), Some(RejectionCode::AnchorMismatch));
+        let detail = err.rejection_detail().expect("detail");
+        assert_eq!(detail["match_count"], 0);
+        assert_eq!(detail["actual_rev_short"], rev);
+        assert_eq!(detail["nearby_match_lines"], json!([8]));
+        assert!(
+            err.to_string().contains("hint: anchor first line found near line(s) [8]"),
+            "unexpected message: {err}"
+        );
     }
 }
