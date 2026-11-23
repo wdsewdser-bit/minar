@@ -56,14 +56,31 @@ line 2
 line 3
 ").unwrap();
 
-    // Baseline session with soft_gate=false (explicitly false vs default ultra_saver)
+    // Baseline sessions with soft_gate=false vs soft_gate=false + other defaults, plus default (soft_gate=true)
     let sid_off = create_isolated_session(&f, "d4-off-1", false, "auto_approve", false, false);
+    let sid_off_defaults = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "d4-off-defaults",
+                json!({
+                    "workspace_id": "isolated",
+                    "policy_id": "auto_approve",
+                    "features_override": { "soft_gate": false, "enable_rationale": false }
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
     let sid_default = f
         .service
         .session_create(
             &f.admin,
             command(
-                "d4-off-default",
+                "d4-default-on",
                 json!({
                     "workspace_id": "isolated",
                     "policy_id": "auto_approve",
@@ -79,11 +96,13 @@ line 3
     // Ensure BehaviorGate was never constructed inside SessionToolRunner when soft_gate=false
     {
         let sessions = f.service.sessions.lock().unwrap();
-        let st_off = sessions.get(&sid_off).unwrap();
-        assert!(
-            st_off.session_tool_runner.behavior_gate.lock().unwrap().is_none(),
-            "soft_gate=false must never construct BehaviorGate"
-        );
+        for sid in [&sid_off, &sid_off_defaults] {
+            let st = sessions.get(sid).unwrap();
+            assert!(
+                st.session_tool_runner.behavior_gate.lock().unwrap().is_none(),
+                "soft_gate=false must never construct BehaviorGate"
+            );
+        }
     }
 
     let code = r#"
@@ -91,7 +110,11 @@ line 3
         return { matches: g.matches.length };
     "#;
 
-    for (sid, cid) in [(&sid_off, "rc-off"), (&sid_default, "rc-def")] {
+    for (sid, cid) in [
+        (&sid_off, "rc-off"),
+        (&sid_off_defaults, "rc-off-2"),
+        (&sid_default, "rc-def"),
+    ] {
         f.model.scripts.lock().unwrap().extend([
             vec![ModelEvent::ToolCall {
                 call_id: CallId::new(cid),
@@ -119,17 +142,24 @@ line 3
 
     let reqs = f.model.requests.lock().unwrap();
     let req_off = reqs.iter().rfind(|r| r.session_id.as_str() == sid_off).unwrap();
+    let req_off_2 = reqs.iter().rfind(|r| r.session_id.as_str() == sid_off_defaults).unwrap();
     let req_def = reqs.iter().rfind(|r| r.session_id.as_str() == sid_default).unwrap();
     let out_off = find_tool_result_content(req_off, "rc-off");
+    let out_off_2 = find_tool_result_content(req_off_2, "rc-off-2");
     let out_def = find_tool_result_content(req_def, "rc-def");
-    assert_eq!(out_off, out_def, "soft_gate=false output must be byte-for-byte identical");
+    assert_eq!(out_off, out_off_2, "soft_gate=false output must be byte-for-byte identical");
     assert!(!out_off.contains("_harness_hint"));
     assert!(!out_off.contains("[harness_hint:"));
+    assert!(out_def.contains("_harness_hint"), "default soft_gate=true must attach hint: {out_def}");
 
-    // Still not constructed after execution
+    // Still not constructed when soft_gate=false, but constructed when default (soft_gate=true)
     let sessions = f.service.sessions.lock().unwrap();
     let st_off = sessions.get(&sid_off).unwrap();
+    let st_off_2 = sessions.get(&sid_off_defaults).unwrap();
+    let st_def = sessions.get(&sid_default).unwrap();
     assert!(st_off.session_tool_runner.behavior_gate.lock().unwrap().is_none());
+    assert!(st_off_2.session_tool_runner.behavior_gate.lock().unwrap().is_none());
+    assert!(st_def.session_tool_runner.behavior_gate.lock().unwrap().is_some());
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -668,4 +698,129 @@ line3
     let rej_out: Value = serde_json::from_str(&rej_res.output).unwrap();
     assert_eq!(rej_out["status"], "behavior_soft_reject");
     assert_eq!(rej_out["rule_id"], "high_context_stall");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn d4_soft_gate_whole_file_read_only_hints_for_large_files() {
+    let f = Fixture::new();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("small.txt"), "line 1
+line 2
+line 3
+line 4
+").unwrap();
+    let large_content: String = (1..=210).map(|i| format!("line {i} payload
+")).collect();
+    std::fs::write(root.join("large.txt"), large_content).unwrap();
+
+    // 1) Classic read: small file should NOT hint, large file (>200 lines) SHOULD hint
+    let sid_classic = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "d4-classic-read-size",
+                json!({
+                    "workspace_id": "isolated",
+                    "policy_id": "auto_approve",
+                    "features_override": {
+                        "tool_surface_mode": "classic_tools",
+                        "enable_rationale": false
+                    }
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let classic_runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        sessions.get(&sid_classic).unwrap().session_tool_runner.clone()
+    };
+
+    let small_res = classic_runner
+        .execute(
+            CallId::new("cr-small"),
+            "read".into(),
+            json!({ "path": "small.txt" }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!small_res.is_error);
+    let small_val: Value = serde_json::from_str(&small_res.output).unwrap();
+    assert!(
+        small_val.get("_harness_hint").is_none(),
+        "small whole-file read must not emit _harness_hint: {}",
+        small_res.output
+    );
+
+    let large_res = classic_runner
+        .execute(
+            CallId::new("cr-large"),
+            "read".into(),
+            json!({ "path": "large.txt" }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!large_res.is_error);
+    let large_val: Value = serde_json::from_str(&large_res.output).unwrap();
+    assert_eq!(
+        large_val["_harness_hint"]["rule"],
+        "micro_hint_only",
+        "large whole-file read must emit micro_hint_only: {}",
+        large_res.output
+    );
+
+    // 2) run_code h.read: small file should NOT hint, large file SHOULD hint
+    let sid_rc = create_isolated_session(&f, "d4-rc-read-size", true, "auto_approve", false, false);
+    let rc_runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        sessions.get(&sid_rc).unwrap().session_tool_runner.clone()
+    };
+
+    let rc_small = rc_runner
+        .execute(
+            CallId::new("rc-small"),
+            "run_code".into(),
+            json!({
+                "code": r#"
+                    await h.grep("line 1", { path: "small.txt", context_lines: 3 });
+                    const r = await h.read("small.txt");
+                    return { lines: r.total_lines };
+                "#
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!rc_small.is_error);
+    let rc_small_val: Value = serde_json::from_str(&rc_small.output).unwrap();
+    assert!(
+        rc_small_val.get("_harness_hint").is_none(),
+        "run_code small whole-file h.read must not emit _harness_hint: {}",
+        rc_small.output
+    );
+
+    let rc_large = rc_runner
+        .execute(
+            CallId::new("rc-large"),
+            "run_code".into(),
+            json!({
+                "code": r#"
+                    await h.grep("line 1", { path: "large.txt", context_lines: 3 });
+                    const r = await h.read("large.txt");
+                    return { lines: r.total_lines };
+                "#
+            }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!rc_large.is_error);
+    let rc_large_val: Value = serde_json::from_str(&rc_large.output).unwrap();
+    assert_eq!(
+        rc_large_val["_harness_hint"]["rule"],
+        "micro_hint_only",
+        "run_code large whole-file h.read must emit micro_hint_only: {}",
+        rc_large.output
+    );
 }

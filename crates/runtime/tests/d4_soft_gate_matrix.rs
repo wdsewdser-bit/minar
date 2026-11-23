@@ -879,22 +879,22 @@ fn matrix_12_json_validity_history_replay_and_cross_backend_normalization() {
     assert!(!verify_history_stability(&history_before, &tampered));
 }
 
-/// 13. 默认关闭开关：所有预设默认 false，关闭时输出逐字节不变，缓存前缀稳定。
+/// 13. 默认开启开关：default/ultra_saver 为 true，balanced/vanilla 为 false；显式关闭时输出逐字节不变，缓存前缀稳定。
 #[test]
 fn matrix_13_default_off_byte_for_byte_and_cache_prefix_stable() {
-    assert!(!HarnessFeatures::default().soft_gate);
-    assert!(!HarnessFeatures::ultra_saver().soft_gate);
+    assert!(HarnessFeatures::default().soft_gate);
+    assert!(HarnessFeatures::ultra_saver().soft_gate);
     assert!(!HarnessFeatures::balanced().soft_gate);
     assert!(!HarnessFeatures::vanilla_classic().soft_gate);
     assert!(!HarnessFeatures::from_preset(FeaturePreset::Balanced).soft_gate);
 
-    let off = HarnessFeatures::default();
-    let mut on = off.clone();
-    on.apply_patch(&HarnessFeaturesPatch {
-        soft_gate: Some(true),
+    let on = HarnessFeatures::default();
+    let mut off = on.clone();
+    off.apply_patch(&HarnessFeaturesPatch {
+        soft_gate: Some(false),
         ..Default::default()
     });
-    assert!(on.soft_gate);
+    assert!(!off.soft_gate);
 
     // 缓存前缀（工具面 Schema）完全一致
     assert_eq!(

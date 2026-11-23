@@ -11,7 +11,8 @@
     "enable_anti_slump": true,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": true,
-    "tool_surface_mode": "compact_2"
+    "tool_surface_mode": "compact_2",
+    "soft_gate": true
   },
   "balanced": {
     "enable_browser": true,
@@ -25,7 +26,8 @@
     "enable_anti_slump": true,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": true,
-    "tool_surface_mode": "classic_tools"
+    "tool_surface_mode": "classic_tools",
+    "soft_gate": false
   },
   "vanilla_classic": {
     "enable_browser": true,
@@ -39,6 +41,7 @@
     "enable_anti_slump": false,
     "anti_slump_mode": "subagent",
     "enable_bash_compress": false,
-    "tool_surface_mode": "classic_tools"
+    "tool_surface_mode": "classic_tools",
+    "soft_gate": false
   }
 }

@@ -548,6 +548,7 @@ impl SessionToolRunner {
                         &features,
                         0,
                         bg_hint.as_ref(),
+                        None,
                         out_str,
                     )
                 } else {
@@ -1454,6 +1455,7 @@ impl SessionToolRunner {
                             &features,
                             applied_changes,
                             classic_bg_hint.as_ref(),
+                            Some((name.as_str(), &input, &val)),
                             output,
                         )
                     } else {
@@ -1691,6 +1693,7 @@ async fn execute_mcp_tool(
                     &features,
                     0,
                     mcp_bg_hint.as_ref(),
+                    None,
                     out.output,
                 )
             } else {
@@ -2118,21 +2121,57 @@ impl SessionToolRunner {
         features: &HarnessFeatures,
         applied_changes: usize,
         pending_hint: Option<&harness_runtime::SoftGateHint>,
+        read_check: Option<(&str, &Value, &Value)>,
         output: String,
     ) -> String {
         if !features.soft_gate {
             return output;
         }
         let gate_arc = self.ensure_behavior_gate();
-        {
+        let now_ms = self.behavior_gate_now_ms();
+        let forbids_delegation = self
+            .behavior_gate_forbids_delegation
+            .load(std::sync::atomic::Ordering::Relaxed);
+        let ctx = harness_runtime::PrecheckContext {
+            permission_ok: true,
+            params_and_rationale_ok: true,
+            in_ptc_inner: false,
+            user_forbids_delegation: forbids_delegation,
+            user_readonly_intent: self
+                .behavior_gate_readonly_intent
+                .load(std::sync::atomic::Ordering::Relaxed),
+            now_ms,
+        };
+        let post_hint = {
             let mut gate = gate_arc.lock().expect("behavior_gate lock");
             if applied_changes > 0 {
                 gate.record_effective_write(&self.session_id);
             } else {
                 gate.record_no_write_step(&self.session_id);
             }
-        }
-        harness_runtime::apply_hint_to_output(features, &output, pending_hint, false)
+            if pending_hint.is_none() {
+                if let Some((name, input, result_val)) = read_check {
+                    classic_read_micro_hint_spec(name, input, result_val).and_then(|(msg, api)| {
+                        gate.evaluate_post_result(
+                            features,
+                            &self.session_id,
+                            harness_runtime::RuleId::MicroHintOnly,
+                            harness_runtime::ActionSignature::new("read", "micro"),
+                            true,
+                            msg,
+                            Some(api.to_owned()),
+                            ctx,
+                        )
+                    })
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        };
+        let effective_hint = pending_hint.or(post_hint.as_ref());
+        harness_runtime::apply_hint_to_output(features, &output, effective_hint, false)
     }
 }
 
@@ -2260,6 +2299,38 @@ fn build_repeat_key(name: &str, input: &Value) -> Option<String> {
     Some(format!("{canonical}:{normalized}"))
 }
 
+/// 整文件读取触发 MicroHintOnly 的最小行数/字节数阈值。
+/// 小文件（≤200 行且 ≤8000 字节）整读本身最省往返，不应误报提示分段读取。
+pub(super) const WHOLE_FILE_READ_HINT_MIN_LINES: u64 = 200;
+pub(super) const WHOLE_FILE_READ_HINT_MIN_BYTES: u64 = 8000;
+
+fn is_whole_file_read_input(input: &Value) -> bool {
+    let has_range = input.get("start").is_some_and(|v| !v.is_null())
+        || input.get("end").is_some_and(|v| !v.is_null())
+        || input
+            .get("outline_only")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+    !has_range
+}
+
+fn classic_read_micro_hint_spec(
+    name: &str,
+    input: &Value,
+    result: &Value,
+) -> Option<(&'static str, &'static str)> {
+    if canonical_permission_action(name) != "read" || !is_whole_file_read_input(input) {
+        return None;
+    }
+    let total_lines = result.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
+    let bytes = result.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+    (total_lines > WHOLE_FILE_READ_HINT_MIN_LINES || bytes > WHOLE_FILE_READ_HINT_MIN_BYTES)
+        .then_some((
+            "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
+            "read({ path, start, end })",
+        ))
+}
+
 fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &'static str)> {
     match canonical_permission_action(name) {
         "grep" => {
@@ -2280,18 +2351,6 @@ fn classic_micro_hint_spec(name: &str, input: &Value) -> Option<(&'static str, &
                 "grep({ pattern, path, context_lines: 3 })",
             ))
         }
-        "read" => {
-            let has_range = input.get("start").is_some_and(|v| !v.is_null())
-                || input.get("end").is_some_and(|v| !v.is_null())
-                || input
-                    .get("outline_only")
-                    .and_then(Value::as_bool)
-                    .unwrap_or(false);
-            (!has_range).then_some((
-                "整文件读取消耗较多上下文；已知目标区间时可传 start/end 分段或 outline_only: true。",
-                "read({ path, start, end })",
-            ))
-        }
         _ => None,
     }
 }
@@ -2309,7 +2368,7 @@ fn run_code_micro_hint_spec(
             "h.grep(pattern, { path, context_lines: 3 })",
         ));
     }
-    if summary.read.whole_file_calls > 0 {
+    if summary.read.large_whole_file_calls > 0 {
         return Some((
             "h.read 读取了整文件；如已知目标区域，可用 start/end 分段或 outline_only: true 减少上下文开销。",
             "h.read(path, { start, end })",

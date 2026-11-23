@@ -441,7 +441,11 @@ mod tests {
         };
         let start = |cmd: &str, shell: &str, ms: u64| invoke(json!({"tool":"bash","arguments":{"cmd":cmd,"shell":shell,"background":true,"timeout_ms":ms,"rationale":"Exercise managed command completion and cancellation"}}));
         let action = |id: &str, action: &str| invoke(json!({"tool":"job","arguments":{"job_id":id,"action":action}}));
-        let (sleep, shell) = if cfg!(windows) { ("Start-Sleep -Seconds 30","power_shell") } else { ("sleep 30","sh") };
+        let (sleep, sleep_queued, shell) = if cfg!(windows) {
+            ("Start-Sleep -Seconds 30", "Start-Sleep -Seconds 31", "power_shell")
+        } else {
+            ("sleep 30", "sleep 31", "sh")
+        };
         let timed = start(sleep,shell,500).await;
         assert_eq!(action(timed["job_id"].as_str().unwrap(),"wait").await["job"]["state"],"timed_out");
         let nonzero = start(if cfg!(windows) {"exit /b 7"} else {"exit 7"},if cfg!(windows) {"cmd"} else {"sh"},4000).await;
@@ -454,7 +458,7 @@ mod tests {
             while runner.jobs.get(&harness_types::JobId::new(holder_id)).unwrap().pid.is_none() {tokio::time::sleep(Duration::from_millis(10)).await;}
         }).await.unwrap();
         assert!(runner.gateway.try_lock().is_ok(),"Bash must release the gateway while its child exists");
-        let queued = start(sleep,shell,60_000).await;
+        let queued = start(sleep_queued,shell,60_000).await;
         let queued_id = queued["job_id"].as_str().unwrap();
         assert_eq!(action(queued_id,"cancel").await["cancellation_requested"],true);
         let result = tokio::time::timeout(Duration::from_secs(4),action(queued_id,"wait")).await.unwrap();

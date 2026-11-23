@@ -48,6 +48,7 @@ pub(super) struct ReadSummary {
     pub calls: usize,
     pub ranged_calls: usize,
     pub whole_file_calls: usize,
+    pub large_whole_file_calls: usize,
     pub outline_calls: usize,
     pub overlap_calls: usize,
     pub total_lines_read: usize,
@@ -205,6 +206,15 @@ impl HSummaryTracker {
                     self.summary.read.whole_file_calls += 1;
                 }
                 if let Ok(val) = res {
+                    if !meta.read_outline_only && !meta.read_has_range {
+                        let total_lines = val.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
+                        let bytes = val.get("bytes").and_then(Value::as_u64).unwrap_or(0);
+                        if total_lines > super::tool_dispatch::WHOLE_FILE_READ_HINT_MIN_LINES
+                            || bytes > super::tool_dispatch::WHOLE_FILE_READ_HINT_MIN_BYTES
+                        {
+                            self.summary.read.large_whole_file_calls += 1;
+                        }
+                    }
                     if !meta.read_outline_only {
                         let path = val
                             .get("path")

@@ -79,8 +79,8 @@ pub struct HarnessFeatures {
     /// P2 同会话状态化增量读取去重（默认关闭）/ P2 stateful delta-read deduplication (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_delta_read")]
     pub delta_read: bool,
-    /// D4 动态软闸门（默认关闭）/ D4 dynamic soft behavior gate (default off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_soft_gate")]
+    /// D4 动态软闸门（默认开启；long4 对照 flat 中位数降 24.9%）/ D4 dynamic soft behavior gate (default on).
+    #[serde(default = "crate::browser::default_enabled", alias = "enable_soft_gate")]
     pub soft_gate: bool,
     /// D0 run_code v2 行为范式说明（默认关闭，用于 A/B 归因）/ D0 run_code v2 behavioral paradigm description (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_run_code_desc_v2")]
@@ -111,7 +111,7 @@ impl HarnessFeatures {
             failed_bash_fold: false,
             receipt_facts: false,
             delta_read: false,
-            soft_gate: false,
+            soft_gate: true,
             run_code_desc_v2: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }

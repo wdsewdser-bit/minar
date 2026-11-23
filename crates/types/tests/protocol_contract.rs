@@ -162,6 +162,13 @@ fn features_presets_and_individual_toggles_roundtrip() {
         serde_json::to_value(&vanilla).unwrap(),
         presets_fixture["vanilla_classic"]
     );
+    let mut legacy_json = presets_fixture["balanced"].clone();
+    legacy_json.as_object_mut().unwrap().remove("soft_gate");
+    let omitted_soft_gate: HarnessFeatures = serde_json::from_value(legacy_json).unwrap();
+    assert!(
+        omitted_soft_gate.soft_gate,
+        "missing soft_gate in JSON must deserialize to true"
+    );
 
     assert_eq!(
         HarnessFeatures::from_preset(FeaturePreset::UltraSaver),

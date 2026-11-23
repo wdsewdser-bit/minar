@@ -148,7 +148,7 @@ pub(super) async fn execute(
     };
     let mut out = record(runner, call, name, result);
     if features.soft_gate {
-        out.output = runner.behavior_gate_postprocess_classic(&features, 0, bg_hint.as_ref(), out.output);
+        out.output = runner.behavior_gate_postprocess_classic(&features, 0, bg_hint.as_ref(), None, out.output);
     }
     out
 }
