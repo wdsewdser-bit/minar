@@ -408,21 +408,36 @@ fn anchor_mismatch_rejects_ambiguous_or_out_of_range_without_fuzzy_patch() {
     assert_eq!(amb_err.rejection_code(), Some(RejectionCode::AnchorMismatch));
     assert_eq!(amb_err.rejection_detail().unwrap()["match_count"], 2);
 
-    // 2) 目标在第 8 行，但调用方传 [1, 3] -> 绝不模糊搜索全文，直接 ANCHOR_MISMATCH
+    // 2) 区间 [7, 9] 内没有 "return 1;"，全文却有两处 -> 不重定位，ANCHOR_MISMATCH
     let miss_err = gw
         .edit(
             "src/lib.rs",
             vec![EditHunk {
-                start: 1,
-                end: 3,
-                old_anchor: "unique_target();".to_owned(),
-                new_text: "other();".to_owned(),
+                start: 7,
+                end: 9,
+                old_anchor: "return 1;".to_owned(),
+                new_text: "return 3;".to_owned(),
             }],
             &rev,
         )
-        .expect_err("out-of-range anchor must fail without fuzzy search");
+        .expect_err("out-of-range anchor that is ambiguous file-wide must fail");
     assert_eq!(miss_err.rejection_code(), Some(RejectionCode::AnchorMismatch));
     assert_eq!(miss_err.rejection_detail().unwrap()["match_count"], 0);
+
+    // 3) 目标在第 8 行，调用方传 [1, 3]，但锚点全文唯一 -> 精确重定位（非模糊匹配）
+    gw.edit(
+        "src/lib.rs",
+        vec![EditHunk {
+            start: 1,
+            end: 3,
+            old_anchor: "unique_target();".to_owned(),
+            new_text: "other();".to_owned(),
+        }],
+        &rev,
+    )
+    .expect("out-of-range anchor unique in whole file is relocated");
+    let after = std::fs::read_to_string(fx.workspace_root.join("src/lib.rs")).unwrap();
+    assert!(after.contains("    other();\n") && !after.contains("unique_target"));
 }
 
 #[test]
@@ -1475,7 +1490,8 @@ fn shortened_file_rejection_slices_stay_clamped_and_valid() {
             vec![EditHunk {
                 start: 8,
                 end: 10,
-                old_anchor: "only1".to_owned(),
+                // 文件缩短后行号越界，且 "only" 全文出现两次 -> 不重定位。
+                old_anchor: "only".to_owned(),
                 new_text: "x".to_owned(),
             }],
             &fresh.rev_short,
