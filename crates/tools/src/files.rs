@@ -982,7 +982,16 @@ pub fn prepare_edit(
     }
 
     // 校验所有块行号合法且互不重叠 / Validate all hunk bounds and ensure non-overlapping ranges.
-    let mut indexed_edits: Vec<(usize, &EditHunk)> = edits.iter().enumerate().collect();
+    // 行号记错但锚点在全文唯一时，按锚点重新定位（模型连续编辑后常忘了行号已移动）。
+    // Relocate a hunk whose anchor misses its range but occurs exactly once in the file.
+    let relocated: Vec<EditHunk> = edits
+        .iter()
+        .map(|h| match relocate_unique_anchor(h, &lines, total_lines) {
+            Some((start, end)) => EditHunk { start, end, ..h.clone() },
+            None => h.clone(),
+        })
+        .collect();
+    let mut indexed_edits: Vec<(usize, &EditHunk)> = relocated.iter().enumerate().collect();
     indexed_edits.sort_by_key(|(_, h)| (h.start, h.end));
     for w in indexed_edits.windows(2) {
         let a = w[0].1;
@@ -1459,6 +1468,48 @@ fn replace_anchor_with_eol_fallback(
     Some(out)
 }
 
+/// 锚点在 [start, end] 内找不到（含越界、含 CRLF 归一后仍找不到），但在全文恰好出现一次时，
+/// 返回覆盖这次出现的新行范围；其余情况返回 None，保持原行为。
+/// Returns the line span of the anchor's single whole-file occurrence when it misses the given range.
+fn relocate_unique_anchor(hunk: &EditHunk, lines: &[&str], total_lines: usize) -> Option<(usize, usize)> {
+    if hunk.old_anchor.is_empty() || total_lines == 0 {
+        return None;
+    }
+    let in_bounds = hunk.start >= 1 && hunk.end >= hunk.start && hunk.end <= total_lines;
+    if in_bounds {
+        let range_text = lines[(hunk.start - 1)..hunk.end].concat();
+        let norm_range = range_text.replace("\r\n", "\n");
+        let norm_anchor = hunk.old_anchor.replace("\r\n", "\n");
+        if range_text.contains(&hunk.old_anchor) || norm_range.contains(&norm_anchor) {
+            return None;
+        }
+    }
+    let full = lines.concat();
+    let (norm_full, norm_to_orig) = normalize_crlf_with_map(&full);
+    let norm_anchor = hunk.old_anchor.replace("\r\n", "\n");
+    let mut found = norm_full.match_indices(&norm_anchor);
+    let (norm_start, matched) = found.next()?;
+    if found.next().is_some() {
+        return None;
+    }
+    let orig_start = norm_to_orig[norm_start];
+    let orig_last = norm_to_orig[norm_start + matched.len()] - 1;
+    let mut offset = 0usize;
+    let (mut start_line, mut end_line) = (0usize, 0usize);
+    for (i, line) in lines.iter().enumerate() {
+        let next = offset + line.len();
+        if start_line == 0 && orig_start < next {
+            start_line = i + 1;
+        }
+        if orig_last < next {
+            end_line = i + 1;
+            break;
+        }
+        offset = next;
+    }
+    (start_line >= 1 && end_line >= start_line).then_some((start_line, end_line))
+}
+
 fn find_nearby_match_lines(
     lines: &[&str],
     start: usize,
@@ -1857,6 +1908,51 @@ mod tests {
     }
 
     #[test]
+    fn prepare_edit_relocates_unique_anchor_after_line_shift() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("shift.py");
+        let initial = b"a = 1\r\nb = 2\r\n\r\ndef save():\r\n    pass\r\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        // 模型以为 def 在第 3 行（实际第 4 行）；锚点全文唯一，应自动定位。
+        let prepared = prepare_edit(
+            tmp.path(),
+            "shift.py",
+            vec![EditHunk { start: 3, end: 3, old_anchor: "def save():".to_owned(), new_text: "def store():".to_owned() }],
+            &rev,
+        )
+        .expect("unique anchor outside range should relocate");
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\n\r\ndef store():\r\n    pass\r\n");
+        // 越界行号同样按唯一锚点定位；多行锚点用 LF 写也能对上 CRLF 文件。
+        let prepared = prepare_edit(
+            tmp.path(),
+            "shift.py",
+            vec![EditHunk { start: 40, end: 41, old_anchor: "def save():\n    pass".to_owned(), new_text: "def save():\n    return 1".to_owned() }],
+            &rev,
+        )
+        .expect("out-of-bounds range with unique anchor should relocate");
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\n\r\ndef save():\r\n    return 1\r\n");
+    }
+
+    #[test]
+    fn prepare_edit_does_not_relocate_ambiguous_anchor() {
+        let tmp = TempDir::new().expect("tempdir");
+        let file = tmp.path().join("dup.txt");
+        let initial = b"x\nfoo\ny\nfoo\n";
+        fs::write(&file, initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        let err = prepare_edit(
+            tmp.path(),
+            "dup.txt",
+            vec![EditHunk { start: 1, end: 1, old_anchor: "foo".to_owned(), new_text: "bar".to_owned() }],
+            &rev,
+        )
+        .err()
+        .expect("ambiguous anchor must still be rejected");
+        assert!(format!("{err:?}").contains("AnchorMismatch") || format!("{err}").contains("anchor mismatch"), "{err:?}");
+    }
+
+    #[test]
     fn prepare_edit_eol_fallback_mixed_eol_preserves_untouched_lines() {
         let tmp = TempDir::new().expect("tempdir");
         let file = tmp.path().join("mixed.txt");
@@ -1954,12 +2050,13 @@ mod tests {
             vec![EditHunk {
                 start: 1,
                 end: 3,
-                old_anchor: "fn target_fn() {\n    body();".to_owned(),
+                // 首行在第 8 行附近，但整段锚点全文都对不上：不会被重定位，仍要给出附近行提示。
+                old_anchor: "fn target_fn() {\n    missing();".to_owned(),
                 new_text: "fn other() {}".to_owned(),
             }],
             &rev,
         )
-        .expect_err("out-of-range anchor must fail");
+        .expect_err("anchor that matches nowhere must fail");
 
         assert_eq!(err.rejection_code(), Some(RejectionCode::AnchorMismatch));
         let detail = err.rejection_detail().expect("detail");
