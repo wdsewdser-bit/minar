@@ -226,6 +226,7 @@ function InstallCli($Desc, [string]$Bin = (Join-Path $env:USERPROFILE '.harness/
 }
 function StartRelease($Desc) {
     if (Test-HarnessPortInUse $Port) { throw "Port $Port became occupied; refusing to start" }
+    if (!$DryRun) { Wait-HarnessPortBindable $Port }
     $logBase = Join-Path $HarnessHome "logs/$Port-$($Desc.commit.Substring(0,[Math]::Min(12,$Desc.commit.Length)))-$RunId-$([Guid]::NewGuid().ToString('N').Substring(0,6))"
     $running = Start-HarnessInstance $Desc $logBase
     Log "Started PID $($running.id); logs: $logBase.out / .err"

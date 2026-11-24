@@ -9,6 +9,17 @@ function Test-HarnessPortInUse([int]$InstancePort) {
     }
     return $false
 }
+function Wait-HarnessPortBindable([int]$InstancePort, [int]$TimeoutSeconds = 30) {
+    # 旧进程被杀后，端口可能已无监听者但短时间内仍拒绝绑定（WSAEACCES 10013），这里用真实绑定探测。
+    # After a kill the port can have no listener yet still refuse bind (10013); probe with a real bind.
+    $until = [DateTime]::UtcNow.AddSeconds($TimeoutSeconds)
+    while ($true) {
+        $listener = [Net.Sockets.TcpListener]::new([Net.IPAddress]::Loopback, $InstancePort)
+        try { $listener.Start(); return } catch { $last = $_.Exception.Message } finally { try { $listener.Stop() } catch {} }
+        if ([DateTime]::UtcNow -gt $until) { throw "Port $InstancePort still not bindable after ${TimeoutSeconds}s: $last" }
+        Start-Sleep -Milliseconds 200
+    }
+}
 function Get-HarnessListenerIds([int]$InstancePort) {
     # Do not suppress provider/access errors: a failed inspection must not mean 'port free'.
     Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $InstancePort | Select-Object -ExpandProperty OwningProcess -Unique
