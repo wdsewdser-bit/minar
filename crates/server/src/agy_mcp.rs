@@ -92,9 +92,7 @@ impl Default for AgyMcpServer {
 
 impl AgyMcpServer {
     pub fn new() -> Self {
-        let ms = std::env::var("HARNESS_AUTO_BACKGROUND_MS").ok().and_then(|v| v.parse::<u64>().ok())
-            .filter(|ms| (1..=600_000).contains(ms)).unwrap_or(300_000);
-        Self::with_auto_background(std::time::Duration::from_millis(ms))
+        Self::with_auto_background(jobs::auto_background_after())
     }
 
     fn with_auto_background(auto_after: std::time::Duration) -> Self {
@@ -303,7 +301,7 @@ impl AgyMcpServer {
             tools.extend(defs.filter(|tool| tool["name"].as_str()
                 .is_some_and(harness_tools::mcp::is_mcp_tool_name)).map(mcp_definition));
         }
-        if background && reg.tool_runner.bridge_job_registry().is_some() { jobs::extend_catalog(&mut tools); }
+        if background && reg.tool_runner.bridge_job_registry().is_some() { jobs::extend_catalog(&mut tools, "inputSchema"); }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
         let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
@@ -333,6 +331,12 @@ impl AgyMcpServer {
             reg.turn_cancel = Arc::new(Mutex::new(native));
             reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent)));
         }
+    }
+
+    pub(crate) fn supports_native_jobs(&self, session: &str) -> bool {
+        // Subagent registrations do not own native actor turns or their job notifications.
+        self.inner.sessions.lock().expect("mcp_sessions").get(session)
+            .is_some_and(|reg| !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some())
     }
 
     pub(crate) fn wake_jobs(&self, session: &str) {
@@ -457,7 +461,16 @@ async fn handle_mcp_tool(
     };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
     let active = (req.tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
-    let special = jobs::dispatch(&reg, &call_id, &req.tool, &mut args, cancel.clone(), inner.auto_after).await;
+    let special = if req.tool == "job" {
+        let result = match reg.tool_runner.bridge_job_registry() {
+            Some(registry) => jobs::control(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone()).await,
+            None => jobs::failure("Background jobs are unavailable"),
+        };
+        Some((result, true))
+    } else {
+        jobs::dispatch(reg.tool_runner.clone(), reg.turn_jobs.as_deref(), &call_id,
+            &req.tool, &mut args, cancel.clone(), inner.auto_after).await
+    };
     let was_special = special.as_ref().is_some_and(|(_, detached)| *detached);
     let mut exec_res = if let Some((result, _)) = special {
         result

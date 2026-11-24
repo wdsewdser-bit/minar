@@ -297,6 +297,7 @@ mod tests {
         runner.browser = service.session(true);
         let mut host = SessionRunCodeHost {
             readonly_tool_access: None,
+            managed_timeout_ms: None,
             images: Vec::new(),
             session_id: sid,
             call_id: "browser-host".into(),

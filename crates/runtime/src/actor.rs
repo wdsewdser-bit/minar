@@ -257,6 +257,18 @@ pub trait ToolRunner: Send + Sync + 'static {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult>;
+
+    /// Execute a provider-emitted call with its owning turn's identity.
+    fn execute_in_turn(
+        &self,
+        _run: &RunId,
+        call_id: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        self.execute(call_id, name, input, cancel)
+    }
 }
 
 /// 会话 Actor 状态机状态 / Session Actor finite state machine states.
@@ -2791,6 +2803,7 @@ where
         let tools_runner = Arc::clone(&self.tools);
         let cancel = turn.cancel.child_token();
         let calls = output.tool_calls;
+        let run_id = turn.run_id.clone();
         let handle = tokio::spawn(async move {
             let mut executed = Vec::with_capacity(calls.len());
             for tc in calls {
@@ -2801,7 +2814,8 @@ where
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
                     let res = tools_runner
-                        .execute(
+                        .execute_in_turn(
+                            &run_id,
                             tc.call_id.clone(),
                             tc.name.clone(),
                             tc.input.clone(),

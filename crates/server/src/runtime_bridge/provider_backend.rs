@@ -2,6 +2,22 @@
 
 use super::*;
 
+fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
+    let classic = request.tools_schema["mode"] == "classic_tools";
+    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+        if classic {
+            // Filter out unwired classic tools (such as history).
+            tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
+                matches!(name, "effort" | "subagent") || is_supported_gateway_tool(name)
+                    || harness_tools::mcp::is_mcp_tool_name(name)
+            }));
+        }
+        if jobs_available {
+            crate::agy_mcp::jobs::extend_catalog(tools, "parameters");
+        }
+    }
+}
+
 impl RuntimeBackend for SessionBackend {
     fn cache_keepalive_policy(
         &self,
@@ -799,33 +815,7 @@ impl RuntimeBackend for ProviderRegistry {
                     "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
                     session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
                 );
-                if resume_store.as_ref().is_some_and(|store| {
-                    store
-                        .read_with(|c| {
-                            Ok(c.query_row(
-                                "SELECT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.bridge_background')=1)",
-                                [request.session_id.as_str()],
-                                |r| r.get::<_, bool>(0),
-                            )?)
-                        })
-                        .unwrap_or(false)
-                }) {
-                    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
-                        tools.push(crate::agy_mcp::jobs::job_schema());
-                    }
-                }
-                if request.tools_schema["mode"].as_str() == Some("classic_tools") {
-                    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
-                        tools.retain(|t| {
-                            t["name"].as_str().is_some_and(|n| {
-                                n == "effort"
-                                    || n == "subagent"
-                                    || is_supported_gateway_tool(n)
-                                    || harness_tools::mcp::is_mcp_tool_name(n)
-                            })
-                        });
-                    }
-                }
+                prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
                 let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
                 keeper
@@ -1064,29 +1054,11 @@ impl RuntimeBackend for ProviderRegistry {
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
-            if resume_store.as_ref().is_some_and(|store| store.read_with(|c| Ok(c.query_row(
-                "SELECT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.bridge_background')=1)",
-                [request.session_id.as_str()], |r| r.get::<_,bool>(0),
-            )?)).unwrap_or(false)) {
-                if let Some(tools) = request.tools_schema["tools"].as_array_mut() { tools.push(crate::agy_mcp::jobs::job_schema()); }
-            }
+
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
-            // W12: compact_2 (ultra_saver) exposes run_code + effort per SPEC 5.1;
-            // classic_tools filters out unwired classic tools (history) and injects rationale.
-            if request.tools_schema["mode"].as_str() == Some("classic_tools") {
-                if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
-                    tools.retain(|t| {
-                        t["name"].as_str().is_some_and(|n| {
-                            n == "effort"
-                                || n == "subagent"
-                                || is_supported_gateway_tool(n)
-                                || harness_tools::mcp::is_mcp_tool_name(n)
-                        })
-                    });
-                }
-            }
+            prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
             request.model_id = expanded_model;
             let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {

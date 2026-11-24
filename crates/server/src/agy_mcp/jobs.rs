@@ -19,29 +19,44 @@ pub(crate) struct RunningJob {
 
 tokio::task_local! { pub(crate) static RUNNING_JOB: RunningJob; }
 
-pub(super) struct TurnJobs {
-    pub(super) run_id: String,
+pub(crate) struct TurnJobs {
+    run_id: String,
     parent: CancellationToken,
 }
 
 impl TurnJobs {
-    pub(super) fn new(run_id: String, parent: &CancellationToken) -> Self {
+    pub(crate) fn new(run_id: String, parent: &CancellationToken) -> Self {
         Self { run_id, parent: parent.clone() }
     }
 }
 
-pub(super) fn extend_catalog(tools: &mut Vec<Value>) {
+pub(crate) fn auto_background_after() -> Duration {
+    let ms = std::env::var("HARNESS_AUTO_BACKGROUND_MS").ok().and_then(|v| v.parse::<u64>().ok())
+        .filter(|ms| (1..=600_000).contains(ms)).unwrap_or(300_000);
+    Duration::from_millis(ms)
+}
+
+/// The MCP catalog uses inputSchema; native providers use parameters.
+pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
     for schema in tools.iter_mut().filter(|t| matches!(t["name"].as_str(), Some("bash" | "run_code"))) {
         let is_code = schema["name"] == "run_code";
-        let props = &mut schema["inputSchema"]["properties"];
+        let props = &mut schema[parameters_key]["properties"];
         props["background"] = json!({"type":"boolean","description":"true: return a job ID immediately. Omit: automatically move long work to the background. false: stay foreground. Use job(status/wait/cancel). Detached completion will wake the session."});
         props["timeout_ms"]["maximum"] = json!(BACKGROUND_MAX_MS);
         if is_code {
-            props["timeout_ms"]["description"] = json!("Whole-program timeout. Strict foreground (background:false) maximum 600000 ms, default 30000. Use background:true for longer tasks.");
+            props["timeout_ms"]["description"] = json!("Whole-program watchdog in milliseconds. Default: 7200000 with automatic or explicit backgrounding. Strict foreground (background:false): default 30000, maximum 600000.");
+        } else {
+            props["timeout_ms"]["description"] = json!("Command watchdog in milliseconds. Default: 7200000 with automatic or explicit backgrounding, 30000 in strict foreground (background:false).");
         }
     }
-    let schema = job_schema();
-    tools.push(json!({"name":schema["name"],"description":schema["description"],"inputSchema":schema["parameters"]}));
+    if !tools.iter().any(|tool| tool["name"] == "job") {
+        let mut schema = job_schema();
+        if parameters_key != "parameters" {
+            let parameters = schema.as_object_mut().unwrap().remove("parameters").unwrap();
+            schema[parameters_key] = parameters;
+        }
+        tools.push(schema);
+    }
 }
 
 pub(crate) fn job_schema() -> Value {
@@ -101,21 +116,18 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
 }
 
 /// Returns (result, handled_as_job). A finished automatic candidate is still a normal tool result.
-pub(super) async fn dispatch(reg: &SessionMcpRegistration, call_id: &CallId, name: &str, args: &mut Value, cancel: CancellationToken, auto_after: Duration) -> Option<(ToolExecResult, bool)> {
-    if name == "job" {
-        let result = match reg.tool_runner.bridge_job_registry() {
-            Some(jobs) => control(reg.image_store.as_ref(), &reg.session_id, &jobs, args, cancel).await,
-            None => failure("Background jobs are unavailable"),
-        };
-        return Some((result, true));
-    }
+pub(crate) async fn dispatch(
+    runner: Arc<dyn ToolRunner>, turn: Option<&TurnJobs>, call_id: &CallId, name: &str,
+    args: &mut Value, cancel: CancellationToken, auto_after: Duration,
+) -> Option<(ToolExecResult, bool)> {
     if !matches!(name, "bash" | "run_code") { return None; }
     let background = args.as_object_mut().and_then(|a| a.remove("background"));
     let fail = |msg| Some((failure(msg), true));
     if background.as_ref().is_some_and(|v| !v.is_boolean()) { return fail("background must be a boolean"); }
     let timeout = args["timeout_ms"].as_u64();
     let explicit_bg = background == Some(Value::Bool(true));
-    if background == Some(Value::Bool(false)) || reg.turn_jobs.is_none() || reg.tool_runner.bridge_job_registry().is_none() {
+    let context = turn.zip(runner.bridge_job_registry());
+    if background == Some(Value::Bool(false)) || context.is_none() {
         if explicit_bg { return fail("Background jobs are unavailable for this turn"); }
         if name == "run_code" && timeout.is_some_and(|t| t > FRONT_RUN_CODE_MS) {
             return fail("Foreground run_code exceeds 600000 ms; use background:true and retrieve its output with job(wait)");
@@ -125,9 +137,8 @@ pub(super) async fn dispatch(reg: &SessionMcpRegistration, call_id: &CallId, nam
     if !args.is_object() || args.get("timeout_ms").is_some() && !timeout.is_some_and(|t| (1..=BACKGROUND_MAX_MS).contains(&t)) {
         return fail("timeout_ms must be between 1 and 86400000");
     }
-    let turn = reg.turn_jobs.as_ref().unwrap();
+    let (turn, jobs) = context.unwrap();
     if cancel.is_cancelled() || turn.parent.is_cancelled() { return fail("Turn cancelled"); }
-    let jobs = reg.tool_runner.bridge_job_registry().unwrap();
     let token = CancellationToken::new();
     let job_cancel = CancelToken::new();
     let linked = token.clone();
@@ -147,7 +158,6 @@ pub(super) async fn dispatch(reg: &SessionMcpRegistration, call_id: &CallId, nam
     let full_output = Arc::new(Mutex::new(None));
     let exec_status = Arc::new(Mutex::new(None));
     let context = RunningJob { id: id.clone(), progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
-    let runner = reg.tool_runner.clone();
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();

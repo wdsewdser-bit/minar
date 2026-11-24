@@ -326,6 +326,29 @@ impl ToolRunner for SessionToolRunner {
             .map(|h| h.skills_entries())
             .unwrap_or_default()
     }
+    fn execute_in_turn(
+        &self,
+        run: &RunId,
+        call_id: CallId,
+        name: String,
+        mut input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        use crate::agy_mcp::jobs;
+        if !matches!(name.as_str(), "bash" | "run_code") || self.readonly_tool_access.is_some() {
+            return self.execute(call_id, name, input, cancel);
+        }
+        let runner: Arc<dyn ToolRunner> = Arc::new(self.clone());
+        let turn = jobs::TurnJobs::new(run.to_string(), &cancel);
+        Box::pin(async move {
+            match jobs::dispatch(runner.clone(), Some(&turn), &call_id, &name, &mut input,
+                cancel.clone(), jobs::auto_background_after()).await {
+                Some((result, _)) => result,
+                None => runner.execute(call_id, name, input, cancel).await,
+            }
+        })
+    }
+
     fn execute(
         &self,
         call_id: CallId,
@@ -660,6 +683,7 @@ impl SessionToolRunner {
                     }
                     let mut host = SessionRunCodeHost {
                         readonly_tool_access,
+                        managed_timeout_ms: managed_id.as_ref().and(timeout_ms),
                         images: Vec::new(),
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),

@@ -429,6 +429,14 @@ impl SessionRunCodeHost {
         let recorded_args = args.clone();
         let result = {
             let (feat, root, result) = if matches!(tool, "bash" | "h.bash") {
+                let mut args = args;
+                // A managed program can keep running after promotion; don't give its
+                // shell a separate 30-second default. Honor explicit shell timeouts.
+                if let Some(timeout_ms) = self.managed_timeout_ms {
+                    if args.is_object() && args["timeout_ms"].is_null() {
+                        args["timeout_ms"] = json!(timeout_ms);
+                    }
+                }
                 let (feat, root, execute) = {
                     let gw = self.gateway.lock().expect("gateway");
                     (gw.features().clone(), gw.workspace_root().to_owned(), gw.prepare_bash_call(args, cancel)?)

@@ -349,6 +349,7 @@ pub struct SessionToolRunner {
 
 struct SessionRunCodeHost {
     readonly_tool_access: Option<bool>,
+    managed_timeout_ms: Option<u64>,
     images: Vec<harness_types::ToolImage>,
     session_id: String,
     call_id: String,

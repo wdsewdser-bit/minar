@@ -128,6 +128,77 @@ async fn classic_tool_model_view_deduplicates_new_results_and_replays_legacy_byt
     f.shutdown().await;
 }
 
+#[tokio::test]
+async fn native_bash_auto_background_job_wakes_model_with_full_output() {
+    use std::time::Duration;
+
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("create-native-job", json!({
+        "workspace_id":"isolated", "policy_id":"auto_approve",
+        "features_override":{"tool_surface_mode":"classic_tools", "enable_rationale":false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let handle = f.service.ensure_session(&sid).unwrap();
+    let jobs = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.jobs.clone();
+    let (shell, cmd) = if cfg!(windows) {
+        ("power_shell", "for ($i = 0; $i -lt 800; $i++) { if (Test-Path release-native-job) { Write-Output native-job-finished; exit 0 }; Start-Sleep -Milliseconds 25 }; exit 1")
+    } else {
+        ("sh", "i=0; while [ ! -f release-native-job ]; do i=$((i+1)); [ \"$i\" -lt 800 ] || exit 1; sleep 0.025; done; echo native-job-finished")
+    };
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("native-long-bash"), name: "bash".into(),
+            input: json!({"shell":shell,"cmd":cmd}),
+        }],
+        vec![ModelEvent::TextDelta { text: "Bash detached.".into() }],
+    ]);
+    let turn = handle.submit_turn_channel(TurnRequest::new("Run a long native command")).await.unwrap();
+    let job = tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(job) = jobs.list().into_iter().find(|job| job.pid.is_some()) { break job; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("native bash should start a child");
+    assert!(!jobs.is_bridge_background(&job.job_id));
+    tokio::time::pause();
+    tokio::time::advance(crate::agy_mcp::jobs::auto_background_after()).await;
+    tokio::time::resume();
+    assert_eq!(tokio::time::timeout(Duration::from_secs(10), turn).await.unwrap().unwrap().unwrap().status, RunStatus::Succeeded);
+    assert!(jobs.is_bridge_background(&job.job_id));
+    assert!(jobs.get(&job.job_id).unwrap().pid == job.pid, "promotion must not restart bash");
+
+    let request = f.model.requests.lock().unwrap().last().unwrap().clone();
+    let wire = harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
+    let detached: Value = serde_json::from_str(model_view_wire_block(&wire, "native-long-bash")["content"].as_str().unwrap()).unwrap();
+    assert_eq!(detached["job_id"], job.job_id.as_str());
+    assert_eq!(detached["status"], "running");
+    let tools = request.tools_schema["tools"].as_array().unwrap();
+    assert!(tools.iter().any(|tool| tool["name"] == "job"));
+    assert!(tools.iter().any(|tool| tool["name"] == "bash" && tool["parameters"]["properties"]["background"]["type"] == "boolean"));
+
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("native-job-wait"), name: "job".into(),
+            input: json!({"action":"wait","job_id":job.job_id}),
+        }],
+        vec![ModelEvent::TextDelta { text: "Received native job output.".into() }],
+    ]);
+    std::fs::write(root.join("release-native-job"), "").unwrap();
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if let Some(request) = f.model.requests.lock().unwrap().get(3).cloned() {
+                let wire = harness_providers::anthropic::build_anthropic_payload(&request, &Default::default()).unwrap();
+                let result: Value = serde_json::from_str(model_view_wire_block(&wire, "native-job-wait")["content"].as_str().unwrap()).unwrap();
+                assert_eq!(result["job"]["state"], "succeeded");
+                assert!(result["output"].as_str().unwrap().contains("native-job-finished"));
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("completion must wake the native model and let it read the result");
+    f.shutdown().await;
+}
+
 fn model_view_wire_block<'a>(wire: &'a Value, id: &str) -> &'a Value {
     wire["messages"].as_array().unwrap().iter()
         .flat_map(|m| m["content"].as_array().into_iter().flatten())
