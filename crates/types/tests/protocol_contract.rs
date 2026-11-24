@@ -232,6 +232,10 @@ fn features_presets_and_individual_toggles_roundtrip() {
     f.tool_surface_mode = ToolSurfaceMode::ClassicTools;
     toggles.push(f);
 
+    let mut f = ultra.clone();
+    f.agy_resident = true;
+    toggles.push(f);
+
     for variant in toggles {
         assert_eq!(variant.matching_preset(), None);
         assert_ne!(variant, ultra);

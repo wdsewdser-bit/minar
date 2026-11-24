@@ -29,6 +29,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     delta_read: false,
     soft_gate: true,
     run_code_desc_v2: false,
+    agy_resident: false,
     tool_surface_mode: "compact_2",
   },
   balanced: {
@@ -52,6 +53,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     delta_read: false,
     soft_gate: false,
     run_code_desc_v2: false,
+    agy_resident: false,
     tool_surface_mode: "classic_tools",
   },
   vanilla_classic: {
@@ -75,6 +77,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     delta_read: false,
     soft_gate: false,
     run_code_desc_v2: false,
+    agy_resident: false,
     tool_surface_mode: "classic_tools",
   },
 };
@@ -142,6 +145,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "receipt_facts", zh: "事实验证回执投影", en: "Fact-Backed Receipt Projection", group: "experimental" },
   { key: "delta_read", zh: "状态化增量读取去重", en: "Stateful Delta-Read Deduplication", group: "experimental" },
   { key: "run_code_desc_v2", zh: "run_code v2 行为范式说明", en: "run_code v2 Description", group: "experimental" },
+  { key: "agy_resident", zh: "AGY 后台常驻交互模式", en: "AGY Resident Interactive Mode", group: "experimental" },
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
@@ -177,6 +181,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     delta_read: raw.delta_read ?? false,
     soft_gate: raw.soft_gate ?? true,
     run_code_desc_v2: raw.run_code_desc_v2 ?? false,
+    agy_resident: raw.agy_resident ?? false,
     tool_surface_mode: raw.tool_surface_mode ?? "compact_2",
   };
 }

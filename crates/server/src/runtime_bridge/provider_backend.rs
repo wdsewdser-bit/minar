@@ -812,15 +812,32 @@ impl RuntimeBackend for ProviderRegistry {
                     auth::now_ms(),
                 );
 
+                let mut agy_resident = false;
+                if let Some(store) = resume_store.as_ref() {
+                    if let Ok(serialized) = store.read_with(|c| {
+                        Ok(c.query_row(
+                            "SELECT features_json FROM session WHERE id=?1",
+                            [&session_id],
+                            |r| r.get::<_, String>(0),
+                        )?)
+                    }) {
+                        if let Ok(features) = serde_json::from_str::<HarnessFeatures>(&serialized) {
+                            agy_resident = features.agy_resident;
+                        }
+                    }
+                }
                 let stream = agy
-                    .run_turn(
+                    .run_turn_with_options(
                         &session_id,
                         &run_id_ev,
                         &request.model_id,
                         ws_root.to_string_lossy().into_owned(),
                         request.system_layers,
                         &user_prompt,
-                        Some(mcp_env),
+                        harness_providers::AgyTurnOptions {
+                            mcp_env: Some(mcp_env),
+                            resident: agy_resident,
+                        },
                         cancel,
                     )
                     .await?;

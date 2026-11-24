@@ -36,8 +36,9 @@ use tokio_util::sync::CancellationToken;
 
 pub use agy_bridge::{
     AgyBridge, AgyBridgeConfig, AgyBucketQuota, AgyCommandRunner, AgyMcpSessionEnv,
-    AgyQuotaSnapshot, AgyStreamParser, QuotaWindow, SpawnedAgyTurn,
-    DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD, HARNESS_MCP_SERVER_NAME,
+    AgyQuotaSnapshot, AgyStreamParser, AgyTurnOptions, QuotaWindow, SpawnedAgyResident,
+    SpawnedAgyTurn, DEFAULT_AGY_MAX_CONCURRENT_TURNS, DEFAULT_TOOL_GRACE_PERIOD,
+    HARNESS_MCP_SERVER_NAME,
 };
 pub use claude_bridge::{
     ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeMcpSessionEnv,

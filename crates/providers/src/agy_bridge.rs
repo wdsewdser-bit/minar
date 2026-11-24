@@ -23,6 +23,10 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{resolve_quota_bucket, BackendControl, BackendStream, BoxFuture, SessionBackendFactory};
 
+#[path = "agy_resident.rs"]
+mod resident;
+pub use resident::*;
+
 /// 默认并发回合上限 / Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
 /// 工具步活跃时 Steer/Cancel 的默认宽限期 / Default grace period while a tool step is ACTIVE.
@@ -57,6 +61,28 @@ pub struct AgyBridgeConfig {
     pub rate_limit_initial_backoff: Duration,
     pub auto_register_mcp: bool,
     pub extra_allow_rules: Vec<String>,
+    /// 常驻交互模式 ConPTY 宿主脚本路径（默认 `bridge/agy/agy-pty.py`）。
+    pub pty_script: Option<PathBuf>,
+    /// Python 解释器路径（默认 `HARNESS_PYTHON_BIN` 或 `python`）。
+    pub python_bin: Option<PathBuf>,
+    /// `~/.gemini/antigravity-cli/settings.json` 路径（用于维护 `trustedWorkspaces`；设为 `None` 时跳过）。
+    pub settings_path: Option<PathBuf>,
+    /// 常驻交互模式 `--log-file` 存放目录（默认系统临时目录）。
+    pub log_dir: Option<PathBuf>,
+    /// 交互回合静默收尾窗口（默认 1.5s）。
+    pub interactive_quiet_period: Duration,
+    /// 交互错误步骤停滞超时（默认 15s）。
+    pub interactive_error_stall_timeout: Duration,
+    /// 常驻交互转录无进展回退超时（默认 45s）。
+    pub transcript_stall_timeout: Duration,
+    /// `/model <id>` 切换确认等待超时（默认 2s）。
+    pub model_switch_timeout: Duration,
+    /// `--conversation` 续跑日志就绪等待上限（默认 5s）。
+    pub resume_ready_timeout: Duration,
+    /// `Esc` 中断确认等待超时（默认 1.5s）。
+    pub esc_interrupt_timeout: Duration,
+    /// `transcript_full.jsonl` 轮询间隔（默认 80ms）。
+    pub transcript_poll_interval: Duration,
 }
 
 impl Default for AgyBridgeConfig {
@@ -80,6 +106,17 @@ impl Default for AgyBridgeConfig {
             rate_limit_initial_backoff: Duration::from_millis(500),
             auto_register_mcp: true,
             extra_allow_rules: Vec::new(),
+            pty_script: default_pty_script(),
+            python_bin: None,
+            settings_path: default_agy_settings_path(),
+            log_dir: None,
+            interactive_quiet_period: DEFAULT_INTERACTIVE_QUIET_PERIOD,
+            interactive_error_stall_timeout: DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT,
+            transcript_stall_timeout: DEFAULT_TRANSCRIPT_STALL_TIMEOUT,
+            model_switch_timeout: DEFAULT_MODEL_SWITCH_TIMEOUT,
+            resume_ready_timeout: DEFAULT_RESUME_READY_TIMEOUT,
+            esc_interrupt_timeout: DEFAULT_ESC_INTERRUPT_TIMEOUT,
+            transcript_poll_interval: DEFAULT_TRANSCRIPT_POLL_INTERVAL,
         }
     }
 }
@@ -721,14 +758,7 @@ pub fn read_new_thinking_from_transcript(
         if step_idx != u64::MAX && seen_steps.contains(&step_idx) {
             continue;
         }
-        let thinking = v
-            .get("thinking")
-            .or_else(|| v.get("thought"))
-            .or_else(|| v.get("thinking_text"))
-            .or_else(|| v.get("reasoning"))
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|s| !s.is_empty());
+        let thinking = AgyStreamParser::extract_step_thinking(&v);
         if let Some(text) = thinking {
             if step_idx != u64::MAX {
                 seen_steps.insert(step_idx);
@@ -804,6 +834,7 @@ pub struct AgyStreamParser {
     pub denied_actions: Vec<Value>,
     pub rate_limited_message: Option<String>,
     seen_thinking_steps: HashSet<u64>,
+    interactive_usage_sum: Option<TokenUsage>,
     raw_sample: String,
 }
 
@@ -829,8 +860,19 @@ impl AgyStreamParser {
             denied_actions: Vec::new(),
             rate_limited_message: None,
             seen_thinking_steps: HashSet::new(),
+            interactive_usage_sum: None,
             raw_sample: String::new(),
         }
+    }
+
+    pub(super) fn extract_step_thinking(v: &Value) -> Option<&str> {
+        v.get("thinking")
+            .or_else(|| v.get("thought"))
+            .or_else(|| v.get("thinking_text"))
+            .or_else(|| v.get("reasoning"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
     }
 
     pub fn poll_thinking(&mut self) -> Vec<Result<BackendEvent,ProviderError>> {
@@ -854,7 +896,7 @@ impl AgyStreamParser {
         }
     }
 
-    fn maybe_capture_conv(
+    pub(super) fn maybe_capture_conv(
         &mut self,
         conv: Option<&str>,
         out: &mut Vec<Result<BackendEvent, ProviderError>>,
@@ -891,6 +933,208 @@ impl AgyStreamParser {
         }
     }
 
+    fn emit_reasoning_step(
+        &mut self,
+        step_index: u64,
+        text: &str,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if step_index != u64::MAX && !self.seen_thinking_steps.insert(step_index) {
+            return;
+        }
+        out.push(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta {
+            text: trimmed.to_owned(),
+        })));
+    }
+
+    fn emit_text_delta(
+        &mut self,
+        text: &str,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        if text.is_empty() {
+            return;
+        }
+        self.emitted_text_any = true;
+        out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
+            text: text.to_owned(),
+        })));
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_tool_step(
+        &mut self,
+        call_suffix: Option<usize>,
+        step_index: u64,
+        raw_tool: &str,
+        params: &Value,
+        state: &str,
+        error_msg: Option<&str>,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        let conv_prefix = self.conversation_id.as_deref().unwrap_or("unknown");
+        let call_id = match call_suffix {
+            Some(idx) if idx > 0 => CallId::new(format!("{conv_prefix}:{step_index}:{idx}")),
+            _ => CallId::new(format!("{conv_prefix}:{step_index}")),
+        };
+        if let Some(cmd_line) = params.get("CommandLine").and_then(Value::as_str) {
+            self.last_tool_command = Some(cmd_line.to_owned());
+        }
+        let (restored_name, restored_input) = restore_mcp_tool_call(raw_tool, params);
+        if state == "ACTIVE" || state == "DONE" || state == "ERROR" {
+            self.had_tool_step = true;
+        }
+        if state == "ACTIVE" {
+            self.active_tool = Some(restored_name.clone());
+            self.last_active_tool = Some(restored_name.clone());
+            out.push(Ok(BackendEvent::Model(ModelEvent::ToolCall {
+                call_id,
+                name: restored_name,
+                input: restored_input,
+            })));
+        } else if state == "DONE" || state == "ERROR" {
+            self.active_tool = None;
+            if state == "ERROR" {
+                if let Some(msg) = error_msg {
+                    if is_rate_limit_text(msg) {
+                        self.rate_limited_message = Some(msg.to_owned());
+                    }
+                }
+            }
+        }
+    }
+
+    fn emit_turn_success(
+        &mut self,
+        fallback_response: Option<&str>,
+        summary_usage: Option<TokenUsage>,
+        poll_transcript_thinking: bool,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        self.saw_result = true;
+        if !self.emitted_text_any {
+            if let Some(resp) = fallback_response {
+                self.emit_text_delta(resp, out);
+            }
+        }
+        if let Some(usage) = summary_usage {
+            out.push(Ok(BackendEvent::Model(ModelEvent::Usage { usage })));
+        }
+        if poll_transcript_thinking {
+            out.extend(self.poll_thinking());
+        }
+        out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
+            finish_reason: "stop".to_owned(),
+            native_finish_reason: Some("SUCCESS".to_owned()),
+        })));
+    }
+
+    fn emit_turn_failure(
+        &mut self,
+        status: &str,
+        err_msg: &str,
+        out: &mut Vec<Result<BackendEvent, ProviderError>>,
+    ) {
+        self.saw_result = true;
+        if is_rate_limit_text(err_msg) {
+            self.rate_limited_message = Some(err_msg.to_owned());
+        }
+        out.push(Err(ProviderError::Protocol {
+            message: format!("agy turn failed (status={status}): {err_msg}"),
+        }));
+    }
+
+    /// 喂入 `transcript_full.jsonl` 单步对象，复用 `stream-json` 同一套事件与工具还原逻辑。
+    pub fn feed_transcript_step(
+        &mut self,
+        conv_id: Option<&str>,
+        step: &Value,
+    ) -> Vec<Result<BackendEvent, ProviderError>> {
+        let mut out = Vec::new();
+        self.maybe_capture_conv(conv_id, &mut out);
+        if self.conversation_id.is_some() {
+            self.saw_init = true;
+        }
+        if is_transcript_error_step(step) {
+            let err = step
+                .get("error")
+                .and_then(Value::as_str)
+                .or_else(|| step.get("error").and_then(|e| e.get("message")).and_then(Value::as_str))
+                .or_else(|| step.get("content").and_then(Value::as_str))
+                .unwrap_or("");
+            if is_rate_limit_text(err) {
+                self.rate_limited_message = Some(err.to_owned());
+            }
+            return out;
+        }
+        let is_done_model = step.get("source").and_then(Value::as_str) == Some("MODEL")
+            && step.get("type").and_then(Value::as_str) == Some("PLANNER_RESPONSE")
+            && step.get("status").and_then(Value::as_str) == Some("DONE");
+        if !is_done_model {
+            return out;
+        }
+
+        let step_index = step.get("step_index").and_then(Value::as_u64).unwrap_or(0);
+        if let Some(thought) = Self::extract_step_thinking(step) {
+            self.emit_reasoning_step(step_index, thought, &mut out);
+        }
+        if let Some(content) = step.get("content").and_then(Value::as_str) {
+            self.emit_text_delta(content, &mut out);
+        }
+        if let Some(tool_calls) = step.get("tool_calls").and_then(Value::as_array) {
+            for (idx, tc) in tool_calls.iter().enumerate() {
+                let raw_tool = tc
+                    .get("name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("tool");
+                let params = tc
+                    .get("args")
+                    .or_else(|| tc.get("parameters"))
+                    .unwrap_or(&Value::Null);
+                self.emit_tool_step(Some(idx), step_index, raw_tool, params, "ACTIVE", None, &mut out);
+                self.active_tool = None;
+            }
+        }
+        if step.get("input_tokens").is_some()
+            || step.get("output_tokens").is_some()
+            || step.get("cache_read_tokens").is_some()
+            || step.get("thinking_tokens").is_some()
+        {
+            let u = self.map_usage(step);
+            match &mut self.interactive_usage_sum {
+                None => self.interactive_usage_sum = Some(u.clone()),
+                Some(acc) => {
+                    acc.input_tokens = acc.input_tokens.saturating_add(u.input_tokens);
+                    acc.output_tokens = acc.output_tokens.saturating_add(u.output_tokens);
+                    acc.cache_read_tokens = acc.cache_read_tokens.saturating_add(u.cache_read_tokens);
+                    acc.reasoning_tokens = match (acc.reasoning_tokens, u.reasoning_tokens) {
+                        (Some(a), Some(b)) => Some(a.saturating_add(b)),
+                        (a, b) => a.or(b),
+                    };
+                }
+            }
+            out.push(Ok(BackendEvent::Model(ModelEvent::Usage { usage: u })));
+        }
+        out
+    }
+
+    /// 结束 `transcript_full.jsonl` 交互回合，发出汇总 `Usage` 与 `Finished`。
+    pub fn finish_transcript_turn(
+        &mut self,
+        conv_id: Option<&str>,
+        final_text: Option<&str>,
+    ) -> Vec<Result<BackendEvent, ProviderError>> {
+        let mut out = Vec::new();
+        self.maybe_capture_conv(conv_id, &mut out);
+        let summary = self.interactive_usage_sum.take();
+        self.emit_turn_success(final_text, summary, false, &mut out);
+        out
+    }
+
     /// 喂入一行 JSONL，返回映射出的 `BackendEvent` 列表。
     pub fn feed_line(&mut self, line: &str) -> Vec<Result<BackendEvent, ProviderError>> {
         let trimmed = line.trim();
@@ -923,15 +1167,10 @@ impl AgyStreamParser {
 
                 match step_type {
                     "agent_response" => {
-                        if (state == "ACTIVE" || state == "DONE")
-                            && su
-                                .get("text_delta")
-                                .and_then(Value::as_str)
-                                .is_some_and(|s| !s.is_empty())
-                        {
-                            let delta = su["text_delta"].as_str().unwrap_or("").to_owned();
-                            self.emitted_text_any = true;
-                            out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta { text: delta })));
+                        if state == "ACTIVE" || state == "DONE" {
+                            if let Some(delta) = su.get("text_delta").and_then(Value::as_str) {
+                                self.emit_text_delta(delta, &mut out);
+                            }
                         }
                         if state == "DONE" {
                             out.extend(self.poll_thinking());
@@ -944,8 +1183,6 @@ impl AgyStreamParser {
                         }
                     }
                     "tool" => {
-                        let conv_prefix = self.conversation_id.as_deref().unwrap_or("unknown");
-                        let call_id = CallId::new(format!("{conv_prefix}:{step_index}"));
                         let info = su.get("tool_info").unwrap_or(&Value::Null);
                         let raw_tool = su
                             .get("tool_name")
@@ -953,36 +1190,11 @@ impl AgyStreamParser {
                             .or_else(|| info.get("name").and_then(Value::as_str))
                             .unwrap_or("tool");
                         let params = info.get("parameters").unwrap_or(&Value::Null);
-                        if let Some(cmd_line) = params.get("CommandLine").and_then(Value::as_str) {
-                            self.last_tool_command = Some(cmd_line.to_owned());
-                        }
-                        let (restored_name, restored_input) = restore_mcp_tool_call(raw_tool, params);
-                        if state == "ACTIVE" || state == "DONE" || state == "ERROR" {
-                            self.had_tool_step = true;
-                        }
-
-                        if state == "ACTIVE" {
-                            self.active_tool = Some(restored_name.clone());
-                            self.last_active_tool = Some(restored_name.clone());
-                            out.push(Ok(BackendEvent::Model(ModelEvent::ToolCall {
-                                call_id,
-                                name: restored_name,
-                                input: restored_input,
-                            })));
-                        } else if state == "DONE" || state == "ERROR" {
-                            self.active_tool = None;
-                            if state == "ERROR" {
-                                if let Some(msg) = info
-                                    .get("error")
-                                    .and_then(|e| e.get("message"))
-                                    .and_then(Value::as_str)
-                                {
-                                    if is_rate_limit_text(msg) {
-                                        self.rate_limited_message = Some(msg.to_owned());
-                                    }
-                                }
-                            }
-                        }
+                        let err_msg = info
+                            .get("error")
+                            .and_then(|e| e.get("message"))
+                            .and_then(Value::as_str);
+                        self.emit_tool_step(None, step_index, raw_tool, params, state, err_msg, &mut out);
                     }
                     _ => {}
                 }
@@ -1040,39 +1252,17 @@ impl AgyStreamParser {
                         .or_else(|| res.get("response").and_then(Value::as_str))
                         .unwrap_or(status)
                         .to_owned();
-                    if is_rate_limit_text(&err_msg) {
-                        self.rate_limited_message = Some(err_msg.clone());
-                    }
-                    out.push(Err(ProviderError::Protocol {
-                        message: format!("agy turn failed (status={status}): {err_msg}"),
-                    }));
+                    self.emit_turn_failure(status, &err_msg, &mut out);
                     return out;
                 }
 
-                if !self.emitted_text_any {
-                    if let Some(resp) = res.get("response").and_then(Value::as_str) {
-                        if !resp.is_empty() {
-                            self.emitted_text_any = true;
-                            out.push(Ok(BackendEvent::Model(ModelEvent::TextDelta {
-                                text: resp.to_owned(),
-                            })));
-                        }
-                    }
-                }
-                // 回合汇总用量必须始终发出：逐步 usage 只用于实时显示，runtime 对同一步流内
-                // 的 usage 按字段取最大值累计，因此最终记账以 result 里的回合汇总为准。
-                // Always emit the turn-level `result.usage`; per-step usage is live-display only
-                // and the runtime merges usage fields by max, so the summary wins at turn end.
-                if let Some(u) = res.get("usage") {
-                    out.push(Ok(BackendEvent::Model(ModelEvent::Usage {
-                        usage: self.map_usage(u),
-                    })));
-                }
-                out.extend(self.poll_thinking());
-                out.push(Ok(BackendEvent::Model(ModelEvent::Finished {
-                    finish_reason: "stop".to_owned(),
-                    native_finish_reason: Some("SUCCESS".to_owned()),
-                })));
+                let summary_usage = res.get("usage").map(|u| self.map_usage(u));
+                self.emit_turn_success(
+                    res.get("response").and_then(Value::as_str),
+                    summary_usage,
+                    true,
+                    &mut out,
+                );
             }
             _ => {}
         }
@@ -1178,6 +1368,20 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
         stdin_payload: &str,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError>;
+    fn spawn_resident(
+        &self,
+        _pty_script: &Path,
+        _agy_bin: &Path,
+        _args: &[String],
+        _cwd: &Path,
+        _screen_log: Option<&Path>,
+        _env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyResident, ProviderError> {
+        Err(ProviderError::Transport {
+            message: "resident interactive mode not supported by this runner".to_owned(),
+            retryable: true,
+        })
+    }
 }
 
 pub struct SpawnedAgyTurn {
@@ -1350,6 +1554,19 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
             kill_fn: Box::new(kill_process_tree),
         })
     }
+
+    fn spawn_resident(
+        &self,
+        pty_script: &Path,
+        agy_bin: &Path,
+        args: &[String],
+        cwd: &Path,
+        screen_log: Option<&Path>,
+        env_vars: &[(String, String)],
+    ) -> Result<SpawnedAgyResident, ProviderError> {
+        let python_bin = resolve_python_bin(None);
+        spawn_system_resident(&python_bin, pty_script, agy_bin, args, cwd, screen_log, env_vars)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -1402,6 +1619,7 @@ pub struct AgyBridge {
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
+    resident_sessions: Arc<Mutex<HashMap<String, ResidentSessionEntry>>>,
     /// 仍在运行的子进程 PID（服务退出清理与 Job Object 兜底共用）。
     /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
     live_pids: Arc<Mutex<HashSet<u32>>>,
@@ -1425,6 +1643,7 @@ impl AgyBridge {
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
+            resident_sessions: Arc::new(Mutex::new(HashMap::new())),
             live_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -1668,6 +1887,19 @@ impl AgyBridge {
         {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
+        let resident_sids: Vec<String> = self
+            .resident_sessions
+            .lock()
+            .expect("resident_sessions")
+            .keys()
+            .cloned()
+            .collect();
+        let mut killed_residents = 0usize;
+        for sid in &resident_sids {
+            if self.close_resident_session(sid) {
+                killed_residents += 1;
+            }
+        }
         let remaining = self.live_child_pids();
         for pid in &remaining {
             kill_process_tree(*pid);
@@ -1682,12 +1914,26 @@ impl AgyBridge {
         for sid in &sids {
             self.close_session(sid);
         }
-        remaining.len()
+        remaining.len() + killed_residents
     }
 
-    /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态。
+    /// 该会话当前是否持有存活的后台常驻交互进程。
+    pub fn has_resident_process(&self, session_id: &str) -> bool {
+        self.resident_sessions
+            .lock()
+            .expect("resident_sessions")
+            .contains_key(session_id)
+    }
+
+    /// 仅关闭指定会话的常驻交互进程（保留会话记忆与 `conversation_id`，供切回 `-p` 模式使用）。
+    pub fn close_resident_session(&self, session_id: &str) -> bool {
+        kill_and_remove_resident(&self.resident_sessions, &self.live_pids, session_id)
+    }
+
+    /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态与常驻进程。
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
+        self.close_resident_session(session_id);
         self.sessions.lock().expect("sessions").remove(session_id);
         self.keepalive_launches.lock().expect("keepalive launches").remove(session_id);
         if let Some(dir) = self.config.agents_dir.as_deref() {
@@ -1764,7 +2010,7 @@ impl AgyBridge {
         })
     }
 
-    /// 启动单个 AGY 回合（自动管理 agent.md、stdin prompt、429 刷新 /usage 与退避、Steer/Cancel 宽限杀树）。
+    /// 启动单个 AGY 回合（默认关闭常驻模式，走单次 `-p` 路径）。
     #[allow(clippy::too_many_arguments)]
     pub fn run_turn(
         &self,
@@ -1777,6 +2023,35 @@ impl AgyBridge {
         mcp_env: Option<AgyMcpSessionEnv>,
         cancel: CancellationToken,
     ) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        self.run_turn_with_options(
+            session_id,
+            run_id,
+            model_id,
+            workspace_root,
+            system_layers,
+            user_prompt,
+            AgyTurnOptions {
+                mcp_env,
+                resident: false,
+            },
+            cancel,
+        )
+    }
+
+    /// 启动单个 AGY 回合（支持 `AgyTurnOptions::resident` 后台常驻交互模式及异常自动回退 `-p` 模式）。
+    #[allow(clippy::too_many_arguments)]
+    pub fn run_turn_with_options(
+        &self,
+        session_id: impl Into<String>,
+        run_id: impl Into<String>,
+        model_id: impl Into<String>,
+        workspace_root: impl Into<String>,
+        system_layers: Vec<String>,
+        user_prompt: impl Into<String>,
+        options: AgyTurnOptions,
+        cancel: CancellationToken,
+    ) -> BoxFuture<Result<BackendStream, ProviderError>> {
+        let AgyTurnOptions { mcp_env, resident } = options;
         let session_id = session_id.into();
         let run_id = run_id.into();
         let model_id = model_id.into();
@@ -1786,6 +2061,7 @@ impl AgyBridge {
         let runner = Arc::clone(&self.runner);
         let concurrency = Arc::clone(&self.concurrency);
         let active_turns = Arc::clone(&self.active_turns);
+        let resident_sessions = Arc::clone(&self.resident_sessions);
         let live_pids = Arc::clone(&self.live_pids);
         let keepalive_launches=Arc::clone(&self.keepalive_launches);
         let usage_probe = Arc::clone(&self.usage_probe);
@@ -1880,7 +2156,7 @@ impl AgyBridge {
                 (g.conversation_id.clone(), prompt, rules)
             };
             let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
-            let stdin_payload = encode_stdin_user_message(&effective_prompt);
+            let mut stdin_payload = encode_stdin_user_message(&effective_prompt);
 
             let mut env_vars = Vec::new();
             let turn_tool_cancel = CancellationToken::new();
@@ -1925,7 +2201,96 @@ impl AgyBridge {
                 let activity = mcp_env.as_ref().map(|mcp| mcp.tool_activity.clone()).unwrap_or_default();
                 let idle_timeout = config.turn_timeout.min(config.idle_timeout);
 
-                loop {
+                let mut run_print_loop = true;
+                if resident {
+                    if let Ok(baseline_args) = build_turn_argv(
+                        &model_id,
+                        &agent_name,
+                        current_conv.as_deref(),
+                        &settings_json,
+                    ) {
+                        keepalive_launches.lock().expect("keepalive launches").insert(
+                            session_id.clone(),
+                            AgyLaunch {
+                                args: baseline_args,
+                                cwd: cwd.clone(),
+                                env: env_vars.clone(),
+                                version: agy_version.clone(),
+                            },
+                        );
+                    }
+                    let outcome = run_resident_turn_attempt(
+                        &config,
+                        &runner,
+                        &resident_sessions,
+                        &live_pids,
+                        &session_state,
+                        &session_id,
+                        &model_id,
+                        &agent_name,
+                        &agy_version,
+                        &cwd,
+                        &settings_json,
+                        &env_vars,
+                        &mcp_env,
+                        &effective_prompt,
+                        current_conv.clone(),
+                        &turn_tool_cancel,
+                        &cancel,
+                        &mut cancel_rx,
+                        &cancel_started_flag,
+                        &ev_tx,
+                    )
+                    .await;
+                    match outcome {
+                        ResidentTurnOutcome::Completed | ResidentTurnOutcome::Cancelled => {
+                            run_print_loop = false;
+                        }
+                        ResidentTurnOutcome::RateLimited {
+                            message,
+                            conv_id: rl_conv,
+                            had_side_effects,
+                            last_tool,
+                        } => {
+                            emit_resident_rate_limited(
+                                &model_id,
+                                message,
+                                rl_conv,
+                                had_side_effects,
+                                last_tool,
+                                &usage_probe,
+                                &session_state,
+                                &ev_tx,
+                            )
+                            .await;
+                            run_print_loop = false;
+                        }
+                        ResidentTurnOutcome::FallbackToPrint {
+                            reason,
+                            conv_id: fb_conv,
+                            had_side_effects,
+                            last_tool,
+                        } => {
+                            apply_fallback_outcome(
+                                &reason,
+                                fb_conv,
+                                had_side_effects,
+                                last_tool,
+                                &session_id,
+                                &effective_prompt,
+                                &mut current_conv,
+                                &mut stdin_payload,
+                                &session_state,
+                                &ev_tx,
+                            );
+                            turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
+                        }
+                    }
+                } else {
+                    kill_and_remove_resident(&resident_sessions, &live_pids, &session_id);
+                }
+
+                while run_print_loop {
                     let args = match build_turn_argv(
                         &model_id,
                         &agent_name,

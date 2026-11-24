@@ -464,6 +464,11 @@ impl RuntimeService {
         }
         if scope == "session" {
             browser::validate_feature_change(initial_browser, &features)?;
+            if !features.agy_resident {
+                if let Some(agy) = self.registry.agy_bridge() {
+                    agy.close_resident_session(&owner_id);
+                }
+            }
         }
         let out = if scope == "session" {
             let sid = owner_id.clone();

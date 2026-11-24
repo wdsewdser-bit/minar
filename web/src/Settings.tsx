@@ -69,6 +69,7 @@ const FLAG_DESC: Record<string, string> = {
   receipt_facts: "生成基于事实验证的操作回执投影（默认关）",
   delta_read: "同会话内对已读文件做状态化增量读取去重（默认关；实验性，long4 对照未见收益，建议关）",
   run_code_desc_v2: "启用新版 run_code v2 行为范式说明，A/B 归因用（默认关）",
+  agy_resident: "同会话复用后台常驻 AGY 交互进程，跳过每轮冷启动，异常自动回退单次模式（默认关）",
 };
 
 export interface SettingsProps {

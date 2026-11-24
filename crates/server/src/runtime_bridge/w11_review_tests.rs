@@ -2137,6 +2137,30 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
+async fn agy_resident_feature_default_off_and_records_provider_warning_on_fallback() {
+ let f=Fixture::new();let mock=Arc::new(AgyMock::new());
+ let bridge=Arc::new(AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,settings_path:None,..Default::default()},mock.clone()));
+ f.service.registry.set_agy_bridge(bridge.clone());
+ f.service.registry.register(ProviderEntry{id:"agy".into(),kind:"agy".into(),base_url:"cli://fixture".into(),models:vec!["gemini-4-hydrogen-low".into()],has_key:true,provider:None});
+ let sid=f.create();
+ f.service.session_update(&f.admin,command("switch-agy-res",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"agy/gemini-4-hydrogen-low","thinking":"low"}}))).await.unwrap();
+ // Turn 1 with default agy_resident=false: goes straight to -p mode, no fallback warning.
+ mock.push(vec![agy_init_line("conv-r1"),agy_result_line("conv-r1","print ok")],Duration::ZERO);
+ f.service.turn_send(&f.admin,command("turn-default-off",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hi"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").is_empty(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+ assert_eq!(f.events(&sid,"run.finished")[0]["status"],"succeeded");
+ assert!(!f.events(&sid,"provider.warning").iter().any(|w|w["message"].as_str().is_some_and(|m|m.contains("AGY_RESIDENT_FALLBACK"))));
+ // Enable agy_resident=true via features.set; AgyMock has no PTY runner so it must warn and fall back to -p cleanly.
+ f.service.features_set(&f.admin,command("enable-res",json!({"scope":"session","id":sid,"patch":{"agy_resident":true}}))).await.unwrap();
+ mock.push(vec![agy_init_line("conv-r1"),agy_result_line("conv-r1","fallback ok")],Duration::ZERO);
+ f.service.turn_send(&f.admin,command("turn-res-fb",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hi2"}]}))).await.unwrap();
+ tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").len()<2{tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();
+ assert_eq!(f.events(&sid,"run.finished")[1]["status"],"succeeded");
+ assert!(f.events(&sid,"provider.warning").iter().any(|w|w["message"].as_str().is_some_and(|m|m.contains("AGY_RESIDENT_FALLBACK"))));
+ bridge.shutdown(Duration::from_secs(1)).await;
+}
+
+#[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn fallback_cache_expiry_uses_actual_agy_backend_and_survives_restart() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());install_agy(&f.service.registry,mock.clone());
  let sid=f.create();

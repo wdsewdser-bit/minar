@@ -29,6 +29,7 @@ export interface HarnessFeatures {
   delta_read: boolean;
   soft_gate: boolean;
   run_code_desc_v2: boolean;
+  agy_resident: boolean;
   tool_surface_mode: ToolSurfaceMode;
 }
 
