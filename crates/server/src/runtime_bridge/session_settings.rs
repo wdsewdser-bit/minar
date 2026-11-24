@@ -729,6 +729,10 @@ impl RuntimeService {
             .map_err(|_| Error::invalid())?;
         let settings_str = serde_json::to_string(&selector)?;
         let selected = validation_router.baseline().clone();
+        let agy_prewarm_model = (selected.provider_id.as_str() == "agy").then(|| {
+            self.registry.capability_table()
+                .expand_model(selected.provider_id.as_str(), "agy", &selected.model_id, selected.thinking)
+        });
         if self
             .registry
             .provider_deleted(selected.provider_id.as_str())
@@ -890,6 +894,13 @@ impl RuntimeService {
                 );
                 self.sessions.lock().expect("sessions").remove(&session_id);
                 return Err(Error::internal());
+            }
+            if let Some(model) = agy_prewarm_model.as_deref() {
+                if let Some(agy) = self.registry.agy_bridge() {
+
+
+                    agy.prewarm_resident_model(&session_id, model);
+                }
             }
         }
         if let Some(f) = features_upd {

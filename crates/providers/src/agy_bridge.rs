@@ -26,6 +26,10 @@ use crate::{resolve_quota_bucket, BackendControl, BackendStream, BoxFuture, Sess
 #[path = "agy_resident.rs"]
 mod resident;
 pub use resident::*;
+#[path = "agy_resident_stream.rs"]
+mod resident_stream;
+pub use resident_stream::{ResidentStdin, SpawnedAgyResident};
+use resident_stream::{kill_and_remove_resident, run_resident_turn_attempt, spawn_system_resident, Residents};
 
 /// 默认并发回合上限 / Default max concurrent agy turn processes.
 pub const DEFAULT_AGY_MAX_CONCURRENT_TURNS: usize = 16;
@@ -1371,17 +1375,12 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
     /// An error must mean AGY could not have received an argv-supplied prompt.
     fn spawn_resident(
         &self,
-        _pty_script: &Path,
         _agy_bin: &Path,
         _args: &[String],
         _cwd: &Path,
-        _screen_log: Option<&Path>,
         _env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyResident, ProviderError> {
-        Err(ProviderError::Transport {
-            message: "resident interactive mode not supported by this runner".to_owned(),
-            retryable: true,
-        })
+        Err(ProviderError::Transport { message: "resident stream mode not supported by this runner".into(), retryable: true })
     }
 }
 
@@ -1557,16 +1556,9 @@ impl AgyCommandRunner for SystemAgyCommandRunner {
     }
 
     fn spawn_resident(
-        &self,
-        pty_script: &Path,
-        agy_bin: &Path,
-        args: &[String],
-        cwd: &Path,
-        screen_log: Option<&Path>,
-        env_vars: &[(String, String)],
+        &self, agy_bin: &Path, args: &[String], cwd: &Path, env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyResident, ProviderError> {
-        let python_bin = resolve_python_bin(None);
-        spawn_system_resident(&python_bin, pty_script, agy_bin, args, cwd, screen_log, env_vars)
+        spawn_system_resident(agy_bin, args, cwd, env_vars)
     }
 }
 
@@ -1622,7 +1614,7 @@ pub struct AgyBridge {
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
-    resident_sessions: Arc<Mutex<HashMap<String, ResidentSessionEntry>>>,
+    resident_sessions: Residents,
     disabled_residents: Arc<Mutex<HashSet<String>>>,
     /// 仍在运行的子进程 PID（服务退出清理与 Job Object 兜底共用）。
     /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
@@ -1949,7 +1941,14 @@ impl AgyBridge {
         kill_and_remove_resident(&self.resident_sessions, session_id)
     }
 
-    /// Apply the committed setting and retire the current PTY without cancelling its turn.
+    /// Replace an idle resident with a shared prewarm slot after model commit.
+    pub fn prewarm_resident_model(&self, session_id: &str, model: &str) {
+        let turns = self.active_turns.lock().expect("active_turns");
+        if turns.contains_key(session_id) { return; }
+        resident_stream::prewarm_model(&self.config, &self.runner, &self.resident_sessions, session_id, model);
+    }
+
+    /// Apply the committed setting and retire the current resident without cancelling its turn.
     pub fn set_resident_enabled(&self, session_id: &str, enabled: bool) {
         let turns = self.active_turns.lock().expect("active_turns");
         let mut disabled = self.disabled_residents.lock().expect("disabled_residents");
@@ -2281,6 +2280,7 @@ impl AgyBridge {
                         &cancel,
                         &mut cancel_rx,
                         &cancel_started_flag,
+                        retire_resident.as_deref().expect("resident control"),
                         &ev_tx,
                     )
                     .await;
