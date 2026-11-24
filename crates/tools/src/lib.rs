@@ -61,7 +61,8 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{
-    fold_failed_bash_in_run_code_logs, fold_failed_bash_in_run_code_value, project_tool_result,
+    compact_file_mutation_ack, fold_failed_bash_in_run_code_logs, fold_failed_bash_in_run_code_value,
+    object_object_log_hint, project_file_mutation_ack, project_tool_result,
     project_tool_result_js_additive, project_tool_result_with_context,
     project_tool_result_with_features,
 };

@@ -444,7 +444,9 @@ impl SessionRunCodeHost {
             };
             result.map(|(value, images)| {
                     self.images.extend(images);
-                    let val = if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
+                    let val = if feat.compact_edit_ack && is_file_write_tool(tool) {
+                        harness_tools::project_file_mutation_ack(tool, &value).into_owned()
+                    } else if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
                         && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
                     {
                         harness_tools::project_tool_result_js_additive(
@@ -492,11 +494,19 @@ impl SessionRunCodeHost {
 /// applied_changes 的模型视图：去掉 unified_diff 全文和 blake3（模型刚写过这些改动，回显全文是重复上下文），
 /// 只留路径、操作、版本与改动行范围；界面/事件仍用完整结构。
 /// Model view of applied_changes: drop the full unified_diff and blake3 hashes, keep path/op/revs and hunk ranges.
-pub(super) fn model_view_applied_changes(changes: &[harness_tools::FileMutationResult]) -> Value {
+pub(super) fn model_view_applied_changes(
+    changes: &[harness_tools::FileMutationResult],
+    compact: bool,
+) -> Value {
     Value::Array(
         changes
             .iter()
             .map(|c| {
+                if compact {
+                    return harness_tools::compact_file_mutation_ack(
+                        &c.path, Some(&c.after_rev_short), &c.unified_diff,
+                    );
+                }
                 let (mut added, mut removed) = (0usize, 0usize);
                 let mut hunks: Vec<String> = Vec::new();
                 for line in c.unified_diff.lines() {
@@ -529,10 +539,29 @@ pub(super) fn model_view_applied_changes(changes: &[harness_tools::FileMutationR
     )
 }
 
+/// Optional model-only log projection; audit still sees the original logs.
+pub(super) fn model_view_run_code_logs<'a>(
+    logs: &'a [String],
+    features: &HarnessFeatures,
+) -> std::borrow::Cow<'a, [String]> {
+    let mut projected = if features.failed_bash_fold && !logs.is_empty() {
+        std::borrow::Cow::Owned(harness_tools::fold_failed_bash_in_run_code_logs(logs))
+    } else {
+        std::borrow::Cow::Borrowed(logs)
+    };
+    if features.object_object_hint {
+        if let Some(hint) = harness_tools::object_object_log_hint(logs) {
+            projected.to_mut().push(hint);
+        }
+    }
+    projected
+}
+
 pub(super) fn format_run_code_failure_json(
     err: &RunCodeErrorInfo,
     logs: &[String],
     report: Option<&BatchReport>,
+    compact_edit_ack: bool,
 ) -> String {
     let mut err_obj = serde_json::Map::new();
     err_obj.insert("code".to_owned(), json!(err.code));
@@ -554,7 +583,10 @@ pub(super) fn format_run_code_failure_json(
     }
     if let Some(report) = report {
         if !report.changes.is_empty() {
-            out_obj.insert("applied_changes".to_owned(), model_view_applied_changes(&report.changes));
+            out_obj.insert(
+                "applied_changes".to_owned(),
+                model_view_applied_changes(&report.changes, compact_edit_ack),
+            );
             out_obj.insert("applied_writes_retained".to_owned(), Value::Bool(true));
             out_obj.insert(
                 "note".to_owned(),
@@ -827,17 +859,28 @@ mod tests {
             .execute(
                 CallId::new("rc-e2e-fail"),
                 "run_code".into(),
-                json!({ "code": "await h.read('sample.txt'); throw new Error('boom');", "rationale": "Verify failed run_code still records h_summary." }),
+                json!({ "code": "await h.read('sample.txt'); await h.write('before-throw.txt', 'retained'); console.log([{}, {}, {}].join(' ')); throw new Error('boom');", "rationale": "Verify failed run_code still records h_summary." }),
                 CancellationToken::new(),
             )
             .await;
         assert!(fail_res.is_error);
+        let failure: Value = serde_json::from_str(&fail_res.output).unwrap();
+        let logs = failure["logs"].as_array().unwrap();
+        assert_eq!(logs.len(), 2);
+        assert_eq!(logs[0], "[object Object] [object Object] [object Object]");
+        assert!(logs[1].as_str().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
+        assert_eq!(failure["applied_writes_retained"], true);
+        let ack = &failure["applied_changes"][0];
+        assert_eq!(ack["path"], "before-throw.txt");
+        assert_eq!(ack["ok"], true);
+        assert!(ack.get("change_id").is_none() && ack.get("hunks").is_none());
         let fail_ev = f
             .events(&sid, "tool.state")
             .into_iter()
             .find(|e| e["call_id"] == "rc-e2e-fail" && e["state"] == "failed")
             .expect("failed event");
-        assert_eq!(fail_ev["h_summary"]["total_calls"], 1);
+        assert_eq!(fail_ev["h_summary"]["total_calls"], 2);
+        assert_eq!(fail_ev["h_summary"]["by_tool"]["write"], 1);
         assert_eq!(fail_ev["h_summary"]["by_tool"]["read"], 1);
         assert_eq!(fail_ev["h_summary"]["error_count"], 0);
     }
@@ -847,6 +890,18 @@ mod tests {
 mod model_view_changes_tests {
     use super::*;
     #[test]
+    fn object_hint_appends_only_to_model_logs_when_enabled() {
+        let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];
+        let features = HarnessFeatures::default();
+        let projected = model_view_run_code_logs(&raw, &features);
+        assert_eq!(&projected[..raw.len()], raw.as_slice());
+        assert_eq!(projected.len(), raw.len() + 1);
+        assert!(projected.last().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
+        let off = HarnessFeatures { object_object_hint: false, ..features };
+        assert!(matches!(model_view_run_code_logs(&raw, &off), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
     fn model_view_drops_diff_keeps_revs_and_hunks() {
         let c: harness_tools::FileMutationResult = serde_json::from_value(json!({
             "change_id": "c1", "path": "a.py", "operation": "replace",
@@ -854,7 +909,11 @@ mod model_view_changes_tests {
             "after_rev_short": "r1", "after_blake3": "b1",
             "unified_diff": "--- a/a.py\n+++ b/a.py\n@@ -3,2 +3,3 @@\n x\n-y\n+y2\n+z\n"
         })).unwrap();
-        let v = model_view_applied_changes(&[c]);
+        let changes = [c];
+        let v = model_view_applied_changes(&changes, false);
+        assert_eq!(model_view_applied_changes(&changes, true), json!([
+            {"path":"a.py", "ok":true, "after_rev_short":"r1", "line_range":[4,5]}
+        ]));
         let o = &v[0];
         assert!(o.get("unified_diff").is_none() && o.get("after_blake3").is_none());
         assert_eq!(o["after_rev_short"], "r1");

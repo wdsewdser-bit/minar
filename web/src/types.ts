@@ -30,6 +30,8 @@ export interface HarnessFeatures {
   soft_gate: boolean;
   run_code_desc_v2: boolean;
   agy_resident: boolean;
+  compact_edit_ack: boolean;
+  object_object_hint: boolean;
   tool_surface_mode: ToolSurfaceMode;
 }
 

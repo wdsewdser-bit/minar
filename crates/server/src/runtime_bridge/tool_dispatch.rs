@@ -810,23 +810,25 @@ impl SessionToolRunner {
                                 );
                                 // 模型只看 applied_changes 的精简视图与 failed_bash_fold 折叠视图；事件与界面保留完整信息。
                                 // The model sees the compact applied_changes view and folded failed-bash view; events and UI keep full data.
-                                let need_model_view = !report.changes.is_empty() || features.failed_bash_fold;
+                                let model_logs = super::run_code_host::model_view_run_code_logs(&outcome.logs, &features);
+                                let need_model_view = !report.changes.is_empty()
+                                    || features.failed_bash_fold
+                                    || matches!(model_logs, std::borrow::Cow::Owned(_));
                                 let out_str = if !need_model_view {
                                     out_str
                                 } else {
                                     let mut model_val = out_val.clone();
                                     if !report.changes.is_empty() {
                                         model_val["applied_changes"] =
-                                            super::run_code_host::model_view_applied_changes(&report.changes);
+                                            super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
                                     }
                                     if features.failed_bash_fold {
                                         if let Some(v) = model_val.get_mut("value") {
                                             harness_tools::fold_failed_bash_in_run_code_value(v);
                                         }
-                                        if !outcome.logs.is_empty() {
-                                            let folded_logs = harness_tools::fold_failed_bash_in_run_code_logs(&outcome.logs);
-                                            model_val["logs"] = json!(folded_logs);
-                                        }
+                                    }
+                                    if let std::borrow::Cow::Owned(logs) = model_logs {
+                                        model_val["logs"] = json!(logs);
                                     }
                                     serde_json::to_string(&model_val).unwrap_or(out_str)
                                 };
@@ -863,15 +865,12 @@ impl SessionToolRunner {
                                     detail: None,
                                 });
                                 let err_summary = format!("{}: {}", err.code, err.message);
-                                let model_logs = if features.failed_bash_fold {
-                                    harness_tools::fold_failed_bash_in_run_code_logs(&outcome.logs)
-                                } else {
-                                    outcome.logs.clone()
-                                };
+                                let model_logs = super::run_code_host::model_view_run_code_logs(&outcome.logs, &features);
                                 let out_str = format_run_code_failure_json(
                                     &err,
                                     &model_logs,
                                     Some(&report),
+                                    features.compact_edit_ack,
                                 );
                                 append_observed_event(
                                     &dispatcher,
@@ -919,7 +918,7 @@ impl SessionToolRunner {
                                 let err_summary =
                                     format!("{}: {}", err_info.code, err_info.message);
                                 let out_str =
-                                    format_run_code_failure_json(&err_info, &[], Some(&report));
+                                    format_run_code_failure_json(&err_info, &[], Some(&report), features.compact_edit_ack);
                                 append_observed_event(
                                     &dispatcher,
                                     &session_id,
@@ -965,7 +964,7 @@ impl SessionToolRunner {
                     Err(err) => {
                         let err_info = encode_tools_error_info(&err);
                         let err_summary = format!("{}: {}", err_info.code, err_info.message);
-                        let out_str = format_run_code_failure_json(&err_info, &[], None);
+                        let out_str = format_run_code_failure_json(&err_info, &[], None, features.compact_edit_ack);
                         append_observed_event(
                             &dispatcher,
                             &session_id,

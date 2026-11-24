@@ -88,6 +88,12 @@ pub struct HarnessFeatures {
     /// AGY 后台常驻交互模式（默认关闭）/ AGY background resident interactive mode (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_resident")]
     pub agy_resident: bool,
+    /// 精简模型可见的文件写入回执；不改变写入日志或回滚数据。
+    #[serde(default = "crate::browser::default_enabled", alias = "enable_compact_edit_ack")]
+    pub compact_edit_ack: bool,
+    /// run_code 日志反复出现 [object Object] 时向模型提示。
+    #[serde(default = "crate::browser::default_enabled", alias = "enable_object_object_hint")]
+    pub object_object_hint: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -117,6 +123,8 @@ impl HarnessFeatures {
             soft_gate: true,
             run_code_desc_v2: false,
             agy_resident: false,
+            compact_edit_ack: true,
+            object_object_hint: true,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -145,6 +153,8 @@ impl HarnessFeatures {
             soft_gate: false,
             run_code_desc_v2: false,
             agy_resident: false,
+            compact_edit_ack: false,
+            object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -173,6 +183,8 @@ impl HarnessFeatures {
             soft_gate: false,
             run_code_desc_v2: false,
             agy_resident: false,
+            compact_edit_ack: false,
+            object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -260,6 +272,12 @@ impl HarnessFeatures {
         if let Some(v) = patch.agy_resident {
             self.agy_resident = v;
         }
+        if let Some(v) = patch.compact_edit_ack {
+            self.compact_edit_ack = v;
+        }
+        if let Some(v) = patch.object_object_hint {
+            self.object_object_hint = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -317,6 +335,10 @@ pub struct HarnessFeaturesPatch {
     pub run_code_desc_v2: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_agy_resident")]
     pub agy_resident: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_compact_edit_ack")]
+    pub compact_edit_ack: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_object_object_hint")]
+    pub object_object_hint: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -884,6 +906,24 @@ mod patch_completeness_tests {
         assert!(f.run_code_desc_v2);
         let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_run_code_desc_v2": true})).unwrap();
         assert_eq!(alias.run_code_desc_v2, Some(true));
+    }
+
+    #[test]
+    fn output_features_default_on_and_allow_explicit_false() {
+        let default = HarnessFeatures::default();
+        let mut legacy = serde_json::to_value(default).unwrap();
+        legacy.as_object_mut().unwrap().remove("compact_edit_ack");
+        legacy.as_object_mut().unwrap().remove("object_object_hint");
+        let mut features: HarnessFeatures = serde_json::from_value(legacy).unwrap();
+        assert!(features.compact_edit_ack && features.object_object_hint);
+        let patch: HarnessFeaturesPatch = serde_json::from_value(json!({
+            "enable_compact_edit_ack": false, "enable_object_object_hint": false,
+        })).unwrap();
+        features.apply_patch(&patch);
+        assert!(!features.compact_edit_ack && !features.object_object_hint);
+        assert_eq!(serde_json::from_value::<HarnessFeatures>(serde_json::to_value(&features).unwrap()).unwrap(), features);
+        let vanilla = HarnessFeatures::vanilla_classic();
+        assert!(!vanilla.compact_edit_ack && !vanilla.object_object_hint);
     }
 
     #[test]

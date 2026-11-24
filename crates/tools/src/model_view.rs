@@ -5,7 +5,7 @@ use std::path::Path;
 
 use harness_types::{BlobRef, HarnessFeatures};
 use serde::Deserialize;
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 
 use crate::exec::combine_streams;
 use crate::output_summary::{append_bash_output_summary, project_bash_output_summary};
@@ -55,7 +55,15 @@ pub fn project_tool_result_with_context<'a>(
     if matches!(tool_name, "evidence_slice" | "h.evidence_slice") {
         return Cow::Borrowed(raw_value);
     }
-    let base = project_tool_result(tool_name, raw_value);
+    let compact = if features.compact_edit_ack {
+        project_file_mutation_ack(tool_name, raw_value)
+    } else {
+        Cow::Borrowed(raw_value)
+    };
+    let base = match compact {
+        Cow::Borrowed(_) => project_tool_result(tool_name, raw_value),
+        owned => owned,
+    };
     let after_hint = strip_unreachable_evidence_hint(tool_name, features, base);
     let after_fold = if features.failed_bash_fold {
         fold_failed_bash_streams(tool_name, raw_value, after_hint)
@@ -76,6 +84,56 @@ pub fn project_tool_result_with_context<'a>(
         return after_bundle;
     }
     project_receipt_facts_for_tool(tool_name, raw_value, after_bundle, workspace_root)
+}
+
+/// Project only successful write receipts; leave rejection details and the raw receipt untouched.
+pub fn project_file_mutation_ack<'a>(tool_name: &str, raw: &'a Value) -> Cow<'a, Value> {
+    if matches!(tool_name, "edit" | "h.edit" | "write" | "h.write") {
+        if let (Some(path), Some(diff), Some(_)) = (
+            raw["path"].as_str(),
+            raw["unified_diff"].as_str(),
+            raw["change_id"].as_str(),
+        ) {
+            return Cow::Owned(compact_file_mutation_ack(path, raw["after_rev_short"].as_str(), diff));
+        }
+    }
+    Cow::Borrowed(raw)
+}
+
+/// One bounded span on the new side, using the deletion position for removed
+/// lines. No-op writes have no line range.
+pub fn compact_file_mutation_ack(path: &str, rev: Option<&str>, diff: &str) -> Value {
+    let mut ack = json!({ "path": path, "ok": true });
+    if let Some(rev) = rev.filter(|s| !s.is_empty()) {
+        ack["after_rev_short"] = json!(rev);
+    }
+    let mut next = None;
+    let mut range: Option<[usize; 2]> = None;
+    for line in diff.lines() {
+        if let Some(header) = line.strip_prefix("@@ ") {
+            next = header.split_whitespace().nth(1)
+                .and_then(|new| new.strip_prefix('+'))
+                .and_then(|new| {
+                    let (start, count) = new.split_once(',').unwrap_or((new, "1"));
+                    let start = start.parse::<usize>().ok()?;
+                    Some(if count == "0" { start.saturating_add(1) } else { start })
+                });
+        } else if let Some(n) = next {
+            let kind = line.as_bytes().first().copied();
+            if matches!(kind, Some(b'+' | b'-')) {
+                let bounds = range.get_or_insert([n, n]);
+                bounds[0] = bounds[0].min(n);
+                bounds[1] = bounds[1].max(n);
+            }
+            if matches!(kind, Some(b' ' | b'+')) {
+                next = Some(n.saturating_add(1));
+            }
+        }
+    }
+    if let Some(range) = range {
+        ack["line_range"] = json!(range);
+    }
+    ack
 }
 
 /// JS 宿主视图投影：只追加结构化辅助字段（pytest_summary / trace_bundling / receipt_facts），
@@ -174,6 +232,14 @@ pub fn fold_failed_bash_in_run_code_logs(logs: &[String]) -> Vec<String> {
             line.clone()
         })
         .collect()
+}
+
+/// Detect lossy string coercion in the original console logs, not in return values.
+pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
+    let count: usize = logs.iter().map(|log| log.matches("[object Object]").count()).sum();
+    (count >= 3).then(|| format!(
+        "提示：输出里有 {count} 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"
+    ))
 }
 
 fn strip_unreachable_evidence_hint<'a>(
@@ -312,6 +378,38 @@ fn bash_output_matches(raw: &Map<String, Value>) -> Option<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn object_object_hint_counts_occurrences_not_log_entries() {
+        let twice = "[object Object]\n[object Object]".to_owned();
+        assert_eq!(object_object_log_hint(&[]), None);
+        assert_eq!(object_object_log_hint(std::slice::from_ref(&twice)), None);
+        assert_eq!(
+            object_object_log_hint(&[twice.clone(), "x=[object Object]".to_owned()]).as_deref(),
+            Some("提示：输出里有 3 处 [object Object]，是对象被转成了字符串（如 join/模板字符串），改用 JSON.stringify(x) 或直接 console.log(x)"),
+        );
+        assert!(object_object_log_hint(&[twice.clone(), twice]).unwrap().contains("4 处"));
+    }
+
+    #[test]
+    fn compact_write_projection_preserves_raw_receipt_and_errors() {
+        let raw = json!({
+            "path": "a.txt", "change_id": "change-1", "before_rev_short": "from",
+            "after_rev_short": "to", "after_blake3": "hash",
+            "unified_diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n a\n-b\n++++actual content\n c\n@@ -10 +10,0 @@\n-z\n",
+        });
+        let features = HarnessFeatures::default();
+        for tool in ["write", "h.write", "edit", "h.edit"] {
+            assert_eq!(project_tool_result_with_features(tool, &raw, &features).as_ref(),
+                &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]}));
+        }
+        let off = HarnessFeatures { compact_edit_ack: false, ..features };
+        assert!(matches!(project_tool_result_with_features("edit", &raw, &off), Cow::Borrowed(_)));
+        assert_eq!(raw["change_id"], "change-1");
+        let error = json!({"code":"STALE_REVISION", "detail":{"actual_rev_short":"latest"}});
+        assert!(matches!(project_file_mutation_ack("h.edit", &error), Cow::Borrowed(_)));
+        assert_eq!(compact_file_mutation_ack("zero", None, ""), json!({"path":"zero", "ok":true}));
+    }
 
     fn read_fixture() -> Value {
         json!({"path":"sample.rs", "start_line":3, "end_line":6, "total_lines":8,

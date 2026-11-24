@@ -161,10 +161,11 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
         if (!r.content.includes("preserve") || !b.stdout.includes("ptc-ok stdout")) {{
             throw new Error("script must see raw content and stdout");
         }}
-        await h.write("ptc-out.txt", "written from ptc\n");
+        const receipt = await h.write("ptc-out.txt", "written from ptc\n");
+        console.log([{{ a: 1 }}, {{ b: 2 }}, {{ c: 3 }}].join("\n"));
         console.log(r);
         console.log({{ bash: b }});
-        return {{ read: r, nested: [{{ bash: b }}] }};
+        return {{ read: r, nested: [{{ bash: b }}], receipt }};
         "#
     );
     f.model.scripts.lock().unwrap().extend([
@@ -195,14 +196,34 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     assert!(sent_val["value"]["nested"][0]["bash"]["output"].as_str().unwrap().contains("ptc-ok stdout line"));
 
     let logs = sent_val["logs"].as_array().unwrap();
-    assert_eq!(logs.len(), 2);
-    let log0: Value = serde_json::from_str(logs[0].as_str().unwrap()).unwrap();
+    assert_eq!(logs.len(), 4);
+    assert_eq!(logs[0], "[object Object]\n[object Object]\n[object Object]");
+    assert!(logs[3].as_str().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
+    let log0: Value = serde_json::from_str(logs[1].as_str().unwrap()).unwrap();
     assert!(log0.get("content").is_none());
     assert!(log0["numbered_content"].is_string());
-    let log1: Value = serde_json::from_str(logs[1].as_str().unwrap()).unwrap();
+    let log1: Value = serde_json::from_str(logs[2].as_str().unwrap()).unwrap();
     assert!(log1["bash"].get("stdout").is_none());
     assert!(log1["bash"].get("stderr").is_none());
-    assert_eq!(sent_val["applied_changes"][0]["path"], "ptc-out.txt");
+    let compact = &sent_val["applied_changes"][0];
+    assert_eq!(compact, &sent_val["value"]["receipt"]);
+    assert_eq!(compact["path"], "ptc-out.txt");
+    assert_eq!(compact["ok"], true);
+    assert_eq!(compact["line_range"], json!([1, 1]));
+    assert!(compact["after_rev_short"].is_string());
+    assert!(compact.get("hunks").is_none() && compact.get("change_id").is_none());
+
+    let events = f.events(&sid, "tool.state");
+    let event = events.iter().find(|e| e["call_id"] == "ptc-run-1" && e["state"] == "completed").unwrap();
+    let raw: Value = serde_json::from_str(event["output"].as_str().unwrap()).unwrap();
+    assert_eq!(raw["logs"].as_array().unwrap().len(), 3);
+    let change: harness_tools::FileMutationResult = serde_json::from_value(raw["applied_changes"][0].clone()).unwrap();
+    let previous = super::run_code_host::model_view_applied_changes(&[change], false);
+    let previous = previous[0].to_string();
+    let compact = compact.to_string();
+    assert!(compact.chars().count() < previous.chars().count());
+    println!("EDIT_ACK sample (same write; chars): {} -> {}\nold: {}\nnew: {}",
+        previous.chars().count(), compact.chars().count(), previous, compact);
 
     f.shutdown().await;
 }

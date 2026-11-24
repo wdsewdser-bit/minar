@@ -108,7 +108,9 @@ impl RunCodeHost for ToolGateway {
     ) -> Result<Value, ToolsError> {
         let val = self.call_tool_with_cancel(tool, args, cancel)?;
         let feat = self.features().clone();
-        if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
+        if feat.compact_edit_ack && matches!(tool, "edit" | "h.edit" | "write" | "h.write") {
+            Ok(crate::project_file_mutation_ack(tool, &val).into_owned())
+        } else if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
             && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
         {
             Ok(
