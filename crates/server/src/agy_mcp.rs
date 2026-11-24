@@ -281,14 +281,19 @@ impl AgyMcpServer {
             let wanted: std::collections::HashSet<&str> = builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
             tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "run_code" || wanted.contains(n)));
         }
-        // 会话开了 run_code_desc_v2 时，桥目录也要用 v2 说明；否则固定内置定义会把它静默换回 v1。
-        // Carry the session's v2 run_code description into the bridge catalog (readonly keeps its own text).
-        let v2 = harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end();
-        let wants_v2 = schema["tools"].as_array().into_iter().flatten()
-            .any(|t| t["name"] == "run_code" && t["description"] == v2);
-        if wants_v2 && reg.tool_runner.readonly_tool_access().is_none() {
-            if let Some(rc) = tools.iter_mut().find(|t| t["name"] == "run_code") {
-                rc["description"] = json!(v2);
+        // 会话工具面里的 run_code 说明（v2 范式、按开关追加的字段说明）要原样带进桥目录；
+        // 否则固定内置定义会把它静默换回 v1。只读会话保留自己的说明。
+        // Carry the session's run_code description (v2 text, feature notes) into the bridge catalog (readonly keeps its own text).
+        let session_desc = schema["tools"].as_array().into_iter().flatten()
+            .find(|t| t["name"] == "run_code")
+            .and_then(|t| t["description"].as_str());
+        if let Some(desc) = session_desc {
+            if reg.tool_runner.readonly_tool_access().is_none() {
+                if let Some(rc) = tools.iter_mut().find(|t| t["name"] == "run_code") {
+                    if rc["description"].as_str() != Some(desc) {
+                        rc["description"] = json!(desc);
+                    }
+                }
             }
         }
         if reg.tool_runner.readonly_tool_access().is_none() {
@@ -659,6 +664,13 @@ mod tests {
         let off = harness_types::HarnessFeatures::ultra_saver();
         assert_eq!(desc(&on), harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end());
         assert_ne!(desc(&off), desc(&on));
+        // 按开关追加的字段说明也要进桥目录 / Feature notes reach the bridge catalog too.
+        let mut extras = harness_types::HarnessFeatures::ultra_saver();
+        extras.receipt_facts = true;
+        extras.targeted_verify = true;
+        let with_notes = desc(&extras);
+        assert!(with_notes.starts_with(&desc(&off)));
+        assert!(with_notes.contains("receipt_facts") && with_notes.contains("h.verify_targets"));
     }
 
     #[tokio::test]

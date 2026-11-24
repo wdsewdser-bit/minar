@@ -3642,7 +3642,8 @@ async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
     assert!(!HarnessFeatures::vanilla_classic().receipt_facts);
     assert!(!HarnessFeatures::from_preset(FeaturePreset::Balanced).receipt_facts);
 
-    // 2. Enabling receipt_facts does not alter tool_surface_for_features (cache prefix stays stable)
+    // 2. Enabling receipt_facts only appends a field note to the run_code description;
+    //    every other tool definition stays byte-identical (the note is what lets the model use the field).
     let mut off = HarnessFeatures::default();
     let mut on = off.clone();
     on.apply_patch(&HarnessFeaturesPatch {
@@ -3650,11 +3651,23 @@ async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
         ..Default::default()
     });
     assert!(on.receipt_facts);
-    assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
+    let same_but_run_code_note = |off: &HarnessFeatures, on: &HarnessFeatures| {
+        let a = tool_surface_for_features(off);
+        let mut b = tool_surface_for_features(on);
+        for (ta, tb) in a["tools"].as_array().unwrap().iter().zip(b["tools"].as_array_mut().unwrap().iter_mut()) {
+            if ta["name"] == "run_code" {
+                let (da, db) = (ta["description"].as_str().unwrap(), tb["description"].as_str().unwrap());
+                assert!(db.starts_with(da) && db.contains("receipt_facts"));
+                tb["description"] = ta["description"].clone();
+            }
+        }
+        assert_eq!(a, b);
+    };
+    same_but_run_code_note(&off, &on);
 
     off.tool_surface_mode = ToolSurfaceMode::ClassicTools;
     on.tool_surface_mode = ToolSurfaceMode::ClassicTools;
-    assert_eq!(tool_surface_for_features(&off), tool_surface_for_features(&on));
+    same_but_run_code_note(&off, &on);
 }
 
 #[tokio::test]
@@ -3930,4 +3943,34 @@ async fn p2_delta_read_default_off_classic_and_ptc_byte_for_byte_and_on_lifecycl
     assert!(pv2["value"]["forced"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
 
     f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_code_h_bash_carries_js_additive_fields() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("fail.js"), "console.log('collected 1 items');console.log('FAILED tests/t.py::test_x - AssertionError');console.log('==== 1 failed in 0.01s ====');process.exit(1);").unwrap();
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft.pytest_summary = true;
+        ft.trace_bundling = true;
+        ft.receipt_facts = true;
+        ft
+    }));
+    let runner = SessionToolRunner::new(
+        sid.clone(), "isolated".into(), root.clone(), f.service.store.clone(), feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())), f.service.dispatcher.clone(), f.service.permissions.clone(),
+    );
+    let res = runner
+        .execute(
+            CallId::new("rc-additive"),
+            "run_code".into(),
+            json!({ "code": "const r = await h.bash('node fail.js'); return Object.keys(r).sort().join(',');", "timeout_ms": 15000 }),
+            CancellationToken::new(),
+        )
+        .await;
+    eprintln!("RUN_CODE_KEYS_OUTPUT={}", res.output);
+    assert!(res.output.contains("receipt_facts"), "receipt_facts missing: {}", res.output);
 }

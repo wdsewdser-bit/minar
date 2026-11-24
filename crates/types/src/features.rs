@@ -542,10 +542,46 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
             rc["description"] = json!(RUN_CODE_DESCRIPTION_V2.trim_end());
         }
     }
+    let notes = run_code_feature_notes(features);
+    if !notes.is_empty() {
+        if let Some(rc) = surface["tools"]
+            .as_array_mut()
+            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "run_code"))
+        {
+            let base = rc["description"].as_str().unwrap_or_default().to_owned();
+            rc["description"] = json!(format!("{base}{notes}"));
+        }
+    }
     for tool in surface["tools"].as_array_mut().expect("tool list") {
         apply_rationale_schema(tool, features.enable_rationale);
     }
     surface
+}
+
+/// 开关打开时追加到 run_code 说明末尾的字段与 helper 说明；全关时返回空串，说明逐字节不变。
+/// 这些字段只挂在脚本拿到的返回对象上，不写进说明模型就不会去读（p13 实测 0 次使用）。
+/// Notes appended to the run_code description for enabled extras; empty (byte-identical) when all are off.
+pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
+    let mut lines: Vec<&str> = Vec::new();
+    if features.pytest_summary {
+        lines.push("- h.bash results for pytest-style output also carry parsed_ok and summary {passed, failed, failed_tests, ...}; read b.summary before paging raw logs with h.evidence_slice.");
+    }
+    if features.trace_bundling {
+        lines.push("- When a failed h.bash prints a stack trace, the result carries trace_bundle {frames, folded_external_frames, truncated, evidence_ref}: workspace source snippets around each frame, so you need not re-read those files.");
+    }
+    if features.receipt_facts {
+        lines.push("- h.bash results carry receipt_facts {file_changes, verified_coverage, unknowns, ...}: objective facts about what the command changed and verified; print and cite them instead of re-checking.");
+    }
+    if features.targeted_verify {
+        lines.push("- h.verify_targets(['tests/test_x.py::test_y', ...], timeout_ms?) or h.verify_targets({targets, cwd?, timeout_ms?, baseline_failures?}) runs only those pytest targets after an edit -> {status, passed_targets, failed_targets, new_failures?, scope_note}. A targeted pass is not a full-suite pass.");
+    }
+    if features.proof_carrying_patch {
+        lines.push("- h.patch_proof({paths, diff_summary?, verify_result?}) after a verified edit -> {patch_id, valid, ...}; later h.patch_proof({action: 'verify', patch_id}) -> {valid, version_matches, stale_files} tells whether that verification still holds for the current files.");
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    format!("\n\nEnabled extras:\n{}", lines.join("\n"))
 }
 
 fn apply_rationale_schema(tool: &mut Value, required: bool) {
@@ -909,6 +945,31 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
 mod patch_completeness_tests {
     use super::*;
     /// 补丁必须能设 run_code_desc_v2（D1 A/B 依赖 session.create 的 features_override）。
+    #[test]
+    fn run_code_feature_notes_off_is_byte_identical_and_on_documents_fields() {
+        for f in [HarnessFeatures::default(), HarnessFeatures::ultra_saver(), HarnessFeatures::balanced(), HarnessFeatures::vanilla_classic()] {
+            assert_eq!(run_code_feature_notes(&f), "");
+        }
+        let base = HarnessFeatures::ultra_saver();
+        let desc = |f: &HarnessFeatures| tool_surface_for_features(f)["tools"].as_array().unwrap().iter()
+            .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
+        let off = desc(&base).expect("run_code present");
+        assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
+        let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
+            (|f| f.pytest_summary = true, "parsed_ok"),
+            (|f| f.trace_bundling = true, "trace_bundle"),
+            (|f| f.receipt_facts = true, "receipt_facts"),
+            (|f| f.targeted_verify = true, "h.verify_targets("),
+            (|f| f.proof_carrying_patch = true, "h.patch_proof("),
+        ];
+        for (set, needle) in cases {
+            let mut f = base.clone();
+            set(&mut f);
+            let on = desc(&f).unwrap();
+            assert!(on.starts_with(&off) && on.contains(needle), "{needle} missing");
+        }
+    }
+
     #[test]
     fn patch_applies_run_code_desc_v2() {
         let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"run_code_desc_v2": true})).unwrap();
