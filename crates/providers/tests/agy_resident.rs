@@ -481,6 +481,9 @@ struct MockResidentRunner {
     stdin_history: Arc<Mutex<Vec<String>>>,
     killed_pids: Arc<Mutex<Vec<u32>>>,
     next_pid: AtomicU32,
+    confirm_completion: Arc<std::sync::atomic::AtomicBool>,
+    confirm_cancel_ready: Arc<std::sync::atomic::AtomicBool>,
+    report_conversation: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl MockResidentRunner {
@@ -495,8 +498,27 @@ impl MockResidentRunner {
             stdin_history: Arc::new(Mutex::new(Vec::new())),
             killed_pids: Arc::new(Mutex::new(Vec::new())),
             next_pid: AtomicU32::new(1000),
+            confirm_completion: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            confirm_cancel_ready: Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            report_conversation: Arc::new(std::sync::atomic::AtomicBool::new(true)),
         })
     }
+}
+
+fn append_cli_log(file: Option<&Path>, line: &str) {
+    use std::io::Write;
+    if let Some(file) = file {
+        let mut f = std::fs::OpenOptions::new().create(true).append(true).open(file).unwrap();
+        writeln!(f, "{line}").unwrap();
+    }
+}
+
+fn log_submission(file: Option<&Path>, cid: &str) {
+    append_cli_log(file, &format!("I1123 04:07:35.804469 191 latency_breakdown.go:168] SEND_USER_CASCADE_MESSAGE_LATENCY latency breakdown: map[cascade_id:{cid} blocking:false]"));
+}
+
+fn log_completion(file: Option<&Path>, cid: &str) {
+    append_cli_log(file, &format!("I1123 04:04:32.343323 1368 conversation_manager.go:1494] Stream completed for {cid}, clearing ResponsePending"));
 }
 
 impl AgyCommandRunner for MockResidentRunner {
@@ -638,6 +660,7 @@ impl AgyCommandRunner for MockResidentRunner {
                 let cid = conv_id.clone();
                 let _ = ev_tx.send(PtyHostEvent::Started { pid: agy_pid });
                 if let Some(p) = initial_prompt {
+                    log_submission(log_file.as_deref(), &cid);
                     append_transcript_line(
                         &brain_dir,
                         &cid,
@@ -682,7 +705,11 @@ impl AgyCommandRunner for MockResidentRunner {
                 }
 
                 let step_seq = Arc::new(AtomicUsize::new(0));
+                let complete = Arc::clone(&self.confirm_completion);
+                let cancel_ready = Arc::clone(&self.confirm_cancel_ready);
+                let report = Arc::clone(&self.report_conversation);
                 if let Some(p) = initial_prompt {
+                    if report.load(Ordering::SeqCst) { log_submission(log_file.as_deref(), &cid); }
                     let s0 = step_seq.fetch_add(2, Ordering::SeqCst);
                     append_transcript_line(
                         &brain_dir,
@@ -704,6 +731,7 @@ impl AgyCommandRunner for MockResidentRunner {
                                 "output_tokens": 12
                             }),
                         );
+                        if complete.load(Ordering::SeqCst) { log_completion(log_file.as_deref(), &cid); }
                     }
                 }
 
@@ -733,6 +761,7 @@ impl AgyCommandRunner for MockResidentRunner {
                                         );
                                     }
                                 }
+                                if cancel_ready.load(Ordering::SeqCst) { log_completion(lf_hook.as_deref(), &cid_hook); }
                             }
                         }
                         "input" => {
@@ -757,6 +786,7 @@ impl AgyCommandRunner for MockResidentRunner {
                                     }
                                 }
                             } else {
+                                if report.load(Ordering::SeqCst) { log_submission(lf_hook.as_deref(), &cid_hook); }
                                 let s = seq_hook.fetch_add(2, Ordering::SeqCst);
                                 append_transcript_line(
                                     &brain_hook,
@@ -778,6 +808,7 @@ impl AgyCommandRunner for MockResidentRunner {
                                             "output_tokens": 16
                                         }),
                                     );
+                                    if complete.load(Ordering::SeqCst) { log_completion(lf_hook.as_deref(), &cid_hook); }
                                 }
                             }
                         }
@@ -820,6 +851,20 @@ fn fast_test_config(tmp: &TempDir) -> AgyBridgeConfig {
         transcript_poll_interval: Duration::from_millis(10),
         ..AgyBridgeConfig::default()
     }
+}
+
+async fn wait_until(mut test: impl FnMut() -> bool) {
+    tokio::time::timeout(Duration::from_secs(3), async {
+        while !test() { tokio::time::sleep(Duration::from_millis(5)).await; }
+    }).await.expect("condition not reached");
+}
+
+fn assert_not_replayed(events: &[Result<BackendEvent, ProviderError>]) {
+    assert!(events.iter().any(|e| matches!(e, Err(ProviderError::Transport { message, retryable: false })
+        if message.contains("AGY_RESIDENT_NOT_REPLAYED"))));
+    assert!(!events.iter().any(|e| matches!(e, Ok(BackendEvent::Warning { message })
+        if message.contains("AGY_RESIDENT_FALLBACK"))));
+    assert!(!events.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
 }
 
 #[tokio::test]
@@ -902,12 +947,7 @@ async fn resident_multi_turn_reuses_single_process_without_respawn_and_cleans_on
     // Deleting/closing session kills resident process
     bridge.close_session("ses-multi");
     assert!(!bridge.has_resident_process("ses-multi"));
-    assert!(runner
-        .stdin_history
-        .lock()
-        .unwrap()
-        .iter()
-        .any(|l| l.contains("\"kill\"")));
+    assert_eq!(runner.killed_pids.lock().unwrap().as_slice(), &[1000]);
 }
 
 #[tokio::test]
@@ -1029,7 +1069,8 @@ async fn resident_model_switch_prefers_slash_model_and_restarts_same_conv_when_u
 }
 
 #[tokio::test]
-async fn resident_cancel_writes_esc_and_next_turn_continues_on_same_process() {
+async fn resident_cancel_writes_esc_and_only_reuses_after_ready() {
+    for ready in [false, true] {
     let tmp = TempDir::new("cancel");
     let cfg = fast_test_config(&tmp);
     let runner = MockResidentRunner::new(
@@ -1040,15 +1081,12 @@ async fn resident_cancel_writes_esc_and_next_turn_continues_on_same_process() {
             confirm_esc: true,
         },
     );
+    runner.confirm_cancel_ready.store(ready, Ordering::SeqCst);
     let bridge = AgyBridge::with_runner(cfg, runner.clone());
     let cwd = tmp.path().to_string_lossy().into_owned();
 
     let cancel = CancellationToken::new();
     let cancel_trigger = cancel.clone();
-    tokio::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(35)).await;
-        cancel_trigger.cancel();
-    });
 
     let s1 = bridge
         .run_turn_with_options(
@@ -1066,13 +1104,13 @@ async fn resident_cancel_writes_esc_and_next_turn_continues_on_same_process() {
         )
         .await
         .unwrap();
+    wait_until(|| bridge.session_conversation_id("ses-cancel").is_some()).await;
+    cancel_trigger.cancel();
     let evs1 = collect_stream(s1).await;
     assert!(evs1.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
     assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
-    assert!(
-        bridge.has_resident_process("ses-cancel"),
-        "Esc-confirmed cancel must keep resident process alive"
-    );
+    assert_eq!(bridge.has_resident_process("ses-cancel"), ready, "Cancelling alone is not readiness");
+    assert_eq!(bridge.session_conversation_id("ses-cancel").as_deref(), Some("conv-cancel-1"));
     assert!(runner
         .stdin_history
         .lock()
@@ -1080,7 +1118,7 @@ async fn resident_cancel_writes_esc_and_next_turn_continues_on_same_process() {
         .iter()
         .any(|l| l.contains("\"esc\"")));
 
-    // Next turn continues cleanly on the SAME resident process with interrupted resume prefix
+    // Next turn resumes the same conversation, opening a fresh PTY if necessary.
     let s2 = bridge
         .run_turn_with_options(
             "ses-cancel",
@@ -1098,16 +1136,17 @@ async fn resident_cancel_writes_esc_and_next_turn_continues_on_same_process() {
         .await
         .unwrap();
     let evs2 = collect_stream(s2).await;
-    assert_eq!(runner.resident_spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.resident_spawns.load(Ordering::SeqCst), if ready { 1 } else { 2 });
     assert!(evs2.iter().any(|e| matches!(
         e,
         Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text.contains("continue after cancel")
     )));
     bridge.close_session("ses-cancel");
+    }
 }
 
 #[tokio::test]
-async fn resident_fallbacks_to_print_mode_with_warning_on_spawn_fail_crash_and_stall() {
+async fn resident_only_falls_back_before_dispatch() {
     let tmp = TempDir::new("fallbacks");
     let cfg = fast_test_config(&tmp);
     let cwd = tmp.path().to_string_lossy().into_owned();
@@ -1147,7 +1186,7 @@ async fn resident_fallbacks_to_print_mode_with_warning_on_spawn_fail_crash_and_s
         Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "print-fallback:hello-1"
     )));
 
-    // Case 2: Process crash mid-turn preserves discovered conversation_id for -p fallback
+    // Case 2: Crash after dispatch preserves the PTY-reported ID without replay.
     let r_crash = MockResidentRunner::new(
         cfg.brain_dir.clone().unwrap(),
         ResidentBehavior::CrashMidTurn {
@@ -1174,21 +1213,15 @@ async fn resident_fallbacks_to_print_mode_with_warning_on_spawn_fail_crash_and_s
             .unwrap(),
     )
     .await;
-    assert_eq!(r_crash.print_spawns.load(Ordering::SeqCst), 1);
-    let print_args = r_crash.print_args_log.lock().unwrap()[0].clone();
-    assert!(print_args
-        .windows(2)
-        .any(|w| w == ["--conversation", "conv-crashed-9"]));
-    assert!(evs_crash.iter().any(|e| matches!(
-        e,
-        Ok(BackendEvent::Warning { message }) if message.contains("AGY_RESIDENT_FALLBACK")
+    assert_eq!(r_crash.print_spawns.load(Ordering::SeqCst), 0);
+    assert_eq!(b_crash.session_conversation_id("ses-fb-2").as_deref(), Some("conv-crashed-9"));
+    assert!(!b_crash.has_resident_process("ses-fb-2"));
+    assert!(evs_crash.iter().any(|e| matches!(e,
+        Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref }) if backend_checkpoint_ref == "conv-crashed-9"
     )));
-    assert!(evs_crash.iter().any(|e| matches!(
-        e,
-        Ok(BackendEvent::Model(ModelEvent::Finished { .. }))
-    )));
+    assert_not_replayed(&evs_crash);
 
-    // Case 3: Transcript stall timeout kills resident and falls back to -p
+    // Case 3: Silence after dispatch is ambiguous, so it closes the PTY without replay.
     let r_stall = MockResidentRunner::new(
         cfg.brain_dir.clone().unwrap(),
         ResidentBehavior::StallNoTranscript,
@@ -1213,22 +1246,207 @@ async fn resident_fallbacks_to_print_mode_with_warning_on_spawn_fail_crash_and_s
             .unwrap(),
     )
     .await;
-    assert_eq!(r_stall.print_spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(r_stall.print_spawns.load(Ordering::SeqCst), 0);
     assert!(!b_stall.has_resident_process("ses-fb-3"));
+    assert_eq!(b_stall.session_conversation_id("ses-fb-3"), None);
     assert!(!r_stall.killed_pids.lock().unwrap().is_empty());
-    assert!(evs_stall.iter().any(|e| matches!(
-        e,
-        Ok(BackendEvent::Warning { message }) if message.contains("AGY_RESIDENT_FALLBACK")
-    )));
-    assert!(evs_stall.iter().any(|e| matches!(
-        e,
-        Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if text == "print-fallback:hello-3"
-    )));
+    assert_not_replayed(&evs_stall);
+}
+
+const TEST_MODEL: &str = "gemini-4-hydrogen-low";
+
+async fn resident_turn(bridge: &AgyBridge, tmp: &TempDir, sid: &str, run: &str, model: &str, prompt: &str, cancel: CancellationToken) -> harness_providers::BackendStream {
+    bridge.run_turn_with_options(sid, run, model, tmp.path().to_string_lossy(), vec![], prompt,
+        AgyTurnOptions { mcp_env: None, resident: true }, cancel).await.unwrap()
+}
+
+fn mock_log(runner: &MockResidentRunner, index: usize) -> PathBuf {
+    let args = runner.resident_args_log.lock().unwrap();
+    PathBuf::from(&args[index].windows(2).find(|w| w[0] == "--log-file").unwrap()[1])
+}
+
+#[tokio::test]
+async fn resident_binds_identical_prompts_to_their_own_reported_conversation() {
+    let tmp = TempDir::new("identity");
+    let mut cfg = fast_test_config(&tmp);
+    cfg.max_concurrent_turns = 2;
+    cfg.transcript_stall_timeout = Duration::from_millis(500);
+    let brain = cfg.brain_dir.clone().unwrap();
+    let runner = MockResidentRunner::new(brain.clone(), ResidentBehavior::Normal {
+        conv_id: "own-a".into(), confirm_slash_model: true, confirm_esc: true,
+    });
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    runner.confirm_completion.store(false, Ordering::SeqCst);
+    let same = "same initial prompt";
+    let a = resident_turn(&bridge, &tmp, "a", "a1", TEST_MODEL, same, CancellationToken::new()).await;
+    wait_until(|| transcript_file_path(&brain, "own-a").exists()).await;
+    *runner.behavior.lock().unwrap() = ResidentBehavior::Normal {
+        conv_id: "own-b".into(), confirm_slash_model: true, confirm_esc: true,
+    };
+    let b = resident_turn(&bridge, &tmp, "b", "b1", TEST_MODEL, same, CancellationToken::new()).await;
+    wait_until(|| transcript_file_path(&brain, "own-b").exists()).await;
+    log_completion(Some(&mock_log(&runner, 0)), "own-a");
+    log_completion(Some(&mock_log(&runner, 1)), "own-b");
+    for (sid, id, stream) in [("a", "own-a", a), ("b", "own-b", b)] {
+        let evs = collect_stream(stream).await;
+        assert_eq!(bridge.session_conversation_id(sid).as_deref(), Some(id));
+        assert_eq!(evs.iter().filter_map(|ev| match ev {
+            Ok(BackendEvent::CheckpointCaptured { backend_checkpoint_ref }) => Some(backend_checkpoint_ref.as_str()),
+            _ => None,
+        }).collect::<Vec<_>>(), vec![id]);
+        assert!(evs.iter().any(|ev| matches!(ev, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    }
+    runner.report_conversation.store(false, Ordering::SeqCst);
+    *runner.behavior.lock().unwrap() = ResidentBehavior::Normal {
+        conv_id: "unreported-decoy".into(), confirm_slash_model: true, confirm_esc: true,
+    };
+    let c = collect_stream(resident_turn(&bridge, &tmp, "c", "c1", TEST_MODEL, same, CancellationToken::new()).await).await;
+    assert!(transcript_file_path(&brain, "unreported-decoy").exists());
+    assert_eq!(bridge.session_conversation_id("c"), None);
+    assert!(!c.iter().any(|ev| matches!(ev, Ok(BackendEvent::CheckpointCaptured { .. }))));
+    assert_not_replayed(&c);
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn resident_done_waits_for_input_readiness_and_unconfirmed_process_is_closed() {
+    let tmp = TempDir::new("ready");
+    let mut cfg = fast_test_config(&tmp);
+    cfg.transcript_stall_timeout = Duration::from_millis(250);
+    let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+        conv_id: "conv-ready".into(), confirm_slash_model: true, confirm_esc: true,
+    });
+    runner.confirm_completion.store(false, Ordering::SeqCst);
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    let s = resident_turn(&bridge, &tmp, "s", "r1", TEST_MODEL, "first", CancellationToken::new()).await;
+    wait_until(|| transcript_file_path(&runner.brain_dir, "conv-ready").exists()).await;
+    let mut collecting = Box::pin(collect_stream(s));
+    assert!(tokio::time::timeout(Duration::from_millis(70), &mut collecting).await.is_err());
+    std::fs::write(mock_log(&runner, 0).with_extension("screen"),
+        b"\x1b[90mesc to cancel\x1b[m\r\n\x1b[90m? for shortcuts\x1b[m\x1b[2A").unwrap();
+    assert!(collecting.await.iter().any(|ev| matches!(ev, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert!(bridge.has_resident_process("s"));
+    let s = resident_turn(&bridge, &tmp, "s", "r2", TEST_MODEL, "second", CancellationToken::new()).await;
+    assert_not_replayed(&collect_stream(s).await);
+    assert!(!bridge.has_resident_process("s"));
+    assert_eq!(bridge.session_conversation_id("s").as_deref(), Some("conv-ready"));
+}
+
+#[tokio::test]
+async fn resident_cancel_before_model_confirmation_closes_the_pty() {
+    let tmp = TempDir::new("model-cancel");
+    let mut cfg = fast_test_config(&tmp);
+    cfg.model_switch_timeout = Duration::from_secs(1);
+    let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+        conv_id: "conv-model-cancel".into(), confirm_slash_model: false, confirm_esc: true,
+    });
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    collect_stream(resident_turn(&bridge, &tmp, "s", "r1", TEST_MODEL, "first", CancellationToken::new()).await).await;
+    let cancel = CancellationToken::new();
+    let s = resident_turn(&bridge, &tmp, "s", "r2", "gemini-4-hydrogen-high", "unsent", cancel.clone()).await;
+    wait_until(|| runner.stdin_history.lock().unwrap().iter().any(|l| l.contains("/model gemini-4-hydrogen-high"))).await;
+    cancel.cancel();
+    assert!(collect_stream(s).await.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
+    assert!(!bridge.has_resident_process("s"));
+    assert!(!runner.stdin_history.lock().unwrap().iter().any(|l| l.contains("unsent")));
+    let s = resident_turn(&bridge, &tmp, "s", "r3", TEST_MODEL, "after model cancellation", CancellationToken::new()).await;
+    assert!(collect_stream(s).await.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert_eq!(runner.resident_spawns.load(Ordering::SeqCst), 2);
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
+}
+
+#[tokio::test]
+async fn resident_disabling_drains_active_turn_and_removes_idle_pty() {
+    let tmp = TempDir::new("disable");
+    let mut cfg = fast_test_config(&tmp);
+    cfg.transcript_stall_timeout = Duration::from_millis(500);
+    let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+        conv_id: "conv-disable".into(), confirm_slash_model: true, confirm_esc: true,
+    });
+    runner.confirm_completion.store(false, Ordering::SeqCst);
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    let s = resident_turn(&bridge, &tmp, "s", "r1", TEST_MODEL, "active", CancellationToken::new()).await;
+    wait_until(|| bridge.session_conversation_id("s").is_some()).await;
+    bridge.set_resident_enabled("s", false);
+    assert!(bridge.has_resident_process("s"));
+    log_completion(Some(&mock_log(&runner, 0)), "conv-disable");
+    assert!(collect_stream(s).await.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert!(!bridge.has_resident_process("s"));
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
+    let s = resident_turn(&bridge, &tmp, "s", "r2", TEST_MODEL, "stale enable option", CancellationToken::new()).await;
+    assert!(collect_stream(s).await.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert_eq!(runner.resident_spawns.load(Ordering::SeqCst), 1);
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 1);
+    bridge.set_resident_enabled("s", true);
+    runner.confirm_completion.store(true, Ordering::SeqCst);
+    let s = resident_turn(&bridge, &tmp, "s", "r3", TEST_MODEL, "enabled", CancellationToken::new()).await;
+    assert!(collect_stream(s).await.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert!(bridge.has_resident_process("s"));
+    bridge.set_resident_enabled("s", false);
+    assert!(!bridge.has_resident_process("s"));
+}
+
+#[tokio::test]
+async fn resident_without_a_readable_baseline_falls_back_before_sending() {
+    let tmp = TempDir::new("missing-baseline");
+    let cfg = fast_test_config(&tmp);
+    let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+        conv_id: "conv-baseline".into(), confirm_slash_model: true, confirm_esc: true,
+    });
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    let first = resident_turn(&bridge, &tmp, "s", "r1", TEST_MODEL, "same prompt", CancellationToken::new()).await;
+    assert!(collect_stream(first).await.iter().any(|e| matches!(e, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    std::fs::remove_file(transcript_file_path(&runner.brain_dir, "conv-baseline")).unwrap();
+    let second = resident_turn(&bridge, &tmp, "s", "r2", TEST_MODEL, "same prompt", CancellationToken::new()).await;
+    let evs = collect_stream(second).await;
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 1);
+    assert!(evs.iter().any(|e| matches!(e, Ok(BackendEvent::Warning { message }) if message.contains("transcript baseline"))));
+    assert!(!runner.stdin_history.lock().unwrap().iter().any(|line| line.contains("same prompt")));
+}
+
+#[tokio::test]
+async fn resident_transcript_rewrite_invalidates_the_active_cursor() {
+    for replace in [false, true] {
+        let tmp = TempDir::new("transcript-rewrite");
+        let mut cfg = fast_test_config(&tmp);
+        cfg.transcript_stall_timeout = Duration::from_millis(500);
+        let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+            conv_id: "conv-rewrite".into(), confirm_slash_model: true, confirm_esc: true,
+        });
+        runner.confirm_completion.store(false, Ordering::SeqCst);
+        let bridge = AgyBridge::with_runner(cfg, runner.clone());
+        let mut s = resident_turn(&bridge, &tmp, "s", "r1", TEST_MODEL, "first", CancellationToken::new()).await;
+        tokio::time::timeout(Duration::from_secs(3), std::future::poll_fn(|cx| loop {
+            match s.as_mut().poll_next(cx) {
+                std::task::Poll::Ready(Some(Ok(BackendEvent::Model(ModelEvent::TextDelta { .. })))) => break std::task::Poll::Ready(()),
+                std::task::Poll::Ready(Some(_)) => continue,
+                std::task::Poll::Ready(None) => panic!("stream closed before first text"),
+                std::task::Poll::Pending => break std::task::Poll::Pending,
+            }
+        })).await.unwrap();
+        let transcript = transcript_file_path(&runner.brain_dir, "conv-rewrite");
+        if replace {
+            let replacement = transcript.with_extension("replacement");
+            let mut bytes = std::fs::read(&transcript).unwrap();
+            bytes.extend_from_slice(b"{}\n"); // Replacement is larger, so only file identity detects it.
+            std::fs::write(&replacement, bytes).unwrap();
+            std::fs::rename(replacement, &transcript).unwrap();
+        } else {
+            std::fs::OpenOptions::new().write(true).open(&transcript).unwrap().set_len(0).unwrap();
+        }
+        log_completion(Some(&mock_log(&runner, 0)), "conv-rewrite");
+        let evs = collect_stream(s).await;
+        assert_not_replayed(&evs);
+        assert!(evs.iter().any(|event| matches!(event, Err(ProviderError::Transport { message, .. }) if message.contains("cannot locate submitted input"))));
+        assert!(!bridge.has_resident_process("s"));
+        assert_eq!(bridge.session_conversation_id("s").as_deref(), Some("conv-rewrite"));
+        assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
+    }
 }
 
 #[tokio::test]
 async fn multiple_resident_sessions_have_no_cap_and_shutdown_cleans_all() {
-    let tmp = TempDir::new("shutdown");
+    let tmp = TempDir::new("many");
     let cfg = fast_test_config(&tmp);
     let runner = MockResidentRunner::new(
         cfg.brain_dir.clone().unwrap(),

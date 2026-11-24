@@ -412,6 +412,8 @@ impl RuntimeService {
         } else {
             device.require(harness_types::DeviceScope::Manage)?;
         }
+        // Serialize session-scoped changes with session.update through commit and live application.
+        let _update_guard = if scope == "session" { Some(self.update_gate.lock().await) } else { None };
         let cmd = parse_idempotent_command(device, "features.set", &params)?;
         if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
             return Ok(replayed);
@@ -464,11 +466,6 @@ impl RuntimeService {
         }
         if scope == "session" {
             browser::validate_feature_change(initial_browser, &features)?;
-            if !features.agy_resident {
-                if let Some(agy) = self.registry.agy_bridge() {
-                    agy.close_resident_session(&owner_id);
-                }
-            }
         }
         let out = if scope == "session" {
             let sid = owner_id.clone();
@@ -589,6 +586,7 @@ impl RuntimeService {
             }
         }
         if scope == "session" {
+            self.apply_agy_resident_setting(&owner_id, &features);
             let actor_opt = {
                 let map = self.sessions.lock().expect("sessions");
                 map.get(&owner_id).map(|st| {
@@ -602,6 +600,12 @@ impl RuntimeService {
         }
 
         Ok(out)
+    }
+
+    fn apply_agy_resident_setting(&self, session_id: &str, features: &HarnessFeatures) {
+        if let Some(agy) = self.registry.agy_bridge() {
+            agy.set_resident_enabled(session_id, features.agy_resident);
+        }
     }
 
     pub async fn session_update(&self, device: &Device, params: Value) -> Result<Value> {
@@ -865,6 +869,10 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
 
+        if let Some(features) = &features_upd {
+            self.apply_agy_resident_setting(&session_id, features);
+        }
+
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
         if tier_upd.is_some()
             || explicit_model.is_some()
@@ -1012,5 +1020,81 @@ pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::runtime_bridge::w11_review_tests::{command, Fixture};
+    use futures_util::StreamExt;
+    use harness_providers::{AgyBridge, AgyBridgeConfig, AgyCommandRunner, AgyTurnOptions, SpawnedAgyTurn};
+    use harness_types::{BackendEvent, ProviderError};
+
+    struct PrintOnly;
+
+    impl AgyCommandRunner for PrintOnly {
+        fn version(&self, _: &Path) -> std::result::Result<String, ProviderError> {
+            Ok("agy test".to_owned())
+        }
+
+        fn usage(&self, _: &Path) -> std::result::Result<String, ProviderError> {
+            unreachable!("no usage request in this test")
+        }
+
+        fn mcp_add(&self, _: &Path, _: &str) -> std::result::Result<(), ProviderError> {
+            unreachable!("registration disabled")
+        }
+
+        fn spawn_turn(&self, _: &Path, _: &[String], _: &Path, _: &str, _: &[(String, String)]) -> std::result::Result<SpawnedAgyTurn, ProviderError> {
+            Err(ProviderError::Transport { message: "print path fixture".to_owned(), retryable: false })
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn both_committed_session_feature_updates_retire_agy_but_rejected_cas_does_not() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let bridge = Arc::new(AgyBridge::with_runner(AgyBridgeConfig {
+            agents_dir: None,
+            auto_register_mcp: false,
+            brain_dir: None,
+            ..Default::default()
+        }, Arc::new(PrintOnly)));
+        f.service.registry.set_agy_bridge(bridge.clone());
+
+        for disable_with_patch in [false, true] {
+            let set = |id: &str, enabled: bool| command(id, json!({
+                "scope": "session", "id": sid, "patch": {"agy_resident": enabled}
+            }));
+            let update = |id: &str, seq: String| command(id, json!({
+                "session_id": sid, "expected_seq": seq,
+                "patch": {"features_patch": {"agy_resident": false}}
+            }));
+            // Pass a stale resident=true option deliberately. A committed off
+            // setting must still bypass the resident attempt in the provider.
+            let attempted_resident = |run: String| async {
+                let mut stream = bridge.run_turn_with_options(
+                    &sid, run, "gemini-4-hydrogen-low", "", vec![], "hi",
+                    AgyTurnOptions { resident: true, ..Default::default() },
+                    tokio_util::sync::CancellationToken::new(),
+                ).await.unwrap();
+                let mut attempted = false;
+                while let Some(event) = stream.next().await {
+                    attempted |= matches!(event, Ok(BackendEvent::Warning { message }) if message.contains("AGY_RESIDENT_FALLBACK"));
+                }
+                attempted
+            };
+
+            f.service.features_set(&f.admin, set(&format!("enable-{disable_with_patch}"), true)).await.unwrap();
+            assert!(f.service.session_update(&f.admin, update(&format!("stale-{disable_with_patch}"), "0".to_owned())).await.is_err());
+            assert!(attempted_resident(format!("after-rejected-{disable_with_patch}")).await);
+            if disable_with_patch {
+                f.service.session_update(&f.admin, update("disable-with-patch", f.seq(&sid))).await.unwrap();
+            } else {
+                f.service.features_set(&f.admin, set("disable-with-set", false)).await.unwrap();
+            }
+            assert!(!attempted_resident(format!("after-commit-{disable_with_patch}")).await);
+        }
     }
 }

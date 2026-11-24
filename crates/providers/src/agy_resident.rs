@@ -15,8 +15,7 @@ use tokio::sync::mpsc;
 use tokio_util::sync::CancellationToken;
 
 use super::{
-    bucket_for_model, encode_stdin_user_message, format_interrupted_resume_prefix,
-    is_rate_limit_text, kill_process_tree, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
+    bucket_for_model, is_rate_limit_text, AgyBridgeConfig, AgyCommandRunner, AgyMcpSessionEnv,
     AgySessionState, AgyStreamParser,
 };
 
@@ -24,7 +23,7 @@ use super::{
 pub const DEFAULT_INTERACTIVE_QUIET_PERIOD: Duration = Duration::from_millis(1500);
 /// 默认交互错误停滞超时（ERROR_MESSAGE 后 15 秒无恢复步则判败）。
 pub const DEFAULT_INTERACTIVE_ERROR_STALL_TIMEOUT: Duration = Duration::from_secs(15);
-/// 默认转录无进展回退超时（提交输入后长时间无任何转录进展则回退 -p 模式）。
+/// 默认已投递回合的转录停滞时限；超时结束回合，不重发。
 pub const DEFAULT_TRANSCRIPT_STALL_TIMEOUT: Duration = Duration::from_secs(45);
 /// 默认 /model 切换日志确认等待窗口。
 pub const DEFAULT_MODEL_SWITCH_TIMEOUT: Duration = Duration::from_millis(2000);
@@ -49,6 +48,7 @@ pub enum PtyHostEvent {
     Started { pid: u32 },
     Exit { code: Option<i32> },
     Error { message: String },
+    NotStarted { message: String },
 }
 
 /// 向常驻 `agy-pty.py` stdin 写入控制 JSON 行的抽象接口（便于单测替身注入）。
@@ -95,18 +95,34 @@ pub struct SpawnedAgyResident {
     pub kill_fn: Arc<dyn Fn(u32) + Send + Sync>,
 }
 
+// Move this owner through the oneshot itself: successful send does not imply
+// that receiving the child won the cancellation race.
+struct ResidentProcess {
+    pid: u32,
+    log_file: PathBuf,
+    kill: Arc<dyn Fn(u32) + Send + Sync>,
+}
+
+impl Drop for ResidentProcess {
+    fn drop(&mut self) {
+        (self.kill)(self.pid);
+        let _ = std::fs::remove_file(&self.log_file);
+        let _ = std::fs::remove_file(self.log_file.with_extension("screen"));
+    }
+}
+
 pub(super) struct ResidentSessionEntry {
-    pub host_pid: u32,
-    pub agy_pid: Option<u32>,
-    pub model_id: String,
-    pub cwd: PathBuf,
-    pub settings_json: String,
-    pub mcp_catalog_id: Option<String>,
-    pub log_file: PathBuf,
-    pub stdin: Arc<dyn ResidentPtyStdin>,
-    pub events: Option<mpsc::UnboundedReceiver<PtyHostEvent>>,
-    pub stderr_buf: Arc<Mutex<String>>,
-    pub kill_fn: Arc<dyn Fn(u32) + Send + Sync>,
+    host_pid: u32,
+    model_id: Option<String>,
+    conversation_id: Option<String>,
+    cwd: PathBuf,
+    settings_json: String,
+    mcp_catalog_id: Option<String>,
+    log_file: PathBuf,
+    stdin: Arc<dyn ResidentPtyStdin>,
+    events: Option<mpsc::UnboundedReceiver<PtyHostEvent>>,
+    stderr_buf: Arc<Mutex<String>>,
+    _process: ResidentProcess,
 }
 
 /// 查找仓库内置的 `bridge/agy/agy-pty.py` 脚本路径。
@@ -291,13 +307,13 @@ pub fn parse_pty_host_line(line: &str) -> Option<PtyHostEvent> {
             let code = v.get("code").and_then(Value::as_i64).map(|c| c as i32);
             Some(PtyHostEvent::Exit { code })
         }
-        "error" => {
+        event @ ("error" | "not_started") => {
             let message = v
                 .get("error")
                 .and_then(Value::as_str)
                 .unwrap_or("unknown pty error")
                 .to_owned();
-            Some(PtyHostEvent::Error { message })
+            Some(if event == "not_started" { PtyHostEvent::NotStarted { message } } else { PtyHostEvent::Error { message } })
         }
         _ => None,
     }
@@ -337,7 +353,17 @@ pub(super) fn spawn_system_resident(
         }
         cmd
     };
-    let mut child: Child = crate::process_job::spawn_child(build_cmd).map_err(|e| {
+    #[cfg(windows)]
+    let launch = harness_tools::JobObject::new().and_then(|job| {
+        let child = harness_tools::spawn_in_job(&mut build_cmd(), &job)?;
+        Ok((child, job))
+    });
+    #[cfg(not(windows))]
+    let launch: std::io::Result<(Child, harness_tools::JobObject)> = {
+        let _ = build_cmd;
+        Err(std::io::Error::new(std::io::ErrorKind::Unsupported, "ConPTY requires Windows"))
+    };
+    let (mut child, job): (Child, _) = launch.map_err(|e| {
         ProviderError::Transport {
             message: format!(
                 "failed to spawn resident agy-pty ({} {}): {e}",
@@ -372,6 +398,8 @@ pub(super) fn spawn_system_resident(
     });
 
     let (ev_tx, ev_rx) = mpsc::unbounded_channel();
+    let job = Arc::new(Mutex::new(Some(job)));
+    let wait_job = Arc::downgrade(&job);
     std::thread::spawn(move || {
         let mut saw_exit_event = false;
         if let Some(out) = stdout {
@@ -395,6 +423,9 @@ pub(super) fn spawn_system_resident(
             }
         }
         let code = child.wait().ok().and_then(|st| st.code());
+        if let Some(job) = wait_job.upgrade() {
+            close_resident_job(&job);
+        }
         if !saw_exit_event {
             let _ = ev_tx.send(PtyHostEvent::Exit { code });
         }
@@ -405,8 +436,14 @@ pub(super) fn spawn_system_resident(
         stdin,
         events: ev_rx,
         stderr_buf,
-        kill_fn: Arc::new(kill_process_tree),
+        kill_fn: Arc::new(move |_| close_resident_job(&job)),
     })
+}
+
+fn close_resident_job(job: &Mutex<Option<harness_tools::JobObject>>) {
+    if let Some(job) = job.lock().expect("resident_job").take() {
+        let _ = job.terminate(1);
+    }
 }
 
 pub fn transcript_file_path(brain_dir: &Path, conv_id: &str) -> PathBuf {
@@ -440,16 +477,57 @@ pub fn read_transcript_steps(brain_dir: &Path, conv_id: &str) -> Vec<Value> {
     out
 }
 
+#[cfg(windows)]
+fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[repr(C)]
+    struct FileIdInfo { volume: u64, id: [u8; 16] }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandleEx(handle: RawHandle, class: i32, info: *mut FileIdInfo, size: u32) -> i32;
+    }
+    let mut info = FileIdInfo { volume: 0, id: [0; 16] };
+    // SAFETY: the file handle remains open and info has the FILE_ID_INFO layout.
+    let ok = unsafe { GetFileInformationByHandleEx(file.as_raw_handle(), 18, &mut info, std::mem::size_of::<FileIdInfo>() as u32) };
+    (ok != 0).then(|| (info.volume, u128::from_ne_bytes(info.id)))
+}
+
+#[cfg(unix)]
+fn transcript_identity(file: &std::fs::File) -> Option<(u64, u128)> {
+    use std::os::unix::fs::MetadataExt;
+    let m = file.metadata().ok()?;
+    Some((m.dev(), m.ino().into()))
+}
+
+#[cfg(not(any(unix, windows)))]
+fn transcript_identity(_: &std::fs::File) -> Option<(u64, u128)> { None }
+
 /// 增量读取 `transcript_full.jsonl`（按文件偏移只解析新增行，避免长会话重复全量解析）。
 #[derive(Default)]
 pub struct IncrementalTranscriptReader {
     offset: u64,
     steps: Vec<Value>,
+    snapshot: Option<((u64, u128), u64)>,
+    generation: u64,
 }
 
 impl IncrementalTranscriptReader {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    // Resumed turns must start after a readable, complete baseline. Starting
+    // from zero if the existing transcript is temporarily inaccessible could
+    // emit an old response for an identical prompt when it reappears.
+    fn turn_start(&mut self, brain_dir: &Path, cid: &str) -> Option<usize> {
+        self.refresh(brain_dir, cid);
+        self.snapshot.filter(|(_, len)| self.offset >= *len).map(|_| self.steps.len())
+    }
+
+    fn invalidate(&mut self) {
+        self.offset = 0;
+        self.steps.clear();
+        self.generation += 1;
     }
 
     pub fn refresh(&mut self, brain_dir: &Path, conv_id: &str) -> &[Value] {
@@ -458,14 +536,19 @@ impl IncrementalTranscriptReader {
             return &self.steps;
         }
         let path = transcript_file_path(brain_dir, conv_id);
-        let Ok(mut file) = std::fs::OpenOptions::new().read(true).open(&path) else {
+        let Ok(mut file) = std::fs::File::open(&path) else {
+            if self.snapshot.take().is_some() { self.invalidate(); }
+            return &self.steps;
+        };
+        let Some(identity) = transcript_identity(&file) else {
+            self.invalidate();
             return &self.steps;
         };
         let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
-        if file_len < self.offset {
-            self.offset = 0;
-            self.steps.clear();
+        if self.snapshot.is_some_and(|(id, len)| id != identity || file_len < len) {
+            self.invalidate();
         }
+        self.snapshot = Some((identity, file_len));
         if file_len == self.offset {
             return &self.steps;
         }
@@ -503,7 +586,7 @@ impl IncrementalTranscriptReader {
     }
 }
 
-/// 识别启动后新出现的会话目录（首条 `USER_INPUT` 包含本轮 prompt 前 200 字符，防止并发串号）。
+/// 旧诊断工具：按提示词前缀查找目录。不能用作常驻进程的归属或投递证据。
 pub fn match_new_conversation(
     brain_dir: &Path,
     known_dirs: &HashSet<String>,
@@ -541,7 +624,7 @@ pub fn match_new_conversation(
     None
 }
 
-/// 检测续跑时 `agy` 是否意外分叉出了新会话目录。
+/// 旧诊断工具：对比目录发现结果。常驻续跑只接受实例实际报告的 ID。
 pub fn detect_resume_fork(
     requested_conv: &str,
     brain_dir: &Path,
@@ -561,14 +644,23 @@ pub fn detect_resume_fork(
 
 /// 判断 `--conversation <id>` 续跑模式下的 `agy` 日志是否已完成会话流订阅与首次重绘。
 pub fn is_agy_resume_ready(log_text: &str, conv_id: &str) -> bool {
-    !conv_id.trim().is_empty()
-        && log_text.contains(&format!("Starting conversation update stream for {conv_id}"))
-        && log_text.contains("Full redraw completed")
+    if conv_id.trim().is_empty() {
+        return false;
+    }
+    let subscription = format!("Starting conversation update stream for {conv_id}");
+    log_text.lines().skip_while(|line| !line.trim_end().ends_with(&subscription))
+        .skip(1).any(|line| {
+            if let Some((_, redraw_id)) = line.split_once("Full redraw completed (RerenderAll) for conversation ") {
+                redraw_id.split_ascii_whitespace().next() == Some(conv_id)
+            } else {
+                line.trim() == "Full redraw completed" || line.trim() == "CLI ready for user input"
+            }
+        })
 }
 
 /// 判断无会话首轮（超长 prompt 未走 `-i` 时）TUI 是否完成首次重绘。
 pub fn is_agy_initial_tui_ready(log_text: &str) -> bool {
-    log_text.contains("Full redraw completed")
+    log_text.lines().any(|line| line.trim() == "CLI ready for user input" || line.contains("Full redraw completed"))
 }
 
 fn cap_word(s: &str) -> String {
@@ -709,7 +801,7 @@ pub enum InteractiveTurnVerdict {
     Failed { error: String },
 }
 
-/// 根据本轮新增步骤（`start_line` 切片后）与静默时长判定交互回合是否结束。
+/// 分类转录结果；调用方还必须确认交互终端可接单，不能把静默当成就绪。
 pub fn evaluate_interactive_turn(
     turn_steps: &[Value],
     quiet_elapsed: Duration,
@@ -786,21 +878,13 @@ pub fn evaluate_interactive_turn(
 
 pub(super) fn kill_and_remove_resident(
     resident_sessions: &Mutex<HashMap<String, ResidentSessionEntry>>,
-    live_pids: &Mutex<HashSet<u32>>,
     session_id: &str,
 ) -> bool {
     let removed = resident_sessions.lock().expect("resident_sessions").remove(session_id);
     let Some(entry) = removed else {
         return false;
     };
-    let _ = entry.stdin.write_line(&encode_pty_kill());
-    if let Some(agy_pid) = entry.agy_pid {
-        (entry.kill_fn)(agy_pid);
-        live_pids.lock().expect("live_pids").remove(&agy_pid);
-    }
-    (entry.kill_fn)(entry.host_pid);
-    live_pids.lock().expect("live_pids").remove(&entry.host_pid);
-    let _ = std::fs::remove_file(&entry.log_file);
+    drop(entry);
     true
 }
 
@@ -821,18 +905,80 @@ fn file_byte_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
 }
 
-fn snapshot_known_brain_dirs(brain_dir: &Path) -> HashSet<String> {
-    let mut out = HashSet::new();
-    if let Ok(entries) = std::fs::read_dir(brain_dir) {
-        for entry in entries.flatten() {
-            if entry.file_type().is_ok_and(|ft| ft.is_dir()) {
-                if let Some(name) = entry.file_name().to_str() {
-                    out.insert(name.to_owned());
-                }
+// Startup subscriptions can point to a previous conversation. Use the
+// send event written to this instance's private --log-file, not a scan of
+// the shared brain directory or the conversation shown during startup.
+const SEND_LOG: &str = "SEND_USER_CASCADE_MESSAGE_LATENCY latency breakdown: map[";
+
+fn reported_turn(log: &str) -> Option<(&str, &str)> {
+    let mut rest = log;
+    while let Some((line, after)) = rest.split_once('\n') {
+        rest = after;
+        let Some((prefix, fields)) = line.split_once(SEND_LOG) else { continue; };
+        if !prefix.split_ascii_whitespace().last().is_some_and(|site| site.starts_with("latency_breakdown.go:") && site.ends_with(']')) {
+            continue;
+        }
+        let id = fields.split_ascii_whitespace().find_map(|field| field.strip_prefix("cascade_id:"))?;
+        if !id.is_empty() && id.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_') {
+            return Some((id, after));
+        }
+    }
+    None
+}
+
+fn input_ready(log: &str, cid: &str) -> bool {
+    let completed = format!("Stream completed for {cid}, clearing ResponsePending");
+    log.lines().any(|line| {
+        line.trim() == "CLI ready for user input"
+            || (line.contains("conversation_manager.go:") && line.ends_with(&completed))
+    })
+}
+
+// The console paints these status hints in gray, on the footer line. A
+// READY render counts only after a BUSY render from the same turn (the
+// initial TUI also shows the shortcuts hint). Unknown layouts fail closed.
+fn screen_status(screen: &str, initial: Option<bool>) -> Option<bool> {
+    const BUSY: &str = "\x1b[90mesc to cancel\x1b[m";
+    const READY: &str = "\x1b[90m? for shortcuts\x1b[m";
+    let mut status = initial;
+    for line in screen.split('\n') {
+        let line = line.trim_end_matches('\r');
+        if let Some(tail) = line.strip_prefix(BUSY) {
+            if tail.is_empty() || tail.starts_with('\x1b') {
+                status = Some(true);
+            }
+        } else if let Some(tail) = line.strip_prefix(READY) {
+            if status.is_some() && (tail.is_empty() || tail.starts_with('\x1b')) {
+                status = Some(false);
             }
         }
     }
-    out
+    status
+}
+
+fn is_user_input(step: &Value) -> bool {
+    step.get("type").and_then(Value::as_str) == Some("USER_INPUT")
+}
+
+fn is_submitted_prompt(content: &str, prompt: &str) -> bool {
+    if content == prompt {
+        return true;
+    }
+    // The CLI wraps the full user request and appends its own metadata; do
+    // not use substring matching (including inside another prompt or metadata).
+    content.strip_prefix("<USER_REQUEST>\n")
+        .and_then(|rest| rest.strip_prefix(prompt))
+        .and_then(|rest| rest.strip_prefix("\n</USER_REQUEST>"))
+        .is_some_and(|tail| tail.is_empty() || tail.starts_with("\n<ADDITIONAL_METADATA>\n"))
+}
+
+fn submitted_steps<'a>(steps: &'a [Value], prompt: &str) -> &'a [Value] {
+    let Some(start) = steps.iter().position(|step| {
+        is_user_input(step) && step.get("content").and_then(Value::as_str).is_some_and(|content| is_submitted_prompt(content, prompt))
+    }) else { return &[]; };
+    let rest = &steps[start..];
+    let end = rest.iter().skip(1).position(is_user_input).map_or(rest.len(), |i| i + 1);
+    &rest[..end]
 }
 
 pub(super) enum ResidentTurnOutcome {
@@ -844,12 +990,13 @@ pub(super) enum ResidentTurnOutcome {
         had_side_effects: bool,
         last_tool: Option<String>,
     },
-    FallbackToPrint {
-        reason: String,
-        conv_id: Option<String>,
-        had_side_effects: bool,
-        last_tool: Option<String>,
-    },
+    FallbackToPrint(String), // Only before delivery is possible.
+    FailedAfterDispatch(String),
+}
+
+fn delivery_failure(reason: String, possibly_dispatched: bool) -> ResidentTurnOutcome {
+    if possibly_dispatched { ResidentTurnOutcome::FailedAfterDispatch(reason) }
+    else { ResidentTurnOutcome::FallbackToPrint(reason) }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -857,7 +1004,6 @@ pub(super) async fn run_resident_turn_attempt(
     config: &AgyBridgeConfig,
     runner: &Arc<dyn AgyCommandRunner>,
     resident_sessions: &Arc<Mutex<HashMap<String, ResidentSessionEntry>>>,
-    live_pids: &Arc<Mutex<HashSet<u32>>>,
     session_state: &Arc<Mutex<AgySessionState>>,
     session_id: &str,
     model_id: &str,
@@ -878,12 +1024,7 @@ pub(super) async fn run_resident_turn_attempt(
     static LOG_SEQ: AtomicU64 = AtomicU64::new(1);
 
     let Some(brain_dir) = config.brain_dir.clone() else {
-        return ResidentTurnOutcome::FallbackToPrint {
-            reason: "brain_dir is not configured for transcript polling".to_owned(),
-            conv_id: initial_conv,
-            had_side_effects: false,
-            last_tool: None,
-        };
+        return ResidentTurnOutcome::FallbackToPrint("brain_dir is not configured for transcript polling".to_owned());
     };
 
     let activity = mcp_env
@@ -908,7 +1049,6 @@ pub(super) async fn run_resident_turn_attempt(
         map.get_mut(session_id).map(|entry| {
             (
                 entry.host_pid,
-                entry.agy_pid,
                 entry.model_id.clone(),
                 entry.cwd.clone(),
                 entry.settings_json.clone(),
@@ -923,7 +1063,6 @@ pub(super) async fn run_resident_turn_attempt(
 
     if let Some((
         host_pid,
-        _agy_pid,
         prev_model,
         prev_cwd,
         prev_settings,
@@ -938,40 +1077,34 @@ pub(super) async fn run_resident_turn_attempt(
         let mut died_detail: Option<String> = None;
         while let Ok(ev) = events.try_recv() {
             match ev {
-                PtyHostEvent::Started { pid } => {
-                    live_pids.lock().expect("live_pids").insert(pid);
-                    if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
-                        if e.host_pid == host_pid {
-                            e.agy_pid = Some(pid);
-                        }
-                    }
-                }
+                PtyHostEvent::Started { .. } => {}
                 PtyHostEvent::Exit { code } => {
                     died_detail = Some(format!("exit code={code:?}"));
                 }
-                PtyHostEvent::Error { message } => {
+                PtyHostEvent::Error { message } | PtyHostEvent::NotStarted { message } => {
                     died_detail = Some(message);
                 }
             }
         }
+        if events.is_closed() && died_detail.is_none() {
+            died_detail = Some("PTY event stream closed".to_owned());
+        }
         if let Some(detail) = died_detail {
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-            return ResidentTurnOutcome::FallbackToPrint {
-                reason: format!("resident process exited while idle ({detail})"),
-                conv_id: current_conv,
-                had_side_effects: false,
-                last_tool: None,
-            };
+            kill_and_remove_resident(resident_sessions, session_id);
+            return ResidentTurnOutcome::FallbackToPrint(format!("resident process exited while idle ({detail})"));
         }
 
         let env_changed = prev_cwd != cwd
             || prev_settings != settings_json
             || prev_catalog != mcp_catalog_id;
         if env_changed {
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-        } else if prev_model != model_id {
+            kill_and_remove_resident(resident_sessions, session_id);
+        } else if prev_model.as_deref() != Some(model_id) {
             // Requirement 3: Try /model <id> first; if unconfirmed, kill & restart with same conversation id.
             let log_offset = file_byte_len(&log_file);
+            if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
+                e.model_id = None;
+            }
             if stdin
                 .write_line(&encode_pty_input(&format!("/model {model_id}"), false))
                 .is_ok()
@@ -980,6 +1113,11 @@ pub(super) async fn run_resident_turn_attempt(
                 let mut confirmed = false;
                 let mut crashed_in_switch: Option<String> = None;
                 loop {
+                    if cancel.is_cancelled() || cancel_rx.try_recv().is_ok() {
+                        kill_and_remove_resident(resident_sessions, session_id);
+                        let _ = ev_tx.send(Err(ProviderError::Cancelled));
+                        return ResidentTurnOutcome::Cancelled;
+                    }
                     let delta = read_file_from_offset(&log_file, log_offset);
                     match confirm_model_switch_in_log(&delta, model_id) {
                         Some(true) => {
@@ -994,33 +1132,23 @@ pub(super) async fn run_resident_turn_attempt(
                     }
                     tokio::select! {
                         _ = cancel.cancelled() => {
-                            if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
-                                if e.host_pid == host_pid {
-                                    e.events = Some(events);
-                                }
-                            }
+                            kill_and_remove_resident(resident_sessions, session_id);
                             let _ = ev_tx.send(Err(ProviderError::Cancelled));
                             return ResidentTurnOutcome::Cancelled;
                         }
                         Some(()) = cancel_rx.recv() => {
-                            if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
-                                if e.host_pid == host_pid {
-                                    e.events = Some(events);
-                                }
-                            }
+                            kill_and_remove_resident(resident_sessions, session_id);
                             let _ = ev_tx.send(Err(ProviderError::Cancelled));
                             return ResidentTurnOutcome::Cancelled;
                         }
                         maybe_ev = events.recv() => {
                             match maybe_ev {
-                                Some(PtyHostEvent::Started { pid }) => {
-                                    live_pids.lock().expect("live_pids").insert(pid);
-                                }
+                                Some(PtyHostEvent::Started { .. }) => {}
                                 Some(PtyHostEvent::Exit { code }) => {
                                     crashed_in_switch = Some(format!("exit code={code:?}"));
                                     break;
                                 }
-                                Some(PtyHostEvent::Error { message }) => {
+                                Some(PtyHostEvent::Error { message } | PtyHostEvent::NotStarted { message }) => {
                                     crashed_in_switch = Some(message);
                                     break;
                                 }
@@ -1034,37 +1162,35 @@ pub(super) async fn run_resident_turn_attempt(
                     }
                 }
                 if let Some(crash_msg) = crashed_in_switch {
-                    kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                    return ResidentTurnOutcome::FallbackToPrint {
-                        reason: format!("resident crashed during /model switch ({crash_msg})"),
-                        conv_id: current_conv,
-                        had_side_effects: false,
-                        last_tool: None,
-                    };
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FallbackToPrint(format!("resident crashed during /model switch ({crash_msg})"));
                 }
                 if confirmed {
                     if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
                         if e.host_pid == host_pid {
-                            e.model_id = model_id.to_owned();
+                            e.model_id = Some(model_id.to_owned());
                         }
                     }
                     reused_ready = Some((host_pid, stdin, events, log_file, stderr_buf));
                 } else {
-                    kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                    kill_and_remove_resident(resident_sessions, session_id);
                 }
             } else {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                kill_and_remove_resident(resident_sessions, session_id);
             }
         } else {
             reused_ready = Some((host_pid, stdin, events, log_file, stderr_buf));
         }
     } else if existing.is_some() {
-        kill_and_remove_resident(resident_sessions, live_pids, session_id);
+        kill_and_remove_resident(resident_sessions, session_id);
     }
 
-    let known_dirs = snapshot_known_brain_dirs(&brain_dir);
     let requested_conv = current_conv.clone();
-    let mut start_line: usize;
+    let mut preexisting_conversations = HashSet::new();
+    let mut transcript_reader = IncrementalTranscriptReader::new();
+    let mut start_line = 0;
+    let submit_log_offset;
+    let submit_screen_offset;
 
     // 2) Either dispatch into the reused resident process or spawn a fresh resident process.
     let (host_pid, stdin, mut events, log_file, stderr_buf) = if let Some((
@@ -1075,29 +1201,45 @@ pub(super) async fn run_resident_turn_attempt(
         stderr_buf,
     )) = reused_ready
     {
-        start_line = current_conv
-            .as_deref()
-            .map(|cid| read_transcript_steps(&brain_dir, cid).len())
-            .unwrap_or(0);
-        if let Err(e) = stdin.write_line(&encode_pty_input(effective_prompt, true)) {
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-            return ResidentTurnOutcome::FallbackToPrint {
-                reason: format!("failed writing turn prompt to resident PTY: {e}"),
-                conv_id: current_conv,
-                had_side_effects: false,
-                last_tool: None,
+        if let Some(cid) = current_conv.as_deref() {
+            let Some(line) = transcript_reader.turn_start(&brain_dir, cid) else {
+                kill_and_remove_resident(resident_sessions, session_id);
+                return ResidentTurnOutcome::FallbackToPrint("cannot establish a transcript baseline before submission".to_owned());
             };
+            start_line = line;
+        }
+        submit_log_offset = file_byte_len(&log_file);
+        submit_screen_offset = file_byte_len(&log_file.with_extension("screen"));
+        if cancel.is_cancelled() || cancel_rx.try_recv().is_ok() {
+            kill_and_remove_resident(resident_sessions, session_id);
+            let _ = ev_tx.send(Err(ProviderError::Cancelled));
+            return ResidentTurnOutcome::Cancelled;
+        }
+        if let Err(e) = stdin.write_line(&encode_pty_input(effective_prompt, true)) {
+            kill_and_remove_resident(resident_sessions, session_id);
+            return ResidentTurnOutcome::FailedAfterDispatch(format!("failed writing turn prompt to resident PTY: {e}"));
         }
         (hpid, stdin, events, log_file, stderr_buf)
     } else {
         if let Some(ref settings_path) = config.settings_path {
             if let Err(e) = ensure_trusted_workspace(cwd, settings_path) {
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("failed updating trustedWorkspaces ({}): {e}", settings_path.display()),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                return ResidentTurnOutcome::FallbackToPrint(format!("failed updating trustedWorkspaces ({}): {e}", settings_path.display()));
+            }
+        }
+        if current_conv.is_none() {
+            // This is only a veto for IDs that existed before startup. No directory
+            // or prompt match serves as evidence of PTY ownership.
+            match std::fs::read_dir(&brain_dir) {
+                Ok(entries) => for entry in entries {
+                    let Ok(entry) = entry else {
+                        return ResidentTurnOutcome::FallbackToPrint("cannot snapshot existing conversation IDs".to_owned());
+                    };
+                    if let Ok(name) = entry.file_name().into_string() {
+                        preexisting_conversations.insert(name);
+                    }
+                },
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return ResidentTurnOutcome::FallbackToPrint(format!("cannot read existing conversation IDs: {e}")),
             }
         }
         let log_dir = config.log_dir.clone().unwrap_or_else(std::env::temp_dir);
@@ -1107,10 +1249,9 @@ pub(super) async fn run_resident_turn_attempt(
             "harness-agy-resident-{}-{seq}.log",
             std::process::id()
         ));
-        start_line = current_conv
-            .as_deref()
-            .map(|cid| read_transcript_steps(&brain_dir, cid).len())
-            .unwrap_or(0);
+        if let Err(e) = std::fs::OpenOptions::new().write(true).create_new(true).open(&log_file) {
+            return ResidentTurnOutcome::FallbackToPrint(format!("cannot create private PTY log: {e}"));
+        }
         let interactive_args = match build_interactive_argv(
             model_id,
             agent_name,
@@ -1121,12 +1262,8 @@ pub(super) async fn run_resident_turn_attempt(
         ) {
             Ok(a) => a,
             Err(e) => {
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("invalid interactive argv: {e}"),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                let _ = std::fs::remove_file(&log_file);
+                return ResidentTurnOutcome::FallbackToPrint(format!("invalid interactive argv: {e}"));
             }
         };
         let prompt_sent_via_cli = interactive_args.iter().any(|a| a == "-i");
@@ -1139,6 +1276,8 @@ pub(super) async fn run_resident_turn_attempt(
         let spawn_runner = Arc::clone(runner);
         let spawn_cwd = cwd.to_path_buf();
         let spawn_env = env_vars.to_vec();
+        let spawn_log = log_file.clone();
+        let spawn_screen = log_file.with_extension("screen");
         let (spawn_tx, spawn_rx) = tokio::sync::oneshot::channel();
         tokio::task::spawn_blocking(move || {
             let res = spawn_runner.spawn_resident(
@@ -1146,16 +1285,22 @@ pub(super) async fn run_resident_turn_attempt(
                 &agy_bin,
                 &interactive_args,
                 &spawn_cwd,
-                None,
+                Some(&spawn_screen),
                 &spawn_env,
             );
-            if let Err(Ok(child)) = spawn_tx.send(res) {
-                let _ = child.stdin.write_line(&encode_pty_kill());
-                (child.kill_fn)(child.host_pid);
-            }
+            let res = res.map(|child| {
+                let owner = ResidentProcess {
+                    pid: child.host_pid,
+                    log_file: spawn_log,
+                    kill: Arc::clone(&child.kill_fn),
+                };
+                (child, owner)
+            });
+            let _ = spawn_tx.send(res);
         });
 
-        let spawned = tokio::select! {
+        let (spawned, process) = tokio::select! {
+            biased;
             _ = cancel.cancelled() => {
                 let _ = std::fs::remove_file(&log_file);
                 let _ = ev_tx.send(Err(ProviderError::Cancelled));
@@ -1170,21 +1315,11 @@ pub(super) async fn run_resident_turn_attempt(
                 Ok(Ok(Ok(child))) => child,
                 Ok(Ok(Err(err))) => {
                     let _ = std::fs::remove_file(&log_file);
-                    return ResidentTurnOutcome::FallbackToPrint {
-                        reason: format!("PTY spawn failed: {err}"),
-                        conv_id: current_conv,
-                        had_side_effects: false,
-                        last_tool: None,
-                    };
+                    return ResidentTurnOutcome::FallbackToPrint(format!("PTY spawn failed: {err}"));
                 }
                 _ => {
                     let _ = std::fs::remove_file(&log_file);
-                    return ResidentTurnOutcome::FallbackToPrint {
-                        reason: "PTY spawn deadline exceeded".to_owned(),
-                        conv_id: current_conv,
-                        had_side_effects: false,
-                        last_tool: None,
-                    };
+                    return delivery_failure("PTY spawn deadline exceeded".to_owned(), prompt_sent_via_cli);
                 }
             }
         };
@@ -1193,15 +1328,12 @@ pub(super) async fn run_resident_turn_attempt(
         let stdin = spawned.stdin;
         let mut events = spawned.events;
         let stderr_buf = spawned.stderr_buf;
-        let kill_fn = spawned.kill_fn;
-
-        live_pids.lock().expect("live_pids").insert(host_pid);
         resident_sessions.lock().expect("resident_sessions").insert(
             session_id.to_owned(),
             ResidentSessionEntry {
                 host_pid,
-                agy_pid: None,
-                model_id: model_id.to_owned(),
+                model_id: Some(model_id.to_owned()),
+                conversation_id: current_conv.clone(),
                 cwd: cwd.to_path_buf(),
                 settings_json: settings_json.to_owned(),
                 mcp_catalog_id: mcp_catalog_id.clone(),
@@ -1209,70 +1341,47 @@ pub(super) async fn run_resident_turn_attempt(
                 stdin: Arc::clone(&stdin),
                 events: None,
                 stderr_buf: Arc::clone(&stderr_buf),
-                kill_fn,
+                _process: process,
             },
         );
 
         // Wait for {"event":"started","pid":...} from agy-pty.py.
         let started_res = tokio::select! {
             _ = cancel.cancelled() => {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                kill_and_remove_resident(resident_sessions, session_id);
                 let _ = ev_tx.send(Err(ProviderError::Cancelled));
                 return ResidentTurnOutcome::Cancelled;
             }
             Some(()) = cancel_rx.recv() => {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                kill_and_remove_resident(resident_sessions, session_id);
                 let _ = ev_tx.send(Err(ProviderError::Cancelled));
                 return ResidentTurnOutcome::Cancelled;
             }
             ev = tokio::time::timeout(config.startup_timeout, events.recv()) => ev,
         };
         match started_res {
-            Ok(Some(PtyHostEvent::Started { pid: agy_pid })) => {
-                live_pids.lock().expect("live_pids").insert(agy_pid);
-                if let Some(e) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
-                    if e.host_pid == host_pid {
-                        e.agy_pid = Some(agy_pid);
-                    }
-                }
+            Ok(Some(PtyHostEvent::Started { .. })) => {}
+            Ok(Some(PtyHostEvent::NotStarted { message })) => {
+                kill_and_remove_resident(resident_sessions, session_id);
+                return ResidentTurnOutcome::FallbackToPrint(format!("PTY did not launch AGY: {message}"));
             }
             Ok(Some(PtyHostEvent::Error { message })) => {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("PTY host error on startup: {message}"),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                kill_and_remove_resident(resident_sessions, session_id);
+                return delivery_failure(format!("PTY host error on startup: {message}"), prompt_sent_via_cli);
             }
             Ok(Some(PtyHostEvent::Exit { code })) => {
                 let err_tail = stderr_buf.lock().expect("pty_stderr").clone();
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("PTY host exited before start (code={code:?}): {err_tail}"),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                kill_and_remove_resident(resident_sessions, session_id);
+                return delivery_failure(format!("PTY host exited before start (code={code:?}): {err_tail}"), prompt_sent_via_cli);
             }
             Ok(None) => {
                 let err_tail = stderr_buf.lock().expect("pty_stderr").clone();
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("PTY host closed stdout before started event: {err_tail}"),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                kill_and_remove_resident(resident_sessions, session_id);
+                return delivery_failure(format!("PTY host closed stdout before started event: {err_tail}"), prompt_sent_via_cli);
             }
             Err(_) => {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: "PTY host startup timed out waiting for started event".to_owned(),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
-                };
+                kill_and_remove_resident(resident_sessions, session_id);
+                return delivery_failure("PTY host startup timed out waiting for started event".to_owned(), prompt_sent_via_cli);
             }
         }
 
@@ -1285,70 +1394,63 @@ pub(super) async fn run_resident_turn_attempt(
                     Some(cid) => is_agy_resume_ready(&log_text, cid),
                     None => is_agy_initial_tui_ready(&log_text),
                 };
-                if ready || tokio::time::Instant::now() >= ready_deadline {
-                    break;
+                if ready { break; }
+                if tokio::time::Instant::now() >= ready_deadline {
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FallbackToPrint("PTY did not confirm startup input readiness".to_owned());
                 }
                 tokio::select! {
                     _ = cancel.cancelled() => {
-                        kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                        kill_and_remove_resident(resident_sessions, session_id);
                         let _ = ev_tx.send(Err(ProviderError::Cancelled));
                         return ResidentTurnOutcome::Cancelled;
                     }
                     Some(()) = cancel_rx.recv() => {
-                        kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                        kill_and_remove_resident(resident_sessions, session_id);
                         let _ = ev_tx.send(Err(ProviderError::Cancelled));
                         return ResidentTurnOutcome::Cancelled;
                     }
                     maybe_ev = events.recv() => {
                         match maybe_ev {
-                            Some(PtyHostEvent::Started { pid }) => {
-                                live_pids.lock().expect("live_pids").insert(pid);
-                            }
+                            Some(PtyHostEvent::Started { .. }) => {}
                             Some(PtyHostEvent::Exit { code }) => {
-                                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                                return ResidentTurnOutcome::FallbackToPrint {
-                                    reason: format!("agy exited ({code:?}) before resume ready"),
-                                    conv_id: current_conv,
-                                    had_side_effects: false,
-                                    last_tool: None,
-                                };
+                                kill_and_remove_resident(resident_sessions, session_id);
+                                return ResidentTurnOutcome::FallbackToPrint(format!("agy exited ({code:?}) before resume ready"));
                             }
-                            Some(PtyHostEvent::Error { message }) => {
-                                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                                return ResidentTurnOutcome::FallbackToPrint {
-                                    reason: format!("PTY error before resume ready: {message}"),
-                                    conv_id: current_conv,
-                                    had_side_effects: false,
-                                    last_tool: None,
-                                };
+                            Some(PtyHostEvent::Error { message } | PtyHostEvent::NotStarted { message }) => {
+                                kill_and_remove_resident(resident_sessions, session_id);
+                                return ResidentTurnOutcome::FallbackToPrint(format!("PTY error before resume ready: {message}"));
                             }
                             None => {
-                                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                                return ResidentTurnOutcome::FallbackToPrint {
-                                    reason: "PTY event stream closed before resume ready".to_owned(),
-                                    conv_id: current_conv,
-                                    had_side_effects: false,
-                                    last_tool: None,
-                                };
+                                kill_and_remove_resident(resident_sessions, session_id);
+                                return ResidentTurnOutcome::FallbackToPrint("PTY event stream closed before resume ready".to_owned());
                             }
                         }
                     }
                     _ = tokio::time::sleep(Duration::from_millis(40)) => {}
                 }
             }
-            start_line = current_conv
-                .as_deref()
-                .map(|cid| read_transcript_steps(&brain_dir, cid).len())
-                .unwrap_or(0);
-            if let Err(e) = stdin.write_line(&encode_pty_input(effective_prompt, true)) {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("failed sending resumed prompt to PTY: {e}"),
-                    conv_id: current_conv,
-                    had_side_effects: false,
-                    last_tool: None,
+            if let Some(cid) = current_conv.as_deref() {
+                let Some(line) = transcript_reader.turn_start(&brain_dir, cid) else {
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FallbackToPrint("cannot establish a transcript baseline before submission".to_owned());
                 };
+                start_line = line;
             }
+            submit_log_offset = file_byte_len(&log_file);
+            submit_screen_offset = file_byte_len(&log_file.with_extension("screen"));
+            if cancel.is_cancelled() || cancel_rx.try_recv().is_ok() {
+                kill_and_remove_resident(resident_sessions, session_id);
+                let _ = ev_tx.send(Err(ProviderError::Cancelled));
+                return ResidentTurnOutcome::Cancelled;
+            }
+            if let Err(e) = stdin.write_line(&encode_pty_input(effective_prompt, true)) {
+                kill_and_remove_resident(resident_sessions, session_id);
+                return ResidentTurnOutcome::FailedAfterDispatch(format!("failed sending prompt to PTY: {e}"));
+            }
+        } else {
+            submit_log_offset = 0;
+            submit_screen_offset = 0;
         }
         (host_pid, stdin, events, log_file, stderr_buf)
     };
@@ -1357,7 +1459,9 @@ pub(super) async fn run_resident_turn_attempt(
     let mut parser = AgyStreamParser::new(model_id.to_owned(), agy_version.to_owned(), Some(brain_dir.clone()));
     parser.conversation_id = current_conv.clone();
 
-    let mut transcript_reader = IncrementalTranscriptReader::new();
+    let screen_file = log_file.with_extension("screen");
+    let transcript_generation = transcript_reader.generation;
+    let mut bound = false;
     let mut emitted_rel_indices: HashSet<usize> = HashSet::new();
     let mut last_sig = String::new();
     let mut last_progress_at = tokio::time::Instant::now();
@@ -1369,40 +1473,48 @@ pub(super) async fn run_resident_turn_attempt(
     let mut poll_tick = tokio::time::interval(config.transcript_poll_interval.max(Duration::from_millis(10)));
 
     loop {
-        // Check for conversation fork when resuming an existing conversation.
-        if let Some(ref req_cid) = requested_conv {
-            if let Some(forked) = detect_resume_fork(req_cid, &brain_dir, &known_dirs, effective_prompt) {
-                kill_and_remove_resident(resident_sessions, live_pids, session_id);
-                return ResidentTurnOutcome::FallbackToPrint {
-                    reason: format!("agy interactive forked new conversation {forked} instead of resuming {req_cid}"),
-                    conv_id: current_conv,
-                    had_side_effects: parser.had_tool_step || activity.generation() != host_generation,
-                    last_tool: parser.last_active_tool.clone(),
+        let log_delta = read_file_from_offset(&log_file, submit_log_offset);
+        let report = reported_turn(&log_delta);
+        if !bound {
+            if let Some((reported, _)) = report {
+                if requested_conv.as_deref().is_some_and(|cid| cid != reported) {
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FailedAfterDispatch(format!("PTY reported conversation {reported} instead of the requested conversation"));
+                }
+                let claimed = {
+                    let mut residents = resident_sessions.lock().expect("resident_sessions");
+                    if preexisting_conversations.contains(reported) || residents.iter().any(|(sid, entry)| {
+                        sid != session_id && entry.conversation_id.as_deref() == Some(reported)
+                    }) {
+                        false
+                    } else if let Some(entry) = residents.get_mut(session_id).filter(|entry| entry.host_pid == host_pid) {
+                        entry.conversation_id = Some(reported.to_owned());
+                        true
+                    } else { false }
                 };
-            }
-        }
-
-        // Discover conversation id on first turn.
-        if current_conv.is_none() {
-            if let Some(found) = match_new_conversation(&brain_dir, &known_dirs, effective_prompt) {
-                current_conv = Some(found.clone());
-                session_state.lock().expect("session_state").conversation_id = Some(found.clone());
-                last_progress_at = tokio::time::Instant::now();
-                let mut init_evs = Vec::new();
-                parser.maybe_capture_conv(Some(&found), &mut init_evs);
-                for item in init_evs {
-                    let _ = ev_tx.send(item);
+                if !claimed {
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FailedAfterDispatch("PTY reported an already claimed conversation or closed before binding".to_owned());
+                }
+                bound = true;
+                if current_conv.is_none() {
+                    current_conv = Some(reported.to_owned());
+                    session_state.lock().expect("session_state").conversation_id = current_conv.clone();
+                    let mut init_evs = Vec::new();
+                    parser.maybe_capture_conv(Some(reported), &mut init_evs);
+                    for item in init_evs { let _ = ev_tx.send(item); }
                 }
             }
         }
 
-        if let Some(ref cid) = current_conv {
-            let all_steps = transcript_reader.refresh(&brain_dir, cid);
-            let turn_steps = if start_line <= all_steps.len() {
-                &all_steps[start_line..]
-            } else {
-                &[][..]
-            };
+        if let Some(cid) = current_conv.as_deref().filter(|_| bound) {
+            transcript_reader.refresh(&brain_dir, cid);
+            if transcript_reader.generation != transcript_generation {
+                // Cannot reliably relocate this turn: prompts can repeat in history.
+                kill_and_remove_resident(resident_sessions, session_id);
+                return ResidentTurnOutcome::FailedAfterDispatch("transcript changed; cannot locate submitted input safely".to_owned());
+            }
+            let turn_steps = submitted_steps(transcript_reader.steps.get(start_line..).unwrap_or_default(), effective_prompt);
             let sig = match turn_steps.last() {
                 Some(last) => format!(
                     "{}:{}:{}:{}",
@@ -1418,11 +1530,8 @@ pub(super) async fn run_resident_turn_attempt(
                 last_progress_at = tokio::time::Instant::now();
             }
 
-            if let Some(user_pos) = turn_steps
-                .iter()
-                .position(|st| st.get("type").and_then(Value::as_str) == Some("USER_INPUT"))
             {
-                for (rel_idx, step) in turn_steps.iter().enumerate().skip(user_pos + 1) {
+                for (rel_idx, step) in turn_steps.iter().enumerate().skip(1) {
                     if emitted_rel_indices.contains(&rel_idx) {
                         continue;
                     }
@@ -1452,31 +1561,23 @@ pub(super) async fn run_resident_turn_attempt(
                 activity.is_active(),
             );
             match verdict {
-                InteractiveTurnVerdict::Completed { text, .. } => {
+                InteractiveTurnVerdict::Completed { text, .. }
+                    if report.is_some_and(|(_, tail)| input_ready(tail, cid))
+                        || screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None) == Some(false) =>
+                {
                     for item in parser.finish_transcript_turn(Some(cid), Some(&text)) {
                         let _ = ev_tx.send(item);
                     }
-                    if !pty_exited {
-                        let mut map = resident_sessions.lock().expect("resident_sessions");
-                        if let Some(e) = map.get_mut(session_id) {
-                            if e.host_pid == host_pid {
-                                e.events = Some(events);
-                            } else {
-                                drop(map);
-                                let _ = stdin.write_line(&encode_pty_kill());
-                            }
-                        } else {
-                            drop(map);
-                            let _ = stdin.write_line(&encode_pty_kill());
-                        }
-                    } else {
-                        kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                    if pty_exited {
+                        kill_and_remove_resident(resident_sessions, session_id);
+                    } else if let Some(entry) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
+                        if entry.host_pid == host_pid { entry.events = Some(events); }
                     }
                     return ResidentTurnOutcome::Completed;
                 }
                 InteractiveTurnVerdict::Failed { error } => {
                     let stderr_tail = stderr_buf.lock().expect("pty_stderr").clone();
-                    kill_and_remove_resident(resident_sessions, live_pids, session_id);
+                    kill_and_remove_resident(resident_sessions, session_id);
                     let had_side_effects =
                         parser.had_tool_step || activity.generation() != host_generation;
                     let rl = parser
@@ -1496,24 +1597,18 @@ pub(super) async fn run_resident_turn_attempt(
                     } else {
                         format!("{error} ({pty_exit_detail} {stderr_tail})").trim().to_owned()
                     };
-                    return ResidentTurnOutcome::FallbackToPrint {
-                        reason: detail,
-                        conv_id: current_conv,
-                        had_side_effects,
-                        last_tool: parser.last_active_tool.clone(),
-                    };
+                    return ResidentTurnOutcome::FailedAfterDispatch(detail);
                 }
-                InteractiveTurnVerdict::Pending => {}
+                InteractiveTurnVerdict::Completed { .. } if pty_exited => {
+                    kill_and_remove_resident(resident_sessions, session_id);
+                    return ResidentTurnOutcome::FailedAfterDispatch("PTY exited without confirming turn completion".to_owned());
+                }
+                InteractiveTurnVerdict::Completed { .. } | InteractiveTurnVerdict::Pending => {}
             }
         } else if pty_exited {
             let stderr_tail = stderr_buf.lock().expect("pty_stderr").clone();
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-            return ResidentTurnOutcome::FallbackToPrint {
-                reason: format!("resident agy exited before creating conversation ({pty_exit_detail} {stderr_tail})"),
-                conv_id: None,
-                had_side_effects: false,
-                last_tool: None,
-            };
+            kill_and_remove_resident(resident_sessions, session_id);
+            return ResidentTurnOutcome::FailedAfterDispatch(format!("PTY exited before reporting a conversation ({pty_exit_detail} {stderr_tail})"));
         }
 
         // Check if graceful tool wait completed after a single cancel signal.
@@ -1521,13 +1616,14 @@ pub(super) async fn run_resident_turn_attempt(
             return interrupt_resident_turn(
                 config,
                 resident_sessions,
-                live_pids,
                 session_state,
                 session_id,
                 host_pid,
                 &stdin,
                 events,
                 &log_file,
+                current_conv.as_deref().filter(|_| bound),
+                submit_screen_offset,
                 pty_exited,
                 cancel_signal_count >= 2,
                 turn_tool_cancel,
@@ -1541,39 +1637,27 @@ pub(super) async fn run_resident_turn_attempt(
 
         // Transcript stall / overall turn deadline check.
         if !activity.is_active() && last_progress_at.elapsed() >= config.transcript_stall_timeout {
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-            return ResidentTurnOutcome::FallbackToPrint {
-                reason: format!(
+            kill_and_remove_resident(resident_sessions, session_id);
+            return ResidentTurnOutcome::FailedAfterDispatch(format!(
                     "transcript no progress for {:?}",
                     config.transcript_stall_timeout
-                ),
-                conv_id: current_conv,
-                had_side_effects: parser.had_tool_step || activity.generation() != host_generation,
-                last_tool: parser.last_active_tool.clone(),
-            };
+                ));
         }
         if tokio::time::Instant::now() >= turn_deadline {
-            kill_and_remove_resident(resident_sessions, live_pids, session_id);
-            return ResidentTurnOutcome::FallbackToPrint {
-                reason: "turn deadline exceeded in resident mode".to_owned(),
-                conv_id: current_conv,
-                had_side_effects: parser.had_tool_step || activity.generation() != host_generation,
-                last_tool: parser.last_active_tool.clone(),
-            };
+            kill_and_remove_resident(resident_sessions, session_id);
+            return ResidentTurnOutcome::FailedAfterDispatch("turn deadline exceeded in resident mode".to_owned());
         }
 
         tokio::select! {
             _ = poll_tick.tick() => {}
             maybe_ev = events.recv(), if !pty_exited => {
                 match maybe_ev {
-                    Some(PtyHostEvent::Started { pid }) => {
-                        live_pids.lock().expect("live_pids").insert(pid);
-                    }
+                    Some(PtyHostEvent::Started { .. }) => {}
                     Some(PtyHostEvent::Exit { code }) => {
                         pty_exited = true;
                         pty_exit_detail = format!("exit={code:?}");
                     }
-                    Some(PtyHostEvent::Error { message }) => {
+                    Some(PtyHostEvent::Error { message } | PtyHostEvent::NotStarted { message }) => {
                         pty_exited = true;
                         pty_exit_detail = message;
                     }
@@ -1613,13 +1697,14 @@ pub(super) async fn run_resident_turn_attempt(
 async fn interrupt_resident_turn(
     config: &AgyBridgeConfig,
     resident_sessions: &Arc<Mutex<HashMap<String, ResidentSessionEntry>>>,
-    live_pids: &Arc<Mutex<HashSet<u32>>>,
     session_state: &Arc<Mutex<AgySessionState>>,
     session_id: &str,
     host_pid: u32,
     stdin: &Arc<dyn ResidentPtyStdin>,
     mut events: mpsc::UnboundedReceiver<PtyHostEvent>,
     log_file: &Path,
+    conversation_id: Option<&str>,
+    submit_screen_offset: u64,
     mut pty_exited: bool,
     force_kill: bool,
     turn_tool_cancel: &CancellationToken,
@@ -1638,13 +1723,18 @@ async fn interrupt_resident_turn(
     let mut keep_alive = false;
     if !force_kill && !pty_exited {
         let log_offset = file_byte_len(log_file);
+        let screen_file = log_file.with_extension("screen");
+        let screen_offset = file_byte_len(&screen_file);
+        let screen_before = screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None);
         if stdin.write_line(&encode_pty_esc()).is_ok() {
             let esc_deadline = tokio::time::Instant::now() + config.esc_interrupt_timeout;
             loop {
                 let delta = read_file_from_offset(log_file, log_offset);
-                if delta.contains("Cancelling in-progress response")
-                    || delta.contains("CancelCascade")
-                {
+                if conversation_id.is_some_and(|cid| {
+                    input_ready(&delta, cid)
+                        || (screen_before == Some(true)
+                            && screen_status(&read_file_from_offset(&screen_file, screen_offset), screen_before) == Some(false))
+                }) {
                     keep_alive = true;
                     break;
                 }
@@ -1657,7 +1747,7 @@ async fn interrupt_resident_turn(
                         break;
                     }
                     maybe_ev = events.recv() => {
-                        if matches!(maybe_ev, Some(PtyHostEvent::Exit { .. }) | Some(PtyHostEvent::Error { .. }) | None) {
+                        if matches!(maybe_ev, Some(PtyHostEvent::Exit { .. }) | Some(PtyHostEvent::Error { .. } | PtyHostEvent::NotStarted { .. }) | None) {
                             pty_exited = true;
                             break;
                         }
@@ -1669,20 +1759,11 @@ async fn interrupt_resident_turn(
     }
 
     if keep_alive && !pty_exited {
-        let mut map = resident_sessions.lock().expect("resident_sessions");
-        if let Some(e) = map.get_mut(session_id) {
-            if e.host_pid == host_pid {
-                e.events = Some(events);
-            } else {
-                drop(map);
-                let _ = stdin.write_line(&encode_pty_kill());
-            }
-        } else {
-            drop(map);
-            let _ = stdin.write_line(&encode_pty_kill());
+        if let Some(entry) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
+            if entry.host_pid == host_pid { entry.events = Some(events); }
         }
     } else {
-        kill_and_remove_resident(resident_sessions, live_pids, session_id);
+        kill_and_remove_resident(resident_sessions, session_id);
     }
 
     {
@@ -1697,35 +1778,15 @@ async fn interrupt_resident_turn(
     ResidentTurnOutcome::Cancelled
 }
 
-pub(super) fn apply_fallback_outcome(
+pub(super) fn warn_resident_fallback(
     reason: &str,
-    conv_id: Option<String>,
-    had_side_effects: bool,
-    last_tool: Option<String>,
     session_id: &str,
-    effective_prompt: &str,
-    current_conv: &mut Option<String>,
-    stdin_payload: &mut String,
-    session_state: &Arc<Mutex<AgySessionState>>,
     ev_tx: &mpsc::UnboundedSender<Result<BackendEvent, ProviderError>>,
 ) {
-    if let Some(cid) = conv_id {
-        *current_conv = Some(cid.clone());
-        session_state.lock().expect("session_state").conversation_id = Some(cid);
-    }
-    eprintln!(
-        "warning: [agy_resident] session={session_id} falling back to -p mode: {reason}"
-    );
+    eprintln!("warning: [agy_resident] session={session_id} falling back to -p mode: {reason}");
     let _ = ev_tx.send(Ok(BackendEvent::Warning {
-        message: format!(
-            "AGY_RESIDENT_FALLBACK: 常驻交互模式异常（{reason}），已自动回退至 -p 单次模式完成本条消息"
-        ),
+        message: format!("AGY_RESIDENT_FALLBACK: 常驻交互模式尚未投递消息（{reason}），回退至 -p 单次模式"),
     }));
-    if had_side_effects && current_conv.is_some() {
-        let resumed_prompt =
-            format_interrupted_resume_prefix(last_tool.as_deref(), effective_prompt);
-        *stdin_payload = encode_stdin_user_message(&resumed_prompt);
-    }
 }
 
 pub(super) async fn emit_resident_rate_limited(
@@ -1766,4 +1827,61 @@ pub(super) async fn emit_resident_rate_limited(
         ),
         retry_after_ms: None,
     }));
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn abandoned_spawn_receiver_drops_process_tree_even_after_successful_send() {
+        for abandon_before_send in [false, true] {
+            let closes = Arc::new(AtomicU64::new(0));
+            let observed = Arc::clone(&closes);
+            let owner = ResidentProcess {
+                pid: 42,
+                log_file: PathBuf::new(),
+                kill: Arc::new(move |pid| {
+                    assert_eq!(pid, 42);
+                    observed.fetch_add(1, Ordering::SeqCst);
+                }),
+            };
+            let (tx, rx) = tokio::sync::oneshot::channel();
+            if abandon_before_send {
+                drop(rx);
+                assert!(tx.send(owner).is_err());
+            } else {
+                assert!(tx.send(owner).is_ok());
+                assert_eq!(closes.load(Ordering::SeqCst), 0);
+                drop(rx);
+            }
+            assert_eq!(closes.load(Ordering::SeqCst), 1);
+        }
+    }
+
+    #[test]
+    fn shortcut_footer_confirms_ready_only_after_current_busy_footer() {
+        let ready = "\x1b[90m? for shortcuts\x1b[m\x1b[2A";
+        let busy = "\x1b[90mesc to cancel\x1b[m\x1b[84X";
+        assert_eq!(screen_status(ready, None), None);
+        assert_eq!(screen_status(&format!("{ready}\r\n{busy}\r\n"), None), Some(true));
+        assert_eq!(screen_status(&format!("{busy}\r\n  ? for shortcuts\r\n"), None), Some(true));
+        assert_eq!(screen_status(&format!("{busy}\r\n{ready}"), None), Some(false));
+        assert_eq!(screen_status(ready, Some(true)), Some(false));
+    }
+
+    #[test]
+    fn output_belongs_to_exact_input_and_stops_at_next_user_step() {
+        let prompt = format!("{} target", "x".repeat(200));
+        let steps = [
+            json!({"type": "USER_INPUT", "content": format!("{prompt} with extra text")}),
+            json!({"type": "PLANNER_RESPONSE", "content": "unrelated"}),
+            json!({"type": "USER_INPUT", "content": format!("<USER_REQUEST>\n{prompt}\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nclock\n</ADDITIONAL_METADATA>")}),
+            json!({"type": "PLANNER_RESPONSE", "content": "right"}),
+            json!({"type": "USER_INPUT", "content": "later"}),
+            json!({"type": "PLANNER_RESPONSE", "content": "too late"}),
+        ];
+        assert_eq!(submitted_steps(&steps, &prompt), &steps[2..4]);
+        assert!(submitted_steps(&steps, "target").is_empty());
+    }
 }

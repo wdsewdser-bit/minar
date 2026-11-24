@@ -1,6 +1,7 @@
 import ctypes
 import ctypes.wintypes as wt
 import json
+import queue
 import subprocess
 import sys
 import threading
@@ -13,6 +14,9 @@ HPCON = wt.HANDLE
 INFINITE = 0xFFFFFFFF
 EXTENDED_STARTUPINFO_PRESENT = 0x00080000
 PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE = 0x00020016
+PROC_THREAD_ATTRIBUTE_JOB_LIST = 0x0002000D
+JOB_OBJECT_EXTENDED_LIMIT_INFORMATION = 9
+JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE = 0x00002000
 STARTF_USESHOWWINDOW = 0x00000001
 STARTF_USESTDHANDLES = 0x00000100
 SW_HIDE = 0
@@ -55,6 +59,30 @@ class PROCESS_INFORMATION(ctypes.Structure):
     ]
 
 
+class JobBasicLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ('per_process_time', ctypes.c_int64), ('per_job_time', ctypes.c_int64),
+        ('flags', wt.DWORD), ('min_working_set', ctypes.c_size_t),
+        ('max_working_set', ctypes.c_size_t), ('active_process_limit', wt.DWORD),
+        ('affinity', ctypes.c_size_t), ('priority_class', wt.DWORD),
+        ('scheduling_class', wt.DWORD),
+    ]
+
+
+class JobExtendedLimitInformation(ctypes.Structure):
+    _fields_ = [
+        ('basic', JobBasicLimitInformation), ('io_counters', ctypes.c_uint64 * 6),
+        ('process_memory_limit', ctypes.c_size_t), ('job_memory_limit', ctypes.c_size_t),
+        ('peak_process_memory', ctypes.c_size_t), ('peak_job_memory', ctypes.c_size_t),
+    ]
+
+
+k32.CreateJobObjectW.argtypes = [ctypes.c_void_p, wt.LPCWSTR]
+k32.CreateJobObjectW.restype = wt.HANDLE
+k32.SetInformationJobObject.argtypes = [wt.HANDLE, ctypes.c_int, ctypes.c_void_p, wt.DWORD]
+k32.SetInformationJobObject.restype = wt.BOOL
+k32.TerminateJobObject.argtypes = [wt.HANDLE, wt.UINT]
+k32.TerminateJobObject.restype = wt.BOOL
 k32.CreatePipe.argtypes = [ctypes.POINTER(wt.HANDLE), ctypes.POINTER(wt.HANDLE), ctypes.c_void_p, wt.DWORD]
 k32.CreatePipe.restype = wt.BOOL
 k32.CreatePseudoConsole.argtypes = [COORD, wt.HANDLE, wt.HANDLE, wt.DWORD, ctypes.POINTER(HPCON)]
@@ -80,8 +108,6 @@ k32.WaitForSingleObject.argtypes = [wt.HANDLE, wt.DWORD]
 k32.WaitForSingleObject.restype = wt.DWORD
 k32.GetExitCodeProcess.argtypes = [wt.HANDLE, ctypes.POINTER(wt.DWORD)]
 k32.GetExitCodeProcess.restype = wt.BOOL
-k32.TerminateProcess.argtypes = [wt.HANDLE, wt.UINT]
-k32.TerminateProcess.restype = wt.BOOL
 k32.CloseHandle.argtypes = [wt.HANDLE]
 k32.CloseHandle.restype = wt.BOOL
 
@@ -127,7 +153,7 @@ def main():
     try:
         cwd, screen_path, cmd = parse_args(sys.argv[1:])
     except ValueError as e:
-        print(json.dumps({'event': 'error', 'error': str(e)}), flush=True)
+        print(json.dumps({'event': 'not_started', 'error': str(e)}), flush=True)
         sys.exit(2)
 
     in_r, in_w = wt.HANDLE(), wt.HANDLE()
@@ -143,14 +169,31 @@ def main():
         raise OSError(f'CreatePseudoConsole failed: 0x{hr & 0xFFFFFFFF:08x}')
 
     sz = ctypes.c_size_t(0)
-    k32.InitializeProcThreadAttributeList(None, 1, 0, ctypes.byref(sz))
+    k32.InitializeProcThreadAttributeList(None, 2, 0, ctypes.byref(sz))
     attr_buf = ctypes.create_string_buffer(sz.value)
-    if not k32.InitializeProcThreadAttributeList(attr_buf, 1, 0, ctypes.byref(sz)):
+    if not k32.InitializeProcThreadAttributeList(attr_buf, 2, 0, ctypes.byref(sz)):
         raise ctypes.WinError(ctypes.get_last_error())
     if not k32.UpdateProcThreadAttribute(
         attr_buf, 0, PROC_THREAD_ATTRIBUTE_PSEUDOCONSOLE, hpc, ctypes.sizeof(HPCON), None, None
     ):
         raise ctypes.WinError(ctypes.get_last_error())
+
+    # Assign AGY atomically at creation, before it can spawn descendants.
+    # The Python-owned inner job also protects standalone uses of this host.
+    job = k32.CreateJobObjectW(None, None)
+    limits = JobExtendedLimitInformation()
+    limits.basic.flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE
+    job_list = (wt.HANDLE * 1)(job)
+    if (not job or not k32.SetInformationJobObject(
+            job, JOB_OBJECT_EXTENDED_LIMIT_INFORMATION, ctypes.byref(limits), ctypes.sizeof(limits)
+        ) or not k32.UpdateProcThreadAttribute(
+            attr_buf, 0, PROC_THREAD_ATTRIBUTE_JOB_LIST, job_list, ctypes.sizeof(job_list), None, None
+        )):
+        err = ctypes.get_last_error()
+        if job:
+            k32.CloseHandle(job)
+        print(json.dumps({'event': 'not_started', 'error': f'AGY Job unavailable: {ctypes.WinError(err)}'}), flush=True)
+        return
 
     si = STARTUPINFOEXW()
     si.cb = ctypes.sizeof(STARTUPINFOEXW)
@@ -165,9 +208,9 @@ def main():
         None, cwd, ctypes.byref(si), ctypes.byref(pi)
     ):
         err = ctypes.get_last_error()
-        k32.ClosePseudoConsole(hpc)
-        k32.DeleteProcThreadAttributeList(attr_buf)
-        raise ctypes.WinError(err)
+        k32.CloseHandle(job)
+        print(json.dumps({'event': 'not_started', 'error': f'CreateProcessW failed: {ctypes.WinError(err)}'}), flush=True)
+        return
 
     k32.CloseHandle(in_r)
     k32.CloseHandle(out_w)
@@ -175,7 +218,15 @@ def main():
     print(json.dumps({'event': 'started', 'pid': pi.dwProcessId}), flush=True)
 
     screen_file = open(screen_path, 'ab') if screen_path else None
-    write_lock = threading.Lock()
+    job_lock = threading.Lock()
+
+    def stop_tree():
+        nonlocal job
+        with job_lock:
+            if job:
+                k32.TerminateJobObject(job, 1)
+                k32.CloseHandle(job)
+                job = None
 
     def read_output():
         buf = ctypes.create_string_buffer(4096)
@@ -188,7 +239,9 @@ def main():
                 except Exception:
                     pass
 
-    def read_stdin():
+    commands = queue.SimpleQueue()
+
+    def read_commands():
         fd = sys.stdin.fileno()
         buf = b''
         while True:
@@ -206,40 +259,61 @@ def main():
                 continue
             try:
                 msg = json.loads(line)
-            except Exception:
+            except ValueError:
                 continue
+            if not isinstance(msg, dict):
+                continue
+            if msg.get('type') == 'kill':
+                return
+            commands.put(msg)
+
+    def write_commands():
+        while True:
+            msg = commands.get()
             t = msg.get('type')
             if t == 'input':
                 text = str(msg.get('text', ''))
                 paste = bool(msg.get('paste', False))
-                with write_lock:
-                    if text:
-                        payload = text.encode('utf-8')
-                        if paste:
-                            payload = b'\x1b[200~' + payload + b'\x1b[201~'
-                        write_all(in_w, payload)
-                        time.sleep(0.05)
-                    write_all(in_w, b'\r')
+                if text:
+                    payload = text.encode('utf-8')
+                    if paste:
+                        payload = b'\x1b[200~' + payload + b'\x1b[201~'
+                    if not write_all(in_w, payload):
+                        return
+                    time.sleep(0.05)
+                if not write_all(in_w, b'\r'):
+                    return
             elif t == 'esc':
-                with write_lock:
-                    write_all(in_w, b'\x1b')
+                if not write_all(in_w, b'\x1b'):
+                    return
             elif t == 'raw':
                 data = str(msg.get('data', ''))
-                if data:
-                    with write_lock:
-                        write_all(in_w, data.encode('utf-8'))
-            elif t == 'kill':
-                k32.TerminateProcess(pi.hProcess, 1)
-                break
+                if data and not write_all(in_w, data.encode('utf-8')):
+                    return
+
+    def write_input():
+        try:
+            write_commands()
+        finally:
+            stop_tree()
+
+    def read_stdin():
+        try:
+            read_commands()
+        finally:
+            stop_tree()
 
     out_thread = threading.Thread(target=read_output, daemon=True)
     in_thread = threading.Thread(target=read_stdin, daemon=True)
+    writer = threading.Thread(target=write_input, daemon=True)
     out_thread.start()
+    writer.start()
     in_thread.start()
 
     k32.WaitForSingleObject(pi.hProcess, INFINITE)
     exit_code = wt.DWORD(0)
     k32.GetExitCodeProcess(pi.hProcess, ctypes.byref(exit_code))
+    stop_tree()
 
     k32.ClosePseudoConsole(hpc)
     out_thread.join(1.0)

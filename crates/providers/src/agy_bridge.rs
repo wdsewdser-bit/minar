@@ -1368,6 +1368,7 @@ pub trait AgyCommandRunner: Send + Sync + 'static {
         stdin_payload: &str,
         env_vars: &[(String, String)],
     ) -> Result<SpawnedAgyTurn, ProviderError>;
+    /// An error must mean AGY could not have received an argv-supplied prompt.
     fn spawn_resident(
         &self,
         _pty_script: &Path,
@@ -1590,6 +1591,7 @@ struct ActiveTurnControl {
     cancel_started: Arc<std::sync::atomic::AtomicBool>,
     done: Arc<Notify>,
     finished: Arc<std::sync::atomic::AtomicBool>,
+    retire_resident: Option<Arc<std::sync::atomic::AtomicBool>>,
 }
 
 struct ChannelBackendStream {
@@ -1620,6 +1622,7 @@ pub struct AgyBridge {
     sessions: Arc<Mutex<HashMap<String, Arc<Mutex<AgySessionState>>>>>,
     active_turns: Arc<Mutex<HashMap<String, ActiveTurnControl>>>,
     resident_sessions: Arc<Mutex<HashMap<String, ResidentSessionEntry>>>,
+    disabled_residents: Arc<Mutex<HashSet<String>>>,
     /// 仍在运行的子进程 PID（服务退出清理与 Job Object 兜底共用）。
     /// Live child process PIDs for shutdown cleanup and the Job Object fallback.
     live_pids: Arc<Mutex<HashSet<u32>>>,
@@ -1644,6 +1647,7 @@ impl AgyBridge {
             sessions: Arc::new(Mutex::new(HashMap::new())),
             active_turns: Arc::new(Mutex::new(HashMap::new())),
             resident_sessions: Arc::new(Mutex::new(HashMap::new())),
+            disabled_residents: Arc::new(Mutex::new(HashSet::new())),
             live_pids: Arc::new(Mutex::new(HashSet::new())),
         }
     }
@@ -1927,13 +1931,30 @@ impl AgyBridge {
 
     /// 仅关闭指定会话的常驻交互进程（保留会话记忆与 `conversation_id`，供切回 `-p` 模式使用）。
     pub fn close_resident_session(&self, session_id: &str) -> bool {
-        kill_and_remove_resident(&self.resident_sessions, &self.live_pids, session_id)
+        kill_and_remove_resident(&self.resident_sessions, session_id)
+    }
+
+    /// Apply the committed setting and retire the current PTY without cancelling its turn.
+    pub fn set_resident_enabled(&self, session_id: &str, enabled: bool) {
+        let turns = self.active_turns.lock().expect("active_turns");
+        let mut disabled = self.disabled_residents.lock().expect("disabled_residents");
+        if enabled {
+            disabled.remove(session_id);
+            return;
+        }
+        disabled.insert(session_id.to_owned());
+        if let Some(retire) = turns.get(session_id).and_then(|turn| turn.retire_resident.as_ref()) {
+            retire.store(true, std::sync::atomic::Ordering::Release);
+        } else {
+            self.close_resident_session(session_id);
+        }
     }
 
     /// 关闭或换窗时删除专用 `agent.md` 目录并清理内存状态与常驻进程。
     pub fn close_session(&self, session_id: &str) {
         self.signal_session_cancel(session_id);
         self.close_resident_session(session_id);
+        self.disabled_residents.lock().expect("disabled_residents").remove(session_id);
         self.sessions.lock().expect("sessions").remove(session_id);
         self.keepalive_launches.lock().expect("keepalive launches").remove(session_id);
         if let Some(dir) = self.config.agents_dir.as_deref() {
@@ -2062,6 +2083,7 @@ impl AgyBridge {
         let concurrency = Arc::clone(&self.concurrency);
         let active_turns = Arc::clone(&self.active_turns);
         let resident_sessions = Arc::clone(&self.resident_sessions);
+        let disabled_residents = Arc::clone(&self.disabled_residents);
         let live_pids = Arc::clone(&self.live_pids);
         let keepalive_launches=Arc::clone(&self.keepalive_launches);
         let usage_probe = Arc::clone(&self.usage_probe);
@@ -2156,7 +2178,7 @@ impl AgyBridge {
                 (g.conversation_id.clone(), prompt, rules)
             };
             let settings_json = build_turn_settings_with_tools(tools, &allow_rules);
-            let mut stdin_payload = encode_stdin_user_message(&effective_prompt);
+            let stdin_payload = encode_stdin_user_message(&effective_prompt);
 
             let mut env_vars = Vec::new();
             let turn_tool_cancel = CancellationToken::new();
@@ -2177,8 +2199,11 @@ impl AgyBridge {
             let cancel_started_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
             let done_notify = Arc::new(Notify::new());
             let finished_flag = Arc::new(std::sync::atomic::AtomicBool::new(false));
-            {
-                active_turns.lock().expect("active_turns").insert(
+            let retire_resident = {
+                let mut turns = active_turns.lock().expect("active_turns");
+                let enabled = resident && !disabled_residents.lock().expect("disabled_residents").contains(&session_id);
+                let retire = enabled.then(|| Arc::new(std::sync::atomic::AtomicBool::new(false)));
+                turns.insert(
                     session_id.clone(),
                     ActiveTurnControl {
                         run_id: run_id.clone(),
@@ -2186,9 +2211,11 @@ impl AgyBridge {
                         cancel_started: Arc::clone(&cancel_started_flag),
                         done: Arc::clone(&done_notify),
                         finished: Arc::clone(&finished_flag),
+                        retire_resident: retire.clone(),
                     },
                 );
-            }
+                retire
+            };
 
             let bin = resolve_agy_bin(config.agy_bin.as_deref());
             let cwd = PathBuf::from(&workspace_root);
@@ -2202,7 +2229,7 @@ impl AgyBridge {
                 let idle_timeout = config.turn_timeout.min(config.idle_timeout);
 
                 let mut run_print_loop = true;
-                if resident {
+                if retire_resident.is_some() {
                     if let Ok(baseline_args) = build_turn_argv(
                         &model_id,
                         &agent_name,
@@ -2223,7 +2250,6 @@ impl AgyBridge {
                         &config,
                         &runner,
                         &resident_sessions,
-                        &live_pids,
                         &session_state,
                         &session_id,
                         &model_id,
@@ -2265,29 +2291,20 @@ impl AgyBridge {
                             .await;
                             run_print_loop = false;
                         }
-                        ResidentTurnOutcome::FallbackToPrint {
-                            reason,
-                            conv_id: fb_conv,
-                            had_side_effects,
-                            last_tool,
-                        } => {
-                            apply_fallback_outcome(
-                                &reason,
-                                fb_conv,
-                                had_side_effects,
-                                last_tool,
-                                &session_id,
-                                &effective_prompt,
-                                &mut current_conv,
-                                &mut stdin_payload,
-                                &session_state,
-                                &ev_tx,
-                            );
+                        ResidentTurnOutcome::FallbackToPrint(reason) => {
+                            warn_resident_fallback(&reason, &session_id, &ev_tx);
                             turn_deadline = tokio::time::Instant::now() + config.turn_timeout;
+                        }
+                        ResidentTurnOutcome::FailedAfterDispatch(reason) => {
+                            let _ = ev_tx.send(Err(ProviderError::Transport {
+                                message: format!("AGY_RESIDENT_NOT_REPLAYED: 常驻回合投递后失败或投递状态不明，未重发（{reason}）"),
+                                retryable: false,
+                            }));
+                            run_print_loop = false;
                         }
                     }
                 } else {
-                    kill_and_remove_resident(&resident_sessions, &live_pids, &session_id);
+                    kill_and_remove_resident(&resident_sessions, &session_id);
                 }
 
                 while run_print_loop {
@@ -2564,12 +2581,15 @@ impl AgyBridge {
                     break;
                 }
 
-                finished_flag.store(true, std::sync::atomic::Ordering::Release);
-                done_notify.notify_waiters();
                 let mut turns = active_turns.lock().expect("active_turns");
                 if turns.get(&session_id).is_some_and(|c| c.run_id == run_id) {
+                    if retire_resident.as_ref().is_some_and(|retire| retire.load(std::sync::atomic::Ordering::Acquire)) {
+                        kill_and_remove_resident(&resident_sessions, &session_id);
+                    }
                     turns.remove(&session_id);
                 }
+                finished_flag.store(true, std::sync::atomic::Ordering::Release);
+                done_notify.notify_waiters();
             });
 
             Ok(Box::pin(ChannelBackendStream { rx: ev_rx }) as BackendStream)
