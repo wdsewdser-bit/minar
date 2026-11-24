@@ -15,7 +15,16 @@ use axum::{
 use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
 use harness_types::{events::LIVE_BLOCK_DELTA_V1, InitializeParams};
 use serde_json::{json, Value};
-use std::time::Duration;
+use futures_util::{
+    future::BoxFuture,
+    stream::{FuturesUnordered, SplitSink, SplitStream},
+    SinkExt, StreamExt,
+};
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
+use tokio::sync::mpsc;
 
 macro_rules! handler {
     (|$server:pat_param, $device:pat_param, $method:pat_param, $params:pat_param| $body:expr) => {
@@ -98,6 +107,7 @@ enum CloseReason {
     SendTimeout,
     SendError,
     InitTimeout,
+    RequestBacklog,
     SubscriptionPollError { error: Error, through: u64 },
     Unauthenticated,
     Protocol,
@@ -114,6 +124,7 @@ impl CloseReason {
         match self {
             Self::SendTimeout => "send timeout",
             Self::SendError => "send error",
+            Self::RequestBacklog => "request backlog",
             Self::InitTimeout => "init timeout",
             Self::SubscriptionPollError { .. } => "subscription poll error",
             Self::Unauthenticated => "unauthenticated",
@@ -123,7 +134,7 @@ impl CloseReason {
 }
 
 struct Connection<'a> {
-    socket: WebSocket,
+    socket: SplitSink<WebSocket, Message>,
     device: &'a Device,
     revoked: tokio::sync::watch::Receiver<bool>,
     // Successfully flushed payload bytes; excludes framing and partial failed sends.
@@ -219,18 +230,87 @@ fn parse(text: &str) -> Result<(String, String, Value)> {
     Ok((id.to_owned(), method.to_owned(), params))
 }
 async fn run(socket: WebSocket, server: Server, device: Device) {
+    let (sink, source) = socket.split();
     let mut conn = Connection {
-        socket,
+        socket: sink,
         device: &device,
         revoked: server.auth.watch(&device),
         sent_bytes: 0,
     };
-    if let Err(reason) = serve(&mut conn, &server).await {
+    let initialized = AtomicBool::new(false);
+    let (incoming, mut requests) = mpsc::channel(64);
+    let (outgoing, mut interrupts) = mpsc::channel(8);
+    let receive = receive_requests(source, &server, &device, &initialized, incoming, outgoing);
+    let result = {
+        let serve = serve(&mut conn, &server, &initialized, &mut requests, &mut interrupts);
+        tokio::pin!(receive, serve);
+        tokio::select! {
+            result = &mut serve => result,
+            reason = &mut receive => match reason {
+                Ok(()) => serve.await,
+                Err(reason) => Err(reason),
+            },
+        }
+    };
+    if let Err(reason) = result {
         conn.close(reason).await;
     }
 }
 
-async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Result<(), CloseReason> {
+// Read independently of the writer so replay/backpressure cannot delay an
+// authorized stop. Ordinary RPCs still dispatch in wire order.
+async fn receive_requests(
+    mut source: SplitStream<WebSocket>,
+    server: &Server,
+    device: &Device,
+    initialized: &AtomicBool,
+    incoming: mpsc::Sender<Message>,
+    outgoing: mpsc::Sender<Value>,
+) -> std::result::Result<(), CloseReason> {
+    let mut stops = FuturesUnordered::new();
+    loop {
+        tokio::select! {
+            Some(reply) = stops.next(), if !stops.is_empty() => {
+                outgoing.try_send(reply).map_err(|_| CloseReason::RequestBacklog)?;
+            }
+            frame = source.next() => {
+                let Some(Ok(frame)) = frame else { return Ok(()); };
+                match &frame {
+                    Message::Close(_) => return Ok(()),
+                    // Axum's WebSocket responds to Ping on read. Heartbeats
+                    // must not consume the bounded business request queue.
+                    Message::Ping(_) | Message::Pong(_) => continue,
+                    _ => {}
+                }
+                if let Message::Text(text) = &frame {
+                    if initialized.load(Ordering::Acquire) {
+                        if let Ok((id, method, params)) = parse(text) {
+                            if method == "turn.interrupt" {
+                                if server.auth.current(device, auth::now_ms()).is_err() {
+                                    return Err(CloseReason::Unauthenticated);
+                                }
+                                if stops.len() >= 4 { return Err(CloseReason::RequestBacklog); }
+                                stops.push(async move {
+                                    response(json!(id), dispatch(server, device, &method, params).await)
+                                });
+                                continue;
+                            }
+                        }
+                    }
+                }
+                incoming.try_send(frame).map_err(|_| CloseReason::RequestBacklog)?;
+            }
+        }
+    }
+}
+
+async fn serve(
+    conn: &mut Connection<'_>,
+    server: &Server,
+    ready: &AtomicBool,
+    requests: &mut mpsc::Receiver<Message>,
+    interrupts: &mut mpsc::Receiver<Value>,
+) -> std::result::Result<(), CloseReason> {
     let device = conn.device;
     if server.auth.current(device, auth::now_ms()).is_err() || conn.is_revoked() {
         return Err(CloseReason::Unauthenticated);
@@ -239,10 +319,11 @@ async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Resul
     let mut initialized = false;
     let mut live_deltas = false;
     let mut subscription: Option<Subscription> = None;
+    let mut normal: Option<BoxFuture<'_, Value>> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
-        tokio::select! {biased;
+        tokio::select! {
             _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
             _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
             _ = tick.tick() => {
@@ -256,15 +337,15 @@ async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Resul
                     }
                 }
             },
-            message = conn.socket.recv() => {
+            Some(reply) = interrupts.recv() => conn.send(reply).await?,
+            reply = async { normal.as_mut().expect("pending RPC").await }, if normal.is_some() => {
+                normal = None;
+                conn.send(reply).await?;
+            }
+            message = requests.recv(), if normal.is_none() && !subscription.as_ref().is_some_and(Subscription::replay_pending) => {
                 let text = match message {
-                    Some(Ok(Message::Text(t))) => t,
-                    Some(Ok(Message::Ping(t))) => {
-                        conn.send_frame(Message::Pong(t)).await?;
-                        continue;
-                    }
-                    Some(Ok(Message::Pong(_))) => continue,
-                    Some(Ok(Message::Close(_))) | None | Some(Err(_)) => return Ok(()),
+                    Some(Message::Text(t)) => t,
+                    None => return Ok(()),
                     _ => return Err(CloseReason::Protocol),
                 };
                 let (id, method, params) = match parse(&text) {
@@ -304,20 +385,18 @@ async fn serve(conn: &mut Connection<'_>, server: &Server) -> std::result::Resul
                             for message in replay.notifications {
                                 conn.send(message).await?;
                             }
-                            let mut sub = replay.subscription;
-                            while sub.replay_pending() {
-                                // Fetch the next page only after sending this bounded batch.
-                                let messages = server.dispatcher.poll(&mut sub).map_err(|error| CloseReason::SubscriptionPollError { error, through: sub.through })?;
-                                for message in messages {
-                                    conn.send(message).await?;
-                                }
-                            }
-                            subscription = Some(sub);
+                            subscription = Some(replay.subscription);
                             continue;
                         }
                         Err(e) => Err(e),
                     }
-                } else { dispatch(server, device, &method, params).await };
+                } else {
+                    normal = Some(Box::pin(async move {
+                        response(json!(id), dispatch(server, device, &method, params).await)
+                    }));
+                    continue;
+                };
+                if initialized { ready.store(true, Ordering::Release); }
                 conn.send(response(json!(id), result)).await?;
             }
         }

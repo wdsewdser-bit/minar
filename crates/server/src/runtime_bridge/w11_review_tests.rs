@@ -2115,14 +2115,16 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn agy_resident_stop_reaches_provider_before_settings_gate() {
+async fn agy_resident_stop_overtakes_blocked_rpc_on_same_websocket() {
+    use futures_util::{SinkExt, StreamExt};
+    use tokio_tungstenite::tungstenite::{client::IntoClientRequest, Message as WsMessage};
     let f = Fixture::new();
     let sid = f.create();
     let mock = Arc::new(AgyMock::new());
     let bridge = Arc::new(AgyBridge::with_runner(AgyBridgeConfig {
         agents_dir: None,
         auto_register_mcp: false,
-        brain_dir: None, // deterministic provider stream; PTY Esc is covered in provider tests
+        brain_dir: None,
         ..Default::default()
     }, mock.clone()));
     f.service.registry.set_agy_bridge(bridge.clone());
@@ -2131,12 +2133,38 @@ async fn agy_resident_stop_reaches_provider_before_settings_gate() {
         &sid, "held-gate", "gemini-4-hydrogen-low", ".", vec![], "short",
         harness_providers::AgyTurnOptions { resident: true, ..Default::default() }, CancellationToken::new(),
     ).await.unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let host = listener.local_addr().unwrap().to_string();
+    let allow = crate::auth::Allowlist::new(vec![host.clone()], vec![format!("http://{host}")]).unwrap();
+    let server = crate::Server::new(f.service.store.clone(), allow).unwrap().with_runtime(f.service.clone());
+    let token = crate::auth::load_or_create_key(&f._dir.path().join("auth")).unwrap();
+    let serving = tokio::spawn(async move { axum::serve(listener, server.router()).await.unwrap() });
+    let mut request = format!("ws://{host}/rpc").into_client_request().unwrap();
+    request.headers_mut().insert("authorization", format!("Bearer {token}").parse().unwrap());
+    request.headers_mut().insert("sec-websocket-protocol", "harness.rpc.v1".parse().unwrap());
+    let (mut ws, _) = tokio_tungstenite::connect_async(request).await.unwrap();
+    let frame = |id: &str, method: &str, params: Value| WsMessage::Text(json!({
+        "id":id,"jsonrpc":"2.0","method":method,"params":params,
+    }).to_string().into());
+    ws.send(frame("init", "initialize", json!({
+        "client":{"name":"test","version":"1"},"client_instance_id":"stop-test",
+        "protocol":{"major":1,"min_minor":0,"max_minor":0}
+    }))).await.unwrap();
+    let reply = ws.next().await.unwrap().unwrap();
+    assert!(serde_json::from_str::<Value>(reply.to_text().unwrap()).unwrap()["result"].is_object());
+
     let gate = f.service.update_gate.lock().await;
-    let service = f.service.clone();
-    let admin = f.admin.clone();
-    let request = tokio::spawn(async move {
-        service.turn_interrupt(&admin, command("early-stop", json!({"session_id":sid,"run_id":"held-gate"}))).await
-    });
+    ws.send(frame("settings", "session.update", command("settings-first", json!({
+        "session_id":sid,"expected_seq":f.seq(&sid),"patch":{"thinking":"low"}
+    })))).await.unwrap();
+    ws.send(frame("stop", "turn.interrupt", command("early-stop", json!({
+        "session_id":sid,"run_id":"held-gate"
+    })))).await.unwrap();
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next()).await
+        .expect("stop must get a reply while the ordinary RPC is blocked").unwrap().unwrap();
+    let response: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(response["id"], "stop");
+    assert_eq!(response["result"]["status"], "requested");
     let cancelled = tokio::time::timeout(Duration::from_secs(3), async {
         while let Some(ev) = stream.next().await {
             if matches!(ev, Err(harness_types::ProviderError::Cancelled)) { return true; }
@@ -2144,9 +2172,14 @@ async fn agy_resident_stop_reaches_provider_before_settings_gate() {
         false
     }).await;
     drop(gate);
-    let response = request.await.unwrap().unwrap();
     assert_eq!(cancelled, Ok(true));
-    assert_eq!(response["status"], "requested");
+    let reply = tokio::time::timeout(Duration::from_secs(3), ws.next()).await.unwrap().unwrap().unwrap();
+    let response: Value = serde_json::from_str(reply.to_text().unwrap()).unwrap();
+    assert_eq!(response["id"], "settings");
+    assert!(response["result"].is_object(), "{response}");
+    ws.close(None).await.unwrap();
+    serving.abort();
+    let _ = serving.await;
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]

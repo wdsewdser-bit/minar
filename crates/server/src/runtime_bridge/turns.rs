@@ -989,7 +989,10 @@ impl RuntimeService {
         let signalled_early = agy.as_ref().is_some_and(|agy| agy.cancel_resident_run_now(&session_id, &run_id));
         // Stopping a historical run must not instantiate its backend/model: that
         // configuration may no longer exist, and its process-local actor is gone.
-        let _update_guard = self.update_gate.lock().await;
+        // A matched resident uses the actor's own cancellation token. Do not
+        // hold its acknowledgement behind settings or an actor round trip.
+        let resident_fast_stop = signalled_early && !was_cancelling;
+        let _update_guard = if resident_fast_stop { None } else { Some(self.update_gate.lock().await) };
         let exists: bool = self.store.read_with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
@@ -1006,22 +1009,26 @@ impl RuntimeService {
             .expect("sessions")
             .get(&session_id)
             .map(|s| s.handle.clone());
-        let (actor_cancelled, provider_signalled) = cancel_with_agy_fallback(
-            agy.as_deref().filter(|_| !signalled_early || was_cancelling),
-            &session_id,
-            Some(&run_id),
-            was_cancelling,
-            async {
-                match &live {
-                    Some(handle) => handle
-                        .cancel_run(RunId::new(&run_id))
-                        .await
-                        .map_err(|_| Error::internal()),
-                    None => Ok(false),
-                }
-            },
-        )
-        .await?;
+        let (actor_cancelled, provider_signalled) = if resident_fast_stop {
+            (false, false)
+        } else {
+            cancel_with_agy_fallback(
+                agy.as_deref(),
+                &session_id,
+                Some(&run_id),
+                was_cancelling,
+                async {
+                    match &live {
+                        Some(handle) => handle
+                            .cancel_run(RunId::new(&run_id))
+                            .await
+                            .map_err(|_| Error::internal()),
+                        None => Ok(false),
+                    }
+                },
+            )
+            .await?
+        };
         let cancelled = signalled_early || actor_cancelled || provider_signalled;
         if cancelled {
             let ids: Vec<String> = self
