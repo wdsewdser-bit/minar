@@ -165,8 +165,19 @@ function StopOwned($Owner) {
     if (!$p) { return }
     if ($p.StartTime.ToUniversalTime().Ticks -ne $Owner.ticks) { throw 'PID reused; refusing to terminate it' }
     Log "Stop verified harness PID $($Owner.id), port $Port (including its child processes)"
-    Native 'taskkill.exe' @('/PID',"$($Owner.id)",'/T','/F')
+    & taskkill.exe /PID "$($Owner.id)" /T /F | Out-Host
+    $killExit = $LASTEXITCODE
     $until = [DateTime]::UtcNow.AddSeconds(15)
+    # 进程树里个别子进程可能报 "operation not supported"（正在退出的进程等），taskkill 返回 255；
+    # 只要主进程已退出、端口已释放就算停止成功，否则才判失败。
+    # A child that cannot be terminated makes taskkill exit 255; succeed if the owner is gone and the port frees.
+    if ($killExit -ne 0) {
+        while (Get-Process -Id $Owner.id -ErrorAction SilentlyContinue) {
+            if ([DateTime]::UtcNow -gt $until) { throw "taskkill.exe failed (exit $killExit) and PID $($Owner.id) is still running" }
+            Start-Sleep -Milliseconds 100
+        }
+        Log "taskkill exit $killExit, but PID $($Owner.id) has exited; continuing"
+    }
     while (Test-HarnessPortInUse $Port) {
         if ([DateTime]::UtcNow -gt $until) { throw "Port $Port did not become free" }
         Start-Sleep -Milliseconds 100
