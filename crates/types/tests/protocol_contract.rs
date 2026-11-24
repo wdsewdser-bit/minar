@@ -233,7 +233,7 @@ fn features_presets_and_individual_toggles_roundtrip() {
     toggles.push(f);
 
     let mut f = ultra.clone();
-    f.agy_resident = true;
+    f.agy_resident = false;
     toggles.push(f);
 
     let mut f = ultra.clone();

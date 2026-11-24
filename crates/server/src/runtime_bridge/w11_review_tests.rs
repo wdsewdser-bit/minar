@@ -2207,14 +2207,15 @@ async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch
 }
 
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
-async fn agy_resident_feature_default_off_and_records_provider_warning_on_fallback() {
+async fn agy_resident_feature_explicit_off_and_records_provider_warning_on_fallback() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());
  let bridge=Arc::new(AgyBridge::with_runner(AgyBridgeConfig{agents_dir:None,auto_register_mcp:false,settings_path:None,..Default::default()},mock.clone()));
  f.service.registry.set_agy_bridge(bridge.clone());
  f.service.registry.register(ProviderEntry{id:"agy".into(),kind:"agy".into(),base_url:"cli://fixture".into(),models:vec!["gemini-4-hydrogen-low".into()],has_key:true,provider:None});
  let sid=f.create();
  f.service.session_update(&f.admin,command("switch-agy-res",json!({"session_id":sid,"expected_seq":f.seq(&sid),"patch":{"explicit_model":"agy/gemini-4-hydrogen-low","thinking":"low"}}))).await.unwrap();
- // Turn 1 with default agy_resident=false: goes straight to -p mode, no fallback warning.
+ // Turn 1 with agy_resident explicitly off: goes straight to -p mode, no fallback warning.
+ f.service.features_set(&f.admin,command("disable-res",json!({"scope":"session","id":sid,"patch":{"agy_resident":false}}))).await.unwrap();
  mock.push(vec![agy_init_line("conv-r1"),agy_result_line("conv-r1","print ok")],Duration::ZERO);
  f.service.turn_send(&f.admin,command("turn-default-off",json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hi"}]}))).await.unwrap();
  tokio::time::timeout(Duration::from_secs(5),async{while f.events(&sid,"run.finished").is_empty(){tokio::time::sleep(Duration::from_millis(10)).await;}}).await.unwrap();

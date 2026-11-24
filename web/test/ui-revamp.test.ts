@@ -104,9 +104,12 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     "receipt_facts",
     "delta_read",
     "run_code_desc_v2",
-    "agy_resident",
     "agy_gateway",
   ] as const;
+  // AGY 常驻默认开启（vanilla_classic 全关）/ AGY resident on by default except vanilla_classic.
+  assert.equal(PRESET_FEATURES.ultra_saver.agy_resident, true);
+  assert.equal(PRESET_FEATURES.balanced.agy_resident, true);
+  assert.equal(PRESET_FEATURES.vanilla_classic.agy_resident, false);
   for (const preset of ["ultra_saver", "balanced", "vanilla_classic"] as const) {
     for (const k of experimentalKeys) {
       assert.equal(PRESET_FEATURES[preset][k], false, `${preset}.${k} should default to false`);
@@ -161,7 +164,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     receipt_facts: true,
     delta_read: true,
     run_code_desc_v2: true,
-    agy_resident: true,
+    agy_resident: false,
     agy_gateway: true,
     compact_edit_ack: true,
     object_object_hint: true,
@@ -180,7 +183,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
       receipt_facts: true,
       delta_read: true,
       run_code_desc_v2: true,
-      agy_resident: true,
+      agy_resident: false,
       agy_gateway: true,
       compact_edit_ack: true,
       object_object_hint: true,
@@ -188,7 +191,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   });
 
   const keys = new Set(FEATURE_FLAGS_META.map((f) => f.key));
-  for (const k of ["enable_browser", "soft_gate", ...experimentalKeys]) {
+  for (const k of ["enable_browser", "soft_gate", "agy_resident", ...experimentalKeys]) {
     assert.ok(keys.has(k as any), `FEATURE_FLAGS_META missing ${k}`);
   }
   const settingsSrc = readFileSync(new URL("../src/Settings.tsx", import.meta.url), "utf8");

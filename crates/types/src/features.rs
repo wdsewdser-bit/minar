@@ -85,8 +85,8 @@ pub struct HarnessFeatures {
     /// D0 run_code v2 行为范式说明（默认关闭，用于 A/B 归因）/ D0 run_code v2 behavioral paradigm description (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_run_code_desc_v2")]
     pub run_code_desc_v2: bool,
-    /// AGY 后台常驻交互模式（默认关闭）/ AGY background resident interactive mode (default off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_resident")]
+    /// AGY 后台常驻交互模式（默认开启，异常自动回退单次模式）/ AGY background resident interactive mode (default on, falls back to -p).
+    #[serde(default = "crate::browser::default_enabled", alias = "enable_agy_resident")]
     pub agy_resident: bool,
     /// AGY 本地 Gemini 原生网关模式（默认关闭）/ AGY local Gemini native gateway mode (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_gateway")]
@@ -125,7 +125,7 @@ impl HarnessFeatures {
             delta_read: false,
             soft_gate: true,
             run_code_desc_v2: false,
-            agy_resident: false,
+            agy_resident: true,
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
@@ -156,7 +156,7 @@ impl HarnessFeatures {
             delta_read: false,
             soft_gate: false,
             run_code_desc_v2: false,
-            agy_resident: false,
+            agy_resident: true,
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
@@ -938,15 +938,18 @@ mod patch_completeness_tests {
     }
 
     #[test]
-    fn patch_and_presets_handle_agy_resident_default_false() {
-        assert!(!HarnessFeatures::default().agy_resident);
-        assert!(!HarnessFeatures::ultra_saver().agy_resident);
-        assert!(!HarnessFeatures::balanced().agy_resident);
+    fn patch_and_presets_handle_agy_resident_default_true() {
+        assert!(HarnessFeatures::default().agy_resident);
+        assert!(HarnessFeatures::ultra_saver().agy_resident);
+        assert!(HarnessFeatures::balanced().agy_resident);
         assert!(!HarnessFeatures::vanilla_classic().agy_resident);
-        let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"agy_resident": true})).unwrap();
+        let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"agy_resident": false})).unwrap();
         let mut f = HarnessFeatures::default();
         f.apply_patch(&patch);
-        assert!(f.agy_resident);
+        assert!(!f.agy_resident);
+        // 显式关闭必须能序列化并读回为关闭 / An explicit off must round-trip.
+        let back: HarnessFeatures = serde_json::from_value(serde_json::to_value(&f).unwrap()).unwrap();
+        assert!(!back.agy_resident);
         let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_resident": true})).unwrap();
         assert_eq!(alias.agy_resident, Some(true));
     }
