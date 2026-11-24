@@ -1,0 +1,59 @@
+export class GatewayError extends Error {
+  constructor(code, status, message) { super(message); Object.assign(this, {code,status}) }
+}
+export const clean = x => Array.isArray(x) ? x.map(clean) : x !== null && typeof x === 'object' ?
+  Object.fromEntries(Object.entries(x).filter(([key]) => key !== '$schema').map(([key,v]) => [key, clean(v)])) : x
+
+const fields = ['contents','tools','toolConfig','systemInstruction','generationConfig','safetySettings','cachedContent','labels']
+export function replaceRequest(envelope, body) {
+  if (!Array.isArray(body?.contents)) throw new GatewayError('INVALID_CONTENTS',400,'contents must be an array')
+  const payload = Object.fromEntries(fields.filter(k => Object.hasOwn(body,k)).map(k => [k,body[k]]))
+  // Preserve user data (including function args/results); clean only tool schemas.
+  if (Object.hasOwn(payload,'tools')) payload.tools = clean(payload.tools)
+  const req = {...envelope.request}
+  for (const k of fields) delete req[k]
+  return {...envelope,request:{...req,...payload}}
+}
+export function cliModel(model, config) {
+  const m = /^gemini-4-(hydrogen|carbon|neon|argon)(?:-(low|medium|high|xhigh))?$/.exec(model)
+  if (!m) throw new GatewayError('UNSUPPORTED_MODEL',400,'Use a Gemini 4 model from agy models')
+  const level = m[2] ?? ({MINIMAL:'low',LOW:'low',MEDIUM:'medium',HIGH:'high'})[config?.thinkingConfig?.thinkingLevel] ?? 'medium'
+  return 'gemini-4-'+m[1]+'-'+level
+}
+export async function* upstreamEvents(res) {
+  let buffer='', data=[]
+  for await (const text of res.setEncoding('utf8')) {
+    buffer+=text
+    let i
+    while ((i=buffer.indexOf('\n'))>=0) {
+      const line=buffer.slice(0,i).replace(/\r$/,''); buffer=buffer.slice(i+1)
+      if (line.startsWith('data:')) data.push(line.slice(5).replace(/^ /,''))
+      if (!line && data.length) { const s=data.join('\n'); data=[]; if (s!=='[DONE]') yield JSON.parse(s) }
+    }
+  }
+  if (buffer.startsWith('data:')) data.push(buffer.slice(5).trimStart())
+  if (data.length && data.join('\n')!=='[DONE]') yield JSON.parse(data.join('\n'))
+}
+export function merge(out, event) {
+  const {candidates,usageMetadata,...rest}=event
+  Object.assign(out,rest)
+  if (usageMetadata) out.usageMetadata=usageMetadata
+  if (!candidates) return
+  out.candidates ??= []
+  for (const [i,c] of candidates.entries()) {
+    const index=c.index??i
+    const n=out.candidates.findIndex(x=>x.index===index)
+    const previous=n===-1?undefined:out.candidates[n]
+    const next={...previous,...c,index}
+    if(c.content) next.content={...previous?.content,...c.content,parts:[...(previous?.content?.parts??[]),...(c.content.parts??[])]}
+    if(n===-1)out.candidates.push(next);else out.candidates[n]=next
+  }
+}
+export function bindAbort(response, job, kill) {
+  response.once('close', () => {
+    if (response.writableFinished || job.cancelled) return
+    job.cancelled=true
+    // Kill even if tearing down the upstream stream throws.
+    try { job.abort?.() } finally { if(job.child) kill(job.child) }
+  })
+}

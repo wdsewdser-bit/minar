@@ -7,4 +7,10 @@ dist/
 .harness/
 _refs/
 bridge/*/fixtures/raw/
+/sidecars/agy-gateway/.runtime/
+/sidecars/agy-gateway/**/*.key
+/sidecars/agy-gateway/**/*.pem
+/sidecars/agy-gateway/**/*.pfx
+/sidecars/agy-gateway/**/*.p12
+/sidecars/agy-gateway/**/upstream.exe
 nul
