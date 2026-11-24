@@ -140,7 +140,7 @@ async fn ptc_run_code_model_view_deduplicates_console_and_return_for_provider() 
     let f = Fixture::new();
     let sid = f.service.session_create(&f.admin, command("create-ptc-model-view", json!({
         "workspace_id":"isolated", "policy_id":"auto_approve",
-        "features_override":{"tool_surface_mode":"compact_2", "enable_rationale":false}
+        "features_override":{"tool_surface_mode":"compact_2", "enable_rationale":false, "compact_edit_ack":true, "object_object_hint":true}
     }))).unwrap()["session_id"].as_str().unwrap().to_owned();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
     let sample = "fn ptc_answer() -> u32 {

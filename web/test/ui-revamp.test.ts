@@ -140,8 +140,8 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.equal(nextState.features.soft_gate, true);
 
   for (const key of ["compact_edit_ack", "object_object_hint"] as const) {
-    assert.equal(nextState.features[key], true);
-    assert.equal(applyPreset("ultra_saver")[key], true);
+    assert.equal(nextState.features[key], false);
+    assert.equal(applyPreset("ultra_saver")[key], false);
     assert.equal(applyPreset("balanced")[key], false);
     assert.equal(applyPreset("vanilla_classic")[key], false);
     assert.equal(FEATURE_FLAGS_META.find((flag) => flag.key === key)?.group, "experimental");
@@ -161,8 +161,8 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     delta_read: true,
     run_code_desc_v2: true,
     agy_resident: true,
-    compact_edit_ack: false,
-    object_object_hint: false,
+    compact_edit_ack: true,
+    object_object_hint: true,
   };
   const req = featureSaveRequest(base, draft, null);
   assert.deepEqual(req, {
@@ -179,8 +179,8 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
       delta_read: true,
       run_code_desc_v2: true,
       agy_resident: true,
-      compact_edit_ack: false,
-      object_object_hint: false,
+      compact_edit_ack: true,
+      object_object_hint: true,
     },
   });
 

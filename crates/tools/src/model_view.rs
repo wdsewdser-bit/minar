@@ -398,7 +398,8 @@ mod tests {
             "after_rev_short": "to", "after_blake3": "hash",
             "unified_diff": "--- a/a.txt\n+++ b/a.txt\n@@ -1,3 +1,3 @@\n a\n-b\n++++actual content\n c\n@@ -10 +10,0 @@\n-z\n",
         });
-        let features = HarnessFeatures::default();
+        assert!(matches!(project_tool_result_with_features("edit", &raw, &HarnessFeatures::default()), Cow::Borrowed(_)));
+        let features = HarnessFeatures { compact_edit_ack: true, ..HarnessFeatures::default() };
         for tool in ["write", "h.write", "edit", "h.edit"] {
             assert_eq!(project_tool_result_with_features(tool, &raw, &features).as_ref(),
                 &json!({"path":"a.txt", "ok":true, "after_rev_short":"to", "line_range":[2,11]}));

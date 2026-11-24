@@ -30,8 +30,8 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     soft_gate: true,
     run_code_desc_v2: false,
     agy_resident: false,
-    compact_edit_ack: true,
-    object_object_hint: true,
+    compact_edit_ack: false,
+    object_object_hint: false,
     tool_surface_mode: "compact_2",
   },
   balanced: {
@@ -190,8 +190,8 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     soft_gate: raw.soft_gate ?? true,
     run_code_desc_v2: raw.run_code_desc_v2 ?? false,
     agy_resident: raw.agy_resident ?? false,
-    compact_edit_ack: raw.compact_edit_ack ?? true,
-    object_object_hint: raw.object_object_hint ?? true,
+    compact_edit_ack: raw.compact_edit_ack ?? false,
+    object_object_hint: raw.object_object_hint ?? false,
     tool_surface_mode: raw.tool_surface_mode ?? "compact_2",
   };
 }

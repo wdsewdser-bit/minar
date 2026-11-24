@@ -88,11 +88,11 @@ pub struct HarnessFeatures {
     /// AGY 后台常驻交互模式（默认关闭）/ AGY background resident interactive mode (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_resident")]
     pub agy_resident: bool,
-    /// 精简模型可见的文件写入回执；不改变写入日志或回滚数据。
-    #[serde(default = "crate::browser::default_enabled", alias = "enable_compact_edit_ack")]
+    /// 精简模型可见的文件写入回执；不改变写入日志或回滚数据（默认关闭：long4 p14 实测开启后轮数均值 73→108，分数无差异）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_compact_edit_ack")]
     pub compact_edit_ack: bool,
-    /// run_code 日志反复出现 [object Object] 时向模型提示。
-    #[serde(default = "crate::browser::default_enabled", alias = "enable_object_object_hint")]
+    /// run_code 日志反复出现 [object Object] 时向模型提示（默认关闭，与 compact_edit_ack 同批实验未见收益）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_object_object_hint")]
     pub object_object_hint: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
@@ -123,8 +123,8 @@ impl HarnessFeatures {
             soft_gate: true,
             run_code_desc_v2: false,
             agy_resident: false,
-            compact_edit_ack: true,
-            object_object_hint: true,
+            compact_edit_ack: false,
+            object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -909,18 +909,18 @@ mod patch_completeness_tests {
     }
 
     #[test]
-    fn output_features_default_on_and_allow_explicit_false() {
+    fn output_features_default_off_and_allow_explicit_toggle() {
         let default = HarnessFeatures::default();
         let mut legacy = serde_json::to_value(default).unwrap();
         legacy.as_object_mut().unwrap().remove("compact_edit_ack");
         legacy.as_object_mut().unwrap().remove("object_object_hint");
         let mut features: HarnessFeatures = serde_json::from_value(legacy).unwrap();
-        assert!(features.compact_edit_ack && features.object_object_hint);
+        assert!(!features.compact_edit_ack && !features.object_object_hint);
         let patch: HarnessFeaturesPatch = serde_json::from_value(json!({
-            "enable_compact_edit_ack": false, "enable_object_object_hint": false,
+            "enable_compact_edit_ack": true, "enable_object_object_hint": true,
         })).unwrap();
         features.apply_patch(&patch);
-        assert!(!features.compact_edit_ack && !features.object_object_hint);
+        assert!(features.compact_edit_ack && features.object_object_hint);
         assert_eq!(serde_json::from_value::<HarnessFeatures>(serde_json::to_value(&features).unwrap()).unwrap(), features);
         let vanilla = HarnessFeatures::vanilla_classic();
         assert!(!vanilla.compact_edit_ack && !vanilla.object_object_hint);

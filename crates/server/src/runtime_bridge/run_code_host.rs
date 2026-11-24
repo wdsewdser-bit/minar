@@ -756,7 +756,7 @@ mod tests {
             "isolated".into(),
             root.clone(),
             f.service.store.clone(),
-            Arc::new(Mutex::new(HarnessFeatures::ultra_saver())),
+            Arc::new(Mutex::new(HarnessFeatures { compact_edit_ack: true, object_object_hint: true, ..HarnessFeatures::ultra_saver() })),
             Arc::new(Mutex::new("auto_approve".into())),
             f.service.dispatcher.clone(),
             f.service.permissions.clone(),
@@ -892,7 +892,8 @@ mod model_view_changes_tests {
     #[test]
     fn object_hint_appends_only_to_model_logs_when_enabled() {
         let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];
-        let features = HarnessFeatures::default();
+        assert!(matches!(model_view_run_code_logs(&raw, &HarnessFeatures::default()), std::borrow::Cow::Borrowed(_)));
+        let features = HarnessFeatures { object_object_hint: true, ..HarnessFeatures::default() };
         let projected = model_view_run_code_logs(&raw, &features);
         assert_eq!(&projected[..raw.len()], raw.as_slice());
         assert_eq!(projected.len(), raw.len() + 1);
