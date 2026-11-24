@@ -344,7 +344,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
    ========================================================================= */
 .chat-area { flex: 1; min-height: 0; display: flex; }
 .chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-.messages-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; min-height: 0; }
+.messages-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; }
 .col { width: 100%; max-width: var(--col-w); margin: 0 auto; padding-left: var(--s6); padding-right: var(--s6); }
 .timeline-content { padding-top: var(--s6); padding-bottom: var(--s4); }
 .empty-state {
@@ -453,6 +453,12 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
   border: 1px solid var(--line); color: var(--sub); font-size: var(--fs-sm); white-space: nowrap;
 }
 .stop-btn:disabled { opacity: 0.5; }
+.reconnect-stop {
+  position: fixed; inset-inline-end: var(--s4); bottom: max(var(--s4), env(safe-area-inset-bottom)); z-index: 45;
+  display: flex; align-items: center; gap: var(--s2); max-width: calc(100% - 2 * var(--s4));
+  padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r2); background: var(--panel);
+}
+.reconnect-stop .stop-btn.active .stop-text { display: inline; }
 .stop-btn.active { border-color: var(--danger); color: var(--danger); background: var(--danger-soft); opacity: 1; }
 .stop-btn.active:hover:not(:disabled) { background: color-mix(in srgb, var(--danger) 22%, transparent); }
 .composer-status { font-size: var(--fs-xs); color: var(--mute); padding: 6px var(--s1) 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }

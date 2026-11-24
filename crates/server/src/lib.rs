@@ -172,6 +172,7 @@ impl Server {
             .route("/", get(index))
             .route("/{*path}", get(static_asset))
             .route("/rpc", get(rpc::upgrade))
+            .route("/api/turn/interrupt", post(rpc::interrupt_http).layer(DefaultBodyLimit::max(8 * 1024)))
             .route("/api/sessions/{session}/attachments/upload/{name}", post(attachments::upload).layer(DefaultBodyLimit::max(harness_store::attachments::MAX_FILE_BYTES)))
             .route("/api/sessions/{session}/attachments/{id}", get(attachments::download))
             .route("/auth/pair/consume", post(consume))

@@ -27,6 +27,7 @@ import {
   type SessionDirectory,
   fetchAuthSession,
   sendComposerDraft,
+  interruptTurn,
   logoutSession,
   pairConsume,
 } from "./rpc.tsx";
@@ -88,11 +89,18 @@ export function App() {
   onMount(() => { void buildVersion.check(); });
   onCleanup(buildVersion.cancel);
   const [actionFeedback,setActionFeedback]=createSignal("");
-  let timelineContainer:HTMLDivElement|undefined;
-  const attachTimeline=(content:HTMLDivElement)=>{onMount(()=>{if(timelineContainer){const cleanup=followTimeline(timelineContainer,content);onCleanup(cleanup);}});};
-  const [stopping,setStopping]=createSignal(false);
+  const [timelineContainer, setTimelineContainer] = createSignal<HTMLDivElement>();
+  const [timelineContent, setTimelineContent] = createSignal<HTMLDivElement>();
+  createEffect(() => {
+    const container = timelineContainer(), content = timelineContent();
+    // Refs can be assigned before Solid inserts this subtree into the document.
+    if (container && content) onCleanup(followTimeline(container, content));
+  });
+  const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
+  const stopping = () => !!stopInFlight() && stopInFlight()?.runId === activeSession()?.activeRunId;
   const [updatingSession,setUpdatingSession]=createSignal(false);
-  const ready = () => !!authSession() && state().connection.status === "connected";
+  // React to the connection transition, not every durable part or live delta.
+  const ready = createMemo(() => !!authSession() && state().connection.status === "connected");
   const [composerText, setComposerText] = createSignal("");
   const [autoConfig,setAutoConfig]=createSignal<DecisionSettings>();
   createEffect(()=>{if(ready())void client.call<DecisionSettings>("decision.get",{}).then(setAutoConfig).catch(()=>{});});
@@ -209,7 +217,7 @@ export function App() {
             } catch { /* 忽略通知创建异常 / Ignore notification constructor error. */ }
           }
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
-          if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在收尾|finalizing/.test(prev)?"已停止":prev);
+          if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
           dispatch({ type: "event.received", event: note.event });
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
@@ -575,6 +583,7 @@ export function App() {
   const imageNotice=()=>{const t=currentTarget();const prov=providers().find(p=>p.provider_id===t.provider_id);return visionNotice(prov?.kind??"",t.model_id,modelVisionSupport(prov,t.model_id,state().availableModels));};
   const handleSendTurn = async (e: Event) => {
     e.preventDefault();
+    if (!ready()) return;
     const s = activeSession();
     if (!composerText().trim()&&!attachmentDrafts.items().length) return;
     if(!attachmentDrafts.ready()){setActionFeedback("请等待上传完成，或重试失败的附件");return;}
@@ -604,10 +613,27 @@ export function App() {
   };
 
   const handleStopRun = async () => {
-    const s=activeSession();if(!s?.activeRunId){setActionFeedback("回合已结束，当前没有可停止的任务");return;}
-    if(stopping())return;setStopping(true);setActionFeedback("正在停止…");
-    try{const res=await safeRpc(()=>client.mutate<{status:string}>("turn.interrupt",{session_id:s.session_id,run_id:s.activeRunId,reason:"user_stop"}));
-    if(res.ok)setActionFeedback(res.value.status==="already_terminal"?"回合已在停止请求到达前结束":"已发送停止请求，正在收尾");}finally{setStopping(false);}
+    const s = activeSession(), auth = authSession();
+    if (!s?.activeRunId || !auth || stopping()) return;
+    const stop = { sessionId: s.session_id, runId: s.activeRunId };
+    setStopInFlight(stop);
+    setActionFeedback("正在停止…");
+    try {
+      const res = await safeRpc(() => interruptTurn(stop.sessionId, stop.runId, auth.csrf_token));
+      if (stopInFlight() !== stop || activeSession()?.session_id !== stop.sessionId) return;
+      if (activeSession()?.activeRunId !== stop.runId) {
+        setActionFeedback(prev => prev === "正在停止…" ? "回合已结束" : prev);
+      } else if (!res.ok) {
+        setActionFeedback("未能确认停止，请重试");
+      } else if (res.value.status === "already_terminal") {
+        setActionFeedback("回合已结束，等待同步");
+        if (client.isConnected) void refreshSessionDirectory();
+      } else {
+        setActionFeedback("已发送停止请求，正在收尾");
+      }
+    } finally {
+      if (stopInFlight() === stop) setStopInFlight(undefined);
+    }
   };
 
   const handlePermissionReply = async (permissionId: string, decision: PermissionDecision) => {
@@ -865,7 +891,7 @@ export function App() {
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
     try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
-    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
+    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
   };
   const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 
@@ -1057,7 +1083,9 @@ export function App() {
   });
 
   const quotaProps = () => ({
-    current: currentProvider(),
+    // While a selection changes, do not label the new target with the old
+    // provider's last usage sample. During a run show actual attribution.
+    current: running() || currentProvider()?.provider_id === currentTarget().provider_id ? currentProvider() : null,
     order: quotaOrder,
     buckets: state().quotaBuckets,
     cacheMs: remainingCacheMs(),
@@ -1290,8 +1318,8 @@ export function App() {
           >
             <div class="chat-area">
               <div class="chat-col">
-                <div class="messages-scroll" ref={timelineContainer}>
-                  <div class="timeline-content col" ref={attachTimeline}>
+                <div class="messages-scroll" ref={setTimelineContainer}>
+                  <div class="timeline-content col" ref={setTimelineContent}>
                     <Show when={backgroundJobs().length > 0}>
                       <details class="fold" aria-label="后台作业">
                         <summary>后台作业（{backgroundJobs().filter(job => job.state === "running").length} 个正在运行）</summary>
@@ -1325,7 +1353,7 @@ export function App() {
                     onText={setComposerText}
                     onSubmit={handleSendTurn}
                     onFocus={() => warmDecision()}
-                    sendUnsupported={isUnsupported("turn.send")}
+                    sendUnsupported={!ready() || isUnsupported("turn.send")}
                     running={running()}
                     delivery={delivery()}
                     onDelivery={setDelivery}
@@ -1385,6 +1413,14 @@ export function App() {
             <Sheet title="额度与缓存" onBack={() => setSheet("controls")} onClose={() => setSheet(null)}><QuotaDetails {...quotaProps()} /></Sheet>
           </Show>
         </fieldset>
+
+        {/* Stop uses HTTP and must not inherit the timeline's offline fieldset. */}
+        <Show when={authSession() && !ready() && running()}>
+          <div class="reconnect-stop" role="group" aria-label="断线停止">
+            <span>消息连接正在恢复，仍可停止当前回合</span>
+            {stopButton()}
+          </div>
+        </Show>
 
         <Show when={createModalOpen()}>
           <Dialog

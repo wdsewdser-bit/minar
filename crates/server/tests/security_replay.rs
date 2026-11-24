@@ -585,6 +585,26 @@ fn windows_key_acl_has_one_protected_read_only_grant() {
 }
 
 #[tokio::test]
+async fn http_turn_interrupt_requires_same_origin_cookie_csrf_and_send_scope() {
+    let f = Fixture::new();
+    let origin = "http://127.0.0.1:8787";
+    let path = "/api/turn/interrupt";
+    let (status, headers, _) = f.http("POST", "/auth/pair/consume", Some(origin), None, None,
+        json!({"code_or_token":f.token,"label":"stop-test","client_kind":"web"})).await;
+    assert_eq!(status, StatusCode::OK);
+    let cookie = headers["set-cookie"].to_str().unwrap().split(';').next().unwrap();
+    let (_, _, session) = f.http("GET", "/auth/session", None, Some(cookie), None, Value::Null).await;
+    let csrf = session["csrf_token"].as_str().unwrap();
+    let params = json!({"session_id":"s-a","run_id":"run-1","command":{"id":"stop","created_at_ms":auth::now_ms()}});
+    for (site, token) in [(None, Some(csrf)), (Some("http://wrong.example"), Some(csrf)), (Some(origin), None), (Some(origin), Some("wrong"))] {
+        assert_eq!(f.http("POST", path, site, Some(cookie), token, params.clone()).await.0, StatusCode::FORBIDDEN);
+    }
+    let (_, _, result) = f.http("POST", path, Some(origin), Some(cookie), Some(csrf), params).await;
+    // This fixture has no runtime. A valid browser reached the shared route.
+    assert_eq!(result["error"]["code"], -32007, "{result}");
+}
+
+#[tokio::test]
 async fn http_boundary_health_and_csrf_cookie_logout_contract() {
     let f = Fixture::new();
     let (status, _, v) = f
@@ -2477,6 +2497,30 @@ async fn websocket_slow_reader_receives_entire_baseline() {
         start.elapsed()
     );
     serving.abort();
+}
+
+#[tokio::test]
+async fn websocket_request_burst_during_replay_is_backpressured_without_reset() {
+    let f = Fixture::new();
+    history(&f, "s-a", 100, 16 * 1024);
+    let running = Running::start(&f).await;
+    let mut ws = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut ws).await;
+    let accept = call(&mut ws, "subscribe", "event.subscribe",
+        json!({"session_ids":["s-a"],"include_global":false,"mode":"baseline"})).await;
+    assert_eq!(accept["result"]["cut_gseq"], "100");
+    for i in 0..128 {
+        ws.send(Message::text(json!({"jsonrpc":"2.0","id":i.to_string(),"method":"device.list"}).to_string())).await.unwrap();
+    }
+    while recv(&mut ws).await["method"] != "subscription.synced" {}
+    for i in 0..128 {
+        let reply = recv(&mut ws).await;
+        assert_eq!(reply["id"], i.to_string());
+        assert!(reply["result"].is_object());
+    }
+    ws.close(None).await.unwrap();
+    drop(ws);
+    running.stop().await;
 }
 
 #[tokio::test]

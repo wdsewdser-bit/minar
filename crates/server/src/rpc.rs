@@ -11,6 +11,7 @@ use axum::{
     },
     http::HeaderMap,
     response::Response,
+    Json,
 };
 use harness_types::rpc::{MAX_WS_FRAME_BYTES, RPC_SUBPROTOCOL};
 use harness_types::{events::LIVE_BLOCK_DELTA_V1, InitializeParams};
@@ -88,6 +89,24 @@ pub async fn upgrade(
         .max_message_size(MAX_WS_FRAME_BYTES)
         .on_upgrade(move |socket| run(socket, server, device)))
 }
+/// Stop is usable even while the browser's timeline WebSocket is reconnecting.
+/// Keep this endpoint cookie-only and subject to the same Send scope and dedupe.
+pub(crate) async fn interrupt_http(
+    State(server): State<Server>,
+    headers: HeaderMap,
+    Json(params): Json<Value>,
+) -> Result<Json<Value>> {
+    let origin = server.allowlist.check(&headers)?;
+    if origin.is_none() || headers.contains_key(axum::http::header::AUTHORIZATION) {
+        return Err(Error::forbidden());
+    }
+    let device = server.auth.cookie_session(&headers, auth::now_ms())?;
+    if auth::single(&headers, "x-harness-csrf")? != Some(server.auth.csrf(&device).as_str()) {
+        return Err(Error::forbidden());
+    }
+    Ok(Json(dispatch(&server, &device, "turn.interrupt", params).await?))
+}
+
 fn response(id: Value, result: Result<Value>) -> Value {
     match result {
         Ok(result) => json!({"jsonrpc":"2.0","id":id,"result":result}),
@@ -107,7 +126,6 @@ enum CloseReason {
     SendTimeout,
     SendError,
     InitTimeout,
-    RequestBacklog,
     SubscriptionPollError { error: Error, through: u64 },
     Unauthenticated,
     Protocol,
@@ -124,7 +142,6 @@ impl CloseReason {
         match self {
             Self::SendTimeout => "send timeout",
             Self::SendError => "send error",
-            Self::RequestBacklog => "request backlog",
             Self::InitTimeout => "init timeout",
             Self::SubscriptionPollError { .. } => "subscription poll error",
             Self::Unauthenticated => "unauthenticated",
@@ -271,7 +288,7 @@ async fn receive_requests(
     loop {
         tokio::select! {
             Some(reply) = stops.next(), if !stops.is_empty() => {
-                outgoing.try_send(reply).map_err(|_| CloseReason::RequestBacklog)?;
+                if outgoing.send(reply).await.is_err() { return Ok(()); }
             }
             frame = source.next() => {
                 let Some(Ok(frame)) = frame else { return Ok(()); };
@@ -285,11 +302,10 @@ async fn receive_requests(
                 if let Message::Text(text) = &frame {
                     if initialized.load(Ordering::Acquire) {
                         if let Ok((id, method, params)) = parse(text) {
-                            if method == "turn.interrupt" {
+                            if method == "turn.interrupt" && stops.len() < 4 {
                                 if server.auth.current(device, auth::now_ms()).is_err() {
                                     return Err(CloseReason::Unauthenticated);
                                 }
-                                if stops.len() >= 4 { return Err(CloseReason::RequestBacklog); }
                                 stops.push(async move {
                                     response(json!(id), dispatch(server, device, &method, params).await)
                                 });
@@ -298,7 +314,9 @@ async fn receive_requests(
                         }
                     }
                 }
-                incoming.try_send(frame).map_err(|_| CloseReason::RequestBacklog)?;
+                // Apply backpressure to the peer, never reset an otherwise
+                // healthy socket because the bounded request queue is full.
+                if incoming.send(frame).await.is_err() { return Ok(()); }
             }
         }
     }

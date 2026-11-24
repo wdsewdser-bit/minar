@@ -993,6 +993,13 @@ impl RuntimeService {
         // hold its acknowledgement behind settings or an actor round trip.
         let resident_fast_stop = signalled_early && !was_cancelling;
         let _update_guard = if resident_fast_stop { None } else { Some(self.update_gate.lock().await) };
+        // An HTTP retry can queue behind the first execution before its reply
+        // is stored. Never treat the same command as a second (force) stop.
+        if _update_guard.is_some() {
+            if let Some(replayed) = lookup_dedupe(&self.store, &cmd)? {
+                return Ok(replayed);
+            }
+        }
         let exists: bool = self.store.read_with(|c| {
             Ok(c.query_row(
                 "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",

@@ -937,6 +937,33 @@ export async function sendComposerDraft(
   return true;
 }
 
+// Stop must work without the timeline socket. A lost HTTP reply is retried
+// with the same command envelope, never as a second stop.
+export async function interruptTurn(
+  sessionId: string, runId: string, csrfToken: string, send: typeof fetch = fetch,
+): Promise<{ status: "requested" | "already_terminal" }> {
+  const body = JSON.stringify({
+    session_id: sessionId, run_id: runId, reason: "user_stop",
+    command: { id: randomUuid(), created_at_ms: Date.now() },
+  });
+  for (let attempt = 0; ; attempt++) {
+    let response: Response;
+    try {
+      response = await send("/api/turn/interrupt", {
+        method: "POST", credentials: "same-origin", body,
+        headers: { "Content-Type": "application/json", "X-Harness-CSRF": csrfToken },
+        signal: AbortSignal.timeout(4000),
+      });
+    } catch (err) {
+      if (attempt >= 2) throw err;
+      await new Promise(resolve => setTimeout(resolve, 250 * (attempt + 1)));
+      continue;
+    }
+    if (!response.ok) throw new Error("停止请求失败（HTTP " + response.status + "）");
+    return await response.json();
+  }
+}
+
 export async function logoutSession(csrfToken: string, baseUrl = ""): Promise<void> {
   const res = await fetch(`${baseUrl}/auth/logout`, {
     method: "POST",

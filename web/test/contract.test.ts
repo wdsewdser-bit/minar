@@ -6,6 +6,7 @@ import {
   RPC_SUBPROTOCOL,
   RpcError,
   probeAuthSession,
+  interruptTurn,
 } from "../src/rpcCore.ts";
 import { randomUuid } from "../src/uuid.ts";
 import {
@@ -23,6 +24,24 @@ import {
   backendNotices,
 } from "../src/stateCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
+
+test("stop retries a lost HTTP reply with the same run-bound command, without a socket", async () => {
+  const attempts: RequestInit[] = [];
+  const submit: typeof fetch = async (url, options) => {
+    assert.equal(url, "/api/turn/interrupt");
+    attempts.push(options!);
+    if (attempts.length === 1) throw new TypeError("response lost");
+    return Response.json({ status: "requested" });
+  };
+  assert.deepEqual(await interruptTurn("session", "run", "csrf", submit), { status: "requested" });
+  assert.equal(attempts.length, 2);
+  assert.equal(attempts[0].body, attempts[1].body);
+  assert.equal(new Headers(attempts[0].headers).get("x-harness-csrf"), "csrf");
+  assert.equal(attempts[0].credentials, "same-origin");
+  const sent = JSON.parse(String(attempts[0].body));
+  assert.deepEqual([sent.session_id, sent.run_id, sent.reason], ["session", "run", "user_stop"]);
+  assert.ok(sent.command.id);
+});
 
 class MockWebSocket {
   static instances: MockWebSocket[] = [];
