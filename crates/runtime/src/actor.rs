@@ -401,7 +401,9 @@ impl SessionActorConfig {
             features,
             router_config,
             estimated_window_tokens: 0,
-            max_steps_per_turn: 32,
+            // 只兜底失控循环：原生工具循环（AGY 网关、GPT 直连）的长任务一回合常超过 32 步，
+            // 达到上限会把回合判为失败。/ Runaway guard only; long native-loop turns routinely exceed 32 steps.
+            max_steps_per_turn: 1000,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
             downgrade_store: None,
             initial_run_seq: 1,
