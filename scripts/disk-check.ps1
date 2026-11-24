@@ -120,7 +120,7 @@ foreach ($profile in @('debug', 'release')) {
     if (Test-Path -LiteralPath $incPath) {
         $sz = Format-Bytes (Get-DirectorySizeBytes $incPath)
         if ($PSCmdlet.ShouldProcess($incPath, "Remove $profile incremental cache ($sz)")) {
-            Remove-Item -LiteralPath $incPath -Recurse -Force
+            try { Remove-Item -LiteralPath $incPath -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($incPath) — $($_.Exception.Message)" }
         }
     }
 }
@@ -130,7 +130,7 @@ if (Test-Path -LiteralPath $TmpDir) {
     foreach ($item in @(Get-ChildItem -LiteralPath $TmpDir -Force)) {
         $sz = if ($item.PSIsContainer) { Format-Bytes (Get-DirectorySizeBytes $item.FullName) } else { Format-Bytes $item.Length }
         if ($PSCmdlet.ShouldProcess($item.FullName, "Remove temporary item ($sz)")) {
-            Remove-Item -LiteralPath $item.FullName -Recurse -Force
+            try { Remove-Item -LiteralPath $item.FullName -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($item.FullName) — $($_.Exception.Message)" }
         }
     }
 }
@@ -156,7 +156,7 @@ if (Test-Path -LiteralPath $ReleasesDir) {
         }
         $sz = Format-Bytes (Get-DirectorySizeBytes $full)
         if ($PSCmdlet.ShouldProcess($full, "Remove old release ($sz)")) {
-            Remove-Item -LiteralPath $full -Recurse -Force
+            try { Remove-Item -LiteralPath $full -Recurse -Force -ErrorAction Stop } catch { Write-Warning "Skip (cannot remove): $($full) — $($_.Exception.Message)" }
         }
     }
 }
