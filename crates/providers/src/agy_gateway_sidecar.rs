@@ -1,0 +1,604 @@
+//! On-demand ownership of the Windows AGY gateway. External gateways are never stopped.
+
+use std::io;
+use std::net::Ipv4Addr;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, ExitStatus, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use harness_types::ProviderError;
+use tokio::io::{AsyncRead, AsyncReadExt};
+use tokio::task::JoinHandle;
+use tokio::time::{sleep, timeout, Instant};
+use tokio_util::sync::CancellationToken;
+
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(30);
+const PROBE_TIMEOUT: Duration = Duration::from_millis(500);
+const POLL_INTERVAL: Duration = Duration::from_millis(100);
+const LOG_BYTES: usize = 8192;
+
+type Launcher = dyn Fn(u16) -> Result<ManagedChild, String> + Send + Sync;
+
+pub struct AgyGatewaySidecar {
+    client: reqwest::Client,
+    state: tokio::sync::Mutex<State>,
+    failure_epoch: AtomicU64,
+    closed: CancellationToken,
+    launcher: Box<Launcher>,
+    startup_timeout: Duration,
+}
+
+#[derive(Default)]
+struct State {
+    owned: Option<ManagedChild>,
+    failure: Option<(u64, u16, ProviderError)>,
+}
+
+impl Default for AgyGatewaySidecar {
+    fn default() -> Self {
+        Self::new(Box::new(launch), STARTUP_TIMEOUT)
+    }
+}
+
+impl AgyGatewaySidecar {
+    fn new(launcher: Box<Launcher>, startup_timeout: Duration) -> Self {
+        Self {
+            client: reqwest::Client::builder()
+                .no_proxy()
+                .redirect(reqwest::redirect::Policy::none())
+                .timeout(PROBE_TIMEOUT)
+                .build()
+                .expect("AGY gateway health client"),
+            state: Default::default(),
+            failure_epoch: AtomicU64::new(0),
+            closed: CancellationToken::new(),
+            launcher,
+            startup_timeout,
+        }
+    }
+
+    pub(crate) async fn ensure_ready(
+        &self,
+        base_url: &str,
+        cancel: &CancellationToken,
+    ) -> Result<(), ProviderError> {
+        let Some(port) = managed_port(base_url) else {
+            return Ok(()); // Explicit nonlocal URLs / custom paths are externally managed.
+        };
+        if port < 1024 || [8766, 18766, 18767, 8787, 8788].contains(&port) {
+            return Err(gateway_error(format!("port {port} is reserved or invalid")));
+        }
+        tokio::select! {
+            biased;
+            _ = cancel.cancelled() => Err(ProviderError::Cancelled),
+            _ = self.closed.cancelled() => Err(ProviderError::Cancelled),
+            result = self.ensure_local(port) => result,
+        }
+    }
+
+    async fn ensure_local(&self, port: u16) -> Result<(), ProviderError> {
+        let observed = self.failure_epoch.load(Ordering::Relaxed);
+        let mut state = self.state.lock().await;
+        if let Some((epoch, failed_port, error)) = &state.failure {
+            if *epoch != observed && *failed_port == port {
+                return Err(error.clone());
+            }
+        }
+        let result = self.ensure_locked(port, &mut state.owned).await;
+        if let Err(error) = &result {
+            // Waiters on this attempt see its failure; a subsequent request can retry
+            // after the user fixes the dependency or frees the port.
+            let epoch = self.failure_epoch.fetch_add(1, Ordering::Relaxed) + 1;
+            state.failure = Some((epoch, port, error.clone()));
+        }
+        result
+    }
+
+    async fn ensure_locked(
+        &self,
+        port: u16,
+        owned: &mut Option<ManagedChild>,
+    ) -> Result<(), ProviderError> {
+        // Keep an unready child local so dropping a cancelled startup also drops the
+        // process-tree guard. The registry retains only a child that became ready.
+        if let Some(child) = owned.as_mut() {
+            if child
+                .status()
+                .map_err(|e| gateway_error(e.to_string()))?
+                .is_some()
+            {
+                *owned = None;
+            }
+        }
+        if self.healthy(port, None).await {
+            return Ok(());
+        }
+        if let Some(child) = owned.as_ref() {
+            // Do not kill a still-running gateway just because a probe failed; it may have
+            // active model requests. Reap/restart if it actually exits, on the next request.
+            return Err(gateway_error(format!(
+                "gateway on 127.0.0.1:{port} is running but /health is not ready{}",
+                child.log_tail()
+            )));
+        }
+        if matches!(
+            timeout(
+                PROBE_TIMEOUT,
+                tokio::net::TcpStream::connect((Ipv4Addr::LOCALHOST, port))
+            )
+            .await,
+            Ok(Ok(_))
+        ) {
+            return Err(gateway_error(format!(
+                "port 127.0.0.1:{port} is occupied but /health did not report ready (no child was started)"
+            )));
+        }
+
+        let deadline = Instant::now() + self.startup_timeout;
+        let mut child = (self.launcher)(port).map_err(gateway_error)?;
+        let pid = child.child.id();
+        let wait = async {
+            loop {
+                if let Some(status) = child.status().map_err(|e| format!("checking child: {e}"))? {
+                    return Err(format!("sidecar exited before readiness ({status})"));
+                }
+                if self.healthy(port, Some(pid)).await {
+                    return Ok(());
+                }
+                sleep(POLL_INTERVAL).await;
+            }
+        };
+        let reason = match tokio::time::timeout_at(deadline, wait).await {
+            Ok(Ok(())) => {
+                *owned = Some(child);
+                return Ok(());
+            }
+            Ok(Err(reason)) => reason,
+            Err(_) => format!(
+                "timed out after {:?} waiting for /health",
+                self.startup_timeout
+            ),
+        };
+        child.stop(Duration::from_millis(500)).await;
+        child.drain_logs().await;
+        Err(gateway_error(format!(
+            "{reason} on 127.0.0.1:{port}{}",
+            child.log_tail()
+        )))
+    }
+
+    async fn healthy(&self, port: u16, owner_pid: Option<u32>) -> bool {
+        async {
+            let mut response = self
+                .client
+                .get(format!("http://127.0.0.1:{port}/health"))
+                .send()
+                .await
+                .ok()?;
+            if !response.status().is_success() {
+                return None;
+            }
+            let mut body = Vec::new();
+            while let Some(chunk) = response.chunk().await.ok()? {
+                if body.len() + chunk.len() > 1024 {
+                    return None;
+                }
+                body.extend_from_slice(&chunk);
+            }
+            let health: serde_json::Value = serde_json::from_slice(&body).ok()?;
+            // Old manually launched versions only returned {ok:true}. For a new owned
+            // child require its PID, since another service could have won the bind race.
+            Some(
+                health["ok"].as_bool() == Some(true)
+                    && owner_pid.is_none_or(|pid| health["pid"].as_u64() == Some(u64::from(pid))),
+            )
+        }
+        .await
+        .unwrap_or(false)
+    }
+
+    pub async fn shutdown(&self, grace: Duration) {
+        self.closed.cancel();
+        if let Some(mut child) = self.state.lock().await.owned.take() {
+            child.stop(grace).await;
+        }
+    }
+}
+
+fn managed_port(base_url: &str) -> Option<u16> {
+    let url = reqwest::Url::parse(base_url.trim()).ok()?;
+    (url.scheme() == "http"
+        && url.host_str() == Some("127.0.0.1")
+        && matches!(url.path().trim_end_matches('/'), "" | "/v1beta")
+        && url.query().is_none()
+        && url.fragment().is_none()
+        && url.username().is_empty()
+        && url.password().is_none())
+    .then(|| url.port_or_known_default())
+    .flatten()
+}
+
+fn gateway_error(message: String) -> ProviderError {
+    ProviderError::Transport {
+        message: format!("AGY gateway startup/readiness: {message}"),
+        retryable: false,
+    }
+}
+
+fn gateway_dir(exe: &Path, repo: &Path) -> PathBuf {
+    let relative = Path::new("sidecars/agy-gateway");
+    let packaged = exe.with_file_name("sidecars").join("agy-gateway");
+    if packaged.join("server.mjs").is_file() {
+        packaged
+    } else {
+        repo.join(relative)
+    }
+}
+
+fn launch(port: u16) -> Result<ManagedChild, String> {
+    if !cfg!(windows) {
+        return Err("automatic launch requires Windows; start a gateway externally".into());
+    }
+    let exe = std::env::current_exe().map_err(|e| format!("locating Harness executable: {e}"))?;
+    let dir = gateway_dir(
+        &exe,
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../..")
+            .as_path(),
+    );
+    let script = dir.join("server.mjs");
+    if !script.is_file() {
+        return Err(format!(
+            "sidecar entry point not found: {}",
+            script.display()
+        ));
+    }
+    let mut command = harness_process::command("node");
+    command
+        .arg(&script)
+        .arg("--harness-managed")
+        .env("AGY_GW_PORT", port.to_string());
+    // 部署版本各自一个目录，默认 .runtime 会随版本变化、找不到证书；未显式设置时固定到 ~/.harness/agy-gateway。
+    // Releases live in per-version dirs; pin the state (TLS leaf, logs) to a stable per-user dir unless overridden.
+    if std::env::var_os("AGY_GW_STATE").is_none() {
+        if let Some(home) = std::env::var_os("USERPROFILE").or_else(|| std::env::var_os("HOME")) {
+            command.env("AGY_GW_STATE", Path::new(&home).join(".harness").join("agy-gateway"));
+        }
+    }
+    ManagedChild::spawn(&mut command).map_err(|e| {
+        format!(
+            "could not start Node.js (node on PATH) for {}: {e}",
+            script.display()
+        )
+    })
+}
+
+type Log = Arc<Mutex<Vec<u8>>>;
+
+struct ManagedChild {
+    child: Child,
+    job: harness_tools::JobObject,
+    stdout: Log,
+    stderr: Log,
+    readers: Vec<JoinHandle<()>>,
+}
+
+impl ManagedChild {
+    fn spawn(command: &mut Command) -> io::Result<Self> {
+        let job = harness_tools::JobObject::new()?;
+        command
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped());
+        let child = harness_tools::spawn_in_job(command, &job)?;
+        let mut owned = Self {
+            child,
+            job,
+            stdout: Default::default(),
+            stderr: Default::default(),
+            readers: Vec::new(),
+        };
+        let stdout = tokio::process::ChildStdout::from_std(owned.child.stdout.take().unwrap())?;
+        let stderr = tokio::process::ChildStderr::from_std(owned.child.stderr.take().unwrap())?;
+        owned
+            .readers
+            .push(tokio::spawn(read_log(stdout, Arc::clone(&owned.stdout))));
+        owned
+            .readers
+            .push(tokio::spawn(read_log(stderr, Arc::clone(&owned.stderr))));
+        Ok(owned)
+    }
+
+    fn status(&mut self) -> io::Result<Option<ExitStatus>> {
+        self.child.try_wait()
+    }
+
+    async fn stop(&mut self, grace: Duration) {
+        // The managed Node entry point treats EOF as shutdown, not a request to an
+        // HTTP listener that might belong to another process.
+        drop(self.child.stdin.take());
+        let _ = timeout(grace, async {
+            while matches!(self.status(), Ok(None)) {
+                sleep(Duration::from_millis(25)).await;
+            }
+        })
+        .await;
+        self.terminate();
+    }
+
+    fn terminate(&mut self) {
+        let _ = self.job.terminate(1);
+        if matches!(self.status(), Ok(None)) {
+            let _ = self.child.kill();
+        }
+    }
+
+    async fn drain_logs(&mut self) {
+        let _ = timeout(Duration::from_millis(500), async {
+            for reader in &mut self.readers {
+                let _ = reader.await;
+            }
+        })
+        .await;
+    }
+
+    fn log_tail(&self) -> String {
+        let mut tail = String::new();
+        for (name, log) in [("stdout", &self.stdout), ("stderr", &self.stderr)] {
+            let log = log.lock().unwrap();
+            let text = String::from_utf8_lossy(&log);
+            let lines: Vec<_> = text
+                .lines()
+                .filter(|line| !line.trim().is_empty())
+                .collect();
+            if !lines.is_empty() {
+                tail.push_str(&format!(
+                    "\n{name} (tail):\n{}",
+                    lines[lines.len().saturating_sub(6)..].join("\n")
+                ));
+            }
+        }
+        if tail.is_empty() {
+            tail.push_str(" (sidecar produced no output)");
+        }
+        tail
+    }
+}
+
+impl Drop for ManagedChild {
+    fn drop(&mut self) {
+        self.terminate();
+        for reader in &self.readers {
+            reader.abort();
+        }
+    }
+}
+
+async fn read_log(mut pipe: impl AsyncRead + Unpin, log: Log) {
+    let mut chunk = [0; 1024];
+    while let Ok(n @ 1..) = pipe.read(&mut chunk).await {
+        let mut log = log.lock().unwrap();
+        let overflow = (log.len() + n).saturating_sub(LOG_BYTES);
+        log.drain(..overflow);
+        log.extend_from_slice(&chunk[..n]);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::{Read, Write};
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const FAKE_MODE: &str = "HARNESS_TEST_GATEWAY_MODE";
+    const FAKE_PORT: &str = "HARNESS_TEST_GATEWAY_PORT";
+
+    // The test executable itself acts as the fake sidecar, so the Rust tests need
+    // neither Node nor Go, AGY, a certificate, or an existing server.
+    #[test]
+    fn fake_sidecar_child() {
+        let Ok(mode) = std::env::var(FAKE_MODE) else {
+            return;
+        };
+        if mode == "fail" {
+            for i in 1..=10 {
+                eprintln!("startup log {i}");
+            }
+            eprintln!("missing fake forwarder executable");
+            std::process::exit(17);
+        }
+        std::thread::spawn(|| {
+            let mut buffer = [0; 1];
+            let _ = std::io::stdin().read(&mut buffer);
+            std::process::exit(0);
+        });
+        if mode == "hang" {
+            eprintln!("fake is not going to listen");
+            loop {
+                std::thread::park();
+            }
+        }
+        let port: u16 = std::env::var(FAKE_PORT).unwrap().parse().unwrap();
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, port)).unwrap();
+        for stream in listener.incoming() {
+            let Ok(mut stream) = stream else { continue };
+            let mut request = [0; 4096];
+            if !matches!(stream.read(&mut request), Ok(1..)) {
+                continue;
+            }
+            let body = if mode == "legacy" {
+                r#"{"ok":true}"#.to_owned()
+            } else {
+                format!(r#"{{"ok":true,"pid":{}}}"#, std::process::id())
+            };
+            let _ = write!(
+                stream,
+                "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    }
+
+    fn fake(port: u16, mode: &str) -> ManagedChild {
+        let mut command = harness_process::command(std::env::current_exe().unwrap());
+        command
+            .args([
+                "--exact",
+                "agy_gateway_sidecar::tests::fake_sidecar_child",
+                "--nocapture",
+            ])
+            .env(FAKE_MODE, mode)
+            .env(FAKE_PORT, port.to_string());
+        ManagedChild::spawn(&mut command).unwrap()
+    }
+
+    fn manager(
+        mode: &'static str,
+        startup_timeout: Duration,
+    ) -> (AgyGatewaySidecar, Arc<AtomicUsize>) {
+        let starts = Arc::new(AtomicUsize::new(0));
+        let count = Arc::clone(&starts);
+        let manager = AgyGatewaySidecar::new(
+            Box::new(move |port| {
+                count.fetch_add(1, Ordering::SeqCst);
+                Ok(fake(port, mode))
+            }),
+            startup_timeout,
+        );
+        (manager, starts)
+    }
+
+    fn free_port() -> u16 {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, 0))
+            .unwrap()
+            .local_addr()
+            .unwrap()
+            .port()
+    }
+
+    fn url(port: u16) -> String {
+        format!("http://127.0.0.1:{port}")
+    }
+
+    const TEST_WAIT: Duration = Duration::from_secs(5);
+
+    #[tokio::test]
+    async fn starts_on_first_request_and_stops_owned_child() {
+        let (manager, starts) = manager("ready", TEST_WAIT);
+        let port = free_port();
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+        manager
+            .ensure_ready(&url(port), &CancellationToken::new())
+            .await
+            .unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        manager.shutdown(TEST_WAIT).await;
+        assert!(TcpStream::connect((Ipv4Addr::LOCALHOST, port)).is_err());
+    }
+
+    #[tokio::test]
+    async fn reuses_external_gateway_without_stopping_it() {
+        let (manager, starts) = manager("ready", TEST_WAIT);
+        let port = free_port();
+        let mut external = fake(port, "legacy");
+        timeout(TEST_WAIT, async {
+            while !manager.healthy(port, None).await {
+                sleep(POLL_INTERVAL).await;
+            }
+        })
+        .await
+        .unwrap();
+        manager
+            .ensure_ready(&url(port), &CancellationToken::new())
+            .await
+            .unwrap();
+        manager.shutdown(TEST_WAIT).await;
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+        assert!(manager.healthy(port, None).await);
+        external.stop(TEST_WAIT).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_requests_share_one_launch() {
+        let (manager, starts) = manager("ready", TEST_WAIT);
+        let addr = url(free_port());
+        let cancel = CancellationToken::new();
+        let (a, b, c) = tokio::join!(
+            manager.ensure_ready(&addr, &cancel),
+            manager.ensure_ready(&addr, &cancel),
+            manager.ensure_ready(&addr, &cancel)
+        );
+        a.unwrap();
+        b.unwrap();
+        c.unwrap();
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        manager.shutdown(TEST_WAIT).await;
+    }
+
+    #[tokio::test]
+    async fn concurrent_failures_share_one_launch_but_a_later_request_retries() {
+        let (manager, starts) = manager("fail", TEST_WAIT);
+        let addr = url(free_port());
+        let cancel = CancellationToken::new();
+        let (a, b) = tokio::join!(
+            manager.ensure_ready(&addr, &cancel),
+            manager.ensure_ready(&addr, &cancel)
+        );
+        assert_eq!(a.unwrap_err(), b.unwrap_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 1);
+        assert!(manager.ensure_ready(&addr, &cancel).await.is_err());
+        assert_eq!(starts.load(Ordering::SeqCst), 2);
+    }
+
+    #[tokio::test]
+    async fn early_exit_reports_reason_and_bounded_output_tail() {
+        let (manager, _) = manager("fail", TEST_WAIT);
+        let err = manager
+            .ensure_ready(&url(free_port()), &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("exited before readiness") && err.contains("17"),
+            "{err}"
+        );
+        assert!(
+            err.contains("missing fake forwarder executable") && err.contains("startup log 10"),
+            "{err}"
+        );
+        assert!(!err.contains("startup log 2"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn timeout_reports_reason_and_output() {
+        let (manager, _) = manager("hang", Duration::from_secs(1));
+        let err = manager
+            .ensure_ready(&url(free_port()), &CancellationToken::new())
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(
+            err.contains("timed out") && err.contains("fake is not going to listen"),
+            "{err}"
+        );
+    }
+
+    #[tokio::test]
+    async fn occupied_port_is_not_replaced() {
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).unwrap();
+        let (manager, starts) = manager("ready", TEST_WAIT);
+        let err = manager
+            .ensure_ready(
+                &url(listener.local_addr().unwrap().port()),
+                &CancellationToken::new(),
+            )
+            .await
+            .unwrap_err()
+            .to_string();
+        assert!(err.contains("occupied"), "{err}");
+        assert_eq!(starts.load(Ordering::SeqCst), 0);
+    }
+}

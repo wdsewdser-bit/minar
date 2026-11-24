@@ -362,6 +362,7 @@ impl RuntimeBackend for ProviderRegistry {
         let run_live_states = Arc::clone(&self.run_live_states);
         let agy_bridge = self.agy_bridge();
         let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
+        let gw_sidecar = self.agy_gateway_sidecar.clone();
         let gw_cfg_snapshot = self
             .agy_gateway_config
             .lock()
@@ -782,6 +783,9 @@ impl RuntimeBackend for ProviderRegistry {
                     Some(p) => p,
                     None => {
                         let mut p = harness_providers::GeminiNativeProvider::new(gw_cfg_snapshot);
+                        if let Some(sidecar) = gw_sidecar {
+                            p = p.with_agy_gateway_sidecar(sidecar);
+                        }
                         if let Some(ref st) = resume_store {
                             p = p.with_image_resolver(Arc::new(
                                 crate::image_resolver::StoreImageResolver(st.clone()),

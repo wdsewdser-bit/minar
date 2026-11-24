@@ -35,6 +35,7 @@ impl ProviderRegistry {
                 harness_providers::GeminiNativeConfig::agy_gateway_from_env(),
             ),
             agy_gateway: Mutex::new(None),
+            agy_gateway_sidecar: None,
             claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
@@ -44,6 +45,11 @@ impl ProviderRegistry {
             prefetch_controls: Default::default(),
             clock: Arc::new(harness_types::SystemClock),
         }
+    }
+
+    pub fn with_agy_gateway_autostart(mut self) -> Self {
+        self.agy_gateway_sidecar = Some(Arc::new(Default::default()));
+        self
     }
 
     pub fn with_clock(mut self, clock: Arc<dyn harness_types::Clock>) -> Self {
@@ -92,6 +98,9 @@ impl ProviderRegistry {
             .expect("agy_gateway_config")
             .clone();
         let mut provider = harness_providers::GeminiNativeProvider::new(cfg);
+        if let Some(sidecar) = &self.agy_gateway_sidecar {
+            provider = provider.with_agy_gateway_sidecar(Arc::clone(sidecar));
+        }
         if let Some(store) = self.store() {
             provider = provider
                 .with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(store)));

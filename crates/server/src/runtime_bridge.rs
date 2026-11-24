@@ -207,6 +207,7 @@ pub struct ProviderRegistry {
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
     agy_gateway_config: Mutex<harness_providers::GeminiNativeConfig>,
     agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
+    agy_gateway_sidecar: Option<Arc<harness_providers::agy_gateway_sidecar::AgyGatewaySidecar>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
@@ -492,6 +493,9 @@ impl RuntimeService {
     }
 
     pub async fn shutdown_backends(&self, timeout: Duration) -> (usize, usize) {
+        if let Some(sidecar) = &self.registry.agy_gateway_sidecar {
+            sidecar.shutdown(timeout).await;
+        }
         let mut agy_sessions = 0usize;
         let mut claude_sessions = 0usize;
         if let Some(agy) = self.registry.agy_bridge() {

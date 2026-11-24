@@ -297,7 +297,12 @@ impl AppConfig {
     /// 仅正式服务传入自身数据目录，测试/未知归属默认不清理。/ Serve supplies its data directory; unknown ownership never permits cleanup.
     pub fn build_registry_for_data(&self, dispatcher: Dispatcher, data: Option<PathBuf>) -> Arc<ProviderRegistry> {
         let image_store=dispatcher.commit(|store|Ok(store.clone())).ok();
-        let registry = Arc::new(ProviderRegistry::new(dispatcher));
+        let registry = ProviderRegistry::new(dispatcher);
+        let registry = Arc::new(if data.is_some() {
+            registry.with_agy_gateway_autostart()
+        } else {
+            registry
+        });
         registry.configure_decision(self.decision_api.clone());
         registry.set_config_model_overrides(self.model_overrides.clone());
         let agy_bridge = Arc::new(AgyBridge::new(AgyBridgeConfig {

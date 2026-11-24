@@ -1,5 +1,6 @@
 import http from 'node:http'
 import net from 'node:net'
+import os from 'node:os'
 import tls from 'node:tls'
 import fs from 'node:fs'
 import path from 'node:path'
@@ -10,14 +11,16 @@ import { spawn } from 'node:child_process'
 import { GatewayError, replaceRequest, cliModel, upstreamEvents, merge, bindAbort } from './protocol.mjs'
 
 const env=process.env, root=import.meta.dirname
+const managed=process.argv.includes('--harness-managed')
 const state=path.resolve(env.AGY_GW_STATE??path.join(root,'.runtime'))
 const log=(id,route,detail)=>console.log(JSON.stringify({time:new Date().toISOString(),id,route,...detail}))
 const HOST='127.0.0.1'
 const ports=[env.AGY_GW_PORT??8790,env.AGY_GW_PROXY_PORT??18877,env.AGY_GW_FORWARD_PORT??18878].map(Number)
 if(ports.some(n=>!Number.isInteger(n)||n<1024||n>65535||[8766,18766,18767,8787,8788].includes(n))||new Set(ports).size!==3) throw Error('Invalid or reserved port configuration')
 const [port,proxyPort,forwardPort]=ports
-const agy=env.AGY_GW_BIN??(env.LOCALAPPDATA?path.join(env.LOCALAPPDATA,'agy','bin','agy.exe'):'agy')
-const forwarded=env.AGY_GW_FORWARD_EXE??path.join(state,process.platform==='win32'?'upstream.exe':'upstream')
+let agy=env.AGY_GW_BIN??(env.LOCALAPPDATA?path.join(env.LOCALAPPDATA,'agy','bin','agy.exe'):'agy')
+let buildDir
+let forwarded=env.AGY_GW_FORWARD_EXE??path.join(state,process.platform==='win32'?'upstream.exe':'upstream')
 const key=fs.readFileSync(env.AGY_GW_TLS_KEY??path.join(state,'tls','leaf.key'))
 const cert=fs.readFileSync(env.AGY_GW_TLS_CERT??path.join(state,'tls','leaf.crt'))
 const hosts=new Set(['daily-cloudcode-pa.googleapis.com','cloudcode-pa.googleapis.com'])
@@ -28,7 +31,7 @@ const stopKey=id(), control=path.join(state,'control.json')
 const plainEnv={...env}
 for(const k of Object.keys(plainEnv)) if(/^(https?_proxy|all_proxy|no_proxy)$/i.test(k))delete plainEnv[k]
 const agent=new http.Agent({keepAlive:true,maxSockets:32})
-let stopping=false
+let stopping=false, shutdownTask
 function track(proc) { children.add(proc); proc.once('close',()=>children.delete(proc)); return proc }
 function kill(proc) {
   if(!proc?.pid||proc.exitCode!==null||proc.signalCode!==null)return
@@ -143,8 +146,8 @@ proxy.on('connect',(req,sock,head)=>{
 })
 const service=http.createServer(async(req,res)=>{
   const url=new URL(req.url,'http://local')
-  if(req.method==='GET'&&url.pathname==='/health'){send(res,200,{ok:!stopping});return}
-  if(req.method==='POST'&&url.pathname==='/_shutdown'&&req.headers.authorization==='Bearer '+stopKey){send(res,200,{ok:true});void shutdown();return}
+  if(req.method==='GET'&&url.pathname==='/health'){send(res,200,{ok:!stopping,pid:process.pid});return}
+  if(!managed&&req.method==='POST'&&url.pathname==='/_shutdown'&&req.headers.authorization==='Bearer '+stopKey){send(res,200,{ok:true});void shutdown();return}
   const ref=id()
   const job={ref,res}
   try{
@@ -177,25 +180,72 @@ const service=http.createServer(async(req,res)=>{
 })
 service.on('connection',conn)
 
-async function shutdown(){
-  if(stopping)return;stopping=true
+function shutdown(){
+  if(shutdownTask)return shutdownTask
+  stopping=true
+  if(managed)process.stdin.destroy()
   service.close();proxy.close();agent.destroy()
   for(const job of jobs.values()){job.abort?.();kill(job.child)}
   for(const sock of sockets)sock.destroy()
   const pending=[...children].map(proc=>{const closed=once(proc,'close').catch(()=>{});kill(proc);return closed})
-  await Promise.race([Promise.allSettled(pending),new Promise(ok=>setTimeout(ok,4500).unref())])
-  try{if(JSON.parse(fs.readFileSync(control,'utf8')).token===stopKey)fs.unlinkSync(control)}catch{}
+  shutdownTask=(async()=>{
+    await Promise.race([Promise.allSettled(pending),new Promise(ok=>setTimeout(ok,4500).unref())])
+    if(!managed){try{if(JSON.parse(fs.readFileSync(control,'utf8')).token===stopKey)fs.unlinkSync(control)}catch{}}
+  })()
+  return shutdownTask
+}
+
+function requireExe(name, setting){
+  const hasPath=path.isAbsolute(name)||/[\\/]/.test(name)
+  const dirs=hasPath?[state]:(env.PATH??'').split(path.delimiter).filter(Boolean)
+  const names=process.platform==='win32'&&!path.extname(name)?[name,name+'.exe']:[name]
+  for(const dir of dirs){
+    for(const candidate of names){
+      const file=path.resolve(dir,candidate)
+      if(fs.statSync(file,{throwIfNoEntry:false})?.isFile())return file
+    }
+  }
+  throw Error(setting+' executable not found: '+name)
+}
+
+async function buildUpstream(){
+  buildDir=fs.mkdtempSync(path.join(os.tmpdir(),'harness-agy-gateway-'))
+  process.once('exit',()=>{
+    try{fs.rmSync(buildDir,{recursive:true,force:true})}catch(e){console.error('Cleaning temporary Go build: '+e.message)}
+  })
+  const binary=path.join(buildDir,process.platform==='win32'?'upstream.exe':'upstream')
+  const go=track(spawn('go',['build','-o',binary,'.'],{
+    cwd:path.join(root,'upstream'),env:{...env,GOTOOLCHAIN:'local'},windowsHide:true,stdio:['ignore','inherit','inherit'],
+  }))
+  const [code,signal]=await once(go,'close').catch(e=>{throw Error('Could not execute Go (go on PATH): '+e.message)})
+  if(code!==0)throw Error('Go forwarder build failed ('+(signal??code)+')')
+  return binary
 }
 const listen=(s,n)=>new Promise((ok,no)=>{s.once('error',no);s.listen(n,HOST,ok)})
 const open=()=>new Promise(resolve=>{const c=net.connect(forwardPort,HOST);c.setTimeout(200);c.once('timeout',()=>{c.destroy();resolve(false)});c.once('error',()=>resolve(false));c.once('connect',()=>{c.destroy();resolve(true)})})
 for(const sig of ['SIGINT','SIGTERM'])process.on(sig,()=>void shutdown())
 try{
-  // Exclusive state prevents two starters from replacing each other's control token.
-  fs.writeFileSync(control,JSON.stringify({pid:process.pid,port,token:stopKey}),{flag:'wx',mode:0o600})
-  if(await open())throw Error('Go forwarder port already in use')
-  const go=track(spawn(forwarded,['-listen',HOST+':'+forwardPort],{cwd:state,env:plainEnv,stdio:['ignore','ignore','inherit'],windowsHide:true}))
-  go.once('error',()=>void shutdown());go.once('exit',()=>void shutdown())
-  for(let i=0;!(await open());i++){if(i>=49||stopping)throw Error('Forwarder did not start');await new Promise(ok=>setTimeout(ok,100))}
-  await listen(proxy,proxyPort);await listen(service,port)
+  if(managed){
+    // The parent holds this pipe; EOF only shuts down this instance. No shared control
+    // file is created, so a force-killed managed instance doesn't block future starts.
+    process.stdin.once('end',()=>void shutdown())
+    process.stdin.once('error',()=>void shutdown())
+    process.stdin.resume()
+    fs.mkdirSync(state,{recursive:true})
+    agy=requireExe(agy,'AGY_GW_BIN')
+    forwarded=env.AGY_GW_FORWARD_EXE?requireExe(forwarded,'AGY_GW_FORWARD_EXE'):await buildUpstream()
+  }else{
+    // Exclusive state prevents two manual starters from replacing each other's control token.
+    fs.writeFileSync(control,JSON.stringify({pid:process.pid,port,token:stopKey}),{flag:'wx',mode:0o600})
+  }
+  if(await open())throw Error('Go forwarder port already in use: '+forwardPort)
+  if(!stopping){
+    const go=track(spawn(forwarded,['-listen',HOST+':'+forwardPort],{cwd:state,env:plainEnv,stdio:['ignore','ignore','inherit'],windowsHide:true}))
+    go.once('error',e=>{console.error('Could not start Go forwarder: '+e.message);void shutdown()})
+    go.once('exit',(code,signal)=>{if(!stopping){console.error('Go forwarder exited: '+(signal??code));void shutdown()}})
+    for(let i=0;!(await open());i++){if(i>=49||stopping)throw Error('Forwarder did not start');await new Promise(ok=>setTimeout(ok,100))}
+    if(!stopping)await listen(proxy,proxyPort)
+    if(!stopping)await listen(service,port)
+  }
   log('startup','gateway',{port,proxyPort,forwardPort})
 }catch(e){console.error(e.message);process.exitCode=1;await shutdown()}

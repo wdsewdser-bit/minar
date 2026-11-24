@@ -131,6 +131,7 @@ pub struct GeminiNativeProvider {
     image_resolver: Option<Arc<dyn ImageResolver>>,
     capabilities_table: CapabilityTable,
     buckets: PreparedBucketStore,
+    gateway_sidecar: Option<Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>>,
 }
 
 impl GeminiNativeProvider {
@@ -146,6 +147,7 @@ impl GeminiNativeProvider {
             image_resolver: None,
             capabilities_table: CapabilityTable::default(),
             buckets: PreparedBucketStore::default(),
+            gateway_sidecar: None,
         }
     }
 
@@ -156,6 +158,14 @@ impl GeminiNativeProvider {
 
     pub fn with_capability_table(mut self, table: CapabilityTable) -> Self {
         self.capabilities_table = table;
+        self
+    }
+
+    pub fn with_agy_gateway_sidecar(
+        mut self,
+        sidecar: Arc<crate::agy_gateway_sidecar::AgyGatewaySidecar>,
+    ) -> Self {
+        self.gateway_sidecar = Some(sidecar);
         self
     }
 
@@ -254,8 +264,13 @@ impl RequestProvider for GeminiNativeProvider {
                 )
             });
         let body = request.payload;
+        let sidecar = self.gateway_sidecar.clone();
+        let base_url = self.config.base_url.clone();
 
         Box::pin(async move {
+            if let Some(sidecar) = sidecar {
+                sidecar.ensure_ready(&base_url, &cancel).await?;
+            }
             let mut headers = vec![("content-type".to_owned(), "application/json".to_owned())];
             if let Some(key) = api_key {
                 headers.push(("x-goog-api-key".to_owned(), key));
