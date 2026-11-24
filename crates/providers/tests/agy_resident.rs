@@ -1336,6 +1336,34 @@ async fn resident_done_waits_for_input_readiness_and_unconfirmed_process_is_clos
 }
 
 #[tokio::test]
+async fn resident_busy_footer_protects_a_silent_turn_beyond_both_deadlines() {
+    let tmp = TempDir::new("busy-silent");
+    let mut cfg = fast_test_config(&tmp);
+    cfg.transcript_stall_timeout = Duration::from_millis(180);
+    cfg.turn_timeout = Duration::from_millis(240);
+    let runner = MockResidentRunner::new(cfg.brain_dir.clone().unwrap(), ResidentBehavior::Normal {
+        conv_id: "busy-silent".into(), confirm_slash_model: true, confirm_esc: true,
+    });
+    let bridge = AgyBridge::with_runner(cfg, runner.clone());
+    let s = resident_turn(&bridge, &tmp, "s", "r", TEST_MODEL, "HANG_FOR_CANCEL", CancellationToken::new()).await;
+    wait_until(|| bridge.session_conversation_id("s").is_some()).await;
+    let screen = mock_log(&runner, 0).with_extension("screen");
+    std::fs::write(&screen, b"\x1b[90mesc to cancel\r\x1b[m\x1b[2A").unwrap();
+    let mut result = Box::pin(collect_stream(s));
+    assert!(tokio::time::timeout(Duration::from_millis(320), &mut result).await.is_err());
+    append_transcript_line(&runner.brain_dir, "busy-silent", &json!({
+        "step_index": 1, "type": "PLANNER_RESPONSE", "source": "MODEL", "status": "DONE", "content": "completed"
+    }));
+    use std::io::Write;
+    std::fs::OpenOptions::new().append(true).open(screen).unwrap()
+        .write_all(b"\x1b[90m? for shortcuts\x1b[m\x1b[2A").unwrap();
+    let evs = result.await;
+    assert!(evs.iter().any(|ev| matches!(ev, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert!(!evs.iter().any(Result::is_err));
+    assert!(bridge.has_resident_process("s"));
+}
+
+#[tokio::test]
 async fn resident_cancel_before_model_confirmation_closes_the_pty() {
     let tmp = TempDir::new("model-cancel");
     let mut cfg = fast_test_config(&tmp);
@@ -1546,7 +1574,19 @@ impl AgyCommandRunner for LiveResidentRunner {
 #[tokio::test]
 #[ignore = "paid real AGY resident acceptance; run explicitly on Windows"]
 async fn resident_live_three_short_turns() {
-    let tmp = TempDir::new("live-three");
+    resident_live_turns(&["一", "二", "三"], false).await;
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "paid real AGY resident acceptance; run explicitly on Windows"]
+async fn resident_live_five_short_turns_and_long_turn() {
+    resident_live_turns(&["一", "二", "三", "四", "五"], true).await;
+}
+
+#[cfg(windows)]
+async fn resident_live_turns(short_replies: &[&str], exercise_long: bool) {
+    let tmp = TempDir::new("live-resident");
     let runner = Arc::new(LiveResidentRunner::default());
     let bridge = AgyBridge::with_runner(AgyBridgeConfig {
         auto_register_mcp: false,
@@ -1558,7 +1598,7 @@ async fn resident_live_three_short_turns() {
     let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
     let mut ids = Vec::new();
     let mut success = true;
-    for (i, text) in ["一", "二", "三"].into_iter().enumerate() {
+    for (i, text) in short_replies.iter().enumerate() {
         let now = std::time::Instant::now();
         let mut s = bridge.run_turn_with_options(&sid, format!("r{i}"), TEST_MODEL,
             cwd.to_string_lossy(), vec!["Reply with only the requested text. Do not call tools.".into()],
@@ -1589,18 +1629,62 @@ async fn resident_live_three_short_turns() {
     assert!(ids[0].is_some() && ids.windows(2).all(|pair| pair[0] == pair[1]));
     assert_eq!(runner.pids.lock().unwrap().len(), 1);
 
-    let log = tmp.path().join(ids[0].as_ref().unwrap()).with_extension("log");
-    let stream = bridge.run_turn_with_options(&sid, "cancel-live", TEST_MODEL, cwd.to_string_lossy(),
+    if !exercise_long {
+        let log = tmp.path().join(ids[0].as_ref().unwrap()).with_extension("log");
+        let stream = bridge.run_turn_with_options(&sid, "cancel-live", TEST_MODEL, cwd.to_string_lossy(),
+            vec!["Reply with only the requested text. Do not call tools.".into()],
+            "逐个输出 1 到 300，用逗号分隔。", AgyTurnOptions { resident: true, ..Default::default() },
+            CancellationToken::new()).await.unwrap();
+        wait_until(|| std::fs::read_to_string(&log).is_ok_and(|contents| contents.matches("SEND_USER_CASCADE_MESSAGE_LATENCY").count() > short_replies.len())).await;
+        let stop = std::time::Instant::now();
+        assert!(bridge.cancel_resident_run_now(&sid, "cancel-live"));
+        let evs = collect_stream(stream).await;
+        let esc_seen = std::fs::read_to_string(&log).is_ok_and(|contents| contents.contains("Cancelling in-progress response"));
+        eprintln!("stop elapsed={:?} retained={} esc_log={esc_seen}", stop.elapsed(), bridge.has_resident_process(&sid));
+        bridge.close_session(&sid);
+        assert!(evs.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
+        assert!(esc_seen, "real AGY should acknowledge Esc before it finishes");
+        return;
+    }
+
+    let cid = bridge.session_conversation_id(&sid).unwrap();
+    let brain = harness_providers::agy_bridge::default_brain_dir().unwrap();
+    let offset = harness_providers::agy_bridge::read_transcript_steps(&brain, &cid).len();
+    let now = std::time::Instant::now();
+    let mut stream = bridge.run_turn_with_options(&sid, "long-live", TEST_MODEL, cwd.to_string_lossy(),
         vec!["Reply with only the requested text. Do not call tools.".into()],
-        "逐个输出 1 到 300，用逗号分隔。", AgyTurnOptions { resident: true, ..Default::default() },
+        "从1数到2000，每个数字一行", AgyTurnOptions { resident: true, ..Default::default() },
         CancellationToken::new()).await.unwrap();
-    wait_until(|| std::fs::read_to_string(&log).is_ok_and(|contents| contents.matches("SEND_USER_CASCADE_MESSAGE_LATENCY").count() >= 4)).await;
-    let stop = std::time::Instant::now();
-    assert!(bridge.cancel_resident_run_now(&sid, "cancel-live"));
-    let evs = collect_stream(stream).await;
-    let esc_seen = std::fs::read_to_string(&log).is_ok_and(|contents| contents.contains("Cancelling in-progress response"));
-    eprintln!("stop elapsed={:?} retained={} esc_log={esc_seen}", stop.elapsed(), bridge.has_resident_process(&sid));
+    let mut sample = tokio::time::interval(Duration::from_millis(200));
+    let mut statuses = std::collections::BTreeSet::new();
+    let mut first = None;
+    let mut text_deltas = 0;
+    let mut reasoning_deltas = 0;
+    let mut output = String::new();
+    let mut finished = false;
+    tokio::time::timeout(Duration::from_secs(240), async {
+        loop {
+            tokio::select! {
+                _ = sample.tick() => {
+                    for step in harness_providers::agy_bridge::read_transcript_steps(&brain, &cid).into_iter().skip(offset) {
+                        if step["source"] == "MODEL" {
+                            statuses.insert(format!("{}:{}",step["type"],step["status"]));
+                        }
+                    }
+                }
+                event = std::future::poll_fn(|cx| stream.as_mut().poll_next(cx)) => match event {
+                    Some(Ok(BackendEvent::Model(ModelEvent::TextDelta { text }))) => { first.get_or_insert(now.elapsed()); text_deltas += 1; output.push_str(&text); }
+                    Some(Ok(BackendEvent::Model(ModelEvent::ReasoningDelta { .. }))) => reasoning_deltas += 1,
+                    Some(Ok(BackendEvent::Model(ModelEvent::Finished { .. }))) => finished = true,
+                    Some(Err(e)) => panic!("long live turn failed: {e}"),
+                    Some(_) => {},
+                    None => break,
+                }
+            }
+        }
+    }).await.unwrap();
+    eprintln!("long first={first:?} elapsed={:?} finished={finished} text_deltas={text_deltas} reasoning_deltas={reasoning_deltas} statuses={statuses:?} length={} last={:?} (host,agy)={:?}", now.elapsed(), output.len(), output.lines().last(), runner.pids.lock().unwrap());
     bridge.close_session(&sid);
-    assert!(evs.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
-    assert!(esc_seen, "real AGY should acknowledge Esc before it finishes");
+    assert!(finished && !output.is_empty());
+    assert_eq!(runner.pids.lock().unwrap().len(), 1);
 }

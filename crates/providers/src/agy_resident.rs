@@ -939,21 +939,62 @@ fn input_ready(log: &str, cid: &str) -> bool {
 // The console paints these status hints in gray, on the footer line. A
 // READY render counts only after a BUSY render from the same turn (the
 // initial TUI also shows the shortcuts hint). Unknown layouts fail closed.
-fn screen_status(screen: &str, initial: Option<bool>) -> Option<bool> {
-    const BUSY: &str = "\x1b[90mesc to cancel\x1b[m";
-    const READY: &str = "\x1b[90m? for shortcuts\x1b[m";
-    let mut status = initial;
-    // ConPTY emits cursor-positioned patches, not lines. In particular a
-    // footer update can follow cursor motion, with padding before the next CSI.
-    for (start, _) in screen.match_indices('\x1b') {
-        let paint = &screen[start..];
-        if paint.starts_with(BUSY) {
-            status = Some(true);
-        } else if paint.starts_with(READY) && status.is_some() {
-            status = Some(false);
+const BUSY_FOOTER: &str = "\x1b[90mesc to cancel";
+const READY_FOOTER: &str = "\x1b[90m? for shortcuts";
+const SCREEN_OVERLAP: usize = READY_FOOTER.len() + b"\r\x1b[m".len() - 1;
+
+// A render patch can return the carriage before resetting the footer style.
+// Require the entire exact styled label, not an unstyled substring or silence.
+fn footer_len(paint: &[u8], label: &str) -> Option<usize> {
+    let tail = paint.strip_prefix(label.as_bytes())?;
+    let reset = tail.strip_prefix(b"\r").unwrap_or(tail);
+    reset.starts_with(b"\x1b[m").then(|| label.len() + tail.len() - reset.len() + 3)
+}
+
+struct ResidentScreen {
+    offset: u64,
+    tail: Vec<u8>,
+    busy: Option<bool>,
+}
+
+impl ResidentScreen {
+    fn new(offset: u64) -> Self {
+        Self { offset, tail: Vec::new(), busy: None }
+    }
+
+    fn feed(&mut self, bytes: &[u8]) {
+        let old_len = self.tail.len();
+        self.tail.extend_from_slice(bytes);
+        for (idx, &byte) in self.tail.iter().enumerate() {
+            if byte != 0x1b { continue; }
+            let paint = &self.tail[idx..];
+            if footer_len(paint, BUSY_FOOTER).is_some_and(|len| idx + len > old_len) {
+                self.busy = Some(true);
+            } else if self.busy.is_some() && footer_len(paint, READY_FOOTER).is_some_and(|len| idx + len > old_len) {
+                self.busy = Some(false);
+            }
+        }
+        self.tail.drain(..self.tail.len().saturating_sub(SCREEN_OVERLAP));
+    }
+
+    fn refresh(&mut self, path: &Path) {
+        use std::io::{Seek, SeekFrom};
+        let Ok(mut file) = std::fs::File::open(path) else { return; };
+        let Ok(len) = file.metadata().map(|m| m.len()) else { return; };
+        if len < self.offset {
+            // Do not recover readiness from a different render history.
+            *self = Self::new(len);
+        }
+        if len == self.offset || file.seek(SeekFrom::Start(self.offset)).is_err() { return; }
+        let mut bytes = [0; 8192];
+        while self.offset < len {
+            let limit = (len - self.offset).min(bytes.len() as u64) as usize;
+            let Ok(n) = file.read(&mut bytes[..limit]) else { break; };
+            if n == 0 { break; }
+            self.offset += n as u64;
+            self.feed(&bytes[..n]);
         }
     }
-    status
 }
 
 fn is_user_input(step: &Value) -> bool {
@@ -1470,10 +1511,12 @@ pub(super) async fn run_resident_turn_attempt(
     let mut pty_exit_detail = String::new();
     let mut cancel_signal_count = 0usize;
     let mut ready_wait_started = None;
+    let mut screen = ResidentScreen::new(submit_screen_offset);
     let mut grace_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut poll_tick = tokio::time::interval(config.transcript_poll_interval.max(Duration::from_millis(10)));
 
     loop {
+        screen.refresh(&screen_file);
         let log_delta = read_file_from_offset(&log_file, submit_log_offset);
         let report = reported_turn(&log_delta);
         if !bound {
@@ -1498,6 +1541,7 @@ pub(super) async fn run_resident_turn_attempt(
                     return ResidentTurnOutcome::FailedAfterDispatch("PTY reported an already claimed conversation or closed before binding".to_owned());
                 }
                 bound = true;
+                last_progress_at = tokio::time::Instant::now();
                 if current_conv.is_none() {
                     current_conv = Some(reported.to_owned());
                     session_state.lock().expect("session_state").conversation_id = current_conv.clone();
@@ -1532,7 +1576,7 @@ pub(super) async fn run_resident_turn_attempt(
                 events,
                 &log_file,
                 current_conv.as_deref().filter(|_| bound),
-                submit_screen_offset,
+                screen,
                 pty_exited,
                 cancel_signal_count >= 2,
                 turn_tool_cancel,
@@ -1603,7 +1647,7 @@ pub(super) async fn run_resident_turn_attempt(
             match verdict {
                 InteractiveTurnVerdict::Completed { text, .. } => {
                     let ready = report.is_some_and(|(_, tail)| input_ready(tail, cid))
-                        || screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None) == Some(false);
+                        || screen.busy == Some(false);
                     let waited = ready_wait_started.get_or_insert_with(tokio::time::Instant::now).elapsed();
                     if ready || pty_exited || waited >= config.esc_interrupt_timeout || tokio::time::Instant::now() >= turn_deadline {
                         // A matched final transcript is a valid result. Unknown CLI
@@ -1652,15 +1696,23 @@ pub(super) async fn run_resident_turn_attempt(
         }
 
 
-        // Transcript stall / overall turn deadline check.
-        if ready_wait_started.is_none() && !activity.is_active() && last_progress_at.elapsed() >= config.transcript_stall_timeout {
+        // A bound CLI can be generating for minutes before writing a response
+        // step. An observed Busy state lasts until the CLI itself paints Ready.
+        let working = (bound && screen.busy == Some(true)) || activity.is_active();
+        if working {
+            last_progress_at = tokio::time::Instant::now();
+        }
+        if ready_wait_started.is_none() && !working && last_progress_at.elapsed() >= config.transcript_stall_timeout {
             kill_and_remove_resident(resident_sessions, session_id);
             return ResidentTurnOutcome::FailedAfterDispatch(format!(
                     "transcript no progress for {:?}",
                     config.transcript_stall_timeout
                 ));
         }
-        if tokio::time::Instant::now() >= turn_deadline {
+        // After a positively observed busy period, allow the terminal's
+        // final transcript to catch up; a previously elapsed hard deadline
+        // must not kill the turn on its first Ready paint.
+        if !working && !(bound && screen.busy.is_some()) && tokio::time::Instant::now() >= turn_deadline {
             kill_and_remove_resident(resident_sessions, session_id);
             return ResidentTurnOutcome::FailedAfterDispatch("turn deadline exceeded in resident mode".to_owned());
         }
@@ -1721,7 +1773,7 @@ async fn interrupt_resident_turn(
     mut events: mpsc::UnboundedReceiver<PtyHostEvent>,
     log_file: &Path,
     conversation_id: Option<&str>,
-    submit_screen_offset: u64,
+    mut screen: ResidentScreen,
     mut pty_exited: bool,
     force_kill: bool,
     turn_tool_cancel: &CancellationToken,
@@ -1741,16 +1793,16 @@ async fn interrupt_resident_turn(
     if !force_kill && !pty_exited {
         let log_offset = file_byte_len(log_file);
         let screen_file = log_file.with_extension("screen");
-        let screen_offset = file_byte_len(&screen_file);
-        let screen_before = screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None);
+        screen.refresh(&screen_file);
+        let screen_was_busy = screen.busy == Some(true);
         if stdin.write_line(&encode_pty_esc()).is_ok() {
             let esc_deadline = tokio::time::Instant::now() + config.esc_interrupt_timeout;
             loop {
                 let delta = read_file_from_offset(log_file, log_offset);
+                screen.refresh(&screen_file);
                 if conversation_id.is_some_and(|cid| {
                     input_ready(&delta, cid)
-                        || (screen_before == Some(true)
-                            && screen_status(&read_file_from_offset(&screen_file, screen_offset), screen_before) == Some(false))
+                        || (screen_was_busy && screen.busy == Some(false))
                 }) {
                     keep_alive = true;
                     break;
@@ -1878,15 +1930,17 @@ mod tests {
 
     #[test]
     fn shortcut_footer_confirms_ready_only_after_current_busy_footer() {
-        let ready = "\x1b[90m? for shortcuts\x1b[m\x1b[2A";
-        let busy = "\x1b[90mesc to cancel\x1b[m\x1b[84X";
-        assert_eq!(screen_status(ready, None), None);
-        assert_eq!(screen_status(&format!("{ready}\r\n{busy}\r\n"), None), Some(true));
-        assert_eq!(screen_status(&format!("{busy}\r\n  ? for shortcuts\r\n"), None), Some(true));
-        assert_eq!(screen_status(&format!("{busy}\r\n{ready}"), None), Some(false));
-        assert_eq!(screen_status(ready, Some(true)), Some(false));
-        let patches = "\x1b[13;1H\x1b[90mesc to cancel\x1b[m  \x1b[13;1H\x1b[90m? for shortcuts\x1b[m  \x1b[2A";
-        assert_eq!(screen_status(patches, None), Some(false));
+        let mut screen = ResidentScreen::new(0);
+        screen.feed(b"\x1b[90m? for shortcuts\x1b[m\x1b[2A");
+        assert_eq!(screen.busy, None);
+        screen.feed(b"\x1b[13;1H\x1b[90mesc to cancel\r");
+        assert_eq!(screen.busy, None);
+        screen.feed(b"\x1b[m\x1b[2A\x1b[2C\x1b[?25h");
+        assert_eq!(screen.busy, Some(true));
+        screen.feed(b"\r\n  ? for shortcuts\r\n");
+        assert_eq!(screen.busy, Some(true));
+        screen.feed(b"\x1b[90m? for shortcuts\x1b[m\x1b[2A\x1b[13D\x1b[?25h");
+        assert_eq!(screen.busy, Some(false));
     }
 
     #[test]
