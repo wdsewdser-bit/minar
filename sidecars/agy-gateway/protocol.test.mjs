@@ -27,6 +27,19 @@ test('preserve opaque signed parts and raw usage across SSE and JSON',async()=>{
   assert.deepEqual(replaceRequest({}, {contents:[{role:'model',parts:[call]}]}).request.contents[0].parts,[call])
 })
 
+test('growing history preserves the signed prefix without reusing or accepting a client sessionId',()=>{
+  const prefix=[{role:'user',parts:[{text:'fixed prefix'}]}]
+  const first=replaceRequest({request:{sessionId:'123'}},{contents:prefix})
+  const signed={role:'model',parts:[{text:'previous answer',thoughtSignature:'opaque'}]}
+  const follow={role:'user',parts:[{text:'follow up'}]}
+  const second=replaceRequest({request:{sessionId:'456',contents:[{role:'user',parts:[{text:'agy marker'}]}]}},{
+    sessionId:'client supplied',contents:[...prefix,signed,follow],
+  })
+  assert.equal(first.request.sessionId,'123')
+  assert.equal(second.request.sessionId,'456')
+  assert.deepEqual(second.request.contents,[...first.request.contents,signed,follow])
+})
+
 test('missing signature is forwarded natively, never turned into text or invented',()=>{
   const contents=[{role:'model',parts:[{functionCall:{id:'unsigned',name:'f'}}]}]
   assert.deepEqual(replaceRequest({}, {contents}).request.contents,contents)
