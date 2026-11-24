@@ -112,6 +112,9 @@ pub struct AppConfig {
     /// AGY 模型容量覆盖 / AGY model context capacity overrides.
     #[serde(default)]
     pub agy_context_windows: std::collections::BTreeMap<String, u64>,
+    /// AGY 本地 Gemini 原生网关地址（未设置时读 HARNESS_AGY_GATEWAY_URL / AGY_GW_PORT 或默认 http://127.0.0.1:8790）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub agy_gateway_url: Option<String>,
     /// 本地模型能力覆盖（按 provider_id -> model_id 索引）/ Local model capability overrides.
     #[serde(default)]
     pub model_overrides: std::collections::BTreeMap<
@@ -177,6 +180,7 @@ impl Default for AppConfig {
         ];
         Self {
             agy_context_windows: std::collections::BTreeMap::new(),
+            agy_gateway_url: None,
             model_overrides: std::collections::BTreeMap::new(),
             decision_api: Default::default(),
             providers,
@@ -302,6 +306,14 @@ impl AppConfig {
             ..AgyBridgeConfig::default()
         }));
         registry.set_agy_bridge(agy_bridge);
+        if let Some(url) = self
+            .agy_gateway_url
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            registry.set_agy_gateway_url(url);
+        }
         let claude_bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig::default()));
         registry.set_claude_bridge(claude_bridge);
         for p in &self.providers {

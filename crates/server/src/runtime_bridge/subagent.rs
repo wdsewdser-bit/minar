@@ -883,7 +883,7 @@ output,
             } else {
                 Ok(text)
             }
-        } else if entry.kind == "agy" {
+        } else if entry.kind == "agy" && !registry.session_agy_gateway_enabled(&self.session_id) {
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
@@ -942,7 +942,11 @@ output,
         } else {
             let table = registry.capability_table();
             let expanded_model = table.expand_model(&provider_id, &entry.kind, &model_id, thinking);
-            let provider = entry.provider.ok_or("subagent API unavailable")?;
+            let provider: Arc<dyn RequestProvider> = if entry.kind == "agy" {
+                registry.agy_gateway()
+            } else {
+                entry.provider.ok_or("subagent API unavailable")?
+            };
             let mut next_seq = 0u64;
             let mut messages = vec![Message {
                 id: harness_types::MessageId::new("subagent-user"),
@@ -991,6 +995,7 @@ output,
                     .map_err(|e| e.to_string())?;
                 let mut text = String::new();
                 let mut calls = Vec::new();
+                let mut step_native_items = Vec::new();
                 while let Some(event) = stream.next().await {
                     match event.map_err(|e| e.to_string())? {
                         ModelEvent::TextDelta { text: delta } => {
@@ -1005,8 +1010,11 @@ output,
                             name,
                             input,
                         } => calls.push((call_id, name, input)),
-                        ModelEvent::NativeItemCaptured { item } if item.kind == "actual_model" => {
-                            partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
+                        ModelEvent::NativeItemCaptured { item } => {
+                            if item.kind == "actual_model" {
+                                partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
+                            }
+                            step_native_items.push(item);
                         }
                         ModelEvent::Usage { usage } => {
                             registry.child_cache_usage(&child_id,&usage);
@@ -1041,6 +1049,7 @@ output,
                         rationale: None,
                     });
                 }
+                assistant.native_items = step_native_items;
                 messages.push(assistant);
                 let mut results = Vec::new();
                 for (id, name, input) in calls {

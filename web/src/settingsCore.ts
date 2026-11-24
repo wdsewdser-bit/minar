@@ -30,6 +30,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     soft_gate: true,
     run_code_desc_v2: false,
     agy_resident: false,
+    agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
     tool_surface_mode: "compact_2",
@@ -56,6 +57,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     soft_gate: false,
     run_code_desc_v2: false,
     agy_resident: false,
+    agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
     tool_surface_mode: "classic_tools",
@@ -82,6 +84,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     soft_gate: false,
     run_code_desc_v2: false,
     agy_resident: false,
+    agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
     tool_surface_mode: "classic_tools",
@@ -154,6 +157,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "compact_edit_ack", zh: "精简文件写入回执", en: "Compact File Write Receipts", group: "experimental" },
   { key: "object_object_hint", zh: "对象转字符串提示", en: "Object Stringification Hint", group: "experimental" },
   { key: "agy_resident", zh: "AGY 后台常驻交互模式", en: "AGY Resident Interactive Mode", group: "experimental" },
+  { key: "agy_gateway", zh: "AGY 本地 Gemini 原生网关", en: "AGY Local Gemini Native Gateway", group: "experimental" },
 ];
 
 export const TIER_ORDER: Tier[] = ["low", "med", "high", "xhigh"];
@@ -190,6 +194,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     soft_gate: raw.soft_gate ?? true,
     run_code_desc_v2: raw.run_code_desc_v2 ?? false,
     agy_resident: raw.agy_resident ?? false,
+    agy_gateway: raw.agy_gateway ?? false,
     compact_edit_ack: raw.compact_edit_ack ?? false,
     object_object_hint: raw.object_object_hint ?? false,
     tool_surface_mode: raw.tool_surface_mode ?? "compact_2",

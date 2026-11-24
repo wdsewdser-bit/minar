@@ -258,7 +258,13 @@ impl RuntimeBackend for SessionBackend {
                 .claude_bridge()
                 .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => RequestCapabilities::agy_cli(),
+            Some(e) if e.kind == "agy" => {
+                if self.registry.session_agy_gateway_enabled(&self.session_id) {
+                    self.registry.agy_gateway().capabilities()
+                } else {
+                    RequestCapabilities::agy_cli()
+                }
+            }
             Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
             None => RequestCapabilities::default(),
         }
@@ -271,7 +277,13 @@ impl RuntimeBackend for SessionBackend {
                 .claude_bridge()
                 .map(|b| b.session_capabilities(&self.session_id))
                 .unwrap_or_else(RequestCapabilities::claude_subscription),
-            Some(e) if e.kind == "agy" => RequestCapabilities::agy_cli(),
+            Some(e) if e.kind == "agy" => {
+                if self.registry.session_agy_gateway_enabled(&self.session_id) {
+                    self.registry.agy_gateway().capabilities()
+                } else {
+                    RequestCapabilities::agy_cli()
+                }
+            }
             Some(e) => e.provider.map(|p| p.capabilities()).unwrap_or_default(),
             None => RequestCapabilities::default(),
         }
@@ -349,6 +361,12 @@ impl RuntimeBackend for ProviderRegistry {
         let dispatcher = self.dispatcher.clone();
         let run_live_states = Arc::clone(&self.run_live_states);
         let agy_bridge = self.agy_bridge();
+        let registry_for_gw = self.agy_gateway.lock().expect("agy_gateway").clone();
+        let gw_cfg_snapshot = self
+            .agy_gateway_config
+            .lock()
+            .expect("agy_gateway_config")
+            .clone();
         let claude_bridge = self.claude_bridge();
         let agy_mcp = Arc::clone(&self.agy_mcp);
         let resume_store = self.store();
@@ -382,11 +400,59 @@ impl RuntimeBackend for ProviderRegistry {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
-            let vision = crate::runtime_bridge::tool_images::visible_with_table(
-                &cap_table,
-                &entry,
-                &request.model_id,
-            );
+            let session_id = request.session_id.as_str().to_owned();
+            let run_id = request.run_id.as_str().to_owned();
+            let step_id = request.step_id.as_str().to_owned();
+            let message_id = format!("msg_{run_id}");
+            let run_id_ev = run_id.clone();
+            let live_state = {
+                let mut map = run_live_states.lock().expect("run_live");
+                Arc::clone(map.entry(run_id.clone()).or_insert_with(|| {
+                    Arc::new(Mutex::new(TurnLiveState {
+                        session_id: session_id.clone(),
+                        agy_gateway_route: None,
+                        message_id,
+                        last_step_id: String::new(),
+                        step_has_emitted: false,
+                        run_started_emitted: false,
+                        rev: 0,
+                        text: String::new(),
+                        reasoning: String::new(),
+                    }))
+                }))
+            };
+            // 回合开始时读一次 agy_gateway 开关并锁死在 TurnLiveState 中，整轮工具循环保持路由不变。
+            let (agy_gateway_enabled, emit_started) = {
+                let mut st = live_state.lock().expect("live_state");
+                let pinned_gw = if entry.kind == "agy" {
+                    *st.agy_gateway_route.get_or_insert_with(|| {
+                        resume_store.as_ref().is_some_and(|s| {
+                            super::provider_registry::session_agy_gateway_from_store(
+                                s,
+                                &session_id,
+                            )
+                        })
+                    })
+                } else {
+                    false
+                };
+                let first_step = if st.run_started_emitted {
+                    false
+                } else {
+                    st.run_started_emitted = true;
+                    true
+                };
+                (pinned_gw, first_step)
+            };
+            let vision = if agy_gateway_enabled && resume_store.is_some() {
+                true
+            } else {
+                crate::runtime_bridge::tool_images::visible_with_table(
+                    &cap_table,
+                    &entry,
+                    &request.model_id,
+                )
+            };
             if !vision {
                 crate::runtime_bridge::tool_images::downgrade(&mut request);
             }
@@ -394,8 +460,6 @@ impl RuntimeBackend for ProviderRegistry {
             let cache_ttl_secs = keeper_policy.ttl_secs;
             let cache_identity = json!({"provider_id":entry.id,"kind":entry.kind,"ttl_secs":cache_ttl_secs,"model_id":request.model_id,"context_window":context_window,"context_window_source":context_window_source,"physical_window":physical_window,"clamped":clamped,"thinking":request.thinking});
 
-            let session_id = request.session_id.as_str().to_owned();
-            let run_id = request.run_id.as_str().to_owned();
             if let Some(reason) = fallback_reason {
                 append_observed_event(
                     &dispatcher,
@@ -407,32 +471,6 @@ impl RuntimeBackend for ProviderRegistry {
                     auth::now_ms(),
                 );
             }
-            let step_id = request.step_id.as_str().to_owned();
-            let message_id = format!("msg_{run_id}");
-            let run_id_ev = run_id.clone();
-            let live_state = {
-                let mut map = run_live_states.lock().expect("run_live");
-                Arc::clone(map.entry(run_id).or_insert_with(|| {
-                    Arc::new(Mutex::new(TurnLiveState {
-                        message_id,
-                        last_step_id: String::new(),
-                        step_has_emitted: false,
-                        run_started_emitted: false,
-                        rev: 0,
-                        text: String::new(),
-                        reasoning: String::new(),
-                    }))
-                }))
-            };
-            let emit_started = {
-                let mut st = live_state.lock().expect("live_state");
-                if st.run_started_emitted {
-                    false
-                } else {
-                    st.run_started_emitted = true;
-                    true
-                }
-            };
             if emit_started {
                 // The live event precedes the actor outcome: recover the accepted input ID
                 // from the already-preserved user message, not a per-actor input counter.
@@ -711,6 +749,108 @@ impl RuntimeBackend for ProviderRegistry {
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
+            if entry.kind == "agy" && agy_gateway_enabled {
+                let prev_route =
+                    load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let has_prior_assistant = request
+                    .messages
+                    .iter()
+                    .any(|m| m.role == Role::Assistant);
+                if prev_route == Some("agy_native")
+                    || (prev_route.is_none() && has_prior_assistant)
+                {
+                    eprintln!(
+                        "warning: [agy] route_switch session={} run={} direction=off_to_on: converting pre-switch non-Gemini history to plain text parts",
+                        session_id, run_id_ev
+                    );
+                    append_observed_event(
+                        &dispatcher,
+                        &session_id,
+                        "provider.warning",
+                        Some(&run_id_ev),
+                        json!({
+                            "code": "AGY_ROUTE_SWITCH",
+                            "direction": "off_to_on",
+                            "message": "AGY 路由切换（原生→网关）：切换前的工具与思考历史已转为普通文本上下文 / Switched to AGY gateway; earlier non-Gemini history converted to plain text"
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+                persist_agy_last_route(resume_store.as_ref(), &session_id, "agy_gateway");
+                let agy_gateway_provider = match registry_for_gw {
+                    Some(p) => p,
+                    None => {
+                        let mut p = harness_providers::GeminiNativeProvider::new(gw_cfg_snapshot);
+                        if let Some(ref st) = resume_store {
+                            p = p.with_image_resolver(Arc::new(
+                                crate::image_resolver::StoreImageResolver(st.clone()),
+                            ));
+                        }
+                        Arc::new(p)
+                    }
+                };
+                let gw_url = agy_gateway_provider.config().base_url.clone();
+                eprintln!(
+                    "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
+                    session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
+                );
+                if resume_store.as_ref().is_some_and(|store| {
+                    store
+                        .read_with(|c| {
+                            Ok(c.query_row(
+                                "SELECT EXISTS(SELECT 1 FROM job WHERE session_id=?1 AND json_extract(spec_json,'$.bridge_background')=1)",
+                                [request.session_id.as_str()],
+                                |r| r.get::<_, bool>(0),
+                            )?)
+                        })
+                        .unwrap_or(false)
+                }) {
+                    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+                        tools.push(crate::agy_mcp::jobs::job_schema());
+                    }
+                }
+                if request.tools_schema["mode"].as_str() == Some("classic_tools") {
+                    if let Some(tools) = request.tools_schema["tools"].as_array_mut() {
+                        tools.retain(|t| {
+                            t["name"].as_str().is_some_and(|n| {
+                                n == "effort"
+                                    || n == "subagent"
+                                    || is_supported_gateway_tool(n)
+                                    || harness_tools::mcp::is_mcp_tool_name(n)
+                            })
+                        });
+                    }
+                }
+                let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
+                let wire = provider.prepare_with_capability_table(request, &cap_table)?;
+                keeper
+                    .native
+                    .lock()
+                    .expect("cache native")
+                    .insert(session_id.clone(), (provider.clone(), wire.clone()));
+                // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
+                let inner = provider.start(wire, cancel).await?;
+                let mut gw_identity = cache_identity;
+                gw_identity["route"] = json!("agy_gateway");
+                let wrapped: ModelStream = Box::pin(LiveBridgeStream {
+                    inner,
+                    dispatcher,
+                    session_id,
+                    step_id,
+                    live_state,
+                    provider_id: gw_identity["provider_id"].as_str().unwrap_or("").into(),
+                    model_id: gw_identity["model_id"].as_str().unwrap_or("").into(),
+                    context_window: gw_identity["context_window"].as_u64(),
+                    context_window_source: gw_identity["context_window_source"]
+                        .as_str()
+                        .map(str::to_owned),
+                    physical_window: gw_identity["physical_window"].as_u64(),
+                    clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
+                    run_id: run_id_ev.clone(),
+                });
+                return Ok(with_request_backend(wrapped, gw_identity));
+            }
             if entry.kind == "agy" {
                 request.model_id = expanded_model;
                 if request
@@ -755,11 +895,48 @@ impl RuntimeBackend for ProviderRegistry {
                         agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
                     })),
                 };
-                let user_prompt = native_user_text(&request.messages);
-                // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态。
-                let resume_ref = resume_store
+                let mut user_prompt = native_user_text(&request.messages);
+                let prev_route =
+                    load_agy_last_route(resume_store.as_ref(), &session_id, &request.messages);
+                let switched_from_gateway = prev_route == Some("agy_gateway");
+                // 重启续接：从 store 读回该会话的 AGY conversation_id 并注入会话状态；
+                // 若刚从 agy_gateway 切回原生 AGY（开→关），必须丢弃旧 CLI conversation 并附带网关阶段摘要新开会话。
+                let mut resume_ref = resume_store
                     .as_ref()
                     .and_then(|store| load_backend_resume(store, &entry.kind, &session_id));
+                if switched_from_gateway {
+                    agy.close_session(&session_id);
+                    if let Some(store) = resume_store.as_ref() {
+                        super::checkpoints::clear_backend_resume(store, &entry.kind, &session_id);
+                    }
+                    resume_ref = None;
+                    let summary = summarize_gateway_history_for_native_switch(&request.messages);
+                    if !summary.is_empty() {
+                        user_prompt = format!(
+                            "[AGY Gateway Route-Switch Summary]\n{summary}\n\n{user_prompt}"
+                        );
+                    }
+                    eprintln!(
+                        "warning: [agy] route_switch session={} run={} direction=on_to_off: opened new CLI conversation with bounded gateway summary ({} chars)",
+                        session_id,
+                        run_id_ev,
+                        summary.len()
+                    );
+                    append_observed_event(
+                        &dispatcher,
+                        &session_id,
+                        "provider.warning",
+                        Some(&run_id_ev),
+                        json!({
+                            "code": "AGY_ROUTE_SWITCH",
+                            "direction": "on_to_off",
+                            "message": "AGY 路由切换（网关→原生）：已新建 CLI 会话并附带网关阶段对话摘要 / Switched back to native AGY CLI; started new conversation with gateway summary"
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+                persist_agy_last_route(resume_store.as_ref(), &session_id, "agy_native");
                 let transition = resume_store
                     .as_ref()
                     .map(|s| pending_backend_context(s, &session_id, &entry.kind))
@@ -818,6 +995,10 @@ impl RuntimeBackend for ProviderRegistry {
                         }
                     }
                 }
+                eprintln!(
+                    "[agy] session={} run={} step={} model={} route=agy_native resident={}",
+                    session_id, run_id_ev, step_id, request.model_id, agy_resident
+                );
                 if !agy_resident || !agy.has_resident_process(&session_id) {
                     append_observed_event(
                         &dispatcher,
@@ -1005,4 +1186,132 @@ pub(super) fn message_text(m: &Message) -> String {
         Block::HarnessNote { source, text } => Some(harness_types::format_harness_note(source, text)),
         _ => None,
     }).collect::<Vec<_>>().join("\n")
+}
+
+fn load_agy_last_route(
+    store: Option<&Store>,
+    session_id: &str,
+    messages: &[Message],
+) -> Option<&'static str> {
+    if let Some(s) = store {
+        let key = format!("agy_route:{session_id}");
+        if let Ok(Some(val)) = s.read_with(move |c| {
+            let mut q = c.prepare("SELECT value_json FROM meta WHERE key=?1")?;
+            let mut rows = q.query([&key])?;
+            Ok(if let Some(row) = rows.next()? {
+                serde_json::from_str::<String>(&row.get::<_, String>(0)?).ok()
+            } else {
+                None
+            })
+        }) {
+            match val.as_str() {
+                "agy_gateway" => return Some("agy_gateway"),
+                "agy_native" => return Some("agy_native"),
+                _ => {}
+            }
+        }
+    }
+    messages
+        .iter()
+        .rev()
+        .find(|m| m.role == Role::Assistant)
+        .and_then(|m| {
+            if m.native_items.iter().any(|i| {
+                i.backend == harness_providers::gemini_native::GEMINI_NATIVE_BACKEND
+                    || (i.kind == "request_backend"
+                        && i.payload.get("route").and_then(Value::as_str) == Some("agy_gateway"))
+            }) {
+                Some("agy_gateway")
+            } else if matches!(&m.source, Provenance::Model { provider_id, .. } if provider_id.as_str() == "agy") {
+                Some("agy_native")
+            } else {
+                None
+            }
+        })
+}
+
+fn persist_agy_last_route(store: Option<&Store>, session_id: &str, route: &str) {
+    let Some(s) = store else {
+        return;
+    };
+    let key = format!("agy_route:{session_id}");
+    let val = json!(route).to_string();
+    let _ = s.write_with(move |tx, _| {
+        tx.execute(
+            "INSERT INTO meta(key,value_json) VALUES (?1,?2)
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
+            (&key, &val),
+        )?;
+        Ok(())
+    });
+}
+
+fn clip_summary_snippet(s: &str, max_chars: usize) -> String {
+    let trimmed = s.trim();
+    if trimmed.chars().count() <= max_chars {
+        trimmed.to_owned()
+    } else {
+        let head: String = trimmed.chars().take(max_chars).collect();
+        format!("{head}...")
+    }
+}
+
+fn summarize_gateway_history_for_native_switch(messages: &[Message]) -> String {
+    let cutoff = match messages.iter().rposition(|m| {
+        m.role == Role::User
+            || (m.role == Role::System && message_text(m).starts_with("[ANTI-SLUMP:"))
+    }) {
+        Some(mut first) => {
+            while first > 0 && messages[first - 1].role == Role::User {
+                first -= 1;
+            }
+            first
+        }
+        None => messages.len(),
+    };
+    let history = &messages[..cutoff];
+    if history.is_empty() {
+        return String::new();
+    }
+    const MAX_RECENT_MESSAGES: usize = 16;
+    let start = history.len().saturating_sub(MAX_RECENT_MESSAGES);
+    let mut lines = Vec::new();
+    for m in &history[start..] {
+        let role_label = match m.role {
+            Role::User => "User",
+            Role::Assistant => "Assistant",
+            Role::Tool => "Tool",
+            Role::System => "System",
+        };
+        let mut parts = Vec::new();
+        for b in &m.blocks {
+            match b {
+                Block::Text { text } if !text.trim().is_empty() => {
+                    parts.push(clip_summary_snippet(text, 300));
+                }
+                Block::SystemSquash { summary, .. } if !summary.trim().is_empty() => {
+                    parts.push(clip_summary_snippet(summary, 300));
+                }
+                Block::ToolUse { name, input, .. } => {
+                    let args = serde_json::to_string(input).unwrap_or_default();
+                    parts.push(format!("[tool call {name}({})]", clip_summary_snippet(&args, 120)));
+                }
+                Block::ToolResult { content, is_error, .. } => {
+                    let st = if *is_error { "error" } else { "ok" };
+                    parts.push(format!(
+                        "[tool result ({st}): {}]",
+                        clip_summary_snippet(content, 160)
+                    ));
+                }
+                _ => {}
+            }
+        }
+        if !parts.is_empty() {
+            lines.push(format!("{role_label}: {}", parts.join(" | ")));
+        }
+    }
+    if lines.is_empty() {
+        return String::new();
+    }
+    harness_context::truncate_to_token_budget(&lines.join("\n"), 1200)
 }

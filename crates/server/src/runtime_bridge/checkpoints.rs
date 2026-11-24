@@ -56,6 +56,18 @@ fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, n
     }
 }
 
+/// 清除某会话持久化的后端原生会话引用（用于路由切换后强制新开原生会话）。
+pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id: &str) {
+    let key = backend_resume_key(backend_kind, session_id);
+    let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
+        tx.execute("DELETE FROM meta WHERE key=?1", [&key])?;
+        Ok(())
+    });
+    if let Err(e) = res {
+        eprintln!("failed to clear backend resume ref ({backend_kind}/{session_id}): {e}");
+    }
+}
+
 impl BackendCheckpointSink {
     pub(super) fn persist(&self, native_ref: &str) {
         persist_backend_resume(

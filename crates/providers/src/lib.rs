@@ -14,6 +14,7 @@ pub mod capabilities;
 pub mod auto_effort;
 pub mod chat_completions;
 pub mod chatgpt;
+pub mod gemini_native;
 pub mod responses;
 pub mod stream;
 pub(crate) mod process_job;
@@ -59,6 +60,10 @@ pub use capabilities::{
 pub use chat_completions::{
     ChatCompletionsConfig, ChatCompletionsDialect, ChatCompletionsProvider,
     ChatCompletionsStreamDecoder,
+};
+pub use gemini_native::{
+    GeminiNativeConfig, GeminiNativeProvider, GeminiNativeStreamDecoder,
+    DEFAULT_AGY_GATEWAY_BASE_URL,
 };
 pub use responses::{ResponsesConfig, ResponsesProvider, ResponsesStreamDecoder};
 pub use stream::{

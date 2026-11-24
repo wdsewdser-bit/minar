@@ -6,6 +6,20 @@ use harness_providers::{
     ModelCapabilityOverride,
 };
 
+pub(crate) fn session_agy_gateway_from_store(store: &Store, session_id: &str) -> bool {
+    store
+        .read_with(|c| {
+            Ok(c.query_row(
+                "SELECT features_json FROM session WHERE id=?1",
+                [session_id],
+                |r| r.get::<_, String>(0),
+            )?)
+        })
+        .ok()
+        .and_then(|raw| serde_json::from_str::<HarnessFeatures>(&raw).ok())
+        .is_some_and(|f| f.agy_gateway)
+}
+
 impl ProviderRegistry {
     pub fn new(dispatcher: Dispatcher) -> Self {
         Self {
@@ -17,6 +31,10 @@ impl ProviderRegistry {
             dispatcher,
             run_live_states: Arc::new(Mutex::new(HashMap::new())),
             agy_bridge: Mutex::new(None),
+            agy_gateway_config: Mutex::new(
+                harness_providers::GeminiNativeConfig::agy_gateway_from_env(),
+            ),
+            agy_gateway: Mutex::new(None),
             claude_bridge: Mutex::new(None),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
@@ -49,6 +67,56 @@ impl ProviderRegistry {
 
     pub fn agy_bridge(&self) -> Option<Arc<AgyBridge>> {
         self.agy_bridge.lock().expect("agy_bridge").clone()
+    }
+
+    pub fn set_agy_gateway(&self, provider: Arc<harness_providers::GeminiNativeProvider>) {
+        *self.agy_gateway_config.lock().expect("agy_gateway_config") = provider.config().clone();
+        *self.agy_gateway.lock().expect("agy_gateway") = Some(provider);
+    }
+
+    pub fn set_agy_gateway_url(&self, base_url: impl Into<String>) {
+        self.agy_gateway_config
+            .lock()
+            .expect("agy_gateway_config")
+            .base_url = base_url.into();
+        *self.agy_gateway.lock().expect("agy_gateway") = None;
+    }
+
+    pub fn agy_gateway(&self) -> Arc<harness_providers::GeminiNativeProvider> {
+        if let Some(existing) = self.agy_gateway.lock().expect("agy_gateway").clone() {
+            return existing;
+        }
+        let cfg = self
+            .agy_gateway_config
+            .lock()
+            .expect("agy_gateway_config")
+            .clone();
+        let mut provider = harness_providers::GeminiNativeProvider::new(cfg);
+        if let Some(store) = self.store() {
+            provider = provider
+                .with_image_resolver(Arc::new(crate::image_resolver::StoreImageResolver(store)));
+        }
+        let arc = Arc::new(provider);
+        let mut slot = self.agy_gateway.lock().expect("agy_gateway");
+        Arc::clone(slot.get_or_insert(arc))
+    }
+
+    pub fn session_agy_gateway_enabled(&self, session_id: &str) -> bool {
+        {
+            let live = self.run_live_states.lock().expect("run_live");
+            for st in live.values() {
+                let guard = st.lock().expect("live_state");
+                if guard.session_id == session_id {
+                    if let Some(pinned) = guard.agy_gateway_route {
+                        return pinned;
+                    }
+                }
+            }
+        }
+        let Some(store) = self.store() else {
+            return false;
+        };
+        session_agy_gateway_from_store(&store, session_id)
     }
 
     pub fn set_claude_bridge(&self, bridge: Arc<ClaudeBridge>) {
@@ -108,6 +176,8 @@ impl ProviderRegistry {
         let _write = self.mcp_settings_write.lock().expect("MCP settings write");
         let mcp_cfg = crate::mcp_settings::load_mcp_config_from_store(&store);
         *self.store.lock().expect("registry_store") = Some(store);
+        // Reset lazy agy_gateway so next access binds StoreImageResolver with the newly attached store.
+        *self.agy_gateway.lock().expect("agy_gateway") = None;
         self.mcp_host.apply_config_background(mcp_cfg);
     }
 

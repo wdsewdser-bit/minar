@@ -679,6 +679,16 @@ pub fn sse_bytes_to_model_stream_with_idle_timeout<D: SseEventDecoder + Unpin>(
     })
 }
 
+struct EmptyChunkStream;
+
+impl Stream for EmptyChunkStream {
+    type Item = Result<Bytes, ProviderError>;
+
+    fn poll_next(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+        Poll::Ready(None)
+    }
+}
+
 struct SseModelStream<D> {
     chunks: ByteChunkStream,
     parser: SseParser,
@@ -707,6 +717,7 @@ impl<D: SseEventDecoder + Unpin> Stream for SseModelStream<D> {
             if !this.finished && (this.cancel.is_cancelled() || this.cancel_fut.as_mut().poll(cx).is_ready()) {
                 this.finished = true;
                 this.pending.clear();
+                this.chunks = Box::pin(EmptyChunkStream);
                 return Poll::Ready(Some(Err(ProviderError::Cancelled)));
             }
 

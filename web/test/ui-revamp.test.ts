@@ -105,6 +105,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     "delta_read",
     "run_code_desc_v2",
     "agy_resident",
+    "agy_gateway",
   ] as const;
   for (const preset of ["ultra_saver", "balanced", "vanilla_classic"] as const) {
     for (const k of experimentalKeys) {
@@ -161,6 +162,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     delta_read: true,
     run_code_desc_v2: true,
     agy_resident: true,
+    agy_gateway: true,
     compact_edit_ack: true,
     object_object_hint: true,
   };
@@ -179,6 +181,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
       delta_read: true,
       run_code_desc_v2: true,
       agy_resident: true,
+      agy_gateway: true,
       compact_edit_ack: true,
       object_object_hint: true,
     },
@@ -193,6 +196,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.ok(settingsSrc.includes("实验性，long4 对照未见收益，建议关"), "delta_read description mismatch");
   assert.ok(settingsSrc.includes("A/B 归因用"), "run_code_desc_v2 description mismatch");
   assert.ok(settingsSrc.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");
+  assert.ok(settingsSrc.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
   assert.ok(settingsSrc.includes("默认开"), "soft_gate / enable_browser default-on note missing");
   for (const f of FEATURE_FLAGS_META) {
     assert.ok(settingsSrc.includes(`${f.key}:`), `FLAG_DESC missing ${f.key}`);

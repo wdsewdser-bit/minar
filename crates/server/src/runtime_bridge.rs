@@ -142,6 +142,8 @@ pub struct ProviderEntry {
 }
 
 struct TurnLiveState {
+    session_id: String,
+    agy_gateway_route: Option<bool>,
     message_id: String,
     last_step_id: String,
     step_has_emitted: bool,
@@ -203,6 +205,8 @@ pub struct ProviderRegistry {
     pub(crate) dispatcher: Dispatcher,
     run_live_states: Arc<Mutex<HashMap<String, Arc<Mutex<TurnLiveState>>>>>,
     agy_bridge: Mutex<Option<Arc<AgyBridge>>>,
+    agy_gateway_config: Mutex<harness_providers::GeminiNativeConfig>,
+    agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,

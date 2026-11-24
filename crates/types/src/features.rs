@@ -88,6 +88,9 @@ pub struct HarnessFeatures {
     /// AGY 后台常驻交互模式（默认关闭）/ AGY background resident interactive mode (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_resident")]
     pub agy_resident: bool,
+    /// AGY 本地 Gemini 原生网关模式（默认关闭）/ AGY local Gemini native gateway mode (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_agy_gateway")]
+    pub agy_gateway: bool,
     /// 精简模型可见的文件写入回执；不改变写入日志或回滚数据（默认关闭：long4 p14 实测开启后轮数均值 73→108，分数无差异）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_compact_edit_ack")]
     pub compact_edit_ack: bool,
@@ -123,6 +126,7 @@ impl HarnessFeatures {
             soft_gate: true,
             run_code_desc_v2: false,
             agy_resident: false,
+            agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
@@ -153,6 +157,7 @@ impl HarnessFeatures {
             soft_gate: false,
             run_code_desc_v2: false,
             agy_resident: false,
+            agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
@@ -183,6 +188,7 @@ impl HarnessFeatures {
             soft_gate: false,
             run_code_desc_v2: false,
             agy_resident: false,
+            agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
@@ -272,6 +278,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.agy_resident {
             self.agy_resident = v;
         }
+        if let Some(v) = patch.agy_gateway {
+            self.agy_gateway = v;
+        }
         if let Some(v) = patch.compact_edit_ack {
             self.compact_edit_ack = v;
         }
@@ -335,6 +344,8 @@ pub struct HarnessFeaturesPatch {
     pub run_code_desc_v2: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_agy_resident")]
     pub agy_resident: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_agy_gateway")]
+    pub agy_gateway: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_compact_edit_ack")]
     pub compact_edit_ack: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_object_object_hint")]
@@ -938,5 +949,35 @@ mod patch_completeness_tests {
         assert!(f.agy_resident);
         let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_resident": true})).unwrap();
         assert_eq!(alias.agy_resident, Some(true));
+    }
+
+    #[test]
+    fn patch_and_presets_handle_agy_gateway_default_false_and_backward_compat() {
+        assert!(!HarnessFeatures::default().agy_gateway);
+        assert!(!HarnessFeatures::ultra_saver().agy_gateway);
+        assert!(!HarnessFeatures::balanced().agy_gateway);
+        assert!(!HarnessFeatures::vanilla_classic().agy_gateway);
+
+        // skip_serializing_if omits agy_gateway when false, preserving preset JSON compat
+        let default_json = serde_json::to_value(HarnessFeatures::default()).unwrap();
+        assert!(default_json.get("agy_gateway").is_none());
+        let roundtrip: HarnessFeatures = serde_json::from_value(default_json.clone()).unwrap();
+        assert!(!roundtrip.agy_gateway);
+
+        // alias enable_agy_gateway works on both full struct and patch
+        let mut aliased_json = default_json;
+        aliased_json["enable_agy_gateway"] = serde_json::json!(true);
+        let from_alias: HarnessFeatures = serde_json::from_value(aliased_json).unwrap();
+        assert!(from_alias.agy_gateway);
+
+        let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"agy_gateway": true})).unwrap();
+        let mut f = HarnessFeatures::default();
+        f.apply_patch(&patch);
+        assert!(f.agy_gateway);
+        let serialized_true = serde_json::to_value(&f).unwrap();
+        assert_eq!(serialized_true.get("agy_gateway"), Some(&serde_json::json!(true)));
+
+        let alias_patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_gateway": true})).unwrap();
+        assert_eq!(alias_patch.agy_gateway, Some(true));
     }
 }

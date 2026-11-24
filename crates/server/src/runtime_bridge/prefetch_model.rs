@@ -763,6 +763,7 @@ impl ProviderPrefetchModel {
     ) -> harness_runtime::prefetch::PrefetchFuture<std::result::Result<PrefetchDecision, String>>
     {
         let registry = Arc::clone(&self.registry);
+        let parent_session_id = self.session_id.clone();
         let session_id = format!(
             "{}-prefetch-{}",
             self.session_id,
@@ -837,7 +838,10 @@ impl ProviderPrefetchModel {
                 cancel: CancellationToken::new(),
             };
             let prep_start = std::time::Instant::now();
-            let mut stream: ModelStream = if let Some(provider) = entry.provider {
+            let gw_provider: Option<Arc<dyn RequestProvider>> = (entry.kind == "agy"
+                && registry.session_agy_gateway_enabled(&parent_session_id))
+            .then(|| registry.agy_gateway() as Arc<dyn RequestProvider>);
+            let mut stream: ModelStream = if let Some(provider) = gw_provider.or(entry.provider) {
                 let wire = provider.prepare(req).map_err(|e| e.to_string())?;
                 let prep_ms = prep_start.elapsed().as_millis() as u64;
                 let start_t = std::time::Instant::now();

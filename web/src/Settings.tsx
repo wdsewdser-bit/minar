@@ -72,6 +72,7 @@ const FLAG_DESC: Record<string, string> = {
   compact_edit_ack: "模型只看写入状态、路径、改动行范围和短版本号；不影响回滚（默认关）",
   object_object_hint: "run_code 日志反复出现 [object Object] 时提示模型如何输出对象（默认关）",
   agy_resident: "同会话复用后台常驻 AGY 交互进程，跳过每轮冷启动，异常自动回退单次模式（默认关）",
+  agy_gateway: "AGY 请求改走本地 Gemini 原生网关 sidecar（127.0.0.1:8790），完整重放思考签名复用缓存；失败直接报错不回退（默认关）",
 };
 
 export interface SettingsProps {
