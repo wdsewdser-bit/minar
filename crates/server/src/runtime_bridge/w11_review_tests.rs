@@ -2114,6 +2114,41 @@ async fn agy_cancel_handoff_during_actor_await_does_not_cancel_replacement() {
     }
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn agy_resident_stop_reaches_provider_before_settings_gate() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let mock = Arc::new(AgyMock::new());
+    let bridge = Arc::new(AgyBridge::with_runner(AgyBridgeConfig {
+        agents_dir: None,
+        auto_register_mcp: false,
+        brain_dir: None, // deterministic provider stream; PTY Esc is covered in provider tests
+        ..Default::default()
+    }, mock.clone()));
+    f.service.registry.set_agy_bridge(bridge.clone());
+    mock.push(vec![agy_init_line("stop-live")], Duration::from_secs(30));
+    let mut stream = bridge.run_turn_with_options(
+        &sid, "held-gate", "gemini-4-hydrogen-low", ".", vec![], "short",
+        harness_providers::AgyTurnOptions { resident: true, ..Default::default() }, CancellationToken::new(),
+    ).await.unwrap();
+    let gate = f.service.update_gate.lock().await;
+    let service = f.service.clone();
+    let admin = f.admin.clone();
+    let request = tokio::spawn(async move {
+        service.turn_interrupt(&admin, command("early-stop", json!({"session_id":sid,"run_id":"held-gate"}))).await
+    });
+    let cancelled = tokio::time::timeout(Duration::from_secs(3), async {
+        while let Some(ev) = stream.next().await {
+            if matches!(ev, Err(harness_types::ProviderError::Cancelled)) { return true; }
+        }
+        false
+    }).await;
+    drop(gate);
+    let response = request.await.unwrap().unwrap();
+    assert_eq!(cancelled, Ok(true));
+    assert_eq!(response["status"], "requested");
+}
+
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn agy_timeout_is_visible_terminal_idle_and_retryable_after_backend_switch() {
  let f=Fixture::new();let mock=Arc::new(AgyMock::new());

@@ -802,15 +802,7 @@ impl RuntimeBackend for ProviderRegistry {
                         );
                     }
                 }
-                append_observed_event(
-                    &dispatcher,
-                    &session_id,
-                    "provider.warning",
-                    Some(&run_id_ev),
-                    json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"}),
-                    None,
-                    auth::now_ms(),
-                );
+
 
                 let mut agy_resident = false;
                 if let Some(store) = resume_store.as_ref() {
@@ -825,6 +817,17 @@ impl RuntimeBackend for ProviderRegistry {
                             agy_resident = features.agy_resident;
                         }
                     }
+                }
+                if !agy_resident || !agy.has_resident_process(&session_id) {
+                    append_observed_event(
+                        &dispatcher,
+                        &session_id,
+                        "provider.warning",
+                        Some(&run_id_ev),
+                        json!({"code":"AGY_STARTING","message":"AGY 回合已提交；启动或输出超时将失败，可重试 / AGY request submitted; bounded startup and output waits"}),
+                        None,
+                        auth::now_ms(),
+                    );
                 }
                 let stream = agy
                     .run_turn_with_options(

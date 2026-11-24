@@ -1592,6 +1592,7 @@ struct ActiveTurnControl {
     done: Arc<Notify>,
     finished: Arc<std::sync::atomic::AtomicBool>,
     retire_resident: Option<Arc<std::sync::atomic::AtomicBool>>,
+    resident_cancel: Option<CancellationToken>,
 }
 
 struct ChannelBackendStream {
@@ -1791,6 +1792,20 @@ impl AgyBridge {
         } else {
             false
         }
+    }
+
+    /// Signal a resident step without waiting for a session settings/actor RPC.
+    /// This is the same token the actor will cancel, so the two paths do not
+    /// accidentally count as a second (force-kill) stop.
+    pub fn cancel_resident_run_now(&self, session_id: &str, run_id: &str) -> bool {
+        let turns = self.active_turns.lock().expect("active_turns");
+        let token = turns.get(session_id)
+            .filter(|turn| turn.run_id == run_id && !turn.finished.load(std::sync::atomic::Ordering::Acquire))
+            .and_then(|turn| turn.resident_cancel.as_ref());
+        if let Some(token) = token {
+            token.cancel();
+        }
+        token.is_some()
     }
 
     /// Atomically bind cancellation to the expected run, never a replacement turn.
@@ -2211,6 +2226,7 @@ impl AgyBridge {
                         cancel_started: Arc::clone(&cancel_started_flag),
                         done: Arc::clone(&done_notify),
                         finished: Arc::clone(&finished_flag),
+                        resident_cancel: retire.as_ref().map(|_| cancel.clone()),
                         retire_resident: retire.clone(),
                     },
                 );

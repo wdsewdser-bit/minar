@@ -169,10 +169,11 @@ fn clean_workspace_path(cwd: &Path) -> String {
     let canon = std::fs::canonicalize(&resolved).unwrap_or(resolved);
     let raw = canon.to_string_lossy().into_owned();
     #[cfg(windows)]
-    let raw = raw
-        .strip_prefix(r"\?")
-        .unwrap_or(&raw)
-        .replace('/', r"");
+    let raw = if let Some(unc) = raw.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        raw.strip_prefix(r"\\?\").unwrap_or(&raw).to_owned()
+    }.replace('/', r"\");
     raw
 }
 
@@ -181,7 +182,7 @@ fn same_workspace_path(a: &str, b: &str) -> bool {
     let nb = b.trim_end_matches(['/', '\\']);
     #[cfg(windows)]
     {
-        na.replace('/', r"").eq_ignore_ascii_case(&nb.replace('/', r""))
+        na.replace('/', r"\").eq_ignore_ascii_case(&nb.replace('/', r"\"))
     }
     #[cfg(not(windows))]
     {
@@ -334,17 +335,18 @@ pub(super) fn spawn_system_resident(
             retryable: false,
         });
     }
+    let cwd = clean_workspace_path(cwd);
     let build_cmd = || {
         let mut cmd = harness_process::command(python_bin);
         cmd.arg("-I")
             .arg(pty_script)
             .arg("--cwd")
-            .arg(cwd);
+            .arg(&cwd);
         if let Some(screen) = screen_log {
             cmd.arg("--screen").arg(screen);
         }
         cmd.arg("--").arg(agy_bin).args(args);
-        cmd.current_dir(cwd)
+        cmd.current_dir(&cwd)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped());
@@ -941,16 +943,14 @@ fn screen_status(screen: &str, initial: Option<bool>) -> Option<bool> {
     const BUSY: &str = "\x1b[90mesc to cancel\x1b[m";
     const READY: &str = "\x1b[90m? for shortcuts\x1b[m";
     let mut status = initial;
-    for line in screen.split('\n') {
-        let line = line.trim_end_matches('\r');
-        if let Some(tail) = line.strip_prefix(BUSY) {
-            if tail.is_empty() || tail.starts_with('\x1b') {
-                status = Some(true);
-            }
-        } else if let Some(tail) = line.strip_prefix(READY) {
-            if status.is_some() && (tail.is_empty() || tail.starts_with('\x1b')) {
-                status = Some(false);
-            }
+    // ConPTY emits cursor-positioned patches, not lines. In particular a
+    // footer update can follow cursor motion, with padding before the next CSI.
+    for (start, _) in screen.match_indices('\x1b') {
+        let paint = &screen[start..];
+        if paint.starts_with(BUSY) {
+            status = Some(true);
+        } else if paint.starts_with(READY) && status.is_some() {
+            status = Some(false);
         }
     }
     status
@@ -1469,6 +1469,7 @@ pub(super) async fn run_resident_turn_attempt(
     let mut pty_exited = false;
     let mut pty_exit_detail = String::new();
     let mut cancel_signal_count = 0usize;
+    let mut ready_wait_started = None;
     let mut grace_deadline: Option<std::pin::Pin<Box<tokio::time::Sleep>>> = None;
     let mut poll_tick = tokio::time::interval(config.transcript_poll_interval.max(Duration::from_millis(10)));
 
@@ -1505,6 +1506,42 @@ pub(super) async fn run_resident_turn_attempt(
                     for item in init_evs { let _ = ev_tx.send(item); }
                 }
             }
+        }
+
+        if cancel_signal_count == 0 && cancel.is_cancelled() {
+            cancel_signal_count = 1;
+        }
+        while cancel_rx.try_recv().is_ok() {
+            cancel_signal_count += 1;
+        }
+        if cancel_signal_count > 0 {
+            cancel_started_flag.store(true, Ordering::Release);
+            if cancel_signal_count == 1 && activity.is_active() && grace_deadline.is_none() {
+                grace_deadline = Some(Box::pin(tokio::time::sleep(config.tool_grace_period)));
+            }
+        }
+        // Check if graceful tool wait completed after a single cancel signal.
+        if cancel_signal_count > 0 && (!activity.is_active() || cancel_signal_count >= 2) {
+            return interrupt_resident_turn(
+                config,
+                resident_sessions,
+                session_state,
+                session_id,
+                host_pid,
+                &stdin,
+                events,
+                &log_file,
+                current_conv.as_deref().filter(|_| bound),
+                submit_screen_offset,
+                pty_exited,
+                cancel_signal_count >= 2,
+                turn_tool_cancel,
+                mcp_env,
+                parser.last_active_tool.clone(),
+                cancel_rx,
+                ev_tx,
+            )
+            .await;
         }
 
         if let Some(cid) = current_conv.as_deref().filter(|_| bound) {
@@ -1560,20 +1597,27 @@ pub(super) async fn run_resident_turn_attempt(
                 pty_exited,
                 activity.is_active(),
             );
+            if !matches!(verdict, InteractiveTurnVerdict::Completed { .. }) {
+                ready_wait_started = None;
+            }
             match verdict {
-                InteractiveTurnVerdict::Completed { text, .. }
-                    if report.is_some_and(|(_, tail)| input_ready(tail, cid))
-                        || screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None) == Some(false) =>
-                {
-                    for item in parser.finish_transcript_turn(Some(cid), Some(&text)) {
-                        let _ = ev_tx.send(item);
+                InteractiveTurnVerdict::Completed { text, .. } => {
+                    let ready = report.is_some_and(|(_, tail)| input_ready(tail, cid))
+                        || screen_status(&read_file_from_offset(&screen_file, submit_screen_offset), None) == Some(false);
+                    let waited = ready_wait_started.get_or_insert_with(tokio::time::Instant::now).elapsed();
+                    if ready || pty_exited || waited >= config.esc_interrupt_timeout || tokio::time::Instant::now() >= turn_deadline {
+                        // A matched final transcript is a valid result. Unknown CLI
+                        // readiness is a reason to retire the PTY, not fail the answer.
+                        if !ready || pty_exited {
+                            kill_and_remove_resident(resident_sessions, session_id);
+                        } else if let Some(entry) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id).filter(|entry| entry.host_pid == host_pid) {
+                            entry.events = Some(events);
+                        }
+                        for item in parser.finish_transcript_turn(Some(cid), Some(&text)) {
+                            let _ = ev_tx.send(item);
+                        }
+                        return ResidentTurnOutcome::Completed;
                     }
-                    if pty_exited {
-                        kill_and_remove_resident(resident_sessions, session_id);
-                    } else if let Some(entry) = resident_sessions.lock().expect("resident_sessions").get_mut(session_id) {
-                        if entry.host_pid == host_pid { entry.events = Some(events); }
-                    }
-                    return ResidentTurnOutcome::Completed;
                 }
                 InteractiveTurnVerdict::Failed { error } => {
                     let stderr_tail = stderr_buf.lock().expect("pty_stderr").clone();
@@ -1599,11 +1643,7 @@ pub(super) async fn run_resident_turn_attempt(
                     };
                     return ResidentTurnOutcome::FailedAfterDispatch(detail);
                 }
-                InteractiveTurnVerdict::Completed { .. } if pty_exited => {
-                    kill_and_remove_resident(resident_sessions, session_id);
-                    return ResidentTurnOutcome::FailedAfterDispatch("PTY exited without confirming turn completion".to_owned());
-                }
-                InteractiveTurnVerdict::Completed { .. } | InteractiveTurnVerdict::Pending => {}
+                InteractiveTurnVerdict::Pending => {}
             }
         } else if pty_exited {
             let stderr_tail = stderr_buf.lock().expect("pty_stderr").clone();
@@ -1611,32 +1651,9 @@ pub(super) async fn run_resident_turn_attempt(
             return ResidentTurnOutcome::FailedAfterDispatch(format!("PTY exited before reporting a conversation ({pty_exit_detail} {stderr_tail})"));
         }
 
-        // Check if graceful tool wait completed after a single cancel signal.
-        if cancel_signal_count > 0 && (!activity.is_active() || cancel_signal_count >= 2) {
-            return interrupt_resident_turn(
-                config,
-                resident_sessions,
-                session_state,
-                session_id,
-                host_pid,
-                &stdin,
-                events,
-                &log_file,
-                current_conv.as_deref().filter(|_| bound),
-                submit_screen_offset,
-                pty_exited,
-                cancel_signal_count >= 2,
-                turn_tool_cancel,
-                mcp_env,
-                parser.last_active_tool.clone(),
-                cancel_rx,
-                ev_tx,
-            )
-            .await;
-        }
 
         // Transcript stall / overall turn deadline check.
-        if !activity.is_active() && last_progress_at.elapsed() >= config.transcript_stall_timeout {
+        if ready_wait_started.is_none() && !activity.is_active() && last_progress_at.elapsed() >= config.transcript_stall_timeout {
             kill_and_remove_resident(resident_sessions, session_id);
             return ResidentTurnOutcome::FailedAfterDispatch(format!(
                     "transcript no progress for {:?}",
@@ -1868,6 +1885,8 @@ mod tests {
         assert_eq!(screen_status(&format!("{busy}\r\n  ? for shortcuts\r\n"), None), Some(true));
         assert_eq!(screen_status(&format!("{busy}\r\n{ready}"), None), Some(false));
         assert_eq!(screen_status(ready, Some(true)), Some(false));
+        let patches = "\x1b[13;1H\x1b[90mesc to cancel\x1b[m  \x1b[13;1H\x1b[90m? for shortcuts\x1b[m  \x1b[2A";
+        assert_eq!(screen_status(patches, None), Some(false));
     }
 
     #[test]

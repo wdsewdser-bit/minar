@@ -581,7 +581,8 @@ export function App() {
     if(attachmentDrafts.items().some(a=>a.file.type.startsWith("image/"))&&imageNotice()&&!imageNotice()?.startsWith("图片未送达")){setActionFeedback(imageNotice()!);return;}
     if(!s){await createDefaultSession();return;}
     const sid = s.session_id;
-    if(!providerReady(currentTarget().provider_id) && !tierReady(s.baseline_tier)){openSettings("providers");return;}
+    // The server resolves the current target and fallback; a stale catalog snapshot
+    // must not swallow a draft after stopping a run or changing models.
     setActionFeedback("");
     setSendingSince(v=>({...v,[sid]:Date.now()}));
     const sent=await safeRpc(() =>

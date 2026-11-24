@@ -1086,7 +1086,6 @@ async fn resident_cancel_writes_esc_and_only_reuses_after_ready() {
     let cwd = tmp.path().to_string_lossy().into_owned();
 
     let cancel = CancellationToken::new();
-    let cancel_trigger = cancel.clone();
 
     let s1 = bridge
         .run_turn_with_options(
@@ -1105,7 +1104,8 @@ async fn resident_cancel_writes_esc_and_only_reuses_after_ready() {
         .await
         .unwrap();
     wait_until(|| bridge.session_conversation_id("ses-cancel").is_some()).await;
-    cancel_trigger.cancel();
+    assert!(!bridge.cancel_resident_run_now("ses-cancel", "stale-run"));
+    assert!(bridge.cancel_resident_run_now("ses-cancel", "r1"));
     let evs1 = collect_stream(s1).await;
     assert!(evs1.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
     assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
@@ -1327,7 +1327,10 @@ async fn resident_done_waits_for_input_readiness_and_unconfirmed_process_is_clos
     assert!(collecting.await.iter().any(|ev| matches!(ev, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
     assert!(bridge.has_resident_process("s"));
     let s = resident_turn(&bridge, &tmp, "s", "r2", TEST_MODEL, "second", CancellationToken::new()).await;
-    assert_not_replayed(&collect_stream(s).await);
+    let ended = collect_stream(s).await;
+    assert!(ended.iter().any(|ev| matches!(ev, Ok(BackendEvent::Model(ModelEvent::Finished { .. })))));
+    assert!(!ended.iter().any(Result::is_err));
+    assert_eq!(runner.print_spawns.load(Ordering::SeqCst), 0);
     assert!(!bridge.has_resident_process("s"));
     assert_eq!(bridge.session_conversation_id("s").as_deref(), Some("conv-ready"));
 }
@@ -1499,4 +1502,105 @@ async fn multiple_resident_sessions_have_no_cap_and_shutdown_cleans_all() {
     for i in 0..5 {
         assert!(!bridge.has_resident_process(&format!("ses-many-{i}")));
     }
+}
+
+#[cfg(windows)]
+#[derive(Default)]
+struct LiveResidentRunner {
+    pids: Arc<Mutex<Vec<(u32, u32)>>>,
+}
+
+#[cfg(windows)]
+impl AgyCommandRunner for LiveResidentRunner {
+    fn version(&self, bin: &Path) -> Result<String, ProviderError> {
+        harness_providers::agy_bridge::SystemAgyCommandRunner.version(bin)
+    }
+    fn usage(&self, bin: &Path) -> Result<String, ProviderError> {
+        harness_providers::agy_bridge::SystemAgyCommandRunner.usage(bin)
+    }
+    fn mcp_add(&self, bin: &Path, script: &str) -> Result<(), ProviderError> {
+        harness_providers::agy_bridge::SystemAgyCommandRunner.mcp_add(bin, script)
+    }
+    fn spawn_turn(&self, bin: &Path, args: &[String], cwd: &Path, input: &str, env: &[(String, String)]) -> Result<SpawnedAgyTurn, ProviderError> {
+        harness_providers::agy_bridge::SystemAgyCommandRunner.spawn_turn(bin, args, cwd, input, env)
+    }
+    fn spawn_resident(&self, script: &Path, bin: &Path, args: &[String], cwd: &Path, screen: Option<&Path>, env: &[(String, String)]) -> Result<SpawnedAgyResident, ProviderError> {
+        let child = harness_providers::agy_bridge::SystemAgyCommandRunner.spawn_resident(script, bin, args, cwd, screen, env)?;
+        let (tx, rx) = mpsc::unbounded_channel();
+        let pids = Arc::clone(&self.pids);
+        let host = child.host_pid;
+        let mut events = child.events;
+        std::thread::spawn(move || {
+            while let Some(event) = events.blocking_recv() {
+                if let PtyHostEvent::Started { pid } = &event {
+                    pids.lock().unwrap().push((host, *pid));
+                }
+                if tx.send(event).is_err() { break; }
+            }
+        });
+        Ok(SpawnedAgyResident { events: rx, ..child })
+    }
+}
+
+#[cfg(windows)]
+#[tokio::test]
+#[ignore = "paid real AGY resident acceptance; run explicitly on Windows"]
+async fn resident_live_three_short_turns() {
+    let tmp = TempDir::new("live-three");
+    let runner = Arc::new(LiveResidentRunner::default());
+    let bridge = AgyBridge::with_runner(AgyBridgeConfig {
+        auto_register_mcp: false,
+        settings_path: None,
+        log_dir: Some(tmp.path().to_owned()),
+        ..Default::default()
+    }, runner.clone());
+    let sid = format!("resident-live-{}", std::process::id());
+    let cwd = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..").canonicalize().unwrap();
+    let mut ids = Vec::new();
+    let mut success = true;
+    for (i, text) in ["一", "二", "三"].into_iter().enumerate() {
+        let now = std::time::Instant::now();
+        let mut s = bridge.run_turn_with_options(&sid, format!("r{i}"), TEST_MODEL,
+            cwd.to_string_lossy(), vec!["Reply with only the requested text. Do not call tools.".into()],
+            format!("只回复：{text}"), AgyTurnOptions { resident: true, ..Default::default() },
+            CancellationToken::new()).await.unwrap();
+        let result = tokio::time::timeout(Duration::from_secs(75), async {
+            let mut first = None;
+            let mut finished = false;
+            let mut usage = None;
+            while let Some(ev) = std::future::poll_fn(|cx| s.as_mut().poll_next(cx)).await {
+                match ev {
+                    Ok(BackendEvent::Model(ModelEvent::TextDelta { text })) if !text.is_empty() => { first.get_or_insert(now.elapsed()); }
+                    Ok(BackendEvent::Model(ModelEvent::Usage { usage: u })) => usage = Some((u.input_tokens, u.output_tokens, u.cache_read_tokens)),
+                    Ok(BackendEvent::Model(ModelEvent::Finished { .. })) => finished = true,
+                    Err(e) => eprintln!("turn {} error: {e}", i+1),
+                    _ => {}
+                }
+            }
+            (first, finished, usage)
+        }).await.unwrap();
+        let screen = std::fs::read_dir(tmp.path()).unwrap().flatten().map(|e| e.file_name().to_string_lossy().into_owned()).find(|n| n.ends_with(".screen"));
+        let pids = runner.pids.lock().unwrap().clone();
+        eprintln!("turn {} first={:?} elapsed={:?} finished={} usage={:?} resident={screen:?} (host,agy)={pids:?}", i+1, result.0, now.elapsed(), result.1, result.2);
+        success &= result.1 && bridge.has_resident_process(&sid);
+        ids.push(screen);
+    }
+    assert!(success);
+    assert!(ids[0].is_some() && ids.windows(2).all(|pair| pair[0] == pair[1]));
+    assert_eq!(runner.pids.lock().unwrap().len(), 1);
+
+    let log = tmp.path().join(ids[0].as_ref().unwrap()).with_extension("log");
+    let stream = bridge.run_turn_with_options(&sid, "cancel-live", TEST_MODEL, cwd.to_string_lossy(),
+        vec!["Reply with only the requested text. Do not call tools.".into()],
+        "逐个输出 1 到 300，用逗号分隔。", AgyTurnOptions { resident: true, ..Default::default() },
+        CancellationToken::new()).await.unwrap();
+    wait_until(|| std::fs::read_to_string(&log).is_ok_and(|contents| contents.matches("SEND_USER_CASCADE_MESSAGE_LATENCY").count() >= 4)).await;
+    let stop = std::time::Instant::now();
+    assert!(bridge.cancel_resident_run_now(&sid, "cancel-live"));
+    let evs = collect_stream(stream).await;
+    let esc_seen = std::fs::read_to_string(&log).is_ok_and(|contents| contents.contains("Cancelling in-progress response"));
+    eprintln!("stop elapsed={:?} retained={} esc_log={esc_seen}", stop.elapsed(), bridge.has_resident_process(&sid));
+    bridge.close_session(&sid);
+    assert!(evs.iter().any(|e| matches!(e, Err(ProviderError::Cancelled))));
+    assert!(esc_seen, "real AGY should acknowledge Esc before it finishes");
 }

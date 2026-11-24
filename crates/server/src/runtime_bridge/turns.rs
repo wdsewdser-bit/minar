@@ -982,6 +982,11 @@ impl RuntimeService {
             .to_owned();
 
         self.reject_while_rewinding(&session_id)?;
+        let agy = self.registry.agy_bridge();
+        let was_cancelling = agy.as_ref().is_some_and(|agy| agy.is_turn_cancelling(&session_id));
+        // Settings and turn submissions share the gate with this RPC. A matching
+        // live resident can receive its first stop before waiting for that gate.
+        let signalled_early = agy.as_ref().is_some_and(|agy| agy.cancel_resident_run_now(&session_id, &run_id));
         // Stopping a historical run must not instantiate its backend/model: that
         // configuration may no longer exist, and its process-local actor is gone.
         let _update_guard = self.update_gate.lock().await;
@@ -1001,12 +1006,8 @@ impl RuntimeService {
             .expect("sessions")
             .get(&session_id)
             .map(|s| s.handle.clone());
-        let agy = self.registry.agy_bridge();
-        let was_cancelling = agy
-            .as_ref()
-            .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
-        let (cancelled, _) = cancel_with_agy_fallback(
-            agy.as_deref(),
+        let (actor_cancelled, provider_signalled) = cancel_with_agy_fallback(
+            agy.as_deref().filter(|_| !signalled_early || was_cancelling),
             &session_id,
             Some(&run_id),
             was_cancelling,
@@ -1021,6 +1022,7 @@ impl RuntimeService {
             },
         )
         .await?;
+        let cancelled = signalled_early || actor_cancelled || provider_signalled;
         if cancelled {
             let ids: Vec<String> = self
                 .permissions
