@@ -20,16 +20,11 @@ export interface HarnessFeatures {
   enable_anti_slump: boolean;
   anti_slump_mode: AntiSlumpMode;
   enable_bash_compress: boolean;
-  pytest_summary: boolean;
-  compact_grep_view: boolean;
   targeted_verify: boolean;
   trace_bundling: boolean;
   proof_carrying_patch: boolean;
-  failed_bash_fold: boolean;
   receipt_facts: boolean;
-  delta_read: boolean;
   soft_gate: boolean;
-  run_code_desc_v2: boolean;
   agy_resident: boolean;
   agy_gateway: boolean;
   compact_edit_ack: boolean;

@@ -332,10 +332,6 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           if (kind === 1 || kind === 2) {
             return cloneOmit(v, kind);
           }
-          if (kind === 3) {
-            const projected = bridge("projectToolView", v);
-            if (typeof projected === "string") return _JSON_parse(projected);
-          }
         }
         return v;
       });
@@ -373,8 +369,6 @@ const SANDBOX_BOOTSTRAP = `"use strict";
         if (opts.start !== undefined) payload.start = opts.start;
         if (opts.end !== undefined) payload.end = opts.end;
         if (opts.outline_only !== undefined) payload.outline_only = _Boolean(opts.outline_only);
-        if (opts.force !== undefined) payload.force = _Boolean(opts.force);
-        if (opts.fresh !== undefined) payload.fresh = _Boolean(opts.fresh);
       }
       return invokeHost("h.read", payload);
     },
@@ -2125,36 +2119,15 @@ function buildSandbox(state) {
         if (
           state.active &&
           !state.revoked &&
-          (a === "h.read" || a === "h.bash" || (a === "h.grep" && state.compactGrep)) &&
+          (a === "h.read" || a === "h.bash") &&
           b !== null &&
           typeof b === "object" &&
           !Array.isArray(b)
         ) {
           state.toolResultViews.set(b, a);
-          if (a === "h.grep" && Array.isArray(b.matches)) {
-            for (const m of b.matches) {
-              if (m !== null && typeof m === "object" && !Array.isArray(m)) {
-                state.toolResultViews.set(m, "h.grep.match");
-              }
-            }
-          }
           return true;
         }
         return false;
-      }
-
-      case "projectToolView": {
-        if (a !== null && typeof a === "object") {
-          const tool = state.toolResultViews.get(a);
-          if (tool) {
-            try {
-              return JSON.stringify(projectToolResult(tool, a));
-            } catch {
-              return undefined;
-            }
-          }
-        }
-        return undefined;
       }
 
       case "omitToolKeys": {
@@ -2268,7 +2241,6 @@ function handleExec(msg) {
   const state = {
     callId,
     liveLogs: msg.live_logs === true,
-    compactGrep: msg.compact_grep === true,
     active: true,
     draining: false,
     revoked: false,

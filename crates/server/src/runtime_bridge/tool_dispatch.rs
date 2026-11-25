@@ -47,7 +47,6 @@ impl SessionToolRunner {
             slump_context: Default::default(),
             observations: Default::default(),
             touched_files: Default::default(),
-            delta_read: Default::default(),
             behavior_gate: Default::default(),
             behavior_gate_clock: Default::default(),
             behavior_gate_context_tokens: Default::default(),
@@ -255,19 +254,6 @@ impl ToolRunner for SessionToolRunner {
             .expect("rationale repairs")
             .clear();
         self.slump_context.lock().expect("slump context").consulted = false;
-        self.delta_read.lock().expect("delta_read").on_turn_start();
-    }
-    fn on_turn_session_state(&self, epoch_no: u64, model_id: &str) {
-        self.delta_read
-            .lock()
-            .expect("delta_read")
-            .sync_session_state(epoch_no, model_id);
-    }
-    fn on_context_invalidated(&self, reason: &str) {
-        self.delta_read
-            .lock()
-            .expect("delta_read")
-            .invalidate(reason);
     }
     fn on_turn_context(&self, user_input: String, tier: Tier) {
         if self.features.lock().expect("features").soft_gate {
@@ -837,8 +823,7 @@ impl SessionToolRunner {
                                     None,
                                     auth::now_ms(),
                                 );
-                                // 模型只看 applied_changes 的精简视图与 failed_bash_fold 折叠视图；事件与界面保留完整信息。
-                                // The model sees the compact applied_changes view and folded failed-bash view; events and UI keep full data.
+                                // The model sees compact applied_changes; events and UI keep full data.
                                 let model_logs = super::run_code_host::model_view_run_code_logs(
                                     &outcome.logs,
                                     &features,
@@ -847,7 +832,6 @@ impl SessionToolRunner {
                                     outcome.dropped_error_calls,
                                 );
                                 let need_model_view = !report.changes.is_empty()
-                                    || features.failed_bash_fold
                                     || matches!(model_logs, std::borrow::Cow::Owned(_));
                                 let out_str = if !need_model_view {
                                     out_str
@@ -856,11 +840,6 @@ impl SessionToolRunner {
                                     if !report.changes.is_empty() {
                                         model_val["applied_changes"] =
                                             super::run_code_host::model_view_applied_changes(&report.changes, features.compact_edit_ack);
-                                    }
-                                    if features.failed_bash_fold {
-                                        if let Some(v) = model_val.get_mut("value") {
-                                            harness_tools::fold_failed_bash_in_run_code_value(v);
-                                        }
                                     }
                                     if let std::borrow::Cow::Owned(logs) = model_logs {
                                         model_val["logs"] = json!(logs);
@@ -1474,29 +1453,10 @@ impl SessionToolRunner {
                     // stored in the tool message as sent, so replay never reprojects history.
                     if let Some(job) = &running_job { *job.full_output.lock().unwrap() = Some(out_str.clone()); }
                     let projected_val = harness_tools::project_tool_result_with_context(&name, &val, &features, Some(&self_subagent.workspace_root));
-                    let output = if features.delta_read && matches!(name.as_str(), "read" | "h.read") {
-                        match self_subagent
-                            .delta_read
-                            .lock()
-                            .expect("delta_read")
-                            .project_read(&input, projected_val.as_ref())
-                        {
-                            std::borrow::Cow::Borrowed(_) => match projected_val {
-                                std::borrow::Cow::Borrowed(_) => out_str,
-                                std::borrow::Cow::Owned(projected) => {
-                                    serde_json::to_string(&projected).unwrap_or(out_str)
-                                }
-                            },
-                            std::borrow::Cow::Owned(delta_proj) => {
-                                serde_json::to_string(&delta_proj).unwrap_or(out_str)
-                            }
-                        }
-                    } else {
-                        match projected_val {
-                            std::borrow::Cow::Borrowed(_) => out_str,
-                            std::borrow::Cow::Owned(projected) => {
-                                serde_json::to_string(&projected).unwrap_or(out_str)
-                            }
+                    let output = match projected_val {
+                        std::borrow::Cow::Borrowed(_) => out_str,
+                        std::borrow::Cow::Owned(projected) => {
+                            serde_json::to_string(&projected).unwrap_or(out_str)
                         }
                     };
                     let output = if features.soft_gate {

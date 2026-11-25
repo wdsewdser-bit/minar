@@ -824,24 +824,11 @@ fn process_single_record(
             let mut counts = None;
             let mut selector_passed = Vec::new();
             if let Some(text) = &combined_text {
-                let dummy_ref = evidence_ref
-                    .clone()
-                    .unwrap_or_else(|| BlobRef::from_bytes(text.as_bytes(), "text/plain; charset=utf-8"));
-                if let Some(parsed) = parse_pytest_detailed(
-                    text,
-                    &status,
-                    exit_code,
-                    false,
-                    &dummy_ref,
-                    text.chars().count(),
-                    false,
-                ) {
-                    if parsed.summary.parsed_ok {
-                        if parsed.summary.counts.passed > 0 && !selector_flags.is_empty() {
-                            selector_passed = selector_flags.clone();
-                        }
-                        counts = Some(parsed.summary.counts);
+                if let Some(parsed) = parse_pytest_detailed(text, exit_code, false) {
+                    if parsed.counts.passed > 0 && !selector_flags.is_empty() {
+                        selector_passed = selector_flags.clone();
                     }
+                    counts = Some(parsed.counts);
                 }
             }
 

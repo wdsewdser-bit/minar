@@ -264,10 +264,6 @@ impl HSummaryTracker {
 }
 
 impl RunCodeHost for SessionRunCodeHost {
-    fn compact_grep_view(&self) -> bool {
-        self.gateway.lock().expect("gateway").features().compact_grep_view
-    }
-
     fn call_tool(
         &mut self,
         tool: &str,
@@ -456,9 +452,9 @@ impl SessionRunCodeHost {
             };
             result.map(|(value, images)| {
                     self.images.extend(images);
-                    let val = if feat.compact_edit_ack && is_file_write_tool(tool) {
+                    if feat.compact_edit_ack && is_file_write_tool(tool) {
                         harness_tools::project_file_mutation_ack(tool, &value).into_owned()
-                    } else if (feat.pytest_summary || feat.trace_bundling || feat.receipt_facts)
+                    } else if (feat.trace_bundling || feat.receipt_facts)
                         && matches!(tool, "bash" | "h.bash" | "verify_targets" | "h.verify_targets")
                     {
                         harness_tools::project_tool_result_js_additive(
@@ -470,12 +466,7 @@ impl SessionRunCodeHost {
                         .into_owned()
                     } else {
                         value
-                    };
-                    // delta_read 只用于经典 read 工具：h.read 的结果先进 JS，模型只看到程序打印的部分，
-                    // 台账无法知道哪些行真的被看过，投影会把没看过的内容当作已读剥掉（long4 dr-3 实测）。
-                    // delta_read only applies to the classic read tool: h.read results land in JS and the
-                    // model sees only what the program prints, so the ledger cannot know what was seen.
-                    val
+                    }
                 })
         };
         let signal = gateway_slump_signal(tool, result.as_ref());
@@ -560,7 +551,6 @@ pub(super) fn model_view_run_code_logs<'a>(
         logs_truncated,
         dropped_log_calls,
         dropped_error_calls,
-        features.failed_bash_fold,
         features.object_object_hint,
     )
 }

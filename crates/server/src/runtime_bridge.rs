@@ -336,7 +336,6 @@ pub struct SessionToolRunner {
     observations: crate::prefetch_outcome::TurnObservations,
     /// 本会话读写过的文件相对路径列表（去重保序），供预取递归候选收集使用。
     touched_files: Arc<Mutex<Vec<String>>>,
-    delta_read: Arc<Mutex<harness_tools::DeltaReadLedger>>,
     behavior_gate: Arc<Mutex<Option<Arc<Mutex<harness_runtime::BehaviorGate>>>>>,
     behavior_gate_clock: Arc<Mutex<Option<Arc<dyn harness_runtime::Clock>>>>,
     behavior_gate_context_tokens: Arc<std::sync::atomic::AtomicU64>,

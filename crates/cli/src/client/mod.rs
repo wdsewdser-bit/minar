@@ -1009,7 +1009,7 @@ mod tests {
                 "--features",
                 "tool_surface_mode=compact_2,enable_prefetch=false",
                 "--features",
-                "run_code_desc_v2=true",
+                "targeted_verify=true",
                 "--tier",
                 "low",
                 "--effort",
@@ -1030,7 +1030,7 @@ mod tests {
         let parsed = parse_features_map(&create.features, None).unwrap().unwrap();
         assert_eq!(parsed["tool_surface_mode"], json!("compact_2"));
         assert_eq!(parsed["enable_prefetch"], json!(false));
-        assert_eq!(parsed["run_code_desc_v2"], json!(true));
+        assert_eq!(parsed["targeted_verify"], json!(true));
 
         let set = parse("session", &["set", "ses_123", "--tier", "low", "--no-auto-tier"]).unwrap();
         assert_eq!(set.prompt.as_deref(), Some("set"));

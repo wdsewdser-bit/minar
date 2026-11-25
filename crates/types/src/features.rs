@@ -58,12 +58,6 @@ pub struct HarnessFeatures {
     pub anti_slump_mode: AntiSlumpMode,
     /// bash exit 0 日志静默折叠 / Silent folding of clean bash exit-0 output.
     pub enable_bash_compress: bool,
-    /// pytest/编译日志执行后结构化摘要投影（默认关闭）/ Post-execution structured summary projection for pytest/compile logs.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_pytest_summary")]
-    pub pytest_summary: bool,
-    /// 打印 h.grep 结果时投影成紧凑文本（默认关闭）/ Print h.grep results as compact text (default off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub compact_grep_view: bool,
     /// 写后受控定向验证工具（默认关闭）/ Controlled post-write targeted verification (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_targeted_verify")]
     pub targeted_verify: bool,
@@ -73,22 +67,12 @@ pub struct HarnessFeatures {
     /// 补丁与验证证据版本绑定（默认关闭）/ Version-bound proof-carrying patch verification (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_proof_carrying_patch")]
     pub proof_carrying_patch: bool,
-    /// 失败 Bash 原始 stdout/stderr 折叠（默认关闭，仅在存在可用 evidence_handle 时生效）/ Fold raw stdout/stderr on failed bash when evidence_handle is available (default off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_failed_bash_fold")]
-    pub failed_bash_fold: bool,
     /// P1b 事实验证回执投影（默认关闭）/ P1b fact-backed receipt projection (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_receipt_facts")]
     pub receipt_facts: bool,
-    /// P2 同会话状态化增量读取去重（默认关闭；仅经典工具模式生效，run_code 的 h.read 不投影）
-    /// / P2 stateful delta-read deduplication (default off; classic tool mode only, never applied to h.read).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_delta_read")]
-    pub delta_read: bool,
     /// D4 动态软闸门（默认开启；long4 对照 flat 中位数降 24.9%）/ D4 dynamic soft behavior gate (default on).
     #[serde(default = "crate::browser::default_enabled", alias = "enable_soft_gate")]
     pub soft_gate: bool,
-    /// D0 run_code v2 行为范式说明（默认关闭，用于 A/B 归因）/ D0 run_code v2 behavioral paradigm description (default off).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_run_code_desc_v2")]
-    pub run_code_desc_v2: bool,
     /// AGY 后台常驻交互模式（默认开启，异常自动回退单次模式）/ AGY background resident interactive mode (default on, falls back to -p).
     #[serde(default = "crate::browser::default_enabled", alias = "enable_agy_resident")]
     pub agy_resident: bool,
@@ -120,16 +104,11 @@ impl HarnessFeatures {
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
-            pytest_summary: false,
-            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
-            failed_bash_fold: false,
             receipt_facts: false,
-            delta_read: false,
             soft_gate: true,
-            run_code_desc_v2: false,
             agy_resident: true,
             agy_gateway: false,
             compact_edit_ack: false,
@@ -152,16 +131,11 @@ impl HarnessFeatures {
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
-            pytest_summary: false,
-            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
-            failed_bash_fold: false,
             receipt_facts: false,
-            delta_read: false,
             soft_gate: false,
-            run_code_desc_v2: false,
             agy_resident: true,
             agy_gateway: false,
             compact_edit_ack: false,
@@ -184,16 +158,11 @@ impl HarnessFeatures {
             enable_anti_slump: false,
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: false,
-            pytest_summary: false,
-            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
-            failed_bash_fold: false,
             receipt_facts: false,
-            delta_read: false,
             soft_gate: false,
-            run_code_desc_v2: false,
             agy_resident: false,
             agy_gateway: false,
             compact_edit_ack: false,
@@ -255,12 +224,6 @@ impl HarnessFeatures {
         if let Some(v) = patch.enable_bash_compress {
             self.enable_bash_compress = v;
         }
-        if let Some(v) = patch.pytest_summary {
-            self.pytest_summary = v;
-        }
-        if let Some(v) = patch.compact_grep_view {
-            self.compact_grep_view = v;
-        }
         if let Some(v) = patch.targeted_verify {
             self.targeted_verify = v;
         }
@@ -270,20 +233,11 @@ impl HarnessFeatures {
         if let Some(v) = patch.proof_carrying_patch {
             self.proof_carrying_patch = v;
         }
-        if let Some(v) = patch.failed_bash_fold {
-            self.failed_bash_fold = v;
-        }
         if let Some(v) = patch.receipt_facts {
             self.receipt_facts = v;
         }
-        if let Some(v) = patch.delta_read {
-            self.delta_read = v;
-        }
         if let Some(v) = patch.soft_gate {
             self.soft_gate = v;
-        }
-        if let Some(v) = patch.run_code_desc_v2 {
-            self.run_code_desc_v2 = v;
         }
         if let Some(v) = patch.agy_resident {
             self.agy_resident = v;
@@ -334,26 +288,16 @@ pub struct HarnessFeaturesPatch {
     pub anti_slump_mode: Option<AntiSlumpMode>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_bash_compress: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_pytest_summary")]
-    pub pytest_summary: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub compact_grep_view: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_targeted_verify")]
     pub targeted_verify: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_trace_bundling")]
     pub trace_bundling: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_proof_carrying_patch")]
     pub proof_carrying_patch: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_failed_bash_fold")]
-    pub failed_bash_fold: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_receipt_facts")]
     pub receipt_facts: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_delta_read")]
-    pub delta_read: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_soft_gate")]
     pub soft_gate: Option<bool>,
-    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_run_code_desc_v2")]
-    pub run_code_desc_v2: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_agy_resident")]
     pub agy_resident: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_agy_gateway")]
@@ -503,24 +447,6 @@ pub fn effort_tool_schema() -> Value {
     })
 }
 
-pub fn evidence_slice_tool_schema() -> Value {
-    json!({
-        "name": "evidence_slice",
-        "description": "Read a bounded UTF-8 slice (max 8192 bytes) from a session-scoped opaque evidence handle.",
-        "parameters": {
-            "type": "object",
-            "properties": {
-                "handle": { "type": "string", "description": "Opaque session evidence handle issued by a prior tool result." },
-                "anchor": { "type": "string", "enum": ["head", "tail"], "description": "Slice anchor: 'head' (default) or 'tail'." },
-                "offset": { "type": "integer", "minimum": 0, "description": "Byte offset from the chosen anchor (default 0)." },
-                "limit": { "type": "integer", "minimum": 0, "maximum": 8192, "description": "Max bytes to read (clamped to 8192)." }
-            },
-            "required": ["handle"],
-            "additionalProperties": false
-        }
-    })
-}
-
 /// Feature-aware schema: validation remains authoritative for non-whitespace length.
 pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     let mut surface = tool_surface(features.tool_surface_mode);
@@ -532,27 +458,6 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     }
     if features.proof_carrying_patch && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(patch_proof_tool_schema());
-    }
-    if features.failed_bash_fold && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
-        surface["tools"].as_array_mut().unwrap().push(evidence_slice_tool_schema());
-    }
-    if features.delta_read && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
-        if let Some(read_tool) = surface["tools"]
-            .as_array_mut()
-            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "read"))
-        {
-            let props = &mut read_tool["parameters"]["properties"];
-            props["force"] = json!({ "type": "boolean" });
-            props["fresh"] = json!({ "type": "boolean" });
-        }
-    }
-    if features.run_code_desc_v2 {
-        if let Some(rc) = surface["tools"]
-            .as_array_mut()
-            .and_then(|arr| arr.iter_mut().find(|t| t["name"] == "run_code"))
-        {
-            rc["description"] = json!(RUN_CODE_DESCRIPTION_V2.trim_end());
-        }
     }
     let notes = run_code_feature_notes(features);
     if !notes.is_empty() {
@@ -575,12 +480,6 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
 /// Notes appended to the run_code description for enabled extras; empty (byte-identical) when all are off.
 pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     let mut lines: Vec<&str> = Vec::new();
-    if features.pytest_summary {
-        lines.push("- h.bash results for pytest-style output also carry parsed_ok and summary {passed, failed, failed_tests, ...}; read b.summary before paging raw logs with h.evidence_slice.");
-    }
-    if features.compact_grep_view {
-        lines.push("- Printing or returning h.grep results shows each match as compact text (`path:line @rev: text`, context as `  N: text` with `>` on the hit); in JS the fields are still objects.");
-    }
     if features.trace_bundling {
         lines.push("- When a failed h.bash prints a stack trace, the result carries trace_bundle {frames, folded_external_frames, truncated, evidence_ref}: workspace source snippets around each frame, so you need not re-read those files.");
     }
@@ -663,8 +562,6 @@ pub fn bridge_tool_definitions(
 /// run_code 工具说明：接口、规则与示例（示例由服务端测试真跑）。
 /// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
 pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
-/// run_code v2 行为范式说明（默认关闭，由服务端测试真跑）/ run_code v2 behavioral paradigm description (default off, examples executed by server test).
-pub const RUN_CODE_DESCRIPTION_V2: &str = include_str!("run_code_desc_v2.md");
 
 fn run_code_tool_schema() -> Value {
     json!({
@@ -987,7 +884,6 @@ mod patch_completeness_tests {
             }
         }
     }
-    /// 补丁必须能设 run_code_desc_v2（D1 A/B 依赖 session.create 的 features_override）。
     #[test]
     fn run_code_feature_notes_off_is_byte_identical_and_on_documents_fields() {
         for f in [HarnessFeatures::default(), HarnessFeatures::ultra_saver(), HarnessFeatures::balanced(), HarnessFeatures::vanilla_classic()] {
@@ -998,9 +894,7 @@ mod patch_completeness_tests {
             .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
-        let cases: [(fn(&mut HarnessFeatures), &str); 6] = [
-            (|f| f.pytest_summary = true, "parsed_ok"),
-            (|f| f.compact_grep_view = true, "compact text"),
+        let cases: [(fn(&mut HarnessFeatures), &str); 4] = [
             (|f| f.trace_bundling = true, "trace_bundle"),
             (|f| f.receipt_facts = true, "receipt_facts"),
             (|f| f.targeted_verify = true, "h.verify_targets("),
@@ -1015,13 +909,26 @@ mod patch_completeness_tests {
     }
 
     #[test]
-    fn patch_applies_run_code_desc_v2() {
-        let patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"run_code_desc_v2": true})).unwrap();
-        let mut f = HarnessFeatures::default();
-        f.apply_patch(&patch);
-        assert!(f.run_code_desc_v2);
-        let alias: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_run_code_desc_v2": true})).unwrap();
-        assert_eq!(alias.run_code_desc_v2, Some(true));
+    fn removed_features_are_ignored_in_settings_and_patches() {
+        let obsolete = json!({
+            "delta_read": true,
+            "run_code_desc_v2": true,
+            "failed_bash_fold": true,
+            "compact_grep_view": true,
+            "pytest_summary": true,
+        });
+        let baseline = HarnessFeatures::default();
+        let mut settings = serde_json::to_value(&baseline).unwrap();
+        settings.as_object_mut().unwrap().extend(obsolete.as_object().unwrap().clone());
+        let loaded: HarnessFeatures = serde_json::from_value(settings).unwrap();
+        assert_eq!(loaded, baseline);
+
+        let mut patch = obsolete;
+        patch["enable_prefetch"] = json!(!baseline.enable_prefetch);
+        let loaded: HarnessFeaturesPatch = serde_json::from_value(patch).unwrap();
+        assert_eq!(serde_json::to_value(loaded).unwrap(), json!({
+            "enable_prefetch": !baseline.enable_prefetch,
+        }));
     }
 
     #[test]

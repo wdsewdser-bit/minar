@@ -2747,89 +2747,6 @@ async fn run_code_description_examples_execute_against_real_helpers() {
 
 // D0: run_code v2 行为范式说明里的每个示例也在真实沙箱和宿主工具上跑一遍，并校验三套 Schema 一致性。
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn run_code_description_v2_examples_execute_against_real_helpers() {
-    use harness_types::features::{
-        bridge_tool_definitions, readonly_tool_allowed, tool_surface_for_features,
-        RUN_CODE_DESCRIPTION, RUN_CODE_DESCRIPTION_V2,
-    };
-
-    // 1. Verify v2 flag default-off and schema switching
-    let off = HarnessFeatures::ultra_saver();
-    assert!(!off.run_code_desc_v2);
-    let mut on = off.clone();
-    on.run_code_desc_v2 = true;
-    let s_off = tool_surface_for_features(&off);
-    let s_on = tool_surface_for_features(&on);
-    let rc_off = s_off["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_code").unwrap();
-    let rc_on = s_on["tools"].as_array().unwrap().iter().find(|t| t["name"] == "run_code").unwrap();
-    assert_eq!(rc_off["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION.trim_end());
-    assert_eq!(rc_on["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION_V2.trim_end());
-
-    // 2. Verify bridge & readonly schemas are consistent with readonly_tool_allowed
-    let bridge_rw = bridge_tool_definitions(false, true, false, false, false);
-    let bridge_ro = bridge_tool_definitions(true, false, true, true, false);
-    let rw_rc = bridge_rw.iter().find(|t| t["name"] == "run_code").unwrap();
-    let ro_rc = bridge_ro.iter().find(|t| t["name"] == "run_code").unwrap();
-    assert_eq!(rw_rc["description"].as_str().unwrap(), RUN_CODE_DESCRIPTION.trim_end());
-    assert!(readonly_tool_allowed("evidence_slice", true));
-    assert!(ro_rc["description"].as_str().unwrap().contains("h.evidence_slice("));
-
-    // 3. Execute all v2 JS examples against the real sandbox
-    let f = Fixture::new();
-    let sid = f.create();
-    let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::create_dir_all(root.join("src")).unwrap();
-    std::fs::write(root.join("src/a.mjs"), "export const a = 'OLD_A';\n").unwrap();
-    std::fs::write(root.join("src/b.mjs"), "export const b = 'OLD_B';\n").unwrap();
-    std::fs::write(root.join("src/util.mjs"), "export function a() {}\nexport async function b() {}\n").unwrap();
-    std::fs::write(root.join("src/config.mjs"), "export default {\n  timeout: 30,\n};\n").unwrap();
-    std::fs::write(root.join("src/counter.mjs"), "export let v = 1;\n").unwrap();
-    std::fs::write(
-        root.join("src/ok.test.mjs"),
-        "import test from 'node:test';\nimport assert from 'node:assert/strict';\ntest('ok', () => assert.equal(1, 1));\n",
-    )
-    .unwrap();
-
-    let runner = SessionToolRunner::new(
-        sid,
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        Arc::new(Mutex::new({
-            let mut feat = HarnessFeatures::ultra_saver();
-            feat.enable_rationale = false;
-            feat.run_code_desc_v2 = true;
-            feat
-        })),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-
-    let blocks: Vec<&str> = RUN_CODE_DESCRIPTION_V2
-        .split("```js\n")
-        .skip(1)
-        .map(|b| b.split("\n```").next().unwrap())
-        .collect();
-    assert_eq!(blocks.len(), 5, "v2 description examples changed; update this test");
-    for (i, code) in blocks.iter().enumerate() {
-        let res = runner
-            .execute(
-                CallId::new(format!("v2-example-{i}")),
-                "run_code".into(),
-                json!({"code": code, "timeout_ms": 60000}),
-                CancellationToken::new(),
-            )
-            .await;
-        assert!(!res.is_error, "v2 example {} failed: {}", i + 1, res.output);
-    }
-    assert!(std::fs::read_to_string(root.join("src/a.mjs")).unwrap().contains("NEW_A"));
-    assert!(std::fs::read_to_string(root.join("src/b.mjs")).unwrap().contains("NEW_B"));
-    assert!(std::fs::read_to_string(root.join("src/config.mjs")).unwrap().contains("timeout: 60"));
-    assert!(std::fs::read_to_string(root.join("src/counter.mjs")).unwrap().contains("v = 2"));
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_and_integrity() {
     let f = Fixture::new();
     let sid_a = f.create();
@@ -2956,109 +2873,6 @@ async fn session_run_code_host_evidence_slice_enforces_session_ownership_bounds_
     assert_eq!(val_b["cross"], val_b["missing"]);
     drop(runner_a);
     drop(runner_b);
-    f.shutdown().await;
-}
-
-#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p1b_server_pytest_summary_toggle_byte_stability_and_evidence_slice_recovery() {
-    let f = Fixture::new();
-    let sid = f.create();
-    let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(
-        root.join("fake_pytest.js"),
-        r#"
-console.log("============================= test session starts =============================");
-console.log("rootdir: D:\\repo");
-console.log("collected 2 items\n");
-console.log("tests\\pkg\\test_run.py::test_pass PASSED                                [ 50%]");
-console.log("tests\\pkg\\test_run.py::test_fail FAILED                                [100%]\n");
-console.log("================================== FAILURES ===================================");
-console.log("__________________________________ test_fail __________________________________");
-console.log("    def test_fail():");
-console.log(">       assert 'got' == 'expected'");
-console.log("E       AssertionError: assert 'got' == 'expected'");
-console.log("tests\\pkg\\test_run.py:15: AssertionError");
-console.log("=========================== short test summary info ===========================");
-console.log("FAILED tests\\pkg\\test_run.py::test_fail - AssertionError: assert 'got' == 'expected'");
-console.log("========================= 1 failed, 1 passed in 0.07s =========================");
-process.exit(1);
-"#,
-    )
-    .unwrap();
-
-    let feat = Arc::new(Mutex::new({
-        let mut ft = HarnessFeatures::ultra_saver();
-        ft.enable_rationale = false;
-        ft.pytest_summary = false;
-        ft
-    }));
-    let runner = SessionToolRunner::new(
-        sid.clone(),
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        feat.clone(),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-
-    // 1. Flag off: classic bash output matches P0a project_tool_result byte-for-byte
-    let res_off = runner
-        .execute(
-            CallId::new("p1b-srv-off"),
-            "bash".into(),
-            json!({ "cmd": "node fake_pytest.js" }),
-            CancellationToken::new(),
-        )
-        .await;
-    let val_off: Value = serde_json::from_str(&res_off.output).unwrap();
-    assert!(val_off.get("parsed_ok").is_none());
-    assert!(val_off.get("summary").is_none());
-    assert_eq!(val_off["status"], "failed");
-    assert_eq!(val_off["exit_code"], 1);
-
-    // 2. Flag on: classic bash projects structured summary, and run_code h.evidence_slice recovers full raw text
-    feat.lock().unwrap().pytest_summary = true;
-    let res_on = runner
-        .execute(
-            CallId::new("p1b-srv-on"),
-            "bash".into(),
-            json!({ "cmd": "node fake_pytest.js" }),
-            CancellationToken::new(),
-        )
-        .await;
-    let val_on: Value = serde_json::from_str(&res_on.output).unwrap();
-    assert_eq!(val_on["status"], "failed");
-    assert_eq!(val_on["exit_code"], 1);
-    assert_eq!(val_on["parsed_ok"], true);
-    assert_eq!(val_on["summary"]["passed"], 1);
-    assert_eq!(val_on["summary"]["failed"], 1);
-    assert_eq!(
-        val_on["summary"]["failed_tests"],
-        json!(["tests/pkg/test_run.py::test_fail"])
-    );
-    let ev_hash = val_on["evidence_ref"]["blake3"].as_str().unwrap().to_owned();
-
-    let res_slice = runner
-        .execute(
-            CallId::new("p1b-srv-slice"),
-            "run_code".into(),
-            json!({
-                "code": format!(r#"return await h.evidence_slice({{ ref: "{ev_hash}", offset: 0, limit: 8192 }});"#),
-                "timeout_ms": 15000
-            }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!res_slice.is_error, "res_slice failed: {}", res_slice.output);
-    let out_slice: Value = serde_json::from_str(&res_slice.output).unwrap();
-    assert!(out_slice["value"]["text"]
-        .as_str()
-        .unwrap()
-        .contains("========================= 1 failed, 1 passed in 0.07s ========================="));
-
-    drop(runner);
     f.shutdown().await;
 }
 
@@ -3327,8 +3141,8 @@ async fn w11_p3_trace_bundling_and_proof_carrying_patch() {
 
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn p1a_evidence_slice_classic_ptc_quota_metering_and_failed_bash_fold_toggle() {
-    use harness_types::features::{tool_surface_for_features, HarnessFeatures, ToolSurfaceMode};
+async fn p1a_evidence_slice_classic_ptc_quota_metering_and_raw_failed_bash() {
+    use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
     let f = Fixture::new();
     let sid = f.create();
@@ -3345,37 +3159,18 @@ process.exit(1);
     )
     .unwrap();
 
-    // 1. Default features: failed_bash_fold = false -> cache prefix (tool_surface_for_features) unchanged
-    let mut off_classic = HarnessFeatures::balanced();
-    off_classic.enable_rationale = false;
-    off_classic.failed_bash_fold = false;
-    let mut baseline_classic = HarnessFeatures::balanced();
-    baseline_classic.enable_rationale = false;
-    assert_eq!(
-        tool_surface_for_features(&off_classic),
-        tool_surface_for_features(&baseline_classic)
-    );
-    let off_surface = tool_surface_for_features(&off_classic);
-    let off_names: Vec<&str> = off_surface["tools"]
+    let mut classic = HarnessFeatures::balanced();
+    classic.enable_rationale = false;
+    let surface = tool_surface_for_features(&classic);
+    let names: Vec<&str> = surface["tools"]
         .as_array()
         .unwrap()
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert!(!off_names.contains(&"evidence_slice"));
+    assert!(!names.contains(&"evidence_slice"));
 
-    let mut on_classic = off_classic.clone();
-    on_classic.failed_bash_fold = true;
-    let on_surface = tool_surface_for_features(&on_classic);
-    let on_names: Vec<&str> = on_surface["tools"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|t| t["name"].as_str().unwrap())
-        .collect();
-    assert!(on_names.contains(&"evidence_slice"));
-
-    let feat = Arc::new(Mutex::new(off_classic));
+    let feat = Arc::new(Mutex::new(classic));
     let runner = SessionToolRunner::new(
         sid.clone(),
         "isolated".into(),
@@ -3387,7 +3182,7 @@ process.exit(1);
         f.service.permissions.clone(),
     );
 
-    // Failed bash with failed_bash_fold = false: stdout/stderr preserved, evidence_handle + evidence_hint attached
+    // Failed bash keeps stdout/stderr and attaches an evidence handle.
     let fail_off = runner
         .execute(
             CallId::new("p1a-fail-off"),
@@ -3404,10 +3199,10 @@ process.exit(1);
     assert!(handle.starts_with("evh_"));
     assert!(
         val_off.get("evidence_hint").is_none(),
-        "classic mode with failed_bash_fold=false must not emit unreachable evidence_hint"
+        "classic mode must not emit an unreachable evidence_hint"
     );
 
-    // In PTC (run_code), h.evidence_slice is always reachable even when failed_bash_fold=false
+    // In PTC (run_code), h.evidence_slice remains reachable.
     let ptc_fail_off = runner
         .execute(
             CallId::new("p1a-ptc-fail-off"),
@@ -3421,69 +3216,17 @@ process.exit(1);
         .await;
     assert!(!ptc_fail_off.is_error, "ptc_fail_off failed: {}", ptc_fail_off.output);
     let ptc_fail_val: Value = serde_json::from_str(&ptc_fail_off.output).unwrap();
+    assert!(ptc_fail_val["value"]["stdout"].as_str().is_some_and(|s| s.contains("line-0-")));
+    assert!(ptc_fail_val["value"]["stderr"].as_str().is_some_and(|s| s.contains("FATAL_TAIL_MARKER")));
     assert!(ptc_fail_val["value"]["evidence_handle"].as_str().unwrap().starts_with("evh_"));
     assert!(ptc_fail_val["value"]["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
-
-    // Enable failed_bash_fold = true: stdout/stderr folded, evidence_handle + evidence_hint still present
-    feat.lock().unwrap().failed_bash_fold = true;
-    let fail_on = runner
-        .execute(
-            CallId::new("p1a-fail-on"),
-            "bash".into(),
-            json!({ "cmd": "node fail_big.js" }),
-            CancellationToken::new(),
-        )
-        .await;
-    let val_on: Value = serde_json::from_str(&fail_on.output).unwrap();
-    assert_eq!(val_on["status"], "failed");
-    assert!(val_on.get("stdout").is_none());
-    assert!(val_on.get("stderr").is_none());
-    let handle2 = val_on["evidence_handle"].as_str().unwrap().to_owned();
-    assert!(val_on["evidence_hint"].as_str().unwrap().contains(&handle2));
-
-    // In PTC (run_code) with failed_bash_fold = true:
-    // JS inside run_code still reads full b.stdout / b.stderr, while the model-visible output
-    // folds stdout/stderr (both in return value and console.log JSON) and keeps evidence_handle.
-    let ptc_fail_on = runner
-        .execute(
-            CallId::new("p1a-ptc-fail-on"),
-            "run_code".into(),
-            json!({
-                "code": r#"
-                    const b = await h.bash("node fail_big.js");
-                    console.log(JSON.stringify(b));
-                    return {
-                        b,
-                        stdoutLen: b.stdout.length,
-                        stderrLen: b.stderr.length,
-                        hasFatal: b.stderr.includes("FATAL_TAIL_MARKER"),
-                    };
-                "#,
-                "timeout_ms": 15000
-            }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!ptc_fail_on.is_error, "ptc_fail_on failed: {}", ptc_fail_on.output);
-    let ptc_on_val: Value = serde_json::from_str(&ptc_fail_on.output).unwrap();
-    assert!(ptc_on_val["value"]["stdoutLen"].as_u64().unwrap() > 0);
-    assert!(ptc_on_val["value"]["stderrLen"].as_u64().unwrap() > 0);
-    assert_eq!(ptc_on_val["value"]["hasFatal"], true);
-    assert!(ptc_on_val["value"]["b"].get("stdout").is_none());
-    assert!(ptc_on_val["value"]["b"].get("stderr").is_none());
-    assert!(ptc_on_val["value"]["b"]["evidence_handle"].as_str().unwrap().starts_with("evh_"));
-    assert!(ptc_on_val["value"]["b"]["evidence_hint"].as_str().unwrap().contains("evidence_slice"));
-    let log_json: Value = serde_json::from_str(ptc_on_val["logs"][0].as_str().unwrap()).unwrap();
-    assert!(log_json.get("stdout").is_none());
-    assert!(log_json.get("stderr").is_none());
-    assert!(log_json["evidence_handle"].as_str().unwrap().starts_with("evh_"));
 
     // 2. Classic evidence_slice tail read + verify result is NOT re-archived into a new handle
     let classic_tail = runner
         .execute(
             CallId::new("p1a-classic-tail"),
             "evidence_slice".into(),
-            json!({ "handle": handle2, "anchor": "tail", "limit": 256 }),
+            json!({ "handle": handle, "anchor": "tail", "limit": 256 }),
             CancellationToken::new(),
         )
         .await;
@@ -3502,7 +3245,7 @@ process.exit(1);
             CallId::new("p1a-ptc-head"),
             "run_code".into(),
             json!({
-                "code": format!(r#"return await h.evidence_slice({{ handle: "{handle2}", anchor: "head", offset: 0, limit: 512 }});"#),
+                "code": format!(r#"return await h.evidence_slice({{ handle: "{handle}", anchor: "head", offset: 0, limit: 512 }});"#),
                 "timeout_ms": 15000
             }),
             CancellationToken::new(),
@@ -3526,7 +3269,7 @@ process.exit(1);
             .execute(
                 CallId::new(format!("p1a-drain-{i}")),
                 "evidence_slice".into(),
-                json!({ "handle": handle2, "anchor": "head", "offset": 0, "limit": 8192 }),
+                json!({ "handle": handle, "anchor": "head", "offset": 0, "limit": 8192 }),
                 CancellationToken::new(),
             )
             .await;
@@ -3539,7 +3282,7 @@ process.exit(1);
             json!({
                 "code": format!(r#"
                     try {{
-                        await h.evidence_slice({{ handle: "{handle2}", anchor: "head", offset: 0, limit: 64 }});
+                        await h.evidence_slice({{ handle: "{handle}", anchor: "head", offset: 0, limit: 64 }});
                         return {{ denied: false }};
                     }} catch (e) {{
                         return {{ denied: true, code: e.code, message: e.message }};
@@ -3555,76 +3298,6 @@ process.exit(1);
     assert_eq!(oq_val["value"]["denied"], true);
     assert_eq!(oq_val["value"]["code"], "PERMISSION_DENIED");
     assert!(oq_val["value"]["message"].as_str().unwrap().contains("QUOTA_EXCEEDED"));
-
-    let _ = ToolSurfaceMode::ClassicTools;
-    drop(runner);
-    f.shutdown().await;
-}
-
-#[tokio::test]
-async fn p1a_failed_bash_fold_toggle_preserves_js_stdout_length() {
-    use harness_types::features::HarnessFeatures;
-
-    let f = Fixture::new();
-    let sid = f.create();
-    let root = f.service.resolve_workspace_path("isolated").unwrap();
-    std::fs::write(
-        root.join("dual_view_fail.js"),
-        "console.log('STDOUT_DATA_12345'); console.error('STDERR_DATA_67890'); process.exit(1);
-",
-    )
-    .unwrap();
-
-    let mut base_feat = HarnessFeatures::balanced();
-    base_feat.enable_rationale = false;
-    base_feat.failed_bash_fold = false;
-    let feat = Arc::new(Mutex::new(base_feat));
-    let runner = SessionToolRunner::new(
-        sid,
-        "isolated".into(),
-        root,
-        f.service.store.clone(),
-        feat.clone(),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-
-    let js_code = r#"
-        const b = await h.bash("node dual_view_fail.js");
-        return b.stdout.length;
-    "#;
-
-    let off_res = runner
-        .execute(
-            CallId::new("dv-off"),
-            "run_code".into(),
-            json!({ "code": js_code, "timeout_ms": 15000 }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!off_res.is_error, "dv-off failed: {}", off_res.output);
-    let off_val: Value = serde_json::from_str(&off_res.output).unwrap();
-    let off_len = off_val["value"].as_u64().unwrap();
-    assert!(off_len > 0);
-
-    feat.lock().unwrap().failed_bash_fold = true;
-    let on_res = runner
-        .execute(
-            CallId::new("dv-on"),
-            "run_code".into(),
-            json!({ "code": js_code, "timeout_ms": 15000 }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!on_res.is_error, "dv-on failed: {}", on_res.output);
-    let on_val: Value = serde_json::from_str(&on_res.output).unwrap();
-    let on_len = on_val["value"].as_u64().unwrap();
-
-    assert_eq!(
-        off_len, on_len,
-        "JS return b.stdout.length must be identical regardless of failed_bash_fold toggle"
-    );
 
     drop(runner);
     f.shutdown().await;
@@ -3670,282 +3343,6 @@ async fn p1b_receipt_facts_default_off_and_cache_prefix_stable() {
     same_but_run_code_note(&off, &on);
 }
 
-#[tokio::test]
-async fn p2_delta_read_default_off_classic_and_ptc_byte_for_byte_and_on_lifecycle() {
-    use harness_types::{FeaturePreset, HarnessFeatures, HarnessFeaturesPatch, ToolSurfaceMode};
-
-    // 1. Default off across all presets
-    assert!(!HarnessFeatures::default().delta_read);
-    assert!(!HarnessFeatures::ultra_saver().delta_read);
-    assert!(!HarnessFeatures::balanced().delta_read);
-    assert!(!HarnessFeatures::vanilla_classic().delta_read);
-    assert!(!HarnessFeatures::from_preset(FeaturePreset::Balanced).delta_read);
-
-    let f = Fixture::new();
-    let root = f.service.resolve_workspace_path("isolated").unwrap();
-    let sample_lines: Vec<String> = (1..=20).map(|i| format!("line {i} content")).collect();
-    std::fs::write(root.join("delta_test.txt"), sample_lines.join("\n")).unwrap();
-
-    // 2. Default (delta_read = false): classic read twice returns identical full output
-    let mut off_features = HarnessFeatures::vanilla_classic();
-    off_features.tool_surface_mode = ToolSurfaceMode::ClassicTools;
-    let runner_off = SessionToolRunner::new(
-        "s-delta-off".into(),
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        Arc::new(Mutex::new(off_features)),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-    runner_off.on_turn_start();
-    let r_off_1 = runner_off
-        .execute(
-            CallId::new("c-off-1"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    runner_off.on_turn_start();
-    let r_off_2 = runner_off
-        .execute(
-            CallId::new("c-off-2"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(r_off_1.output, r_off_2.output);
-    assert!(!r_off_2.output.contains("unchanged_ref"));
-
-    // 3. Enabled (delta_read = true): classic read lifecycle
-    let mut on_features = HarnessFeatures::vanilla_classic();
-    on_features.apply_patch(&HarnessFeaturesPatch {
-        delta_read: Some(true),
-        ..Default::default()
-    });
-    assert!(on_features.delta_read);
-
-    let runner_a = SessionToolRunner::new(
-        "s-delta-a".into(),
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        Arc::new(Mutex::new(on_features.clone())),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-    runner_a.on_turn_session_state(1, "model-1");
-    runner_a.on_turn_start(); // turn 1
-
-    // Turn 1: full read lines 1..10
-    let c1 = runner_a
-        .execute(
-            CallId::new("ca-1"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v1: Value = serde_json::from_str(&c1.output).unwrap();
-    assert!(v1["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-    assert!(v1.get("delta_read").is_none());
-
-    // Turn 2: same range -> unchanged_ref
-    runner_a.on_turn_start();
-    let c2 = runner_a
-        .execute(
-            CallId::new("ca-2"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v2: Value = serde_json::from_str(&c2.output).unwrap();
-    assert_eq!(v2["delta_read"]["status"], "unchanged_ref");
-    assert_eq!(v2["delta_read"]["read_in_turn"], 1);
-    assert!(v2.get("numbered_content").is_none());
-    assert!(v2.get("content").is_none());
-
-    // Turn 3: partial overlap 5..15 -> partial_ref (only 11..15)
-    runner_a.on_turn_start();
-    let c3 = runner_a
-        .execute(
-            CallId::new("ca-3"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 5, "end": 15 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v3: Value = serde_json::from_str(&c3.output).unwrap();
-    assert_eq!(v3["delta_read"]["status"], "partial_ref");
-    assert_eq!(v3["start_line"], 11);
-    assert_eq!(v3["end_line"], 15);
-    assert!(!v3["numbered_content"].as_str().unwrap().contains("10: line 10 content"));
-    assert!(v3["numbered_content"].as_str().unwrap().contains("11: line 11 content"));
-
-    // force=true and fresh=true bypass unchanged_ref
-    let c_force = runner_a
-        .execute(
-            CallId::new("ca-force"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 5, "force": true }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v_force: Value = serde_json::from_str(&c_force.output).unwrap();
-    assert!(v_force["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-    assert!(v_force.get("delta_read").is_none());
-
-    let c_fresh = runner_a
-        .execute(
-            CallId::new("ca-fresh"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 5, "fresh": true }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v_fresh: Value = serde_json::from_str(&c_fresh.output).unwrap();
-    assert!(v_fresh["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-
-    // Cross-session isolation: Session B does NOT hit Session A's ledger
-    let runner_b = SessionToolRunner::new(
-        "s-delta-b".into(),
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        Arc::new(Mutex::new(on_features.clone())),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-    runner_b.on_turn_session_state(1, "model-1");
-    runner_b.on_turn_start();
-    let cb = runner_b
-        .execute(
-            CallId::new("cb-1"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let vb: Value = serde_json::from_str(&cb.output).unwrap();
-    assert!(vb["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-    assert!(vb.get("delta_read").is_none());
-
-    // Version change -> changed_diff
-    let mut modified_lines = sample_lines.clone();
-    modified_lines[7] = "line 8 EDITED".to_owned();
-    std::fs::write(root.join("delta_test.txt"), modified_lines.join("\n")).unwrap();
-    runner_a.on_turn_start();
-    let c_diff = runner_a
-        .execute(
-            CallId::new("ca-diff"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 15 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v_diff: Value = serde_json::from_str(&c_diff.output).unwrap();
-    assert_eq!(v_diff["delta_read"]["status"], "changed_diff");
-    assert!(v_diff["delta_read"]["diff"].as_str().unwrap().contains("+ 8: line 8 EDITED"));
-
-    // Compaction invalidates -> full read again
-    runner_a.on_context_invalidated("skeletal_handoff");
-    let c_after_compact = runner_a
-        .execute(
-            CallId::new("ca-compact"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    let v_after_compact: Value = serde_json::from_str(&c_after_compact.output).unwrap();
-    assert!(v_after_compact["numbered_content"].as_str().unwrap().contains("8: line 8 EDITED"));
-    assert!(v_after_compact.get("delta_read").is_none());
-
-    // Model switch invalidates -> full read again
-    let c_hit = runner_a
-        .execute(
-            CallId::new("ca-hit2"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert_eq!(
-        serde_json::from_str::<Value>(&c_hit.output).unwrap()["delta_read"]["status"],
-        "unchanged_ref"
-    );
-    runner_a.on_turn_session_state(1, "model-2");
-    let c_after_model = runner_a
-        .execute(
-            CallId::new("ca-model"),
-            "read".into(),
-            json!({ "path": "delta_test.txt", "start": 1, "end": 10 }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(serde_json::from_str::<Value>(&c_after_model.output).unwrap().get("delta_read").is_none());
-
-    // 4. PTC h.read path via run_code
-    let mut ptc_features = HarnessFeatures::ultra_saver();
-    ptc_features.apply_patch(&HarnessFeaturesPatch {
-        delta_read: Some(true),
-        ..Default::default()
-    });
-    let runner_ptc = SessionToolRunner::new(
-        "s-delta-ptc".into(),
-        "isolated".into(),
-        root.clone(),
-        f.service.store.clone(),
-        Arc::new(Mutex::new(ptc_features)),
-        Arc::new(Mutex::new("auto_approve".into())),
-        f.service.dispatcher.clone(),
-        f.service.permissions.clone(),
-    );
-    runner_ptc.on_turn_session_state(1, "model-1");
-    runner_ptc.on_turn_start(); // turn 1
-
-    let ptc1 = runner_ptc
-        .execute(
-            CallId::new("cp-1"),
-            "run_code".into(),
-            json!({ "code": "return await h.read('delta_test.txt', { start: 1, end: 10 });", "rationale": "Read delta_test.txt lines 1-10 in turn 1 for delta-read test." }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!ptc1.is_error, "ptc1 failed: {}", ptc1.output);
-    let pv1: Value = serde_json::from_str(&ptc1.output).unwrap();
-    assert!(pv1["value"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-    assert!(pv1["value"].get("delta_read").is_none());
-
-    runner_ptc.on_turn_start(); // turn 2
-    let ptc2 = runner_ptc
-        .execute(
-            CallId::new("cp-2"),
-            "run_code".into(),
-            json!({
-                "code": "const hit = await h.read('delta_test.txt', { start: 1, end: 10 }); const forced = await h.read('delta_test.txt', { start: 1, end: 10, force: true }); return { hit, forced };",
-                "rationale": "Re-read delta_test.txt in turn 2 to verify unchanged_ref and force=true."
-            }),
-            CancellationToken::new(),
-        )
-        .await;
-    assert!(!ptc2.is_error, "ptc2 failed: {}", ptc2.output);
-    let pv2: Value = serde_json::from_str(&ptc2.output).unwrap();
-    // h.read 不投影：模型只看到程序打印的部分，台账无法判断哪些行真被看过（long4 dr-3）。
-    // h.read is never projected: the ledger cannot know which lines the model actually saw.
-    assert!(pv2["value"]["hit"].get("delta_read").is_none());
-    assert!(pv2["value"]["hit"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-    assert!(pv2["value"]["forced"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
-
-    f.shutdown().await;
-}
-
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_h_bash_carries_js_additive_fields() {
     let f = Fixture::new();
@@ -3955,7 +3352,6 @@ async fn run_code_h_bash_carries_js_additive_fields() {
     let feat = Arc::new(Mutex::new({
         let mut ft = HarnessFeatures::ultra_saver();
         ft.enable_rationale = false;
-        ft.pytest_summary = true;
         ft.trace_bundling = true;
         ft.receipt_facts = true;
         ft

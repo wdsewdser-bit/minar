@@ -15,7 +15,6 @@ mod model_view;
 pub mod output_summary;
 pub mod preflight;
 pub mod proof_carrying_patch;
-pub mod delta_read;
 pub mod receipt_facts;
 pub mod run_code;
 pub mod targeted_verify;
@@ -61,7 +60,7 @@ pub use exec::{
 };
 pub use jobs::{CancelToken, JobKind, JobRecord, JobRegistry, JobState};
 pub use model_view::{
-    compact_file_mutation_ack, fold_failed_bash_in_run_code_logs, fold_failed_bash_in_run_code_value,
+    compact_file_mutation_ack,
     logs_truncated_hint, object_object_log_hint, project_file_mutation_ack,
     project_run_code_logs_for_model, project_tool_result,
     project_tool_result_js_additive, project_tool_result_with_context,
@@ -80,7 +79,6 @@ pub use targeted_verify::{
     DEFAULT_VERIFY_MAX_CAPTURE_BYTES, DEFAULT_VERIFY_TARGETS_TIMEOUT_MS,
     MAX_VERIFY_TARGETS_TIMEOUT_MS, TARGETED_VERIFY_SCOPE, TARGETED_VERIFY_SCOPE_NOTE,
 };
-pub use delta_read::DeltaReadLedger;
 pub use receipt_facts::{
     capture_workspace_snapshot, detect_selector_flags, is_generated_or_env_artifact,
     project_receipt_facts_for_tool, rebuild_receipt_facts, rebuild_receipt_facts_from_tool_states,
@@ -90,8 +88,8 @@ pub use receipt_facts::{
     ReceiptRebuildInput, ReceiptToolRecord, VerifiedCoverageFact, WorkspaceTreeSnapshot,
 };
 pub use output_summary::{
-    clamp_snippet_chars, normalize_summary_path, project_bash_output_summary, FailureSnippet,
-    StructuredOutputSummary, SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
+    clamp_snippet_chars, normalize_summary_path, FailureSnippet,
+    SummaryCounts, MAX_FAILURE_ITEMS, MAX_FAILURE_SNIPPET_CHARS,
 };
 pub use preflight::{
     classify_node_output, classify_rustfmt_output, detect_rust_edition,

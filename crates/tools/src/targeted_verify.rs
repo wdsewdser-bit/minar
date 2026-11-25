@@ -13,7 +13,7 @@ use harness_types::{BlobRef, HarnessFeatures};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::exec::{combine_streams, execute_bash, BashOptions, BashShell, ExecStatus};
+use crate::exec::{combine_streams, execute_bash, BashOptions, BashShell};
 use crate::jobs::{CancelToken, JobRegistry};
 use crate::output_summary::{
     normalize_summary_path, parse_pytest_detailed, strip_ansi, FailureSnippet, SummaryCounts,
@@ -295,32 +295,10 @@ pub fn execute_verify_targets(
         store,
     )?;
 
-    let status_str = match bash_res.status {
-        ExecStatus::Succeeded => "succeeded",
-        ExecStatus::Failed => "failed",
-        ExecStatus::TimedOut => "timed_out",
-        ExecStatus::Cancelled => "cancelled",
-    };
     let capture_truncated = bash_res.stdout_truncated || bash_res.stderr_truncated;
     let full_text = combine_streams(&bash_res.stdout, &bash_res.stderr);
-    let raw_chars = full_text.chars().count();
     let clean_text = strip_ansi(&full_text);
-    let dummy_ref = bash_res.output_ref.clone().unwrap_or_else(|| BlobRef {
-        blake3: String::new(),
-        rev_short: String::new(),
-        bytes: 0,
-        media_type: String::new(),
-    });
-
-    let detailed = parse_pytest_detailed(
-        &clean_text,
-        status_str,
-        bash_res.exit_code,
-        capture_truncated,
-        &dummy_ref,
-        raw_chars,
-        true,
-    );
+    let detailed = parse_pytest_detailed(&clean_text, bash_res.exit_code, true);
 
     let (
         parsed_ok,
@@ -334,10 +312,10 @@ pub fn execute_verify_targets(
         Some(d) => (
             true,
             d.passed_tests,
-            d.summary.failed_tests,
+            d.failed_tests,
             d.skipped_tests,
-            d.summary.counts,
-            d.summary.failures,
+            d.counts,
+            d.failures,
             d.no_tests_ran,
         ),
         None => (

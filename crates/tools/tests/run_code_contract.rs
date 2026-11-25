@@ -630,162 +630,6 @@ fn evidence_slice_in_run_code_covers_range_bounds_clip_acl_corruption_truncation
 }
 
 #[test]
-fn p1b_pytest_summary_in_run_code_and_evidence_slice_roundtrip() {
-    let (_dir, ws, mut gw) = new_gateway_harness();
-    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
-
-    // Write a helper script in workspace that outputs realistic pytest logs for each case and exits with the right code
-    let gen_script = r#"
-const mode = process.argv[2];
-if (mode === "v_pass") {
-  console.log("============================= test session starts =============================");
-  console.log("platform win32 -- Python 3.12.2, pytest-8.3.2");
-  console.log("rootdir: D:\\repo");
-  console.log("collected 2 items\n");
-  console.log("tests\\test_ok.py::test_a PASSED                                         [ 50%]");
-  console.log("tests\\test_ok.py::test_b SKIPPED (reason)                               [100%]\n");
-  console.log("======================== 1 passed, 1 skipped in 0.03s =========================");
-  process.exit(0);
-} else if (mode === "q_fail") {
-  console.log(".F                                                                       [100%]");
-  console.log("================================== FAILURES ===================================");
-  console.log("_________________________________ test_broken _________________________________");
-  console.log("    def test_broken():");
-  console.log(">       assert 1 == 2, 'mismatch in test_broken'");
-  console.log("E       AssertionError: mismatch in test_broken");
-  console.log("E       assert 1 == 2");
-  console.log("tests\\sub\\test_mod.py:27: AssertionError");
-  console.log("=========================== short test summary info ===========================");
-  console.log("FAILED tests\\sub\\test_mod.py::test_broken - AssertionError: mismatch in test_broken");
-  console.log("1 failed, 1 passed in 0.05s");
-  process.exit(1);
-} else if (mode === "collect_err") {
-  console.log("============================= test session starts =============================");
-  console.log("rootdir: D:\\repo");
-  console.log("collected 0 items / 1 error\n");
-  console.log("=================================== ERRORS ====================================");
-  console.log("___________________ ERROR collecting tests\\bad\\test_syntax.py _________________");
-  console.log("tests\\bad\\test_syntax.py:9: in <module>");
-  console.log("    import missing_pkg");
-  console.log("E   ModuleNotFoundError: No module named 'missing_pkg'");
-  console.log("=========================== short test summary info ===========================");
-  console.log("ERROR tests\\bad\\test_syntax.py");
-  console.log("============================== 1 error in 0.04s ===============================");
-  process.exit(2);
-} else if (mode === "truncated") {
-  console.log("============================= test session starts =============================");
-  console.log("rootdir: D:\\repo");
-  console.log("collected 4 items\n");
-  console.log("tests\\test_trunc.py::test_1 PASSED                                      [ 25%]");
-  console.log("tests\\test_trunc.py::test_2 FAILED                                      [ 50%]");
-  console.log("================================== FAILURES ===================================");
-  console.log("___________________________________ test_2 ____________________________________");
-  console.log(">       assert False");
-  console.log("E       AssertionError");
-  console.log("tests\\test_trunc.py:14: AssertionError");
-  process.exit(1);
-} else {
-  console.log("plain non-pytest command output line 1\nline 2");
-  process.exit(1);
-}
-"#;
-    fs::write(ws.join("emit_pytest.js"), gen_script).unwrap();
-
-    // 1. With pytest_summary = false (default): no summary fields are injected
-    let off_res = runner
-        .exec(
-            "p1b-off",
-            r#"return await h.bash("node emit_pytest.js q_fail");"#,
-            Some(10000),
-            None,
-            &mut gw,
-        )
-        .unwrap();
-    assert!(off_res.ok);
-    assert!(off_res.value.get("parsed_ok").is_none());
-    assert!(off_res.value.get("summary").is_none());
-    assert_eq!(off_res.value["status"], "failed");
-    assert_eq!(off_res.value["exit_code"], 1);
-
-    // 2. Enable pytest_summary = true and verify all 6 scenarios + evidence_slice recovery
-    let mut feat = gw.features().clone();
-    feat.pytest_summary = true;
-    gw.set_features(feat);
-
-    let on_res = runner
-        .exec(
-            "p1b-on",
-            r#"
-                const vPass = await h.bash("node emit_pytest.js v_pass");
-                const qFail = await h.bash("node emit_pytest.js q_fail");
-                const collErr = await h.bash("node emit_pytest.js collect_err");
-                const trunc = await h.bash("node emit_pytest.js truncated");
-                const unparsed = await h.bash("node emit_pytest.js unparsed");
-                const slice = await h.evidence_slice({ ref: qFail.evidence_ref, offset: 0, limit: 8192 });
-                return { vPass, qFail, collErr, trunc, unparsed, sliceText: slice.text };
-            "#,
-            Some(25000),
-            None,
-            &mut gw,
-        )
-        .unwrap();
-    assert!(on_res.ok, "p1b-on failed: {:?}", on_res.error);
-    let v = &on_res.value;
-
-    // v_pass
-    assert_eq!(v["vPass"]["status"], "succeeded");
-    assert_eq!(v["vPass"]["exit_code"], 0);
-    assert_eq!(v["vPass"]["parsed_ok"], true);
-    assert_eq!(v["vPass"]["summary"]["passed"], 1);
-    assert_eq!(v["vPass"]["summary"]["skipped"], 1);
-    assert_eq!(v["vPass"]["summary"]["failed"], 0);
-
-    // q_fail + evidence_slice recovery
-    assert_eq!(v["qFail"]["status"], "failed");
-    assert_eq!(v["qFail"]["exit_code"], 1);
-    assert_eq!(v["qFail"]["parsed_ok"], true);
-    assert_eq!(v["qFail"]["summary"]["passed"], 1);
-    assert_eq!(v["qFail"]["summary"]["failed"], 1);
-    assert_eq!(
-        v["qFail"]["summary"]["failed_tests"],
-        serde_json::json!(["tests/sub/test_mod.py::test_broken"])
-    );
-    assert!(v["qFail"]["raw_chars"].as_u64().unwrap() > 0);
-    assert!(v["qFail"]["summary_chars"].as_u64().unwrap() > 0);
-    assert!(v["sliceText"]
-        .as_str()
-        .unwrap()
-        .contains("_______________________________ test_broken _______________________________"));
-
-    // collect_err
-    assert_eq!(v["collErr"]["status"], "failed");
-    assert_eq!(v["collErr"]["exit_code"], 2);
-    assert_eq!(v["collErr"]["parsed_ok"], true);
-    assert_eq!(v["collErr"]["summary"]["errors"], 1);
-    assert_eq!(
-        v["collErr"]["summary"]["failed_tests"],
-        serde_json::json!(["tests/bad/test_syntax.py"])
-    );
-
-    // truncated
-    assert_eq!(v["trunc"]["parsed_ok"], true);
-    assert_eq!(v["trunc"]["summary"]["truncated"], true);
-    assert_eq!(
-        v["trunc"]["summary"]["failed_tests"],
-        serde_json::json!(["tests/test_trunc.py::test_2"])
-    );
-
-    // unparsed -> fail-open
-    assert_eq!(v["unparsed"]["parsed_ok"], false);
-    assert_eq!(v["unparsed"]["status"], "failed");
-    assert_eq!(v["unparsed"]["exit_code"], 1);
-    assert!(v["unparsed"]["output"]
-        .as_str()
-        .unwrap()
-        .contains("plain non-pytest command output line 1"));
-}
-
-#[test]
 fn p3_targeted_verify_all_scenarios_baseline_timeout_nomatch_and_evidence_slice() {
     use harness_types::features::{tool_surface_for_features, HarnessFeatures};
 
@@ -1526,7 +1370,7 @@ fn p0b_runner_dedupes_console_and_return_while_preserving_js_semantics_and_rust_
 }
 
 #[test]
-fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_fold_in_run_code() {
+fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_in_run_code() {
     let (dir, ws_path, mut gw) = new_gateway_harness();
     fs::write(ws_path.join("p1a_fail.js"), "console.log('out'); console.error('TAIL_FAIL'); process.exit(1);
 ").unwrap();
@@ -1564,7 +1408,7 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
     assert_eq!(r1.value["head"]["slice_end"], 6);
     assert_eq!(r1.value["bareCode"], "INVALID_ARGUMENT");
 
-    // Failed bash default (failed_bash_fold=false) keeps stdout/stderr and attaches evidence_handle + evidence_hint
+    // Failed bash keeps stdout/stderr and attaches an evidence handle and hint.
     let r_fail_off = runner
         .exec(
             "p1a-fail-off",
@@ -1581,14 +1425,9 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
     assert!(r_fail_off.value.get("stdout").is_some());
     assert!(r_fail_off.value.get("stderr").is_some());
 
-    // Enable failed_bash_fold = true: JS still receives full stdout/stderr (dual-view invariant),
-    // while model-view folding folds stdout/stderr on exit when evidence_handle + output_ref exist.
-    let mut feat = gw.features().clone();
-    feat.failed_bash_fold = true;
-    gw.set_features(feat);
-    let r_fail_on = runner
+    let r_fail_with_tail = runner
         .exec(
-            "p1a-fail-on",
+            "p1a-fail-with-tail",
             r#"
                 const b = await h.bash("node p1a_fail.js");
                 const t = await h.evidence_slice({ handle: b.evidence_handle, anchor: "tail", limit: 64 });
@@ -1599,18 +1438,13 @@ fn p1a_evidence_handle_tail_utf8_bare_blake3_rejected_fail_open_and_failed_bash_
             &mut gw,
         )
         .unwrap();
-    assert!(r_fail_on.ok);
-    assert!(r_fail_on.value["b"].get("stdout").is_some());
-    assert!(r_fail_on.value["b"].get("stderr").is_some());
-    assert!(r_fail_on.value["stdoutLen"].as_u64().unwrap() > 0);
-    assert!(r_fail_on.value["stderrLen"].as_u64().unwrap() > 0);
-    assert!(r_fail_on.value["t"]["text"].as_str().unwrap().contains("TAIL_FAIL"));
-    assert_eq!(r_fail_on.value["t"]["streams_merged_not_interleaved"], true);
-    let mut folded_model_val = r_fail_on.value.clone();
-    assert!(harness_tools::fold_failed_bash_in_run_code_value(&mut folded_model_val));
-    assert!(folded_model_val["b"].get("stdout").is_none());
-    assert!(folded_model_val["b"].get("stderr").is_none());
-
+    assert!(r_fail_with_tail.ok);
+    assert!(r_fail_with_tail.value["b"].get("stdout").is_some());
+    assert!(r_fail_with_tail.value["b"].get("stderr").is_some());
+    assert!(r_fail_with_tail.value["stdoutLen"].as_u64().unwrap() > 0);
+    assert!(r_fail_with_tail.value["stderrLen"].as_u64().unwrap() > 0);
+    assert!(r_fail_with_tail.value["t"]["text"].as_str().unwrap().contains("TAIL_FAIL"));
+    assert_eq!(r_fail_with_tail.value["t"]["streams_merged_not_interleaved"], true);
     // Big blob missing -> fail-open EVIDENCE_UNAVAILABLE
     let r_big = runner
         .exec(
@@ -1803,7 +1637,6 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
         r_lines.dropped_log_calls,
         r_lines.dropped_error_calls,
         false,
-        false,
     );
     assert_eq!(model_logs_lines.len(), 501);
     assert_eq!(
@@ -1844,7 +1677,6 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
         r_chars.dropped_log_calls,
         r_chars.dropped_error_calls,
         false,
-        false,
     );
     assert_eq!(
         model_logs_chars.last().unwrap(),
@@ -1875,7 +1707,6 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
         r_clean.logs_truncated,
         r_clean.dropped_log_calls,
         r_clean.dropped_error_calls,
-        false,
         false,
     );
     assert!(matches!(model_logs_clean, std::borrow::Cow::Borrowed(_)));
@@ -1908,38 +1739,4 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
     assert_eq!(legacy.logs_truncated, None);
     assert_eq!(legacy.dropped_log_calls, None);
     assert_eq!(legacy.dropped_error_calls, None);
-}
-
-#[test]
-fn compact_grep_view_projects_printed_and_returned_grep_only_when_enabled() {
-    let (_dir, ws, mut gw) = new_gateway_harness();
-    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
-    fs::write(ws.join("cg_sample.py"), "a = 1\ndef needle():\n    return 2\nb = 3\n").unwrap();
-    let code = r#"
-        const g = await h.grep("needle", { path: "cg_sample.py", context_lines: 1 });
-        console.log(g);
-        console.log(g.matches);
-        return { g, first: g.matches[0], line: g.matches[0].line, ctx: g.matches[0].before[0].text };
-    "#;
-    let off = runner.exec("cg-off", code, Some(10000), None, &mut gw).unwrap();
-    assert!(off.ok, "{:?}", off.error);
-    assert!(off.value["g"]["matches"][0].is_object());
-    assert!(off.logs[0].contains("\"before\""));
-
-    let mut feat = gw.features().clone();
-    feat.compact_grep_view = true;
-    gw.set_features(feat);
-    let on = runner.exec("cg-on", code, Some(10000), None, &mut gw).unwrap();
-    assert!(on.ok, "{:?}", on.error);
-    // JS field access is unchanged.
-    assert_eq!(on.value["line"], 2);
-    assert_eq!(on.value["ctx"], "a = 1");
-    let m = on.value["g"]["matches"][0].as_str().expect("compact match string");
-    assert!(m.starts_with("cg_sample.py:2"), "{m}");
-    assert!(m.contains("\n 1: a = 1") && m.contains("\n>2: def needle():") && m.contains("\n 3:     return 2"), "{m}");
-    assert!(on.value["first"].is_string());
-    assert_eq!(on.value["g"]["total_matches"], 1);
-    assert!(!on.logs[0].contains("\"before\""), "{}", on.logs[0]);
-    assert!(!on.logs[1].contains("\"before\""), "{}", on.logs[1]);
-    assert!(on.logs.join("").len() < off.logs.join("").len());
 }

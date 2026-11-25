@@ -96,14 +96,10 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   assert.equal(PRESET_FEATURES.vanilla_classic.soft_gate, false);
 
   const experimentalKeys = [
-    "pytest_summary",
     "targeted_verify",
     "trace_bundling",
     "proof_carrying_patch",
-    "failed_bash_fold",
     "receipt_facts",
-    "delta_read",
-    "run_code_desc_v2",
     "agy_gateway",
   ] as const;
   // AGY 常驻默认开启（vanilla_classic 全关）/ AGY resident on by default except vanilla_classic.
@@ -140,7 +136,6 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     features: sparseFromBackend,
   });
   assert.equal(nextState.activePreset, "ultra_saver");
-  assert.equal(nextState.features.delta_read, false);
   assert.equal(nextState.features.soft_gate, true);
 
   for (const key of ["compact_edit_ack", "object_object_hint"] as const) {
@@ -156,14 +151,10 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     ...base,
     enable_browser: false,
     soft_gate: false,
-    pytest_summary: true,
     targeted_verify: true,
     trace_bundling: true,
     proof_carrying_patch: true,
-    failed_bash_fold: true,
     receipt_facts: true,
-    delta_read: true,
-    run_code_desc_v2: true,
     agy_resident: false,
     agy_gateway: true,
     compact_edit_ack: true,
@@ -175,14 +166,10 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
     patch: {
       enable_browser: false,
       soft_gate: false,
-      pytest_summary: true,
       targeted_verify: true,
       trace_bundling: true,
       proof_carrying_patch: true,
-      failed_bash_fold: true,
       receipt_facts: true,
-      delta_read: true,
-      run_code_desc_v2: true,
       agy_resident: false,
       agy_gateway: true,
       compact_edit_ack: true,
@@ -196,8 +183,6 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   }
   const settingsSrc = readFileSync(new URL("../src/Settings.tsx", import.meta.url), "utf8");
   assert.ok(settingsSrc.includes("实验功能"), "Settings.tsx should include 实验功能 group");
-  assert.ok(settingsSrc.includes("实验性，仅经典工具模式生效，run_code 模式下不起作用"), "delta_read description mismatch");
-  assert.ok(settingsSrc.includes("A/B 归因用"), "run_code_desc_v2 description mismatch");
   assert.ok(settingsSrc.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");
   assert.ok(settingsSrc.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
   assert.ok(settingsSrc.includes("默认开"), "soft_gate / enable_browser default-on note missing");

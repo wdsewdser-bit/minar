@@ -652,24 +652,21 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn pinned_catalog_follows_session_run_code_desc_v2() {
+    async fn pinned_catalog_includes_session_run_code_feature_notes() {
         let srv = AgyMcpServer::new();
-        srv.register_session("v2", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
+        srv.register_session("extras", PathBuf::from("."), Arc::new(EchoToolRunner::default()));
         let desc = |features: &harness_types::HarnessFeatures| {
-            let pinned = srv.pin_tools("v2", &harness_types::features::tool_surface_for_features(features)).unwrap();
+            let pinned = srv.pin_tools("extras", &harness_types::features::tool_surface_for_features(features)).unwrap();
             pinned.tools.iter().find(|t| t["name"] == "run_code").unwrap()["description"].as_str().unwrap().to_owned()
         };
-        let mut on = harness_types::HarnessFeatures::ultra_saver();
-        on.run_code_desc_v2 = true;
-        let off = harness_types::HarnessFeatures::ultra_saver();
-        assert_eq!(desc(&on), harness_types::features::RUN_CODE_DESCRIPTION_V2.trim_end());
-        assert_ne!(desc(&off), desc(&on));
-        // 按开关追加的字段说明也要进桥目录 / Feature notes reach the bridge catalog too.
-        let mut extras = harness_types::HarnessFeatures::ultra_saver();
+        let base = harness_types::HarnessFeatures::ultra_saver();
+        assert_eq!(desc(&base), harness_types::features::RUN_CODE_DESCRIPTION.trim_end());
+        // Feature notes reach the pinned bridge catalog too.
+        let mut extras = base.clone();
         extras.receipt_facts = true;
         extras.targeted_verify = true;
         let with_notes = desc(&extras);
-        assert!(with_notes.starts_with(&desc(&off)));
+        assert!(with_notes.starts_with(&desc(&base)));
         assert!(with_notes.contains("receipt_facts") && with_notes.contains("h.verify_targets"));
     }
 
