@@ -565,6 +565,21 @@ pub(super) fn model_view_run_code_logs<'a>(
     )
 }
 
+/// Audit/UI-only: record runner log drops on the tool.state payload (absent when nothing was dropped).
+pub(super) fn annotate_log_truncation(
+    payload: &mut Value,
+    logs_truncated: Option<bool>,
+    dropped_log_calls: Option<u64>,
+    dropped_error_calls: Option<u64>,
+) {
+    if logs_truncated != Some(true) {
+        return;
+    }
+    payload["logs_truncated"] = json!(true);
+    payload["dropped_log_calls"] = json!(dropped_log_calls.unwrap_or(0));
+    payload["dropped_error_calls"] = json!(dropped_error_calls.unwrap_or(0));
+}
+
 pub(super) fn format_run_code_failure_json(
     err: &RunCodeErrorInfo,
     logs: &[String],
@@ -908,6 +923,18 @@ mod model_view_changes_tests {
         assert!(projected.last().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
         let off = HarnessFeatures { object_object_hint: false, ..features };
         assert!(matches!(model_view_run_code_logs(&raw, &off, None, None, None), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn annotate_log_truncation_only_when_dropped() {
+        let mut clean = json!({"state": "completed"});
+        annotate_log_truncation(&mut clean, None, None, None);
+        assert!(clean.get("logs_truncated").is_none());
+        let mut v = json!({"state": "failed"});
+        annotate_log_truncation(&mut v, Some(true), Some(3), Some(1));
+        assert_eq!(v["logs_truncated"], true);
+        assert_eq!(v["dropped_log_calls"], 3);
+        assert_eq!(v["dropped_error_calls"], 1);
     }
 
     #[test]

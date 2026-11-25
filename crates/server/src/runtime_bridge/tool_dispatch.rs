@@ -812,21 +812,28 @@ impl SessionToolRunner {
                                 let out_str = serde_json::to_string(&out_val)
                                     .unwrap_or_else(|_| "{}".to_owned());
                                 let display = super::tool_display::build_tool_display(&name, &out_val);
+                                let mut state_payload = json!({
+                                    "call_id": call_id.as_str(),
+                                    "state": "completed",
+                                    "name": name,
+                                    "effect_class": effect_class,
+                                    "output": out_str.chars().take(16000).collect::<String>(),
+                                    "output_truncated": out_str.chars().count() > 16000,
+                                    "display": display,
+                                    "h_summary": summary,
+                                });
+                                super::run_code_host::annotate_log_truncation(
+                                    &mut state_payload,
+                                    outcome.logs_truncated,
+                                    outcome.dropped_log_calls,
+                                    outcome.dropped_error_calls,
+                                );
                                 append_observed_event(
                                     &dispatcher,
                                     &session_id,
                                     "tool.state",
                                     None,
-                                    json!({
-                                        "call_id": call_id.as_str(),
-                                        "state": "completed",
-                                        "name": name,
-                                        "effect_class": effect_class,
-                                        "output": out_str.chars().take(16000).collect::<String>(),
-                                        "output_truncated": out_str.chars().count() > 16000,
-                                        "display": display,
-                                        "h_summary": summary,
-                                    }),
+                                    state_payload,
                                     None,
                                     auth::now_ms(),
                                 );
@@ -911,14 +918,23 @@ impl SessionToolRunner {
                                     &session_id,
                                     "tool.state",
                                     None,
-                                    json!({
-                                        "call_id": call_id.as_str(),
-                                        "state": "failed",
-                                        "name": name,
-                                        "error": err_summary,
-                                        "effect_class": effect_class,
-                                        "h_summary": summary,
-                                    }),
+                                    {
+                                        let mut v = json!({
+                                            "call_id": call_id.as_str(),
+                                            "state": "failed",
+                                            "name": name,
+                                            "error": err_summary,
+                                            "effect_class": effect_class,
+                                            "h_summary": summary,
+                                        });
+                                        super::run_code_host::annotate_log_truncation(
+                                            &mut v,
+                                            outcome.logs_truncated,
+                                            outcome.dropped_log_calls,
+                                            outcome.dropped_error_calls,
+                                        );
+                                        v
+                                    },
                                     None,
                                     auth::now_ms(),
                                 );
