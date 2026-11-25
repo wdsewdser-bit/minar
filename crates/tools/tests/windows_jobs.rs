@@ -545,7 +545,12 @@ fn chinese_output_is_utf8_in_cmd_powershell_and_python_pipes() {
     let mut gw = ToolGateway::new(&fx.workspace_root, fx.open_store(), HarnessFeatures::vanilla_classic());
     for (shell, cmd) in [(BashShell::Cmd, "echo 中文验收"), (BashShell::PowerShell, "Write-Output 中文验收"), (BashShell::Cmd, r#"python -c "import sys; print('中文验收'); print('中文错误', file=sys.stderr)""#)] {
         let result = gw.bash(cmd, BashOptions {shell,..Default::default()}).unwrap();
-        assert_eq!(result.status, ExecStatus::Succeeded, "{}", result.stderr);
+        assert_eq!(
+            result.status,
+            ExecStatus::Succeeded,
+            "shell={shell:?} exit={:?} duration_ms={} stdout={:?} stderr={:?} output={:?}",
+            result.exit_code, result.duration_ms, result.stdout, result.stderr, result.output
+        );
         assert!(result.stdout.contains("中文验收"), "{}", result.stdout);
         assert!(!result.stdout_lossy);
         if cmd.starts_with("python") { assert!(result.stderr.contains("中文错误")); assert!(!result.stderr_lossy); }
@@ -675,7 +680,11 @@ exit 1
     assert_eq!(failed.exit_code, Some(1));
     assert!(!failed.compressed);
     let ctx = failed.error_context.expect("error_context must be present");
-    assert!(!ctx.snippets.is_empty());
+    assert!(
+        !ctx.snippets.is_empty(),
+        "exit={:?} duration_ms={} stdout={:?} stderr={:?} output={:?}",
+        failed.exit_code, failed.duration_ms, failed.stdout, failed.stderr, failed.output
+    );
     assert!(failed.output.contains("prefix-21")); // 10 lines before error line
     assert!(failed.output.contains("prefix-30"));
     assert!(failed.output.contains("TypeError: boom at runtime"));
