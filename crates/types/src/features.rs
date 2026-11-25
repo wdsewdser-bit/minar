@@ -959,6 +959,34 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
 #[cfg(test)]
 mod patch_completeness_tests {
     use super::*;
+
+    /// 每个布尔开关都必须能被补丁翻转：字段名从源码的 struct 定义解析，新增开关漏写 apply_patch 时这里失败。
+    /// Every bool switch must be flippable via patch; field names are parsed from the struct source.
+    #[test]
+    fn every_bool_field_is_applied_by_patch() {
+        let src = include_str!("features.rs");
+        let start = src.find("pub struct HarnessFeatures {").expect("struct");
+        let body = &src[start..start + src[start..].find("\n}").expect("struct end")];
+        let names: Vec<&str> = body
+            .lines()
+            .filter_map(|l| l.trim().strip_prefix("pub "))
+            .filter_map(|l| l.strip_suffix(": bool,"))
+            .collect();
+        assert!(names.len() >= 15, "parsed too few bool fields: {names:?}");
+        for base in [HarnessFeatures::vanilla_classic(), HarnessFeatures::ultra_saver()] {
+            let before = serde_json::to_value(&base).unwrap();
+            for name in &names {
+                let cur = before.get(*name).and_then(|v| v.as_bool()).unwrap_or(false);
+                let patch: HarnessFeaturesPatch =
+                    serde_json::from_value(serde_json::json!({ *name: !cur })).unwrap();
+                let mut f = base.clone();
+                f.apply_patch(&patch);
+                let after = serde_json::to_value(&f).unwrap();
+                let now = after.get(*name).and_then(|v| v.as_bool()).unwrap_or(false);
+                assert_eq!(now, !cur, "patch field {name} is not applied by apply_patch");
+            }
+        }
+    }
     /// 补丁必须能设 run_code_desc_v2（D1 A/B 依赖 session.create 的 features_override）。
     #[test]
     fn run_code_feature_notes_off_is_byte_identical_and_on_documents_fields() {
