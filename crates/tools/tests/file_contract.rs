@@ -2526,3 +2526,48 @@ fn r2_uuidv7_reopen_rollback_and_truncation_never_reuse_historical_ids() {
     assert!(history.len() >= 17);
 }
 
+
+/// 反斜杠路径、中文内容、CRLF 与 BOM：读、改、写都要逐字节保真。
+/// Backslash paths, CJK content, CRLF and BOM must round-trip byte-for-byte.
+#[test]
+fn backslash_path_cjk_crlf_and_bom_round_trip() {
+    let fx = TestFixture::new();
+    let bom_crlf = "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    10\r\n}\r\n";
+    fx.seed_file("src/nested/中文.rs", bom_crlf.as_bytes());
+
+    let store = fx.open_store();
+    let mut gw = ToolGateway::new(&fx.workspace_root, store, HarnessFeatures::balanced());
+    let _ = gw.bootstrap_session().expect("bootstrap session");
+
+    // 反斜杠路径与正斜杠路径指向同一文件、同一修订号。
+    let fwd = gw.read("src/nested/中文.rs", ReadOptions::default()).expect("read fwd");
+    let back = gw.read(r"src\nested\中文.rs", ReadOptions::default()).expect("read backslash");
+    assert_eq!(fwd.rev_short, back.rev_short);
+    assert_eq!(fwd.numbered_content, back.numbered_content);
+    assert_eq!(fwd.total_lines, 4);
+    assert!(fwd.numbered_content.contains("说明：中文注释"));
+
+    // 用反斜杠路径编辑：BOM 与 CRLF 必须保留。
+    let _edit = gw
+        .edit(
+            r"src\nested\中文.rs",
+            vec![EditHunk {
+                start: 3,
+                end: 3,
+                old_anchor: "    10".to_owned(),
+                new_text: "    42".to_owned(),
+            }],
+            &back.rev_short,
+        )
+        .expect("edit via backslash path");
+    let after = fx.read_disk("src/nested/中文.rs");
+    assert_eq!(
+        after,
+        "\u{feff}// 说明：中文注释\r\nfn 值() -> i32 {\r\n    42\r\n}\r\n".as_bytes()
+    );
+
+    // 反斜杠路径新建中文文件，写入内容逐字节落盘。
+    gw.write(r"src\nested\新建.txt", "第一行\r\n第二行\r\n", WriteOptions::default())
+        .expect("write via backslash path");
+    assert_eq!(fx.read_disk("src/nested/新建.txt"), "第一行\r\n第二行\r\n".as_bytes());
+}
