@@ -103,6 +103,11 @@ pub trait RunCodeHost: Send {
         args: Value,
         cancel: Option<CancelToken>,
     ) -> Result<Value, ToolsError>;
+
+    /// 打印 h.grep 结果时是否投影为紧凑文本 / Whether printed h.grep results use the compact view.
+    fn compact_grep_view(&self) -> bool {
+        false
+    }
 }
 
 impl RunCodeHost for ToolGateway {
@@ -131,6 +136,10 @@ impl RunCodeHost for ToolGateway {
         } else {
             Ok(val)
         }
+    }
+
+    fn compact_grep_view(&self) -> bool {
+        self.features().compact_grep_view
     }
 }
 
@@ -451,6 +460,7 @@ impl RunCodeRunner {
             "code": code,
             "timeout_ms": js_timeout_ms,
             "live_logs": cancel.as_ref().is_some_and(|token| token.job_output.is_some()),
+            "compact_grep": host.compact_grep_view(),
         });
 
         let mut reused_warm_process = was_alive;

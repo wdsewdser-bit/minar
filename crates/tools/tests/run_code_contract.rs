@@ -1909,3 +1909,37 @@ fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_ide
     assert_eq!(legacy.dropped_log_calls, None);
     assert_eq!(legacy.dropped_error_calls, None);
 }
+
+#[test]
+fn compact_grep_view_projects_printed_and_returned_grep_only_when_enabled() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    fs::write(ws.join("cg_sample.py"), "a = 1\ndef needle():\n    return 2\nb = 3\n").unwrap();
+    let code = r#"
+        const g = await h.grep("needle", { path: "cg_sample.py", context_lines: 1 });
+        console.log(g);
+        console.log(g.matches);
+        return { g, first: g.matches[0], line: g.matches[0].line, ctx: g.matches[0].before[0].text };
+    "#;
+    let off = runner.exec("cg-off", code, Some(10000), None, &mut gw).unwrap();
+    assert!(off.ok, "{:?}", off.error);
+    assert!(off.value["g"]["matches"][0].is_object());
+    assert!(off.logs[0].contains("\"before\""));
+
+    let mut feat = gw.features().clone();
+    feat.compact_grep_view = true;
+    gw.set_features(feat);
+    let on = runner.exec("cg-on", code, Some(10000), None, &mut gw).unwrap();
+    assert!(on.ok, "{:?}", on.error);
+    // JS field access is unchanged.
+    assert_eq!(on.value["line"], 2);
+    assert_eq!(on.value["ctx"], "a = 1");
+    let m = on.value["g"]["matches"][0].as_str().expect("compact match string");
+    assert!(m.starts_with("cg_sample.py:2"), "{m}");
+    assert!(m.contains("\n 1: a = 1") && m.contains("\n>2: def needle():") && m.contains("\n 3:     return 2"), "{m}");
+    assert!(on.value["first"].is_string());
+    assert_eq!(on.value["g"]["total_matches"], 1);
+    assert!(!on.logs[0].contains("\"before\""), "{}", on.logs[0]);
+    assert!(!on.logs[1].contains("\"before\""), "{}", on.logs[1]);
+    assert!(on.logs.join("").len() < off.logs.join("").len());
+}

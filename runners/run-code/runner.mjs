@@ -274,7 +274,7 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           } else {
             try {
               const parsed = _JSON_parse(resJson);
-              if ((tool === "h.read" || tool === "h.bash") && parsed !== null && typeof parsed === "object" && !_Array_isArray(parsed)) {
+              if ((tool === "h.read" || tool === "h.bash" || tool === "h.grep") && parsed !== null && typeof parsed === "object" && !_Array_isArray(parsed)) {
                 bridge("registerToolResult", tool, parsed);
               }
               resolve(parsed);
@@ -331,6 +331,10 @@ const SANDBOX_BOOTSTRAP = `"use strict";
           const kind = bridge("omitToolKeys", v);
           if (kind === 1 || kind === 2) {
             return cloneOmit(v, kind);
+          }
+          if (kind === 3) {
+            const projected = bridge("projectToolView", v);
+            if (typeof projected === "string") return _JSON_parse(projected);
           }
         }
         return v;
@@ -2121,15 +2125,36 @@ function buildSandbox(state) {
         if (
           state.active &&
           !state.revoked &&
-          (a === "h.read" || a === "h.bash") &&
+          (a === "h.read" || a === "h.bash" || (a === "h.grep" && state.compactGrep)) &&
           b !== null &&
           typeof b === "object" &&
           !Array.isArray(b)
         ) {
           state.toolResultViews.set(b, a);
+          if (a === "h.grep" && Array.isArray(b.matches)) {
+            for (const m of b.matches) {
+              if (m !== null && typeof m === "object" && !Array.isArray(m)) {
+                state.toolResultViews.set(m, "h.grep.match");
+              }
+            }
+          }
           return true;
         }
         return false;
+      }
+
+      case "projectToolView": {
+        if (a !== null && typeof a === "object") {
+          const tool = state.toolResultViews.get(a);
+          if (tool) {
+            try {
+              return JSON.stringify(projectToolResult(tool, a));
+            } catch {
+              return undefined;
+            }
+          }
+        }
+        return undefined;
       }
 
       case "omitToolKeys": {
@@ -2243,6 +2268,7 @@ function handleExec(msg) {
   const state = {
     callId,
     liveLogs: msg.live_logs === true,
+    compactGrep: msg.compact_grep === true,
     active: true,
     draining: false,
     revoked: false,

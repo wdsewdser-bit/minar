@@ -306,10 +306,49 @@ export function bashOutputMatches(raw) {
   return suffix.length === 0;
 }
 
-// Returns 0 (no projection), 1 (omit read content), or 2 (omit bash stdout/stderr).
+const GREP_MATCH_KEYS = new Set(["path", "line", "text", "rev_short", "before", "after"]);
+
+function isContextLine(c) {
+  return isPlainObject(c) && typeof c.line === "number" && (c.text === undefined || typeof c.text === "string");
+}
+
+function isCompactableGrepMatch(m) {
+  if (!isPlainObject(m) || typeof m.path !== "string" || typeof m.line !== "number") return false;
+  if (m.text !== undefined && typeof m.text !== "string") return false;
+  if (m.rev_short !== undefined && typeof m.rev_short !== "string") return false;
+  for (const k of Object.keys(m)) if (!GREP_MATCH_KEYS.has(k)) return false;
+  for (const side of ["before", "after"]) {
+    if (m[side] === undefined) continue;
+    if (!Array.isArray(m[side]) || !m[side].every(isContextLine)) return false;
+  }
+  return true;
+}
+
+// h.grep 命中的紧凑文本：无上下文时一行 `path:line @rev: text`，有上下文时表头加逐行 `  N: text`，命中行用 > 标出。
+// Compact text for one h.grep match; JS field access is unaffected (print-time view only).
+export function compactGrepMatch(m) {
+  if (!isCompactableGrepMatch(m)) return m;
+  const head = m.path + ":" + m.line + (m.rev_short ? " @" + m.rev_short : "");
+  const before = m.before || [];
+  const after = m.after || [];
+  if (before.length === 0 && after.length === 0) return head + ": " + (m.text ?? "");
+  const row = (c, mark) => mark + c.line + ": " + (c.text ?? "");
+  return [head, ...before.map((c) => row(c, " ")), row({ line: m.line, text: m.text }, ">"), ...after.map((c) => row(c, " "))].join("\n");
+}
+
+export function compactGrepResult(r) {
+  if (!isPlainObject(r) || !Array.isArray(r.matches)) return r;
+  const out = {};
+  for (const k of Object.keys(r)) out[k] = k === "matches" ? r.matches.map(compactGrepMatch) : r[k];
+  return out;
+}
+
+// Returns 0 (no projection), 1 (omit read content), 2 (omit bash stdout/stderr), or 3 (compact grep view).
 export function getOmittedToolKeysKind(toolName, raw) {
   try {
     if (!isPlainObject(raw)) return 0;
+    if (toolName === "h.grep" && Array.isArray(raw.matches)) return 3;
+    if (toolName === "h.grep.match" && isCompactableGrepMatch(raw)) return 3;
     if ((toolName === "read" || toolName === "h.read") && readBodyMatches(raw)) {
       return 1;
     }
@@ -325,6 +364,7 @@ export function getOmittedToolKeysKind(toolName, raw) {
 export function projectToolResult(toolName, raw) {
   const kind = getOmittedToolKeysKind(toolName, raw);
   if (kind === 0) return raw;
+  if (kind === 3) return toolName === "h.grep" ? compactGrepResult(raw) : compactGrepMatch(raw);
   const out = {};
   const keys = Object.keys(raw);
   for (let i = 0; i < keys.length; i++) {

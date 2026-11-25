@@ -264,6 +264,10 @@ impl HSummaryTracker {
 }
 
 impl RunCodeHost for SessionRunCodeHost {
+    fn compact_grep_view(&self) -> bool {
+        self.gateway.lock().expect("gateway").features().compact_grep_view
+    }
+
     fn call_tool(
         &mut self,
         tool: &str,

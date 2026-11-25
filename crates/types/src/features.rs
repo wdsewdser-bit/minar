@@ -61,6 +61,9 @@ pub struct HarnessFeatures {
     /// pytest/编译日志执行后结构化摘要投影（默认关闭）/ Post-execution structured summary projection for pytest/compile logs.
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_pytest_summary")]
     pub pytest_summary: bool,
+    /// 打印 h.grep 结果时投影成紧凑文本（默认关闭）/ Print h.grep results as compact text (default off).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub compact_grep_view: bool,
     /// 写后受控定向验证工具（默认关闭）/ Controlled post-write targeted verification (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_targeted_verify")]
     pub targeted_verify: bool,
@@ -118,6 +121,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             pytest_summary: false,
+            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
@@ -149,6 +153,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: true,
             pytest_summary: false,
+            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
@@ -180,6 +185,7 @@ impl HarnessFeatures {
             anti_slump_mode: AntiSlumpMode::Subagent,
             enable_bash_compress: false,
             pytest_summary: false,
+            compact_grep_view: false,
             targeted_verify: false,
             trace_bundling: false,
             proof_carrying_patch: false,
@@ -251,6 +257,9 @@ impl HarnessFeatures {
         }
         if let Some(v) = patch.pytest_summary {
             self.pytest_summary = v;
+        }
+        if let Some(v) = patch.compact_grep_view {
+            self.compact_grep_view = v;
         }
         if let Some(v) = patch.targeted_verify {
             self.targeted_verify = v;
@@ -327,6 +336,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_bash_compress: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_pytest_summary")]
     pub pytest_summary: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compact_grep_view: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_targeted_verify")]
     pub targeted_verify: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_trace_bundling")]
@@ -566,6 +577,9 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     let mut lines: Vec<&str> = Vec::new();
     if features.pytest_summary {
         lines.push("- h.bash results for pytest-style output also carry parsed_ok and summary {passed, failed, failed_tests, ...}; read b.summary before paging raw logs with h.evidence_slice.");
+    }
+    if features.compact_grep_view {
+        lines.push("- Printing or returning h.grep results shows each match as compact text (`path:line @rev: text`, context as `  N: text` with `>` on the hit); in JS the fields are still objects.");
     }
     if features.trace_bundling {
         lines.push("- When a failed h.bash prints a stack trace, the result carries trace_bundle {frames, folded_external_frames, truncated, evidence_ref}: workspace source snippets around each frame, so you need not re-read those files.");
@@ -956,8 +970,9 @@ mod patch_completeness_tests {
             .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
-        let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
+        let cases: [(fn(&mut HarnessFeatures), &str); 6] = [
             (|f| f.pytest_summary = true, "parsed_ok"),
+            (|f| f.compact_grep_view = true, "compact text"),
             (|f| f.trace_bundling = true, "trace_bundle"),
             (|f| f.receipt_facts = true, "receipt_facts"),
             (|f| f.targeted_verify = true, "h.verify_targets("),

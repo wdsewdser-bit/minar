@@ -62,6 +62,7 @@ const FLAG_DESC: Record<string, string> = {
   enable_bash_compress: "bash 退出码为 0 时静默折叠日志",
   soft_gate: "根据任务进展动态触发行为软闸门，减少无效循环（默认开）",
   pytest_summary: "pytest 或编译日志执行后提取结构化摘要投影（默认关）",
+  compact_grep_view: "打印 h.grep 结果时改成“路径:行号: 内容”的紧凑文本，JS 里字段不变（默认关）",
   targeted_verify: "修改文件后启用受控的定向验证工具（默认关）",
   trace_bundling: "报错时自动抽取失败堆栈帧附近的源码上下文（默认关）",
   proof_carrying_patch: "将补丁修改与验证证据进行版本绑定校验（默认关）",

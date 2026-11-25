@@ -21,6 +21,7 @@ export interface HarnessFeatures {
   anti_slump_mode: AntiSlumpMode;
   enable_bash_compress: boolean;
   pytest_summary: boolean;
+  compact_grep_view: boolean;
   targeted_verify: boolean;
   trace_bundling: boolean;
   proof_carrying_patch: boolean;
