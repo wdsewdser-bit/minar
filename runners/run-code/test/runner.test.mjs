@@ -1328,3 +1328,64 @@ test("h.read forwards force and fresh options to host RPC payload", async () => 
     await runner.close();
   }
 });
+
+test("B1: 500 logs followed by console.error records dropped_log_calls and dropped_error_calls", async () => {
+  const runner = new RunnerHarness();
+  try {
+    const res = await runner.exec(
+      "b1-line-budget",
+      `for (let i = 0; i < 500; i++) console.log("L" + i);
+       console.log("DROPPED_LOG");
+       console.error("TAIL_ERROR");
+       return "done";`
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.value, "done");
+    assert.equal(res.logs.length, 500);
+    assert.equal(res.logs_truncated, true);
+    assert.equal(res.dropped_log_calls, 2);
+    assert.equal(res.dropped_error_calls, 1);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("B1: single oversized log followed by console.error records dropped counts", async () => {
+  const runner = new RunnerHarness();
+  try {
+    const res = await runner.exec(
+      "b1-char-budget",
+      `console.log("x".repeat(256 * 1024 + 1));
+       console.error("TAIL_ERROR");
+       return "done";`
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.value, "done");
+    assert.equal(res.logs.length, 1);
+    assert.equal(res.logs_truncated, true);
+    assert.equal(res.dropped_log_calls, 1);
+    assert.equal(res.dropped_error_calls, 1);
+  } finally {
+    await runner.close();
+  }
+});
+
+test("B1: no dropped logs omits truncation fields from exec_result", async () => {
+  const runner = new RunnerHarness();
+  try {
+    const res = await runner.exec(
+      "b1-no-drop",
+      `console.log("hello");
+       console.error("warn-or-err");
+       return 42;`
+    );
+    assert.equal(res.ok, true);
+    assert.equal(res.value, 42);
+    assert.deepEqual(res.logs, ["hello", "[error] warn-or-err"]);
+    assert.equal("logs_truncated" in res, false);
+    assert.equal("dropped_log_calls" in res, false);
+    assert.equal("dropped_error_calls" in res, false);
+  } finally {
+    await runner.close();
+  }
+});

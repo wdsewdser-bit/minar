@@ -1689,8 +1689,12 @@ function buildSandbox(state) {
 
       case "log": {
         if (!state.active || state.revoked) return false;
-        if (state.logs.length >= MAX_LOG_LINES || state.logChars >= MAX_LOG_CHARS) return false;
         const level = typeof a === "string" ? a : "log";
+        if (state.logs.length >= MAX_LOG_LINES || state.logChars >= MAX_LOG_CHARS) {
+          state.droppedLogCalls += 1;
+          if (level === "error") state.droppedErrorCalls += 1;
+          return false;
+        }
         const text = typeof b === "string" ? b : String(b ?? "");
         const line = level === "log" ? text : `[${level}] ${text}`;
         state.logs.push(line);
@@ -2246,6 +2250,8 @@ function handleExec(msg) {
     revokedLateIpc: 0,
     logs: [],
     logChars: 0,
+    droppedLogCalls: 0,
+    droppedErrorCalls: 0,
     timerSeq: 0,
     handleSeq: 0,
     cryptoObjs: new Map(),
@@ -2284,6 +2290,14 @@ function handleExec(msg) {
     const durationMs = Number((process.hrtime.bigint() - startNs) / 1_000_000n);
     const extraDrained =
       Array.isArray(drainedRpcs) && drainedRpcs.length > 0 ? { drained_rpcs: drainedRpcs } : {};
+    const extraLogTruncation =
+      state.droppedLogCalls > 0
+        ? {
+            logs_truncated: true,
+            dropped_log_calls: state.droppedLogCalls,
+            dropped_error_calls: state.droppedErrorCalls,
+          }
+        : {};
 
     if (ok) {
       const jsonValue = payload === undefined ? null : payload;
@@ -2311,6 +2325,7 @@ function handleExec(msg) {
           duration_ms: durationMs,
           revoked_late_timers: state.revokedLateTimers,
           ...extraDrained,
+          ...extraLogTruncation,
         });
         return;
       }
@@ -2329,6 +2344,7 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraLogTruncation,
       });
     } else {
       writeMsg({
@@ -2340,6 +2356,7 @@ function handleExec(msg) {
         duration_ms: durationMs,
         revoked_late_timers: state.revokedLateTimers,
         ...extraDrained,
+        ...extraLogTruncation,
       });
     }
   }

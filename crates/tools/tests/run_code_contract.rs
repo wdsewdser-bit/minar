@@ -1770,3 +1770,142 @@ fn p1b_receipt_facts_offline_rebuild_from_real_workspace_and_tool_states() {
     assert_eq!(from_events.verified_coverage[0].counts.unwrap().passed, 1);
     assert!(from_events.verified_coverage[0].env_conditions.is_scoped_check);
 }
+
+#[test]
+fn b1_logs_truncated_reports_counts_and_model_hint_while_untruncated_is_byte_identical() {
+    let (_dir, _root, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+
+    // 1. 500 logs followed by extra log + console.error
+    let r_lines = runner
+        .exec(
+            "b1-e2e-lines",
+            r#"
+                for (let i = 0; i < 500; i++) console.log("L" + i);
+                console.log("DROPPED_LOG");
+                console.error("TAIL_ERROR");
+                return "ok";
+            "#,
+            Some(5000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_lines.ok, "b1-e2e-lines failed: {:?}", r_lines.error);
+    assert_eq!(r_lines.logs.len(), 500);
+    assert_eq!(r_lines.logs_truncated, Some(true));
+    assert_eq!(r_lines.dropped_log_calls, Some(2));
+    assert_eq!(r_lines.dropped_error_calls, Some(1));
+
+    let model_logs_lines = harness_tools::project_run_code_logs_for_model(
+        &r_lines.logs,
+        r_lines.logs_truncated,
+        r_lines.dropped_log_calls,
+        r_lines.dropped_error_calls,
+        false,
+        false,
+    );
+    assert_eq!(model_logs_lines.len(), 501);
+    assert_eq!(
+        model_logs_lines.last().unwrap(),
+        "[logs truncated: 2 console calls dropped, including 1 console.error]"
+    );
+    let model_json_lines = serde_json::to_string(&serde_json::json!({
+        "ok": r_lines.ok,
+        "value": r_lines.value,
+        "logs": model_logs_lines.as_ref(),
+    }))
+    .unwrap();
+    assert!(model_json_lines.contains("[logs truncated: 2 console calls dropped, including 1 console.error]"));
+
+    // 2. Single oversized log (> 256 KiB) followed by console.error
+    let r_chars = runner
+        .exec(
+            "b1-e2e-chars",
+            r#"
+                console.log("x".repeat(256 * 1024 + 1));
+                console.error("TAIL_ERROR");
+                return "ok";
+            "#,
+            Some(5000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_chars.ok, "b1-e2e-chars failed: {:?}", r_chars.error);
+    assert_eq!(r_chars.logs.len(), 1);
+    assert_eq!(r_chars.logs_truncated, Some(true));
+    assert_eq!(r_chars.dropped_log_calls, Some(1));
+    assert_eq!(r_chars.dropped_error_calls, Some(1));
+
+    let model_logs_chars = harness_tools::project_run_code_logs_for_model(
+        &r_chars.logs,
+        r_chars.logs_truncated,
+        r_chars.dropped_log_calls,
+        r_chars.dropped_error_calls,
+        false,
+        false,
+    );
+    assert_eq!(
+        model_logs_chars.last().unwrap(),
+        "[logs truncated: 1 console calls dropped, including 1 console.error]"
+    );
+
+    // 3. Untruncated control: fields are None and model output is byte-for-byte identical
+    let r_clean = runner
+        .exec(
+            "b1-e2e-clean",
+            r#"
+                console.log("hello");
+                console.error("err");
+                return 42;
+            "#,
+            Some(5000),
+            None,
+            &mut gw,
+        )
+        .unwrap();
+    assert!(r_clean.ok);
+    assert_eq!(r_clean.logs_truncated, None);
+    assert_eq!(r_clean.dropped_log_calls, None);
+    assert_eq!(r_clean.dropped_error_calls, None);
+
+    let model_logs_clean = harness_tools::project_run_code_logs_for_model(
+        &r_clean.logs,
+        r_clean.logs_truncated,
+        r_clean.dropped_log_calls,
+        r_clean.dropped_error_calls,
+        false,
+        false,
+    );
+    assert!(matches!(model_logs_clean, std::borrow::Cow::Borrowed(_)));
+    let raw_json = serde_json::to_string(&serde_json::json!({
+        "ok": r_clean.ok,
+        "value": r_clean.value,
+        "logs": &r_clean.logs,
+    }))
+    .unwrap();
+    let model_json = serde_json::to_string(&serde_json::json!({
+        "ok": r_clean.ok,
+        "value": r_clean.value,
+        "logs": model_logs_clean.as_ref(),
+    }))
+    .unwrap();
+    assert_eq!(model_json, raw_json);
+
+    // 4. Backward compatibility: legacy JSON without truncation fields deserializes as None
+    let legacy: harness_tools::RunCodeExecOutcome = serde_json::from_value(serde_json::json!({
+        "ok": true,
+        "value": 1,
+        "logs": ["a"],
+        "duration_ms": 1,
+        "wall_ms": 2,
+        "revoked_late_timers": 0,
+        "reused_warm_process": false,
+        "runner_pid": 123
+    }))
+    .unwrap();
+    assert_eq!(legacy.logs_truncated, None);
+    assert_eq!(legacy.dropped_log_calls, None);
+    assert_eq!(legacy.dropped_error_calls, None);
+}

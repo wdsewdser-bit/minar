@@ -82,6 +82,12 @@ pub struct RunCodeExecOutcome {
     pub error: Option<RunCodeErrorInfo>,
     #[serde(default)]
     pub logs: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub logs_truncated: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_log_calls: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dropped_error_calls: Option<u64>,
     pub duration_ms: u64,
     pub wall_ms: u64,
     pub revoked_late_timers: u64,
@@ -680,6 +686,9 @@ impl RunCodeRunner {
                                     .collect()
                             })
                             .unwrap_or_default();
+                        let logs_truncated = msg.get("logs_truncated").and_then(Value::as_bool);
+                        let dropped_log_calls = msg.get("dropped_log_calls").and_then(Value::as_u64);
+                        let dropped_error_calls = msg.get("dropped_error_calls").and_then(Value::as_u64);
                         let duration_ms = msg["duration_ms"].as_u64().unwrap_or(wall_ms);
                         let revoked_late_timers = msg["revoked_late_timers"].as_u64().unwrap_or(0);
 
@@ -688,6 +697,9 @@ impl RunCodeRunner {
                             value,
                             error,
                             logs,
+                            logs_truncated,
+                            dropped_log_calls,
+                            dropped_error_calls,
                             duration_ms,
                             wall_ms,
                             revoked_late_timers,

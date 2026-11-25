@@ -242,6 +242,49 @@ pub fn object_object_log_hint(logs: &[String]) -> Option<String> {
     ))
 }
 
+/// Format a concise model-visible hint when runner dropped console calls due to log budget.
+pub fn logs_truncated_hint(
+    logs_truncated: Option<bool>,
+    dropped_log_calls: Option<u64>,
+    dropped_error_calls: Option<u64>,
+) -> Option<String> {
+    if logs_truncated != Some(true) {
+        return None;
+    }
+    let dropped = dropped_log_calls.unwrap_or(0);
+    let errors = dropped_error_calls.unwrap_or(0);
+    Some(format!(
+        "[logs truncated: {dropped} console calls dropped, including {errors} console.error]"
+    ))
+}
+
+/// Project run_code logs for model consumption; returns Cow::Borrowed when unchanged.
+pub fn project_run_code_logs_for_model<'a>(
+    logs: &'a [String],
+    logs_truncated: Option<bool>,
+    dropped_log_calls: Option<u64>,
+    dropped_error_calls: Option<u64>,
+    failed_bash_fold: bool,
+    object_object_hint: bool,
+) -> Cow<'a, [String]> {
+    let mut projected = if failed_bash_fold && !logs.is_empty() {
+        Cow::Owned(fold_failed_bash_in_run_code_logs(logs))
+    } else {
+        Cow::Borrowed(logs)
+    };
+    if object_object_hint {
+        if let Some(hint) = object_object_log_hint(logs) {
+            projected.to_mut().push(hint);
+        }
+    }
+    if let Some(hint) =
+        logs_truncated_hint(logs_truncated, dropped_log_calls, dropped_error_calls)
+    {
+        projected.to_mut().push(hint);
+    }
+    projected
+}
+
 fn strip_unreachable_evidence_hint<'a>(
     tool_name: &str,
     features: &HarnessFeatures,

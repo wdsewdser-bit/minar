@@ -551,18 +551,18 @@ pub(super) fn model_view_applied_changes(
 pub(super) fn model_view_run_code_logs<'a>(
     logs: &'a [String],
     features: &HarnessFeatures,
+    logs_truncated: Option<bool>,
+    dropped_log_calls: Option<u64>,
+    dropped_error_calls: Option<u64>,
 ) -> std::borrow::Cow<'a, [String]> {
-    let mut projected = if features.failed_bash_fold && !logs.is_empty() {
-        std::borrow::Cow::Owned(harness_tools::fold_failed_bash_in_run_code_logs(logs))
-    } else {
-        std::borrow::Cow::Borrowed(logs)
-    };
-    if features.object_object_hint {
-        if let Some(hint) = harness_tools::object_object_log_hint(logs) {
-            projected.to_mut().push(hint);
-        }
-    }
-    projected
+    harness_tools::project_run_code_logs_for_model(
+        logs,
+        logs_truncated,
+        dropped_log_calls,
+        dropped_error_calls,
+        features.failed_bash_fold,
+        features.object_object_hint,
+    )
 }
 
 pub(super) fn format_run_code_failure_json(
@@ -900,14 +900,41 @@ mod model_view_changes_tests {
     #[test]
     fn object_hint_appends_only_to_model_logs_when_enabled() {
         let raw = vec!["[object Object]\n[object Object]\n[object Object]".to_owned()];
-        assert!(matches!(model_view_run_code_logs(&raw, &HarnessFeatures::default()), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(model_view_run_code_logs(&raw, &HarnessFeatures::default(), None, None, None), std::borrow::Cow::Borrowed(_)));
         let features = HarnessFeatures { object_object_hint: true, ..HarnessFeatures::default() };
-        let projected = model_view_run_code_logs(&raw, &features);
+        let projected = model_view_run_code_logs(&raw, &features, None, None, None);
         assert_eq!(&projected[..raw.len()], raw.as_slice());
         assert_eq!(projected.len(), raw.len() + 1);
         assert!(projected.last().unwrap().starts_with("提示：输出里有 3 处 [object Object]"));
         let off = HarnessFeatures { object_object_hint: false, ..features };
-        assert!(matches!(model_view_run_code_logs(&raw, &off), std::borrow::Cow::Borrowed(_)));
+        assert!(matches!(model_view_run_code_logs(&raw, &off, None, None, None), std::borrow::Cow::Borrowed(_)));
+    }
+
+    #[test]
+    fn logs_truncated_hint_appends_when_truncated_and_borrows_otherwise() {
+        let raw = vec!["ok".to_owned()];
+        assert!(matches!(
+            model_view_run_code_logs(&raw, &HarnessFeatures::default(), None, None, None),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        assert!(matches!(
+            model_view_run_code_logs(&raw, &HarnessFeatures::default(), Some(false), Some(0), Some(0)),
+            std::borrow::Cow::Borrowed(_)
+        ));
+        let projected = model_view_run_code_logs(
+            &raw,
+            &HarnessFeatures::default(),
+            Some(true),
+            Some(3),
+            Some(1),
+        );
+        assert_eq!(
+            projected.as_ref(),
+            &[
+                "ok".to_owned(),
+                "[logs truncated: 3 console calls dropped, including 1 console.error]".to_owned()
+            ]
+        );
     }
 
     #[test]

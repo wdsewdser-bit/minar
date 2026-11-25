@@ -834,7 +834,13 @@ impl SessionToolRunner {
                                 );
                                 // 模型只看 applied_changes 的精简视图与 failed_bash_fold 折叠视图；事件与界面保留完整信息。
                                 // The model sees the compact applied_changes view and folded failed-bash view; events and UI keep full data.
-                                let model_logs = super::run_code_host::model_view_run_code_logs(&outcome.logs, &features);
+                                let model_logs = super::run_code_host::model_view_run_code_logs(
+                                    &outcome.logs,
+                                    &features,
+                                    outcome.logs_truncated,
+                                    outcome.dropped_log_calls,
+                                    outcome.dropped_error_calls,
+                                );
                                 let need_model_view = !report.changes.is_empty()
                                     || features.failed_bash_fold
                                     || matches!(model_logs, std::borrow::Cow::Owned(_));
@@ -889,7 +895,13 @@ impl SessionToolRunner {
                                     detail: None,
                                 });
                                 let err_summary = format!("{}: {}", err.code, err.message);
-                                let model_logs = super::run_code_host::model_view_run_code_logs(&outcome.logs, &features);
+                                let model_logs = super::run_code_host::model_view_run_code_logs(
+                                    &outcome.logs,
+                                    &features,
+                                    outcome.logs_truncated,
+                                    outcome.dropped_log_calls,
+                                    outcome.dropped_error_calls,
+                                );
                                 let out_str = format_run_code_failure_json(
                                     &err,
                                     &model_logs,
