@@ -3372,7 +3372,7 @@ async fn run_code_h_bash_carries_js_additive_fields() {
     assert!(res.output.contains("receipt_facts"), "receipt_facts missing: {}", res.output);
 }
 
-async fn run_code_logs_case(code: &str, call: &str) -> String {
+async fn run_code_logs_case(code: &str, call: &str) -> (String, Vec<Value>) {
     let f = Fixture::new();
     let sid = f.create();
     let root = f.service.resolve_workspace_path("isolated").unwrap();
@@ -3389,13 +3389,18 @@ async fn run_code_logs_case(code: &str, call: &str) -> String {
         .execute(CallId::new(call), "run_code".into(), json!({ "code": code, "timeout_ms": 15000 }), CancellationToken::new())
         .await;
     assert!(!res.is_error, "{call} failed: {}", res.output);
+    let states: Vec<Value> = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .filter(|p| p["call_id"] == call && p["state"] == "completed")
+        .collect();
     f.shutdown().await;
-    res.output
+    (res.output, states)
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn run_code_dropped_logs_reach_model_output() {
-    let out = run_code_logs_case(
+    let (out, states) = run_code_logs_case(
         "console.log('x'.repeat(256 * 1024 + 1)); console.error('TAIL_ERROR'); return 1;",
         "rc-logs-dropped",
     )
@@ -3405,6 +3410,14 @@ async fn run_code_dropped_logs_reach_model_output() {
         "truncation notice missing: {}",
         &out[out.len().saturating_sub(400)..]
     );
-    let clean = run_code_logs_case("console.log('a'); console.error('b'); return 1;", "rc-logs-clean").await;
+    // 审计事件同样要记下丢弃（48ecd8c）/ tool.state must carry the drop counters too.
+    assert_eq!(states.len(), 1, "expected one completed tool.state: {states:?}");
+    assert_eq!(states[0]["logs_truncated"], true, "{:?}", states[0]);
+    assert_eq!(states[0]["dropped_log_calls"], 1);
+    assert_eq!(states[0]["dropped_error_calls"], 1);
+    let (clean, clean_states) =
+        run_code_logs_case("console.log('a'); console.error('b'); return 1;", "rc-logs-clean").await;
     assert!(!clean.contains("logs truncated"), "unexpected notice: {clean}");
+    assert_eq!(clean_states.len(), 1, "expected one completed tool.state: {clean_states:?}");
+    assert!(clean_states[0].get("logs_truncated").is_none(), "{:?}", clean_states[0]);
 }
