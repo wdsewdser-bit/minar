@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            13,
+            14,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -799,9 +799,9 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .map(|t| t["name"].as_str().unwrap())
                                 .collect();
                             let expected: BTreeSet<_> = if enabled {
-                                vec!["effort", "run_code"]
+                                vec!["effort", "job", "run_code"]
                             } else {
-                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "read", "subagent", "write"]
+                                vec!["bash", "browser", "edit", "effort", "glob", "grep", "job", "read", "subagent", "write"]
                             }
                             .into_iter()
                             .collect();
@@ -1045,6 +1045,19 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                                 .contains("system_squash"),
                             enabled
                         );
+                    }
+                    "agy_resident" => {
+                        // The server's AGY integration test covers resident execution and fallback.
+                        // Here, verify that both values survive the session settings round-trip.
+                        let (r, _) = rpc_call(
+                            &mut ws,
+                            "agy-resident-settings",
+                            "features.get",
+                            json!({"scope":"session","id":sid}),
+                        )
+                        .await;
+                        assert!(r["error"].is_null(), "{r}");
+                        assert_eq!(r["result"]["features"]["agy_resident"], enabled, "{r}");
                     }
                     "soft_gate" => {
                         let large_content: String =
