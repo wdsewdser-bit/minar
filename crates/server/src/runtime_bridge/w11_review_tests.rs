@@ -3974,3 +3974,40 @@ async fn run_code_h_bash_carries_js_additive_fields() {
     eprintln!("RUN_CODE_KEYS_OUTPUT={}", res.output);
     assert!(res.output.contains("receipt_facts"), "receipt_facts missing: {}", res.output);
 }
+
+async fn run_code_logs_case(code: &str, call: &str) -> String {
+    let f = Fixture::new();
+    let sid = f.create();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    let feat = Arc::new(Mutex::new({
+        let mut ft = HarnessFeatures::ultra_saver();
+        ft.enable_rationale = false;
+        ft
+    }));
+    let runner = SessionToolRunner::new(
+        sid.clone(), "isolated".into(), root.clone(), f.service.store.clone(), feat.clone(),
+        Arc::new(Mutex::new("auto_approve".into())), f.service.dispatcher.clone(), f.service.permissions.clone(),
+    );
+    let res = runner
+        .execute(CallId::new(call), "run_code".into(), json!({ "code": code, "timeout_ms": 15000 }), CancellationToken::new())
+        .await;
+    assert!(!res.is_error, "{call} failed: {}", res.output);
+    f.shutdown().await;
+    res.output
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_code_dropped_logs_reach_model_output() {
+    let out = run_code_logs_case(
+        "console.log('x'.repeat(256 * 1024 + 1)); console.error('TAIL_ERROR'); return 1;",
+        "rc-logs-dropped",
+    )
+    .await;
+    assert!(
+        out.contains("[logs truncated: 1 console calls dropped, including 1 console.error]"),
+        "truncation notice missing: {}",
+        &out[out.len().saturating_sub(400)..]
+    );
+    let clean = run_code_logs_case("console.log('a'); console.error('b'); return 1;", "rc-logs-clean").await;
+    assert!(!clean.contains("logs truncated"), "unexpected notice: {clean}");
+}
