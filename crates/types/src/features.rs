@@ -76,7 +76,8 @@ pub struct HarnessFeatures {
     /// P1b 事实验证回执投影（默认关闭）/ P1b fact-backed receipt projection (default off).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_receipt_facts")]
     pub receipt_facts: bool,
-    /// P2 同会话状态化增量读取去重（默认关闭）/ P2 stateful delta-read deduplication (default off).
+    /// P2 同会话状态化增量读取去重（默认关闭；仅经典工具模式生效，run_code 的 h.read 不投影）
+    /// / P2 stateful delta-read deduplication (default off; classic tool mode only, never applied to h.read).
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_delta_read")]
     pub delta_read: bool,
     /// D4 动态软闸门（默认开启；long4 对照 flat 中位数降 24.9%）/ D4 dynamic soft behavior gate (default on).

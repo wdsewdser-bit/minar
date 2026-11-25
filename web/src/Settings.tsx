@@ -67,7 +67,7 @@ const FLAG_DESC: Record<string, string> = {
   proof_carrying_patch: "将补丁修改与验证证据进行版本绑定校验（默认关）",
   failed_bash_fold: "Bash 失败且存在可用 evidence_handle 时折叠原始 stdout/stderr（默认关）",
   receipt_facts: "生成基于事实验证的操作回执投影（默认关）",
-  delta_read: "同会话内对已读文件做状态化增量读取去重（默认关；实验性，long4 对照未见收益，建议关）",
+  delta_read: "同会话内对已读文件做状态化增量读取去重（默认关；实验性，仅经典工具模式生效，run_code 模式下不起作用）",
   run_code_desc_v2: "启用新版 run_code v2 行为范式说明，A/B 归因用（默认关）",
   compact_edit_ack: "模型只看写入状态、路径、改动行范围和短版本号；不影响回滚（默认关）",
   object_object_hint: "run_code 日志反复出现 [object Object] 时提示模型如何输出对象（默认关）",

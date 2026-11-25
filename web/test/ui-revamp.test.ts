@@ -196,7 +196,7 @@ test("all HarnessFeatures flags including browser, soft_gate and experimental fl
   }
   const settingsSrc = readFileSync(new URL("../src/Settings.tsx", import.meta.url), "utf8");
   assert.ok(settingsSrc.includes("实验功能"), "Settings.tsx should include 实验功能 group");
-  assert.ok(settingsSrc.includes("实验性，long4 对照未见收益，建议关"), "delta_read description mismatch");
+  assert.ok(settingsSrc.includes("实验性，仅经典工具模式生效，run_code 模式下不起作用"), "delta_read description mismatch");
   assert.ok(settingsSrc.includes("A/B 归因用"), "run_code_desc_v2 description mismatch");
   assert.ok(settingsSrc.includes("常驻 AGY 交互进程"), "agy_resident description mismatch");
   assert.ok(settingsSrc.includes("本地 Gemini 原生网关"), "agy_gateway description mismatch");
