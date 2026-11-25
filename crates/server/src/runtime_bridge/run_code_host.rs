@@ -467,15 +467,11 @@ impl SessionRunCodeHost {
                     } else {
                         value
                     };
-                    if feat.delta_read && matches!(tool, "read" | "h.read") {
-                        self.delta_read
-                            .lock()
-                            .expect("delta_read")
-                            .project_read(&recorded_args, &val)
-                            .into_owned()
-                    } else {
-                        val
-                    }
+                    // delta_read 只用于经典 read 工具：h.read 的结果先进 JS，模型只看到程序打印的部分，
+                    // 台账无法知道哪些行真的被看过，投影会把没看过的内容当作已读剥掉（long4 dr-3 实测）。
+                    // delta_read only applies to the classic read tool: h.read results land in JS and the
+                    // model sees only what the program prints, so the ledger cannot know what was seen.
+                    val
                 })
         };
         let signal = gateway_slump_signal(tool, result.as_ref());

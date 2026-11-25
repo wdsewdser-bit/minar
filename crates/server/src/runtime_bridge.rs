@@ -364,7 +364,6 @@ struct SessionRunCodeHost {
     slump_outcomes: Vec<Option<harness_runtime::SlumpSignal>>,
     observations: crate::prefetch_outcome::TurnObservations,
     pub(super) h_summary: run_code_host::HSummaryTracker,
-    delta_read: Arc<Mutex<harness_tools::DeltaReadLedger>>,
 }
 
 struct RpcCancelHookGuard {

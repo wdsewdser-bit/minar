@@ -669,7 +669,6 @@ impl SessionToolRunner {
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
                 let worker_store = self_subagent.store.clone();
-                let worker_delta_read = Arc::clone(&self_subagent.delta_read);
                 let mut worker = tokio::task::spawn_blocking(move || {
                     // Serialize the entire batch, not just the Node exchange. Never
                     // hold the gateway lock while waiting for the runner or a host callback.
@@ -698,7 +697,6 @@ impl SessionToolRunner {
                         slump_outcomes: Vec::new(),
                         observations: observations_clone,
                         h_summary: Default::default(),
-                        delta_read: worker_delta_read,
                     };
                     let exec_res = runner.exec(
                         &call_id_str,

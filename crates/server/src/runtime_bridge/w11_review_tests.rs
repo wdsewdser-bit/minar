@@ -3937,9 +3937,10 @@ async fn p2_delta_read_default_off_classic_and_ptc_byte_for_byte_and_on_lifecycl
         .await;
     assert!(!ptc2.is_error, "ptc2 failed: {}", ptc2.output);
     let pv2: Value = serde_json::from_str(&ptc2.output).unwrap();
-    assert_eq!(pv2["value"]["hit"]["delta_read"]["status"], "unchanged_ref");
-    assert_eq!(pv2["value"]["hit"]["delta_read"]["read_in_turn"], 1);
-    assert!(pv2["value"]["hit"].get("numbered_content").is_none());
+    // h.read 不投影：模型只看到程序打印的部分，台账无法判断哪些行真被看过（long4 dr-3）。
+    // h.read is never projected: the ledger cannot know which lines the model actually saw.
+    assert!(pv2["value"]["hit"].get("delta_read").is_none());
+    assert!(pv2["value"]["hit"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
     assert!(pv2["value"]["forced"]["numbered_content"].as_str().unwrap().contains("1: line 1 content"));
 
     f.shutdown().await;
