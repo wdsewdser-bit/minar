@@ -52,9 +52,31 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 .create(true)
                 .append(true)
                 .open(home.join("logs/cli-serve.err"))?;
-            let mut command = harness_process::command(std::env::current_exe()?);
+            // 部署脚本管理的端口：按部署记录启动当前正式版本（含 LAN 地址），而不是本 CLI 自己的二进制。
+            // Port managed by deploy.ps1: relaunch the recorded release with its own arguments.
+            let deployed = deployed_launch(&home, port);
+            let mut command = match &deployed {
+                Some(d) => {
+                    let mut c = harness_process::command(&d.exe);
+                    #[cfg(windows)]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        c.raw_arg(&d.arguments);
+                    }
+                    #[cfg(not(windows))]
+                    c.args(d.arguments.split_whitespace());
+                    if let Some(dir) = &d.working_dir {
+                        c.current_dir(dir);
+                    }
+                    c
+                }
+                None => {
+                    let mut c = harness_process::command(std::env::current_exe()?);
+                    c.args(["serve", "--no-open"]);
+                    c
+                }
+            };
             command
-                .args(["serve", "--no-open"])
                 .stdin(Stdio::null())
                 .stdout(out)
                 .stderr(err);
@@ -73,7 +95,8 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
                 process.id().to_string(),
             )?;
             eprintln!(
-                "Starting local Harness (PID {}); logs: {}",
+                "Starting local Harness{} (PID {}); logs: {}",
+                deployed.as_ref().map(|d| format!(" from deployed release {}", d.exe.display())).unwrap_or_default(),
                 process.id(),
                 home.join("logs/cli-serve.err").display()
             );
@@ -132,9 +155,51 @@ pub async fn ensure_server(url: &str, no_autostart: bool) -> Result<()> {
     drop(guard);
     Ok(())
 }
+/// deploy.ps1 写下的当前正式版本启动信息 / Launch info of the current deployed release.
+#[derive(Debug, PartialEq)]
+struct DeployedLaunch {
+    exe: std::path::PathBuf,
+    arguments: String,
+    working_dir: Option<std::path::PathBuf>,
+}
+
+/// 读 <home>/deploy-state-<port>.json；文件缺失、损坏或可执行文件不存在时返回 None，退回原行为。
+fn deployed_launch(home: &std::path::Path, port: u16) -> Option<DeployedLaunch> {
+    let raw = fs::read_to_string(home.join(format!("deploy-state-{port}.json"))).ok()?;
+    let v: serde_json::Value = serde_json::from_str(raw.trim_start_matches('\u{feff}')).ok()?;
+    let cur = &v["current"];
+    let exe = std::path::PathBuf::from(cur["exe"].as_str()?);
+    let arguments = cur["arguments"].as_str()?.to_owned();
+    if !exe.is_file() || !arguments.contains("serve") {
+        return None;
+    }
+    let working_dir = cur["working_dir"].as_str().map(std::path::PathBuf::from).filter(|p| p.is_dir());
+    Some(DeployedLaunch { exe, arguments, working_dir })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn deployed_launch_reads_state_and_falls_back() {
+        let tmp = std::env::temp_dir().join(format!("harness-deploy-state-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        assert_eq!(deployed_launch(&tmp, 8787), None);
+        let exe = tmp.join("harness.exe");
+        let state = serde_json::json!({"current": {"exe": exe, "arguments": "serve --port 8787 --lan-address \"10.0.0.2\"", "working_dir": tmp}});
+        fs::write(tmp.join("deploy-state-8787.json"), format!("\u{feff}{state}")).unwrap();
+        assert_eq!(deployed_launch(&tmp, 8787), None, "missing exe must fall back");
+        fs::write(&exe, b"x").unwrap();
+        let d = deployed_launch(&tmp, 8787).expect("state with existing exe");
+        assert_eq!(d.exe, exe);
+        assert!(d.arguments.contains("--lan-address"));
+        assert_eq!(d.working_dir.as_deref(), Some(tmp.as_path()));
+        assert_eq!(deployed_launch(&tmp, 18791), None, "other ports unaffected");
+        fs::write(tmp.join("deploy-state-8787.json"), "not json").unwrap();
+        assert_eq!(deployed_launch(&tmp, 8787), None);
+        let _ = fs::remove_dir_all(&tmp);
+    }
     #[test]
     fn local_hosts_only() {
         for u in [
