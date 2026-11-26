@@ -29,6 +29,7 @@ export interface HarnessFeatures {
   agy_gateway: boolean;
   compact_edit_ack: boolean;
   object_object_hint: boolean;
+  edit_by_string: boolean;
   tool_surface_mode: ToolSurfaceMode;
 }
 

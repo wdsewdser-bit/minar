@@ -1241,11 +1241,19 @@ impl ToolGateway {
                 #[derive(Deserialize)]
                 struct Args {
                     path: String,
-                    edits: Vec<EditHunk>,
-                    expected_rev: String,
+                    edits: Value,
+                    #[serde(default)]
+                    expected_rev: Option<String>,
                 }
                 let a: Args = serde_json::from_value(args)?;
-                let res = self.edit(&a.path, a.edits, &a.expected_rev)?;
+                let (edits, rev) = crate::files::resolve_edit_args(
+                    self.workspace_root(),
+                    &a.path,
+                    a.edits,
+                    a.expected_rev,
+                    self.features().edit_by_string,
+                )?;
+                let res = self.edit(&a.path, edits, &rev)?;
                 Ok(serde_json::to_value(res)?)
             }
             "write" | "h.write" => {

@@ -29,6 +29,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
+    edit_by_string: false,
     tool_surface_mode: "compact_2",
   },
   balanced: {
@@ -52,6 +53,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
+    edit_by_string: false,
     tool_surface_mode: "classic_tools",
   },
   vanilla_classic: {
@@ -75,6 +77,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
     agy_gateway: false,
     compact_edit_ack: false,
     object_object_hint: false,
+    edit_by_string: false,
     tool_surface_mode: "classic_tools",
   },
 };
@@ -140,6 +143,7 @@ export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "receipt_facts", zh: "事实验证回执投影", en: "Fact-Backed Receipt Projection", group: "experimental" },
   { key: "compact_edit_ack", zh: "精简文件写入回执", en: "Compact File Write Receipts", group: "experimental" },
   { key: "object_object_hint", zh: "对象转字符串提示", en: "Object Stringification Hint", group: "experimental" },
+  { key: "edit_by_string", zh: "字符串编辑", en: "Edit by String", group: "experimental" },
   { key: "agy_resident", zh: "AGY 后台常驻交互模式", en: "AGY Resident Interactive Mode", group: "experimental" },
   { key: "agy_gateway", zh: "AGY 本地 Gemini 原生网关", en: "AGY Local Gemini Native Gateway", group: "experimental" },
 ];
@@ -177,6 +181,7 @@ export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeature
     agy_gateway: raw.agy_gateway ?? false,
     compact_edit_ack: raw.compact_edit_ack ?? false,
     object_object_hint: raw.object_object_hint ?? false,
+    edit_by_string: raw.edit_by_string ?? false,
     tool_surface_mode: raw.tool_surface_mode ?? "compact_2",
   };
 }

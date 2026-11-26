@@ -10,7 +10,7 @@ use harness_types::RejectionCode;
 use ignore::WalkBuilder;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{json, Value};
 use similar::TextDiff;
 
 use crate::journal::ChangeOperation;
@@ -917,6 +917,84 @@ pub struct PreparedEdit {
     pub after_rev_short: String,
     pub after_blake3: String,
     pub unified_diff: String,
+}
+
+/// 把 h.edit 的原始 edits/expected_rev 解析成行号块与 rev。
+/// edit_by_string 开启时允许 {old, new} 唯一字符串块（可与行号块混用）并可省略 expected_rev，
+/// 由宿主读当前文件定位行号、取 rev；写盘仍走 prepare_edit + CAS。
+/// Resolve raw h.edit args; with edit_by_string, {old, new} hunks are located by unique match.
+pub fn resolve_edit_args(
+    workspace_root: &Path,
+    user_path: &str,
+    edits: Value,
+    expected_rev: Option<String>,
+    edit_by_string: bool,
+) -> Result<(Vec<EditHunk>, String), ToolsError> {
+    let raw: Vec<Value> = match edits {
+        Value::Array(v) => v,
+        v @ Value::Object(_) if edit_by_string => vec![v],
+        other => {
+            return Err(ToolsError::InvalidArgument(format!(
+                "edits must be an array of hunks, got {other}"
+            )))
+        }
+    };
+    let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
+    if !edit_by_string || !raw.iter().any(is_string_hunk) {
+        if !edit_by_string || expected_rev.is_some() {
+            let hunks: Vec<EditHunk> = serde_json::from_value(Value::Array(raw))?;
+            let rev = expected_rev.ok_or_else(|| {
+                ToolsError::InvalidArgument("missing field `expected_rev`".to_owned())
+            })?;
+            return Ok((hunks, rev));
+        }
+    }
+    let wp = resolve_workspace_path(workspace_root, user_path)?;
+    if !wp.abs.exists() {
+        return Err(ToolsError::NotFound { path: wp.display });
+    }
+    let bytes = fs::read(&wp.abs)?;
+    let (_, rev_short) = compute_blake3(&bytes);
+    let text = String::from_utf8(bytes).map_err(|_| {
+        ToolsError::InvalidArgument(format!("file {} is not valid UTF-8", wp.display))
+    })?;
+    let mut hunks = Vec::with_capacity(raw.len());
+    for h in raw {
+        if !is_string_hunk(&h) {
+            hunks.push(serde_json::from_value::<EditHunk>(h)?);
+            continue;
+        }
+        let old = h.get("old").and_then(Value::as_str).unwrap_or_default().to_owned();
+        let new = h
+            .get("new")
+            .and_then(Value::as_str)
+            .ok_or_else(|| ToolsError::InvalidArgument("string hunk needs `new` (string)".to_owned()))?
+            .to_owned();
+        if old.is_empty() {
+            return Err(ToolsError::InvalidArgument("string hunk `old` must be non-empty".to_owned()));
+        }
+        let (hay, needle) = (text.replace("\r\n", "\n"), old.replace("\r\n", "\n"));
+        let positions: Vec<usize> = hay.match_indices(&needle).map(|(i, _)| i).collect();
+        if positions.len() != 1 {
+            let lines: Vec<usize> = positions
+                .iter()
+                .take(5)
+                .map(|&p| hay[..p].matches('\n').count() + 1)
+                .collect();
+            return Err(ToolsError::InvalidArgument(format!(
+                "`old` must occur exactly once in {}, found {} (lines {:?}); add surrounding text to make it unique",
+                wp.display,
+                positions.len(),
+                lines
+            )));
+        }
+        let p = positions[0];
+        let start = hay[..p].matches('\n').count() + 1;
+        let last = p + needle.len() - 1;
+        let end = hay[..last].matches('\n').count() + 1;
+        hunks.push(EditHunk { start, end, old_anchor: old, new_text: new });
+    }
+    Ok((hunks, expected_rev.unwrap_or(rev_short)))
 }
 
 /// 校验 expected_rev 与行锚点唯一性，计算新内容与内存 unified diff。
@@ -1905,6 +1983,30 @@ mod tests {
             String::from_utf8(prepared.after_bytes).unwrap(),
             "alpha\r\nbeta_updated\r\ngamma\r\n"
         );
+    }
+
+    #[test]
+    fn resolve_edit_args_string_hunks_only_when_enabled() {
+        let tmp = TempDir::new().expect("tempdir");
+        let initial = b"a = 1\r\nb = 2\r\ndef save():\r\n    pass\r\nb = 2\r\n";
+        fs::write(tmp.path().join("s.py"), initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        // 关闭时保持原契约：字符串块与缺 rev 都报错。
+        assert!(resolve_edit_args(tmp.path(), "s.py", json!([{"old": "def save():", "new": "x"}]), Some(rev.clone()), false).is_err());
+        assert!(resolve_edit_args(tmp.path(), "s.py", json!([{"start": 1, "end": 1, "old_anchor": "a", "new_text": "b"}]), None, false).is_err());
+        // 开启：唯一字符串定位到行号，rev 由宿主取；多行 old 用 LF 也能对上 CRLF 文件。
+        let (h, r) = resolve_edit_args(tmp.path(), "s.py", json!({"old": "def save():\n    pass", "new": "def store():\n    return 1"}), None, true).unwrap();
+        assert_eq!(r, rev);
+        assert_eq!((h[0].start, h[0].end), (3, 4));
+        let prepared = prepare_edit(tmp.path(), "s.py", h, &r).unwrap();
+        assert_eq!(String::from_utf8(prepared.after_bytes).unwrap(), "a = 1\r\nb = 2\r\ndef store():\r\n    return 1\r\nb = 2\r\n");
+        // 不唯一时拒绝并给出行号；与行号块混用可行；显式 rev 仍走 CAS。
+        let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
+        assert!(err.to_string().contains("found 2"), "{err}");
+        let (h, _) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap();
+        assert_eq!((h[0].start, h[1].start), (1, 3));
+        let (_, r) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into()), true).unwrap();
+        assert!(prepare_edit(tmp.path(), "s.py", vec![EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() }], &r).is_err());
     }
 
     #[test]

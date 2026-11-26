@@ -85,6 +85,9 @@ pub struct HarnessFeatures {
     /// run_code 日志反复出现 [object Object] 时向模型提示（默认关闭，与 compact_edit_ack 同批实验未见收益）。
     #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_object_object_hint")]
     pub object_object_hint: bool,
+    /// h.edit 接受 {old, new} 唯一字符串替换并可省略 expected_rev，宿主自己定位行号和取 rev（默认关闭，A/B 实验用）。
+    #[serde(default, skip_serializing_if = "std::ops::Not::not", alias = "enable_edit_by_string")]
+    pub edit_by_string: bool,
     /// 顶层暴露的工具面模式 / Exposed top-level tool surface mode.
     pub tool_surface_mode: ToolSurfaceMode,
 }
@@ -113,6 +116,7 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
+            edit_by_string: false,
             tool_surface_mode: ToolSurfaceMode::Compact2,
         }
     }
@@ -140,6 +144,7 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
+            edit_by_string: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -167,6 +172,7 @@ impl HarnessFeatures {
             agy_gateway: false,
             compact_edit_ack: false,
             object_object_hint: false,
+            edit_by_string: false,
             tool_surface_mode: ToolSurfaceMode::ClassicTools,
         }
     }
@@ -251,6 +257,9 @@ impl HarnessFeatures {
         if let Some(v) = patch.object_object_hint {
             self.object_object_hint = v;
         }
+        if let Some(v) = patch.edit_by_string {
+            self.edit_by_string = v;
+        }
         if let Some(v) = patch.tool_surface_mode {
             self.tool_surface_mode = v;
         }
@@ -306,6 +315,8 @@ pub struct HarnessFeaturesPatch {
     pub compact_edit_ack: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_object_object_hint")]
     pub object_object_hint: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none", alias = "enable_edit_by_string")]
+    pub edit_by_string: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_surface_mode: Option<ToolSurfaceMode>,
 }
@@ -491,6 +502,9 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
     }
     if features.proof_carrying_patch {
         lines.push("- h.patch_proof({paths, diff_summary?, verify_result?}) after a verified edit -> {patch_id, valid, ...}; later h.patch_proof({action: 'verify', patch_id}) -> {valid, version_matches, stale_files} tells whether that verification still holds for the current files.");
+    }
+    if features.edit_by_string {
+        lines.push("- h.edit(path, [{old, new}]) also works: old must occur exactly once in the file and is replaced by new; no line numbers or expected_rev needed (the host reads the current revision). Line-number hunks still work and can be mixed in the same call.");
     }
     if lines.is_empty() {
         return String::new();
@@ -894,7 +908,8 @@ mod patch_completeness_tests {
             .find(|t| t["name"] == "run_code").map(|t| t["description"].as_str().unwrap().to_owned());
         let off = desc(&base).expect("run_code present");
         assert_eq!(off, RUN_CODE_DESCRIPTION.trim_end());
-        let cases: [(fn(&mut HarnessFeatures), &str); 4] = [
+        let cases: [(fn(&mut HarnessFeatures), &str); 5] = [
+            (|f| f.edit_by_string = true, "h.edit(path, [{old, new}])"),
             (|f| f.trace_bundling = true, "trace_bundle"),
             (|f| f.receipt_facts = true, "receipt_facts"),
             (|f| f.targeted_verify = true, "h.verify_targets("),
