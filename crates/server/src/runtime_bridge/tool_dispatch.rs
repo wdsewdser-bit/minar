@@ -849,7 +849,7 @@ impl SessionToolRunner {
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(
                                         &features,
-                                        report.changes.len(),
+                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
                                         Some(&summary),
                                         run_code_macro_hint,
                                         out_str,
@@ -920,7 +920,7 @@ impl SessionToolRunner {
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(
                                         &features,
-                                        report.changes.len(),
+                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
                                         Some(&summary),
                                         run_code_macro_hint,
                                         out_str,
@@ -967,7 +967,7 @@ impl SessionToolRunner {
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(
                                         &features,
-                                        report.changes.len(),
+                                        report.changes.iter().filter(|c| !c.is_unchanged()).count(),
                                         Some(&summary),
                                         run_code_macro_hint,
                                         out_str,
@@ -1351,7 +1351,7 @@ impl SessionToolRunner {
                     let mut result = execute()?;
                     if let Some(terminal) = terminal { *terminal.lock().unwrap() = Some((result.status, result.exit_code)); }
                     gateway.lock().expect("gateway").finish_bash(&mut result);
-                    return Ok((serde_json::to_value(result)?, 0usize, None, Vec::new()));
+                    return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new()));
                 }
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
@@ -1363,7 +1363,15 @@ impl SessionToolRunner {
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
                             let report = gw.commit_batch()?;
-                            Ok((val, report.changes.len(), report.preflight, Vec::new()))
+                            Ok((
+                                val,
+                                (
+                                    report.changes.len(),
+                                    report.changes.iter().filter(|c| !c.is_unchanged()).count(),
+                                ),
+                                report.preflight,
+                                Vec::new(),
+                            ))
                         }
                         Err(e) => {
                             let _ = gw.rollback_batch();
@@ -1373,7 +1381,7 @@ impl SessionToolRunner {
                 } else {
                     let (val, images) =
                         gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
-                    Ok((val, 0usize, None, images))
+                    Ok((val, (0usize, 0usize), None, images))
                 }
             });
             let joined = tokio::select! {
@@ -1391,7 +1399,7 @@ impl SessionToolRunner {
             });
 
             match exec_res {
-                Ok((val, applied_changes, preflight, images)) => {
+                Ok((val, (applied_changes, effective_changes), preflight, images)) => {
                     observations.record_read_tool_call(&name, &input);
                     if matches!(
                         name.as_str(),
@@ -1462,7 +1470,7 @@ impl SessionToolRunner {
                     let output = if features.soft_gate {
                         self_subagent.behavior_gate_postprocess_classic(
                             &features,
-                            applied_changes,
+                            effective_changes,
                             classic_bg_hint.as_ref(),
                             Some((name.as_str(), &input, &val)),
                             output,

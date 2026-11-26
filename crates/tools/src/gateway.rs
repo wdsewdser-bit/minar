@@ -86,6 +86,14 @@ pub struct FileMutationResult {
     pub unified_diff: String,
 }
 
+impl FileMutationResult {
+    /// 写入成功但文件内容未变（写前写后 BLAKE3 相同）；新建文件永远不算。
+    /// True when the call succeeded but the file bytes did not change (same BLAKE3 before and after).
+    pub fn is_unchanged(&self) -> bool {
+        self.before_blake3.as_deref() == Some(self.after_blake3.as_str())
+    }
+}
+
 /// 批次提交报告（SPEC 1.8 & 4.4：预检失败保留写入落地，仅标明 squash_allowed = false 与报错行）。
 /// Batch commit report (SPEC 1.8 & 4.4: writes stay landed on preflight failure; sets squash_allowed = false + diagnostics).
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

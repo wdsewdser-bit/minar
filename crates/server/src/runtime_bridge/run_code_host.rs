@@ -501,10 +501,16 @@ pub(super) fn model_view_applied_changes(
         changes
             .iter()
             .map(|c| {
+                // 内容未变时显式标出，免得模型把"执行成功"当成"改到了"。
+                // Flag no-op mutations so the model cannot mistake success for an actual change.
                 if compact {
-                    return harness_tools::compact_file_mutation_ack(
+                    let mut ack = harness_tools::compact_file_mutation_ack(
                         &c.path, Some(&c.after_rev_short), &c.unified_diff,
                     );
+                    if c.is_unchanged() {
+                        ack["unchanged"] = json!(true);
+                    }
+                    return ack;
                 }
                 let (mut added, mut removed) = (0usize, 0usize);
                 let mut hunks: Vec<String> = Vec::new();
@@ -531,6 +537,9 @@ pub(super) fn model_view_applied_changes(
                 o.insert("lines_removed".to_owned(), json!(removed));
                 if !hunks.is_empty() {
                     o.insert("hunks".to_owned(), json!(hunks));
+                }
+                if c.is_unchanged() {
+                    o.insert("unchanged".to_owned(), json!(true));
                 }
                 Value::Object(o)
             })
@@ -952,6 +961,26 @@ mod model_view_changes_tests {
                 "[logs truncated: 3 console calls dropped, including 1 console.error]".to_owned()
             ]
         );
+    }
+
+    #[test]
+    fn model_view_flags_unchanged_mutations_only() {
+        let mk = |before: Option<&str>, after: &str| -> harness_tools::FileMutationResult {
+            serde_json::from_value(json!({
+                "change_id": "c", "path": "a.py", "operation": "replace",
+                "before_rev_short": before.map(|_| "r0"), "before_blake3": before,
+                "after_rev_short": "r0", "after_blake3": after, "unified_diff": ""
+            })).unwrap()
+        };
+        let noop = mk(Some("same"), "same");
+        let changed = mk(Some("b0"), "b1");
+        let created = mk(None, "b1");
+        assert!(noop.is_unchanged() && !changed.is_unchanged() && !created.is_unchanged());
+        for compact in [false, true] {
+            let v = model_view_applied_changes(&[noop.clone(), changed.clone(), created.clone()], compact);
+            assert_eq!(v[0]["unchanged"], true, "compact={compact}");
+            assert!(v[1].get("unchanged").is_none() && v[2].get("unchanged").is_none(), "compact={compact}");
+        }
     }
 
     #[test]
