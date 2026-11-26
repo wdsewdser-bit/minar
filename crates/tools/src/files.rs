@@ -940,14 +940,20 @@ pub fn resolve_edit_args(
         }
     };
     let is_string_hunk = |h: &Value| h.get("old").is_some() && h.get("start").is_none();
+    // 行号块的行号来自模型此前看到的版本，必须由模型给出 expected_rev；
+    // 只有全部是字符串块时才允许由宿主取 rev，不放宽原有行号契约。
+    // Line hunks always require the caller's expected_rev; only all-string edits may omit it.
+    let has_line_hunk = raw.iter().any(|h| !is_string_hunk(h));
+    if expected_rev.is_none() && (!edit_by_string || has_line_hunk) {
+        return Err(ToolsError::InvalidArgument(if edit_by_string {
+            "missing field `expected_rev` (required when any hunk uses start/end line numbers)".to_owned()
+        } else {
+            "missing field `expected_rev`".to_owned()
+        }));
+    }
     if !edit_by_string || !raw.iter().any(is_string_hunk) {
-        if !edit_by_string || expected_rev.is_some() {
-            let hunks: Vec<EditHunk> = serde_json::from_value(Value::Array(raw))?;
-            let rev = expected_rev.ok_or_else(|| {
-                ToolsError::InvalidArgument("missing field `expected_rev`".to_owned())
-            })?;
-            return Ok((hunks, rev));
-        }
+        let hunks: Vec<EditHunk> = serde_json::from_value(Value::Array(raw))?;
+        return Ok((hunks, expected_rev.expect("checked above")));
     }
     let wp = resolve_workspace_path(workspace_root, user_path)?;
     if !wp.abs.exists() {
@@ -2003,8 +2009,13 @@ mod tests {
         // 不唯一时拒绝并给出行号；与行号块混用可行；显式 rev 仍走 CAS。
         let err = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "b = 2", "new": "c"}]), None, true).unwrap_err();
         assert!(err.to_string().contains("found 2"), "{err}");
-        let (h, _) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap();
-        assert_eq!((h[0].start, h[1].start), (1, 3));
+        let (h, r2) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), Some(rev.clone()), true).unwrap();
+        assert_eq!((h[0].start, h[1].start, r2.as_str()), (1, 3, rev.as_str()));
+        // 含行号块却不传 rev：开关开启时也必须拒绝（混用或纯行号都一样）。
+        let mixed = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "a = 9"}, {"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap_err();
+        assert!(mixed.to_string().contains("expected_rev"), "{mixed}");
+        let line_only = resolve_edit_args(tmp.path(), "s.py", json!([{"start": 3, "end": 3, "old_anchor": "save", "new_text": "keep"}]), None, true).unwrap_err();
+        assert!(line_only.to_string().contains("expected_rev"), "{line_only}");
         let (_, r) = resolve_edit_args(tmp.path(), "s.py", json!([{"old": "a = 1", "new": "z"}]), Some("deadbeef".into()), true).unwrap();
         assert!(prepare_edit(tmp.path(), "s.py", vec![EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() }], &r).is_err());
     }
