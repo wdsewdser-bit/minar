@@ -1992,6 +1992,41 @@ mod tests {
     }
 
     #[test]
+    fn string_edit_contract_failure_overlap_and_mixed_eol() {
+        let tmp = TempDir::new().expect("tempdir");
+        // 1. 多块中任一块失败：整体报错，文件字节不变，不产生部分修改。
+        let initial: &[u8] = b"a = 1\nb = 2\nc = 3\n";
+        fs::write(tmp.path().join("m.py"), initial).unwrap();
+        let (_, rev) = compute_blake3(initial);
+        let err = resolve_edit_args(tmp.path(), "m.py", json!([{"old": "a = 1", "new": "z"}, {"old": "nope", "new": "y"}]), None, true).unwrap_err();
+        assert!(err.to_string().contains("found 0"), "{err}");
+        let bad_line = prepare_edit(tmp.path(), "m.py", vec![
+            EditHunk { start: 1, end: 1, old_anchor: "a = 1".into(), new_text: "z".into() },
+            EditHunk { start: 3, end: 3, old_anchor: "nope".into(), new_text: "y".into() },
+        ], &rev);
+        assert!(bad_line.is_err());
+        assert_eq!(fs::read(tmp.path().join("m.py")).unwrap(), initial);
+
+        // 2. 同一行两个互不相交的子串：定位成功，但按行区间重叠被拒绝。
+        fs::write(tmp.path().join("o.py"), b"x = 1; y = 2\n").unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "o.py", json!([{"old": "x = 1", "new": "x = 9"}, {"old": "y = 2", "new": "y = 8"}]), None, true).unwrap();
+        let err = prepare_edit(tmp.path(), "o.py", h, &r).unwrap_err();
+        assert!(err.to_string().contains("overlapping"), "{err}");
+
+        // 3. 混合 CRLF/LF：只改命中区域，范围外字节原样保留，不整体换行。
+        let mixed: &[u8] = b"a\r\nb\nc = 1\r\nd\ne\r\n";
+        fs::write(tmp.path().join("e.py"), mixed).unwrap();
+        let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "c = 1", "new": "c = 2"}]), None, true).unwrap();
+        let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
+        assert_eq!(out, b"a\r\nb\nc = 2\r\nd\ne\r\n".to_vec());
+        // 跨 LF 与 CRLF 行的多行 old（用 LF 书写）也只影响命中的两行。
+        let (h, r) = resolve_edit_args(tmp.path(), "e.py", json!([{"old": "b\nc = 1\nd", "new": "B\nD"}]), None, true).unwrap();
+        let out = prepare_edit(tmp.path(), "e.py", h, &r).unwrap().after_bytes;
+        assert!(out.starts_with(b"a\r\n") && out.ends_with(b"e\r\n"), "{:?}", String::from_utf8_lossy(&out));
+        assert_eq!(fs::read(tmp.path().join("e.py")).unwrap(), mixed);
+    }
+
+    #[test]
     fn resolve_edit_args_string_hunks_only_when_enabled() {
         let tmp = TempDir::new().expect("tempdir");
         let initial = b"a = 1\r\nb = 2\r\ndef save():\r\n    pass\r\nb = 2\r\n";
