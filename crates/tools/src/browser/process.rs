@@ -85,8 +85,20 @@ impl Process {
             self.child.wait().is_ok()
         }
     }
+    /// Edge 158 起的启动进程会把浏览器交给子进程后以 0 退出；Windows 上以 Job 内是否还有进程为准。
+    /// Edge's launcher may hand off and exit 0; on Windows the browser is alive while its job has processes.
     pub fn alive(&mut self) -> bool {
-        self.child.try_wait().ok().flatten().is_none()
+        if self.child.try_wait().ok().flatten().is_none() {
+            return true;
+        }
+        #[cfg(windows)]
+        {
+            self.job.active_process_count().is_ok_and(|n| n > 0)
+        }
+        #[cfg(not(windows))]
+        {
+            false
+        }
     }
     pub async fn endpoint(&mut self, profile: &Path) -> Result<String> {
         for _ in 0..120 {
