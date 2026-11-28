@@ -1372,6 +1372,8 @@ struct ActiveTurn {
     assistant_text: String,
     reasoning_text: String,
     last_usage: Option<TokenUsage>,
+    /// 当前步最近一次单请求输入量（0 = 未上报）；回合失败或取消也保留 / Latest single-request input size of the current step.
+    context_sample: Arc<std::sync::atomic::AtomicU64>,
     last_assembled: Option<AssembledContext>,
     pre_request_handoff_decision: Option<HandoffDecision>,
     steps_executed: usize,
@@ -2121,6 +2123,7 @@ where
             assistant_text: String::new(),
             reasoning_text: String::new(),
             last_usage: None,
+            context_sample: Default::default(),
             last_assembled: None,
             pre_request_handoff_decision: None,
             steps_executed: 0,
@@ -2386,7 +2389,9 @@ where
         self.publish_cache_status(true);
         let backend = Arc::clone(&self.backend);
         let cancel = turn.cancel.child_token();
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no(), bg_context_sink));
+        turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+        let context_sample = Arc::clone(&turn.context_sample);
+        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no(), bg_context_sink, context_sample));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
@@ -3036,7 +3041,12 @@ where
                 .cumulative_tx_thinking_tokens
                 .saturating_add(turn_thinking_tokens);
 
-            if let Some(ref usage) = turn.last_usage {
+            // 桥接的回合用量是多次请求的累加（失败时只剩本地估算），窗口占用以单请求快照为准。
+            // Bridge turn usage sums every request; the single-request snapshot is the real window occupancy.
+            let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
+            if sample > 0 {
+                self.apply_context_sample(sample);
+            } else if let Some(ref usage) = turn.last_usage {
                 let canonical = compute_handoff_input_usage(usage);
                 self.last_canonical_input_usage = Some(canonical);
                 self.estimated_window_tokens = canonical.total_input_tokens;
@@ -3416,6 +3426,14 @@ where
             }
         }
 
+        // 失败或取消的回合不提交消息，但订阅后端的会话已经长大；下回合换窗判断要看到真实占用。
+        // Failed or cancelled turns commit no messages, yet the backend session has grown; keep its real size.
+        let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
+        if status != RunStatus::Succeeded && !notification_turn && sample > 0 {
+            self.apply_context_sample(sample);
+            self.last_cache_activity_ms = Some(self.clock.now_ms());
+        }
+
         if let (Some(engine),Some(decision))=(self.tower_engine.as_mut(),handoff_decision.as_ref()) {
             if let Some(event)=engine.advise_handoff(decision) {turn.events.push(event);}
         }
@@ -3553,6 +3571,16 @@ where
             window_usage_source,
             effective_window_tokens,
         }
+    }
+
+    fn apply_context_sample(&mut self, tokens: u64) {
+        self.last_canonical_input_usage = Some(harness_context::HandoffInputUsage {
+            total_input_tokens: tokens,
+            cache_write_known: false,
+            known_cache_write_tokens: None,
+        });
+        self.estimated_window_tokens = tokens;
+        self.window_usage_source = WindowUsageSource::ReportedCanonical;
     }
 
     fn effective_window_input_tokens(&self) -> (u64, WindowUsageSource) {
@@ -4201,6 +4229,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     store: Option<Arc<Store>>,
     epoch: u64,
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>,
+    context_sample: Arc<std::sync::atomic::AtomicU64>,
 ) -> Result<StepModelOutput, ProviderError> {
     let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
     if cancel.is_cancelled() {
@@ -4261,8 +4290,9 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     },
                 });
                 if let (Some(sink), Some(usage)) = (&bg_context_sink, &last_usage) {
+                    let sample = context_sample.load(std::sync::atomic::Ordering::Relaxed);
                     sink.store(
-                        compute_handoff_input_usage(usage).total_input_tokens,
+                        if sample > 0 { sample } else { compute_handoff_input_usage(usage).total_input_tokens },
                         std::sync::atomic::Ordering::Relaxed,
                     );
                 }
@@ -4273,7 +4303,11 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     meter.checkpoint();
                 }
             }
-            Some(Ok(ModelEvent::ContextSnapshot { .. })) => {}
+            Some(Ok(ModelEvent::ContextSnapshot { input_tokens })) => {
+                if input_tokens > 0 {
+                    context_sample.store(input_tokens, std::sync::atomic::Ordering::Relaxed);
+                }
+            }
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
                 if let Some(sink) = &bg_context_sink {
                     sink.store(
