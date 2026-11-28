@@ -73,7 +73,16 @@ export function App() {
   const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
   const [usageContext,setUsageContext]=createSignal<ContextUsage|null>(null);
   const [globalContextWindow,setGlobalContextWindow]=createSignal<number>(256_000);
-  const applyUsage=(res:Partial<UsageResult>&{cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus})=>{setCacheKeepalive(res.cache_keepalive??null);setCurrentProvider(res.current_provider??null);setUsageContext(res.context_usage??null);};
+  const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, import("./types.ts").TurnQuotaReadings>>({});
+  const applyUsage = (res: Partial<UsageResult>) => {
+    setCacheKeepalive(res.cache_keepalive ?? null);
+    setCurrentProvider(res.current_provider ?? null);
+    setUsageContext(res.context_usage ?? null);
+    const quota = res.turn_quota;
+    if (quota && Object.keys(quota.readings).length) {
+      setTurnQuotaBySession(prev => ({ ...prev, [quota.session_id]: { ...prev[quota.session_id], ...quota.readings } }));
+    }
+  };
   const [view, setView] = createSignal<"chat" | "settings">("chat");
   const [settingsSection, setSettingsSection] = createSignal<SettingsSection>("features");
   const [settingsDirty, setSettingsDirty] = createSignal(false);
@@ -386,8 +395,9 @@ export function App() {
           cache_ttl_remaining_ms?: number | null;
           cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus;
           refreshing?: boolean;
+          turn_quota?: UsageResult["turn_quota"];
         }>("usage.get", {session_id:state().activeSessionId??undefined});
-        if (usageRes?.refreshing) setUsageRefreshPending(true);
+        if (usageRes?.refreshing || usageRes?.turn_quota?.pending) setUsageRefreshPending(true);
         if (usageRes) {
           applyUsage(usageRes as Partial<UsageResult>);
           dispatch({
@@ -414,11 +424,11 @@ export function App() {
       if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
         usageBusy = true;lastUsagePoll=Date.now();
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
-        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean }>("usage.get", {session_id:state().activeSessionId??undefined})
+        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean; turn_quota?: UsageResult["turn_quota"] }>("usage.get", {session_id:state().activeSessionId??undefined})
           .then((res) => {
             applyUsage(res as Partial<UsageResult>);
             dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, cacheTtlRemainingMs:res.cache_ttl_remaining_ms??null, observedAtMs: Date.now() });
-            setUsageRefreshPending(!!res.refreshing);
+            setUsageRefreshPending(!!(res.refreshing || res.turn_quota?.pending));
           }).catch(() => setUsageRefreshPending(false)).finally(() => { usageBusy = false; });
       }
     }, 1000);
@@ -1330,6 +1340,8 @@ export function App() {
                     </Show>
                     <MessageList
                       session={activeSession()}
+                      turnQuotaReadings={turnQuotaBySession()[activeSession()?.session_id ?? ""]}
+                      showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
                       noProvider={ready() && !state().tiers.some((t) => tierReady(t.tier))}
                       waiting={waiting()}

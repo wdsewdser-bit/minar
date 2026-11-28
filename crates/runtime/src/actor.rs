@@ -109,7 +109,7 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
 
     /// Persist routing changes before the next complete turn starts executing.
-    fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent]) -> Result<(), RuntimeError> { Ok(()) }
+    fn on_turn_start(&self, _session: &SessionId, _run: &RunId, _events: &[PersistentEvent], _user_turn: bool) -> Result<(), RuntimeError> { Ok(()) }
 
     /// Disabled by default; semantic classification belongs to the shared host decision backend.
     /// Host supplies trusted backend kind; provider names and model IDs cannot imply subscription.
@@ -2149,7 +2149,9 @@ where
             early_stop_resumed: false,
         };
 
-        if let Err(error) = self.backend.on_turn_start(&self.session_id, &turn.run_id, &turn.events) {
+        if let Err(error) = self.backend.on_turn_start(
+            &self.session_id, &turn.run_id, &turn.events, turn.request.job_notification_meta.is_none(),
+        ) {
             self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
             return true;
         }

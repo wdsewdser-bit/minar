@@ -128,3 +128,36 @@ test("MessageList renders per-turn usage footer, highlights cache invalidation, 
   const keepaliveOnly = render({ ...session, messages: [], events: events.filter((e) => e.type === "cache.keepalive") });
   assert.doesNotMatch(keepaliveOnly, /turn-usage|ka1/);
 });
+
+test("quota-only footer survives replay of a cancelled run; the setting hides it", () => {
+  const win = (used_percent: number) => ({ status: "ok", used_percent });
+  const events = [
+    evt(1, "input.enqueued", { input_id: "i", message_id: "u", role: "user", text: "hello" }),
+    evt(2, "run.quota.started", { windows: [{ id: "five_hour", ...win(12) }] }, "r"),
+    evt(3, "run.started", { input_ids: ["i"], run_id: "r" }, "r"),
+    evt(4, "run.finished", { status: "cancelled", reason: "by user" }, "r"),
+  ];
+  const quota = { windows: [
+      { id: "five_hour", start: win(12), end: win(15), status: "ok", delta_percent: 3 },
+      { id: "seven_day", start: win(25), end: win(2), status: "reset", delta_percent: null },
+      { id: "seven_day_opus", start: { status: "stale", used_percent: 99 }, end: win(2), status: "stale" },
+    ] };
+  const replayed = [...events.slice(0, 3), evt(4, "run.finished", { ...events[3].data, quota_reading: quota }, "r")];
+  const render = (showTurnQuota: boolean, replay: DurableEvent[], late = false) => {
+    let state = reduceState(createInitialState(), { type: "session.select", sessionId: "s1" });
+    for (const event of replay) state = reduceState(state, { type: "event.received", event });
+    return renderToString(() => MessageList({
+      session: state.sessions.s1, showTurnQuota, turnQuotaReadings: late ? { r: quota } : undefined, live: [], noProvider: false, waiting: null,
+      unsupported: () => false, onConfigure: () => {}, onPin: () => {}, onRevert: () => {},
+      onLoadFull: () => {}, onSkipPrefetch: async () => {}, onFeedback: () => {},
+    }));
+  };
+  const html = render(true, replayed);
+  assert.match(html, /5小时额度 12%→15%（[+]3）/);
+  assert.match(html, /周额度 25%→2%（窗口已重置）/);
+  assert.match(html, /Opus 周额度 —→2%（读数已过期）/);
+  assert.match(html, /账号级读数，包含同时段其他会话的消耗/);
+  assert.match(render(true, events), /5小时额度 12%→—（缺少读数）/);
+  assert.match(render(true, events, true), /5小时额度 12%→15%（[+]3）/);
+  assert.doesNotMatch(render(false, replayed), /5小时额度/);
+});

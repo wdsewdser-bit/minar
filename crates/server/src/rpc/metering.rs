@@ -10,8 +10,11 @@ pub(super) const ROUTES: &[Route] = &[Route::runtime(
     Read,
     handler!(|server, _, _, params| match &server.runtime {
         Some(rt) => {
-            if let Some(bridge) = rt.registry.claude_bridge() {
-                bridge.refresh_usage().await;
+            let sid = params.get("session_id").and_then(serde_json::Value::as_str);
+            if crate::runtime_bridge::turn_quota::enabled(&rt.store, sid) {
+                if let Some(bridge) = rt.registry.claude_bridge() {
+                    bridge.refresh_usage().await;
+                }
             }
             rt.usage_get(params)
         }

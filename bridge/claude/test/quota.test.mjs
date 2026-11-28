@@ -42,3 +42,46 @@ test('usage polling is throttled by default and backs off after failures',async(
   await session.stop();
  }finally{Date.now=realNow;}
 });
+
+test('fresh boundary query sends no user input and does not share a throttled active poll', async () => {
+  let polls = 0, samples = 0, releaseTurn, releaseSample, inputRead;
+  const waitTurn = new Promise(resolve => { releaseTurn = resolve; });
+  const waitSample = new Promise(resolve => { releaseSample = resolve; });
+  const usage = utilization => ({ rate_limits: { seven_day: { utilization, resets_at: '2030-01-01T00:00:00Z' } } });
+  const method = 'usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET';
+  const session = new ClaudeBridgeSession({ emitEvent: () => {},
+    selfCheckFn: async () => ({ checked_at: 1, sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
+    sdkQuery: ({ prompt, options }) => prompt.initialPrompt === null ? {
+      async [method](args) {
+        assert.equal(options.persistSession, false);
+        assert.deepEqual(args, { skipBehaviors: true });
+        inputRead = prompt[Symbol.asyncIterator]().next();
+        samples++;
+        await waitSample;
+        return usage(15);
+      },
+    } : {
+      async [method]() { polls++; return usage(12); },
+      async *[Symbol.asyncIterator]() {
+        yield { type: 'system', subtype: 'init', session_id: 'quota-test' };
+        await waitTurn;
+        yield { type: 'result', session_id: 'quota-test', is_error: false, result: 'ok' };
+      }, close() { releaseTurn(); },
+    },
+  });
+  await session.initialize({ cwd: process.cwd(), model: 'haiku' });
+  const enabled = await session.sendTurn({ prompt: 'test', poll_quota: true });
+  while (!polls) await new Promise(resolve => setImmediate(resolve));
+  assert.equal((await session.queryUsage()).windows[0].used_percent, 12);
+  const fresh = session.sampleUsage();
+  releaseTurn();
+  await enabled.completion;
+  const disabled = await session.sendTurn({ prompt: 'test', poll_quota: false });
+  await disabled.completion; // Still completes while the fresh query is outstanding.
+  assert.equal(samples, 1);
+  assert.equal(polls, 1);
+  releaseSample();
+  assert.equal((await fresh).windows[0].used_percent, 15);
+  assert.deepEqual(await inputRead, { done: true, value: undefined });
+  await session.stop();
+});

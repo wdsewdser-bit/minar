@@ -415,6 +415,9 @@ impl Dispatcher {
             if kind == "input.enqueued" {
                 crate::message_projection::project_input(&self.store,&mut event["data"])?;
             }
+            if kind == "run.finished" {
+                crate::runtime_bridge::turn_quota::project_end(&self.store, event);
+            }
             if kind == "message.finalized" {
                 if let Some(hash) = event["data"]["content_ref"]["blake3"].as_str() {
                     if let Some(bytes) = self.store.get_blob(hash)? {

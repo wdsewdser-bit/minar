@@ -19,6 +19,9 @@ impl RuntimeService {
             })
             .unwrap_or_else(|| json!({"state":"stopped","reason":"awaiting_baseline"}));
         if let Some(sid) = params["session_id"].as_str() {
+            if let Some(quota) = turn_quota::recent(&self.store, sid) {
+                result["turn_quota"] = quota;
+            }
             let children = self
                 .registry
                 .cache_keepalive

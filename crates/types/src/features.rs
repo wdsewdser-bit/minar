@@ -41,6 +41,9 @@ pub struct HarnessFeatures {
     /// 聊天内图片预览（摘要缩略图、悬停预览、灯箱）；仅影响界面 / Chat image preview (UI only).
     #[serde(default = "default_chat_image_preview")]
     pub enable_chat_image_preview: bool,
+    /// Persist account-level subscription quota readings for user turns.
+    #[serde(default = "crate::browser::default_enabled")]
+    pub enable_turn_quota: bool,
     /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
     pub enable_prefetch: bool,
     /// 强制 rationale 思考结晶并剥离旧 thinking / Mandatory rationale + thinking stripping.
@@ -101,6 +104,7 @@ impl HarnessFeatures {
         Self {
             enable_browser: true,
             enable_chat_image_preview: true,
+            enable_turn_quota: true,
             enable_prefetch: true,
             enable_rationale: true,
             enable_rewind_squash: true,
@@ -130,6 +134,7 @@ impl HarnessFeatures {
         Self {
             enable_browser: true,
             enable_chat_image_preview: true,
+            enable_turn_quota: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: true,
@@ -159,6 +164,7 @@ impl HarnessFeatures {
         Self {
             enable_browser: true,
             enable_chat_image_preview: true,
+            enable_turn_quota: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: false,
@@ -209,6 +215,9 @@ impl HarnessFeatures {
     pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
         if let Some(v) = patch.enable_browser { self.enable_browser = v; }
         if let Some(v) = patch.enable_chat_image_preview { self.enable_chat_image_preview = v; }
+        if let Some(v) = patch.enable_turn_quota {
+            self.enable_turn_quota = v;
+        }
         if let Some(v) = patch.enable_prefetch {
             self.enable_prefetch = v;
         }
@@ -286,6 +295,8 @@ pub struct HarnessFeaturesPatch {
     pub enable_browser: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_chat_image_preview: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub enable_turn_quota: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_prefetch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]

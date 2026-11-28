@@ -165,7 +165,9 @@ fn features_presets_and_individual_toggles_roundtrip() {
     );
     let mut legacy_json = presets_fixture["balanced"].clone();
     legacy_json.as_object_mut().unwrap().remove("soft_gate");
+    legacy_json.as_object_mut().unwrap().remove("enable_turn_quota");
     let omitted_soft_gate: HarnessFeatures = serde_json::from_value(legacy_json).unwrap();
+    assert!(omitted_soft_gate.enable_turn_quota, "legacy settings enable turn quota by default");
     assert!(
         omitted_soft_gate.soft_gate,
         "missing soft_gate in JSON must deserialize to true"

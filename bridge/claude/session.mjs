@@ -441,6 +441,44 @@ export class ClaudeBridgeSession {
     })();
     try {return await this.#quotaPromise;} finally {this.#quotaPromise=null;}
   }
+  // A fresh run-boundary sample cannot reuse an in-flight/throttled poll. Use an
+  // isolated SDK control channel with NO user input, even while another turn starts.
+  async sampleUsage() {
+    const unknown = { windows: [], observed_at_ms: null, stale: true };
+    if (!this.selfcheck?.sdk?.available) return unknown;
+    const abortController = new AbortController();
+    const input = new AsyncInputQueue();
+    let q, timer;
+    try {
+      const fetchUsage = async () => {
+        const query = this.#sdkQuery || (await this.#sdkQueryLoader());
+        if (abortController.signal.aborted) return unknown;
+        q = query({ prompt: input, options: buildSdkOptions({
+          cwd: this.cwd, model: this.model, env: this.env, abortController,
+          persistSession: false,
+          pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
+        }) });
+        const data = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors: true });
+        const observed = Date.now();
+        const windows = usageWindows(data, observed);
+        return windows.length ? { windows, observed_at_ms: observed, stale: false } : unknown;
+      };
+      return await Promise.race([fetchUsage(), new Promise(resolve => { timer = setTimeout(() => resolve(unknown), 1500); })]);
+    } catch {
+      return unknown;
+    } finally {
+      clearTimeout(timer);
+      input.end();
+      abortController.abort();
+      try { q?.close?.(); } catch { /* isolated probe already closed */ }
+    }
+  }
+  #resolvedSdkExecutable() {
+    return this.cliExecutable &&
+      !/\.(cmd|bat)$/i.test(this.cliExecutable) &&
+      (this.#explicitCliExecutable || this.#fsOps.existsSync(this.cliExecutable))
+      ? this.cliExecutable : undefined;
+  }
   #emitEvent;
   #sdkQuery;
   #lastSdkOptions = null;
@@ -859,6 +897,8 @@ export class ClaudeBridgeSession {
         ? [...LEAN_SDK_BASELINE.allowedTools, ...scoped]
         : undefined),
       streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
+      pollQuota: params.poll_quota !== false,
+      legacyQuotaResultPoll: params.poll_quota === undefined,
       env: params.env,
     });
 
@@ -979,12 +1019,7 @@ export class ClaudeBridgeSession {
     const abortController = new AbortController();
     const inputQueue = new AsyncInputQueue(p.prompt, p.sessionId || '');
 
-    const resolvedCli =
-      this.cliExecutable &&
-      !/\.(cmd|bat)$/i.test(this.cliExecutable) &&
-      (this.#explicitCliExecutable || this.#fsOps.existsSync(this.cliExecutable))
-        ? this.cliExecutable
-        : undefined;
+    const resolvedCli = this.#resolvedSdkExecutable();
 
     const sdkOptions = buildSdkOptions({
       cwd: this.cwd,
@@ -1031,7 +1066,11 @@ export class ClaudeBridgeSession {
         inputQueue.end();
         return;
       }
-      if ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result') await this.queryUsage(msg?.type === 'result');
+      if (p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
+        await this.queryUsage(msg.type === 'result');
+      } else if (p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
+        void this.queryUsage();
+      }
       this.#handleStreamMessage(msg);
       if (msg?.type === 'result') {
         this.#lastSdkCost = msg.total_cost_usd ?? 0;

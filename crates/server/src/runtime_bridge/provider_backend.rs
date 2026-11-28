@@ -223,7 +223,11 @@ impl RuntimeBackend for SessionBackend {
         session: &SessionId,
         run: &RunId,
         events: &[PersistentEvent],
+        user_turn: bool,
     ) -> std::result::Result<(), RuntimeError> {
+        if user_turn {
+            turn_quota::on_turn_start(&self.registry, session.as_str(), run.as_str(), events);
+        }
         for event in events {
             if matches!(event,PersistentEvent::EffortChanged{reason,..} if reason=="SLUMP_GUARD_ESCALATED")
             {
@@ -515,6 +519,13 @@ impl RuntimeBackend for ProviderRegistry {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
                 })?;
+                let user_turn = request.messages.iter().rev().find(|message| {
+                    matches!(message.source, Provenance::User { .. })
+                        || message.native_items.iter().any(|item| item.kind == "job_notification")
+                }).is_some_and(|message| matches!(message.source, Provenance::User { .. }));
+                if let Some(store) = resume_store.as_ref().filter(|_| user_turn) {
+                    turn_quota::on_claude_route(&dispatcher, store, &session_id, &run_id_ev, &claude);
+                }
                 let (endpoint, token, ws_root) = agy_mcp
                     .session_env(&session_id)
                     .map_err(|message| ProviderError::Protocol { message })?;
@@ -673,6 +684,7 @@ impl RuntimeBackend for ProviderRegistry {
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                opts.poll_quota = resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
                 opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)
                     .map(|cap| cap.supported_thinking_levels.clone());
                 opts.cache_ttl_secs = if matches!(keeper_policy.ttl_secs, 300 | 3600) {

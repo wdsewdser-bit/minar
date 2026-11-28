@@ -11,6 +11,7 @@ export type PermissionDecision = "once" | "always" | "reject";
 export interface HarnessFeatures {
   enable_browser: boolean;
   enable_chat_image_preview: boolean;
+  enable_turn_quota: boolean;
   enable_prefetch: boolean;
   enable_rationale: boolean;
   enable_rewind_squash: boolean;
@@ -40,11 +41,14 @@ export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export type ContextWindowSource = "model" | "provider" | "global";
 export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number}
 export interface ToolResultDisplay {summary:string;body:string;kind:string}
+export type TurnQuotaReadings = Record<string, Record<string, unknown>>;
+export interface TurnQuotaUpdate { session_id: string; pending: boolean; readings: TurnQuotaReadings }
 export interface TurnUsageSummary {input_tokens:number;uncached_input_tokens:number;output_tokens:number;cache_read_tokens:number;cache_write_tokens?:number|null;cache_hit_rate:number}
 export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"text"|"reasoning";text?:string}
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
-export interface UsageResult {quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
+export interface UsageResult {
+  turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export interface TierBindingTarget {
   selection_status?: SelectionStatus;
   provider_id: string;
@@ -286,6 +290,7 @@ export interface SessionDirectoryItem {
 
 export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
 export interface SessionView {
+  turnQuotaEnabled?: boolean;
   contextUsage?: ContextUsage;
   selectionStatus?: SelectionStatus;
   providerClass?: ProviderClass;

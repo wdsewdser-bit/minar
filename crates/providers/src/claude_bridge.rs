@@ -123,6 +123,7 @@ pub struct ClaudeTurnOptions {
     pub recovery_context: Option<String>,
     pub mcp_env: Option<ClaudeMcpSessionEnv>,
     pub streaming_input: bool,
+    pub poll_quota: bool,
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
     pub enable_thinking_tail_strip: Option<bool>,
     pub cache_ttl_secs:Option<u64>,
@@ -141,6 +142,7 @@ impl Default for ClaudeTurnOptions {
             recovery_context: None,
             mcp_env: None,
             streaming_input: true,
+            poll_quota: false,
             enable_thinking_tail_strip: None,
             cache_ttl_secs:None,
         }
@@ -1876,6 +1878,19 @@ impl ClaudeBridge {
     }
 
     pub fn cached_usage(&self)->Value {self.quota.lock().expect("quota").clone()}
+    /// A single uncached account sample, using only an existing session's bridge.
+    /// This off-path sampler never holds session state while querying the bridge.
+    pub async fn sample_turn_quota(&self, session_id: &str) -> Option<Value> {
+        let entry = self.sessions.lock().expect("sessions").get(session_id)?.clone();
+        let process = tokio::time::timeout(Duration::from_millis(100), entry.state.lock())
+            .await.ok()?.process.clone()?;
+        let value = process.call_rpc("usage", json!({"fresh": true}), Duration::from_secs(2)).await.ok()?;
+        if value["stale"] == false {
+            update_quota_cache(&self.quota, &value);
+        }
+        Some(value)
+    }
+
     pub async fn refresh_usage(&self) {
         let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
         let process=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
@@ -2668,6 +2683,7 @@ impl ClaudeBridge {
                 "prompt": effective_prompt,
                 "model": norm_model,
                 "streaming_input": options.streaming_input,
+                "poll_quota": options.poll_quota,
             });
             let tail_strip_guard = *session_entry.tail_strip_guard.lock().expect("tail_strip_guard");
             if tail_strip_guard.strikes > 0 {

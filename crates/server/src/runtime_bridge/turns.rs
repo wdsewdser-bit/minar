@@ -596,6 +596,7 @@ impl RuntimeService {
                     }
                 };
 
+                let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
                 if let (Ok(ctx), Ok(snap)) =
                     (handle.context_snapshot().await, handle.snapshot().await)
                 {
@@ -690,6 +691,8 @@ impl RuntimeService {
                     false,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
+                } else if let Some(quota) = quota {
+                    quota.persist(store, sid, run_id_str);
                 }
             });
         }

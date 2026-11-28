@@ -2,6 +2,7 @@
   "ultra_saver": {
     "enable_browser": true,
     "enable_chat_image_preview": true,
+    "enable_turn_quota": true,
     "enable_prefetch": true,
     "enable_rationale": true,
     "enable_rewind_squash": true,
@@ -19,6 +20,7 @@
   "balanced": {
     "enable_browser": true,
     "enable_chat_image_preview": true,
+    "enable_turn_quota": true,
     "enable_prefetch": false,
     "enable_rationale": false,
     "enable_rewind_squash": true,
@@ -36,6 +38,7 @@
   "vanilla_classic": {
     "enable_browser": true,
     "enable_chat_image_preview": true,
+    "enable_turn_quota": true,
     "enable_prefetch": false,
     "enable_rationale": false,
     "enable_rewind_squash": false,

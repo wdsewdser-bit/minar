@@ -3,7 +3,7 @@ import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount 
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, runIdsByUserTurn, turnFlow, turnUsageByRun } from "./turnCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, TURN_QUOTA_HINT } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -17,6 +17,8 @@ const thinkingFoldId = (messageId: string) => `think:${messageId}`;
 
 export interface MessageListProps {
   session: SessionView | null;
+  showTurnQuota?: boolean;
+  turnQuotaReadings?: import("./types.ts").TurnQuotaReadings;
   live: LiveBlock[];
   noProvider: boolean;
   waiting: { seconds: number; phase: string | null } | null;
@@ -81,6 +83,7 @@ export function MessageList(props: MessageListProps) {
   });
   const pinned = createMemo(() => new Set((props.session?.pinnedItems ?? []).filter((p) => p.target_kind === "message").map((p) => p.target_id)));
   const turnUsages = createMemo(() => turnUsageByRun(props.session?.events ?? []));
+  const turnQuotas = createMemo(() => props.showTurnQuota === false ? new Map<string, string[]>() : turnQuotaByRun(props.session?.events ?? [], props.turnQuotaReadings));
   const inputRunIds = createMemo(() => runIdsByUserTurn(props.session?.events ?? []));
   const lastAssistantByRun = createMemo(() => {
     const map = new Map<string, string>();
@@ -142,6 +145,8 @@ export function MessageList(props: MessageListProps) {
                         ? turnUsages().get(msg().run_id!)
                         : undefined
                     }
+                    turnQuota={msg().role === "assistant" && msg().run_id && lastAssistantByRun().get(msg().run_id!) === id
+                      ? turnQuotas().get(msg().run_id!) : undefined}
                     unsupported={props.unsupported}
                     onPin={props.onPin}
                     onRevert={props.onRevert}
@@ -157,6 +162,10 @@ export function MessageList(props: MessageListProps) {
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
                         return rid && !lastAssistantByRun().has(rid) ? turnUsages().get(rid) : undefined;
+                      })()}
+                      fallbackQuota={(() => {
+                        const rid = inputRunIds().get(id);
+                        return rid && !lastAssistantByRun().has(rid) ? turnQuotas().get(rid) : undefined;
                       })()}
                       onSkipPrefetch={(callId) => props.onSkipPrefetch(msg().session_id, callId)}
                     />
@@ -198,20 +207,27 @@ const PRE_TYPES = (t: string) => t.startsWith("prefetch.") || t === "tier.decisi
  * 一轮的助手侧内容：预取/选档卡在上；有持久分块时按 seq 穿插“思考 → 文字 → 工具 → 文字”，
  * 否则（旧历史）沿用工具折叠行 / A turn's assistant side, interleaved by seq when durable parts exist.
  */
-function TurnUsageLine(props: { usage: TurnUsageSummary }) {
-  const view = () => formatTurnUsage(props.usage);
+function QuotaText(props: { lines: string[] }) {
+  return <span title={TURN_QUOTA_HINT}>{props.lines.join(" · ")}<span class="sr-only">（{TURN_QUOTA_HINT}）</span></span>;
+}
+
+function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
+  const view = () => props.usage && formatTurnUsage(props.usage);
   return (
-    <div class={`turn-usage${view().cacheInvalidated ? " is-cache-miss" : ""}`}>
-      <span>{view().inputText}</span>
-      <span aria-hidden="true"> · </span>
-      <span class={view().cacheInvalidated ? "ac-text" : undefined}>{view().cacheText}</span>
-      <span aria-hidden="true"> · </span>
-      <span>{view().outputText}</span>
-    </div>
+    <Show when={view()} fallback={<div class="turn-usage"><QuotaText lines={props.quota ?? []} /></div>}>
+      {(v) => <div class={`turn-usage${v().cacheInvalidated ? " is-cache-miss" : ""}`}>
+        <span>{v().inputText}</span>
+        <span aria-hidden="true"> · </span>
+        <span class={v().cacheInvalidated ? "ac-text" : undefined}>{v().cacheText}</span>
+        <span aria-hidden="true"> · </span>
+        <span>{v().outputText}</span>
+        <Show when={props.quota}>{(lines) => <><span aria-hidden="true"> · </span><QuotaText lines={lines()} /></>}</Show>
+      </div>}
+    </Show>
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
@@ -267,7 +283,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScr
           </For>
         </article>
       </Show>
-      <Show when={props.fallbackUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>
+      <Show when={props.fallbackUsage || props.fallbackQuota}><TurnUsageLine usage={props.fallbackUsage} quota={props.fallbackQuota} /></Show>
     </>
   );
 }
@@ -280,6 +296,7 @@ function MessageItem(props: {
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
+  turnQuota?: string[];
   unsupported: (method: string) => boolean;
   onPin: (messageId: string, pinned: boolean) => void;
   onRevert: (msg: TimelineMessage, turn: number) => void;
@@ -346,7 +363,7 @@ function MessageItem(props: {
       <Show when={m().contentDeferred}>
         <button type="button" class="btn-link" onClick={() => props.onLoadFull(m())}>加载完整正文</button>
       </Show>
-      <Show when={props.turnUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>
+      <Show when={props.turnUsage || props.turnQuota}><TurnUsageLine usage={props.turnUsage} quota={props.turnQuota} /></Show>
       <div class="msg-actions" hidden={m().role === "tool"}>
         <Show when={props.footer && (m().actualModel || props.pinned)}>
           <span class="msg-foot-meta"><Show when={m().actualModel}><span title="实际响应的模型">{m().actualModel}</span></Show><Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show></span>

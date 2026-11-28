@@ -367,6 +367,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
 
   switch (evt.type) {
     case "session.created": {
+      const quota = (d.features as Partial<HarnessFeatures> | undefined)?.enable_turn_quota;
+      if (typeof quota === "boolean") next.turnQuotaEnabled = quota;
       next = {
         ...next,
         workspaceId: typeof d.workspace_id === "string" && d.workspace_id ? d.workspace_id : next.workspaceId,
@@ -384,6 +386,8 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     }
     case "session.changed": {
       const patch = (d.patch as Record<string, unknown>) ?? {};
+      const quota = (patch.features as Partial<HarnessFeatures> | undefined)?.enable_turn_quota;
+      if (typeof quota === "boolean") next.turnQuotaEnabled = quota;
       next = {
         ...next,
         title: typeof patch.title === "string" ? patch.title : next.title,
