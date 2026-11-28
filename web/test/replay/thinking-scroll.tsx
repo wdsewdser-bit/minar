@@ -1,0 +1,100 @@
+import { render } from "solid-js/web";
+import { createAppStore } from "../../src/state.tsx";
+import type { DurableEvent, LiveBlock } from "../../src/types.ts";
+import { ReplayTimeline } from "./ReplayTimeline.tsx";
+import "../../src/styles.css";
+
+const frame = () => new Promise<void>((resolve) => requestAnimationFrame(() => requestAnimationFrame(() => resolve())));
+const sampleText = (tag: string) => Array.from({ length: 120 }, (_, i) => tag + " line " + i + " abcdefghijklmnopqrstuvwxyz").join("\n");
+Object.assign(window, { replayThinkingScroll: async () => {
+  const store = createAppStore();
+  let counter = 0;
+  const record = (sid: string, seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
+    event_id: String(++counter), gseq: String(counter), seq: String(seq), stream_id: sid,
+    run_id: "run-" + sid, event_version: 1, at_ms: counter, type, data,
+  });
+  const send = (evt: DurableEvent) => store.dispatch({ type: "event.received", event: evt });
+  const part = (seq: number, text: string, step: string) => record("durable", seq, "message.part", { message_id: "answer", kind: "reasoning", text, step_id: step });
+  const start = (sid: string) => {
+    send(record(sid, 1, "input.enqueued", { input_id: "input-" + sid, message_id: "user-" + sid, text: "question" }));
+    send(record(sid, 2, "run.started", { input_ids: ["input-" + sid] }));
+    store.dispatch({ type: "session.select", sessionId: sid });
+  };
+  const block = (sid: string, messageId: string, reasoning: string, rev: string): LiveBlock => ({
+    session_id: sid, message_id: messageId, reasoning, text: "", role: "assistant", rev,
+  });
+  const snapshot = (liveBlock: LiveBlock) => store.dispatch({ type: "stream.snapshot", block: liveBlock });
+  const find = (tag: string) => {
+    const pre = [...document.querySelectorAll<HTMLPreElement>(".thinking-fold > pre")].find(p => p.textContent?.startsWith(tag));
+    if (!pre) throw new Error("Missing fold: " + tag);
+    return pre;
+  };
+  const scroll = async (tag: string, top: number) => {
+    const pre = find(tag);
+    if (!(pre.parentElement as HTMLDetailsElement).open) pre.parentElement!.querySelector("summary")!.click();
+    await frame();
+    pre.scrollTop = top;
+    await frame();
+    return pre;
+  };
+  const mark = (tag: string, original: HTMLPreElement) => {
+    const pre = find(tag);
+    return { top: pre.scrollTop, open: (pre.parentElement as HTMLDetailsElement).open,
+      samePre: pre === original, sameDetails: pre.parentElement === original.parentElement, length: pre.textContent!.length };
+  };
+  start("durable");
+  const dispose = render(() => <ReplayTimeline session={store.state().sessions[store.state().activeSessionId!]} />, document.querySelector("#root")!);
+  try {
+    const first = sampleText("first");
+    const second = sampleText("second");
+    snapshot(block("durable", "answer", first, "1"));
+    const livePre = await scroll("first", 430);
+    const report = [{ step: "before handoff", marks: [mark("first", livePre)] }];
+    const firstPart = part(10, first + "\nmore first", "request-1");
+    send(firstPart);
+    await frame();
+    report.push({ step: "first durable part", marks: [mark("first", livePre)] });
+    const firstPre = find("first");
+    send(record("durable", 15, "tool.state", { call_id: "read1", name: "read", state: "completed" }));
+    send(part(20, second, "request-2"));
+    const secondPre = await scroll("second", 275);
+    const marks = () => [mark("first", firstPre), mark("second", secondPre)];
+    report.push({ step: "next request", marks: marks() });
+    const missedReasoning = part(6, "earlier reasoning", "request-0");
+    const missedTool = record("durable", 7, "tool.state", { call_id: "read0", name: "read", state: "completed" });
+    const lateTool = record("durable", 18, "tool.state", { call_id: "read2", name: "read", state: "completed" });
+    const extraPart = part(21, "\nmore second", "request-2");
+    store.dispatch({ type: "baseline.commit", logEpoch: "replay", baseline: {
+      subscriptionKey: "replay", cutGseq: extraPart.gseq, timeline: [missedReasoning, missedTool, firstPart, lateTool, extraPart],
+      liveBlocks: [block("durable", "answer", first + second, "2")],
+    } });
+    await frame();
+    report.push({ step: "resync with earlier tool", marks: marks() });
+    send(record("durable", 30, "message.finalized", { message_id: "answer", role: "assistant", text: "done", reasoning: first + second }));
+    send(record("durable", 31, "run.finished", { status: "succeeded" }));
+    await frame();
+    report.push({ step: "durable completion", marks: marks() });
+    start("legacy");
+    const legacy = sampleText("legacy");
+    snapshot(block("legacy", "legacy-answer", legacy, "1"));
+    const legacyPre = await scroll("legacy", 430);
+    report.push({ step: "before legacy completion", marks: [mark("legacy", legacyPre)] });
+    send(record("legacy", 10, "message.finalized", { message_id: "legacy-answer", role: "assistant", text: "done", reasoning: legacy }));
+    send(record("legacy", 11, "run.finished", { status: "succeeded" }));
+    await frame();
+    report.push({ step: "legacy completion", marks: [mark("legacy", legacyPre)] });
+    start("partial");
+    const text = sampleText("partial");
+    snapshot(block("partial", "partial-answer", text, "1"));
+    const partialPre = await scroll("partial", 430);
+    report.push({ step: "before short handoff", marks: [mark("partial", partialPre)] });
+    const partialPart = (seq: number, reasoning: string) => record("partial", seq, "message.part", { message_id: "partial-answer", kind: "reasoning", text: reasoning });
+    send(partialPart(10, text.slice(0, 20)));
+    await frame();
+    report.push({ step: "short durable prefix", marks: [mark("partial", partialPre)] });
+    send(partialPart(11, text.slice(20)));
+    await frame();
+    report.push({ step: "prefix caught up", marks: [mark("partial", partialPre)] });
+    return report;
+  } finally { dispose(); }
+} });

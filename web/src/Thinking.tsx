@@ -1,4 +1,4 @@
-import { Show } from "solid-js";
+import { Show, createEffect, createMemo } from "solid-js";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { ThinkingStatus } from "./types.ts";
 
@@ -13,9 +13,42 @@ function preview(text: string, live?: boolean): string {
  * 思考默认折叠成一行；流式时摘要显示最新一行 / Thinking collapses to one line by default;
  * while streaming the summary shows the latest line. 未返回正文时只报 token 数或原因，不编造内容。
  */
-export function Thinking(props: { reasoning?: string; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string; status?: ThinkingStatus }) {
+export function Thinking(props: { reasoning?: string; tokens?: number; backend?: string; model?: string; live?: boolean; foldId?: string; scrollPositions?: Map<string, number>; layoutOrder?: readonly string[]; status?: ThinkingStatus }) {
   const claude = () => props.backend === "claude-bridge" || /^(claude-|haiku$|sonnet$|opus$)/.test(props.model ?? "");
   const key = () => props.foldId ?? "";
+  const open = createMemo(() => isFoldOpen(key()));
+  let pendingTop: number | undefined;
+  let restoredTop = 0;
+  const restoreScroll = (pre: HTMLPreElement) => {
+    const positions = props.scrollPositions;
+    if (!positions) return;
+    pendingTop = positions.get(key());
+    restoredTop = 0;
+    let layoutOrder = props.layoutOrder;
+    createEffect(() => {
+      const order = props.layoutOrder;
+      // Moving a keyed node during reconciliation can still zero its DOM scrollTop.
+      if (order !== layoutOrder && pendingTop === undefined) {
+        const savedTop = positions.get(key());
+        if (savedTop !== undefined && open() && pre.scrollTop === 0) pendingTop = savedTop;
+      }
+      layoutOrder = order;
+      if (pendingTop === undefined || !open() || !props.reasoning) return;
+      pre.scrollTop = pendingTop;
+      restoredTop = pre.scrollTop;
+      // A short first durable part clamps scrollTop. Retry as the text grows.
+      if (Math.abs(restoredTop - pendingTop) < 1) pendingTop = undefined;
+    });
+  };
+  const saveScroll = (pre: HTMLPreElement) => {
+    const positions = props.scrollPositions;
+    const id = key();
+    if (!positions || !id || !pre.isConnected || !(pre.parentElement as HTMLDetailsElement | null)?.open) return;
+    if (pendingTop !== undefined && pre.scrollTop === restoredTop) return;
+    pendingTop = undefined;
+    if (pre.scrollTop > 0) positions.set(id, pre.scrollTop);
+    else positions.delete(id);
+  };
   // 有 thinking_status 时按服务端结论显示：未思考不画空面板，未知不断言 / Follow the server status when present.
   const fallback = () => {
     if (props.status === "not_thought" || props.status === "unknown") return null;
@@ -25,14 +58,14 @@ export function Thinking(props: { reasoning?: string; tokens?: number; backend?:
   };
   return (
     <Show when={props.reasoning} fallback={fallback()}>
-      <details class="fold thinking-fold" open={key() ? isFoldOpen(key()) : false} onToggle={(e) => { if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
+      <details class="fold thinking-fold" open={open()} onToggle={(e) => { if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
         <summary>
           <span class="chev" aria-hidden="true" />
           <span class="k">思考过程</span>
           <span class="s">{props.live ? "进行中 · " : ""}{preview(props.reasoning ?? "", props.live)}</span>
           <Show when={(props.tokens ?? 0) > 0}><span class="t">{props.tokens} tok</span></Show>
         </summary>
-        <pre class="fold-body">{props.reasoning}</pre>
+        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>{props.reasoning}</pre>
       </details>
     </Show>
   );

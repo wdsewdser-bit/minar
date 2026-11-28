@@ -1,5 +1,5 @@
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
@@ -13,6 +13,7 @@ import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
 export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";
+const thinkingFoldId = (messageId: string) => `think:${messageId}`;
 
 export interface MessageListProps {
   session: SessionView | null;
@@ -42,6 +43,8 @@ export function hasVisibleContent(m: TimelineMessage): boolean {
 /** 消息时间线：按 message_id 渲染，流式更新不重建已有节点 / Timeline keyed by message_id. */
 export function MessageList(props: MessageListProps) {
   const messages = () => props.session?.messages ?? [];
+  // Live, durable and legacy-final cards can use different layouts but share a fold viewport.
+  const thinkingScroll = new Map<string, number>();
   const byId = createMemo(() => new Map(messages().map((m) => [m.message_id, m])));
   const turns = createMemo(() => eventsByTurn(props.session?.events ?? []));
   /** 助手和工具消息归属的回合输入 / Turn input owning each assistant or tool message. */
@@ -68,7 +71,7 @@ export function MessageList(props: MessageListProps) {
     if (o && partTurns().has(o)) return footers().has(m.message_id);
     return hasVisibleContent(m);
   }).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
-  const live = () => props.live.filter((b) => !partMessageIds().has(b.message_id));
+  const live = createMemo(() => new Map(props.live.filter((b) => !partMessageIds().has(b.message_id)).map((b) => [b.message_id, b])));
   const lastInput = createMemo(() => [...messages()].reverse().find(isTurnInput)?.message_id);
   const userTurn = createMemo(() => {
     const turns = new Map<string, number>();
@@ -106,7 +109,7 @@ export function MessageList(props: MessageListProps) {
         )}
       </For>
       <Show
-        when={ids().length > 0 || live().length > 0}
+        when={ids().length > 0 || live().size > 0}
         fallback={
           <Show when={!props.noProvider}>
             <div class="empty-state">
@@ -129,6 +132,7 @@ export function MessageList(props: MessageListProps) {
                   }>
                   <MessageItem
                     msg={msg()}
+                    thinkingScroll={thinkingScroll}
                     footer={footers().has(id)}
                     turn={userTurn().get(id)}
                     pinned={pinned().has(id)}
@@ -148,6 +152,7 @@ export function MessageList(props: MessageListProps) {
                   <Show when={isTurnInput(msg())}>
                     <TurnBody
                       events={turns().get(id) ?? []}
+                      thinkingScroll={thinkingScroll}
                       running={!!props.session?.activeRunId && lastInput() === id}
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
@@ -161,18 +166,18 @@ export function MessageList(props: MessageListProps) {
             </Show>
           )}
         </For>
-        <Index each={live()}>
-          {(block) => (
+        <For each={[...live().keys()]}>
+          {(id) => <Show when={live().get(id)}>{(block) => (
             <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block().rev}`}>
               <div class="msg-meta">
                 <span class="role">{roleLabel(block().role)}</span>
                 <span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span>
               </div>
-              <Show when={block().reasoning}><Thinking reasoning={block().reasoning} live foldId={`think:${block().message_id}`} /></Show>
+              <Thinking reasoning={block().reasoning} live foldId={thinkingFoldId(id)} scrollPositions={thinkingScroll} />
               <div class="msg-body"><Markdown text={block().text} /></div>
             </article>
-          )}
-        </Index>
+          )}</Show>}
+        </For>
       </Show>
       <Show when={props.waiting}>
         {(w) => (
@@ -206,12 +211,33 @@ function TurnUsageLine(props: { usage: TurnUsageSummary }) {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; fallbackUsage?: TurnUsageSummary; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
   const parts = createMemo(() => hasDurableParts(props.events));
-  const flow = createMemo(() => (parts() ? turnFlow(props.events) : []));
+  const liveFoldParts = new Map<string, string>();
+  const flow = createMemo(() => {
+    const segments = parts() ? turnFlow(props.events) : [];
+    const segmentKeys = new Set(segments.map((seg) => seg.key));
+    return new Map(segments.map((seg) => {
+      let key = "part:" + seg.key;
+      if (seg.kind === "reasoning" && seg.messageId) {
+        // Keep the live fold's first assigned part, even if resync fills an earlier slot.
+        let livePart = liveFoldParts.get(seg.messageId);
+        if (livePart === undefined || !segmentKeys.has(livePart)) {
+          livePart = seg.key;
+          liveFoldParts.set(seg.messageId, livePart);
+        }
+        const fold = thinkingFoldId(seg.messageId);
+        key = livePart === seg.key ? fold : fold + ":" + seg.key;
+      }
+      return [key, seg] as const;
+    }));
+  });
+  const flowKeys = createMemo(() => [...flow().keys()], [], {
+    equals: (a, b) => a.length === b.length && a.every((id, i) => id === b[i]),
+  });
   const callData = createMemo(() => {
     const byCall = new Map<string, DurableEvent[]>();
     for (const e of props.events) {
@@ -227,20 +253,18 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; fallbackUsa
       <Show when={parts()} fallback={<ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />}>
         <article class="msg msg-assistant turn-flow">
           <div class="msg-meta"><span class="role">助手</span><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
-          {/* Index 按位置复用 DOM：流式增量只更新内容，不重建节点，展开的思考框不会被拉回顶部。
-              Index reuses DOM by position so streaming deltas update in place (no scroll reset). */}
-          <Index each={flow()}>
-            {(seg, i) => (
+          <For each={flowKeys()}>
+            {(id) => <Show when={flow().get(id)}>{(seg) => (
               <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
                 <Match when={seg().kind === "tool"}>
                   <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>
                 </Match>
                 <Match when={seg().kind === "reasoning"}>
-                  <Thinking reasoning={(seg() as { text: string }).text} live={props.running && i === flow().length - 1} foldId={`think:${(seg() as { key: string }).key}`} />
+                  <Thinking reasoning={(seg() as { text: string }).text} live={props.running && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />
                 </Match>
               </Switch>
-            )}
-          </Index>
+            )}</Show>}
+          </For>
         </article>
       </Show>
       <Show when={props.fallbackUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>
@@ -251,6 +275,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; fallbackUsa
 function MessageItem(props: {
   footer?: boolean;
   msg: TimelineMessage;
+  thinkingScroll: Map<string, number>;
   turn?: number;
   pinned: boolean;
   running: boolean;
@@ -311,7 +336,7 @@ function MessageItem(props: {
             <Show when={m().actualModel}><span class="muted" title="实际响应的模型">{m().actualModel}</span></Show>
             <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
           </div>
-          <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={`think:${m().message_id}`} />
+          <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={thinkingFoldId(m().message_id)} scrollPositions={props.thinkingScroll} />
         </Show>
         <Show when={modelMismatch(m().selectedModel, m().actualModel)}>
           <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>所选模型与实际模型不一致：{m().selectedModel} → {m().actualModel}</div></div>
