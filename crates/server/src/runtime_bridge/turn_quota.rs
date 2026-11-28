@@ -180,15 +180,30 @@ pub(super) fn request_end_sample(
     let start = load_start(store, sid, run)?;
     let bridge = registry.claude_bridge();
     let sid = sid.to_owned();
+    let run = run.to_owned();
+    let started_at = start["boundary_at_ms"].as_i64();
     let at = auth::now_ms();
     let sampled = tokio::spawn(async move {
         let raw = match bridge {
-            Some(b) => b.sample_turn_quota(&sid).await.unwrap_or_default(),
+            Some(b) => b.sample_turn_quota(&sid, &run).await.unwrap_or_default(),
             None => Value::Null,
         };
-        snapshot(&raw, at, true)
+        end_snapshot(&raw, &run, started_at, at)
     });
     Some(EndSample { start, sampled })
+}
+
+fn end_snapshot(raw: &Value, run: &str, started_at: Option<i64>, requested_at: i64) -> Value {
+    // The bridge captures the final result frame before Rust finishes the run.
+    // Accept only a boundary from this run, and never use the account cache as its end.
+    let boundary = raw["boundary_at_ms"].as_i64().filter(|&at| {
+        raw["run_id"].as_str() == Some(run)
+            && started_at.is_some_and(|start| (start..=requested_at).contains(&at))
+    });
+    match boundary {
+        Some(at) => snapshot(raw, at, true),
+        None => snapshot(&Value::Null, requested_at, true),
+    }
 }
 
 impl EndSample {
@@ -326,6 +341,28 @@ mod tests {
         );
     }
 
+    #[test]
+    fn results_are_checked_against_their_own_frame_not_the_later_finish_request() {
+        let now = auth::now_ms();
+        let mut raw = json!({"run_id":"mine","boundary_at_ms":now-400,"stale":false,
+            "windows":[{"id":"five_hour","used_percent":15,"observed_at_ms":now-200,"reset_at_ms":now+30_000}]});
+        let end = end_snapshot(&raw, "mine", Some(now - 1_000), now);
+        assert_eq!(end["boundary_at_ms"], now - 400);
+        assert_eq!(end["windows"][0]["status"], "ok");
+        for value in [
+            end_snapshot(&raw, "another", Some(now - 1_000), now),
+            end_snapshot(&raw, "mine", Some(now - 300), now),
+            end_snapshot(&raw, "mine", Some(now - 1_000), now - 500),
+        ] {
+            assert_eq!(value["status"], "unavailable");
+        }
+        raw["windows"][0]["observed_at_ms"] = json!(now - 401);
+        assert_eq!(
+            end_snapshot(&raw, "mine", Some(now - 1_000), now)["status"],
+            "stale"
+        );
+    }
+
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn records_runs_and_leaves_next_turn_unblocked() {
         use super::super::w11_review_tests::{command, Fixture};
@@ -336,11 +373,13 @@ mod tests {
 import readline from 'node:readline';
 const emit = x => console.log(JSON.stringify(x));
 const usage = percent => ({ stale:false, observed_at_ms:Date.now(), windows:[{
-  id:'five_hour', used_percent:percent, reset_at_ms:Date.now()-Date.now()%3600000+7200000,
+  id:'five_hour', used_percent:percent, reset_at_ms:Date.parse('2099-01-01T00:00:00Z'),
   observed_at_ms:Date.now(), source:'claude:usage',
 }] });
-let phase = 0, pending;
+let phase = 0, pending, run;
+const samples = new Map();
 const finish = (failed = false) => {
+  if (run) samples.set(run, { run_id:run, boundary_at_ms:Date.now(), ...usage(phase === 1 ? 15 : 16) });
   if (!failed) emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota',uuid:'assistant-'+phase,message:{content:[{type:'text',text:'ok'}]}}});
   emit({type:'event',event:'turn_completed',data:{session_id:'quota',is_error:failed,result:failed?'fake request failed':undefined}});
   emit({type:'event',event:'state_changed',data:{to:'Idle'}});
@@ -354,8 +393,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   }
   if (req.op === 'usage') {
     if (!p.fresh) return reply(usage(99));
-    if (phase === 1) { pending = reply; return; }
-    return reply(usage(16));
+    const sample = samples.get(p.run_id);
+    if (phase === 1 && sample) { pending = () => reply(sample); return; }
+    return reply(sample ?? {stale:true, windows:[]});
   }
   if (req.op === 'send_turn' && p.poll_quota && p.prompt.includes('quota-failure')) {
     emit({type:'response',id:req.id,ok:false,error:{code:'BRIDGE_ERROR',message:'fake send failure'}});
@@ -365,8 +405,9 @@ readline.createInterface({input:process.stdin}).on('line', line => {
   if (req.op === 'interrupt') return finish(true);
   if (req.op !== 'send_turn') return;
   phase++;
+  run = p.quota_run_id;
   if (phase === 2) {
-    pending?.(usage(15));
+    pending?.();
     emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:'quota',uuid:'cancel-me',message:{content:[{type:'text',text:'waiting to cancel'}]}}});
     return;
   }

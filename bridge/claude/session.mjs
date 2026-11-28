@@ -413,6 +413,8 @@ export class ClaudeBridgeSession {
 
   #quota = {windows:[],observed_at_ms:null,stale:true};
   #quotaPromise = null;
+  #turnQuotaSamples = new Map();
+  #quotaDrains = new Set();
   #quotaAttempt = 0;
   #quotaFailures = 0;
   #quotaMinMs = 60_000;
@@ -445,8 +447,9 @@ export class ClaudeBridgeSession {
   }
   // A fresh run-boundary sample cannot reuse an in-flight/throttled poll. Use an
   // isolated SDK control channel with NO user input, even while another turn starts.
-  async sampleUsage() {
+  async sampleUsage(runId) {
     const unknown = { windows: [], observed_at_ms: null, stale: true };
+    if (typeof runId === 'string') return this.#turnQuotaSamples.get(runId) ?? unknown;
     if (!this.selfcheck?.sdk?.available) return unknown;
     const abortController = new AbortController();
     const input = new AsyncInputQueue();
@@ -475,6 +478,51 @@ export class ClaudeBridgeSession {
       try { q?.close?.(); } catch { /* isolated probe already closed */ }
     }
   }
+  #sampleResultQuota(runId, boundary, q, frames, input, abortController) {
+    // On the final result, retain only the old control channel. Its reader never
+    // publishes tail frames or touches the next turn's SDK handles.
+    let finish;
+    const closed = new Promise(resolve => { finish = resolve; });
+    const close = () => {
+      if (!this.#quotaDrains.delete(close)) return;
+      clearTimeout(timer);
+      finish();
+      input.end();
+      abortController.abort();
+      try { q.close?.(); } catch { /* SDK already exited */ }
+    };
+    const timer = setTimeout(close, 1500);
+    this.#quotaDrains.add(close);
+    const sample = (async () => {
+      const key = { run_id: runId, boundary_at_ms: boundary };
+      try {
+        const data = await Promise.race([
+          q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.({ skipBehaviors: true }), closed,
+        ]);
+        const observed = Date.now();
+        const windows = usageWindows(data, observed);
+        if (windows.length && this.#quotaDrains.has(close)) {
+          const reading = { windows, observed_at_ms: observed, stale: false };
+          this.#quota = reading;
+          this.#quotaFailures = 0;
+          this.emit('quota', reading);
+          return { ...key, ...reading };
+        }
+      } catch { /* usage is best effort, never a turn error */ }
+      finally { input.end(); }
+      return { ...key, windows: [], observed_at_ms: null, stale: true };
+    })();
+    this.#turnQuotaSamples.set(runId, sample);
+    if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
+    void sample.then(async () => {
+      try {
+        const drain = async () => { while (!(await frames.next()).done) { /* discard post-result diagnostics */ } };
+        if (this.#quotaDrains.has(close)) await Promise.race([drain(), closed]);
+      } catch { /* a detached reader cannot fail another turn */ }
+      finally { close(); }
+    });
+  }
+
   #resolvedSdkExecutable() {
     return this.cliExecutable &&
       !/\.(cmd|bat)$/i.test(this.cliExecutable) &&
@@ -723,7 +771,7 @@ export class ClaudeBridgeSession {
 
   async cacheKeepalive({ timeout_ms = 60000 } = {}) {
     if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
-    if (this.state !== SessionState.IDLE || this.#activeReader || !this.#lastSdkOptions || !this.sessionId) {
+    if (this.state !== SessionState.IDLE || this.#activeReader || this.#quotaDrains.size || !this.#lastSdkOptions || !this.sessionId) {
       throw new BridgeError('KEEPALIVE_NO_BASELINE', 'An idle completed SDK turn is required');
     }
     const run = async () => {
@@ -858,6 +906,8 @@ export class ClaudeBridgeSession {
     }
 
     const turnId = params.turn_id || crypto.randomUUID();
+    const quotaRunId = params.poll_quota === true && typeof params.quota_run_id === 'string' ? params.quota_run_id : null;
+    if (quotaRunId) this.#turnQuotaSamples.delete(quotaRunId);
     this.pendingTools.clear();
     this.activeTurn = new TurnTracker({
       turnId,
@@ -902,6 +952,7 @@ export class ClaudeBridgeSession {
       contextHandoff: params.context_handoff,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
+      quotaRunId,
       env: params.env,
     });
 
@@ -1157,6 +1208,7 @@ export class ClaudeBridgeSession {
     const abortController = new AbortController();
     const inputQueue = new AsyncInputQueue(p.prompt, p.sessionId || '');
     const startupTimer = control?.candidate ? setTimeout(() => abortController.abort(), 90_000) : null;
+    let detached = false;
 
     const resolvedCli = this.#resolvedSdkExecutable();
 
@@ -1176,7 +1228,7 @@ export class ClaudeBridgeSession {
       abortController,
       ...(control ? { hooks: control.hooks } : {}),
       stderr: (chunk) => {
-        if (chunk && chunk.trim()) {
+        if (!detached && chunk && chunk.trim()) {
           this.emit('stderr', { text: chunk });
         }
       },
@@ -1185,7 +1237,7 @@ export class ClaudeBridgeSession {
     // Keep the exact options produced by the real-turn builder, including MCP and thinking.
     const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
     this.#lastSdkOptions = cacheOptions;
-    const promptArg = p.streamingInput ? inputQueue : p.prompt;
+    const promptArg = p.streamingInput || p.quotaRunId ? inputQueue : p.prompt;
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
     // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
@@ -1204,34 +1256,43 @@ export class ClaudeBridgeSession {
 
     let receivedResult = false;
     try {
-    for await (const msg of q) {
-      if (this.#turnGeneration !== turnGen) {
-        inputQueue.end();
-        return;
+      // Returning from for-await would close the SDK transport before the
+      // detached result sample had settled.
+      const frames = q[Symbol.asyncIterator]();
+      while (true) {
+        const { value: msg, done } = await frames.next();
+        if (done || this.#turnGeneration !== turnGen) break;
+        const resultAt = msg?.type === 'result' ? Date.now() : null;
+        if (p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
+          await this.queryUsage(msg.type === 'result');
+        } else if (p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
+          void this.queryUsage();
+        }
+        const accepted = !control || await control.frame(msg);
+        if (this.#turnGeneration !== turnGen) break;
+        if (accepted) {
+          if (startupTimer) clearTimeout(startupTimer);
+          this.#handleStreamMessage(msg);
+        }
+        if (resultAt !== null) {
+          receivedResult = true;
+          this.#lastSdkCost = msg.total_cost_usd ?? 0;
+          this.#lastSdkModelUsage = msg.modelUsage ?? {};
+          if (accepted && p.quotaRunId) {
+            detached = true;
+            this.#sampleResultQuota(p.quotaRunId, resultAt, q, frames, inputQueue, abortController);
+            return;
+          }
+          inputQueue.end();
+        }
       }
-      if (p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
-        await this.queryUsage(msg.type === 'result');
-      } else if (p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
-        void this.queryUsage();
-      }
-      if (!control || await control.frame(msg)) {
-        if (startupTimer) clearTimeout(startupTimer);
-        this.#handleStreamMessage(msg);
-      }
-      if (msg?.type === 'result') {
-        receivedResult = true;
-        this.#lastSdkCost = msg.total_cost_usd ?? 0;
-        this.#lastSdkModelUsage = msg.modelUsage ?? {};
-        inputQueue.end();
-      }
-    }
     } catch (error) {
       abortController.abort();
       try { q.close?.(); } catch { /* preserve original error */ }
       throw error;
     } finally {
       if (startupTimer) clearTimeout(startupTimer);
-      inputQueue.end();
+      if (!detached) inputQueue.end();
     }
 
     if (this.#turnGeneration !== turnGen) {
@@ -1645,6 +1706,8 @@ export class ClaudeBridgeSession {
       );
     }
 
+    // The old query may still be writing the tail of this transcript.
+    if (this.#quotaDrains.size) return { changed: false, reason: 'quota_query_draining' };
     const targetPath =
       params.transcript_path ||
       params.transcriptPath ||
@@ -1730,6 +1793,8 @@ export class ClaudeBridgeSession {
       this.#activeChild === child && this.#activeQuery === query &&
       this.#activeInputQueue === queue && this.#activeAbortController === abort;
     if (this.state !== SessionState.STOPPING) this.transition(SessionState.STOPPING, reason);
+    for (const close of this.#quotaDrains) close();
+    this.#turnQuotaSamples.clear();
     try { abort?.abort(); } catch { /* ignore */ }
     try { queue?.end(); } catch { /* ignore */ }
     try { query?.close?.(); } catch { /* ignore */ }

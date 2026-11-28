@@ -150,7 +150,7 @@ export function createBridgeServer({
         }
 
         case 'usage':
-          await sendResponse(id, await (params.fresh === true ? session.sampleUsage() : session.queryUsage()));
+          await sendResponse(id, await (params.fresh === true ? session.sampleUsage(params.run_id) : session.queryUsage()));
           break;
         case 'status':
         case 'capabilities':

@@ -11,6 +11,23 @@ test('rate limit events use fractional utilization and epoch seconds',()=>{
  assert.equal(mergeWindows(usageWindows({rate_limits:{seven_day:{utilization:10}}}),w).length,2);
  assert.deepEqual(rateLimitWindow({rateLimitType:'unknown',utilization:0.1}),[]);
 });
+test('unified rate limit windows take precedence and scalar data fills missing windows', () => {
+  const info = { rateLimitType: 'seven_day', utilization: 0.95, resetsAt: 20, unifiedWindows: {
+    five_hour: { utilization: 0.42, resetsAt: 10, token: 'SECRET' },
+    seven_day: { utilization: 0.9, resetsAt: 30 },
+    unknown: { utilization: 0.7 },
+  } };
+  const expected = [['five_hour', 42, 10000], ['seven_day', 90, 30000]];
+  for (const raw of [info, { unifiedWindows: info.unifiedWindows }]) {
+    const windows = rateLimitWindow(raw, 50);
+    assert.deepEqual(windows.map(w => [w.id, w.used_percent, w.reset_at_ms]), expected);
+    assert(windows.every(w => w.observed_at_ms === 50 && w.source === 'claude:rate_limit_event'));
+    assert(!JSON.stringify(windows).includes('SECRET'));
+  }
+  delete info.unifiedWindows.seven_day;
+  assert.deepEqual(rateLimitWindow(info, 50).map(w => w.used_percent), [42, 95]);
+});
+
 test('active SDK queries usage proactively then keeps timestamped cache on failure',async()=>{
  const events=[];let calls=0;const q={
   usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET:async(opts)=>{assert.equal(opts.skipBehaviors,true);if(++calls>1)throw Error('SECRET');return {rate_limits_available:true,rate_limits:{five_hour:{utilization:35,resets_at:null}}};},
@@ -84,4 +101,66 @@ test('fresh boundary query sends no user input and does not share a throttled ac
   assert.equal((await fresh).windows[0].used_percent, 15);
   assert.deepEqual(await inputRead, { done: true, value: undefined });
   await session.stop();
+});
+
+test('final result samples belong to their old query and never wait in the next turn', async () => {
+  let releaseFirst, releaseLast;
+  const firstPending = new Promise(resolve => { releaseFirst = resolve; });
+  const lastPending = new Promise(resolve => { releaseLast = resolve; });
+  const transports = [];
+  const session = new ClaudeBridgeSession({ emitEvent: () => {},
+    selfCheckFn: async () => ({ sdk: { available: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] }),
+    sdkQuery: ({ prompt }) => {
+      const id = transports.length;
+      const input = prompt[Symbol.asyncIterator]();
+      const transport = { phase: 'init', finalCalls: 0, closed: false, inputEnded: false };
+      transports.push(transport);
+      return {
+        async usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET({ skipBehaviors }) {
+          assert.equal(skipBehaviors, true);
+          if (transport.phase !== 'result') return {};
+          transport.finalCalls++;
+          const remaining = input.next().then(next => { transport.inputEnded = next.done; });
+          if (id === 0) await firstPending;
+          if (id === 2) await lastPending;
+          assert(!transport.inputEnded, 'old input is still open at the end of the usage request');
+          transport.remaining = remaining;
+          return { rate_limits: { seven_day: { utilization: 15 + id } } };
+        },
+        async *[Symbol.asyncIterator]() {
+          await input.next();
+          yield { type: 'system', subtype: 'init', session_id: 'sample-' + id };
+          transport.phase = 'result';
+          yield { type: 'result', session_id: 'sample-' + id, result: 'ok' };
+        },
+        close() { transport.closed = true; },
+      };
+    },
+  });
+  await session.initialize({ cwd: process.cwd(), model: 'haiku' });
+  const send = id => session.sendTurn({ prompt: 'test', streaming_input: false, poll_quota: true, quota_run_id: id });
+  const a = await send('old-run');
+  await a.completion;
+  const pending = session.sampleUsage('old-run');
+  assert(!transports[0].inputEnded && !transports[0].closed);
+  const b = await send('next-run');
+  await b.completion;
+  assert.equal((await session.sampleUsage('next-run')).windows[0].used_percent, 16);
+  assert.deepEqual((await session.sampleUsage('not-a-run')).windows, []);
+  assert(!transports[0].closed);
+  releaseFirst();
+  const reading = await pending;
+  assert.equal(reading.run_id, 'old-run');
+  assert.equal(reading.windows[0].used_percent, 15);
+  assert(reading.boundary_at_ms <= reading.windows[0].observed_at_ms);
+  assert.equal(transports[0].finalCalls, 1);
+  await transports[0].remaining;
+  assert(transports[0].inputEnded);
+  const c = await send('stop-run');
+  await c.completion;
+  const stopped = session.sampleUsage('stop-run');
+  await session.stop();
+  assert(transports.every(q => q.closed));
+  assert((await stopped).stale);
+  releaseLast();
 });

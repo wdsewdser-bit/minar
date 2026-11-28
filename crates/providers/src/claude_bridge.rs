@@ -1900,11 +1900,11 @@ impl ClaudeBridge {
     pub fn cached_usage(&self)->Value {self.quota.lock().expect("quota").clone()}
     /// A single uncached account sample, using only an existing session's bridge.
     /// This off-path sampler never holds session state while querying the bridge.
-    pub async fn sample_turn_quota(&self, session_id: &str) -> Option<Value> {
+    pub async fn sample_turn_quota(&self, session_id: &str, run_id: &str) -> Option<Value> {
         let entry = self.sessions.lock().expect("sessions").get(session_id)?.clone();
         let process = tokio::time::timeout(Duration::from_millis(100), entry.state.lock())
             .await.ok()?.process.clone()?;
-        let value = process.call_rpc("usage", json!({"fresh": true}), Duration::from_secs(2)).await.ok()?;
+        let value = process.call_rpc("usage", json!({"fresh": true, "run_id": run_id}), Duration::from_secs(2)).await.ok()?;
         if value["stale"] == false {
             update_quota_cache(&self.quota, &value);
         }
@@ -2705,6 +2705,9 @@ impl ClaudeBridge {
                 "streaming_input": options.streaming_input,
                 "poll_quota": options.poll_quota,
             });
+            if options.poll_quota {
+                turn_params["quota_run_id"] = json!(run_id);
+            }
             let tail_strip_guard = *session_entry.tail_strip_guard.lock().expect("tail_strip_guard");
             if tail_strip_guard.strikes > 0 {
                 turn_params["tail_strip_guard"] = json!(tail_strip_guard);
