@@ -182,6 +182,7 @@ async fn collect_round(mut stream: ModelStream) -> Result<RoundOutcome, Provider
             ModelEvent::ReasoningDelta { .. }
             | ModelEvent::ToolCall { .. }
             | ModelEvent::PartialUsage { .. }
+            | ModelEvent::ContextSnapshot { .. }
             | ModelEvent::Finished { .. } => {}
         }
     }

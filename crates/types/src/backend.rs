@@ -188,6 +188,15 @@ pub struct TokenUsage {
     pub quota_bucket_id: Option<QuotaBucketId>,
 }
 
+impl TokenUsage {
+    /// Input including cache reads and known cache writes, excluding output.
+    pub fn total_input_tokens(&self) -> u64 {
+        self.input_tokens
+            .saturating_add(self.cache_read_tokens)
+            .saturating_add(if self.cache_write_known { self.cache_write_tokens } else { 0 })
+    }
+}
+
 /// 逻辑层准备好的请求（尚未序列化为具体厂商 wire 格式）/ Logical prepared model request.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct PreparedRequest {
@@ -295,6 +304,10 @@ pub enum ModelEvent {
     },
     Usage {
         usage: TokenUsage,
+    },
+    /// Input-side context size for one model request, for display only.
+    ContextSnapshot {
+        input_tokens: u64,
     },
     /// Cumulative snapshot of reported usage so far; replaced by final Usage, not a context-window sample.
     PartialUsage {

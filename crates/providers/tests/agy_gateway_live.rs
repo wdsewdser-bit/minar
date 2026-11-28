@@ -40,7 +40,9 @@ async fn drain_stream(
             } => calls.push((call_id, name, input)),
             ModelEvent::NativeItemCaptured { item } => native_items.push(item),
             ModelEvent::Usage { usage } => usage_out = Some(usage),
-            ModelEvent::PartialUsage { .. } | ModelEvent::Finished { .. } => {}
+            ModelEvent::PartialUsage { .. }
+            | ModelEvent::ContextSnapshot { .. }
+            | ModelEvent::Finished { .. } => {}
         }
     }
     (text, reasoning, calls, native_items, usage_out)

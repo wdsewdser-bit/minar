@@ -1094,6 +1094,11 @@ async fn bridge_timeout_preserves_observed_usage_without_double_counting_a_resul
             expected.push((false, 40, 15));
         }
         assert_eq!(usage, expected);
+        let snapshots: Vec<_> = items.iter().filter_map(|item| match item {
+            Ok(BackendEvent::Model(ModelEvent::ContextSnapshot { input_tokens })) => Some(*input_tokens),
+            _ => None,
+        }).collect();
+        assert_eq!(snapshots, [10, 20]);
         assert!(matches!(items.last(), Some(Err(ProviderError::Transport { message, .. })) if message.contains("timed out")));
     }
 }

@@ -83,12 +83,8 @@ pub fn compute_handoff_input_usage(usage: &TokenUsage) -> HandoffInputUsage {
     } else {
         None
     };
-    let total_input_tokens = usage
-        .input_tokens
-        .saturating_add(usage.cache_read_tokens)
-        .saturating_add(known_cache_write_tokens.unwrap_or(0));
     HandoffInputUsage {
-        total_input_tokens,
+        total_input_tokens: usage.total_input_tokens(),
         cache_write_known: usage.cache_write_known,
         known_cache_write_tokens,
     }

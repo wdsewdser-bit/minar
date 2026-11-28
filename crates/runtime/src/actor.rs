@@ -4273,6 +4273,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     meter.checkpoint();
                 }
             }
+            Some(Ok(ModelEvent::ContextSnapshot { .. })) => {}
             Some(Ok(ModelEvent::PartialUsage { usage })) => {
                 if let Some(sink) = &bg_context_sink {
                     sink.store(

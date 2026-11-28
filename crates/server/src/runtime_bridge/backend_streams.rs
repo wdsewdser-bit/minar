@@ -8,8 +8,14 @@ impl Stream for LiveBridgeStream {
     fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
         if let Poll::Ready(Some(Ok(ref event))) = poll {
-            if let ModelEvent::Usage { usage } = event {
-                let tokens = harness_runtime::compute_handoff_input_usage(usage).total_input_tokens;
+            let context_tokens = match event {
+                ModelEvent::ContextSnapshot { input_tokens } => Some(*input_tokens),
+                ModelEvent::Usage { usage } => {
+                    Some(harness_runtime::compute_handoff_input_usage(usage).total_input_tokens)
+                }
+                _ => None,
+            };
+            if let Some(tokens) = context_tokens {
                 append_observed_event(
                     &self.dispatcher,
                     &self.session_id,

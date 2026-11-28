@@ -142,6 +142,175 @@ async fn live_usage_replaces_one_row_and_survives_cancellation() {
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_assistant_usage_updates_live_context_without_extra_metering() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    *f.model.pause_after_first.lock().unwrap() = Some(gate.clone());
+
+    let assistant = |id, input, read, write, output| json!({
+        "type":"assistant", "message":{"id":id,"usage":{
+            "input_tokens":input,"cache_read_input_tokens":read,
+            "cache_creation_input_tokens":write,"output_tokens":output
+        }}
+    });
+    let first = assistant("msg_1", 10, 20, 30, 1);
+    let mut parser = harness_providers::ClaudeStreamParser::new();
+    let mut script = Vec::new();
+    for data in [
+        first.clone(),
+        first,
+        assistant("msg_2", 11, 60, 9, 7),
+        json!({"type":"result","usage":{
+            "input_tokens":21,"cache_read_input_tokens":80,
+            "cache_creation_input_tokens":39,"output_tokens":8
+        }}),
+    ] {
+        let line = json!({"type":"event","event":"stream_message","data":data}).to_string();
+        for event in parser.feed_line(&line) {
+            match event.unwrap() {
+                // The gated test provider appends its own Finished event.
+                harness_types::BackendEvent::Model(ModelEvent::Finished { .. }) => (),
+                harness_types::BackendEvent::Model(event) => script.push(event),
+                event => panic!("unexpected bridge event: {event:?}"),
+            }
+        }
+    }
+    assert_eq!(script.iter().filter(|event| matches!(event, ModelEvent::Usage { .. })).count(), 1);
+    f.model.scripts.lock().unwrap().push_back(script);
+    f.service.turn_send(&f.admin, command("claude-context", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
+    }))).await.unwrap();
+
+    let (fixture, session_id) = (&f, sid.as_str());
+    let wait_for_events = |kind, count| async move {
+        tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = fixture.events(session_id, kind);
+                if events.len() >= count { break events; }
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap_or_else(|_| panic!("waiting for {kind} #{count}"))
+    };
+    // Release the next stream item only after the current item's durable event is visible.
+    for (kind, count) in [
+        ("context.usage", 1), ("usage.recorded", 1),
+        ("context.usage", 2), ("usage.recorded", 2),
+    ] {
+        let samples = wait_for_events(kind, count).await;
+        assert!(f.events(&sid, "run.finished").is_empty());
+        if kind == "context.usage" {
+            let tokens: Vec<_> = samples.iter().map(|e| e["context_tokens"].as_u64().unwrap()).collect();
+            assert_eq!(tokens, [60, 80][..count]);
+            assert!(samples.iter().all(|e| e["source"] == "reported_canonical"));
+            assert_eq!(f.events(&sid, "usage.recorded").len(), count - 1);
+        }
+        gate.notify_one();
+    }
+    wait_for_events("usage.recorded", 3).await;
+    gate.notify_one();
+    wait_for_events("run.finished", 1).await;
+    let usage_events = f.events(&sid, "usage.recorded");
+    assert_eq!(usage_events.len(), 3); // Two existing partial checkpoints and the result.
+    assert_eq!(usage_events[2]["normalized"]["partial"], false);
+    let ledger = f.service.store.read_with(|c| Ok(c.query_row(
+        "SELECT count(*) OVER (),input_uncached,cache_read,cache_write_total,output_total FROM usage WHERE purpose='main'",
+        [], |r| Ok((r.get::<_, u64>(0)?,r.get::<_, u64>(1)?,r.get::<_, u64>(2)?,r.get::<_, u64>(3)?,r.get::<_, u64>(4)?)),
+    )?)).unwrap();
+    assert_eq!(ledger, (1, 21, 80, 39, 8));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn native_claude_publishes_context_before_result_without_extra_metering() {
+    let f = Fixture::new();
+    let script = f._dir.path().join("claude-context.mjs");
+    std::fs::write(&script, r#"
+import { existsSync } from 'node:fs';
+import { createInterface } from 'node:readline';
+import { setTimeout } from 'node:timers/promises';
+const emit = value => console.log(JSON.stringify(value));
+const stream = data => emit({type:'event', event:'stream_message', data});
+const assistant = (id, input, write, text) => stream({
+    type:'assistant', message:{id, model:'claude-haiku-4-5-20251001',
+        content:[{type:'text', text}], usage:{input_tokens:input, output_tokens:1,
+            cache_read_input_tokens:0, cache_creation_input_tokens:write}}
+});
+const waitFor = async name => {
+    const gate = new URL(name, import.meta.url);
+    for (let i = 0; i < 500; i++) {
+        if (existsSync(gate)) return;
+        await setTimeout(20);
+    }
+    throw Error('gate not released: ' + name);
+};
+createInterface({input:process.stdin}).on('line', async line => {
+    const req = JSON.parse(line);
+    const reply = value => emit({type:'response', id:req.id, ok:true, result:value});
+    if (req.op === 'initialize') {
+        reply({state:'Idle', selfcheck:{sdk:{available:true}, cli:{available:false},
+            preferred_transport:'sdk', warnings:[]}});
+        return;
+    }
+    reply({accepted:true});
+    if (req.op !== 'send_turn') return;
+    assistant('msg_1', 3854, 0, 'first');
+    await waitFor('./allow-second');
+    assistant('msg_1', 3854, 0, 'first');
+    assistant('msg_2', 8, 5428, 'second');
+    await waitFor('./allow-result');
+    stream({type:'result', usage:{input_tokens:3862, output_tokens:20,
+        cache_read_input_tokens:0, cache_creation_input_tokens:5428}});
+    emit({type:'event', event:'state_changed', data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(harness_providers::ClaudeBridge::new(harness_providers::ClaudeBridgeConfig {
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "test".into(), kind: "claude-bridge".into(), base_url: "cli://fixture".into(),
+        models: vec!["one".into()], has_key: true, provider: None,
+    });
+    let sid = f.create();
+    f.service.turn_send(&f.admin, command("native-claude-context", json!({
+        "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"hello"}]
+    }))).await.unwrap();
+
+    for (index, gate) in ["allow-second", "allow-result"].into_iter().enumerate() {
+        let usage_events = tokio::time::timeout(Duration::from_secs(10), async {
+            loop {
+                let events = f.events(&sid, "usage.recorded");
+                if events.len() > index { break events; }
+                assert!(f.events(&sid, "run.finished").is_empty(), "run ended before {gate}");
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.expect(gate);
+        assert_eq!(usage_events.len(), index + 1);
+        assert_eq!(usage_events[index]["normalized"]["partial"], true);
+        // The native wrapper publishes the sample before forwarding PartialUsage to the actor.
+        let samples = f.events(&sid, "context.usage");
+        let tokens: Vec<_> = samples.iter().map(|e| e["context_tokens"].as_u64().unwrap()).collect();
+        assert_eq!(tokens, [3854, 5436][..=index]);
+        assert!(samples.iter().all(|e| e["source"] == "reported_canonical"));
+        assert!(f.events(&sid, "run.finished").is_empty());
+        std::fs::write(f._dir.path().join(gate), b"").unwrap();
+    }
+    f.finalized(&sid).await;
+    let usage_events = f.events(&sid, "usage.recorded");
+    assert_eq!(usage_events.len(), 3); // Two existing partial checkpoints and the result.
+    assert_eq!(usage_events[2]["normalized"]["partial"], false);
+    let ledger = f.service.store.read_with(|c| Ok(c.query_row(
+        "SELECT count(*) OVER (),input_uncached,cache_read,cache_write_total,output_total FROM usage WHERE purpose='main'",
+        [], |r| Ok((r.get::<_, u64>(0)?,r.get::<_, u64>(1)?,r.get::<_, u64>(2)?,r.get::<_, u64>(3)?,r.get::<_, u64>(4)?)),
+    )?)).unwrap();
+    assert_eq!(ledger, (1, 3862, 0, 5428, 20));
+    bridge.shutdown(Duration::from_millis(100)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn metering_subagent_prefetch_are_separate_and_mirrors_not_billed() {
     let f = Fixture::new();
     let sid = f.create();

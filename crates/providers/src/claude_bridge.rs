@@ -647,6 +647,7 @@ pub struct ClaudeStreamParser {
     tail_strip_guard: Option<TailStripGuard>,
     tail_strip_degrade_reason: Option<String>,
     usage_by_message_id: HashMap<String, TokenUsage>,
+    context_snapshot_ids: HashSet<String>,
 }
 
 impl Default for ClaudeStreamParser {
@@ -680,6 +681,7 @@ impl ClaudeStreamParser {
             tail_strip_guard: None,
             tail_strip_degrade_reason: None,
             usage_by_message_id: HashMap::new(),
+            context_snapshot_ids: HashSet::new(),
         }
     }
 
@@ -1055,15 +1057,24 @@ impl ClaudeStreamParser {
                     }
                 }
 
-                if let (Some(mid), Some(usage)) = (
-                    message["id"].as_str(),
-                    message.get("usage").filter(|u| {
-                        u["input_tokens"].is_u64() && u["output_tokens"].is_u64()
-                    }),
-                ) {
-                    if !self.emitted_usage_any && !mid.is_empty() && v["parent_tool_use_id"].is_null() && message["model"] != "<synthetic>" {
-                        let usage = parse_claude_usage(usage, &self.quota_bucket_id);
-                        if self.usage_by_message_id.get(mid) != Some(&usage) {
+                if !self.emitted_usage_any
+                    && v["parent_tool_use_id"].is_null()
+                    && message["model"] != "<synthetic>"
+                {
+                    if let (Some(mid), Some(raw_usage)) = (
+                        message["id"].as_str().filter(|id| !id.is_empty()),
+                        message.get("usage").filter(|u| u["input_tokens"].is_u64()),
+                    ) {
+                        let usage = parse_claude_usage(raw_usage, &self.quota_bucket_id);
+                        // A context sample describes one request, not the whole turn.
+                        if self.context_snapshot_ids.insert(mid.to_owned()) {
+                            out.push(Ok(BackendEvent::Model(ModelEvent::ContextSnapshot {
+                                input_tokens: usage.total_input_tokens(),
+                            })));
+                        }
+                        if raw_usage["output_tokens"].is_u64()
+                            && self.usage_by_message_id.get(mid) != Some(&usage)
+                        {
                             self.usage_by_message_id.insert(mid.to_owned(), usage);
                             out.extend(self.partial_usage().map(Ok));
                         }

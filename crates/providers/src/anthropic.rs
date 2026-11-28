@@ -901,6 +901,11 @@ impl SseEventDecoder for AnthropicStreamDecoder {
             "message_start" => {
                 if let Some(usage) = val.pointer("/message/usage") {
                     self.update_usage(usage);
+                    if usage["input_tokens"].is_u64() {
+                        out.push(ModelEvent::ContextSnapshot {
+                            input_tokens: self.build_token_usage().total_input_tokens(),
+                        });
+                    }
                 }
             }
             "content_block_start" => {

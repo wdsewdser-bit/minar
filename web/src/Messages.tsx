@@ -1,5 +1,5 @@
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Show, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Index, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
@@ -161,18 +161,18 @@ export function MessageList(props: MessageListProps) {
             </Show>
           )}
         </For>
-        <For each={live()}>
+        <Index each={live()}>
           {(block) => (
-            <article class={`msg msg-${block.role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block.rev}`}>
+            <article class={`msg msg-${block().role === "user" ? "user" : "assistant"} live`} aria-live="polite" title={`流式块 rev ${block().rev}`}>
               <div class="msg-meta">
-                <span class="role">{roleLabel(block.role)}</span>
+                <span class="role">{roleLabel(block().role)}</span>
                 <span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span>
               </div>
-              <Show when={block.reasoning}><Thinking reasoning={block.reasoning} live foldId={`think:${block.message_id}`} /></Show>
-              <div class="msg-body"><Markdown text={block.text} /></div>
+              <Show when={block().reasoning}><Thinking reasoning={block().reasoning} live foldId={`think:${block().message_id}`} /></Show>
+              <div class="msg-body"><Markdown text={block().text} /></div>
             </article>
           )}
-        </For>
+        </Index>
       </Show>
       <Show when={props.waiting}>
         {(w) => (
@@ -227,16 +227,20 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; fallbackUsa
       <Show when={parts()} fallback={<ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />}>
         <article class="msg msg-assistant turn-flow">
           <div class="msg-meta"><span class="role">助手</span><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
-          <For each={flow()}>
-            {(seg, i) => {
-              if (seg.kind === "tool") {
-                const tool = () => toolActivity(callData().get(seg.callId) ?? [])[0];
-                return <Show when={tool()}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>;
-              }
-              if (seg.kind === "reasoning") return <Thinking reasoning={seg.text} live={props.running && i() === flow().length - 1} foldId={`think:${seg.key}`} />;
-              return <div class="msg-body"><Markdown text={seg.text} /></div>;
-            }}
-          </For>
+          {/* Index 按位置复用 DOM：流式增量只更新内容，不重建节点，展开的思考框不会被拉回顶部。
+              Index reuses DOM by position so streaming deltas update in place (no scroll reset). */}
+          <Index each={flow()}>
+            {(seg, i) => (
+              <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
+                <Match when={seg().kind === "tool"}>
+                  <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>
+                </Match>
+                <Match when={seg().kind === "reasoning"}>
+                  <Thinking reasoning={(seg() as { text: string }).text} live={props.running && i === flow().length - 1} foldId={`think:${(seg() as { key: string }).key}`} />
+                </Match>
+              </Switch>
+            )}
+          </Index>
         </article>
       </Show>
       <Show when={props.fallbackUsage}>{(u) => <TurnUsageLine usage={u()} />}</Show>

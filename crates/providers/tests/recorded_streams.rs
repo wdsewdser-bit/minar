@@ -323,6 +323,7 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
         .map(|r| r.expect("no stream error"))
         .collect();
 
+    assert_eq!(events.first(), Some(&ModelEvent::ContextSnapshot { input_tokens: 2260 }));
     assert!(events.contains(&ModelEvent::ReasoningDelta {
         text: "先检查边界条件，再调用工具。".to_owned()
     }));
