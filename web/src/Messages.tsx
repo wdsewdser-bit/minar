@@ -159,6 +159,7 @@ export function MessageList(props: MessageListProps) {
                       events={turns().get(id) ?? []}
                       thinkingScroll={thinkingScroll}
                       running={!!props.session?.activeRunId && lastInput() === id}
+                      idle={!props.session?.activeRunId}
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
                         return rid && !lastAssistantByRun().has(rid) ? turnUsages().get(rid) : undefined;
@@ -227,6 +228,10 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
   );
 }
 
+/** 会话已无运行回合时，仍停在进行中的工具是被中断的 / With no active run, a still-running tool was interrupted. */
+const settledTool = (tool: Record<string, unknown>, idle: boolean) =>
+  idle && (tool.state ?? "running") === "running" ? { ...tool, state: "interrupted" } : tool;
+
 function WindowSwitchCard(props: { detail: string }) {
   return (
     <div class="window-switch" role="note">
@@ -236,7 +241,7 @@ function WindowSwitchCard(props: { detail: string }) {
   );
 }
 
-function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
+function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
@@ -285,7 +290,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScr
             {(id) => <Show when={flow().get(id)}>{(seg) => (
               <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
                 <Match when={seg().kind === "tool"}>
-                  <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>
+                  <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
                 </Match>
                 <Match when={seg().kind === "window"}>
                   <WindowSwitchCard detail={(seg() as { detail: string }).detail} />

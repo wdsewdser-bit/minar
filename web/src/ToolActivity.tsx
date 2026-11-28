@@ -58,7 +58,7 @@ export function toolActivity(events:DurableEvent[]) {
   return [...calls.values()];
 }
 
-const STATE_LABELS:Record<string,string>={running:"进行中",completed:"完成",failed:"失败",skipped:"已跳过",cancelled:"已取消",pending:"等待中"};
+const STATE_LABELS:Record<string,string>={running:"进行中",completed:"完成",failed:"失败",skipped:"已跳过",cancelled:"已取消",pending:"等待中",interrupted:"已中断"};
 const stateLabel=(state:unknown)=>STATE_LABELS[String(state??"running")]??String(state??"running");
 
 function subagentSummary(tool:Record<string,unknown>):string {

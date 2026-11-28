@@ -604,12 +604,18 @@ impl RuntimeService {
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_else(|| "local_estimated".into());
-                    let value = registry.context_usage_value(
+                    let mut value = registry.context_usage_value(
                         snap.active.provider_id.as_str(),
                         &snap.active.model_id,
                         ctx.effective_window_tokens,
                         &source,
                     );
+                    // 中断回合的本地估算不能覆盖本窗口的实测读数 / An interrupted turn's estimate must not replace a real reading.
+                    if source == "local_estimated" && outcome.status != RunStatus::Succeeded {
+                        if let Some(reported) = super::sessions::last_reported_usage(&store, &sid, snap.active.provider_id.as_str(), &snap.active.model_id) {
+                            value = reported;
+                        }
+                    }
                     append_observed_event(
                         &dispatcher,
                         &sid,

@@ -55,6 +55,19 @@ async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_t
  assert!(after["context_usage"]["context_tokens"].as_u64().unwrap_or(0)>0);
 }
 #[tokio::test]
+async fn ui2_interrupted_turn_keeps_last_reported_usage() {
+ let f=Fixture::new();let sid=f.create();
+ let usage=f.service.registry.context_usage_value("test","one",1234,"reported_canonical");
+ append_observed_event(&f.service.dispatcher,&sid,"context.usage",None,usage,None,auth::now_ms());
+ assert!(!super::sessions::last_run_unsettled(&f.service.store,&sid));
+ append_observed_event(&f.service.dispatcher,&sid,"run.finished",None,json!({"run_id":"r","status":"cancelled","reason":"restart","pending_input_ids":[]}),None,auth::now_ms());
+ assert!(super::sessions::last_run_unsettled(&f.service.store,&sid));
+ let result=f.service.usage_get(json!({"session_id":sid})).unwrap();
+ assert_eq!(result["context_usage"]["context_tokens"],1234);
+ assert_eq!(result["context_usage"]["source"],"reported_canonical");
+ f.shutdown().await;
+}
+#[tokio::test]
 async fn ui2_context_and_provider_class_queries() {
  let f=Fixture::new();let sid=f.create();let value=f.service.usage_get(json!({"session_id":sid})).unwrap();assert_eq!(value["current_provider"]["provider_class"],"custom_api");assert_eq!(value["current_provider"]["cache_only"],true);assert!(value["current_provider"]["quota_bucket_ids"].as_array().unwrap().is_empty());assert_eq!(value["context_usage"]["source"],"none");assert!(value["context_usage"]["context_tokens"].is_null());assert!(value["context_usage"]["used_percent"].is_null());assert_eq!(value["context_usage"]["context_window"],256_000);assert_eq!(value["context_usage"]["context_window_source"],"global");assert!(value["context_usage"]["physical_window"].is_null());assert_eq!(value["context_usage"]["clamped"],false);
  assert_eq!(crate::usage::provider_class("claude-bridge"),"claude-bridge");assert_eq!(crate::usage::provider_class("chatgpt"),"gpt");assert_eq!(crate::usage::provider_class("agy"),"agy");
