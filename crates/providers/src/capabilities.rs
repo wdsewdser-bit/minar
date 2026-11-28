@@ -4,7 +4,7 @@
 //! 单一事实来源 / Single source of truth:
 //! - 内置默认（`Builtin`）+ 供应商动态拉取（`Dynamic`）+ 本地覆盖（`Override`，优先级最高）。
 //! - 按模型登记：id、显示名、供应商、上下文窗口、支持的思考档位、视觉、输入/输出/缓存价格、默认缓存 TTL。
-//! - 档位变体折叠（`-off/-low/-medium/-high/-xhigh` 折叠为基础模型 + 思考档位，请求时再展开）。
+//! - 档位变体折叠（`-off/-low/-medium/-high/-xhigh/-max` 折叠为基础模型 + 思考档位，请求时再展开）。
 
 use std::collections::BTreeMap;
 
@@ -49,6 +49,8 @@ pub enum AnthropicOffBehavior {
 #[serde(rename_all = "snake_case")]
 pub enum AnthropicMaxEffort {
     High,
+    XHigh,
+    MaxOnly,
     Max,
 }
 
@@ -67,7 +69,12 @@ pub enum AnthropicThinkingMode {
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum OpenAiReasoningMode {
-    Efforts { allow_none: bool, allow_xhigh: bool },
+    Efforts {
+        allow_none: bool,
+        allow_xhigh: bool,
+        #[serde(default)]
+        allow_max: bool,
+    },
     None,
 }
 
@@ -191,6 +198,27 @@ impl ModelCapabilityEntry {
         self.capabilities.supports_vision
     }
 
+    pub(crate) fn openai_reasoning_mode(&self, mode: OpenAiReasoningMode) -> OpenAiReasoningMode {
+        match mode {
+            OpenAiReasoningMode::Efforts { .. } if self.supported_thinking_levels == [ThinkingLevel::Off] => {
+                OpenAiReasoningMode::None
+            }
+            OpenAiReasoningMode::Efforts { .. } => OpenAiReasoningMode::Efforts {
+                allow_none: self.supported_thinking_levels.contains(&ThinkingLevel::Off),
+                allow_xhigh: self.supported_thinking_levels.contains(&ThinkingLevel::XHigh),
+                allow_max: self.supported_thinking_levels.contains(&ThinkingLevel::Max),
+            },
+            other => other,
+        }
+    }
+
+    pub(crate) fn openai_reasoning_level(&self, mode: OpenAiReasoningMode, level: ThinkingLevel) -> ThinkingLevel {
+        if level == ThinkingLevel::Max && matches!(mode, OpenAiReasoningMode::Efforts { .. }) {
+            return advertised_upper_effort(&self.supported_thinking_levels, level).unwrap_or(level);
+        }
+        level
+    }
+
     fn routable_levels(&self, levels: impl IntoIterator<Item = ThinkingLevel>) -> Vec<ThinkingLevel> {
         dedupe_sorted_levels(levels.into_iter().filter(|level| {
             self.effort_variants.is_empty() || self.effort_variants.contains_key(level)
@@ -210,6 +238,7 @@ pub fn split_effort_variant(model_id: &str) -> Option<(&str, ThinkingLevel)> {
         "medium" => ThinkingLevel::Medium,
         "high" => ThinkingLevel::High,
         "xhigh" => ThinkingLevel::XHigh,
+        "max" => ThinkingLevel::Max,
         _ => return None,
     };
     Some((base, level))
@@ -246,6 +275,7 @@ pub fn thinking_level_suffix(level: ThinkingLevel) -> &'static str {
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
+        ThinkingLevel::Max => "max",
     }
 }
 
@@ -283,8 +313,11 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
             v.push(ThinkingLevel::Low);
             v.push(ThinkingLevel::Medium);
             v.push(ThinkingLevel::High);
-            if max_effort == AnthropicMaxEffort::Max {
+            if matches!(max_effort, AnthropicMaxEffort::XHigh | AnthropicMaxEffort::Max) {
                 v.push(ThinkingLevel::XHigh);
+            }
+            if matches!(max_effort, AnthropicMaxEffort::MaxOnly | AnthropicMaxEffort::Max) {
+                v.push(ThinkingLevel::Max);
             }
             v
         }
@@ -298,6 +331,7 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
                 ThinkingLevel::Medium,
                 ThinkingLevel::High,
                 ThinkingLevel::XHigh,
+                ThinkingLevel::Max,
             ]);
             v
         }
@@ -305,6 +339,7 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
         ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
             allow_none,
             allow_xhigh,
+            allow_max,
         }) => {
             let mut v = Vec::new();
             if allow_none {
@@ -315,6 +350,9 @@ pub fn levels_from_thinking_mode(mode: ProviderThinkingMode) -> Vec<ThinkingLeve
             v.push(ThinkingLevel::High);
             if allow_xhigh {
                 v.push(ThinkingLevel::XHigh);
+            }
+            if allow_max {
+                v.push(ThinkingLevel::Max);
             }
             v
         }
@@ -485,7 +523,7 @@ impl CapabilityTable {
                 32_000_u64,
                 AnthropicThinkingMode::Adaptive {
                     off_behavior: AnthropicOffBehavior::Unsupported,
-                    max_effort: AnthropicMaxEffort::Max,
+                    max_effort: AnthropicMaxEffort::MaxOnly,
                 },
                 Some(TokenPrices::from_io(15.0, 75.0)),
                 vec![],
@@ -628,6 +666,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: true,
                 },
             ),
             (
@@ -639,6 +678,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: true,
                 },
             ),
             (
@@ -650,6 +690,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: true,
                 },
             ),
             (
@@ -661,6 +702,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: true,
                 },
             ),
             (
@@ -672,6 +714,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: false,
                     allow_xhigh: false,
+                    allow_max: false,
                 },
             ),
             (
@@ -683,6 +726,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: false,
                     allow_xhigh: false,
+                    allow_max: false,
                 },
             ),
             (
@@ -694,6 +738,7 @@ impl CapabilityTable {
                 OpenAiReasoningMode::Efforts {
                     allow_none: false,
                     allow_xhigh: false,
+                    allow_max: false,
                 },
             ),
             (
@@ -1349,6 +1394,12 @@ impl CapabilityTable {
                     return model_id.to_owned();
                 }
                 return entry.effort_variants.get(&thinking)
+                    .or_else(|| match thinking {
+                        ThinkingLevel::Max => [ThinkingLevel::XHigh, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off]
+                            .iter().find_map(|level| entry.effort_variants.get(level)),
+                        ThinkingLevel::XHigh => entry.effort_variants.get(&ThinkingLevel::Max),
+                        _ => None,
+                    })
                     .or_else(|| entry.effort_variants.get(&entry.default_thinking))
                     .or_else(|| entry.effort_variants.values().next())
                     .expect("non-empty variants")
@@ -1469,6 +1520,11 @@ fn openai_capability_rows(
     }
 }
 
+pub(crate) fn is_gpt_model(model_id: &str) -> bool {
+    let id = model_id.to_ascii_lowercase();
+    id.starts_with("gpt-5") || id.starts_with("gpt-6")
+}
+
 fn default_entry_for_kind(
     provider_id: &str,
     provider_kind: &str,
@@ -1509,6 +1565,7 @@ fn default_entry_for_kind(
         "responses" | "chatgpt" => ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
             allow_none: true,
             allow_xhigh: true,
+            allow_max: is_gpt_model(model_id),
         }),
         _ => {
             let lower = model_id.to_ascii_lowercase();
@@ -1519,6 +1576,7 @@ fn default_entry_for_kind(
                 ProviderThinkingMode::OpenAi(OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: is_gpt_model(model_id),
                 })
             } else {
                 ProviderThinkingMode::Fixed
@@ -1562,7 +1620,7 @@ pub fn resolve_openai_reasoning_effort(
 ) -> Result<Option<&'static str>, ProviderError> {
     match mode {
         OpenAiReasoningMode::None => match level {
-            ThinkingLevel::Off => Ok(None),
+            ThinkingLevel::Off | ThinkingLevel::Max => Ok(None),
             other => Err(ProviderError::CapabilityUnsupported {
                 capability: format!("reasoning={other:?} on non-reasoning model {model_id}"),
             }),
@@ -1570,6 +1628,7 @@ pub fn resolve_openai_reasoning_effort(
         OpenAiReasoningMode::Efforts {
             allow_none,
             allow_xhigh,
+            allow_max,
         } => match level {
             ThinkingLevel::Off => {
                 if allow_none {
@@ -1583,9 +1642,12 @@ pub fn resolve_openai_reasoning_effort(
             ThinkingLevel::Low => Ok(Some("low")),
             ThinkingLevel::Medium => Ok(Some("medium")),
             ThinkingLevel::High => Ok(Some("high")),
+            ThinkingLevel::Max => Ok(Some(if allow_max { "max" } else if allow_xhigh { "xhigh" } else { "high" })),
             ThinkingLevel::XHigh => {
                 if allow_xhigh {
                     Ok(Some("xhigh"))
+                } else if allow_max {
+                    Ok(Some("max"))
                 } else {
                     Err(ProviderError::CapabilityUnsupported {
                         capability: format!("thinking=xhigh on model {model_id}"),
@@ -1597,6 +1659,27 @@ pub fn resolve_openai_reasoning_effort(
 }
 
 /// 校验 Anthropic Adaptive 模型的显式 wire `effort` 字符串是否被允许（`sonnet`/`haiku` 仅允许 `<= high`）。
+/// Map Max to the highest advertised level, preserving the old XHigh spelling for
+/// providers that previously exposed a wire-only Max as XHigh.
+pub fn advertised_upper_effort(levels: &[ThinkingLevel], requested: ThinkingLevel) -> Option<ThinkingLevel> {
+    let candidates = match requested {
+        ThinkingLevel::Max => &[ThinkingLevel::Max, ThinkingLevel::XHigh, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off][..],
+        ThinkingLevel::XHigh => &[ThinkingLevel::XHigh, ThinkingLevel::Max, ThinkingLevel::High, ThinkingLevel::Medium, ThinkingLevel::Low, ThinkingLevel::Off][..],
+        _ => return None,
+    };
+    candidates.iter().copied().find(|level| levels.contains(level))
+}
+
+/// Map the two highest abstract levels onto the model’s adaptive wire efforts.
+pub(crate) fn anthropic_upper_effort(max_effort: AnthropicMaxEffort, level: ThinkingLevel) -> ThinkingLevel {
+    match (max_effort, level) {
+        (AnthropicMaxEffort::High, _) => ThinkingLevel::High,
+        (AnthropicMaxEffort::XHigh, _) => ThinkingLevel::XHigh,
+        (AnthropicMaxEffort::MaxOnly, _) => ThinkingLevel::Max,
+        (AnthropicMaxEffort::Max, level) => level,
+    }
+}
+
 /// Validate explicit Anthropic wire effort string against `AnthropicMaxEffort`.
 pub fn validate_anthropic_effort(
     model_id: &str,
@@ -1605,6 +1688,8 @@ pub fn validate_anthropic_effort(
 ) -> Result<(), ProviderError> {
     let allowed = match max_effort {
         AnthropicMaxEffort::High => matches!(effort, "low" | "medium" | "high"),
+        AnthropicMaxEffort::XHigh => matches!(effort, "low" | "medium" | "high" | "xhigh"),
+        AnthropicMaxEffort::MaxOnly => matches!(effort, "low" | "medium" | "high" | "max"),
         AnthropicMaxEffort::Max => matches!(effort, "low" | "medium" | "high" | "xhigh" | "max"),
     };
     if allowed {
@@ -1669,6 +1754,9 @@ mod tests {
         assert_eq!(table.expand_model("other", "responses", "standalone-high", Low), "standalone-high");
         assert!(table.get("other", "demo-medium").is_none());
         assert_eq!(table.expand_model("agy", "agy", "gemini-4-hydrogen", XHigh), "gemini-4-hydrogen-high");
+        assert_eq!(table.expand_model("agy", "agy", "gemini-4-hydrogen", Max), "gemini-4-hydrogen-high");
+        table.register_or_fold_provider_models("agy", "agy", &["gemini-demo-high".into(), "gemini-demo-xhigh".into()], &BTreeMap::new(), None);
+        assert_eq!(table.expand_model("agy", "agy", "gemini-demo", Max), "gemini-demo-xhigh");
         assert_eq!(table.expand_model("agy", "agy", "unlisted", High), "unlisted");
         table.apply_wire_context_window("agy", "gemini-4-hydrogen-high", 400_000);
         assert_eq!(table.context_window_for("agy", "agy", "gemini-4-hydrogen-high"), Some(400_000));
@@ -1742,7 +1830,7 @@ mod tests {
     fn changing_one_builtin_id_updates_openai_moyuu_and_wire_lists() {
         let mut table = CapabilityTable { entries: openai_capability_rows(
             "gpt-6.2-sol", None, true, 384_000, 32_768,
-            OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true }, 900,
+            OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: true }, 900,
         ) };
         for provider in ["openai", "moyuu"] {
             assert_eq!(table.provider_wire_models(provider), ["gpt-6.2-sol"]);

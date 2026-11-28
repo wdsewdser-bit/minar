@@ -51,6 +51,7 @@ export const SETTINGS_SECTIONS: Array<[SettingsSection, string]> = [
 /** 各功能开关的中文说明；原始 key 只在“高级”里显示 / Chinese descriptions; raw keys live under Advanced. */
 const FLAG_DESC: Record<string, string> = {
   enable_browser: "允许会话使用内置浏览器工具（默认开；在会话创建时固定）",
+  enable_chat_image_preview: "工具卡摘要行显示截图缩略图，悬停预览，点击打开会话图片灯箱（默认开）",
   enable_prefetch: "回答前先定位相关源码切片，减少主模型自己读文件",
   enable_rationale: "要求模型给出简短理由，并结晶冗长的思考",
   enable_rewind_squash: "回退时把检查点之间的微事务折叠成摘要",

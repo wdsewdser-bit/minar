@@ -1,4 +1,9 @@
-use super::{valid_url, Browser, Result};
+use super::{valid_url, valid_url_in, Browser, Result};
+impl Browser {
+    pub(super) fn set_root(&self, root: Option<std::path::PathBuf>) {
+        self.cdp.events.lock().unwrap().root = root;
+    }
+}
 use base64::Engine;
 use harness_store::Store;
 use serde_json::{json, Value};
@@ -424,7 +429,8 @@ impl Browser {
         let result = match action {
             "open" => {
                 let url = str_arg(s, "url")?;
-                valid_url(url)?;
+                let root = self.cdp.events.lock().unwrap().root.clone();
+                valid_url_in(url, root.as_deref())?;
                 if super::domain(url).is_some_and(|d| !allowed.contains(&d)) {
                     return Err("Domain not approved".into());
                 }

@@ -84,6 +84,7 @@ fn tier_thinking_duration_and_selector_roundtrip() {
         (ThinkingLevel::Medium, r#""medium""#),
         (ThinkingLevel::High, r#""high""#),
         (ThinkingLevel::XHigh, r#""xhigh""#),
+        (ThinkingLevel::Max, r#""max""#),
     ];
     for (variant, expected_json) in thinking_cases {
         let s = serde_json::to_string(&variant).unwrap();

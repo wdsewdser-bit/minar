@@ -26,28 +26,54 @@ static GLOBAL: OnceLock<BrowserService> = OnceLock::new();
 const BATCH_BUDGET: Duration = Duration::from_secs(24);
 
 pub fn valid_url(url: &str) -> Result<()> {
+    valid_url_in(url, None)
+}
+/// file: URLs are allowed only when `root` is set and the canonical target lies inside it.
+pub fn valid_url_in(url: &str, root: Option<&std::path::Path>) -> Result<()> {
     if url == "about:blank" {
         return Ok(());
     }
     let u = url::Url::parse(url).map_err(|e| e.to_string())?;
+    if u.scheme() == "file" {
+        return check_file_url(&u, root);
+    }
     if !matches!(u.scheme(), "http" | "https")
         || u.host_str().is_none()
         || !u.username().is_empty()
         || u.password().is_some()
     {
         return Err(
-            "Only http, https and about:blank URLs without credentials are permitted".into(),
+            "Only http, https, about:blank and workspace file URLs without credentials are permitted".into(),
         );
     }
     Ok(())
 }
+fn check_file_url(u: &url::Url, root: Option<&std::path::Path>) -> Result<()> {
+    let root = root.ok_or("file URLs are not permitted without a workspace root")?;
+    // file://host/... (UNC) is refused before any filesystem access.
+    if u.host_str().is_some_and(|h| !h.is_empty()) || !u.username().is_empty() || u.password().is_some() {
+        return Err("file URLs with a host are not permitted".into());
+    }
+    let root = std::fs::canonicalize(root).map_err(|e| format!("workspace root unavailable: {e}"))?;
+    let path = u.to_file_path().map_err(|_| "invalid file URL".to_string())?;
+    let target = std::fs::canonicalize(&path)
+        .map_err(|_| "file URL does not resolve to an existing file".to_string())?;
+    if !target.starts_with(&root) {
+        return Err("file URL is outside the workspace".into());
+    }
+    Ok(())
+}
 pub fn domain(url: &str) -> Option<String> {
-    url::Url::parse(url)
-        .ok()?
-        .host_str()
-        .map(|s| s.to_ascii_lowercase())
+    let u = url::Url::parse(url).ok()?;
+    if u.scheme() == "file" {
+        return None;
+    }
+    u.host_str().map(|s| s.to_ascii_lowercase())
 }
 pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
+    requested_domains_in(args, None)
+}
+pub fn requested_domains_in(args: &Value, root: Option<&std::path::Path>) -> Result<Vec<String>> {
     let steps = args["steps"]
         .as_array()
         .ok_or("browser requires a steps array")?;
@@ -58,7 +84,7 @@ pub fn requested_domains(args: &Value) -> Result<Vec<String>> {
     for s in steps {
         if s["action"] == "open" {
             let u = s["url"].as_str().ok_or("open requires url")?;
-            valid_url(u)?;
+            valid_url_in(u, root)?;
             if let Some(d) = domain(u) {
                 if !domains.contains(&d) {
                     domains.push(d);
@@ -83,6 +109,7 @@ struct Request {
     cancel: CancelToken,
     reply: mpsc::Sender<Value>,
     close: bool,
+    root: Option<PathBuf>,
 }
 struct Lease {
     service: BrowserService,
@@ -101,6 +128,7 @@ impl Drop for Lease {
             cancel: CancelToken::new(),
             reply,
             close: true,
+            root: None,
         });
     }
 }
@@ -109,6 +137,7 @@ pub struct BrowserSession {
     lease: Arc<Lease>,
     enabled: bool,
     approved: Arc<std::sync::Mutex<HashSet<String>>>,
+    root: Option<PathBuf>,
 }
 impl BrowserService {
     /// Custom profile/idle settings are for isolated tests; production uses global().
@@ -159,6 +188,7 @@ impl BrowserService {
                             let ms = step["timeout_ms"].as_u64().unwrap_or(cap).clamp(1,cap);
                             let budget = remaining.min(Duration::from_millis(ms));
                             if budget.is_zero() { error=Some("Batch timeout; completed steps retained".into()); break; }
+                            b.set_root(r.root.clone());
                             let action = b.step(r.session,step,&r.allowed,r.store.as_ref(),&r.images);
                             let cancelled=async {loop {if r.cancel.is_cancelled(){break;}tokio::time::sleep(Duration::from_millis(20)).await;}};
                             let result = tokio::select! {result=tokio::time::timeout(budget,action)=>result.map_err(|_|"Step timeout"), _=cancelled=>Err("Cancelled")};
@@ -203,6 +233,7 @@ impl BrowserService {
                 cancel: CancelToken::new(),
                 reply,
                 close: true,
+            root: None,
             })
             .is_err()
         {
@@ -233,16 +264,22 @@ impl BrowserService {
             }),
             enabled,
             approved: Default::default(),
+            root: None,
         }
     }
 }
 impl BrowserSession {
+    /// Workspace root for file: URLs; None means file URLs are refused.
+    pub fn with_root(mut self, root: Option<PathBuf>) -> Self {
+        self.root = root.and_then(|r| std::fs::canonicalize(r).ok());
+        self
+    }
     pub fn enabled(&self) -> bool {
         self.enabled
     }
     pub fn unapproved(&self, args: &Value) -> Result<Vec<String>> {
         let approved = self.approved.lock().unwrap();
-        Ok(requested_domains(args)?
+        Ok(requested_domains_in(args, self.root.as_deref())?
             .into_iter()
             .filter(|d| !approved.contains(d))
             .collect())
@@ -269,7 +306,7 @@ impl BrowserSession {
                 "browser disabled for this session".into(),
             ));
         }
-        requested_domains(&args).map_err(ToolsError::InvalidArgument)?;
+        requested_domains_in(&args, self.root.as_deref()).map_err(ToolsError::InvalidArgument)?;
         let cancel = cancel.unwrap_or_default();
         if cancel.is_cancelled() {
             return Err(ToolsError::Cancelled("browser cancelled".into()));
@@ -288,6 +325,7 @@ impl BrowserSession {
                 cancel: cancel.clone(),
                 reply,
                 close: false,
+                root: self.root.clone(),
             })
             .map_err(|_| ToolsError::CapabilityUnsupported("browser service stopped".into()))?;
         let deadline = Instant::now() + BATCH_BUDGET + Duration::from_millis(500);

@@ -10,6 +10,7 @@ import type {
 export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   ultra_saver: {
     enable_browser: true,
+    enable_chat_image_preview: true,
     enable_prefetch: true,
     enable_rationale: true,
     enable_rewind_squash: true,
@@ -34,6 +35,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   },
   balanced: {
     enable_browser: true,
+    enable_chat_image_preview: true,
     enable_prefetch: false,
     enable_rationale: false,
     enable_rewind_squash: true,
@@ -58,6 +60,7 @@ export const PRESET_FEATURES: Record<FeaturePreset, HarnessFeatures> = {
   },
   vanilla_classic: {
     enable_browser: true,
+    enable_chat_image_preview: true,
     enable_prefetch: false,
     enable_rationale: false,
     enable_rewind_squash: false,
@@ -127,6 +130,7 @@ export interface FeatureFlagMeta {
 
 export const FEATURE_FLAGS_META: FeatureFlagMeta[] = [
   { key: "enable_browser", zh: "内置浏览器工具", en: "Browser Tool", group: "core" },
+  { key: "enable_chat_image_preview", zh: "聊天内图片预览", en: "Chat Image Preview", group: "core" },
   { key: "enable_prefetch", zh: "前置源码切片预取", en: "Smart Slice Prefetch", group: "core" },
   { key: "enable_rationale", zh: "强制 rationale 思考结晶", en: "Mandatory Rationale & Thinking Strip", group: "core" },
   { key: "enable_rewind_squash", zh: "微事务检查点闪回折叠", en: "Rewind-Squash Compaction", group: "core" },
@@ -157,11 +161,12 @@ export const TIER_LABELS: Record<Tier, { zh: string; en: string }> = {
   xhigh: { zh: "超旗舰极限 (xhigh)", en: "Extreme (xhigh)" },
 };
 
-export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
+export const THINKING_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
 
 export function normalizeFeatures(raw: Partial<HarnessFeatures>): HarnessFeatures {
   return {
     enable_browser: raw.enable_browser ?? true,
+    enable_chat_image_preview: raw.enable_chat_image_preview ?? true,
     enable_prefetch: raw.enable_prefetch ?? false,
     enable_rationale: raw.enable_rationale ?? false,
     enable_rewind_squash: raw.enable_rewind_squash ?? false,

@@ -1,6 +1,7 @@
 import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
+import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
 import {isFoldOpen,setFoldOpen} from "./uiCore.ts";
 import {Icon} from "./ui.tsx";
 import type {DurableEvent} from "./types.ts";
@@ -162,6 +163,7 @@ function PrefetchBody(props:{tool:Rec}){
 export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
   const [skipError,setSkipError]=createSignal("");
   const tool=()=>props.tool;
+  const chatName=()=>[label(),firstLine(tool().command_summary)].filter(Boolean).join(" · ");
   if(tool().name==="tier") {
     const t=tool();const advice=t.advice as Rec | undefined;
     const suffix=String(t.reason).startsWith("api_unavailable")?"API 不可用，回退基准":t.reason==="downgrade_wait_cache_preserved"?"等待连续降档确认，保留缓存":t.reason==="upgrade_only"?"只升不降，保留缓存":t.adopted?String(advice?.reason??t.reason):"保守策略，保留现档";
@@ -183,7 +185,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const pass=()=>isPrefetch()&&final()?.action==="pass";
   return <div class="fold-wrap">
     <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>setFoldOpen(foldId(),e.currentTarget.open)}>
-      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show></summary>
+      <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
@@ -210,7 +212,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
           <pre>{String(conclusion()??"等待子代理结论")}</pre>
         </div>
       </Show>
-      <ToolImages images={tool().images}/>
+      <Show when={!chatImagePreviewOn()}><ToolImages images={tool().images}/></Show>
       <Show when={tool().output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
       </div>}><PrefetchBody tool={tool()}/></Show>
     </details>

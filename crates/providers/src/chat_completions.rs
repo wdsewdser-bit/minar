@@ -340,14 +340,19 @@ fn apply_chat_thinking_config(
     }
     match config.dialect {
         ChatCompletionsDialect::OpenAi => {
+            let mut level = req.thinking;
             let mode = match table.resolve(req.provider_id.as_str(), "openai", &req.model_id)
             {
                 Some(entry) => match entry.thinking_mode {
-                    ProviderThinkingMode::OpenAi(m) => m,
+                    ProviderThinkingMode::OpenAi(m) => {
+                        let mode = entry.openai_reasoning_mode(m);
+                        level = entry.openai_reasoning_level(mode, level);
+                        mode
+                    },
                     // Generic OpenAI-compatible gateways historically pass effort through.
-                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true },
+                    ProviderThinkingMode::Fixed => OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: crate::capabilities::is_gpt_model(&req.model_id) },
                     ProviderThinkingMode::DeepSeek(_) if entry.provider_id.as_str() != "deepseek" => {
-                        OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true }
+                        OpenAiReasoningMode::Efforts { allow_none: true, allow_xhigh: true, allow_max: crate::capabilities::is_gpt_model(&req.model_id) }
                     }
                     _ => {
                         return Err(ProviderError::CapabilityUnsupported {
@@ -358,9 +363,10 @@ fn apply_chat_thinking_config(
                 None => OpenAiReasoningMode::Efforts {
                     allow_none: true,
                     allow_xhigh: true,
+                    allow_max: crate::capabilities::is_gpt_model(&req.model_id),
                 },
             };
-            if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, mode, req.thinking)? {
+            if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, mode, level)? {
                 payload.insert("reasoning_effort".to_owned(), json!(effort));
             }
         }

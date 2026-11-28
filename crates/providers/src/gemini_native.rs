@@ -312,7 +312,7 @@ pub fn map_gemini_thinking_level(thinking: ThinkingLevel) -> &'static str {
         ThinkingLevel::Off => "MINIMAL",
         ThinkingLevel::Low => "LOW",
         ThinkingLevel::Medium => "MEDIUM",
-        ThinkingLevel::High | ThinkingLevel::XHigh => "HIGH",
+        ThinkingLevel::High | ThinkingLevel::XHigh | ThinkingLevel::Max => "HIGH",
     }
 }
 
@@ -1494,6 +1494,7 @@ mod tests {
             (ThinkingLevel::Medium, "MEDIUM"),
             (ThinkingLevel::High, "HIGH"),
             (ThinkingLevel::XHigh, "HIGH"),
+            (ThinkingLevel::Max, "HIGH"),
         ] {
             let req = sample_prepared(
                 "gemini-4-carbon-high",

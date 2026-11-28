@@ -313,7 +313,7 @@ pub fn extract_api_model_capabilities(data: &Value) -> std::collections::BTreeMa
         if let Some(levels) = item["supported_thinking_levels"].as_array().or_else(|| item["reasoning_efforts"].as_array()).or_else(|| item["effort_levels"].as_array()) {
             let parsed: Vec<ThinkingLevel> = levels.iter().filter_map(|v| {
                 let s = v.as_str()?;
-                serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else if s == "max" { "xhigh" } else { s })).ok()
+                serde_json::from_value::<ThinkingLevel>(json!(if s == "none" { "off" } else { s })).ok()
             }).collect();
             if !parsed.is_empty() { caps.supported_thinking_levels = Some(parsed); any = true; }
         }

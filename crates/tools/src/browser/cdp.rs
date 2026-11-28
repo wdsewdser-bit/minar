@@ -1,5 +1,5 @@
 //! Bounded CDP transport. One reader task handles unsolicited events even while idle.
-use super::{domain, valid_url, Result};
+use super::{domain, valid_url_in, Result};
 use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use std::{
@@ -14,6 +14,7 @@ pub struct Events {
     pub epochs: HashMap<String, u64>,
     pub attached: HashMap<String, (String, String, bool)>, // target -> (session, opener, ready)
     pub allowed: HashMap<String, HashSet<String>>,
+    pub root: Option<std::path::PathBuf>,
     pub notices: VecDeque<Value>,
     pub console: HashMap<String, VecDeque<Value>>,
     pub network: HashMap<String, VecDeque<Value>>,
@@ -130,7 +131,7 @@ impl Cdp {
                                 }
                                 "Fetch.requestPaused" => {
                                     let u = p["request"]["url"].as_str().unwrap_or("");
-                                    let allowed = valid_url(u).is_ok() && (p["resourceType"] != "Document" || domain(u).is_none_or(|d| e.allowed.get(&sid).is_some_and(|a| a.contains(&d))));
+                                    let allowed = valid_url_in(u, e.root.as_deref()).is_ok() && (p["resourceType"] != "Document" || domain(u).is_none_or(|d| e.allowed.get(&sid).is_some_and(|a| a.contains(&d))));
                                     automatic = Some(if allowed { ("Fetch.continueRequest",json!({"requestId":p["requestId"]})) }
                                         else { push(&mut e.notices,json!({"session":sid,"blocked_url":u,"reason":"Open this domain explicitly for approval; only http(s)/about:blank allowed"})); ("Fetch.failRequest",json!({"requestId":p["requestId"],"errorReason":"BlockedByClient"})) });
                                 }

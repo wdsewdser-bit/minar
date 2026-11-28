@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            14,
+            15,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -752,6 +752,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
             if key == "enable_thinking_tail_strip" {
                 continue;
             } // 由下方实际 Claude 控制器替身链路覆盖。/ Covered by the real Claude controller/mock bridge test below.
+            let mut image_preview_off_schema = None;
             for enabled in [false, true] {
                 let label = format!("{key}-{enabled}");
                 let work = root.join(&label);
@@ -787,6 +788,30 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                 }
                 patch_features(&mut ws, &sid, "feature-patch", patch).await;
                 match key.as_str() {
+                    "enable_chat_image_preview" => {
+                        let (r, _) = rpc_call(
+                            &mut ws,
+                            "image-preview-settings",
+                            "features.get",
+                            json!({"scope":"session","id":sid}),
+                        )
+                        .await;
+                        assert!(r["error"].is_null(), "{r}");
+                        assert_eq!(r["result"]["features"][key], enabled, "{r}");
+                        let (_, requests) =
+                            behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;
+                        let schema = &requests.last().unwrap().tools_schema;
+                        if enabled {
+                            assert_eq!(
+                                schema,
+                                image_preview_off_schema.as_ref().unwrap(),
+                                "the frontend-only image preview setting must not change the tool surface"
+                            );
+                        } else {
+                            assert!(!schema["tools"].as_array().unwrap().is_empty());
+                            image_preview_off_schema = Some(schema.clone());
+                        }
+                    }
                     "tool_surface_mode" | "enable_skeletal_handoff" => {
                         let (_, requests) =
                             behavior_turn(&h, &mut ws, &sid, "schema", vec![], "ok").await;

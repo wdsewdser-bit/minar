@@ -273,7 +273,10 @@ fn helpers_slug_model_and_thinking_mapping_are_consistent() {
     assert_eq!(restore_mcp_tool_name("mcp__harness__write"), "write");
     assert_eq!(restore_mcp_tool_name("other_tool"), "other_tool");
     assert_eq!(thinking_level_to_bridge_params("haiku", ThinkingLevel::XHigh), (Some("high"), Some(8192)));
-    assert_eq!(thinking_level_to_bridge_params("opus", ThinkingLevel::XHigh), (Some("max"), Some(16384)));
+    assert_eq!(thinking_level_to_bridge_params("opus", ThinkingLevel::XHigh), (Some("xhigh"), Some(16384)));
+    assert_eq!(thinking_level_to_bridge_params("fable", ThinkingLevel::Max), (Some("max"), Some(16384)));
+    assert_eq!(thinking_level_to_bridge_params("claude-opus-4-6", ThinkingLevel::XHigh), (Some("max"), Some(16384)));
+    assert_eq!(thinking_level_to_bridge_params("haiku", ThinkingLevel::Max), (Some("high"), Some(8192)));
 
     let tmp = TempDir::new("slug");
     let slug = compute_claude_project_slug(&tmp.path);

@@ -98,7 +98,7 @@ export function SessionControls(props: SessionControlsProps) {
         <Show when={props.autoConfig?.auto_tier && (props.selection.effort_auto || props.selection.tier_auto)}>
           {row("自动回退基准",
             <Select ariaLabel="自动回退基准" placement="bottom-end" width={200} value={tierMode() ? props.selection.baseline_tier : props.selection.baseline_effort} onChange={props.onBaseline}
-              options={(tierMode() ? ["low", "med", "high"] : ["off", "low", "medium", "high", "xhigh"]).map((v) => ({ value: v, label: tierMode() ? v : thinkingLabel(v) }))} />,
+              options={(tierMode() ? ["low", "med", "high"] : ["off", "low", "medium", "high", "xhigh", "max"]).map((v) => ({ value: v, label: tierMode() ? v : thinkingLabel(v) }))} />,
           )}
         </Show>
         {row("权限",

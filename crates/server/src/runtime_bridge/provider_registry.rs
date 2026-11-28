@@ -243,7 +243,6 @@ impl ProviderRegistry {
                             let s = v.as_str()?;
                             serde_json::from_value::<ThinkingLevel>(json!(match s {
                                 "none" => "off",
-                                "max" => "xhigh",
                                 other => other,
                             }))
                             .ok()

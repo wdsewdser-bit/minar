@@ -179,12 +179,13 @@ impl ToolGateway {
         checker: Arc<dyn PreflightChecker>,
     ) -> Self {
         let workspace_root = workspace_root.into();
+        let browser_root = workspace_root.clone();
         let jobs = JobRegistry::new(Some(store.clone()));
         let daemons = DaemonManager::new(&workspace_root, Some(store.clone()));
         Self {
             workspace_root,
             store: store.clone(),
-            browser: crate::browser::BrowserService::global().session(features.enable_browser),
+            browser: crate::browser::BrowserService::global().session(features.enable_browser).with_root(Some(browser_root)),
             features,
             journal: ChangeJournal::new(store),
             checker,

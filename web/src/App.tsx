@@ -1,4 +1,5 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
 import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
@@ -64,6 +65,7 @@ import type {
 
 
 export function App() {
+  createEffect(() => setChatImagePreviewOn(state().features.enable_chat_image_preview !== false));
   const { state, dispatch } = createAppStore();
   const [usageRefreshPending, setUsageRefreshPending] = createSignal(false);
   const [cacheKeepalive,setCacheKeepalive]=createSignal<import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null>(null);

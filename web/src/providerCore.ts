@@ -23,10 +23,14 @@ export interface ProviderStatus {
   last_error?: string | null;
   models_source: string; models_error?: string | null; key_set: boolean; account?: string | null;
 }
-const ALL_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh"];
-export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh)$/, "");
+const ALL_LEVELS: ThinkingLevel[] = ["off", "low", "medium", "high", "xhigh", "max"];
+// Offer Max wherever the model exposes XHigh; the wire adapter falls back when needed.
+function withMax(levels: ThinkingLevel[]): ThinkingLevel[] {
+  return levels.includes("xhigh") && !levels.includes("max") ? [...levels, "max"] : levels;
+}
+export const family = (model: string) => model.replace(/-(off|low|medium|high|xhigh|max)$/, "");
 function splitVariant(model: string): [string, ThinkingLevel] | null {
-  const m = model.match(/^(.*)-(off|low|medium|high|xhigh)$/);
+  const m = model.match(/^(.*)-(off|low|medium|high|xhigh|max)$/);
   return m && m[1] ? [m[1], m[2] as ThinkingLevel] : null;
 }
 function shouldFoldGroup(kind: string | undefined, variants: Set<ThinkingLevel>): boolean {
@@ -108,25 +112,25 @@ export function autoThinkingReason(p:ProviderStatus|undefined,model:string,pool?
 }
 export function thinkingChoices(p: ProviderStatus | undefined, model: string, pool?: ModelPoolItem[]): ThinkingLevel[] {
   const poolLevels = findPoolItem(pool, p?.provider_id, model)?.supported_thinking_levels;
-  if (poolLevels && poolLevels.length > 0) return [...poolLevels];
+  if (poolLevels && poolLevels.length > 0) return withMax([...poolLevels]);
   const base = family(model);
   const capLevels = resolvedCapability(p, model)?.effort_levels ?? p?.thinking_capabilities?.[model]?.effort_levels ?? p?.thinking_capabilities?.[base]?.effort_levels;
   if (capLevels && capLevels.length > 0) {
-    return ALL_LEVELS.filter((level) => capLevels.includes(level));
+    return withMax(ALL_LEVELS.filter((level) => capLevels.includes(level)));
   }
   if (p?.resolved_model_capabilities) return ["off"];
   // Compatibility for older servers without resolved capability data.
-  if (p?.kind === "agy") return ALL_LEVELS.filter(t => p.models.includes(base + "-" + t));
+  if (p?.kind === "agy") return withMax(ALL_LEVELS.filter(t => p.models.includes(base + "-" + t)));
   if (p?.models?.length) {
     const folded = foldProviderModels(p.models, p.kind);
     if (folded.includes(base) && !p.models.includes(base)) {
       const variants = ALL_LEVELS.filter((t) => p.models.includes(base + "-" + t));
-      if (variants.length > 0) return variants;
+      if (variants.length > 0) return withMax(variants);
     }
   }
   if (/deepseek/i.test(model)) return ["off", "high"];
-  if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus/.test(model) ? ["off","low","medium","high","xhigh"] : ["off","low","medium","high"];
-  return /gpt-[56]|o[134]/.test(model) ? ["off","low","medium","high","xhigh"] : ["off"];
+  if (p?.kind.startsWith("claude") || p?.kind === "anthropic") return /opus|fable/.test(model) ? [...ALL_LEVELS] : ["off","low","medium","high"];
+  return /gpt-[56]|o[134]/.test(model) ? [...ALL_LEVELS] : ["off"];
 }
 // Project an old saved wire ID for display without mutating the saved selection.
 export function displayTarget(t: TierBindingTarget, p?: ProviderStatus): TierBindingTarget {
@@ -147,8 +151,9 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
   const cap = resolvedCapability(p, model);
   const levels = thinkingChoices(p, model, pool);
   const defaultLevel = findPoolItem(pool, p?.provider_id, model)?.default_thinking ?? cap?.default_thinking;
-  const fallback = defaultLevel && levels.includes(defaultLevel) ? defaultLevel : levels[0] ?? "off";
   const level = display.default_thinking;
+  const highest = level === "max" ? [...ALL_LEVELS].reverse().find((candidate) => levels.includes(candidate)) : undefined;
+  const fallback = highest ?? (defaultLevel && levels.includes(defaultLevel) ? defaultLevel : levels[0] ?? "off");
   return {...t, model_id:model, default_thinking:levels.includes(level) ? level : fallback};
 }
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */

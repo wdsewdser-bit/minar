@@ -30,8 +30,10 @@ pub enum ThinkingLevel {
     Medium,
     /// 高强度思考 / High thinking effort.
     High,
-    /// 极限思考 / Extra-high thinking effort.
+    /// 极高思考 / Extra-high thinking effort.
     XHigh,
+    /// 最高思考 / Maximum thinking effort.
+    Max,
 }
 
 /// 越级/切换模型或思考强度的有效时长 / Lifetime of a model or thinking override.

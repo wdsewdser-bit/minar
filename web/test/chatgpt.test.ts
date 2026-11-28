@@ -22,8 +22,18 @@ test("resident quota indicator considers every returned window and does not add 
 });
 test("ChatGPT settings expose only model-advertised efforts and normalize unsupported off",()=>{
   const provider={kind:"chatgpt",thinking_capabilities:{synthetic:{effort_levels:["low","medium","high","max"]}}} as unknown as ProviderStatus;
-  assert.deepEqual(thinkingChoices(provider,"synthetic"),["low","medium","high"]);
+  assert.deepEqual(thinkingChoices(provider,"synthetic"),["low","medium","high","max"]);
   assert.equal(normalizeTarget({provider_id:"chatgpt",model_id:"synthetic",default_thinking:"off"},provider).default_thinking,"low");
+});
+test("max follows the existing high-effort picker rules",()=>{
+  const claude={kind:"claude-bridge",models:[]} as unknown as ProviderStatus;
+  const gpt={kind:"responses",models:[]} as unknown as ProviderStatus;
+  assert.deepEqual(thinkingChoices(claude,"claude-opus-5-5").slice(-2),["xhigh","max"]);
+  assert.deepEqual(thinkingChoices(gpt,"gpt-6-sol").slice(-2),["xhigh","max"]);
+  assert.ok(!thinkingChoices(claude,"claude-haiku-5-5").includes("max"));
+  const limited={...gpt,resolved_model_capabilities:{older:{effort_levels:["medium","xhigh"],default_thinking:"medium"}}} as ProviderStatus;
+  assert.deepEqual(thinkingChoices(limited,"older"),["medium","xhigh","max"]);
+  assert.equal(normalizeTarget({provider_id:"gpt",model_id:"older",default_thinking:"max"},limited).default_thinking,"max");
 });
 test("ui2 current-provider selection uses the single GPT bucket and keeps arbitrary windows",()=>{
   const window={id:"43200m",window_minutes:43200,used_percent:1,reset_at_ms:1900000000000,observed_at_ms:1,source:"chatgpt:/wham/usage"};

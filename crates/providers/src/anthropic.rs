@@ -65,7 +65,7 @@ impl ThinkingBudgetConfig {
             ThinkingLevel::Low => Some(self.low),
             ThinkingLevel::Medium => Some(self.medium),
             ThinkingLevel::High => Some(self.high),
-            ThinkingLevel::XHigh => Some(self.xhigh),
+            ThinkingLevel::XHigh | ThinkingLevel::Max => Some(self.xhigh),
         }
     }
 }
@@ -405,8 +405,8 @@ fn apply_anthropic_thinking_config(
         .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id)) {
         return Ok(());
     }
-    let mode = match table.resolve(req.provider_id.as_str(), "anthropic", &req.model_id)
-    {
+    let entry = table.resolve(req.provider_id.as_str(), "anthropic", &req.model_id);
+    let mode = match entry {
         Some(entry) => match entry.thinking_mode {
             ProviderThinkingMode::Anthropic(m) => m,
             _ => {
@@ -455,12 +455,19 @@ fn apply_anthropic_thinking_config(
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": "high" }));
             }
-            ThinkingLevel::XHigh => {
-                let target_effort = match max_effort {
-                    AnthropicMaxEffort::Max => "max",
-                    AnthropicMaxEffort::High => "high",
-                };
-                validate_anthropic_effort(&req.model_id, max_effort, target_effort)?;
+            level @ (ThinkingLevel::XHigh | ThinkingLevel::Max) => {
+                let wire_level = entry.and_then(|entry| {
+                    crate::capabilities::advertised_upper_effort(&entry.supported_thinking_levels, level)
+                }).unwrap_or_else(|| crate::capabilities::anthropic_upper_effort(max_effort, level));
+                if wire_level == ThinkingLevel::Off {
+                    let kind = match off_behavior {
+                        AnthropicOffBehavior::BetweenTools => "between_tools",
+                        _ => "disabled",
+                    };
+                    payload.insert("thinking".to_owned(), json!({ "type": kind }));
+                    return Ok(());
+                }
+                let target_effort = crate::capabilities::thinking_level_suffix(wire_level);
                 payload.insert("thinking".to_owned(), json!({ "type": "adaptive" }));
                 payload.insert("output_config".to_owned(), json!({ "effort": target_effort }));
             }
@@ -485,7 +492,7 @@ fn apply_anthropic_thinking_config(
             }
         },
         AnthropicThinkingMode::None => {
-            if req.thinking != ThinkingLevel::Off {
+            if !matches!(req.thinking, ThinkingLevel::Off | ThinkingLevel::Max) {
                 return Err(ProviderError::CapabilityUnsupported {
                     capability: format!("thinking={:?} is not supported by model {}", req.thinking, req.model_id),
                 });

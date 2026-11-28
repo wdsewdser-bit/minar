@@ -10,6 +10,11 @@ pub struct Migration {
     pub sql: &'static str,
 }
 
+const THINKING_MAX: Migration = Migration {
+    version: 11,
+    sql: include_str!("../migrations/0011_thinking_max.sql"),
+};
+
 pub const MIGRATIONS: &[Migration] = &[Migration {
     version: 1,
     sql: include_str!("../migrations/0001_init.sql"),
@@ -37,7 +42,7 @@ pub const MIGRATIONS: &[Migration] = &[Migration {
 }, Migration {
     version: 10,
     sql: include_str!("../migrations/0010_file_change_membership.sql"),
-}];
+}, THINKING_MAX];
 
 /// 校验和先把 CRLF 归一为 LF，Windows 下 autocrlf 检出的副本与 LF 版本哈希一致；LF 输入的哈希不变，旧库兼容。
 /// Normalizes CRLF to LF before hashing so autocrlf checkouts match the LF hash; LF input hashes unchanged (old DBs stay valid).
@@ -109,14 +114,34 @@ pub fn apply_migrations_with(
             }
         }
 
-        let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute_batch(m.sql)?;
-        let now_ms = now_unix_ms();
-        tx.execute(
-            "INSERT INTO schema_migration (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
-            params![m.version, expected, now_ms],
-        )?;
-        tx.commit()?;
+        let rebuild = m == THINKING_MAX;
+        if rebuild {
+            // SQLite only allows toggling foreign_keys outside a transaction.
+            conn.pragma_update(None, "foreign_keys", false)?;
+        }
+        let applied = (|| -> Result<(), StoreError> {
+            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch(m.sql)?;
+            if rebuild {
+                let mut stmt = tx.prepare("PRAGMA foreign_key_check")?;
+                if stmt.exists([])? {
+                    return Err(rusqlite::Error::SqliteFailure(
+                        rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_CONSTRAINT_FOREIGNKEY),
+                        Some("foreign key violation after thinking-level migration".into()),
+                    ).into());
+                }
+            }
+            tx.execute(
+                "INSERT INTO schema_migration (version, checksum, applied_at_ms) VALUES (?1, ?2, ?3)",
+                params![m.version, expected, now_unix_ms()],
+            )?;
+            tx.commit()?;
+            Ok(())
+        })();
+        if rebuild {
+            conn.pragma_update(None, "foreign_keys", true)?;
+        }
+        applied?;
     }
 
     Ok(())

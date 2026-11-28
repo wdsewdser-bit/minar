@@ -252,7 +252,7 @@ impl Driver {
             KeyCode::F(4) => (
                 "thinking",
                 "Thinking",
-                ["off", "low", "medium", "high", "xhigh"]
+                ["off", "low", "medium", "high", "xhigh", "max"]
                     .iter()
                     .map(|s| (s.to_string(), s.to_string()))
                     .collect(),

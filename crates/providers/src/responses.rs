@@ -259,10 +259,15 @@ pub fn build_responses_payload_with_options(
     if !table.get(req.provider_id.as_str(), &req.model_id)
         .is_some_and(|entry| entry.effort_variants.values().any(|wire| wire == &req.model_id))
     {
+        let mut level = req.thinking;
         let reasoning_mode = match table.resolve(req.provider_id.as_str(), "responses", &req.model_id)
         {
             Some(entry) => match entry.thinking_mode {
-                ProviderThinkingMode::OpenAi(m) => m,
+                ProviderThinkingMode::OpenAi(m) => {
+                    let mode = entry.openai_reasoning_mode(m);
+                    level = entry.openai_reasoning_level(mode, level);
+                    mode
+                },
                 _ => {
                     return Err(ProviderError::CapabilityUnsupported {
                         capability: format!("non-OpenAI model {} on Responses adapter", req.model_id),
@@ -272,10 +277,11 @@ pub fn build_responses_payload_with_options(
             None => OpenAiReasoningMode::Efforts {
                 allow_none: true,
                 allow_xhigh: true,
+                allow_max: crate::capabilities::is_gpt_model(&req.model_id),
             },
         };
 
-        if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, req.thinking)? {
+        if let Some(effort) = resolve_openai_reasoning_effort(&req.model_id, reasoning_mode, level)? {
             let mut reasoning_obj = Map::new();
             reasoning_obj.insert("effort".to_owned(), json!(effort));
             if effort != "none" {

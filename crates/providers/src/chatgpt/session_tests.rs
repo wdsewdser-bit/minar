@@ -225,5 +225,18 @@ async fn model_catalog_rejects_unadvertised_effort_before_network() {
         Err(ProviderError::CapabilityUnsupported { .. })
     ));
     request.thinking = ThinkingLevel::Low;
-    assert!(p.prepare(request).is_ok());
+    assert!(p.prepare(request.clone()).is_ok());
+    for (levels, selected, expected) in [
+        (json!(["low", "xhigh"]), ThinkingLevel::Max, "xhigh"),
+        (json!(["low", "medium"]), ThinkingLevel::Max, "medium"),
+        (json!(["low", "xhigh", "max"]), ThinkingLevel::Max, "max"),
+        (json!(["low", "max"]), ThinkingLevel::XHigh, "max"),
+    ] {
+        s.model_capabilities.lock().unwrap().get_mut("synthetic").unwrap()["effort_levels"] = levels;
+        request.thinking = selected;
+        assert_eq!(p.prepare(request.clone()).unwrap().payload["reasoning"]["effort"], expected);
+    }
+    s.model_capabilities.lock().unwrap().get_mut("synthetic").unwrap()["effort_levels"] = json!([]);
+    request.thinking = ThinkingLevel::Max;
+    assert!(p.prepare(request).unwrap().payload.get("reasoning").is_none());
 }

@@ -132,23 +132,19 @@ impl RuntimeBackend for SessionBackend {
                 if effort == ThinkingLevel::Off {
                     return Some(effort);
                 }
+                if matches!(effort, ThinkingLevel::Max | ThinkingLevel::XHigh) {
+                    let table = self.registry.capability_table();
+                    if let Some(mapped) = table.resolve(provider.as_str(), &kind, model).and_then(|cap| {
+                        harness_providers::capabilities::advertised_upper_effort(&cap.supported_thinking_levels, effort)
+                    }) {
+                        return Some(mapped);
+                    }
+                }
                 let raw = serde_json::to_value(effort).ok()?;
-                if capability["effort_levels"]
+                return capability["effort_levels"]
                     .as_array()
                     .is_some_and(|v| v.contains(&raw))
-                {
-                    let table = self.registry.capability_table();
-                    let supports_xhigh = table
-                        .resolve(provider.as_str(), &kind, model)
-                        .map(|e| e.supported_thinking_levels.contains(&ThinkingLevel::XHigh))
-                        .unwrap_or(false);
-                    return Some(if effort == ThinkingLevel::XHigh && !supports_xhigh {
-                        ThinkingLevel::High
-                    } else {
-                        effort
-                    });
-                }
-                return None;
+                    .then_some(effort);
             }
         }
         harness_providers::auto_effort::map_effort(&kind, model, effort)
@@ -677,6 +673,8 @@ impl RuntimeBackend for ProviderRegistry {
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
+                opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)
+                    .map(|cap| cap.supported_thinking_levels.clone());
                 opts.cache_ttl_secs = if matches!(keeper_policy.ttl_secs, 300 | 3600) {
                     Some(keeper_policy.ttl_secs)
                 } else {

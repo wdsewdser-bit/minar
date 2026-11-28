@@ -5,7 +5,7 @@ import { Icon, Popover, Select, type SelectOption } from "./ui.tsx";
 import { listHighlight } from "./uiCore.ts";
 import { zhReason as zhOnly } from "./prefs.ts";
 
-export const THINKING_LABELS: Record<ThinkingLevel, string> = { off: "关闭", low: "低", medium: "中", high: "高", xhigh: "极高" };
+export const THINKING_LABELS: Record<ThinkingLevel, string> = { off: "关闭", low: "低", medium: "中", high: "高", xhigh: "极高", max: "最高" };
 export const thinkingLabel = (level: string | undefined) => (level && level in THINKING_LABELS ? THINKING_LABELS[level as ThinkingLevel] : level ?? "");
 
 const SEP = "\u0001";

@@ -373,7 +373,7 @@ async fn anthropic_recorded_stream_parses_thinking_native_item_tool_and_usage() 
 fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
     let provider = AnthropicProvider::new(anthropic_test_config());
 
-    // claude-opus-5-5: thinking 不能关 (Off -> CapabilityUnsupported); adaptive + low/medium/high/xhigh(max) 均支持
+    // claude-opus-5-5: thinking 不能关 (Off -> CapabilityUnsupported); adaptive + low/medium/high/xhigh/max 均支持
     let mut req_opus = base_prepared_request("anthropic", "claude-opus-5-5");
     req_opus.thinking = ThinkingLevel::High;
     let p_high = provider.build_payload(&req_opus).unwrap();
@@ -381,6 +381,9 @@ fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
     assert_eq!(p_high["output_config"], json!({"effort": "high"}));
 
     req_opus.thinking = ThinkingLevel::XHigh;
+    let p_xhigh = provider.build_payload(&req_opus).unwrap();
+    assert_eq!(p_xhigh["output_config"], json!({"effort": "xhigh"}));
+    req_opus.thinking = ThinkingLevel::Max;
     let p_max = provider.build_payload(&req_opus).unwrap();
     assert_eq!(p_max["thinking"], json!({"type": "adaptive"}));
     assert_eq!(p_max["output_config"], json!({"effort": "max"}));
@@ -397,7 +400,7 @@ fn anthropic_a1_model_thinking_mapping_and_unsupported_errors() {
     assert_eq!(p_sonnet_off["thinking"].as_object().unwrap().len(), 1);
     assert!(p_sonnet_off.get("output_config").is_none());
 
-    req_sonnet.thinking = ThinkingLevel::XHigh;
+    req_sonnet.thinking = ThinkingLevel::Max;
     let p_sonnet_xhigh = provider.build_payload(&req_sonnet).unwrap();
     assert_eq!(p_sonnet_xhigh["thinking"], json!({"type": "adaptive"}));
     assert_eq!(p_sonnet_xhigh["output_config"], json!({"effort": "high"}));
@@ -907,6 +910,15 @@ async fn responses_b2_b3_u1_u3_stream_capture_replay_and_validation() {
         Err(ProviderError::CapabilityUnsupported { .. })
     ));
 
+    for (model, expected) in [("gpt-6-sol", "max"), ("gpt-5", "high"), ("o3", "high"), ("custom-model", "xhigh")] {
+        let mut request = base_prepared_request("openai", model);
+        request.thinking = ThinkingLevel::Max;
+        assert_eq!(provider.build_payload(&request).unwrap()["reasoning"]["effort"], expected, "{model}");
+    }
+    let mut request = base_prepared_request("openai", "gpt-4.1");
+    request.thinking = ThinkingLevel::Max;
+    assert!(provider.build_payload(&request).unwrap().get("reasoning").is_none());
+
     let mut gpt5_xhigh = base_prepared_request("openai", "gpt-5");
     gpt5_xhigh.thinking = ThinkingLevel::XHigh;
     assert!(matches!(
@@ -924,7 +936,9 @@ async fn chat_completions_b1_b3_u1_u2_u3_dialect_tool_loop_and_buckets() {
     );
     let mut oai_sol_req = base_prepared_request("openai", "gpt-6-sol");
     oai_sol_req.thinking = ThinkingLevel::Off;
-    let oai_off = oai.prepare(oai_sol_req).unwrap();
+    let oai_off = oai.prepare(oai_sol_req.clone()).unwrap();
+    oai_sol_req.thinking = ThinkingLevel::Max;
+    assert_eq!(oai.prepare(oai_sol_req).unwrap().payload["reasoning_effort"], "max");
     assert_eq!(oai_off.payload["reasoning_effort"], "none");
     let oai_msgs = oai_off.payload["messages"].as_array().unwrap();
     assert!(oai_msgs.iter().all(|m| m.get("reasoning_content").is_none()));

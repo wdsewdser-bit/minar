@@ -668,6 +668,7 @@ impl TierRouter {
                     "medium" => ThinkingLevel::Medium,
                     "high" => ThinkingLevel::High,
                     "xhigh" => ThinkingLevel::XHigh,
+                    "max" => ThinkingLevel::Max,
                     _ => return None,
                 };
                 Some((base, lvl))

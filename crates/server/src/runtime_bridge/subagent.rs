@@ -172,7 +172,7 @@ fn parse_optional_thinking(input: &Value) -> std::result::Result<Option<Thinking
         None => Ok(None),
         Some(val) => serde_json::from_value(val.clone())
             .map(Some)
-            .map_err(|_| "INVALID_ARGUMENT: subagent 'thinking' must be off, low, medium, high, or xhigh".to_owned()),
+            .map_err(|_| "INVALID_ARGUMENT: subagent 'thinking' must be off, low, medium, high, xhigh, or max".to_owned()),
     }
 }
 
@@ -594,7 +594,7 @@ output,
                 child.behavior_gate_subagent_exposed = Default::default();
                 child.behavior_gate_forbids_delegation = Default::default();
                 child.behavior_gate_readonly_intent = Default::default();
-                child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled());
+                child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled()).with_root(Some(self.workspace_root.clone()));
                 let mut features = child.features.lock().expect("features").clone();
                 features.enable_anti_slump = false;
                 features.soft_gate = false;
@@ -826,6 +826,8 @@ output,
                 .ok_or("Claude bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let mut options = ClaudeTurnOptions::with_thinking(thinking);
+            options.effort_levels = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)
+                .map(|cap| cap.supported_thinking_levels.clone());
             options.enable_thinking_tail_strip = Some(false);
             let ttl=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request).ttl_secs;
             options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};

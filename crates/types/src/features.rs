@@ -38,6 +38,9 @@ pub struct HarnessFeatures {
     /// Browser tool availability is fixed when the session is created.
     #[serde(default = "crate::browser::default_enabled")]
     pub enable_browser: bool,
+    /// 聊天内图片预览（摘要缩略图、悬停预览、灯箱）；仅影响界面 / Chat image preview (UI only).
+    #[serde(default = "default_chat_image_preview")]
+    pub enable_chat_image_preview: bool,
     /// 前置源码切片预取 / Low-tier pre-turn source slice prefetching.
     pub enable_prefetch: bool,
     /// 强制 rationale 思考结晶并剥离旧 thinking / Mandatory rationale + thinking stripping.
@@ -97,6 +100,7 @@ impl HarnessFeatures {
     pub fn ultra_saver() -> Self {
         Self {
             enable_browser: true,
+            enable_chat_image_preview: true,
             enable_prefetch: true,
             enable_rationale: true,
             enable_rewind_squash: true,
@@ -125,6 +129,7 @@ impl HarnessFeatures {
     pub fn balanced() -> Self {
         Self {
             enable_browser: true,
+            enable_chat_image_preview: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: true,
@@ -153,6 +158,7 @@ impl HarnessFeatures {
     pub fn vanilla_classic() -> Self {
         Self {
             enable_browser: true,
+            enable_chat_image_preview: true,
             enable_prefetch: false,
             enable_rationale: false,
             enable_rewind_squash: false,
@@ -202,6 +208,7 @@ impl HarnessFeatures {
     /// 应用部分开关补丁 / Apply a partial feature patch.
     pub fn apply_patch(&mut self, patch: &HarnessFeaturesPatch) {
         if let Some(v) = patch.enable_browser { self.enable_browser = v; }
+        if let Some(v) = patch.enable_chat_image_preview { self.enable_chat_image_preview = v; }
         if let Some(v) = patch.enable_prefetch {
             self.enable_prefetch = v;
         }
@@ -277,6 +284,8 @@ impl Default for HarnessFeatures {
 pub struct HarnessFeaturesPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_browser: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_chat_image_preview: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_prefetch: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -442,7 +451,7 @@ pub fn effort_tool_schema() -> Value {
                 },
                 "thinking": {
                     "type": "string",
-                    "enum": ["off", "low", "medium", "high", "xhigh"]
+                    "enum": ["off", "low", "medium", "high", "xhigh", "max"]
                 },
                 "duration": {
                     "type": "string",
@@ -833,7 +842,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                             "model": { "type": "string" },
                             "thinking": {
                                 "type": "string",
-                                "enum": ["off", "low", "medium", "high", "xhigh"]
+                                "enum": ["off", "low", "medium", "high", "xhigh", "max"]
                             },
                             "files": {
                                 "type": "array",
@@ -1010,4 +1019,8 @@ mod patch_completeness_tests {
         let alias_patch: HarnessFeaturesPatch = serde_json::from_value(serde_json::json!({"enable_agy_gateway": true})).unwrap();
         assert_eq!(alias_patch.agy_gateway, Some(true));
     }
+}
+
+pub fn default_chat_image_preview() -> bool {
+    true
 }

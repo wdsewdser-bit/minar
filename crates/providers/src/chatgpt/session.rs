@@ -418,7 +418,8 @@ impl RequestProvider for SessionProvider {
                 c
             })
     }
-    fn prepare(&self, r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+    fn prepare(&self, mut r: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        let mut table = None;
         if let Some(capability) = self
             .session
             .model_capabilities
@@ -426,15 +427,31 @@ impl RequestProvider for SessionProvider {
             .unwrap()
             .get(&r.model_id)
         {
-            let effort = serde_json::to_value(r.thinking).unwrap_or(Value::Null);
-            if capability["effort_levels"]
-                .as_array()
-                .is_some_and(|levels| !levels.is_empty() && !levels.contains(&effort))
-            {
-                return Err(ProviderError::CapabilityUnsupported {
-                    capability: "ChatGPT model does not advertise the requested reasoning effort"
-                        .into(),
-                });
+            use crate::capabilities::{advertised_upper_effort, CapabilityTable, DynamicModelCapabilities};
+            use harness_types::ThinkingLevel;
+            if let Some(raw) = capability["effort_levels"].as_array() {
+                let mut levels: Vec<ThinkingLevel> = raw.iter()
+                    .filter_map(|level| serde_json::from_value(level.clone()).ok())
+                    .collect();
+                if levels.is_empty() && r.thinking == ThinkingLevel::Max {
+                    levels.push(ThinkingLevel::Off);
+                }
+                if let Some(effort) = advertised_upper_effort(&levels, r.thinking) {
+                    r.thinking = effort;
+                } else if !raw.is_empty() && !levels.contains(&r.thinking) {
+                    return Err(ProviderError::CapabilityUnsupported {
+                        capability: "ChatGPT model does not advertise the requested reasoning effort".into(),
+                    });
+                }
+                if !levels.is_empty() {
+                    let mut capabilities = CapabilityTable::default();
+                    let patch = DynamicModelCapabilities { supported_thinking_levels: Some(levels), ..Default::default() };
+                    capabilities.register_or_fold_provider_models(
+                        "chatgpt", "chatgpt", std::slice::from_ref(&r.model_id),
+                        &[(r.model_id.clone(), patch)].into_iter().collect(), None,
+                    );
+                    table = Some(capabilities);
+                }
             }
             if capability["input_modalities"]
                 .as_array()
@@ -454,7 +471,10 @@ impl RequestProvider for SessionProvider {
                 .adapter(self.resolver.clone())
                 .map_err(provider_error)?,
         );
-        let wire = provider.prepare(r)?;
+        let wire = match table.as_ref() {
+            Some(table) => provider.prepare_with_capability_table(r, table)?,
+            None => provider.prepare(r)?,
+        };
         let key = format!("{}:{}", wire.request_key, wire.wire_hash);
         let mut prepared = self.prepared.lock().unwrap();
         if prepared.len() >= 128 {

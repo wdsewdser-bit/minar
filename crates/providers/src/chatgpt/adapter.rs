@@ -75,6 +75,12 @@ impl RequestProvider for ChatGptProvider {
         c
     }
     fn prepare(&self, request: PreparedRequest) -> Result<WireRequest, ProviderError> {
+        self.prepare_with_capability_table(request, &crate::CapabilityTable::default())
+    }
+
+    fn prepare_with_capability_table(
+        &self, request: PreparedRequest, table: &crate::CapabilityTable,
+    ) -> Result<WireRequest, ProviderError> {
         if !self.config.enabled || !cfg!(feature = "chatgpt-experimental") {
             return Err(provider_auth(AuthError::Disabled));
         }
@@ -89,7 +95,7 @@ impl RequestProvider for ChatGptProvider {
                     .into(),
             });
         }
-        let mut wire = self.codec.prepare(request)?;
+        let mut wire = self.codec.prepare_with_capability_table(request, table)?;
         let payload = wire
             .payload
             .as_object_mut()

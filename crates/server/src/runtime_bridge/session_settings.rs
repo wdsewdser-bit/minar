@@ -1020,6 +1020,7 @@ pub(super) fn parse_thinking(s: &str) -> Result<ThinkingLevel> {
         "medium" => Ok(ThinkingLevel::Medium),
         "high" => Ok(ThinkingLevel::High),
         "xhigh" => Ok(ThinkingLevel::XHigh),
+        "max" => Ok(ThinkingLevel::Max),
         _ => Err(Error::invalid()),
     }
 }
@@ -1031,6 +1032,7 @@ pub(super) fn thinking_to_str(t: ThinkingLevel) -> &'static str {
         ThinkingLevel::Medium => "medium",
         ThinkingLevel::High => "high",
         ThinkingLevel::XHigh => "xhigh",
+        ThinkingLevel::Max => "max",
     }
 }
 

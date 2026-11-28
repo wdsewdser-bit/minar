@@ -112,6 +112,7 @@ impl std::fmt::Debug for ClaudeMcpSessionEnv {
 pub struct ClaudeTurnOptions {
     pub image_content: Vec<Value>,
     pub thinking: ThinkingLevel,
+    pub effort_levels: Option<Vec<ThinkingLevel>>,
     pub resume_session_at: Option<String>,
     /// 重启后从持久化存储读回的 claude_session_id；仅在内存中尚无会话时套用。
     /// Persisted claude_session_id restored after a restart (only applied when none is live).
@@ -132,6 +133,7 @@ impl Default for ClaudeTurnOptions {
         Self {
             image_content: Vec::new(),
             thinking: ThinkingLevel::Medium,
+            effort_levels: None,
             resume_session_at: None,
             restore_session_id: None,
             use_safe_anchor: false,
@@ -329,22 +331,29 @@ pub fn thinking_level_to_bridge_params(
     thinking: ThinkingLevel,
 ) -> (Option<&'static str>, Option<u64>) {
     let table = crate::capabilities::CapabilityTable::default();
-    let supports_xhigh = table
-        .resolve("claude-bridge", "claude-bridge", model_id)
-        .map(|e| e.supported_thinking_levels.contains(&ThinkingLevel::XHigh))
-        .unwrap_or_else(|| !model_id.to_ascii_lowercase().contains("haiku"));
+    use crate::capabilities::{anthropic_upper_effort, AnthropicMaxEffort, AnthropicThinkingMode, ProviderThinkingMode};
+    let thinking = match thinking {
+        ThinkingLevel::XHigh | ThinkingLevel::Max => {
+            let limit = match table.resolve("claude-bridge", "claude-bridge", model_id).map(|e| e.thinking_mode) {
+                Some(ProviderThinkingMode::Anthropic(AnthropicThinkingMode::Adaptive { max_effort, .. })) => max_effort,
+                _ if model_id.to_ascii_lowercase().contains("haiku") => AnthropicMaxEffort::High,
+                _ => AnthropicMaxEffort::Max,
+            };
+            anthropic_upper_effort(limit, thinking)
+        }
+        level => level,
+    };
+    bridge_effort_params(thinking)
+}
+
+fn bridge_effort_params(thinking: ThinkingLevel) -> (Option<&'static str>, Option<u64>) {
     match thinking {
         ThinkingLevel::Off => (None, Some(0)),
         ThinkingLevel::Low => (Some("low"), Some(1024)),
         ThinkingLevel::Medium => (Some("medium"), Some(4096)),
         ThinkingLevel::High => (Some("high"), Some(8192)),
-        ThinkingLevel::XHigh => {
-            if supports_xhigh {
-                (Some("max"), Some(16384))
-            } else {
-                (Some("high"), Some(8192))
-            }
-        }
+        ThinkingLevel::XHigh => (Some("xhigh"), Some(16384)),
+        ThinkingLevel::Max => (Some("max"), Some(16384)),
     }
 }
 
@@ -2640,8 +2649,10 @@ impl ClaudeBridge {
             };
 
             let norm_model = normalize_claude_model(&guard.model_id);
-            let (effort_opt, max_think_opt) =
-                thinking_level_to_bridge_params(&norm_model, guard.thinking);
+            let (effort_opt, max_think_opt) = options.effort_levels.as_deref()
+                .and_then(|levels| crate::capabilities::advertised_upper_effort(levels, guard.thinking))
+                .map(bridge_effort_params)
+                .unwrap_or_else(|| thinking_level_to_bridge_params(&norm_model, guard.thinking));
             let mut turn_params = json!({
                 "prompt": effective_prompt,
                 "model": norm_model,
