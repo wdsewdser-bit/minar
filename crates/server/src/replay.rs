@@ -467,6 +467,7 @@ impl Dispatcher {
                     if let Some(bytes) = self.store.get_blob(hash)? {
                         let spec: harness_runtime::ContextSpecPayload = serde_json::from_slice(&bytes)?;
                         event["data"]["active_message_ids"] = json!(spec.active_messages.iter().map(|m|m.id.as_str()).collect::<Vec<_>>());
+                        if let Some(seq) = spec.through_seq { event["data"]["through_seq"] = json!(seq.to_string()); }
                     }
                 }
             }

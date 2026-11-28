@@ -3,7 +3,7 @@ import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount 
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, TURN_QUOTA_HINT } from "./turnCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, isWindowSwitch, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -227,6 +227,15 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
   );
 }
 
+function WindowSwitchCard(props: { detail: string }) {
+  return (
+    <div class="window-switch" role="note">
+      <span>已换到新的上下文窗口</span>
+      <Show when={props.detail}><span class="muted">{props.detail}</span></Show>
+    </div>
+  );
+}
+
 function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
@@ -266,7 +275,10 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScr
   return (
     <>
       <ToolActivity events={pre()} onSkipPrefetch={props.onSkipPrefetch} />
-      <Show when={parts()} fallback={<ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />}>
+      <Show when={parts()} fallback={<>
+        <For each={props.events.filter(isWindowSwitch)}>{(e) => <WindowSwitchCard detail={windowSwitchDetail(e, props.events)} />}</For>
+        <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />
+      </>}>
         <article class="msg msg-assistant turn-flow">
           <div class="msg-meta"><span class="role">助手</span><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
           <For each={flowKeys()}>
@@ -274,6 +286,9 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; thinkingScr
               <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
                 <Match when={seg().kind === "tool"}>
                   <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={t()} now={now()} /></div>}</Show>
+                </Match>
+                <Match when={seg().kind === "window"}>
+                  <WindowSwitchCard detail={(seg() as { detail: string }).detail} />
                 </Match>
                 <Match when={seg().kind === "reasoning"}>
                   <Thinking reasoning={(seg() as { text: string }).text} live={props.running && id === flowKeys().at(-1)} foldId={id} scrollPositions={props.thinkingScroll} layoutOrder={flowKeys()} />

@@ -312,6 +312,8 @@ export interface SessionView {
   events: DurableEvent[];
   seenGseqs: Record<string, true>;
   seenEventIds: Record<string, true>;
+  /** 换窗后移出模型上下文、但界面仍显示的消息 / Messages folded out of model context yet still shown. */
+  foldedMessageIds?: string[];
   liveBlocks: Record<string, LiveBlock>;
   messages: TimelineMessage[];
   activeRunId: string | null;

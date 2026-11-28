@@ -1,3 +1,4 @@
+import { turnFlow } from "../src/turnCore.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -985,6 +986,28 @@ test("W17 r1 deferred content hydration survives squash and reactivation", () =>
   for(const event of [makeEvent("2","2","context.activated",{active_message_ids:[]}),makeEvent("3","3","context.activated",{active_message_ids:["large"]})]) state=reduceState(state,{type:"event.received",event});
   assert.equal(state.sessions["sess-1"].messages[0].text,"complete body");
   assert.equal(state.sessions["sess-1"].messages[0].contentDeferred,false);
+});
+
+test("window handoff keeps visible history, shows one switch card, and survives a later revert", () => {
+  const events = [
+    makeEvent("1","1","message.finalized",{message_id:"u1",role:"user",text:"original question"}),
+    makeEvent("2","2","message.finalized",{message_id:"a1",role:"assistant",text:"original answer"}),
+    makeEvent("3","3","context.activated",{reason:"skeletal_handoff",epoch_id:"epoch-2",active_message_ids:[]}),
+    makeEvent("4","4","context.bridge_handoff",{epoch_id:"epoch-2",reason:"force",input_tokens:503752}),
+    makeEvent("5","5","message.finalized",{message_id:"u2",role:"user",text:"next"}),
+    makeEvent("6","6","context.activated",{reason:"revert",through_seq:"2",active_message_ids:[]}),
+  ];
+  let online=createInitialState();
+  for (const event of events.slice(0,5)) online=reduceState(online,{type:"event.received",event});
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.message_id),["u1","a1","u2"]);
+  const cards=turnFlow(events.slice(0,5)).filter(s=>s.kind==="window");
+  assert.deepEqual(cards.map(c=>(c as {detail:string}).detail),["超过上限，自动换窗 · 换窗前约 504k tokens"]);
+  online=reduceState(online,{type:"event.received",event:events[5]});
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.message_id),["u1","a1"]);
+  const early=reduceState(online,{type:"event.received",event:makeEvent("7","7","context.activated",{reason:"revert",through_seq:"1",active_message_ids:[]})});
+  assert.deepEqual(early.sessions["sess-1"].messages.map(m=>m.message_id),["u1"]);
+  const replay=reduceState(createInitialState(),{type:"baseline.commit",logEpoch:"h",baseline:{subscriptionKey:"h",cutGseq:"6",timeline:events,liveBlocks:[]}});
+  assert.deepEqual(replay.sessions["sess-1"].messages,online.sessions["sess-1"].messages);
 });
 
 test("W17 context activation yields identical online and reconnect message projections", () => {

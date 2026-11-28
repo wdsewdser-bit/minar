@@ -177,6 +177,7 @@ textarea { resize: vertical; }
   background: var(--warn-soft); color: var(--text); font-size: var(--fs-sm);
 }
 .inline-alert > .icon { color: var(--warn-text); margin-top: 2px; }
+.window-switch { display: flex; flex-wrap: wrap; gap: var(--s2); align-items: baseline; padding: var(--s2) var(--s3); margin: var(--s2) 0; border: 1px solid var(--line); border-radius: var(--r1); font-size: var(--fs-sm); color: var(--sub); }
 .inline-note { font-size: var(--fs-sm); color: var(--mute); margin: var(--s1) 0; }
 .note-box { padding: var(--s3) var(--s4); border-radius: var(--r1); background: var(--ac-soft); font-size: var(--fs-sm); margin-bottom: var(--s5); line-height: 1.6; }
 details.raw { margin-top: 4px; font-size: var(--fs-xs); color: var(--sub); }

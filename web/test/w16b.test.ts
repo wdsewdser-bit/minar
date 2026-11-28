@@ -21,9 +21,9 @@ test("unsupported quota stays silent while other unsupported commands stay visib
   assert.deepEqual(unknown.quotaBuckets["agy:gemini"].windows,[]);
 });
 
-test("handoff advice survives durable replay and renders both levels", () => {
-  const events = ["hint", "urge"].map((level, i) => ({ event_id: String(i), stream_id: "session", seq: String(i+1), gseq: String(i+1), type: "context.handoff_advised", event_version: 1, at_ms: i, data: {level, message: "handoff " + level, current_usage_tokens: i ? 145000 : 110000, effective_limit: 219616} }));
-  assert.deepEqual(backendNotices(events), ["handoff hint", "handoff urge"]);
-  assert.deepEqual(backendNotices(JSON.parse(JSON.stringify(events))), backendNotices(events));
-  assert.deepEqual(backendNotices([]), []);
+test("model-facing handoff advice stays out of the warning list", () => {
+  const events = ["hint", "urge", "force"].map((level, i) => ({ event_id: String(i), stream_id: "session", seq: String(i+1), gseq: String(i+1), type: "context.handoff_advised", event_version: 1, at_ms: i, data: {level, source: "claude_sdk", message: "handoff " + level, current_usage_tokens: 503752, effective_limit: 256000} }));
+  assert.deepEqual(backendNotices(events), []);
+  const runtime = events.map((e) => ({ ...e, data: { ...e.data, source: undefined } }));
+  assert.deepEqual(backendNotices(runtime), ["handoff hint", "handoff urge", "handoff force"]);
 });

@@ -64,7 +64,8 @@ export const INFO_PROVIDER_CODES: ReadonlySet<string> = new Set(["AGY_HANDOFF_RE
 export function backendNotices(events: DurableEvent[]): string[] {
   return events.flatMap((event) => {
     const data = event.data ?? {};
-    if (event.type === "context.handoff_advised") return [String(data.message ?? `Context handoff: ${data.level}`)];
+  // 桥接换窗提示是给模型看的；界面只显示换窗卡片 / Bridge advice targets the model; the UI shows only the switch card.
+    if (event.type === "context.handoff_advised" && data.source !== "claude_sdk") return [String(data.message ?? `Context handoff: ${data.level}`)];
   if (event.type === "context.bridge_handoff_failed") return [`换窗失败：${String(data.message ?? "未知错误")}`];
   if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return [String(data.message ?? "Claude 回合内换窗未启用")];
     if (event.type === "provider.warning") {
@@ -598,6 +599,16 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     }
     // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
     case "context.activated": {
+      if (d.reason === "skeletal_handoff") {
+        // 换窗只换模型上下文：界面保留全部历史与进行中的流式块，另记下已折叠的消息供之后回退使用 /
+        // A window switch changes only the model context; keep history and live blocks, remembering folded ids for later reverts.
+        if (Array.isArray(d.active_message_ids)) {
+          const active = new Set(d.active_message_ids as string[]);
+          next = { ...next, foldedMessageIds: [...new Set([...(next.foldedMessageIds ?? []),
+            ...next.messages.filter((m) => !active.has(m.message_id)).map((m) => m.message_id)])] };
+        }
+        break;
+      }
       if (Array.isArray(d.active_message_ids)) {
         // 历史定稿事件是保留索引；回退可重新激活已折叠消息 / Retained finalizations index messages that a revert may reactivate.
         const index = new Map(next.messages.map((message) => [message.message_id, message]));
@@ -614,9 +625,17 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
             seq: event.seq, gseq: event.gseq, at_ms: event.at_ms,
             extracted_notes: Array.isArray(data.extracted_notes) ? data.extracted_notes as string[] : undefined });
         }
-        next = { ...next, messages: (d.active_message_ids as string[]).flatMap((id) => {
+        const active = (d.active_message_ids as string[]).flatMap((id) => {
           const message = index.get(id); return message ? [message] : [];
-        }), liveBlocks: {} };
+        });
+        // 早于回退点的已折叠消息仍属于可见历史 / Folded messages older than the revert point remain visible history.
+        const activeIds = new Set(active.map((m) => m.message_id));
+        const cut = typeof d.through_seq === "string" ? d.through_seq : "0";
+        const folded = (next.foldedMessageIds ?? []).flatMap((id) => {
+          const message = index.get(id);
+          return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
+        }).sort((a, b) => compareDecimal(a.seq!, b.seq!));
+        next = { ...next, messages: [...folded, ...active], liveBlocks: {} };
       }
       break;
     }

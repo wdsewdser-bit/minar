@@ -43,7 +43,7 @@ export function prefetchReasonLabel(data: Record<string, unknown> | undefined): 
 }
 
 const TURN_TYPES = (t: string) =>
-  t === "tool.state" || t === "message.part" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
+  t === "tool.state" || t === "message.part" || t === "context.activated" || t === "context.bridge_handoff" || t === "tier.decision" || t.startsWith("prefetch.") || t.startsWith("subagent.");
 
 /**
  * 把会话事件按所属用户消息分组：输入 → 运行（run.started.input_ids）→ 事件 run_id。
@@ -93,7 +93,19 @@ export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]
 
 export type FlowSegment =
   | { kind: "reasoning" | "text"; key: string; text: string; messageId: string }
-  | { kind: "tool"; key: string; callId: string };
+  | { kind: "tool"; key: string; callId: string }
+  | { kind: "window"; key: string; detail: string };
+
+export const isWindowSwitch = (e: DurableEvent) => e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
+
+/** 换窗卡片的说明；桥接换窗带有原因和换窗前用量 / Card detail; bridge switches carry reason and prior usage. */
+export function windowSwitchDetail(activation: DurableEvent, events: DurableEvent[]): string {
+  const bridge = events.find((e) => e.type === "context.bridge_handoff" && e.data?.epoch_id === activation.data?.epoch_id);
+  if (!bridge) return "";
+  const why = bridge.data.reason === "force" ? "超过上限，自动换窗" : "模型记账后主动换窗";
+  const tokens = Number(bridge.data.input_tokens);
+  return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
+}
 
 /**
  * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
@@ -105,6 +117,10 @@ export function turnFlow(events: DurableEvent[]): FlowSegment[] {
   const seen = new Set<string>();
   for (const e of sorted) {
     const d = (e.data ?? {}) as Record<string, unknown>;
+    if (isWindowSwitch(e)) {
+      out.push({ kind: "window", key: e.seq, detail: windowSwitchDetail(e, sorted) });
+      continue;
+    }
     if (e.type === "message.part") {
       const kind = d.kind === "reasoning" ? "reasoning" : "text";
       const text = String(d.text ?? "");
