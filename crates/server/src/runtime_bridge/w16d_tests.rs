@@ -2,6 +2,62 @@ use super::*;
 use std::time::Duration;
 use harness_providers::{ClaudeBridge,ClaudeBridgeConfig};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn review_claude_handoff_prefix_survives_resume_and_bridge_restart() {
+    use super::w11_review_tests::{Fixture, command};
+    let f = Fixture::new();
+    let script = f._dir.path().join("prefix-claude.mjs");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+const emit=x=>console.log(JSON.stringify(x));
+let initPrefix;
+readline.createInterface({input:process.stdin}).on('line',line=>{
+ const r=JSON.parse(line),p=r.params??{};
+ if(r.op==='initialize'){
+   initPrefix=p.system_prompt;
+   emit({type:'response',id:r.id,ok:true,result:{state:'Idle',selfcheck:{sdk:{available:true,resume_session_at_supported:true},cli:{available:false},preferred_transport:'sdk',warnings:[]}}});return;
+ }
+ emit({type:'response',id:r.id,ok:true,result:{accepted:true}});
+ if(r.op!=='send_turn')return;
+ const text=JSON.stringify({native:p.session_id,initPrefix,turnPrefix:p.system_prompt});
+ emit({type:'event',event:'stream_message',data:{type:'assistant',session_id:p.session_id,uuid:'anchor-'+p.prompt,message:{content:[{type:'text',text}]}}});
+ emit({type:'event',event:'stream_message',data:{type:'result',is_error:false,result:text}});
+ emit({type:'event',event:'turn_completed',data:{session_id:p.session_id,is_error:false}});
+ emit({type:'event',event:'state_changed',data:{to:'Idle'}});
+});
+"#).unwrap();
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {bridge_script:Some(script),auto_strip_tail_on_idle:false,..Default::default()}));
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {id:"test".into(),kind:"claude-bridge".into(),base_url:"cli://fixture".into(),models:vec!["one".into()],has_key:true,provider:None});
+    let sid = f.create();
+    let prefix = "Prefix bytes \n\n固定　\n";
+    let key = format!("provider_resume:claude-bridge:{sid}");
+    let value = json!({"native_ref":"new-native","system_prompt":prefix}).to_string();
+    f.service.store.write_with(move |tx,_| {
+        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)",(key,value))?;
+        Ok(())
+    }).unwrap();
+    let mut service = f.service.clone();
+    for n in 1..=3 {
+        if n == 3 {
+            bridge.close_session(&sid);
+            service = f.restart();
+        }
+        service.turn_send(&f.admin,command(&format!("prefix-resume-{n}"),json!({"session_id":sid,"skip_prefetch":true,
+            "content":[{"type":"text","text":format!("prefix resume {n}")}]}))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async {
+            while f.events(&sid,"run.finished").len()<n { tokio::time::sleep(Duration::from_millis(20)).await; }
+        }).await.unwrap();
+        assert_eq!(f.events(&sid,"run.finished").last().unwrap()["status"], "succeeded");
+        let finalized = f.events(&sid,"message.finalized");
+        let text = finalized.iter().rev().find(|m|m["role"]=="assistant").unwrap()["text"].as_str().unwrap();
+        let observed: Value = serde_json::from_str(text).unwrap();
+        assert_eq!(observed, json!({"native":"new-native","initPrefix":prefix,"turnPrefix":prefix}));
+    }
+    bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+
 // 已接受回退 → 中途停止 → 白名单失活 → 下一回合自动新会话加完整前缀。
 // Accepted rewind -> stop mid-turn -> lost whitelist -> new conversation with complete prefix.
 #[tokio::test(flavor="multi_thread",worker_threads=2)]

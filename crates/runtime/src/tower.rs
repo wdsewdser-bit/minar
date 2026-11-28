@@ -386,14 +386,25 @@ impl TowerEngine {
         decision
     }
 
-    /// 模型自己记账换窗的 Claude 会话：上限以内只催促，超过上限（或字节上限）才直接换。
-    /// For model-managed Claude windows, only the hard limit (or byte cap) forces a switch.
-    pub fn soften_for_model_managed(&self, mut decision: HandoffDecision) -> HandoffDecision {
+    /// 软化近上限的催促线，保留缓存过期、硬线和字节上限的换窗条件。
+    /// Remove only the soft force threshold, not independent cache-expiry or byte-cap triggers.
+    pub fn soften_for_model_managed(
+        &self,
+        decision: HandoffDecision,
+        features: &HarnessFeatures,
+        caps: &RequestCapabilities,
+        idle_secs: Option<u64>,
+    ) -> HandoffDecision {
         if matches!(decision.action, harness_context::HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold })
             && decision.current_usage_tokens < decision.effective_limit
             && self.local_data_bytes < 20 * 1024 * 1024
         {
-            decision.action = harness_context::HandoffAction::Urge;
+            // The shared evaluator checks the token threshold before cache expiration. Re-evaluate
+            // without the soft threshold so an expired cache at (say) 95% still triggers a switch.
+            let mut limits = self.config.limits.clone();
+            limits.thresholds.force = 1.0;
+            return evaluate_handoff(&limits, caps, features, self.config.model_window,
+                self.config.max_output_reserve, decision.current_usage_tokens, idle_secs.unwrap_or(0));
         }
         decision
     }

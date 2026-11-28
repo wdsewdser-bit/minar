@@ -1075,7 +1075,6 @@ export class ClaudeBridgeSession {
     let next = { ...p, mcpServers: window.servers };
     let candidate = null;
     let priorUsage = null;
-    let fallback = false;
     const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
     while (active()) {
       let proposal = null;
@@ -1104,7 +1103,7 @@ export class ClaudeBridgeSession {
           return {};
         }] }],
         PostToolBatch: [{ hooks: [async (input) => {
-          if (!active() || fallback || this.activeTurn.windowSteered || !request || input.session_id !== request.native) return {};
+          if (!active() || this.activeTurn.windowSteered || !request || input.session_id !== request.native) return {};
           await observed;
           try {
             const plan = await window.call('prepare', { native: request.native });
@@ -1131,10 +1130,16 @@ export class ClaudeBridgeSession {
               if (msg.type === 'result') failed = new Error(msg.result || msg.errors?.join('; ') || 'Candidate ended before a model response');
               return false;
             }
+            if (sample.tokens >= candidate.limit_tokens) {
+              throw new BridgeError('HANDOFF_PREFIX_TOO_LARGE',
+                'The first request in the candidate context already uses ' + sample.tokens + ' / ' + candidate.limit_tokens +
+                ' input tokens. Shorten the continuation context before retrying.');
+            }
             // A real model request in the fresh conversation answered; release no tools before commit.
             for (let attempt = 0; attempt < 3; ++attempt) {
               try {
-                const reply = await window.call('commit', { native: sample.native, token: candidate.token });
+                const reply = await window.call('commit', { native: sample.native, token: candidate.token,
+                  system_prompt: next.systemPrompt ?? null });
                 if (!reply.committed) throw new Error('Missing commit acknowledgment');
                 committed = true;
                 ambiguous = false;
@@ -1181,12 +1186,13 @@ export class ClaudeBridgeSession {
       if (!active()) return;
       if (candidate && !committed) {
         const reason = failed?.message || 'Candidate did not report a native model request';
-        await window.call('failed', { message: reason, continuing_old_window: !ambiguous }).catch(() => {});
+        const tooLarge = failed?.code === 'HANDOFF_PREFIX_TOO_LARGE';
+        await window.call('failed', { message: reason, code: failed?.code, continuing_old_window: !ambiguous && !tooLarge }).catch(() => {});
+        if (tooLarge) throw failed;
         if (ambiguous) throw new BridgeError('HANDOFF_COMMIT_UNCERTAIN', reason);
         next = { ...p, mcpServers: window.servers, sessionId: candidate.old, resumeSessionAt: null, resumeDropsTurn: null,
           prompt: 'Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.' };
         candidate = null;
-        fallback = true;
         this.activeTurn.windowTransition = false;
         continue;
       }

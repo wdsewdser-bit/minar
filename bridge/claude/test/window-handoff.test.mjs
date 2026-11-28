@@ -9,7 +9,7 @@ const selfCheckFn = async () => ({ checked_at: 1, sdk: { available: true, resume
 const usage = { input_tokens: 5, cache_creation_input_tokens: 100, cache_read_input_tokens: 200, output_tokens: 2 };
 const server = id => ({ harness: { env: { HARNESS_MCP_TOKEN: 'test', HARNESS_MCP_CATALOG: id } } });
 
-async function exercise({ failCandidate = false, enabled = true } = {}) {
+async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false } = {}) {
   const calls = [], ops = [], events = [];
   let executionCount = 0;
   let committed = false;
@@ -18,7 +18,8 @@ async function exercise({ failCandidate = false, enabled = true } = {}) {
     const args = JSON.parse(raw);
     assert.equal(req.headers['x-harness-window-nonce'], 'private');
     ops.push(args);
-    const data = args.op === 'prepare' ? { switch: args.native === 'old-native', token: 'proposal-1', prompt: 'Continue, earlier action already completed' }
+    const data = args.op === 'prepare' ? { switch: args.native === 'old-native', token: 'proposal-1',
+      limit_tokens: limit, forced: retryHard && ops.some(op => op.op === 'failed'), prompt: 'Continue, earlier action already completed' }
       : args.op === 'commit' ? { committed: committed = true } : { ok: true };
     res.writeHead(200, { 'Content-Type': 'application/json' });
     res.end(JSON.stringify(data));
@@ -26,42 +27,51 @@ async function exercise({ failCandidate = false, enabled = true } = {}) {
   await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
   const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
     const idx = calls.push(options);
-    const id = idx === 2 ? 'new-native' : 'old-native';
+    const id = idx === 2 || idx === 4 ? 'new-native' : 'old-native';
     if (idx === 2 && failCandidate) throw Error('candidate startup failed');
     yield { type: 'system', subtype: 'init', session_id: id };
-    const message = { id: 'model-' + idx, model: 'claude-haiku-5-5', usage, content: idx === 1 ? [
-      { type: 'tool_use', id: 'old-tool', name: 'mcp__harness__run_code', input: {} },
+    const requestUsage = idx === 3 && retryHard ? { ...usage, input_tokens: limit } : usage;
+    const usedTool = idx === 1 || (idx === 3 && retryHard);
+    const message = { id: 'model-' + idx, model: 'claude-haiku-5-5', usage: requestUsage, content: usedTool ? [
+      { type: 'tool_use', id: 'old-tool-' + idx, name: 'mcp__harness__run_code', input: {} },
     ] : [{ type: 'text', text: 'DONE' }] };
     yield { type: 'stream_event', session_id: id, event: { type: 'message_start', message } };
     yield { type: 'assistant', session_id: id, uuid: 'uuid-' + idx, message };
-    if (idx === 1) {
+    if (usedTool) {
       if (options.hooks) await options.hooks.PreToolUse[0].hooks[0]({ session_id: id });
       executionCount++;
-      yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool', content: 'action complete' }] } };
+      yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool-' + idx, content: 'action complete' }] } };
       if (options.hooks) {
         const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
         assert.equal(decision.continue, false);
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
       }
-    } else if (idx === 2) {
+    } else if (idx === 2 || idx === 4) {
       assert.equal(committed, true, 'candidate frames must be gated by a durable ACK');
     }
     yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'end_turn', result: 'DONE', usage };
   })() });
   try {
     await bridge.initialize({ model: 'claude-haiku-5-5' });
-    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', poll_quota: false,
+    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', system_prompt: 'Prefix bytes\n\n固定', poll_quota: false,
       mcp_servers: server('base'), ...(enabled ? { context_handoff: {
         endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk',
       } } : {}) });
+    if (limit <= 305 && !retryHard) {
+      await assert.rejects(turn.completion, e => e.code === 'HANDOFF_PREFIX_TOO_LARGE');
+      assert.equal(ops.some(op => op.op === 'commit'), false);
+      assert.equal(ops.find(op => op.op === 'failed')?.continuing_old_window, false);
+      assert.equal(calls.length, 2);
+      return { calls, ops, events };
+    }
     const summary = await turn.completion;
     assert.equal(summary.turn_id, 'one-run');
     assert.equal(summary.result_text, 'DONE');
     assert.equal(events.filter(e => e.event === 'turn_started').length, 1);
     assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
     assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
-    assert.equal(executionCount, 1);
+    assert.equal(executionCount, retryHard ? 2 : 1);
     return { calls, ops, events, summary };
   } finally {
     await bridge.stop();
@@ -78,6 +88,7 @@ test('SDK window stops after a tool batch and continues one run in a fresh nativ
   assert.deepEqual(ops.filter(op => op.op === 'observe').map(op => [op.native, op.tokens]), [['old-native', 305], ['new-native', 305]]);
   assert.equal(events.filter(e => e.event === 'window_handoff').length, 1);
   assert.equal(summary.session_id, 'new-native');
+  assert.equal(ops.find(op => op.op === 'commit').system_prompt, calls[1].systemPrompt);
   const result = events.find(e => e.event === "stream_message" && e.data.type === "result");
   assert.equal(result.data.usage.input_tokens, 10);
 });
@@ -89,6 +100,19 @@ test('failed window candidate resumes the old native session without replaying c
   assert.equal(events.some(e => e.event === 'window_handoff'), false);
   assert.equal(ops.find(op => op.op === 'failed').continuing_old_window, true);
   assert.equal(summary.session_id, 'old-native');
+});
+
+test('candidate at the hard limit is rejected before activation and ends the run explicitly', async () => {
+  await exercise({ limit: 305 });
+});
+
+test('a failed requested switch does not disable a later hard-limit switch', async () => {
+  const { calls, ops, summary } = await exercise({ failCandidate: true, retryHard: true });
+  assert.equal(calls.length, 4);
+  assert.equal(calls[2].resume, 'old-native');
+  assert.equal(calls[3].resume, undefined);
+  assert.equal(ops.filter(op => op.op === 'prepare').length, 2);
+  assert.equal(summary.session_id, 'new-native');
 });
 
 test('disabled in-turn handoff retains the original query and MCP catalog without installing hooks', async () => {

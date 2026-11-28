@@ -72,7 +72,8 @@ struct State {
     window: Window,
     pending: Option<Pending>,
     requested: bool,
-    failed_native: Option<String>,
+    failed_requested_native: Option<String>,
+    failed_hard_native: Option<String>,
     degraded: bool,
 }
 
@@ -298,7 +299,9 @@ impl WindowTurn {
         let window = &mut state.window;
         let mut lines = Vec::new();
         if !tool(name) {
-            match self.event(ACTION, json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached})) {
+            let image_refs: Vec<_> = result.images.iter().map(|image| &image.blob).collect();
+            match self.event(ACTION, json!({"name":name,"input":input,"output":result.output,"is_error":result.is_error,"mutated":result.applied_file_changes>0 || detached,
+                "images":result.images,"output_refs":image_refs})) {
                 Ok(seq) => lines.push(format!("[#{seq}]")),
                 Err(err) => lines.push(format!("History record unavailable: {err}")),
             }
@@ -333,11 +336,17 @@ impl WindowTurn {
         name: &str,
         input: Value,
     ) -> ToolExecResult {
+        let read_history = name == "history" && input["action"] == "read";
         let result = self.execute_tool(reg, name, input).await;
         match result {
-            Ok(value) => ToolExecResult::ok_readonly(
-                serde_json::to_string_pretty(&value).unwrap_or_default(),
-            ),
+            Ok(value) => {
+                let mut result = ToolExecResult::ok_readonly(serde_json::to_string_pretty(&value).unwrap_or_default());
+                let record = &value["records"][0];
+                if read_history && record["kind"] == ACTION {
+                    result.images = serde_json::from_value(record["original"]["images"].clone()).unwrap_or_default();
+                }
+                result
+            }
             Err(error) => ToolExecResult {
                 is_error: true,
                 ..ToolExecResult::ok_readonly(error)
@@ -359,6 +368,10 @@ impl WindowTurn {
             "context" => {
                 let action = required(&input, "action", 10)?;
                 if action == "new" {
+                    if state.failed_requested_native.as_deref() == Some(state.window.native.as_str())
+                        || state.failed_hard_native.as_deref() == Some(state.window.native.as_str()) {
+                        return Err("A switch attempt already failed in this window; the same attempt will not be repeated this run".into());
+                    }
                     if let Some(reason) = self.voluntary(&state.window)? {
                         return Err(reason.into());
                     }
@@ -522,30 +535,30 @@ impl WindowTurn {
     async fn prepare(&self, reg: &SessionMcpRegistration, args: &Value) -> Result<Value, String> {
         let old = required(args, "native", 100)?;
         let mut state = self.state.lock().await;
-        if unsafe_boundary(reg)
-            || state.pending.is_some()
-            || state.window.native != old
-            || state.failed_native.as_deref() == Some(old)
-        {
+        if unsafe_boundary(reg) || state.pending.is_some() || state.window.native != old {
             return Ok(json!({"switch":false}));
         }
         let hard = state.window.tokens >= self.limit;
+        if hard && state.failed_hard_native.as_deref() == Some(old) {
+            return Ok(json!({"switch":false}));
+        }
         let level = self.level(state.window.tokens);
-        let (already_switched, hourly) = self.switch_counts(old)?;
-        // Don't get stuck entering the same already-large prefix with no opportunity to work.
+        let requested = state.requested && state.failed_requested_native.as_deref() != Some(old)
+            && self.voluntary(&state.window)?.is_none();
+        let (_, hourly) = self.switch_counts(old)?;
         let decision = force_plan(
-            level == 3 && (!already_switched || state.window.requests > 1),
+            level == 3,
             hard,
-            state.window.force_asked,
+            state.window.force_asked || self.fresh(old)?,
             hourly < self.hourly,
         );
-        if decision == ForcePlan::AskLedger {
+        if !requested && decision == ForcePlan::AskLedger {
             state.window.force_asked = true;
             self.persist(&state.window)?;
             return Ok(json!({"switch":false,"need_ledger":true}));
         }
         let forced = decision == ForcePlan::Switch;
-        if !forced && (!state.requested || self.voluntary(&state.window)?.is_some()) {
+        if !forced && !requested {
             return Ok(json!({"switch":false}));
         }
         let actor = reg
@@ -582,7 +595,8 @@ impl WindowTurn {
         let key = format!("provider_resume:{}:{}", self.backend, self.session);
         let value = json!({"native_ref":old}).to_string();
         self.store.write_with(move |tx,_| {
-            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(key,value))?;
+            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
+                WHERE json_extract(meta.value_json,'$.native_ref') IS NOT json_extract(excluded.value_json,'$.native_ref')",(key,value))?;
             Ok(())
         }).map_err(|e|e.to_string())?;
         state.pending = Some(Pending {
@@ -593,7 +607,7 @@ impl WindowTurn {
             tokens: state.window.tokens,
         });
         state.requested = false;
-        Ok(json!({"switch":true,"token":token,"prompt":prompt}))
+        Ok(json!({"switch":true,"token":token,"prompt":prompt,"limit_tokens":self.limit}))
     }
 
     fn recent_actions(&self) -> Result<Value, String> {
@@ -629,6 +643,7 @@ impl WindowTurn {
             token: token.into(),
             input_tokens: pending.tokens,
             forced: pending.forced,
+            system_prompt: args["system_prompt"].as_str().map(str::to_owned),
         };
         reg.actor
             .as_ref()
@@ -652,14 +667,15 @@ impl WindowTurn {
             Some("commit") => self.commit(reg, &args).await,
             Some("failed") => {
                 let mut state = self.state.lock().await;
-                let old = state
-                    .pending
-                    .take()
-                    .map(|p| p.old)
-                    .unwrap_or_else(|| state.window.native.clone());
+                let pending = state.pending.take();
+                let old = pending.as_ref().map(|p| p.old.clone()).unwrap_or_else(|| state.window.native.clone());
+                let reason = pending.map(|p| {
+                    if p.forced { state.failed_hard_native = Some(old.clone()); "force" }
+                    else { state.failed_requested_native = Some(old.clone()); "requested" }
+                });
                 state.requested = false;
-                state.failed_native = Some(old.clone());
-                self.event("context.bridge_handoff_failed",json!({"native":old,"message":args["message"],"continuing_old_window":args["continuing_old_window"]}))?;
+                self.event("context.bridge_handoff_failed",json!({"native":old,"message":args["message"],"code":args["code"],
+                    "reason":reason,"continuing_old_window":args["continuing_old_window"]}))?;
                 Ok(json!({"ok":true}))
             }
             Some("degraded") => {

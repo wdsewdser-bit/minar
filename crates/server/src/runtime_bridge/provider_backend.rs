@@ -697,6 +697,16 @@ impl RuntimeBackend for ProviderRegistry {
                     let model = json!(request.model_id).to_string();
                     store.write_with(move |tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(model_key,model))?;Ok(())}).map_err(|e|ProviderError::Protocol{message:e.to_string()})?;
                 }
+                if !reset && transition.is_none() {
+                    if let (Some(store), Some(native_ref)) = (resume_store.as_ref(), resume_ref.as_deref()) {
+                        let live_ref = claude.claude_session_id(&session_id);
+                        if live_ref.as_deref().is_none_or(|id| id == native_ref) {
+                            if let Some(prefix) = super::checkpoints::load_claude_resume_system_prompt(store, &entry.kind, &session_id, native_ref) {
+                                request.system_layers = vec![prefix];
+                            }
+                        }
+                    }
+                }
                 let mut opts = ClaudeTurnOptions::with_thinking(request.thinking);
                 opts.poll_quota = resume_store.as_ref().is_some_and(|store| turn_quota::enabled(store, Some(&session_id)));
                 opts.effort_levels = cap_table.resolve(&entry.id, &entry.kind, &expanded_model)

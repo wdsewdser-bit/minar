@@ -1617,9 +1617,18 @@ where
         }
     }
 
+    fn is_claude_window(&self, provider: &ProviderId) -> bool {
+        matches!(self.backend.tier_cache_provider_kind(provider).as_str(), "claude" | "claude-bridge")
+    }
+
+    fn handoff_blocked_by_background(&self, provider: &ProviderId) -> bool {
+        self.is_claude_window(provider) && (self.tools.has_background_work()
+            || self.tools.bridge_job_registry().is_some_and(|jobs| !jobs.bridge_jobs_after(None).is_empty()))
+    }
+
     /// 最近一次 Claude 回合是否启用了回合内换窗 / Whether the latest Claude run had in-turn handoff.
-    fn model_managed_window(&self) -> bool {
-        self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
+    fn model_managed_window(&self, provider: &ProviderId) -> bool {
+        self.is_claude_window(provider) && self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
             store.read_with(|c| Ok(c.query_row(
                 "SELECT COALESCE((SELECT json_extract(payload_json,'$.enabled')=1 FROM event WHERE stream_id=?1 AND type='context.bridge_handoff_mode' ORDER BY seq DESC LIMIT 1),0)",
                 [self.session_id.as_str()], |r| r.get::<_,bool>(0))?)).unwrap_or(false)
@@ -2309,13 +2318,16 @@ where
                     &caps,
                     Some(idle_secs),
                 );
-                let decision = if self.model_managed_window() { engine_ref.soften_for_model_managed(decision) } else { decision };
+                let decision = if self.model_managed_window(&target.provider_id) {
+                    engine_ref.soften_for_model_managed(decision, &self.features, &caps, Some(idle_secs))
+                } else { decision };
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
                     _ => None,
                 };
-                let auto_force = engine_ref.config().auto_handoff_on_force;
+                let auto_force = engine_ref.config().auto_handoff_on_force
+                    && !self.handoff_blocked_by_background(&target.provider_id);
                 if let Some(reason) = force_reason {
                     if auto_force {
                         let store_opt = self.store.clone();
@@ -3440,13 +3452,11 @@ where
                 let idle_secs = self
                     .last_cache_activity_ms
                     .map(|last| ((self.clock.now_ms() - last).max(0) / 1000) as u64);
-                let decision = engine.evaluate_handoff(
-                    usage_tokens,
-                    &self.features,
-                    &self.backend.capabilities_for(&effective_target.provider_id),
-                    idle_secs,
-                );
-                let decision = if self.model_managed_window() { engine.soften_for_model_managed(decision) } else { decision };
+                let caps = self.backend.capabilities_for(&effective_target.provider_id);
+                let decision = engine.evaluate_handoff(usage_tokens, &self.features, &caps, idle_secs);
+                let decision = if self.model_managed_window(&effective_target.provider_id) {
+                    engine.soften_for_model_managed(decision, &self.features, &caps, idle_secs)
+                } else { decision };
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
@@ -3459,7 +3469,7 @@ where
                 };
 
                 if let Some(reason) = force_reason {
-                    if engine.config().auto_handoff_on_force {
+                    if engine.config().auto_handoff_on_force && !self.handoff_blocked_by_background(&effective_target.provider_id) {
                         let store_opt = self.store.clone();
                         let engine_mut = self.tower_engine.as_mut().expect("tower_engine");
                         let res = if let Some(store) = store_opt {

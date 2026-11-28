@@ -147,6 +147,59 @@ fn force_asks_for_ledger_once_then_obeys_the_hard_limit() {
     assert_eq!(force_plan(true, true, true, false), ForcePlan::Switch);
 }
 
+fn review_registration() -> SessionMcpRegistration {
+    let server = AgyMcpServer::new();
+    server.register_session("s", std::env::temp_dir(), Arc::new(harness_runtime::fake::FakeToolRunner::new()));
+    let reg = server.inner.sessions.lock().unwrap().get("s").unwrap().clone();
+    reg
+}
+
+#[tokio::test]
+async fn review_fresh_request_precedes_prompt_to_refresh_ledger() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    turn.observe(&json!({"native":"old","request":"m","tokens":95})).await.unwrap();
+    turn.event("context.bridge_ledger", json!({"native":"old"})).unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap(), json!({"switch":false}));
+    let approved = turn.execute_tool(&reg, "context", json!({"action":"new"})).await.unwrap();
+    assert_eq!(approved["requested"], true);
+    // No actor in this fixture: hitting the preview is proof we selected the switch, not a nudge.
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap_err(), "No session actor");
+}
+
+#[tokio::test]
+async fn review_failed_voluntary_attempt_does_not_disable_hard_limit() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    let failed = |forced| Pending { token:"t".into(), epoch:"epoch-1".into(), old:"old".into(), forced, tokens:100 };
+    turn.observe(&json!({"native":"old","request":"m","tokens":101})).await.unwrap();
+    turn.state.lock().await.pending = Some(failed(false));
+    turn.control(&reg, json!({"op":"failed","message":"candidate startup failed"})).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap_err(), "No session actor");
+    turn.state.lock().await.pending = Some(failed(true));
+    turn.control(&reg, json!({"op":"failed","message":"hard attempt failed"})).await.unwrap();
+    assert_eq!(turn.prepare(&reg, &json!({"native":"old"})).await.unwrap()["switch"], false);
+}
+
+#[tokio::test]
+async fn review_history_read_reattaches_trusted_screenshot_blob() {
+    let (_dir, turn) = fixture();
+    let reg = review_registration();
+    let bytes = b"fixture screenshot bytes";
+    let blob = turn.store.put_blob(bytes, "image/png").unwrap();
+    let mut tool = ToolExecResult::ok_readonly("captured");
+    tool.images.push(harness_types::ToolImage { blob, path: "capture.png".into(), width: 100, height: 50 });
+    let lines = turn.finish_tool("run_code", json!({}), &tool, false).await;
+    let seq: u64 = lines[0].trim_start_matches("[#").trim_end_matches(']').parse().unwrap();
+    let recalled = turn.execute(&reg, "history", json!({"action":"read","seq":seq})).await;
+    assert!(!recalled.is_error);
+    assert_eq!(recalled.images, tool.images);
+    let content = crate::runtime_bridge::tool_images::mcp_content(Some(&turn.store), &recalled, true).unwrap();
+    assert_eq!(content[1]["data"], harness_providers::encode_base64(bytes));
+    let search = turn.execute(&reg, "history", json!({"action":"search","query":"captured"})).await;
+    assert!(search.images.is_empty());
+}
+
 #[test]
 fn atomic_native_commit_is_visible_in_restart_replay() {
     let (_dir, turn) = fixture();
@@ -172,15 +225,10 @@ fn atomic_native_commit_is_visible_in_restart_replay() {
         &features,
         &[],
         0,
-        NativeHandoffCommit {
-            backend_kind: "claude-bridge".into(),
-            run_id: "r".into(),
-            old_ref: "old".into(),
-            new_ref: "new".into(),
-            token: "token".into(),
-            input_tokens: 256_000,
-            forced: true,
-        },
+        serde_json::from_value::<NativeHandoffCommit>(json!({
+            "backend_kind":"claude-bridge","run_id":"r","old_ref":"old","new_ref":"new",
+            "token":"token","input_tokens":256_000,"forced":true,"system_prompt":"Pinned prefix\n\n原文",
+        })).unwrap(),
     )
     .unwrap();
     let restored = reconstruct_session_context_from_events(&turn.store, &sid).unwrap();
@@ -190,6 +238,8 @@ fn atomic_native_commit_is_visible_in_restart_replay() {
         let native: String=c.query_row("SELECT json_extract(value_json,'$.native_ref') FROM meta WHERE key='provider_resume:claude-bridge:s'",[],|r|r.get(0))?;
         let ack_matches: bool=c.query_row("SELECT CAST(m.value_json AS INTEGER)=e.gseq FROM meta m JOIN event e ON e.stream_id='s' AND e.type='context.activated' WHERE m.key='context_ack:claude-bridge:s'",[],|r|r.get(0))?;
         assert_eq!(native,"new");
+        let prefix: Option<String> = c.query_row("SELECT json_extract(value_json,'$.system_prompt') FROM meta WHERE key='provider_resume:claude-bridge:s'",[],|r|r.get(0))?;
+        assert_eq!(prefix.as_deref(), Some("Pinned prefix\n\n原文"));
         assert!(ack_matches);
         Ok(())
     }).unwrap();

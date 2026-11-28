@@ -2157,6 +2157,7 @@ pub struct NativeHandoffCommit {
     pub token: String,
     pub input_tokens: u64,
     pub forced: bool,
+    pub system_prompt: Option<String>,
 }
 
 pub fn execute_store_bridge_handoff(
@@ -2310,7 +2311,7 @@ fn execute_store_handoff_inner(
         if let Some(m) = migration {
             let resume_key = format!("provider_resume:{}:{}", m.backend_kind, sid.as_str());
             let ack_key = format!("context_ack:{}:{}", m.backend_kind, sid.as_str());
-            let resume = serde_json::json!({"native_ref": m.new_ref}).to_string();
+            let resume = serde_json::json!({"native_ref": m.new_ref, "system_prompt": m.system_prompt}).to_string();
             for (key, value) in [(resume_key, resume), (ack_key, activation_gseq.to_string())] {
                 tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key, value))?;
             }

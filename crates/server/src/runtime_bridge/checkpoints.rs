@@ -35,6 +35,17 @@ pub(super) fn load_backend_resume(
         .map(str::to_owned)
 }
 
+/// A handoff pins the SDK prefix to the native ref, not to the changing Harness assembly.
+pub(super) fn load_claude_resume_system_prompt(store: &Store, kind: &str, sid: &str, native_ref: &str) -> Option<String> {
+    let key = backend_resume_key(kind, sid);
+    store.read_with(|c| {
+        let mut stmt = c.prepare("SELECT json_extract(value_json,'$.system_prompt') FROM meta
+            WHERE key=?1 AND json_extract(value_json,'$.native_ref')=?2")?;
+        let mut rows = stmt.query((&key,native_ref))?;
+        match rows.next()? { Some(row) => Ok(row.get(0)?), None => Ok(None) }
+    }).ok().flatten()
+}
+
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
 fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) {
     let native_ref = native_ref.trim();
@@ -52,8 +63,9 @@ fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, n
             (sid,run,native_ref), |r| r.get::<_, bool>(0))? { return Ok(()); }
         tx.execute(
             "INSERT INTO meta(key,value_json) VALUES (?1,?2)
-             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
-            (&key, &value),
+             ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json
+             WHERE NOT ?3 OR json_extract(meta.value_json,'$.native_ref') IS NOT json_extract(excluded.value_json,'$.native_ref')",
+            (&key, &value, claude),
         )?;
         Ok(())
     });
