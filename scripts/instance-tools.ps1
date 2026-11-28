@@ -25,7 +25,19 @@ function Get-HarnessListenerIds([int]$InstancePort) {
     Get-NetTCPConnection -State Listen | Where-Object LocalPort -eq $InstancePort | Select-Object -ExpandProperty OwningProcess -Unique
 }
 function Start-HarnessInstance($Descriptor, [string]$LogBase) {
-    $p = Start-Process -FilePath $Descriptor.exe -ArgumentList $Descriptor.arguments -WorkingDirectory $Descriptor.working_dir -WindowStyle Hidden -RedirectStandardOutput "$LogBase.out" -RedirectStandardError "$LogBase.err" -PassThru
+    # 从 Claude Code 会话里启动时，会继承宿主的 CLAUDE_* 变量（入口、会话 ID、消息管道等），
+    # 导致 Harness 拉起的 claude.exe 冒充宿主会话。启动前临时移除，启动后恢复。
+    # Strip host Claude Code env (entrypoint, session id, messaging pipe) so children are not mistaken for the host session.
+    $saved = @{}
+    foreach ($item in @(Get-ChildItem Env: | Where-Object { $_.Name -match '^CLAUDE' })) {
+        $saved[$item.Name] = $item.Value
+        Remove-Item -LiteralPath "Env:$($item.Name)"
+    }
+    try {
+        $p = Start-Process -FilePath $Descriptor.exe -ArgumentList $Descriptor.arguments -WorkingDirectory $Descriptor.working_dir -WindowStyle Hidden -RedirectStandardOutput "$LogBase.out" -RedirectStandardError "$LogBase.err" -PassThru
+    } finally {
+        foreach ($name in $saved.Keys) { Set-Item -LiteralPath "Env:$name" -Value $saved[$name] }
+    }
     return [pscustomobject]@{id=$p.Id; ticks=$p.StartTime.ToUniversalTime().Ticks; process=$p; stdout="$LogBase.out"; stderr="$LogBase.err"}
 }
 function Wait-HarnessHealth($Running, [int]$InstancePort, [int]$TimeoutSeconds, [string]$ExpectedCommit = '') {
