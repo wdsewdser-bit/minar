@@ -1,0 +1,146 @@
+import assert from 'node:assert/strict';
+import http from 'node:http';
+import { EventEmitter } from 'node:events';
+import { PassThrough } from 'node:stream';
+import { test } from 'node:test';
+import { ClaudeBridgeSession } from '../session.mjs';
+
+const selfCheckFn = async () => ({ checked_at: 1, sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, rewind_available: true, preferred_transport: 'sdk', warnings: [] });
+const usage = { input_tokens: 5, cache_creation_input_tokens: 100, cache_read_input_tokens: 200, output_tokens: 2 };
+const server = id => ({ harness: { env: { HARNESS_MCP_TOKEN: 'test', HARNESS_MCP_CATALOG: id } } });
+
+async function exercise({ failCandidate = false, enabled = true } = {}) {
+  const calls = [], ops = [], events = [];
+  let executionCount = 0;
+  let committed = false;
+  const endpoint = http.createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    const args = JSON.parse(raw);
+    assert.equal(req.headers['x-harness-window-nonce'], 'private');
+    ops.push(args);
+    const data = args.op === 'prepare' ? { switch: args.native === 'old-native', token: 'proposal-1', prompt: 'Continue, earlier action already completed' }
+      : args.op === 'commit' ? { committed: committed = true } : { ok: true };
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify(data));
+  });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+    const idx = calls.push(options);
+    const id = idx === 2 ? 'new-native' : 'old-native';
+    if (idx === 2 && failCandidate) throw Error('candidate startup failed');
+    yield { type: 'system', subtype: 'init', session_id: id };
+    const message = { id: 'model-' + idx, model: 'claude-haiku-5-5', usage, content: idx === 1 ? [
+      { type: 'tool_use', id: 'old-tool', name: 'mcp__harness__run_code', input: {} },
+    ] : [{ type: 'text', text: 'DONE' }] };
+    yield { type: 'stream_event', session_id: id, event: { type: 'message_start', message } };
+    yield { type: 'assistant', session_id: id, uuid: 'uuid-' + idx, message };
+    if (idx === 1) {
+      if (options.hooks) await options.hooks.PreToolUse[0].hooks[0]({ session_id: id });
+      executionCount++;
+      yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool', content: 'action complete' }] } };
+      if (options.hooks) {
+        const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
+        assert.equal(decision.continue, false);
+        yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
+        return;
+      }
+    } else if (idx === 2) {
+      assert.equal(committed, true, 'candidate frames must be gated by a durable ACK');
+    }
+    yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'end_turn', result: 'DONE', usage };
+  })() });
+  try {
+    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    const turn = await bridge.sendTurn({ turn_id: 'one-run', prompt: 'Initial request', poll_quota: false,
+      mcp_servers: server('base'), ...(enabled ? { context_handoff: {
+        endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk',
+      } } : {}) });
+    const summary = await turn.completion;
+    assert.equal(summary.turn_id, 'one-run');
+    assert.equal(summary.result_text, 'DONE');
+    assert.equal(events.filter(e => e.event === 'turn_started').length, 1);
+    assert.equal(events.filter(e => e.event === 'turn_completed').length, 1);
+    assert.equal(events.filter(e => e.event === 'stream_message' && e.data.type === 'result').length, 1);
+    assert.equal(executionCount, 1);
+    return { calls, ops, events, summary };
+  } finally {
+    await bridge.stop();
+    endpoint.closeAllConnections();
+    await new Promise(resolve => endpoint.close(resolve));
+  }
+}
+
+test('SDK window stops after a tool batch and continues one run in a fresh native session', async () => {
+  const { calls, ops, events, summary } = await exercise();
+  assert.equal(calls.length, 2);
+  assert.equal(calls[1].resume, undefined);
+  assert.equal(calls[1].mcpServers.harness.env.HARNESS_MCP_CATALOG, 'sdk');
+  assert.deepEqual(ops.filter(op => op.op === 'observe').map(op => [op.native, op.tokens]), [['old-native', 305], ['new-native', 305]]);
+  assert.equal(events.filter(e => e.event === 'window_handoff').length, 1);
+  assert.equal(summary.session_id, 'new-native');
+  const result = events.find(e => e.event === "stream_message" && e.data.type === "result");
+  assert.equal(result.data.usage.input_tokens, 10);
+});
+
+test('failed window candidate resumes the old native session without replaying completed tools', async () => {
+  const { calls, ops, events, summary } = await exercise({ failCandidate: true });
+  assert.equal(calls.length, 3);
+  assert.equal(calls[2].resume, 'old-native');
+  assert.equal(events.some(e => e.event === 'window_handoff'), false);
+  assert.equal(ops.find(op => op.op === 'failed').continuing_old_window, true);
+  assert.equal(summary.session_id, 'old-native');
+});
+
+test('disabled in-turn handoff retains the original query and MCP catalog without installing hooks', async () => {
+  const { calls, ops } = await exercise({ enabled: false });
+  assert.equal(calls.length, 1);
+  assert.equal(calls[0].hooks, undefined);
+  assert.equal(calls[0].mcpServers.harness.env.HARNESS_MCP_CATALOG, 'base');
+  assert.deepEqual(ops, []);
+});
+
+test('CLI fallback records degradation without switching or updating the CLI catalog', async () => {
+  const ops = [], events = [];
+  let args;
+  const endpoint = http.createServer(async (req, res) => {
+    let raw = ''; for await (const chunk of req) raw += chunk;
+    ops.push(JSON.parse(raw).op);
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end('{"ok":true}');
+  });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  const bridge = new ClaudeBridgeSession({
+    emitEvent: e => events.push(e),
+    selfCheckFn: async () => ({ ...(await selfCheckFn()), sdk: { available: false }, cli: { available: true }, preferred_transport: 'cli' }),
+    sdkQuery: () => { assert.fail('CLI fallback must not open an SDK query'); },
+    cliSpawn: (_, nativeArgs) => {
+      args = nativeArgs;
+      const child = new EventEmitter();
+      child.stdin = new PassThrough();
+      child.stdout = new PassThrough();
+      child.stderr = new PassThrough();
+      child.kill = () => true;
+      setImmediate(() => {
+        child.stdout.write(JSON.stringify({ type: 'result', subtype: 'success', session_id: 'cli-native', is_error: false,
+          stop_reason: 'end_turn', result: 'CLI DONE', usage }) + '\n');
+        child.emit('close', 0, null);
+      });
+      return child;
+    },
+  });
+  try {
+    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    const turn = await bridge.sendTurn({ prompt: 'Test', mcp_servers: server('base'), mcp_config_path: '/base-catalog.json',
+      context_handoff: { endpoint: 'http://127.0.0.1:' + endpoint.address().port, nonce: 'private', catalog_id: 'sdk' } });
+    assert.equal((await turn.completion).result_text, 'CLI DONE');
+    assert(args.includes('/base-catalog.json'));
+    assert.deepEqual(ops, ['degraded']);
+    assert(events.some(e => e.event === 'warning' && e.data.code === 'IN_TURN_HANDOFF_UNAVAILABLE'));
+    assert(!events.some(e => e.event === 'window_handoff'));
+  } finally {
+    await bridge.stop();
+    endpoint.closeAllConnections();
+    await new Promise(resolve => endpoint.close(resolve));
+  }
+});
+

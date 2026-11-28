@@ -122,7 +122,7 @@ pub(crate) mod turn_quota;
 #[cfg(test)]
 use turns::cancel_with_agy_fallback;
 mod persistence;
-use persistence::append_internal_event;
+pub(crate) use persistence::append_internal_event;
 pub(crate) use persistence::append_observed_event;
 use persistence::commit_persistent_event;
 use persistence::insert_dedupe_in_tx;

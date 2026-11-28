@@ -128,7 +128,7 @@ pub(crate) fn append_observed_event(
     }
 }
 
-pub(super) fn append_internal_event(
+pub(crate) fn append_internal_event(
     dispatcher: &Dispatcher,
     stream_id: &str,
     event_type: &str,

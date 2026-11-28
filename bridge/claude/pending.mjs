@@ -182,6 +182,13 @@ export class TurnTracker {
   #openToolIds;
   #cacheRequests = new Map();
 
+  beginNativeWindow() {
+    this.assistantUuids = [];
+    this.lastAssistantUuid = null;
+    this.safeRewindAnchor = null;
+    this.#openToolIds.clear();
+  }
+
   recordCacheRequest(message) {
     const model = message?.model;
     if (!message?.id || model === '<synthetic>') return;

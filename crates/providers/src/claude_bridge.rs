@@ -107,6 +107,13 @@ impl std::fmt::Debug for ClaudeMcpSessionEnv {
     }
 }
 
+/// Serialized only to the private Node bridge, not to the MCP child or the model.
+#[derive(Clone)]
+pub struct ClaudeContextHandoff(pub Value);
+impl std::fmt::Debug for ClaudeContextHandoff {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ClaudeContextHandoff(<private>)") }
+}
+
 /// 单回合执行选项 / Options for `ClaudeBridge::run_turn_with_options`.
 #[derive(Clone, Debug)]
 pub struct ClaudeTurnOptions {
@@ -127,6 +134,7 @@ pub struct ClaudeTurnOptions {
     /// 本会话的思考尾部开关，None 沿用桥接配置。/ Session tail-strip toggle; None inherits bridge configuration.
     pub enable_thinking_tail_strip: Option<bool>,
     pub cache_ttl_secs:Option<u64>,
+    pub context_handoff: Option<ClaudeContextHandoff>,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -145,6 +153,7 @@ impl Default for ClaudeTurnOptions {
             poll_quota: false,
             enable_thinking_tail_strip: None,
             cache_ttl_secs:None,
+            context_handoff:None,
         }
     }
 }
@@ -780,6 +789,17 @@ impl ClaudeStreamParser {
                     out.push(Ok(BackendEvent::Warning {
                         message: format!("[{code}] {msg}"),
                     }));
+                }
+                "window_handoff" => {
+                    if let Some(sid) = data["session_id"].as_str().filter(|v| !v.is_empty()) {
+                        self.claude_session_id = Some(sid.to_owned());
+                        self.last_assistant_uuid = None;
+                        self.safe_rewind_anchor = None;
+                        self.observed_safe_anchors.clear();
+                        out.push(Ok(BackendEvent::Model(ModelEvent::NativeItemCaptured { item: NativeItem {
+                            backend: "claude-bridge".into(), kind: "window_handoff".into(), payload: data.clone(),
+                        }})));
+                    }
                 }
                 "stream_message" => {
                     self.parse_stream_message(data, &mut out);
@@ -2696,6 +2716,7 @@ impl ClaudeBridge {
                 turn_params["streaming_input"]=json!(true);
             }
             if let Some(ttl)=options.cache_ttl_secs {turn_params["env"]=json!({"CLAUDE_CODE_PROMPT_CACHE_TTL":if ttl==3600{"1h"}else{"5m"}});}
+            if let Some(handoff)=&options.context_handoff { turn_params["context_handoff"]=handoff.0.clone(); }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }
@@ -2894,16 +2915,13 @@ impl ClaudeBridge {
                             if let Some(guard) = parser.tail_strip_guard {
                                 *session_entry_bg.tail_strip_guard.lock().expect("tail_strip_guard") = guard;
                             }
-                            let mut saw_fatal_err = false;
-                            for item in parsed {
-                                if item.is_err() {
-                                    saw_fatal_err = true;
-                                }
-                                let _ = ev_tx.send(item);
-                            }
-
                             {
                                 let mut g = session_entry_bg.state.lock().await;
+                                if ev_name == "window_handoff" {
+                                    g.last_assistant_uuid = None;
+                                    g.last_safe_rewind_anchor = None;
+                                    g.safe_rewind_anchors.clear();
+                                }
                                 if let Some(csid) = parser.claude_session_id() {
                                     g.claude_session_id = Some(csid.to_owned());
                                 }
@@ -2918,6 +2936,14 @@ impl ClaudeBridge {
                                         g.safe_rewind_anchors.push(anchor.clone());
                                     }
                                 }
+                            }
+
+                            let mut saw_fatal_err = false;
+                            for item in parsed {
+                                if item.is_err() {
+                                    saw_fatal_err = true;
+                                }
+                                let _ = ev_tx.send(item);
                             }
 
                             if saw_fatal_err {

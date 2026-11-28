@@ -11,6 +11,17 @@ const KIND_LABELS: Record<string, string> = { message: "消息", file_slice: "�
  * 账本：记忆塔摘要（可查看只读原文）、已钉住、笔记 / Ledger: tower digest with read-only raw view,
  * pinned items and notes. 桌面在右侧抽屉，手机在底部弹层里 / Drawer on desktop, sheet on mobile.
  */
+function taskNote(content: string): string {
+  try {
+    const value = JSON.parse(content);
+    if (typeof value.task_id !== "string" || typeof value.title !== "string") return content;
+    const anchors = Array.isArray(value.anchors) ? value.anchors.map((a: { path: string }) => a.path).join("、") : "";
+    const evidence = Array.isArray(value.evidence) ? value.evidence.map((n: number) => "#" + n).join("、") : "";
+    return [value.title + " [" + value.task_id + "]", value.text, value.next_step && "下一步：" + value.next_step,
+      anchors && "定位：" + anchors, evidence && "证据：" + evidence].filter(Boolean).join("　");
+  } catch { return content; }
+}
+
 export function LedgerPanel(props: {
   session: SessionView | null;
   tower: TowerSnapshot | null;
@@ -65,6 +76,9 @@ export function LedgerPanel(props: {
 
       <section class="ledger-sec">
         <div class="sec-head"><h4>笔记</h4><span class="count">{props.session?.ledgerNotes.length ?? 0}</span></div>
+        <Show when={props.session?.claudeInTurnHandoff}>{(mode) => (
+          <p class="empty-hint">{mode().enabled ? "上次 Claude SDK 回合已启用回合内换窗" : (mode().message ?? "Claude 回合内换窗未启用")}</p>
+        )}</Show>
         <For each={props.session?.ledgerNotes ?? []} fallback={<p class="empty-hint">暂无笔记</p>}>
           {(note) => (
             <div class="ledger-item note">
@@ -75,7 +89,7 @@ export function LedgerPanel(props: {
                   <Show when={note.evidence_status}><span class="warn-text"><Icon name="alert" size={13} /> 证据未验证</span></Show>
                   <Show when={note.is_pinned}><span class="ac-text">已钉住</span></Show>
                 </div>
-                <p>{note.content}</p>
+                <p>{note.note_id.startsWith("bridge-ledger-") ? taskNote(note.content) : note.content}</p>
               </div>
               <button type="button" class="btn-ghost btn-sm reveal" disabled={props.pinUnsupported} onClick={() => props.onTogglePin("note", note.note_id, !note.is_pinned)}>
                 {note.is_pinned ? "取消钉住" : "钉住"}

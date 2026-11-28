@@ -535,6 +535,19 @@ impl RuntimeBackend for ProviderRegistry {
                 let turn_cancel_cb = cancel.clone();
                 let catalog = agy_mcp.pin_turn_tools(&session_id, &request.tools_schema, claude_supports_effort)
                     .map_err(|message| ProviderError::Protocol { message })?;
+                let features = resume_store.as_ref().map(|store| -> std::result::Result<HarnessFeatures, ProviderError> {
+                    let serialized = store.read_with(|c| Ok(c.query_row("SELECT features_json FROM session WHERE id=?1", [&session_id], |r| r.get::<_, String>(0))?))
+                        .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
+                    serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
+                }).transpose()?;
+                let window = if features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && user_turn {
+                    agy_mcp.pin_claude_window(&session_id, &catalog).map(|id|
+                        crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
+                            resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
+                            .map(Arc::new).map_err(|message| ProviderError::Protocol {message})
+                    ).transpose()?
+                } else { None };
+                let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
@@ -544,6 +557,7 @@ impl RuntimeBackend for ProviderRegistry {
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
                         agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
+                        agy_mcp_cb.set_claude_window(&sid_cb, window.clone());
                     })),
                     ..Default::default()
                 };
@@ -700,24 +714,8 @@ impl RuntimeBackend for ProviderRegistry {
                         || (resume_ref.is_none()
                             && claude.claude_session_id(&session_id).is_none()),
                 )?;
-                if let Some(store) = resume_store.as_ref() {
-                    let serialized = store
-                        .read_with(|c| {
-                            Ok(c.query_row(
-                                "SELECT features_json FROM session WHERE id=?1",
-                                [&session_id],
-                                |r| r.get::<_, String>(0),
-                            )?)
-                        })
-                        .map_err(|e| ProviderError::Protocol {
-                            message: e.to_string(),
-                        })?;
-                    let features: HarnessFeatures =
-                        serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol {
-                            message: e.to_string(),
-                        })?;
-                    opts.enable_thinking_tail_strip = Some(features.enable_thinking_tail_strip);
-                }
+                opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
+                opts.context_handoff = window_options;
                 opts.recovery_context = transition.as_ref().map(|(_, spec)| {
                     spec.active_messages
                         .iter()

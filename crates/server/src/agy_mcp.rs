@@ -25,12 +25,16 @@ const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code",
 ];
 
+pub(crate) mod window;
+
 type EffortHandler = Arc<dyn Fn(Value) -> BoxFuture<ToolExecResult> + Send + Sync>;
 
 #[derive(Clone)]
 struct SessionMcpRegistration {
     session_id: String,
     effort_handler: Option<EffortHandler>,
+    actor: Option<harness_runtime::actor::WeakSessionActorHandle>,
+    window: Option<Arc<window::WindowTurn>>,
     image_store: Option<harness_store::Store>,
     vision: bool,
     token: String,
@@ -137,6 +141,7 @@ impl AgyMcpServer {
             .map_err(|e| format!("tokio TcpListener::from_std failed: {e}"))?;
         let app = Router::new()
             .route("/mcp/tool", get(handle_mcp_catalog).post(handle_mcp_tool))
+            .route("/mcp/window", axum::routing::post(window::handle))
             .with_state(inner);
         let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -171,6 +176,8 @@ impl AgyMcpServer {
             SessionMcpRegistration {
                 session_id: session_id.to_owned(),
                 effort_handler: None,
+                actor: None,
+                window: None,
                 image_store: None,
                 vision: false,
                 token: token.clone(),
@@ -208,6 +215,7 @@ impl AgyMcpServer {
     pub(crate) fn attach_actor(&self, session_id: &str, actor: &SessionActorHandle) {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.effort_handler = Some(Arc::new(actor.bridge_effort_handler()));
+            reg.actor = Some(actor.downgrade());
         }
     }
 
@@ -314,6 +322,20 @@ impl AgyMcpServer {
         Ok(PinnedBridgeCatalog { id, tools })
     }
 
+    pub(crate) fn pin_claude_window(&self, session: &str, base: &PinnedBridgeCatalog) -> Option<String> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions.get(session).filter(|r| r.actor.is_some() && r.tool_runner.readonly_tool_access().is_none())?;
+        let mut tools = base.tools.to_vec();
+        tools.extend(window::definitions());
+        let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize SDK catalog")).to_hex().to_string();
+        reg.catalogs.lock().expect("mcp catalogs").entry(id.clone()).or_insert_with(|| tools.into());
+        Some(id)
+    }
+
+    pub(crate) fn set_claude_window(&self, session: &str, window: Option<Arc<window::WindowTurn>>) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) { reg.window = window; }
+    }
+
     #[cfg(test)]
     pub(crate) fn record_completed_for_test(&self, sid: &str, id: CallId, name: String, result: ToolExecResult) {
         self.inner.sessions.lock().unwrap().get(sid).unwrap().completed.lock().unwrap().push((id,name,result));
@@ -335,6 +357,7 @@ impl AgyMcpServer {
             reg.completed = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(native));
             reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent)));
+            reg.window = None;
         }
     }
 
@@ -369,6 +392,7 @@ impl AgyMcpServer {
         if let Some(reg) = sessions.get_mut(session_id) {
             reg.completed = Default::default();
             reg.turn_jobs = None;
+            reg.window = None;
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
         }
     }
@@ -436,7 +460,9 @@ async fn handle_mcp_tool(
                 .is_some_and(|tools| tools.iter().any(|tool| tool["name"] == "effort"))
         }));
     let job_control = req.tool == "job" && readonly.is_none() && reg.turn_jobs.is_some();
-    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control)
+    let window = reg.window.as_ref().filter(|w| headers.get("x-harness-mcp-catalog").and_then(|v|v.to_str().ok()) == Some(w.catalog.as_str()));
+    let window_tool = window.filter(|_| window::tool(&req.tool));
+    if !(ALLOWED_MCP_TOOLS.contains(&req.tool.as_str()) || external_tool || effort.is_some() || job_control || window_tool.is_some())
         || (req.tool == "browser" && !reg.browser_enabled)
         || (req.tool == "session_logs" && readonly != Some(true))
         || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
@@ -466,7 +492,10 @@ async fn handle_mcp_tool(
     };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
     let active = (req.tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
-    let special = if req.tool == "job" {
+    let history_input = window.map(|_| args.clone());
+    let special = if let Some(window) = window_tool {
+        Some((window.execute(&reg, &req.tool, args.clone()).await, true))
+    } else if req.tool == "job" {
         let result = match reg.tool_runner.bridge_job_registry() {
             Some(registry) => jobs::control(reg.image_store.as_ref(), &reg.session_id, &registry, &args, cancel.clone()).await,
             None => jobs::failure("Background jobs are unavailable"),
@@ -492,7 +521,12 @@ async fn handle_mcp_tool(
     if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {
         exec_res.output.push_str("\nFor long scripts, use background:true and retrieve the result with job(wait).");
     }
-    let content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
+    let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
+    if let (Some(window),Some(input))=(window,history_input) {
+        for line in window.finish_tool(&req.tool,input,&exec_res,was_special && window_tool.is_none()).await {
+            content.push(json!({"type":"text","text":line}));
+        }
+    }
     if !was_special { reg.completed.lock().expect("completed tools").push((call_id, req.tool, exec_res.clone())); }
 
     (

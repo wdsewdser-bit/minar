@@ -18,6 +18,7 @@ export interface HarnessFeatures {
   enable_thinking_tail_strip: boolean;
   enable_silent_preflight: boolean;
   enable_skeletal_handoff: boolean;
+  enable_claude_in_turn_handoff: boolean;
   enable_inline_notes: boolean;
   enable_anti_slump: boolean;
   anti_slump_mode: AntiSlumpMode;
@@ -317,6 +318,7 @@ export interface SessionView {
   lastSeq: string;
   pendingPermissions: PendingPermission[];
   ledgerNotes: LedgerNote[];
+  claudeInTurnHandoff?: { enabled: boolean; transport: string; message?: string };
   pinnedItems: PinnedItem[];
   checkpoints: string[];
 }

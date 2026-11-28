@@ -36,14 +36,20 @@ pub(super) fn load_backend_resume(
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
-fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str) {
+fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) {
     let native_ref = native_ref.trim();
     if native_ref.is_empty() {
         return;
     }
     let key = backend_resume_key(backend_kind, session_id);
     let value = json!({ "native_ref": native_ref }).to_string();
+    let claude = backend_kind.starts_with("claude");
+    let (sid, run, native_ref) = (session_id.to_owned(), run.to_owned(), native_ref.to_owned());
     let res: std::result::Result<(), harness_store::StoreError> = store.write_with(move |tx, _| {
+        // A queued checkpoint from the retiring native stream cannot overwrite the committed candidate.
+        if claude && tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_handoff' AND json_extract(payload_json,'$.old_native_session')=?3)",
+            (sid,run,native_ref), |r| r.get::<_, bool>(0))? { return Ok(()); }
         tx.execute(
             "INSERT INTO meta(key,value_json) VALUES (?1,?2)
              ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",
@@ -69,12 +75,13 @@ pub(super) fn clear_backend_resume(store: &Store, backend_kind: &str, session_id
 }
 
 impl BackendCheckpointSink {
-    pub(super) fn persist(&self, native_ref: &str) {
+    pub(super) fn persist(&self, native_ref: &str, run: &str) {
         persist_backend_resume(
             &self.store,
             &self.backend_kind,
             &self.session_id,
             native_ref,
+            run,
         );
     }
 }

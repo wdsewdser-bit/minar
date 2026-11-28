@@ -90,6 +90,8 @@ export class InvalidStateTransitionError extends Error {
   }
 }
 
+import { addUsage, requestSample, windowClient, WindowRejected } from "./handoff.mjs";
+
 export class BridgeError extends Error {
   constructor(code, message, details = {}) {
     super(message);
@@ -897,6 +899,7 @@ export class ClaudeBridgeSession {
         ? [...LEAN_SDK_BASELINE.allowedTools, ...scoped]
         : undefined),
       streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
+      contextHandoff: params.context_handoff,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
       env: params.env,
@@ -921,7 +924,12 @@ export class ClaudeBridgeSession {
       if (turnParams.transport === 'sdk') {
         await this.#executeSdkTurn(turnParams, turnGen);
       } else if (turnParams.transport === 'cli') {
-        await this.#executeCliTurn(turnParams, turnGen);
+        const window = windowClient(turnParams.contextHandoff, turnParams.mcpServers);
+        if (window) {
+          await window.call('degraded').catch(() => {});
+          this.emitWarning('IN_TURN_HANDOFF_UNAVAILABLE', 'Claude CLI transport: in-turn handoff is not enabled.');
+        }
+        if (this.#turnGeneration === turnGen && !this.activeTurn?.interrupted) await this.#executeCliTurn(turnParams, turnGen);
       } else {
         throw new BridgeError('NO_TRANSPORT_AVAILABLE', `Unsupported transport: ${turnParams.transport}`);
       }
@@ -1010,6 +1018,136 @@ export class ClaudeBridgeSession {
   }
 
   async #executeSdkTurn(p, turnGen) {
+    const window = windowClient(p.contextHandoff, p.mcpServers);
+    if (!window) return this.#executeSdkSegment(p, turnGen, null);
+    await window.call('enabled').catch(() => {});
+    let next = { ...p, mcpServers: window.servers };
+    let candidate = null;
+    let priorUsage = null;
+    let fallback = false;
+    const active = () => this.#turnGeneration === turnGen && this.activeTurn && !this.activeTurn.interrupted;
+    while (active()) {
+      let proposal = null;
+      let committed = !candidate;
+      let ambiguous = false;
+      let observed = Promise.resolve();
+      let request = null;
+      let failed = null;
+      let readyResolve;
+      const ready = candidate ? new Promise(resolve => { readyResolve = resolve; }) : Promise.resolve(true);
+      const seen = new Set();
+      const update = frame => {
+        const sample = requestSample(frame);
+        if (!sample || seen.has(sample.request)) return;
+        seen.add(sample.request);
+        request = sample;
+        observed = observed.then(() => window.call('observe', sample)).catch(() => {});
+      };
+      const hooks = {
+        PreToolUse: [{ timeout: 100, onFailure: 'block', hooks: [async () => {
+          // Candidate tools must not execute unless the actor committed both the epoch and native ref.
+          if (!await ready || !active()) return { hookSpecificOutput: {
+            hookEventName: 'PreToolUse', permissionDecision: 'deny', permissionDecisionReason: 'Candidate context has not been activated',
+          } };
+          await observed;
+          return {};
+        }] }],
+        PostToolBatch: [{ hooks: [async (input) => {
+          if (!active() || fallback || this.activeTurn.windowSteered || !request || input.session_id !== request.native) return {};
+          await observed;
+          try {
+            const plan = await window.call('prepare', { native: request.native });
+            if (plan.switch && active() && !this.activeTurn.windowSteered) {
+              proposal = { ...plan, old: request.native };
+              this.activeTurn.windowTransition = true;
+              return { continue: false, stopReason: 'Harness context handoff at a completed tool batch' };
+            }
+            if (plan.switch) await window.call('failed', { message: 'A steer or cancellation arrived before the boundary', continuing_old_window: active() });
+            if (plan.need_ledger) return { hookSpecificOutput: { hookEventName: 'PostToolBatch',
+              additionalContext: 'Ledger is stale. Before further work, call ledger_append with the latest progress, next_step and edit anchors.' } };
+          } catch (error) {
+            await window.call('failed', { message: error.message, continuing_old_window: true }).catch(() => {});
+          }
+          return {};
+        }] }],
+      };
+      const control = {
+        hooks, candidate: Boolean(candidate),
+        frame: async msg => {
+          if (!committed) {
+            const sample = requestSample(msg);
+            if (!sample || !active()) {
+              if (msg.type === 'result') failed = new Error(msg.result || msg.errors?.join('; ') || 'Candidate ended before a model response');
+              return false;
+            }
+            // A real model request in the fresh conversation answered; release no tools before commit.
+            for (let attempt = 0; attempt < 3; ++attempt) {
+              try {
+                const reply = await window.call('commit', { native: sample.native, token: candidate.token });
+                if (!reply.committed) throw new Error('Missing commit acknowledgment');
+                committed = true;
+                ambiguous = false;
+                break;
+              } catch (error) {
+                failed = error;
+                ambiguous = !(error instanceof WindowRejected);
+                if (!ambiguous) break;
+              }
+            }
+            if (!committed) {
+              readyResolve(false);
+              throw failed;
+            }
+            this.activeTurn?.beginNativeWindow();
+            if (this.activeTurn) this.activeTurn.windowTransition = false;
+            this.emit('window_handoff', { session_id: sample.native, previous_session_id: candidate.old });
+          }
+          update(msg);
+          readyResolve?.(true);
+          if (msg.type === 'result') {
+            if (proposal && !msg.is_error && msg.stop_reason === 'tool_use') {
+              priorUsage = addUsage(priorUsage, msg.usage);
+              return false; // This result ends only the native window, never the Harness run.
+            }
+            if (proposal) {
+              await window.call('failed', { message: 'Claude did not stop successfully at the tool boundary', continuing_old_window: false }).catch(() => {});
+              proposal = null;
+            }
+            if (priorUsage) msg.usage = addUsage(priorUsage, msg.usage);
+          }
+          return true;
+        },
+      };
+      try {
+        await this.#executeSdkSegment(next, turnGen, control);
+        await observed;
+      } catch (error) {
+        failed = error;
+        if (committed || !active()) throw error;
+      } finally {
+        readyResolve?.(false);
+      }
+      if (!active()) return;
+      if (candidate && !committed) {
+        const reason = failed?.message || 'Candidate did not report a native model request';
+        await window.call('failed', { message: reason, continuing_old_window: !ambiguous }).catch(() => {});
+        if (ambiguous) throw new BridgeError('HANDOFF_COMMIT_UNCERTAIN', reason);
+        next = { ...p, mcpServers: window.servers, sessionId: candidate.old, resumeSessionAt: null, resumeDropsTurn: null,
+          prompt: 'Harness could not open a new context window. Continue the previous task in this window from the completed tool results. Do not repeat those calls.' };
+        candidate = null;
+        fallback = true;
+        this.activeTurn.windowTransition = false;
+        continue;
+      }
+      if (!proposal) return;
+      const images = Array.isArray(p.prompt) ? p.prompt.filter(block => block.type === 'image') : [];
+      const prompt = images.length ? [{ type: 'text', text: proposal.prompt }, ...images] : proposal.prompt;
+      candidate = proposal;
+      next = { ...p, mcpServers: window.servers, sessionId: null, resumeSessionAt: null, resumeDropsTurn: null, prompt, streamingInput: true };
+    }
+  }
+
+  async #executeSdkSegment(p, turnGen, control) {
     const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
     // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
     if (this.#turnGeneration !== turnGen) {
@@ -1018,6 +1156,7 @@ export class ClaudeBridgeSession {
 
     const abortController = new AbortController();
     const inputQueue = new AsyncInputQueue(p.prompt, p.sessionId || '');
+    const startupTimer = control?.candidate ? setTimeout(() => abortController.abort(), 90_000) : null;
 
     const resolvedCli = this.#resolvedSdkExecutable();
 
@@ -1035,6 +1174,7 @@ export class ClaudeBridgeSession {
       allowedTools: p.allowedTools,
       env: { ...this.env, ...(p.env || {}) },
       abortController,
+      ...(control ? { hooks: control.hooks } : {}),
       stderr: (chunk) => {
         if (chunk && chunk.trim()) {
           this.emit('stderr', { text: chunk });
@@ -1043,7 +1183,8 @@ export class ClaudeBridgeSession {
     });
 
     // Keep the exact options produced by the real-turn builder, including MCP and thinking.
-    this.#lastSdkOptions = { ...sdkOptions };
+    const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
+    this.#lastSdkOptions = cacheOptions;
     const promptArg = p.streamingInput ? inputQueue : p.prompt;
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
@@ -1061,6 +1202,8 @@ export class ClaudeBridgeSession {
     this.#activeInputQueue = inputQueue;
     this.#activeQuery = q;
 
+    let receivedResult = false;
+    try {
     for await (const msg of q) {
       if (this.#turnGeneration !== turnGen) {
         inputQueue.end();
@@ -1071,20 +1214,31 @@ export class ClaudeBridgeSession {
       } else if (p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
         void this.queryUsage();
       }
-      this.#handleStreamMessage(msg);
+      if (!control || await control.frame(msg)) {
+        if (startupTimer) clearTimeout(startupTimer);
+        this.#handleStreamMessage(msg);
+      }
       if (msg?.type === 'result') {
+        receivedResult = true;
         this.#lastSdkCost = msg.total_cost_usd ?? 0;
         this.#lastSdkModelUsage = msg.modelUsage ?? {};
         inputQueue.end();
       }
     }
-    inputQueue.end();
+    } catch (error) {
+      abortController.abort();
+      try { q.close?.(); } catch { /* preserve original error */ }
+      throw error;
+    } finally {
+      if (startupTimer) clearTimeout(startupTimer);
+      inputQueue.end();
+    }
 
     if (this.#turnGeneration !== turnGen) {
       return;
     }
     if (
-      !this.activeTurn?.resultEvent &&
+      !receivedResult && !this.activeTurn?.resultEvent &&
       this.state !== SessionState.STOPPING &&
       !this.activeTurn?.interrupted
     ) {
@@ -1397,6 +1551,8 @@ export class ClaudeBridgeSession {
       });
     }
     if (this.#activeInputQueue && !this.#activeInputQueue.ended) {
+      if (this.activeTurn?.windowTransition) throw new BridgeError('HANDOFF_IN_PROGRESS', 'Context window is switching; retry steer shortly');
+      if (this.activeTurn) this.activeTurn.windowSteered = true;
       this.#activeInputQueue.pushUserText(content, this.sessionId || '');
       this.emit('steered', { transport: 'sdk', content_length: String(content).length });
       return { queued: true, transport: 'sdk', turn_id: this.activeTurn?.turnId || null };

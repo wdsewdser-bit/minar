@@ -65,6 +65,8 @@ export function backendNotices(events: DurableEvent[]): string[] {
   return events.flatMap((event) => {
     const data = event.data ?? {};
     if (event.type === "context.handoff_advised") return [String(data.message ?? `Context handoff: ${data.level}`)];
+  if (event.type === "context.bridge_handoff_failed") return [`换窗失败：${String(data.message ?? "未知错误")}`];
+  if (event.type === "context.bridge_handoff_mode" && data.enabled === false) return [String(data.message ?? "Claude 回合内换窗未启用")];
     if (event.type === "provider.warning") {
       if (INFO_PROVIDER_CODES.has(String(data.code ?? ""))) return [];
       return [String(data.message ?? data.code ?? "Provider warning")];
@@ -542,6 +544,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         ...next,
         pendingPermissions: next.pendingPermissions.filter((p) => p.permission_id !== permId),
       };
+      break;
+    }
+    case "context.bridge_handoff_mode": {
+      next = { ...next, claudeInTurnHandoff: { enabled: d.enabled === true, transport: String(d.transport ?? ""), message: typeof d.message === "string" ? d.message : undefined } };
       break;
     }
     case "note.recorded": {

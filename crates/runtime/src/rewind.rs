@@ -2144,6 +2144,44 @@ pub fn execute_store_skeletal_handoff(
     reason: HandoffReason,
     file_change_cut: u64,
 ) -> Result<StoreHandoffOutcome, RuntimeError> {
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, None)
+}
+
+/// Native handoff commits the new reference, activation ACK and epoch as one durable decision.
+#[derive(Clone, Debug, serde::Deserialize)]
+pub struct NativeHandoffCommit {
+    pub backend_kind: String,
+    pub run_id: String,
+    pub old_ref: String,
+    pub new_ref: String,
+    pub token: String,
+    pub input_tokens: u64,
+    pub forced: bool,
+}
+
+pub fn execute_store_bridge_handoff(
+    store: &Store,
+    session_id: &SessionId,
+    tower_engine: &mut TowerEngine,
+    features: &HarnessFeatures,
+    window_messages: &[Message],
+    file_change_cut: u64,
+    migration: NativeHandoffCommit,
+) -> Result<StoreHandoffOutcome, RuntimeError> {
+    let reason = if migration.forced { HandoffReason::ForceThreshold } else { HandoffReason::UrgeThreshold };
+    execute_store_handoff_inner(store, session_id, tower_engine, features, window_messages, reason, file_change_cut, Some(migration))
+}
+
+fn execute_store_handoff_inner(
+    store: &Store,
+    session_id: &SessionId,
+    tower_engine: &mut TowerEngine,
+    features: &HarnessFeatures,
+    window_messages: &[Message],
+    reason: HandoffReason,
+    file_change_cut: u64,
+    migration: Option<NativeHandoffCommit>,
+) -> Result<StoreHandoffOutcome, RuntimeError> {
     // 写时复制：在副本上执行抽骨计算，仅当 Store 事务提交成功后才替换在线状态。
     let prev_epoch_id = tower_engine.state().epoch_id.clone();
     let mut working_engine = tower_engine.clone();
@@ -2257,17 +2295,34 @@ pub fn execute_store_skeletal_handoff(
             previous_epoch_id: Some(prev_epoch_id),
             tokens_freed: Some(tokens_freed),
         };
-        let _ = append_persistent_event_in_tx!(
+        let activation_gseq = append_persistent_event_in_tx!(
             tx,
             sid.as_str(),
             next_seq,
             ctx_ev_id.as_str(),
             now_ms,
             None::<&str>,
-            None::<&str>,
+            migration.as_ref().map(|m| m.run_id.as_str()),
             ctx_ev
         )?;
         events_out.push((next_seq, ctx_ev));
+
+        if let Some(m) = migration {
+            let resume_key = format!("provider_resume:{}:{}", m.backend_kind, sid.as_str());
+            let ack_key = format!("context_ack:{}:{}", m.backend_kind, sid.as_str());
+            let resume = serde_json::json!({"native_ref": m.new_ref}).to_string();
+            for (key, value) in [(resume_key, resume), (ack_key, activation_gseq.to_string())] {
+                tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", (key, value))?;
+            }
+            next_seq += 1;
+            let payload = serde_json::json!({
+                "epoch_id": new_epoch_id, "request_id": m.token, "old_native_session": m.old_ref,
+                "new_native_session": m.new_ref, "input_tokens": m.input_tokens,
+                "reason": if m.forced { "force" } else { "requested" },
+            });
+            tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,?2,?3,'context.bridge_handoff',1,?4,?5,?6)",
+                (next_uid("ev-bridge-handoff"),sid.as_str(),next_seq as i64,now_ms,m.run_id,payload.to_string()))?;
+        }
 
         next_seq += 1;
         let cp_ev_id = next_uid("ev-ckpt-handoff");

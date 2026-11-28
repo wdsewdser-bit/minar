@@ -776,6 +776,12 @@ enum ActorCommand {
         pinned: bool,
         reply: oneshot::Sender<Result<PinToggleOutcome, RuntimeError>>,
     },
+    BridgeHandoff {
+        run_id: String,
+        preview_epoch: Option<String>,
+        migration: Option<crate::rewind::NativeHandoffCommit>,
+        reply: oneshot::Sender<Result<Value, RuntimeError>>,
+    },
     RecordNote {
         note: LedgerNoteEntry,
         reply: oneshot::Sender<Result<(), RuntimeError>>,
@@ -811,7 +817,23 @@ pub struct SessionActorHandle {
     shutdown_status: watch::Receiver<Option<Result<(), RuntimeError>>>,
 }
 
+#[derive(Clone)]
+pub struct WeakSessionActorHandle {
+    tx: mpsc::WeakSender<ActorCommand>,
+    shutdown_status: watch::Receiver<Option<Result<(), RuntimeError>>>,
+}
+
+impl WeakSessionActorHandle {
+    pub fn upgrade(&self) -> Option<SessionActorHandle> {
+        Some(SessionActorHandle { tx: self.tx.upgrade()?, shutdown_status: self.shutdown_status.clone() })
+    }
+}
+
 impl SessionActorHandle {
+    pub fn downgrade(&self) -> WeakSessionActorHandle {
+        WeakSessionActorHandle { tx: self.tx.downgrade(), shutdown_status: self.shutdown_status.clone() }
+    }
+
     /// 启动新的会话 Actor 任务并返回句柄 / Spawn a new `SessionActor` task and return its handle.
     pub fn spawn<B, T>(
         config: SessionActorConfig,
@@ -1251,6 +1273,12 @@ impl SessionActorHandle {
     }
 
     /// 写入或更新工作记忆账本笔记 / Upsert a ledger note entry into the skeletal tower.
+    pub async fn bridge_handoff(&self, run_id: String, preview_epoch: Option<String>, migration: Option<crate::rewind::NativeHandoffCommit>) -> Result<Value, RuntimeError> {
+        let (reply, rx) = oneshot::channel();
+        self.tx.send(ActorCommand::BridgeHandoff { run_id, preview_epoch, migration, reply }).await.map_err(|_| RuntimeError::ActorClosed)?;
+        rx.await.map_err(|_| RuntimeError::ActorClosed)?
+    }
+
     pub async fn record_note(&self, note: LedgerNoteEntry) -> Result<(), RuntimeError> {
         let (reply_tx, reply_rx) = oneshot::channel();
         self.tx
@@ -1589,6 +1617,63 @@ where
         }
     }
 
+    /// 最近一次 Claude 回合是否启用了回合内换窗 / Whether the latest Claude run had in-turn handoff.
+    fn model_managed_window(&self) -> bool {
+        self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
+            store.read_with(|c| Ok(c.query_row(
+                "SELECT COALESCE((SELECT json_extract(payload_json,'$.enabled')=1 FROM event WHERE stream_id=?1 AND type='context.bridge_handoff_mode' ORDER BY seq DESC LIMIT 1),0)",
+                [self.session_id.as_str()], |r| r.get::<_,bool>(0))?)).unwrap_or(false)
+        })
+    }
+
+    fn bridge_handoff(&mut self, run_id: &str, preview_epoch: Option<&str>, migration: Option<crate::rewind::NativeHandoffCommit>) -> Result<Value, RuntimeError> {
+        let unavailable = |s: &str| RuntimeError::InvalidArgument(s.into());
+        let turn = self.active_turn.as_mut().filter(|t| t.run_id.as_str() == run_id && !t.cancel.is_cancelled())
+            .ok_or_else(|| unavailable("The run is not active"))?;
+        if !self.features.enable_claude_in_turn_handoff || !self.features.enable_skeletal_handoff {
+            return Err(unavailable("Claude in-turn handoff is disabled"));
+        }
+        let engine = self.tower_engine.as_mut().ok_or_else(|| unavailable("Context tower is unavailable"))?;
+        if let Some(migration) = migration {
+            if preview_epoch != Some(engine.state().epoch_id.as_str()) {
+                return Err(unavailable("Context changed while opening the candidate window"));
+            }
+            let store = self.store.as_ref().ok_or_else(|| unavailable("Context store is unavailable"))?;
+            // The host may have applied writes during this still-active run. Its handoff
+            // checkpoint must include those writes, not use the previous run's file cut.
+            let file_change_cut = store.read_with(|c| Ok(c.query_row(
+                "SELECT MAX(?2, COALESCE(MAX(COALESCE(fc.completed_gseq,fc.prepared_gseq)),0))
+                 FROM file_change fc JOIN event e ON e.gseq=fc.prepared_gseq
+                 WHERE e.stream_id=?1 AND fc.phase='applied'",
+                (self.session_id.as_str(), self.last_file_change_cut), |row| row.get(0))?))?;
+            let out = crate::rewind::execute_store_bridge_handoff(store, &self.session_id, engine,
+                &self.features, &self.window_messages, file_change_cut, migration)?;
+            turn.events.extend(out.persisted_events.into_iter().map(|(_, ev)| ev));
+            self.last_file_change_cut = out.sealed_checkpoint.file_change_cut;
+            apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint, &mut self.tx_start_checkpoint, out.sealed_checkpoint);
+            self.window_messages = out.handoff.retained_messages;
+            self.tx_start_checkpoint = None;
+            self.exploration_basis_checkpoint = None;
+            self.cumulative_tx_exploration_tokens = 0;
+            self.cumulative_tx_thinking_tokens = 0;
+            self.last_cache_activity_ms = None;
+            self.last_canonical_input_usage = None;
+            self.estimated_window_tokens = 0;
+            self.window_usage_source = WindowUsageSource::LocalEstimated;
+            self.hot_cache_preserved = false;
+            self.cache_keeper.pause("context_changed");
+            self.tier_router.notify_all_context_compacted();
+            turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+            turn.last_assembled = None;
+            self.last_assembled = None;
+            return Ok(serde_json::json!({"epoch_id": out.handoff.new_epoch_id}));
+        }
+        let mut preview = engine.clone();
+        let handoff = preview.execute_handoff(&self.features, &self.window_messages, HandoffReason::UrgeThreshold);
+        Ok(serde_json::json!({"epoch_id": engine.state().epoch_id, "tower": handoff.tower.rendered_text,
+            "user_request": turn.request.user_input, "has_steer": !turn.request.user_steer_notes.is_empty()}))
+    }
+
     async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
             ActorCommand::SubmitTurn { request, reply } => {
@@ -1809,6 +1894,10 @@ where
             } => {
                 let res = self.handle_toggle_pin_command(target_kind, &target_id, pinned);
                 let _ = reply.send(res);
+                None
+            }
+            ActorCommand::BridgeHandoff { run_id, preview_epoch, migration, reply } => {
+                let _ = reply.send(self.bridge_handoff(&run_id, preview_epoch.as_deref(), migration));
                 None
             }
             ActorCommand::RecordNote { note, reply } => {
@@ -2220,6 +2309,7 @@ where
                     &caps,
                     Some(idle_secs),
                 );
+                let decision = if self.model_managed_window() { engine_ref.soften_for_model_managed(decision) } else { decision };
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
@@ -3356,6 +3446,7 @@ where
                     &self.backend.capabilities_for(&effective_target.provider_id),
                     idle_secs,
                 );
+                let decision = if self.model_managed_window() { engine.soften_for_model_managed(decision) } else { decision };
                 let force_reason = match decision.action {
                     HandoffAction::ForceHandoff { reason } => Some(reason),
                     HandoffAction::MicroWindowRebuild => Some(HandoffReason::AgyMicroWindow),
@@ -3436,8 +3527,17 @@ where
             self.last_cache_activity_ms = Some(self.clock.now_ms());
         }
 
-        if let (Some(engine),Some(decision))=(self.tower_engine.as_mut(),handoff_decision.as_ref()) {
-            if let Some(event)=engine.advise_handoff(decision) {turn.events.push(event);}
+        // The SDK delivered these levels on the MCP results of this native window.
+        // Keep the legacy advice path for CLI fallback, disabled settings and other providers.
+        let bridge_advised = self.features.enable_claude_in_turn_handoff && self.store.as_ref().is_some_and(|store| {
+            store.read_with(|c| Ok(c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND run_id=?2 AND type='context.bridge_handoff_mode' AND json_extract(payload_json,'$.enabled')=1)",
+                (self.session_id.as_str(), turn.run_id.as_str()), |r| r.get::<_,bool>(0))?)).unwrap_or(false)
+        });
+        if !bridge_advised {
+            if let (Some(engine),Some(decision))=(self.tower_engine.as_mut(),handoff_decision.as_ref()) {
+                if let Some(event)=engine.advise_handoff(decision) {turn.events.push(event);}
+            }
         }
         self.hot_cache_preserved = hot_cache_preserved;
 
@@ -4204,6 +4304,7 @@ fn reply_error_to_command(cmd: ActorCommand, error: RuntimeError) {
         ActorCommand::TogglePin { reply, .. } => {
             let _ = reply.send(Err(error));
         }
+        ActorCommand::BridgeHandoff { reply, .. } => { let _ = reply.send(Err(error)); }
         ActorCommand::RecordNote { reply, .. } | ActorCommand::UpsertHotFile { reply, .. } => {
             let _ = reply.send(Err(error));
         }
@@ -4265,6 +4366,11 @@ async fn execute_backend_step<B: RuntimeBackend>(
             Some(Ok(ModelEvent::ReasoningDelta { text: chunk })) => reasoning_text.push_str(&chunk),
             Some(Ok(ModelEvent::NativeItemCaptured { item })) => {
                 if item.kind == "actual_model" { meter.actual_model = item.payload["model"].as_str().map(str::to_owned); }
+                if item.backend == "claude-bridge" && item.kind == "window_handoff" {
+                    context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
+                    // Signed native thinking blocks cannot be carried into a different session.
+                    native_items.retain(|previous: &harness_types::NativeItem| !matches!(previous.kind.as_str(), "thinking" | "redacted_thinking"));
+                }
                 native_items.push(item);
             }
             Some(Ok(ModelEvent::Usage { usage })) => {

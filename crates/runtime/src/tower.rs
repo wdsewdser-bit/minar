@@ -386,6 +386,18 @@ impl TowerEngine {
         decision
     }
 
+    /// 模型自己记账换窗的 Claude 会话：上限以内只催促，超过上限（或字节上限）才直接换。
+    /// For model-managed Claude windows, only the hard limit (or byte cap) forces a switch.
+    pub fn soften_for_model_managed(&self, mut decision: HandoffDecision) -> HandoffDecision {
+        if matches!(decision.action, harness_context::HandoffAction::ForceHandoff { reason: HandoffReason::ForceThreshold })
+            && decision.current_usage_tokens < decision.effective_limit
+            && self.local_data_bytes < 20 * 1024 * 1024
+        {
+            decision.action = harness_context::HandoffAction::Urge;
+        }
+        decision
+    }
+
     /// 执行 15k 抽骨换窗：压缩被逐出的历史为章节卡、将 Pin 消息固化进永驻区、推进纪元并锁定新 Layer 3。
     /// Execute 15k skeletal handoff: compress evicted messages into ChapterCard, promote Pins, advance epoch.
     pub fn execute_handoff(

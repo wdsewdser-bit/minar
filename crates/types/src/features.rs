@@ -56,6 +56,9 @@ pub struct HarnessFeatures {
     pub enable_silent_preflight: bool,
     /// 15k 抽骨换窗与三级章节塔 / 15k skeletal handoff and 3-level chapter tower.
     pub enable_skeletal_handoff: bool,
+    /// In-turn SDK tool-boundary context handoff (independent of the legacy idle schedule).
+    #[serde(default = "crate::browser::default_enabled")]
+    pub enable_claude_in_turn_handoff: bool,
     /// 正文 <note> 流式顺手记 / Code-fence-aware inline <note> extraction.
     pub enable_inline_notes: bool,
     /// low 档连续报错自动提档熔断 / Anti-slump auto-escalation from low to med.
@@ -111,6 +114,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
+            enable_claude_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -141,6 +145,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: true,
             enable_silent_preflight: true,
             enable_skeletal_handoff: true,
+            enable_claude_in_turn_handoff: true,
             enable_inline_notes: true,
             enable_anti_slump: true,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -171,6 +176,7 @@ impl HarnessFeatures {
             enable_thinking_tail_strip: false,
             enable_silent_preflight: false,
             enable_skeletal_handoff: false,
+            enable_claude_in_turn_handoff: true,
             enable_inline_notes: false,
             enable_anti_slump: false,
             anti_slump_mode: AntiSlumpMode::Subagent,
@@ -235,6 +241,9 @@ impl HarnessFeatures {
         }
         if let Some(v) = patch.enable_skeletal_handoff {
             self.enable_skeletal_handoff = v;
+        }
+        if let Some(v) = patch.enable_claude_in_turn_handoff {
+            self.enable_claude_in_turn_handoff = v;
         }
         if let Some(v) = patch.enable_inline_notes {
             self.enable_inline_notes = v;
@@ -310,6 +319,8 @@ pub struct HarnessFeaturesPatch {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_skeletal_handoff: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_claude_in_turn_handoff: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_inline_notes: Option<bool>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub enable_anti_slump: Option<bool>,
@@ -351,7 +362,7 @@ pub struct ContextThresholds {
     pub hint: f32,
     /// 默认 0.75：每个 Idle 边界提示并要求下一断点换窗 / Urge threshold (default 0.75).
     pub urge: f32,
-    /// 默认 0.90：下一个 Idle 边界强制换窗 / Force threshold (default 0.90).
+    /// 默认 0.90：回合内要求补账的线；强制换窗只在达到上限时 / Final warning (default 0.90); forcing happens at the limit.
     pub force: f32,
 }
 

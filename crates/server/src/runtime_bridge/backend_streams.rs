@@ -81,7 +81,7 @@ impl AgyModelStreamAdapter {
             return;
         }
         if let Some(ref sink) = self.checkpoint_sink {
-            sink.persist(&native_ref);
+            sink.persist(&native_ref, &self.run_id);
         }
         self.persisted_ref = Some(native_ref);
     }
@@ -141,6 +141,13 @@ impl Stream for AgyModelStreamAdapter {
                     // MCP 工具已在 agy CLI 回合内经 SessionToolRunner 执行；绝不再交给 SessionActor 重复执行。
                     BackendEvent::Model(ModelEvent::ToolCall { .. }) => continue,
                     BackendEvent::Model(m) => {
+                        if let ModelEvent::NativeItemCaptured { item } = &m {
+                            if item.backend == "claude-bridge" && item.kind == "window_handoff" {
+                                self.expected_resume_ref = item.payload["session_id"].as_str().map(str::to_owned);
+                                self.persisted_ref = self.expected_resume_ref.clone();
+                                self.pending_context_ack = None; // The candidate's transaction ACKed it.
+                            }
+                        }
                         if matches!(m, ModelEvent::Finished { .. }) {
                             if let (Some(seq), Some(sink)) = (
                                 self.pending_context_ack.take(),

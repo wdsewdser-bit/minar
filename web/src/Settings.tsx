@@ -59,6 +59,7 @@ const FLAG_DESC: Record<string, string> = {
   enable_thinking_tail_strip: "回合空闲后剥离末尾的思考块，缩短上下文",
   enable_silent_preflight: "批量操作前做两层静默预检",
   enable_skeletal_handoff: "上下文约 15k 时抽骨换窗，历史进入章节塔",
+  enable_claude_in_turn_handoff: "Claude SDK 在工具批次边界记账并换窗；关闭后仅保留原有回合间行为",
   enable_inline_notes: "从回复正文的 <note> 中流式提取账本笔记",
   enable_anti_slump: "low 档模型表现下滑时启用防滑坡保护",
   enable_bash_compress: "bash 退出码为 0 时静默折叠日志",
