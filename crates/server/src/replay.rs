@@ -17,6 +17,31 @@ pub const PAGE_ROWS: usize = 32;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
 const ROW_BYTES: usize = 192 * 1024;
+/// 基线页最多扫描的行数倍数与单个合并分块的正文上限 / Baseline scan multiplier and merged part text cap.
+const PART_SCAN_FACTOR: usize = 64;
+const PART_TEXT_BYTES: usize = 32 * 1024;
+
+/// 同一段流式输出的相邻分块合并为一条，沿用后者的序号作游标；`coalesced_from_gseq` 供客户端去掉已有的旧分块
+/// Fold adjacent deltas of one stream into the later event (its ids stay the cursor); clients use
+/// `coalesced_from_gseq` to drop deltas they already hold.
+fn coalesce_part(previous: &mut Value, next: &Value) -> bool {
+    if previous["type"] != "message.part" || next["type"] != "message.part"
+        || previous["stream_id"] != next["stream_id"] || previous["run_id"] != next["run_id"] { return false; }
+    let (Some(a), Some(b)) = (previous["data"].as_object(), next["data"].as_object()) else { return false; };
+    let (Some(head), Some(tail)) = (a.get("text").and_then(Value::as_str), b.get("text").and_then(Value::as_str)) else { return false; };
+    let extra = |key: &String| key == "text" || key == "coalesced_from_gseq";
+    if head.len() + tail.len() > PART_TEXT_BYTES
+        || a.keys().filter(|k| !extra(k)).count() != b.keys().filter(|k| !extra(k)).count()
+        || b.iter().any(|(k, v)| !extra(k) && a.get(k) != Some(v)) { return false; }
+    let text = format!("{head}{tail}");
+    let from = a.get("coalesced_from_gseq").unwrap_or(&previous["gseq"]).clone();
+    let at_ms = previous["at_ms"].clone();
+    *previous = next.clone();
+    previous["data"]["text"] = json!(text);
+    previous["data"]["coalesced_from_gseq"] = from;
+    previous["at_ms"] = at_ms;
+    true
+}
 const LIVE_HANDLES: usize = 4096;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cursor {
@@ -539,6 +564,9 @@ impl Dispatcher {
         let after = pending.after;
         let h = pending.cut;
         let manage = sub.manage;
+        // 只有基线合并分块：实时与续传按原事件投递 / Only baselines coalesce; live and resume deliver raw events.
+        let merge = pending.mode == Mode::Baseline;
+        let scan = if merge { row_limit * PART_SCAN_FACTOR } else { row_limit };
         let (events,last,done,read,decoded,floor)=self.store.read_with(move |c| {
             let floor:u64=c.query_row("SELECT COALESCE(MIN(gseq),?1) FROM event",[h+1],|r|r.get(0))?;
             // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
@@ -549,16 +577,25 @@ impl Dispatcher {
                 SELECT e.gseq,CASE WHEN length(CAST((CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END) AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
                 THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END)) END
                 FROM selected JOIN event e ON e.gseq=selected.gseq ORDER BY e.gseq")?;
-            let mut rows=q.query((streams,after,h,manage,row_limit as u64,ROW_BYTES as u64))?;
-            let mut out=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;
+            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64))?;
+            let mut out: Vec<Value>=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;let mut full=false;
             while let Some(r)=rows.next()? {
                 read+=1;let gseq:u64=r.get(0)?;let raw:Option<String>=r.get(1)?;
                 let Some(raw)=raw else {return Ok((None,last,false,read,decoded,floor));};
                 if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read,decoded,floor));}
                 if bytes+raw.len()>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read,decoded,floor));}
-                bytes+=raw.len();decoded+=raw.len() as u64;out.push(serde_json::from_str::<Value>(&raw)?);last=gseq;
+                let event=serde_json::from_str::<Value>(&raw)?;
+                let added=event["data"]["text"].as_str().map_or(0,str::len);
+                if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
+                    bytes+=added;
+                } else {
+                    if out.len()>=row_limit {full=true;read-=1;break;}
+                    bytes+=raw.len();out.push(event);
+                }
+                decoded+=raw.len() as u64;last=gseq;
             }
-            Ok((Some(out),last,read<(row_limit as u64)||last==h,read,decoded,floor))
+            let done=(!full&&read<(scan as u64)&&out.len()<row_limit)||last==h;
+            Ok((Some(out),last,done,read,decoded,floor))
         })?;
         if pending.mode != Mode::Baseline && after < floor.saturating_sub(1) {
             return Err(Error::rpc(-32012, "CURSOR_EXPIRED"));

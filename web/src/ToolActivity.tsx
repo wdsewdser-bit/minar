@@ -1,4 +1,4 @@
-import {For,Show,createSignal,onMount,onCleanup} from "solid-js";
+import {For,Show,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
@@ -222,7 +222,10 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
 
 /** 一组工具卡（旧历史与预取区）/ A group of tool cards (legacy turns and the prefetch area). */
 export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(callId:string)=>Promise<unknown>}) {
+  const list=createMemo(()=>toolActivity(props.events));
   const [now,setNow]=createSignal(Date.now());
-  onMount(()=>{const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
-  return <section class="tool-activity" aria-label="工具调用"><For each={toolActivity(props.events)}>{tool=><ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
+  // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
+  const ticking=createMemo(()=>list().some(tool=>(tool.state??"running")==="running"&&!tool.final));
+  createEffect(()=>{if(!ticking())return;setNow(Date.now());const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
+  return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=><ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
 }

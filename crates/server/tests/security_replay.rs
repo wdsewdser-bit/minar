@@ -3037,6 +3037,44 @@ fn finalizing_one_turn_keeps_the_next_queued_turn_live_block() {
 }
 
 #[test]
+fn baseline_coalesces_adjacent_parts_without_losing_text_or_cursor() {
+    let f = Fixture::new();
+    f.server.auth.store.write_with(|tx, _| {
+        tx.execute("INSERT OR IGNORE INTO stream(id,kind) VALUES ('s-a','session')", [])?;
+        let mut q = tx.prepare("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json) VALUES (?1,'s-a',?2,'message.part',1,?2,?3)")?;
+        for i in 0..3000u64 {
+            let kind = if i < 2500 { "reasoning" } else { "text" };
+            q.execute((format!("part-{i}"), i + 1, json!({"message_id":"m","step_id":"s","kind":kind,"text":format!("{i};")}).to_string()))?;
+        }
+        tx.execute("UPDATE stream SET last_seq=3000 WHERE id='s-a'", [])?;
+        Ok(())
+    }).unwrap();
+    let b = f.server.dispatcher.begin(&f.admin, f.request("baseline", None)).unwrap();
+    let mut sub = b.subscription;
+    let mut all = b.notifications;
+    let mut pages = 1;
+    while sub.replay_pending() {
+        all.extend(f.server.dispatcher.poll(&mut sub).unwrap());
+        pages += 1;
+        assert!(pages < 8, "3000 deltas must not take one round trip per 32");
+    }
+    let events: Vec<Value> = all.iter().filter(|v| v["method"] == "subscription.snapshot")
+        .flat_map(|v| v["params"]["timeline"].as_array().unwrap().clone()).collect();
+    assert!(events.len() < 20, "{}", events.len());
+    let mut next = 1;
+    let mut text = String::new();
+    for event in &events {
+        text.push_str(event["data"]["text"].as_str().unwrap());
+        let seq: u64 = event["seq"].as_str().unwrap().parse().unwrap();
+        assert!(seq >= next);
+        next = seq + 1;
+    }
+    assert_eq!(next, 3001);
+    assert_eq!(text, (0..3000).map(|i| format!("{i};")).collect::<String>());
+    assert_eq!(events.iter().filter(|e| e["data"]["kind"] == "text").map(|e| e["data"]["text"].as_str().unwrap().matches(';').count()).sum::<usize>(), 500);
+}
+
+#[test]
 fn lagging_subscription_reaches_terminal_after_thousands_of_message_parts() {
     let f = Fixture::new();
     f.append("s-a", "run.started", json!({"run_id":"long-run"}));

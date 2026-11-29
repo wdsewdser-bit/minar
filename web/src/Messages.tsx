@@ -1,5 +1,5 @@
 import {MessageAttachments} from "./AttachmentPicker.tsx";
-import { For, Match, Show, Switch, createMemo, createSignal, onCleanup, onMount } from "solid-js";
+import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
@@ -253,7 +253,12 @@ function WindowSwitchCard(props: { detail: string }) {
 
 function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
-  onMount(() => { const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id)); });
+  // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
+  createEffect(() => {
+    if (!props.running && props.idle) return;
+    setNow(Date.now());
+    const id = setInterval(() => setNow(Date.now()), 500); onCleanup(() => clearInterval(id));
+  });
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
   const parts = createMemo(() => hasDurableParts(props.events));
   const liveFoldParts = new Map<string, string>();

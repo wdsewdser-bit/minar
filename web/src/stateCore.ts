@@ -352,9 +352,17 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     return session;
   }
 
+  // 基线合并过的分块覆盖一段 gseq，先去掉之前逐条收到的旧分块 / A coalesced part replaces the deltas already held.
+  const from = evt.type === "message.part" ? evt.data?.coalesced_from_gseq : undefined;
+  const last = session.events.at(-1);
+  const held = typeof from === "string" && last && compareDecimal(last.gseq, from) >= 0
+    ? session.events.filter((e) => !(e.type === "message.part" && e.data.message_id === evt.data.message_id
+      && compareDecimal(e.gseq, from) >= 0 && compareDecimal(e.gseq, evt.gseq) < 0))
+    : session.events;
+
   let next: SessionView = {
     ...session,
-    events: insertSortedEvent(session.events, evt),
+    events: insertSortedEvent(held, evt),
     lastActivityAtMs: Math.max(session.lastActivityAtMs??0,evt.at_ms),
     lastEventGseq:
       compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
