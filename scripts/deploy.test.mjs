@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {spawnSync} from 'node:child_process';
-import {mkdtempSync, existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync} from 'node:fs';
+import {mkdtempSync, existsSync, mkdirSync, writeFileSync, readFileSync, readdirSync, rmSync} from 'node:fs';
 import {tmpdir} from 'node:os';
 import path from 'node:path';
 import {fileURLToPath} from 'node:url';
@@ -136,4 +136,20 @@ test('Port with multiple owners is refused before process inspection', () => {
 });
 test('A non-Harness owner is never adopted or stopped', () => {
   isolatedFunctionCheck('InspectCurrent',"function Get-HarnessListenerIds { @(101) }; function Get-CimInstance { param($ClassName,$Filter); [pscustomobject]@{Name='node.exe';ProcessId=101} }",'InspectCurrent $null','not an inspectable harness.exe');
+});
+
+test('retention deletes only older deploy backups of the same port', { skip: process.platform !== 'win32' }, () => {
+  const root = mkdtempSync(path.join(tmpdir(), 'harness-retention-'));
+  const releases = path.join(root, 'releases');
+  mkdirSync(releases);
+  const name = (day, port) => `backup-pre-202611${day}T000000000-abcdefabcdef-202611${day}T000000000-${port}-0123abcd`;
+  const all = [name('01', 8787), name('02', 8787), name('03', 8787), name('01', 18900), 'backup-pre-manual'];
+  for (const dir of all) mkdirSync(path.join(root, dir, 'pre-stop'), { recursive: true });
+  const command = `$ast=[Management.Automation.Language.Parser]::ParseFile('${script}',[ref]$null,[ref]$null);
+    $fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Retention'},$true);
+    function Log($m){}; Invoke-Expression $fn.Extent.Text; $HarnessHome='${root}'; $ReleaseRoot='${releases}'; $Port=8787; $Keep=2; Retention`;
+  const run = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-Command', command], { encoding: 'utf8' });
+  assert.equal(run.status, 0, run.stderr);
+  assert.deepEqual(readdirSync(root).sort(), [...all.slice(1), 'releases'].sort());
+  rmSync(root, { recursive: true, force: true });
 });

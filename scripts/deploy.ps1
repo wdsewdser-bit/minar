@@ -1,5 +1,5 @@
 #requires -Version 5.1
-<# Unattended Windows deployment. Never deletes releases/backups or restores data automatically. #>
+<# Unattended Windows deployment. Never deletes releases or restores data automatically; prunes old deploy backups beyond -Keep. #>
 [CmdletBinding()]
 param(
     [Parameter(Mandatory=$true, Position=0)][ValidatePattern('^[0-9a-fA-F]{7,40}$')][string]$Commit,
@@ -245,12 +245,20 @@ function Smoke($Running) {
     Log "Smoke passed: correct PID and clean startup logs"
 }
 function Retention {
-    foreach ($kind in @('backups','releases')) {
-        $items = if ($kind -eq 'backups') { @(Get-ChildItem -LiteralPath $HarnessHome -Directory -Filter 'backup-pre-*' | Sort-Object Name -Descending) }
-            else { @(Get-ChildItem -LiteralPath $ReleaseRoot -Directory | Where-Object Name -match '^[a-f0-9]{12}$' | Sort-Object CreationTimeUtc -Descending) }
-        Log "Retention: keep newest $Keep $kind; older entries listed only (never deleted):"
-        $items | Select-Object -Skip $Keep | ForEach-Object { Log "  $($_.FullName)" }
+    # Only this port's script-generated backups are pruned; other names (manual, other ports) stay.
+    $pattern = "^backup-pre-\d{8}T\d{9}-[0-9a-f]{12}-\d{8}T\d{9}-$Port-[0-9a-f]{8}$"
+    $backups = @(Get-ChildItem -LiteralPath $HarnessHome -Directory -Filter 'backup-pre-*' | Where-Object Name -match $pattern | Sort-Object Name -Descending)
+    Log "Retention: keep newest $Keep backups for port $Port; delete older ones"
+    foreach ($old in @($backups | Select-Object -Skip $Keep)) {
+        try {
+            # .NET recursive delete removes junctions themselves without following them.
+            [IO.Directory]::Delete($old.FullName, $true)
+            Log "  deleted $($old.FullName)"
+        } catch { Log "  could not delete $($old.FullName): $_" }
     }
+    $releases = @(Get-ChildItem -LiteralPath $ReleaseRoot -Directory | Where-Object Name -match '^[a-f0-9]{12}$' | Sort-Object CreationTimeUtc -Descending)
+    Log "Retention: keep newest $Keep releases; older entries listed only (never deleted):"
+    $releases | Select-Object -Skip $Keep | ForEach-Object { Log "  $($_.FullName)" }
 }
 
 try {
@@ -268,7 +276,7 @@ try {
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
         Log "Commit=$Hash; port=$Port; home=$HarnessHome; release root=$ReleaseRoot"
         Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> online SQLite and file backup -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
-        Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; delete nothing."
+        Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Rollback) { Log "Rollback target=$($Target.release)" }
         $plannedExe=if ($Rollback) {$Target.exe} else {Join-Path (Join-Path $ReleaseRoot $Hash.Substring(0,12)) "harness.exe"}
         InstallCli ([pscustomobject]@{exe=$plannedExe})
@@ -320,7 +328,7 @@ try {
     InstallCli $Target
     JsonWrite $StatePath ([ordered]@{current=$Target; previous=$Previous; process_id=$NewProcess.id; changed_at=[DateTime]::UtcNow.ToString('o')})
     WriteHistory $(if ($Rollback) {'rollback-ok'} else {'deploy-ok'})
-    try { Retention } catch { Log "Retention listing failed (service is healthy): $_" }
+    try { Retention } catch { Log "Retention failed (service is healthy): $_" }
 } catch {
     $reason = $_.Exception.Message
     Log "FAILED: $reason"
