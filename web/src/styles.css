@@ -895,3 +895,5 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 }
 .mc-compact .mc-model select { max-width: 170px; }
 .msg .tool-result { margin: 0 0 var(--s1); }
+
+.revert-undo { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; margin-bottom: 8px; padding: 8px 12px; border: 1px solid var(--line); border-radius: 8px; font-size: 13px; }

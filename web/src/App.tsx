@@ -1,7 +1,7 @@
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
-import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight } from "./interactionCore.ts";
+import { AuthGeneration, SessionRevisions, permissionReplyFeedback, requireCookie, confirmedRevert, singleFlight, undoableRevert } from "./interactionCore.ts";
 import { followTimeline } from "./followScroll.ts";
 import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
@@ -709,6 +709,16 @@ export function App() {
     } finally { setReverting(false); }
   };
 
+  const canUndoRevert = createMemo(() => { const s = activeSession(); return !!s && !s.archived && !s.activeRunId && undoableRevert(s.events); });
+  const handleUndoRevert = async () => {
+    const s=activeSession();if(!s)return;
+    setReverting(true);
+    try {
+      const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,mode:"context_only",undo:true}));
+      if(res.ok)setActionFeedback("已撤销回退，对话恢复到回退前");
+    } finally { setReverting(false); }
+  };
+
   const handleTogglePin = async (
     targetKind: "message" | "file_slice" | "note",
     targetId: string,
@@ -1357,6 +1367,12 @@ export function App() {
                 </div>
                 <div class="composer-dock col">
                   {approvals()}
+                  <Show when={canUndoRevert()}>
+                    <div class="revert-undo" role="status">
+                      <span>已回退对话上下文，发送下一条消息前可以撤销。</span>
+                      <button type="button" class="btn-secondary" disabled={reverting()} onClick={() => void handleUndoRevert()}>{reverting() ? "撤销中…" : "撤销回退"}</button>
+                    </div>
+                  </Show>
                   <Composer
                     attachments={<AttachmentPicker part="drafts" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry} notice={imageNotice()}/>}
                     attachButton={<AttachmentPicker part="button" items={attachmentDrafts.items()} onFiles={attachmentDrafts.add} onRemove={attachmentDrafts.remove} onRetry={attachmentDrafts.retry}/>}
@@ -1529,7 +1545,7 @@ export function App() {
               <Show when={!canRestoreFiles()}><p class="inline-alert">当前配对设备没有文件恢复（exec）权限，只能回退上下文。文件恢复需在电脑本机用管理员登录。</p></Show>
               <div class="choice-list" role="radiogroup" aria-label="回退方式">
                 <For each={[
-                  ["context_only", "仅上下文", "撤回这条消息之后的对话上下文，不修改文件。"],
+                  ["context_only", "仅上下文", "撤回这条消息之后的对话上下文，不修改文件。发送下一条消息前可撤销。"],
                   ["files_only", "仅文件", "把文件恢复到这一轮之前的检查点，对话上下文不变。"],
                   ["both", "上下文和文件", "同时回退对话上下文和文件。"],
                 ] as Array<[RevertMode, string, string]>}>

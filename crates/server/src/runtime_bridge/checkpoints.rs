@@ -108,7 +108,7 @@ pub(super) fn pending_backend_context(
     let load = || -> Result<_> {
         let key = format!("context_ack:{kind}:{sid}");
         let row: Option<(u64,String)> = store.read_with(|c| {
-            let mut q = c.prepare("SELECT gseq,payload_json FROM event WHERE stream_id=?1 AND type='context.activated' AND gseq>COALESCE((SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?2),0) ORDER BY gseq DESC LIMIT 1")?;
+            let mut q = c.prepare("SELECT gseq,payload_json FROM event WHERE stream_id=?1 AND type='context.activated' AND gseq>COALESCE((SELECT CAST(value_json AS INTEGER) FROM meta WHERE key=?2),0) AND COALESCE(operation_id,'') NOT LIKE 'undo:%' AND COALESCE(operation_id,'') NOT IN (SELECT substr(operation_id,6) FROM event WHERE stream_id=?1 AND operation_id LIKE 'undo:%') ORDER BY gseq DESC LIMIT 1")?;
             let mut rows = q.query((sid,key))?;
             Ok(if let Some(r)=rows.next()? {Some((r.get(0)?,r.get(1)?))}else{None})
         })?;
@@ -214,7 +214,14 @@ impl RuntimeService {
         let op = format!("op-{}", cmd.command_id.as_str());
         let mut result;
         if method == "session.revert" {
-            let revert_target = if let Some(cp) = cp {
+            // 撤销回退：回到回退发生前一刻，后端把这一对激活当作未发生 / Undo returns to just before the revert; backends skip the pair.
+            let undo = if params["undo"].as_bool() == Some(true) {
+                Some(self.undoable_revert(sid)?.ok_or_else(|| Error::rpc(-32019, "NOTHING_TO_UNDO"))?)
+            } else { None };
+            let op = undo.as_ref().map_or(op, |(reverted, _)| format!("undo:{reverted}"));
+            let revert_target = if let Some((_, before)) = &undo {
+                RevertTarget::Seq(*before)
+            } else if let Some(cp) = cp {
                 RevertTarget::Checkpoint(cp.checkpoint_id.clone())
             } else {
                 // Default means undo the latest active user turn, not the latest (post-turn) checkpoint.
@@ -239,6 +246,9 @@ impl RuntimeService {
             };
             let mode: harness_types::rpc::RevertMode =
                 serde_json::from_value(params["mode"].clone())?;
+            if undo.is_some() && mode != harness_types::rpc::RevertMode::ContextOnly {
+                return Err(Error::invalid());
+            }
             if mode != harness_types::rpc::RevertMode::ContextOnly {
                 device.require(harness_types::DeviceScope::Exec)?;
             }
@@ -350,6 +360,21 @@ impl RuntimeService {
                 .map_err(Error::from)
         })?;
         Ok(result)
+    }
+
+    /// 最新一次激活是纯上下文回退且之后没有发消息时，返回它的操作号与回退前序号
+    /// The latest activation when it is an unsent context-only revert: its operation id and the preceding seq.
+    fn undoable_revert(&self, sid: &str) -> Result<Option<(String, u64)>> {
+        Ok(self.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT a.operation_id, (SELECT MIN(seq) FROM event WHERE stream_id=?1 AND operation_id=a.operation_id)-1
+                 FROM (SELECT seq,operation_id,payload_json FROM event WHERE stream_id=?1 AND type='context.activated' ORDER BY seq DESC LIMIT 1) a
+                 WHERE json_extract(a.payload_json,'$.reason')='revert' AND a.operation_id IS NOT NULL AND a.operation_id NOT LIKE 'undo:%'
+                   AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>a.seq AND type IN ('input.enqueued','run.started'))
+                   AND NOT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND operation_id=a.operation_id AND type='file.change')")?;
+            let mut rows = q.query([sid])?;
+            Ok(if let Some(r) = rows.next()? { Some((r.get::<_, String>(0)?, r.get::<_, u64>(1)?)) } else { None })
+        })?)
     }
 
     async fn cancel_rewound_jobs(&self, sid: &str, cutoff: u64, expected: u64, gate: tokio::sync::OwnedMutexGuard<()>) -> Result<(tokio::sync::OwnedMutexGuard<()>,u64)> {

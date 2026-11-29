@@ -1,4 +1,18 @@
-import type { RevertMode } from "./types.ts";
+import type { DurableEvent, RevertMode } from "./types.ts";
+/**
+ * 最新一次上下文回退之后还没发消息时可撤销；与服务端判定一致，只用于决定是否显示入口
+ * An unsent context-only revert can be undone; mirrors the server check and only drives the entry point.
+ */
+export function undoableRevert(events: DurableEvent[]): boolean {
+ for(let i=events.length-1;i>=0;i--){
+  const event=events[i];
+  if(event.type==="input.enqueued"||event.type==="run.started")return false;
+  if(event.type!=="context.activated")continue;
+  const op=event.operation_id;
+  return event.data.reason==="revert"&&!!op&&!op.startsWith("undo:")&&!events.some(e=>e.operation_id===op&&e.type==="file.change");
+ }
+ return false;
+}
 /** 回退必须说明影响并明确确认 / Explain effects and require explicit confirmation before reverting. */
 export function revertPrompt(mode:RevertMode,checkpoint:string):string {
  const effects={context_only:"只回退对话上下文，不修改文件",files_only:"只恢复文件，不回退对话",both:"同时回退对话和文件"};

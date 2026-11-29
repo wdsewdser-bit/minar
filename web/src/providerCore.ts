@@ -159,6 +159,7 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
 export function explainError(raw: string): string {
   if (/NOTHING_TO_REVERT/.test(raw)) return "没有可回退的内容";
+  if (/NOTHING_TO_UNDO/.test(raw)) return "没有可撤销的回退（发出新消息后不能再撤销）";
   if (/reasoning_extraction|safeguards flagged/i.test(raw)) return "所选模型拒绝了后续请求（安全策略），不是发送或网络超时；可在新会话重述请求";
   if (/AGY_TIMEOUT/.test(raw)) return "AGY 响应超时，回合已失败，可以重试";
   if (/^AGY 回合已提交/.test(raw)) return raw;

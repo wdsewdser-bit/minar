@@ -16,6 +16,21 @@ async fn default_revert_undoes_latest_turn_then_single_turn_to_empty() {
  let seq=f.seq(&sid);let error=f.service.session_context_mutate(&f.admin,"session.revert",command("empty",json!({"session_id":sid,"expected_seq":seq,"mode":"context_only"}))).await.unwrap_err();assert_eq!(error.message,"NOTHING_TO_REVERT");assert_eq!(f.seq(&sid),seq);
 }
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn unsent_context_revert_can_be_undone_once() {
+ let f=Fixture::new();let sid=f.create();send(&f,&sid,"first").await;send(&f,&sid,"second").await;
+ let users=|f:&Fixture|f.service.session_get(json!({"session_id":sid,"include":"timeline"})).unwrap()["messages"].as_array().unwrap().iter().filter(|m|m["role"]=="user").count();
+ let call=|id:&'static str,undo:bool|f.service.session_context_mutate(&f.admin,"session.revert",command(id,json!({"session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":undo})));
+ assert_eq!(call("nothing",true).await.unwrap_err().message,"NOTHING_TO_UNDO");
+ call("revert",false).await.unwrap();assert_eq!(users(&f),1);
+ assert!(super::checkpoints::pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_some());
+ call("undo",true).await.unwrap();assert_eq!(users(&f),2);
+ assert!(super::checkpoints::pending_backend_context(&f.service.store,&sid,"claude").unwrap().is_none());
+ assert_eq!(call("twice",true).await.unwrap_err().message,"NOTHING_TO_UNDO");
+ send(&f,&sid,"third").await;assert_eq!(users(&f),3);
+ call("revert-again",false).await.unwrap();send(&f,&sid,"replacement").await;
+ assert_eq!(call("too-late",true).await.unwrap_err().message,"NOTHING_TO_UNDO");assert_eq!(users(&f),3);
+}
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn current_checkpoint_noop_emits_no_events_and_no_checkpoint() {
  let f=Fixture::new();let sid=f.create();send(&f,&sid,"one").await;
  let cp=f.service.session_get(json!({"session_id":sid,"include":"tower"})).unwrap()["active_checkpoint_id"].clone();assert!(cp.is_string(),"{cp}");let seq=f.seq(&sid);let cps=f.events(&sid,"checkpoint.sealed").len();
