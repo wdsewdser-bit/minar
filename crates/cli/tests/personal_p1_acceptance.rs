@@ -744,7 +744,7 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
         let fields = serde_json::to_value(HarnessFeatures::vanilla_classic()).unwrap();
         assert_eq!(
             fields.as_object().unwrap().len(),
-            15,
+            17,
             "new feature requires a behavioral test"
         );
         for key in fields.as_object().unwrap().keys() {
@@ -1071,18 +1071,19 @@ fn every_feature_individually_on_off_and_tool_surfaces() {
                             enabled
                         );
                     }
-                    "agy_resident" => {
-                        // The server's AGY integration test covers resident execution and fallback.
-                        // Here, verify that both values survive the session settings round-trip.
+                    "agy_resident" | "enable_turn_quota" | "enable_claude_in_turn_handoff" => {
+                        // Behavior lives behind a provider backend and is covered by the server's AGY,
+                        // turn-quota and in-turn handoff tests. Here, verify that both values survive
+                        // the session settings round-trip.
                         let (r, _) = rpc_call(
                             &mut ws,
-                            "agy-resident-settings",
+                            "backend-feature-settings",
                             "features.get",
                             json!({"scope":"session","id":sid}),
                         )
                         .await;
                         assert!(r["error"].is_null(), "{r}");
-                        assert_eq!(r["result"]["features"]["agy_resident"], enabled, "{r}");
+                        assert_eq!(r["result"]["features"][key], enabled, "{r}");
                     }
                     "soft_gate" => {
                         let large_content: String =
