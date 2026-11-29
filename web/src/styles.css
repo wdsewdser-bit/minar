@@ -245,6 +245,7 @@ details.raw pre { max-height: 220px; white-space: pre-wrap; overflow-wrap: anywh
   height: 100vh;
   height: 100dvh;
   overflow: hidden;
+  overflow: clip;
 }
 fieldset.auth-controls { border: 0; margin: 0; padding: 0; min-width: 0; min-height: 0; }
 fieldset[data-region="sidebar"] { display: flex; min-height: 0; }
@@ -345,7 +346,8 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
    ========================================================================= */
 .chat-area { flex: 1; min-height: 0; display: flex; }
 .chat-col { flex: 1; min-width: 0; display: flex; flex-direction: column; min-height: 0; }
-.messages-scroll { flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; }
+/* position: relative 让 .sr-only 等绝对定位后代留在滚动区内 / Keep absolutely positioned descendants inside the scroller. */
+.messages-scroll { position: relative; flex: 1; overflow-y: auto; overflow-x: hidden; overflow-anchor: none; min-height: 0; }
 .col { width: 100%; max-width: var(--col-w); margin: 0 auto; padding-left: var(--s6); padding-right: var(--s6); }
 .timeline-content { padding-top: var(--s6); padding-bottom: var(--s4); }
 .empty-state {
