@@ -15,6 +15,12 @@ export function visionNotice(kind:string,_model:string,supports?:boolean):string
  return undefined;
 }
 export function attachmentUrl(a:UploadedAttachment):string {return "/api/sessions/"+encodeURIComponent(a.session_id)+"/attachments/"+encodeURIComponent(a.id);}
+/** 磁盘不足要直说原因，其他失败保留状态码 / Name a full disk explicitly; keep the status code otherwise. */
+export function uploadError(status:number,body:string):string {
+ let code="";try{code=String(JSON.parse(body)?.error?.message??"");}catch{/* 非 JSON 响应 / non-JSON body */}
+ if(code==="STORAGE_FULL")return "服务端磁盘空间不足（数据盘需保留至少 1 GB），请清理后重试";
+ return "上传失败（"+status+"），请检查登录、文件类型与配额后重试";
+}
 export function uploadFile(session:string,file:File,csrf:string,onProgress:(n:number)=>void):{promise:Promise<UploadedAttachment>;abort:()=>void}{
  const xhr=new XMLHttpRequest();
  const promise=new Promise<UploadedAttachment>((resolve,reject)=>{
@@ -22,7 +28,7 @@ export function uploadFile(session:string,file:File,csrf:string,onProgress:(n:nu
   xhr.withCredentials=true;xhr.setRequestHeader("Content-Type",file.type||"application/octet-stream");xhr.setRequestHeader("X-Harness-CSRF",csrf);
   xhr.upload.onprogress=e=>{if(e.lengthComputable)onProgress(Math.round(e.loaded/e.total*100));};
   xhr.onerror=()=>reject(new Error("网络错误，点击重试"));xhr.onabort=()=>reject(new Error("上传已取消"));
-  xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300){try{resolve(JSON.parse(xhr.responseText));}catch{reject(new Error("上传响应无效"));}}else reject(new Error("上传失败（"+xhr.status+"），请检查登录、文件类型与配额后重试"));};
+  xhr.onload=()=>{if(xhr.status>=200&&xhr.status<300){try{resolve(JSON.parse(xhr.responseText));}catch{reject(new Error("上传响应无效"));}}else reject(new Error(uploadError(xhr.status,xhr.responseText)));};
   xhr.send(file);
  });return {promise,abort:()=>xhr.abort()};
 }
