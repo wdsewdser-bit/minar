@@ -634,6 +634,7 @@ impl SessionToolRunner {
                 let squash_transaction = readonly_tool_access.is_none()
                     && input["squash_transaction"].as_bool().unwrap_or(false);
                 let timeout_ms = input.get("timeout_ms").and_then(Value::as_u64);
+                let output_cap = super::run_code_host::output_cap(&input);
 
                 let tool_cancel = match &running_job {
                     Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None),
@@ -846,6 +847,12 @@ impl SessionToolRunner {
                                     }
                                     serde_json::to_string(&model_val).unwrap_or(out_str)
                                 };
+                                let out_str = super::run_code_host::cap_model_output(
+                                    &self_subagent.store,
+                                    &session_id,
+                                    out_str,
+                                    output_cap,
+                                );
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(
                                         &features,
@@ -916,6 +923,12 @@ impl SessionToolRunner {
                                     },
                                     None,
                                     auth::now_ms(),
+                                );
+                                let out_str = super::run_code_host::cap_model_output(
+                                    &self_subagent.store,
+                                    &session_id,
+                                    out_str,
+                                    output_cap,
                                 );
                                 let model_output = if features.soft_gate {
                                     self_subagent.behavior_gate_postprocess_run_code(

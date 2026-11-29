@@ -17,6 +17,9 @@ pub const INLINE_BLOB_THRESHOLD: usize = 32 * 1024;
 pub const DEFAULT_FAIL_CLOSED_FREE_BYTES: u64 = 1024 * 1024 * 1024;
 pub const MAX_EVIDENCE_SLICE_BYTES: usize = 8192;
 pub const DEFAULT_MAX_HANDLE_READ_BYTES: usize = 32 * 1024;
+/// run_code 超限输出的句柄来源：模型自己打印的内容，分页读回不受累计配额限制。
+/// Source of handles for over-cap run_code output; paging it back is exempt from read quotas.
+pub const RUN_CODE_OUTPUT_SOURCE: &str = "run_code_output";
 pub const DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES: usize = 64 * 1024;
 
 static HANDLE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -569,7 +572,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
     let row = tx
         .query_row(
             "SELECT blob_hash, captured_bytes, stdout_truncated, stderr_truncated,
-                    stdout_lossy, stderr_lossy, streams_merged_not_interleaved, read_bytes
+                    stdout_lossy, stderr_lossy, streams_merged_not_interleaved, read_bytes, source_tool
              FROM evidence_handle
              WHERE handle = ?1 AND session_id = ?2",
             params![handle, session_id],
@@ -583,6 +586,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
                     r.get::<_, i32>(5)? != 0,
                     r.get::<_, i32>(6)? != 0,
                     r.get::<_, i64>(7)?,
+                    r.get::<_, String>(8)?,
                 ))
             },
         )
@@ -597,6 +601,7 @@ pub fn read_evidence_slice_by_handle_in_tx(
         stderr_lossy,
         streams_merged_not_interleaved,
         handle_read_i64,
+        source_tool,
     )) = row
     else {
         return Err(StoreError::InvalidArgument(
@@ -610,8 +615,9 @@ pub fn read_evidence_slice_by_handle_in_tx(
 
     // 2. Enforce per-handle and per-session cumulative read-back quotas.
     let session_read_i64: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1",
-        params![session_id],
+        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
+           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool = ?2)",
+        params![session_id, RUN_CODE_OUTPUT_SOURCE],
         |r| r.get(0),
     )?;
     let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);
@@ -623,7 +629,11 @@ pub fn read_evidence_slice_by_handle_in_tx(
         .unwrap_or(DEFAULT_MAX_SESSION_EVIDENCE_READ_BYTES);
     let rem_handle = max_handle.saturating_sub(handle_read_bytes);
     let rem_session = max_session.saturating_sub(session_read_bytes);
-    let rem_quota = rem_handle.min(rem_session);
+    let rem_quota = if source_tool == RUN_CODE_OUTPUT_SOURCE {
+        usize::MAX
+    } else {
+        rem_handle.min(rem_session)
+    };
     if rem_quota == 0 {
         return Err(StoreError::InvalidArgument(
             "QUOTA_EXCEEDED: evidence_slice cumulative read quota exhausted for this session/handle"
@@ -862,8 +872,9 @@ pub fn read_evidence_slice_in_tx(
 ) -> Result<EvidenceSlice, StoreError> {
     let sid = session_id.trim();
     let session_read_i64: i64 = tx.query_row(
-        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1",
-        params![sid],
+        "SELECT COALESCE(SUM(bytes_read), 0) FROM evidence_read_log WHERE session_id = ?1
+           AND handle NOT IN (SELECT handle FROM evidence_handle WHERE source_tool = ?2)",
+        params![sid, RUN_CODE_OUTPUT_SOURCE],
         |r| r.get(0),
     )?;
     let session_read_bytes = usize::try_from(session_read_i64.max(0)).unwrap_or(0);

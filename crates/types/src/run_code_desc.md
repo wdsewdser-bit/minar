@@ -20,6 +20,8 @@ Working rules:
 - Several edits to one file: put them in one h.edit call as separate hunks, or apply them bottom-up, because an edit shifts the line numbers below it.
 - On STALE_REVISION or ANCHOR_MISMATCH re-read and rebuild the edit; never replay it unchanged. ANCHOR_MISMATCH's err.detail has context_slice, actual_rev_short and nearby_match_lines (where the anchor's first line appears nearby). Two rejected edits or failed commands in a row escalate the session, so search with h.grep rather than shell grep/findstr (they exit 1 when nothing matches).
 
+Output cap: logs plus return value over maxChars (default 8000, max 50000) keep the first 70% and last 30%; the note names an evidence handle. Fetch only the missing part with h.evidence_slice({handle, offset, limit: 6000}) and console.log its text, or print less; pass maxChars only when everything is needed at once.
+
 Example 1 - survey and locate in one program:
 ```js
 const [files, hits] = await Promise.all([

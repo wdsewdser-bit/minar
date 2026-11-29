@@ -625,6 +625,12 @@ fn run_code_tool_schema() -> Value {
                     "maximum": 600000,
                     "description": "Whole-program timeout in milliseconds (default 30000)."
                 },
+                "maxChars": {
+                    "type": "integer",
+                    "minimum": 1000,
+                    "maximum": 50000,
+                    "description": "Output cap in chars (default 8000)."
+                },
                 "rationale": {
                     "type": "string",
                     "description": "Operation note: purpose of this step, alternatives already ruled out, and expected result. At least 15 non-whitespace characters when enabled."

@@ -639,6 +639,90 @@ pub(super) fn format_run_code_failure_json(
     })
 }
 
+const DEFAULT_OUTPUT_CHARS: usize = 8_000;
+
+/// 读取 maxChars 并夹到 1000..=50000 / Read maxChars, clamped to 1000..=50000.
+pub(super) fn output_cap(input: &Value) -> usize {
+    input
+        .get("maxChars")
+        .and_then(Value::as_u64)
+        .map_or(DEFAULT_OUTPUT_CHARS, |n| n.clamp(1_000, 50_000) as usize)
+}
+
+/// 模型视图超限时，把 logs 与返回值合成文本：保留头 70% 尾 30%（尽量按行），全文存证据句柄。
+/// When logs plus value exceed the cap, keep head 70% / tail 30% and save the full text under a handle.
+pub(super) fn cap_model_output(
+    store: &harness_store::Store,
+    session_id: &str,
+    out: String,
+    cap: usize,
+) -> String {
+    if out.chars().count() <= cap {
+        return out;
+    }
+    let Ok(Value::Object(mut obj)) = serde_json::from_str::<Value>(&out) else {
+        return out;
+    };
+    let mut parts = Vec::new();
+    if let Some(Value::Array(logs)) = obj.remove("logs") {
+        parts.extend(logs.iter().map(|l| l.as_str().map_or_else(|| l.to_string(), str::to_owned)));
+    }
+    match obj.remove("value") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(s)) => parts.push(format!("return: {s}")),
+        Some(v) => parts.push(format!(
+            "return: {}",
+            serde_json::to_string_pretty(&v).unwrap_or_else(|_| v.to_string())
+        )),
+    }
+    let full = parts.join("\n");
+    let total = full.chars().count();
+    if total <= cap {
+        return out;
+    }
+    let byte_at = |n: usize| full.char_indices().nth(n).map_or(full.len(), |(i, _)| i);
+    let head_chars = cap * 7 / 10;
+    let mut head_end = byte_at(head_chars);
+    // 行边界只在保住至少一半预算时使用 / Snap to a line only if it keeps at least half the budget.
+    if let Some(i) = full[..head_end].rfind('\n').filter(|i| *i >= head_end / 2) {
+        head_end = i + 1;
+    }
+    let mut tail_start = byte_at(total - (cap - head_chars));
+    let tail_len = full.len() - tail_start;
+    if let Some(i) = full[tail_start..].find('\n').filter(|i| *i < tail_len / 2) {
+        tail_start += i + 1;
+    }
+    let handle = store.put_blob(full.as_bytes(), "text/plain; charset=utf-8").and_then(|blob| {
+        store.issue_evidence_handle(
+            session_id,
+            &blob.blake3,
+            harness_store::EvidenceHandleMeta {
+                captured_bytes: full.len(),
+                stdout_truncated: false,
+                stderr_truncated: false,
+                stdout_lossy: false,
+                stderr_lossy: false,
+                streams_merged_not_interleaved: false,
+                source_tool: harness_store::RUN_CODE_OUTPUT_SOURCE.to_owned(),
+            },
+        )
+    });
+    let how = match handle {
+        Ok(handle) => format!(
+            "fetch only the missing bytes {head_end}..{tail_start} with const r = await h.evidence_slice({{ handle: \"{handle}\", offset: {head_end}, limit: 6000 }}); console.log(r.text) (continue from r.next_offset)"
+        ),
+        Err(_) => "the full text could not be saved".to_owned(),
+    };
+    let text = format!(
+        "{}\n[output truncated: {total} chars, cap {cap}; {how}; or print less; pass maxChars (max 50000) only if all of it is needed at once]\n{}",
+        &full[..head_end],
+        &full[tail_start..]
+    );
+    obj.insert("output".to_owned(), Value::String(text));
+    obj.insert("output_truncated".to_owned(), Value::Bool(true));
+    Value::Object(obj).to_string()
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
