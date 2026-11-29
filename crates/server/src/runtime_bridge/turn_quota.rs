@@ -92,7 +92,8 @@ fn comparison(start: &Value, end: &Value) -> Value {
                     before["reset_at_ms"].as_i64(),
                     after["reset_at_ms"].as_i64(),
                 );
-                if b < a || matches!(resets, (Some(x), Some(y)) if x != y) {
+                // 两次读数的重置时间可能有毫秒级抖动 / Reset timestamps jitter by milliseconds between samples.
+                if b < a || matches!(resets, (Some(x), Some(y)) if x.abs_diff(y) >= 1_000) {
                     status = "reset";
                 } else if matches!(resets, (Some(_), Some(_))) {
                     status = "ok";
@@ -339,6 +340,16 @@ mod tests {
             )["status"],
             "stale"
         );
+    }
+
+    #[test]
+    fn millisecond_reset_jitter_is_not_a_reset() {
+        let now = auth::now_ms();
+        let sample = |percent, reset, end| snapshot(&json!({"stale":false,"windows":[
+            {"id":"five_hour","used_percent":percent,"reset_at_ms":reset,"observed_at_ms":now}]}), now, end);
+        let result = comparison(&sample(53, now + 30_000, false), &sample(66, now + 30_089, true));
+        assert_eq!(result["windows"][0]["status"], "ok");
+        assert_eq!(result["windows"][0]["delta_percent"], 13.0);
     }
 
     #[test]
