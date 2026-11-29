@@ -835,6 +835,7 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .turn-flow > .msg-body { margin: 2px 0 6px; }
 .flow-tool { margin: 2px 0; }
 .msg-footer { margin-top: -4px; }
+.msg-time { font-weight: 400; font-variant-numeric: tabular-nums; color: var(--mute); font-size: var(--fs-xs); flex: none; }
 .msg-foot-meta { display: inline-flex; gap: 8px; margin-right: 6px; font-size: var(--fs-xs); color: var(--mute); }
 .turn-usage { font-size: var(--fs-xs); color: var(--mute); font-variant-numeric: tabular-nums; margin-top: 2px; line-height: 1.4; }
 .spinner.sm { width: 10px; height: 10px; border-width: 1.5px; }

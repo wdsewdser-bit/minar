@@ -7,6 +7,7 @@ export type LangPref = "zh" | "en";
 const THEME_KEY = "harness.theme";
 const LANG_KEY = "harness.lang";
 const NOTIFY_KEY = "harness.notify";
+const TIME_KEY = "harness.messageTime";
 
 function readPref<T extends string>(key: string, allowed: readonly T[], fallback: T): T {
   try {
@@ -31,7 +32,14 @@ function readBoolPref(key: string, fallback: boolean): boolean {
 const [themePref, setThemeSignal] = createSignal<ThemePref>(readPref(THEME_KEY, ["dark", "light", "system"] as const, "dark"));
 const [langPref, setLangSignal] = createSignal<LangPref>(readPref(LANG_KEY, ["zh", "en"] as const, "zh"));
 const [notifyPref, setNotifySignal] = createSignal<boolean>(readBoolPref(NOTIFY_KEY, false));
-export { themePref, langPref, notifyPref };
+const [showTimePref, setShowTimeSignal] = createSignal<boolean>(readBoolPref(TIME_KEY, true));
+export { themePref, langPref, notifyPref, showTimePref };
+
+/** 消息时间戳开关：默认开启，存在本机浏览器 / Message timestamps, on by default. */
+export function setShowTimePref(enabled: boolean): void {
+  setShowTimeSignal(enabled);
+  try { globalThis.localStorage?.setItem(TIME_KEY, enabled ? "true" : "false"); } catch { /* ignore */ }
+}
 
 /** 跟随系统时按 prefers-color-scheme 取值 / Resolve "system" to the OS colour scheme. */
 export function resolveTheme(pref: ThemePref, prefersLight: boolean): "dark" | "light" {

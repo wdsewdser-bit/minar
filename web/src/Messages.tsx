@@ -10,6 +10,8 @@ import { zhOnly } from "./prefs.ts";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { DurableEvent, LiveBlock, SessionView, TimelineMessage, TurnUsageSummary } from "./types.ts";
 import { Icon, MoreMenu, type MenuItem } from "./ui.tsx";
+import { formatMessageTime } from "./messageTime.ts";
+import { showTimePref } from "./prefs.ts";
 
 const ROLE_LABELS: Record<string, string> = { user: "你", assistant: "助手", system: "系统", tool: "工具" };
 export const roleLabel = (role: string | undefined) => ROLE_LABELS[role ?? "assistant"] ?? role ?? "助手";
@@ -129,7 +131,7 @@ export function MessageList(props: MessageListProps) {
                 <>
                   <Show when={msg().role !== "system_notification"} fallback={
                     <article class="msg job-notification" data-message-id={id}>
-                      <div class="msg-meta"><span class="role">系统通知</span></div>
+                      <div class="msg-meta"><span class="role">系统通知</span><MessageTime at={msg().at_ms} /></div>
                       <div>{msg().text}</div>
                     </article>
                   }>
@@ -212,6 +214,14 @@ function QuotaText(props: { lines: string[] }) {
   return <span title={TURN_QUOTA_HINT}>{props.lines.join(" · ")}<span class="sr-only">（{TURN_QUOTA_HINT}）</span></span>;
 }
 
+function MessageTime(props: { at?: number }) {
+  return (
+    <Show when={showTimePref() && props.at}>
+      <time class="msg-time" dateTime={new Date(props.at!).toISOString()} title={new Date(props.at!).toLocaleString("zh-CN")}>{formatMessageTime(props.at!)}</time>
+    </Show>
+  );
+}
+
 function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
   const view = () => props.usage && formatTurnUsage(props.usage);
   return (
@@ -285,7 +295,7 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
         <ToolActivity events={rest()} onSkipPrefetch={props.onSkipPrefetch} />
       </>}>
         <article class="msg msg-assistant turn-flow">
-          <div class="msg-meta"><span class="role">助手</span><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
+          <div class="msg-meta"><span class="role">助手</span><MessageTime at={rest().find((e) => e.at_ms)?.at_ms} /><Show when={props.running}><span class="live-tag"><span class="pulse" aria-hidden="true" />正在生成</span></Show></div>
           <For each={flowKeys()}>
             {(id) => <Show when={flow().get(id)}>{(seg) => (
               <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
@@ -365,12 +375,13 @@ function MessageItem(props: {
       </Show>
       <Show
         when={!isUser() && m().role !== "tool"}
-        fallback={<Show when={isUser()}><div class="bubble"><span class="sr-only">你：</span><Markdown text={m().text} /><MessageAttachments items={m().attachments} delivery={m().attachmentDelivery}/></div></Show>}
+        fallback={<Show when={isUser()}><div class="bubble"><span class="sr-only">你：</span><Markdown text={m().text} /><MessageAttachments items={m().attachments} delivery={m().attachmentDelivery}/></div><MessageTime at={m().at_ms} /></Show>}
       >
         <Show when={!props.footer} fallback={<Show when={!m().reasoning}><Thinking tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus ?? "unknown"} /></Show>}>
           <div class="msg-meta">
             <span class="role">{roleLabel(m().role)}</span>
             <Show when={m().actualModel}><span class="muted" title="实际响应的模型">{m().actualModel}</span></Show>
+            <MessageTime at={m().at_ms} />
             <Show when={props.pinned}><span class="ac-text"><Icon name="pin" size={12} /> 已钉住</span></Show>
           </div>
           <Thinking reasoning={m().reasoning} tokens={m().rawThinkingTokens} backend={m().backend} model={m().actualModel} status={m().thinkingStatus} foldId={thinkingFoldId(m().message_id)} scrollPositions={props.thinkingScroll} />

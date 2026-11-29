@@ -13,7 +13,7 @@ import { decisionPatch, type DecisionSettings as DecisionConfig } from "./decisi
 import type { ProviderStatus } from "./providerCore.ts";
 import { isMethodUnsupported } from "./state.tsx";
 import { describeScopes } from "./pairingCore.ts";
-import { langPref, notifyPref, setLangPref, setNotifyPref, setThemePref, themePref, type ThemePref } from "./prefs.ts";
+import { langPref, notifyPref, setLangPref, setNotifyPref, setShowTimePref, setThemePref, showTimePref, themePref, type ThemePref } from "./prefs.ts";
 import {
   FEATURE_FLAGS_META,
   PRESET_META,
@@ -532,6 +532,10 @@ export function Settings(props: SettingsProps) {
                   <div class="row-l"><div>语言</div><div class="row-d">界面只用中文；英文界面将在这里切换，目前尚未提供</div></div>
                   <Select ariaLabel="界面语言" placement="bottom-end" value={langPref()} onChange={(v) => setLangPref(v as "zh" | "en")}
                     options={[{ value: "zh", label: "中文" }, { value: "en", label: "English", hint: "暂未提供", disabled: true }]} />
+                </div>
+                <div class="row">
+                  <div class="row-l"><div>消息时间</div><div class="row-d">在每条消息旁显示发送时间，按本机时区</div></div>
+                  <Toggle label="消息时间" checked={showTimePref()} onChange={setShowTimePref} />
                 </div>
                 <div class="row">
                   <div class="row-l">
