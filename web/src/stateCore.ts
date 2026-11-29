@@ -368,8 +368,9 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       compareDecimal(evt.gseq, session.lastEventGseq ?? "0") > 0
         ? evt.gseq
         : session.lastEventGseq,
-    seenGseqs: { ...session.seenGseqs, [evt.gseq]: true },
-    seenEventIds: { ...session.seenEventIds, [evt.event_id]: true },
+    // 去重表只增不减，原地追加；逐事件整份拷贝在长回合里是平方级开销 / Append-only dedupe maps are updated in place; copying them per event is quadratic.
+    seenGseqs: Object.assign(session.seenGseqs, { [evt.gseq]: true }),
+    seenEventIds: Object.assign(session.seenEventIds, { [evt.event_id]: true }),
     lastSeq:
       compareDecimal(evt.seq, session.lastSeq) > 0 ? evt.seq : session.lastSeq,
   };
