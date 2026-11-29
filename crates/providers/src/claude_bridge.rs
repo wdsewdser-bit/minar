@@ -1436,6 +1436,14 @@ mod ui2_quota_tests {
   update_quota_cache(&cache,&json!({"windows":[{"id":"seven_day_opus","used_percent":5.0,"observed_at_ms":300,"source":"claude:rate_limit_event"}],"observed_at_ms":300,"stale":false}));
   let v=cache.lock().unwrap();assert_eq!(v["windows"].as_array().unwrap().len(),2);
  }
+ /// 空闲会话进程缓存的旧读数不得盖掉新读数。
+ #[test] fn older_snapshot_does_not_replace_newer_reading(){
+  let cache=Mutex::new(json!({"windows":[],"stale":true}));
+  let frame=|used:f64,at:i64,stale:bool|json!({"windows":[{"id":"five_hour","used_percent":used,"observed_at_ms":at,"source":"claude:usage"}],"observed_at_ms":at,"stale":stale});
+  update_quota_cache(&cache,&frame(41.0,200,false));
+  update_quota_cache(&cache,&frame(5.0,100,true));
+  let v=cache.lock().unwrap();assert_eq!(v["windows"][0]["used_percent"],41.0);assert_eq!(v["observed_at_ms"],200);assert_eq!(v["stale"],false);
+ }
 }
 fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
     let windows:Vec<Value>=value["windows"].as_array().into_iter().flatten().filter_map(|w|{
@@ -1445,6 +1453,10 @@ fn update_quota_cache(cache:&Mutex<Value>,value:&Value) {
         Some(json!({"id":id,"used_percent":used,"reset_at_ms":w["reset_at_ms"].as_i64(),"observed_at_ms":w["observed_at_ms"].as_i64(),"source":if w["source"]=="claude:rate_limit_event"{"claude:rate_limit_event"}else{"claude:usage"}}))
     }).collect();
     let mut current=cache.lock().expect("quota");
+    // 每个会话进程各有自己的缓存：空闲进程返回的旧读数不得覆盖新读数。
+    // Each session process caches separately; an older reading must not replace a newer one.
+    let newest=|list:&[Value]|list.iter().filter_map(|w|w["observed_at_ms"].as_i64()).max();
+    if matches!((newest(&windows),current["windows"].as_array().and_then(|a|newest(a))),(Some(new),Some(old)) if new<old) {return;}
     if !windows.is_empty() {
         // claude:usage 是完整快照：整体替换旧窗口，套餐没有的窗口（如 Ultra 20x 无 5 小时）不残留；
         // rate_limit_event 只带单个窗口，继续按 id 合并。
@@ -1865,6 +1877,7 @@ pub struct ClaudeBridge {
     runner: Arc<dyn ClaudeBridgeRunner>,
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
     quota: Arc<Mutex<Value>>,
+    quota_probe: Mutex<Option<std::time::Instant>>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
@@ -1889,6 +1902,7 @@ impl ClaudeBridge {
             runner,
             startup_selfcheck: Arc::new(Mutex::new(None)),
             quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
+            quota_probe: Mutex::new(None),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1920,6 +1934,25 @@ impl ClaudeBridge {
                 Err(_)=>self.quota.lock().expect("quota")["stale"]=json!(true),
             }
         } else {self.quota.lock().expect("quota")["stale"]=json!(true);}
+        self.probe_idle_quota().await;
+    }
+    /// 空闲会话的进程只会返回缓存；读数过旧时做一次独立采样，最多每 3 分钟一次。
+    /// Idle processes only return their cache; probe once when it is old, at most every 3 minutes.
+    async fn probe_idle_quota(&self) {
+        const MAX_AGE_MS: i64 = 180_000;
+        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis() as i64);
+        let observed=self.quota.lock().expect("quota")["observed_at_ms"].as_i64();
+        if observed.is_some_and(|at|now.saturating_sub(at)<MAX_AGE_MS) {return;}
+        let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
+        let Some(process)=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed())) else {return;};
+        {
+            let mut last=self.quota_probe.lock().expect("quota probe");
+            if last.is_some_and(|at|at.elapsed()<Duration::from_millis(MAX_AGE_MS as u64)) {return;}
+            *last=Some(std::time::Instant::now());
+        }
+        if let Ok(value)=process.call_rpc("usage",json!({"fresh":true}),Duration::from_secs(2)).await {
+            if value["stale"]==false {update_quota_cache(&self.quota,&value);}
+        }
     }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config

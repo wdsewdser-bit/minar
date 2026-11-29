@@ -49,7 +49,7 @@ export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
 export interface UsageResult {
-  turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
+  cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export interface TierBindingTarget {
   selection_status?: SelectionStatus;
   provider_id: string;
