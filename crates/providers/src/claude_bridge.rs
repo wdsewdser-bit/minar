@@ -1877,7 +1877,6 @@ pub struct ClaudeBridge {
     runner: Arc<dyn ClaudeBridgeRunner>,
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
     quota: Arc<Mutex<Value>>,
-    quota_probe: Mutex<Option<std::time::Instant>>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
@@ -1902,7 +1901,6 @@ impl ClaudeBridge {
             runner,
             startup_selfcheck: Arc::new(Mutex::new(None)),
             quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
-            quota_probe: Mutex::new(None),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1934,25 +1932,6 @@ impl ClaudeBridge {
                 Err(_)=>self.quota.lock().expect("quota")["stale"]=json!(true),
             }
         } else {self.quota.lock().expect("quota")["stale"]=json!(true);}
-        self.probe_idle_quota().await;
-    }
-    /// 空闲会话的进程只会返回缓存；读数过旧时做一次独立采样，最多每 3 分钟一次。
-    /// Idle processes only return their cache; probe once when it is old, at most every 3 minutes.
-    async fn probe_idle_quota(&self) {
-        const MAX_AGE_MS: i64 = 180_000;
-        let now=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0,|d|d.as_millis() as i64);
-        let observed=self.quota.lock().expect("quota")["observed_at_ms"].as_i64();
-        if observed.is_some_and(|at|now.saturating_sub(at)<MAX_AGE_MS) {return;}
-        let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
-        let Some(process)=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed())) else {return;};
-        {
-            let mut last=self.quota_probe.lock().expect("quota probe");
-            if last.is_some_and(|at|at.elapsed()<Duration::from_millis(MAX_AGE_MS as u64)) {return;}
-            *last=Some(std::time::Instant::now());
-        }
-        if let Ok(value)=process.call_rpc("usage",json!({"fresh":true}),Duration::from_secs(2)).await {
-            if value["stale"]==false {update_quota_cache(&self.quota,&value);}
-        }
     }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config
