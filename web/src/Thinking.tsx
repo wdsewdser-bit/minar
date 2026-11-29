@@ -1,11 +1,14 @@
-import { Show, createEffect, createMemo } from "solid-js";
+import { isServer } from "solid-js/web";
+import { Show, createEffect, createMemo, createSignal } from "solid-js";
 import { isFoldOpen, setFoldOpen } from "./uiCore.ts";
 import type { ThinkingStatus } from "./types.ts";
 
 /** 首个非空行作为折叠摘要 / First non-empty line as the collapsed preview. */
 function preview(text: string, live?: boolean): string {
-  const lines = text.split(/\r?\n/).map((l) => l.trim()).filter(Boolean);
-  const line = (live ? lines.at(-1) : lines[0]) ?? "";
+  // 只扫描需要的一端，长思考不整段切分 / Scan only the needed end of long reasoning.
+  const line = live
+    ? text.trimEnd().slice(-4000).split("\n").at(-1)?.trim() ?? ""
+    : /\S[^\r\n]*/.exec(text)?.[0].trim() ?? "";
   return line.length > 80 ? line.slice(0, 80) + "…" : line;
 }
 
@@ -17,6 +20,10 @@ export function Thinking(props: { reasoning?: string; tokens?: number; backend?:
   const claude = () => props.backend === "claude-bridge" || /^(claude-|haiku$|sonnet$|opus$)/.test(props.model ?? "");
   const key = () => props.foldId ?? "";
   const open = createMemo(() => isFoldOpen(key()));
+  // 折叠时不写入正文 / A collapsed fold holds no body text.
+  const [toggled, setToggled] = createSignal(false);
+  // 静态渲染没有展开事件，保留正文 / Static renders get no toggle events, so keep the body.
+  const shown = () => isServer || toggled() || open();
   let pendingTop: number | undefined;
   let restoredTop = 0;
   const restoreScroll = (pre: HTMLPreElement) => {
@@ -58,14 +65,14 @@ export function Thinking(props: { reasoning?: string; tokens?: number; backend?:
   };
   return (
     <Show when={props.reasoning} fallback={fallback()}>
-      <details class="fold thinking-fold" open={open()} onToggle={(e) => { if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
+      <details class="fold thinking-fold" open={open()} onToggle={(e) => { setToggled(e.currentTarget.open); if (key()) setFoldOpen(key(), e.currentTarget.open); }}>
         <summary>
           <span class="chev" aria-hidden="true" />
           <span class="k">思考过程</span>
           <span class="s">{props.live ? "进行中 · " : ""}{preview(props.reasoning ?? "", props.live)}</span>
           <Show when={(props.tokens ?? 0) > 0}><span class="t">{props.tokens} tok</span></Show>
         </summary>
-        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>{props.reasoning}</pre>
+        <pre class="fold-body" ref={restoreScroll} onScroll={(e) => saveScroll(e.currentTarget)}>{shown() ? props.reasoning : ""}</pre>
       </details>
     </Show>
   );

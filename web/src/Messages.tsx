@@ -1,3 +1,4 @@
+import { isServer } from "solid-js/web";
 import {MessageAttachments} from "./AttachmentPicker.tsx";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
@@ -22,6 +23,7 @@ export interface MessageListProps {
   showTurnQuota?: boolean;
   turnQuotaReadings?: import("./types.ts").TurnQuotaReadings;
   live: LiveBlock[];
+  loading?: boolean;
   noProvider: boolean;
   waiting: { seconds: number; phase: string | null } | null;
   unsupported: (method: string) => boolean;
@@ -117,10 +119,12 @@ export function MessageList(props: MessageListProps) {
         when={ids().length > 0 || live().size > 0}
         fallback={
           <Show when={!props.noProvider}>
+            <Show when={!props.loading} fallback={<div class="empty-state" role="status"><span class="spinner" aria-hidden="true" /><p class="muted">正在加载历史消息…</p></div>}>
             <div class="empty-state">
               <p class="empty-title">{props.session ? "开始对话" : "未选择会话"}</p>
               <p class="muted">{props.session ? "在下方输入问题后发送。" : "选择一个会话，或直接输入消息自动新建。"}</p>
             </div>
+            </Show>
           </Show>
         }
       >
@@ -339,6 +343,7 @@ function MessageItem(props: {
   onFeedback: (text: string) => void;
 }) {
   const m = () => props.msg;
+  const [toggled, setToggled] = createSignal(false);
   const isUser = () => m().role === "user";
   const failed = () => m().status === "failed" || m().status === "uncertain";
   const copy = async () => {
@@ -373,9 +378,9 @@ function MessageItem(props: {
       </Show>
       <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
       <Show when={m().role === "tool"}>
-        <details class="fold tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open)}>
+        <details class="fold tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
           <summary><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>
-          <pre class="fold-body">{m().text}</pre>
+          <pre class="fold-body">{isServer || toggled() || isFoldOpen(`msg:${m().message_id}`) ? m().text : ""}</pre>
         </details>
       </Show>
       <Show

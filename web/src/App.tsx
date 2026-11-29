@@ -319,8 +319,14 @@ export function App() {
   createEffect(() => {
     if (!timelineEnabled()) return;
     const target = timelineTarget();
-    void safeRpc(() => client.setTimelineSession(target));
+    void safeRpc(() => client.setTimelineSession(target)).then(() => setLoadedTimeline(target));
   });
+  // 订阅补齐前显示加载中，成败都结束，不会卡住 / Show loading until the replay barrier settles, either way.
+  const [loadedTimeline, setLoadedTimeline] = createSignal<string | null>(null);
+  const historyLoading = () => {
+    const id = state().activeSessionId;
+    return !!id && loadedTimeline() !== id && (timelineTarget() === id || archiveTarget() === id);
+  };
 
   const archiveTarget = createMemo(() => {
     const id = openedArchive();
@@ -333,7 +339,7 @@ export function App() {
     const connection = client.initResult;
     onCleanup(() => { cancelled = true; });
     void safeRpc(() => readArchivedSession(client, id, () => !cancelled && connection === client.initResult,
-      (events) => dispatch({ type: "session.history_loaded", sessionId: id, events })));
+      (events) => dispatch({ type: "session.history_loaded", sessionId: id, events }))).then(() => { if (!cancelled) setLoadedTimeline(id); });
   });
 
   async function safeRpc<T>(
@@ -691,6 +697,14 @@ export function App() {
     dispatch({ type: "message.content.loaded", sessionId, messageId, text });
   });
 
+  let refilled: { sessionId: string; text: string } | undefined;
+  const fullMessageText = async (sessionId: string, messageId: string) => {
+    const find = () => state().sessions[sessionId]?.messages.find((m) => m.message_id === messageId);
+    if (find()?.contentDeferred) await loadMessageContent(sessionId, messageId);
+    const message = find();
+    return message?.contentDeferred ? undefined : message?.text;
+  };
+
   const canRestoreFiles=()=> (state().connection.device?.scopes ?? authSession()?.scopes ?? []).includes("exec");
   /**
    * 回退到某条用户消息之前；对话框本身就是二次确认 / Revert to before a user message; the dialog is the confirmation.
@@ -703,8 +717,14 @@ export function App() {
     setReverting(true);
     try {
       await confirmedRevert(mode,"所选轮之前",()=>true,async()=>{
+        // 回退后原消息会折叠，先取全文用于回填 / Read the full text before the message is folded away.
+        const original=mode==="files_only"?undefined:await fullMessageText(s.session_id,messageId);
         const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,before_message_id:messageId,mode}));
-        if(res.ok){setActionFeedback("回退已完成："+({context_only:"仅上下文",files_only:"仅文件",both:"上下文和文件"}[mode]));setRevertTarget(null);}
+        if(res.ok){
+          setActionFeedback("回退已完成："+({context_only:"仅上下文",files_only:"仅文件",both:"上下文和文件"}[mode]));setRevertTarget(null);
+          // 不覆盖已有草稿 / Never overwrite a draft.
+          if(original&&state().activeSessionId===s.session_id&&!composerText().trim()){setComposerText(original);refilled={sessionId:s.session_id,text:original};}
+        }
       });
     } finally { setReverting(false); }
   };
@@ -715,7 +735,12 @@ export function App() {
     setReverting(true);
     try {
       const res=await safeRpc(()=>client.mutate("session.revert",{session_id:s.session_id,expected_seq:s.lastSeq,mode:"context_only",undo:true}));
-      if(res.ok)setActionFeedback("已撤销回退，对话恢复到回退前");
+      if(res.ok){
+        setActionFeedback("已撤销回退，对话恢复到回退前");
+        // 回填内容未改动时一并清掉，避免重复发送 / Clear an untouched refill so it is not sent twice.
+        if(refilled?.sessionId===s.session_id&&composerText()===refilled.text)setComposerText("");
+        refilled=undefined;
+      }
     } finally { setReverting(false); }
   };
 
@@ -1353,6 +1378,7 @@ export function App() {
                       turnQuotaReadings={turnQuotaBySession()[activeSession()?.session_id ?? ""]}
                       showTurnQuota={state().features.enable_turn_quota !== false && activeSession()?.turnQuotaEnabled !== false}
                       live={liveBlockList()}
+                      loading={historyLoading()}
                       noProvider={ready() && !state().tiers.some((t) => tierReady(t.tier))}
                       waiting={waiting()}
                       unsupported={isUnsupported}

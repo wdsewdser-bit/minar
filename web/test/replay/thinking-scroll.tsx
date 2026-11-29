@@ -25,7 +25,8 @@ Object.assign(window, { replayThinkingScroll: async () => {
   });
   const snapshot = (liveBlock: LiveBlock) => store.dispatch({ type: "stream.snapshot", block: liveBlock });
   const find = (tag: string) => {
-    const pre = [...document.querySelectorAll<HTMLPreElement>(".thinking-fold > pre")].find(p => p.textContent?.startsWith(tag));
+    // 折叠体按需渲染，按摘要行定位 / Bodies render on open, so locate folds by their summary.
+    const pre = [...document.querySelectorAll<HTMLElement>(".thinking-fold")].find(d => d.querySelector("summary .s")?.textContent?.includes(tag))?.querySelector<HTMLPreElement>(":scope > pre");
     if (!pre) throw new Error("Missing fold: " + tag);
     return pre;
   };

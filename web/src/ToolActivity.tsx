@@ -1,3 +1,4 @@
+import { isServer } from "solid-js/web";
 import {For,Show,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
@@ -162,6 +163,8 @@ function PrefetchBody(props:{tool:Rec}){
  */
 export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
   const [skipError,setSkipError]=createSignal("");
+  // 折叠时不渲染正文 / Render the body only once opened.
+  const [toggled,setToggled]=createSignal(false);
   const tool=()=>props.tool;
   const chatName=()=>[label(),firstLine(tool().command_summary)].filter(Boolean).join(" · ");
   if(tool().name==="tier") {
@@ -184,9 +187,9 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const elapsedLabel=()=>elapsed()>=60_000&&isRunning()?`已 ${Math.floor(elapsed()/60_000)} 分钟`:`${elapsed()} ms`;
   const pass=()=>isPrefetch()&&final()?.action==="pass";
   return <div class="fold-wrap">
-    <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>setFoldOpen(foldId(),e.currentTarget.open)}>
+    <details class={`fold tool-card${isPrefetch()?" prefetch-card":""}${pass()?" prefetch-pass":""}${isSubagent()?" subagent-card":""}${isFailed()?" is-failed":""}${isRunning()?" is-running":""}`} open={isFoldOpen(foldId())} onToggle={e=>{setToggled(e.currentTarget.open);setFoldOpen(foldId(),e.currentTarget.open);}}>
       <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
-      <Show when={isPrefetch()} fallback={<div class="fold-body">
+      <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
         <div class="subagent-section subagent-trigger">
@@ -214,7 +217,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
       </Show>
       <Show when={!chatImagePreviewOn()}><ToolImages images={tool().images}/></Show>
       <Show when={tool().output_truncated}><p class="muted">显示摘要，完整输出保存在工具记录中</p></Show>
-      </div>}><PrefetchBody tool={tool()}/></Show>
+      </div>}><PrefetchBody tool={tool()}/></Show></Show>
     </details>
     <Show when={isPrefetch()&&!final()&&tool().skippable===true&&props.onSkipPrefetch}><button type="button" class="btn-secondary btn-sm fold-action" onClick={()=>void props.onSkipPrefetch!(String(tool().call_id)).catch(()=>setSkipError("跳过失败，请重试"))}>跳过调查，继续本轮</button><Show when={skipError()}><p role="alert" class="warn-text">{skipError()}</p></Show></Show>
     </div>;
