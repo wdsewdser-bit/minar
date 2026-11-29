@@ -295,6 +295,7 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
         return Error::invalid().into_response();
     }
     let renew_headers = matches!(request.uri().path(), "/auth/session" | "/rpc").then(|| request.headers().clone());
+    let asset = request.uri().path().starts_with("/assets/");
     let mut response = next.run(request).await;
     if response.status().is_success() || response.status() == StatusCode::SWITCHING_PROTOCOLS {
         if let Some(headers) = renew_headers {
@@ -305,9 +306,11 @@ async fn boundary(State(server): State<Server>, mut request: Request, next: Next
             }
         }
     }
+    // 带内容哈希的前端资源可长期缓存，其余一律不缓存 / Content-hashed web assets are immutable; nothing else is cached.
+    let cache = if asset && response.status() == StatusCode::OK { "public, max-age=31536000, immutable" } else { "no-store" };
     response.headers_mut().insert(
         header::CACHE_CONTROL,
-        header::HeaderValue::from_static("no-store"),
+        header::HeaderValue::from_static(cache),
     );
     response.headers_mut().insert(
         header::X_CONTENT_TYPE_OPTIONS,
@@ -354,6 +357,7 @@ async fn index(State(server): State<Server>) -> Response {
 async fn static_asset(
     State(server): State<Server>,
     axum::extract::Path(path): axum::extract::Path<String>,
+    headers: HeaderMap,
 ) -> Response {
     let Some(dist) = &server.web_dist else {
         return StatusCode::NOT_FOUND.into_response();
@@ -372,7 +376,20 @@ async fn static_asset(
     if !canonical.starts_with(&base) || !canonical.is_file() {
         return StatusCode::NOT_FOUND.into_response();
     }
-    let Ok(bytes) = tokio::fs::read(&canonical).await else {
+    // 构建时预压缩的同名 .gz 优先 / Prefer the .gz sibling produced at build time.
+    let gzip = accepts_gzip(&headers);
+    let packed = if gzip {
+        let mut name = canonical.clone().into_os_string();
+        name.push(".gz");
+        match std::fs::canonicalize(name) {
+            Ok(p) if p.starts_with(&base) => tokio::fs::read(p).await.ok(),
+            _ => None,
+        }
+    } else {
+        None
+    };
+    let encoded = packed.is_some();
+    let Ok(bytes) = (match packed { Some(bytes) => Ok(bytes), None => tokio::fs::read(&canonical).await }) else {
         return StatusCode::NOT_FOUND.into_response();
     };
     let mime = match canonical.extension().and_then(|e| e.to_str()) {
@@ -385,14 +402,26 @@ async fn static_asset(
         Some("wasm") => "application/wasm",
         _ => "application/octet-stream",
     };
-    (
+    let mut response = (
         [
             (header::CONTENT_TYPE, mime),
             (header::CONTENT_SECURITY_POLICY, CSP_HEADER),
+            (header::VARY, "accept-encoding"),
         ],
         bytes,
     )
-        .into_response()
+        .into_response();
+    if encoded {
+        response.headers_mut().insert(header::CONTENT_ENCODING, header::HeaderValue::from_static("gzip"));
+    }
+    response
+}
+fn accepts_gzip(headers: &HeaderMap) -> bool {
+    headers.get_all(header::ACCEPT_ENCODING).iter().filter_map(|v| v.to_str().ok()).flat_map(|v| v.split(',')).any(|part| {
+        let mut fields = part.split(';').map(str::trim);
+        fields.next().is_some_and(|name| name.eq_ignore_ascii_case("gzip"))
+            && !fields.any(|q| q.strip_prefix("q=").and_then(|q| q.parse::<f32>().ok()) == Some(0.0))
+    })
 }
 fn session_cookie(headers: &HeaderMap, token: &str, secure: bool) -> Result<header::HeaderValue> {
     let name = auth::cookie_name(headers)?;

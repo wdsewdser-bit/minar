@@ -767,6 +767,33 @@ async fn http_remote_cookie_secure_native_token_and_query_secret_rejection() {
     );
 }
 #[tokio::test]
+async fn hashed_assets_are_cached_and_served_precompressed_when_accepted() {
+    let f = Fixture::new();
+    let dist = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(dist.path().join("assets")).unwrap();
+    std::fs::write(dist.path().join("index.html"), "page").unwrap();
+    std::fs::write(dist.path().join("assets/app.js"), "plain").unwrap();
+    std::fs::write(dist.path().join("assets/app.js.gz"), "packed").unwrap();
+    let server = f.server.clone().with_web_dist(dist.path().to_path_buf());
+    for (path, accept, body, encoding, cache) in [
+        ("/assets/app.js", Some("br, gzip"), "packed", Some("gzip"), "immutable"),
+        ("/assets/app.js", Some("gzip;q=0"), "plain", None, "immutable"),
+        ("/assets/app.js", None, "plain", None, "immutable"),
+        ("/assets/missing.js", Some("gzip"), "", None, "no-store"),
+        ("/", Some("gzip"), "page", None, "no-store"),
+    ] {
+        let mut req = Request::builder().uri(path).header("host", "127.0.0.1:8787");
+        if let Some(accept) = accept {
+            req = req.header("accept-encoding", accept);
+        }
+        let res = server.clone().router().oneshot(req.body(Body::empty()).unwrap()).await.unwrap();
+        assert_eq!(res.headers().get("content-encoding").map(|v| v.to_str().unwrap()), encoding, "{path} {accept:?}");
+        assert!(res.headers()["cache-control"].to_str().unwrap().contains(cache), "{path}");
+        let bytes = axum::body::to_bytes(res.into_body(), 1024).await.unwrap();
+        assert_eq!(&bytes[..], body.as_bytes(), "{path} {accept:?}");
+    }
+}
+#[tokio::test]
 async fn http_bad_content_type_origin_kind_and_static_path_are_rejected() {
     let f = Fixture::new();
     let req = Request::builder()
