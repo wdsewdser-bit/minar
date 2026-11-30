@@ -581,6 +581,8 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .row-d { color: var(--sub); font-size: var(--fs-sm); margin-top: 2px; line-height: 1.5; }
 .row > select, .row > input { min-width: 180px; max-width: 320px; }
 .row > input.num { min-width: 0; width: 110px; }
+/* 单选框、复选框不套用输入框宽高 / Radios and checkboxes keep their native size. */
+.row > input[type="radio"]:not(.num), .row > input[type="checkbox"]:not(.num) { flex: none; width: 16px; height: 16px; min-width: 0; max-width: none; min-height: 0; accent-color: var(--ac); }
 .secret { -webkit-text-security: disc; min-height: 72px; width: 100%; font-family: var(--mono); }
 .presets { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin-bottom: var(--s4); }
 .preset { display: flex; flex-direction: column; gap: 4px; text-align: left; border: 1px solid var(--line); border-radius: var(--r2); padding: var(--s3) 14px; }

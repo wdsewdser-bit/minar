@@ -321,7 +321,7 @@ export async function runSelfCheck(options = {}) {
     const cli=await checkInteractiveCli(options);
     return {checked_at:Date.now(),sdk:{available:false,error:'disabled in interactive mode'},cli,
       rewind_available:false, preferred_transport:cli.available?'cli':'none', can_tail_strip_thinking:false,
-      warnings:[{code:cli.code??'INTERACTIVE_CLI_DEGRADED',message:cli.error??'Interactive CLI: text only; no tools, rewind, fork, keepalive, or in-turn handoff.'}]};
+      warnings:[{code:cli.code??'INTERACTIVE_CLI_DEGRADED',message:cli.error??'Interactive CLI: Harness tools only; no images, steer, rewind, fork, keepalive, or in-turn handoff.'}]};
   }
   const {
     sdkModuleLoader,

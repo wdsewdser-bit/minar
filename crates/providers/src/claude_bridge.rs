@@ -2655,10 +2655,7 @@ impl ClaudeBridge {
             }
 
             if channel == ClaudeChannel::InteractiveCli {
-                if options.mcp_env.is_some() || options.context_handoff.is_some() {
-                    return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI cannot safely run tools or in-turn handoff; select an SDK channel".into() });
-                }
-                if !options.image_content.is_empty() || options.resume_session_at.is_some() || options.use_safe_anchor || guard.pending_rewind.is_some() {
+                                if !options.image_content.is_empty() || options.resume_session_at.is_some() || options.use_safe_anchor || guard.pending_rewind.is_some() {
                     return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI does not support images or rewind; select an SDK channel".into() });
                 }
             }
@@ -2689,7 +2686,7 @@ impl ClaudeBridge {
             let mcp_bundle = build_mcp_bundle(
                 &session_id,
                 &config,
-                options.mcp_env.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli),
+                options.mcp_env.as_ref(),
                 &mut guard.mcp_config_file,
             )?;
 
@@ -2865,7 +2862,7 @@ impl ClaudeBridge {
 
             let turn_tool_cancel = CancellationToken::new();
             let turn_tool_guard = turn_tool_cancel.clone().drop_guard();
-            if let Some(mcp) = options.mcp_env.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli) {
+            if let Some(mcp) = options.mcp_env.as_ref() {
                 if let Some(ref cb) = mcp.on_turn_tool_cancel {
                     cb(turn_tool_cancel.clone());
                 }

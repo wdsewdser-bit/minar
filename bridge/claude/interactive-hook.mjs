@@ -21,12 +21,8 @@ export function statusQuota(rateLimits) {
   return {rate_limits};
 }
 
-if (process.env.HARNESS_PTY_EVENTS && process.argv[2] && ['start','prompt','stop','failure','status','deny'].includes(process.argv[2])) {
+if (process.env.HARNESS_PTY_EVENTS && process.argv[2] && ['start','prompt','stop','failure','status'].includes(process.argv[2])) {
   const event = process.argv[2];
-  if (event === 'deny') {
-    // Defense in depth: timeout/crash in this hook is not fail-closed.
-    process.stdout.write(JSON.stringify({hookSpecificOutput:{hookEventName:'PreToolUse',permissionDecision:'deny',permissionDecisionReason:'Harness interactive CLI does not allow tools'}}));
-  } else {
     try {
       const d = JSON.parse(fs.readFileSync(0, 'utf8'));
       const payload = {event, session_id:d.session_id, prompt_id:d.prompt_id};
@@ -46,5 +42,4 @@ if (process.env.HARNESS_PTY_EVENTS && process.argv[2] && ['start','prompt','stop
         process.exitCode = 2;
       } else process.exitCode = 1;
     }
-  }
 }

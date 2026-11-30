@@ -11,7 +11,7 @@ import { interactiveEnv, INTERACTIVE_LOGIN, INTERACTIVE_TRUST, ptyError, resolve
 const HOST = fileURLToPath(new URL('../agy/agy-pty.py', import.meta.url));
 const HOOK = fileURLToPath(new URL('./interactive-hook.mjs', import.meta.url));
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
-const MAX_LOG_BYTES = 8 * 1024 * 1024;
+const MAX_LOG_BYTES = 64 * 1024 * 1024;
 
 export function preparePtyPrompt(prompt) {
   if (Array.isArray(prompt) && prompt.every(b => b.type === 'text')) prompt = prompt.map(b => b.text).join('\n');
@@ -85,9 +85,15 @@ function assistantFrame(row,sid) {
   }
   const msg=row.message;
   if (!Array.isArray(msg.content) || typeof msg.id !== 'string') return null;
-  if (msg.content.some(b=>['tool_use','server_tool_use'].includes(b?.type))) throw ptyError('PTY_UNEXPECTED_TOOL','Interactive Claude CLI unexpectedly reported tool use; turn terminated');
-  const content=msg.content.filter(b=>['text','thinking','redacted_thinking'].includes(b?.type));
+  if (msg.content.some(b=>b?.type==='server_tool_use' || (b?.type==='tool_use' && !String(b.name).startsWith('mcp__')))) throw ptyError('PTY_UNEXPECTED_TOOL','Interactive Claude CLI reported a non-Harness tool; turn terminated');
+  const content=msg.content.filter(b=>['text','thinking','redacted_thinking','tool_use'].includes(b?.type));
   return content.length ? {type:'assistant',uuid:row.uuid,session_id:sid,message:{id:msg.id,role:'assistant',model:msg.model,content,stop_reason:msg.stop_reason,usage:msg.usage}} : null;
+}
+
+function toolResultFrame(row,sid) {
+  const content=row.message?.content;
+  if (row.type !== 'user' || row.isSidechain || !Array.isArray(content) || !content.some(b=>b?.type==='tool_result')) return null;
+  return {type:'user',uuid:row.uuid,session_id:sid,message:{role:'user',content}};
 }
 
 function combinedUsage(usageById) {
@@ -123,7 +129,9 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
         if (signal?.aborted || stop.signal.aborted) return;
         const text=preparePtyPrompt(prompt);
         if (options.resumeSessionAt || options.resumeDropsTurn || options.forkSession || options.persistSession === false) throw ptyError('PTY_REWIND_UNAVAILABLE','Interactive Claude CLI does not support verified rewind, fork or ephemeral conversations.');
-        if (Object.keys(options.mcpServers??{}).length || options.hooks) throw ptyError('PTY_TOOLS_UNSUPPORTED','Interactive Claude CLI cannot safely expose tools or dynamic hooks.');
+        // 工具只经 Harness MCP 暴露，权限在服务端校验；内置工具由 --tools '' 关闭。
+        // Tools come only from the Harness MCP servers, which enforce permissions server-side.
+        if (options.hooks) throw ptyError('PTY_HANDOFF_UNAVAILABLE','Interactive Claude CLI does not support dynamic hooks or in-turn handoff.');
         const cliEnv=interactiveEnv(leanEnv,env);
         const pythonBin=python??resolvePtyPython(cliEnv);
         if (!pythonBin) throw ptyError('PTY_PYTHON_MISSING','Interactive Claude CLI requires a native python.exe on PATH');
@@ -145,11 +153,11 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
         Object.assign(cliEnv,{HARNESS_PTY_EVENTS:events,HARNESS_PTY_EXPECTED:expected,HARNESS_PTY_NODE:slash(process.execPath),HARNESS_PTY_HOOK:slash(HOOK)});
         const command = name => '"$HARNESS_PTY_NODE" "$HARNESS_PTY_HOOK" '+name;
         const hook = name => [{hooks:[{type:'command',command:command(name),timeout:3}]}];
-        fs.writeFileSync(settings,JSON.stringify({hooks:{SessionStart:hook('start'),UserPromptSubmit:hook('prompt'),Stop:hook('stop'),StopFailure:hook('failure'),PreToolUse:hook('deny')},statusLine:{type:'command',command:command('status')},permissions:{deny:['*']}}),{mode:0o600});
-        fs.writeFileSync(mcp,'{"mcpServers":{}}',{mode:0o600});
+        fs.writeFileSync(settings,JSON.stringify({hooks:{SessionStart:hook('start'),UserPromptSubmit:hook('prompt'),Stop:hook('stop'),StopFailure:hook('failure')},statusLine:{type:'command',command:command('status')}}),{mode:0o600});
+        fs.writeFileSync(mcp,JSON.stringify({mcpServers:options.mcpServers??{}}),{mode:0o600});
         fs.writeFileSync(expected,text,{mode:0o600});
         if (typeof options.systemPrompt === 'string' && options.systemPrompt) fs.writeFileSync(system,options.systemPrompt,{mode:0o600});
-        const args=buildCliArgs({interactive:true,model:options.model,effort:options.effort,maxThinkingTokens:options.maxThinkingTokens,resume:options.resume,mcpConfigPath:mcp});
+        const args=buildCliArgs({interactive:true,model:options.model,effort:options.effort,maxThinkingTokens:options.maxThinkingTokens,resume:options.resume,mcpConfigPath:mcp,allowedTools:options.allowedTools});
         args.push('--settings',settings,'--system-prompt-snapshot','off');
         if (!options.resume) args.push('--session-id',sid);
         if (fs.existsSync(system)) args.push('--system-prompt-file',system);
@@ -177,7 +185,8 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
         });
         const hookPos=cursor(), screenPos=cursor(), usage=new Map();
         const bootUntil=Date.now()+bootMs;
-        let ready, readyAt, confirmed, submittedAt, stopAt, screenTail='', transcript, transcriptPos, assistantCount=0, finalText='';
+        let ready, readyAt, confirmed, submittedAt, stopAt, screenTail='', transcript, transcriptPos, assistantCount=0, finalText='', activeAt, awaitingReply=false;
+        const openTools=new Set();
         while (!stop.signal.aborted) {
           if (failure || !live) throw failure??ptyError('PTY_CLI_EXIT','Claude CLI exited before a verified end of turn');
           const screenChunk=readTail(screen,screenPos);
@@ -193,6 +202,7 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
             if (row?.session_id!==sid) continue;
             if (row.event==='start' && !ready) {ready=row;readyAt=Date.now();}
             if (!submittedAt) continue;
+            activeAt=Date.now();
             if (row.event==='prompt') {
               if (row.matches!==true || confirmed || typeof row.prompt_id!=='string' || !row.prompt_id) throw ptyError('PTY_PROMPT_MISMATCH','Claude CLI did not receive the expected prompt exactly once');
               confirmed=row.prompt_id;
@@ -215,8 +225,20 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
             checkTranscript(projects,transcript,sid);
             for (const row of readRows(transcript,transcriptPos)) {
               if (!row || (row.sessionId && row.sessionId!==sid)) continue;
+              activeAt=Date.now();
+              const toolResult=toolResultFrame(row,sid);
+              if (toolResult) {
+                for (const b of toolResult.message.content) if (b.type==='tool_result') openTools.delete(b.tool_use_id);
+                finalText='';
+                awaitingReply=true;
+                yield toolResult;
+                if (stop.signal.aborted) break;
+                continue;
+              }
               const frame=assistantFrame(row,sid);
               if (!frame) continue;
+              awaitingReply=false;
+              for (const b of frame.message.content) if (b.type==='tool_use') openTools.add(b.id);
               if (assistantCount++ === 0) yield {type:'system',subtype:'init',session_id:sid,model:ready.model};
               if (stop.signal.aborted) break;
               if (frame.message.usage) usage.set(frame.message.id,frame.message.usage);
@@ -226,7 +248,9 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
             }
           }
           if (stop.signal.aborted) break;
-          if (stopAt && (quota || Date.now()-stopAt>=settleMs) && assistantCount) {
+          // Stop 可能早于末段回复落盘：工具结果之后必须再读到回复，并留一小段落盘时间。
+          // Stop can precede the transcript flush: require a reply after tool results, plus a short grace.
+          if (stopAt && Date.now()-stopAt>=Math.min(settleMs,400) && (quota || Date.now()-stopAt>=settleMs) && assistantCount && !openTools.size && !awaitingReply) {
             yield {type:'result',subtype:'success',is_error:false,session_id:sid,result:finalText,usage:combinedUsage(usage)};
             return;
           }
@@ -234,7 +258,7 @@ export function createInteractiveQuery({buildCliArgs, leanEnv, spawn=spawnHidden
           if (!submittedAt && now>=bootUntil) throw ptyError('PTY_START_TIMEOUT','Claude CLI did not reach a trusted, authenticated prompt before the startup watchdog');
           if (submittedAt && !confirmed && now-submittedAt>=promptMs) throw ptyError('PTY_PROMPT_TIMEOUT','Claude CLI did not confirm the submitted prompt');
           if (stopAt && now-stopAt>=settleMs+3000) throw ptyError('PTY_TRANSCRIPT_INCOMPLETE','Claude CLI stopped without a complete assistant transcript');
-          if (submittedAt && now-submittedAt>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
+          if (submittedAt && now-(activeAt??submittedAt)>=turnMs) throw ptyError('PTY_TURN_TIMEOUT','Claude CLI did not report a completed turn before the watchdog');
           try {await delay(pollMs,undefined,{signal:stop.signal});} catch (e) { if (!stop.signal.aborted) throw e; }
         }
         if (!interrupted && !signal?.aborted) throw ptyError('PTY_QUERY_CLOSED','The interactive query was closed before completion');

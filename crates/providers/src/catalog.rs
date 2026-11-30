@@ -251,7 +251,7 @@ pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_
         result["key_set"]=json!(available);
         result["connectivity"]=json!(if available {"reachable"} else {"unchecked"});
         result["conversation_status"]=json!(if available {"ready"} else {"unavailable"});
-        result["reason"]=json!(status["reason"].as_str().unwrap_or(if available {"独立 CLI 配置已登录（实验、仅文本）"} else {"交互式 CLI 自检失败或超时"}));
+        result["reason"]=json!(status["reason"].as_str().unwrap_or(if available {"独立 CLI 配置已登录（实验）"} else {"交互式 CLI 自检失败或超时"}));
         return result;
     }
     if p.kind.starts_with("claude") {

@@ -549,11 +549,7 @@ impl RuntimeBackend for ProviderRegistry {
                     ).transpose()?
                 } else { None };
                 let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
-                if interactive {
-                    request.system_layers.push("Harness interactive CLI is text-only. No tools are available. Do not claim to have executed anything.".into());
-                } else {
-                    harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
-                }
+                harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -738,7 +734,7 @@ impl RuntimeBackend for ProviderRegistry {
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
-                opts.mcp_env = (!interactive).then_some(mcp_env);
+                opts.mcp_env = Some(mcp_env);
                 opts.restore_session_id = if reset { None } else { resume_ref.clone() };
                 let stream = claude
                     .run_turn_with_options(

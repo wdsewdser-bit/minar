@@ -289,7 +289,6 @@ export function buildCliArgs(overrides = {}) {
   for (let i = 0; i < LEAN_CLI_BASELINE.length; i++) {
     const token = LEAN_CLI_BASELINE[i];
     if (interactive && token === '--setting-sources') { args.push(token, ''); i++; continue; }
-    if (interactive && token === '--allowedTools') { args.push('--disallowedTools', '*'); i++; continue; }
     if (token === '--allowedTools' && allowedTools) {
       args.push('--allowedTools', allowedTools.join(','));
       i++;
@@ -850,9 +849,6 @@ export class ClaudeBridgeSession {
     if (this.channel === INTERACTIVE) {
       if (params.transport && params.transport !== 'cli') throw new BridgeError('PTY_NO_SDK_FALLBACK','The interactive Claude channel does not allow SDK or print-mode fallback');
       if (params.use_safe_anchor || params.resume_session_at || params.resumeSessionAt || params.resume_drops_turn || params.resumeDropsTurn) throw new BridgeError('PTY_REWIND_UNAVAILABLE','Interactive CLI has no verified rewind support');
-      if (Object.keys(params.mcp_servers ?? this.mcpServers ?? {}).length || (params.mcp_config_path ?? this.mcpConfigPath) || params.allowed_tools?.length) {
-        throw new BridgeError('PTY_TOOLS_UNSUPPORTED','Interactive CLI does not accept MCP or tool execution (PreToolUse failures were observed to allow tools)');
-      }
       if (params.context_handoff) throw new BridgeError('PTY_HANDOFF_UNAVAILABLE','Interactive CLI does not support in-turn context handoff');
       if (this.preferredTransport !== 'cli') throw new BridgeError(this.selfcheck?.cli?.code ?? 'PTY_CLI_MISSING',this.selfcheck?.cli?.error ?? 'Interactive CLI unavailable');
       prompt = preparePtyPrompt(prompt);

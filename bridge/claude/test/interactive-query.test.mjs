@@ -43,7 +43,8 @@ function fixture(t, scenario, options={}) {
         if(scenario==='interrupt') continue;
         if(scenario==='crash') {fake.stdout.write('{"event":"exit","code":1}\n');close();continue;}
         const row=(uuid,content)=>({type:'assistant',uuid,sessionId:sid,message:{role:'assistant',id:'request-1',model:'claude-haiku-5-5',content,usage:{input_tokens:42,output_tokens:4,cache_read_input_tokens:17}}});
-        fs.appendFileSync(transcript,[row('thinking',[{type:'thinking',thinking:'brief'}]),row('text',[scenario==='tool'?{type:'tool_use',id:'tool',name:'Bash'}:{type:'text',text:'OK'}])].map(r=>JSON.stringify(r)).join('\n')+'\n');
+        fs.appendFileSync(transcript,[row('thinking',[{type:'thinking',thinking:'brief'}]),row('text',[scenario==='tool'||scenario==='mcp'?{type:'tool_use',id:'tool',name:scenario==='mcp'?'mcp__harness__run_code':'Bash'}:{type:'text',text:'OK'}])].map(r=>JSON.stringify(r)).join('\n')+'\n');
+        if(scenario==='mcp') setTimeout(()=>fs.appendFileSync(transcript,[{type:'user',uuid:'result',sessionId:sid,message:{role:'user',content:[{type:'tool_result',tool_use_id:'tool',content:'ran'}]}},row('done',[{type:'text',text:'DONE'}])].map(r=>JSON.stringify(r)).join('\n')+'\n'),15);
         event('status',{usage:statusQuota({five_hour:{used_percentage:12,resets_at:1_800_000_000}})});
         event('stop');
       }cb();
@@ -81,12 +82,11 @@ test('spawns only interactive CLI, derives SDK-shaped frames and quota, then clo
   assert.equal((await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).rate_limits.five_hour.utilization,12);
   assert.deepEqual(f.inputs,[{type:'input',text:'hello',paste:true},{type:'kill'}]);
   const {args,env,settings,mcp}=f.calls[0];
-  for(const key of ['-p','--input-format','--output-format','--allowedTools']) assert.ok(!args.includes(key),key);
+  for(const key of ['-p','--input-format','--output-format']) assert.ok(!args.includes(key),key);
   assert.equal(args[args.indexOf('--tools')+1],'');
-  assert.equal(args[args.indexOf('--disallowedTools')+1],'*');
+  assert.equal(args[args.indexOf('--allowedTools')+1],'mcp__harness__*');
   assert.equal(args[args.indexOf('--setting-sources')+1],'');
   assert.equal(args[args.indexOf('--permission-mode')+1],'dontAsk');
-  assert.deepEqual(settings.permissions.deny,['*']);
   assert.deepEqual(mcp,{mcpServers:{}});
   assert.equal(env.CLAUDE_CONFIG_DIR,f.cfg);
   for(const key of ['CLAUDE_CODE_ENTRYPOINT','Claude_Config_Dir','ANTHROPIC_API_KEY','MCP_OLD']) assert.ok(!(key in env),key);
@@ -97,6 +97,19 @@ test('accepts the server extended-length cwd on Windows', { skip: process.platfo
   const frames = [];
   for await (const frame of f.query({prompt:'hello',options:{...f.options,cwd:path.toNamespacedPath(f.cwd)}})) frames.push(frame);
   assert.equal(frames.at(-1)?.subtype, 'success');
+});
+
+test('passes Harness MCP servers through and relays tool frames', async t => {
+  const f = fixture(t, 'mcp');
+  const mcpServers = { harness: { command: 'node', args: ['tools.mjs'] } };
+  const frames = await collect(f.query({prompt:'hello',options:{...f.options,mcpServers,allowedTools:['mcp__harness__*']}}));
+  assert.deepEqual(frames.map(x=>x.type),['system','assistant','assistant','user','assistant','result']);
+  assert.equal(frames.at(-1).result,'DONE');
+  const {args,settings,mcp}=f.calls[0];
+  assert.deepEqual(mcp,{mcpServers});
+  assert.equal(args[args.indexOf('--tools')+1],'');
+  assert.equal(args[args.indexOf('--allowedTools')+1],'mcp__harness__*');
+  assert.ok(!settings.hooks.PreToolUse);
 });
 
 test('resumes only the isolated transcript and does not replay old assistant rows', async t => {
@@ -143,7 +156,7 @@ test('session rejects unsupported modes, tools, forks, and steer; interrupt conf
   const s=new ClaudeBridgeSession({channel:INTERACTIVE,interactiveQuery:f.query,sdkQueryLoader:()=>assert.fail('SDK fallback'),selfCheckFn:async()=>({cli:{available:true,executable:'fake-claude.exe'},preferred_transport:'cli',warnings:[]})});
   await s.initialize({cwd:f.cwd,model:'claude-haiku-5-5'});
   await assert.rejects(s.sendTurn({prompt:'hi',transport:'sdk'}),{code:'PTY_NO_SDK_FALLBACK'});
-  await assert.rejects(s.sendTurn({prompt:'hi',mcp_servers:{harness:{}}}),{code:'PTY_TOOLS_UNSUPPORTED'});
+  await assert.rejects(s.sendTurn({prompt:'hi',context_handoff:{}}),{code:'PTY_HANDOFF_UNAVAILABLE'});
   await assert.rejects(s.sendTurn({prompt:'hi',use_safe_anchor:true}),{code:'PTY_REWIND_UNAVAILABLE'});
   await assert.rejects(s.cacheKeepalive(),{code:'PTY_KEEPALIVE_UNAVAILABLE'});
   await assert.rejects(s.sampleUsage(),{code:'PTY_FRESH_QUOTA_UNAVAILABLE'});
