@@ -1,6 +1,8 @@
 // Claude 订阅桥接会话控制器：严格 8 状态机、单一代际锁、安全异步清理、SDK 优先 + CLI 备用闪回。
 // Claude bridge session controller: strict 8-state FSM, single generation lock, awaited child-tree cleanup, SDK-first + CLI-fallback rewind.
 import { spawnHidden } from './child-process.mjs';
+import { claudeChannel, claudeProcessEnv, INTERACTIVE } from './channel.mjs';
+import { createInteractiveQuery, preparePtyPrompt } from './interactive-query.mjs';
 import { validPrompt } from './user-content.mjs';
 import { usageWindows, rateLimitWindow, mergeWindows } from './quota.mjs';
 import crypto from 'node:crypto';
@@ -199,6 +201,7 @@ export function buildSdkOptions(overrides = {}) {
     abortController,
     stderr,
     env = {},
+    channel = claudeChannel(),
     allowedTools,
     extraArgs,
     ...rest
@@ -216,7 +219,7 @@ export function buildSdkOptions(overrides = {}) {
     mcpServers: { ...mcpServers },
     includePartialMessages: true,
     extraArgs: { ...LEAN_SDK_BASELINE.extraArgs, ...(extraArgs || {}) },
-    env: { ...process.env, ...LEAN_ENV, ...env },
+    env: claudeProcessEnv({ ...process.env, ...LEAN_ENV, ...env }, channel),
     ...rest,
   };
 
@@ -252,6 +255,7 @@ export function buildCliArgs(overrides = {}) {
     resumeDropsTurn,
     allowedTools,
     streamingInput = true,
+    interactive = false,
     prompt = null,
     extraArgs = [],
   } = overrides;
@@ -277,13 +281,15 @@ export function buildCliArgs(overrides = {}) {
     }
   }
 
-  const args = ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
-  if (streamingInput) {
+  const args = interactive ? [] : ['-p', '--output-format', 'stream-json', '--verbose', '--include-partial-messages'];
+  if (streamingInput && !interactive) {
     args.push('--input-format', 'stream-json');
   }
 
   for (let i = 0; i < LEAN_CLI_BASELINE.length; i++) {
     const token = LEAN_CLI_BASELINE[i];
+    if (interactive && token === '--setting-sources') { args.push(token, ''); i++; continue; }
+    if (interactive && token === '--allowedTools') { args.push('--disallowedTools', '*'); i++; continue; }
     if (token === '--allowedTools' && allowedTools) {
       args.push('--allowedTools', allowedTools.join(','));
       i++;
@@ -296,7 +302,7 @@ export function buildCliArgs(overrides = {}) {
   if (model) args.push('--model', model);
   if (systemPrompt) args.push('--system-prompt', systemPrompt);
   if (effort !== undefined && effort !== null) args.push('--effort', String(effort));
-  if (maxThinkingTokens !== 0) args.push('--thinking-display', 'summarized');
+  if (!interactive && maxThinkingTokens !== 0) args.push('--thinking-display', 'summarized');
   if (maxThinkingTokens !== undefined && maxThinkingTokens !== null) {
     const num = Number(maxThinkingTokens);
     if (!Number.isInteger(num) || num < 0) {
@@ -319,7 +325,7 @@ export function buildCliArgs(overrides = {}) {
       args.push(s);
     }
   }
-  if (!streamingInput && typeof prompt === 'string') {
+  if (!interactive && !streamingInput && typeof prompt === 'string') {
     args.push(prompt);
   }
   return args;
@@ -359,6 +365,8 @@ export class ClaudeBridgeSession {
     this.transcriptResolver = options.transcriptResolver || null;
     this.backupDir = options.backupDir || null;
     this.env = options.env || {};
+    this.channel = options.channel ?? claudeChannel();
+    this.interactiveQuery = options.interactiveQuery ?? createInteractiveQuery({buildCliArgs,leanEnv:LEAN_ENV});
 
     // 构造期绝不因 Windows shim/.cmd 无 .exe 而抛错；交由 initialize() 自检降级
     this.#rawCliExecutable = options.cliExecutable || null;
@@ -450,6 +458,7 @@ export class ClaudeBridgeSession {
   async sampleUsage(runId) {
     const unknown = { windows: [], observed_at_ms: null, stale: true };
     if (typeof runId === 'string') return this.#turnQuotaSamples.get(runId) ?? unknown;
+    if (this.channel === INTERACTIVE) throw new BridgeError('PTY_FRESH_QUOTA_UNAVAILABLE', 'Interactive CLI can report quota only from a completed turn status line');
     if (!this.selfcheck?.sdk?.available) return unknown;
     const abortController = new AbortController();
     const input = new AsyncInputQueue();
@@ -459,7 +468,7 @@ export class ClaudeBridgeSession {
         const query = this.#sdkQuery || (await this.#sdkQueryLoader());
         if (abortController.signal.aborted) return unknown;
         q = query({ prompt: input, options: buildSdkOptions({
-          cwd: this.cwd, model: this.model, env: this.env, abortController,
+          cwd: this.cwd, model: this.model, env: this.env, channel: this.channel, abortController,
           persistSession: false,
           pathToClaudeCodeExecutable: this.#resolvedSdkExecutable(),
         }) });
@@ -716,6 +725,7 @@ export class ClaudeBridgeSession {
       const selfCheckOpts = {
         cliExecutable: this.#rawCliExecutable ?? undefined,
         cwd: this.cwd,
+        channel: this.channel,
         ...(this.#sdkModuleLoader ? { sdkModuleLoader: this.#sdkModuleLoader } : {}),
         ...(this.#sdkInspector ? { sdkInspector: this.#sdkInspector } : {}),
         ...(this.#cliRunner ? { cliRunner: this.#cliRunner } : {}),
@@ -733,7 +743,8 @@ export class ClaudeBridgeSession {
         this.cliExecutable = null;
       }
       this.preferredTransport = sc.preferred_transport;
-      this.capabilities = buildDefaultCapabilities({ rewind_available: Boolean(sc.rewind_available) });
+      this.capabilities = buildDefaultCapabilities({ rewind_available: this.channel !== INTERACTIVE && Boolean(sc.rewind_available),
+        ...(this.channel === INTERACTIVE ? {supports_vision:false,squash_strategy:'WindowHandoff'} : {}) });
       this.#setTailStripGuard(this.#tailStripGuard);
       this.#pendingStripCacheCheck = null;
       this.#lastCacheRequest = null;
@@ -750,7 +761,7 @@ export class ClaudeBridgeSession {
         capabilities: { ...this.capabilities },
         selfcheck: this.selfcheck,
         baseline: {
-          overhead: CLAUDE_FIXED_OVERHEAD,
+          overhead: this.channel === INTERACTIVE ? null : CLAUDE_FIXED_OVERHEAD,
           sdk_keys: Object.keys(LEAN_SDK_BASELINE),
           cli_flags: [...LEAN_CLI_BASELINE],
         },
@@ -770,6 +781,7 @@ export class ClaudeBridgeSession {
   }
 
   async cacheKeepalive({ timeout_ms = 60000 } = {}) {
+    if (this.channel === INTERACTIVE) throw new BridgeError('PTY_KEEPALIVE_UNAVAILABLE', 'Interactive Claude CLI has no verified ephemeral fork; keepalive is unavailable');
     if (this.#probePromise) throw new BridgeError('KEEPALIVE_BUSY', 'A keepalive is already running');
     if (this.state !== SessionState.IDLE || this.#activeReader || this.#quotaDrains.size || !this.#lastSdkOptions || !this.sessionId) {
       throw new BridgeError('KEEPALIVE_NO_BASELINE', 'An idle completed SDK turn is required');
@@ -834,7 +846,17 @@ export class ClaudeBridgeSession {
       throw err;
     }
 
-    const prompt = params.prompt;
+    let prompt = params.prompt;
+    if (this.channel === INTERACTIVE) {
+      if (params.transport && params.transport !== 'cli') throw new BridgeError('PTY_NO_SDK_FALLBACK','The interactive Claude channel does not allow SDK or print-mode fallback');
+      if (params.use_safe_anchor || params.resume_session_at || params.resumeSessionAt || params.resume_drops_turn || params.resumeDropsTurn) throw new BridgeError('PTY_REWIND_UNAVAILABLE','Interactive CLI has no verified rewind support');
+      if (Object.keys(params.mcp_servers ?? this.mcpServers ?? {}).length || (params.mcp_config_path ?? this.mcpConfigPath) || params.allowed_tools?.length) {
+        throw new BridgeError('PTY_TOOLS_UNSUPPORTED','Interactive CLI does not accept MCP or tool execution (PreToolUse failures were observed to allow tools)');
+      }
+      if (params.context_handoff) throw new BridgeError('PTY_HANDOFF_UNAVAILABLE','Interactive CLI does not support in-turn context handoff');
+      if (this.preferredTransport !== 'cli') throw new BridgeError(this.selfcheck?.cli?.code ?? 'PTY_CLI_MISSING',this.selfcheck?.cli?.error ?? 'Interactive CLI unavailable');
+      prompt = preparePtyPrompt(prompt);
+    }
     if (!validPrompt(prompt)) {
       throw new BridgeError('INVALID_ARGUMENT', 'sendTurn requires non-empty text or image content blocks');
     }
@@ -972,7 +994,9 @@ export class ClaudeBridgeSession {
     let retainChild = false;
 
     try {
-      if (turnParams.transport === 'sdk') {
+      if (this.channel === INTERACTIVE) {
+        await this.#executeSdkSegment(turnParams, turnGen, null);
+      } else if (turnParams.transport === 'sdk') {
         await this.#executeSdkTurn(turnParams, turnGen);
       } else if (turnParams.transport === 'cli') {
         const window = windowClient(turnParams.contextHandoff, turnParams.mcpServers);
@@ -1010,8 +1034,9 @@ export class ClaudeBridgeSession {
         this.#activeInputQueue?.end();
       } catch { /* ignore */ }
       try {
-        this.#activeQuery?.close?.();
-      } catch { /* ignore */ }
+        const closing = this.#activeQuery?.close?.();
+        if (this.channel === INTERACTIVE) await closing;
+      } catch { /* preserve original error */ }
       if (this.#activeChild) {
         const child = this.#activeChild;
         const owns = () => this.#turnGeneration === turnGen && this.#activeChild === child;
@@ -1205,7 +1230,8 @@ export class ClaudeBridgeSession {
   }
 
   async #executeSdkSegment(p, turnGen, control) {
-    const queryFn = this.#sdkQuery || (await this.#sdkQueryLoader());
+    const interactive = this.channel === INTERACTIVE;
+    const queryFn = interactive ? this.interactiveQuery : this.#sdkQuery || (await this.#sdkQueryLoader());
     // await loader 返回后立刻检查代际：若已过期绝不启动或发布新句柄
     if (this.#turnGeneration !== turnGen) {
       return;
@@ -1216,7 +1242,7 @@ export class ClaudeBridgeSession {
     const startupTimer = control?.candidate ? setTimeout(() => abortController.abort(), 90_000) : null;
     let detached = false;
 
-    const resolvedCli = this.#resolvedSdkExecutable();
+    const resolvedCli = interactive ? this.cliExecutable : this.#resolvedSdkExecutable();
 
     const sdkOptions = buildSdkOptions({
       cwd: this.cwd,
@@ -1231,6 +1257,7 @@ export class ClaudeBridgeSession {
       pathToClaudeCodeExecutable: resolvedCli,
       allowedTools: p.allowedTools,
       env: { ...this.env, ...(p.env || {}) },
+      channel: this.channel,
       abortController,
       ...(control ? { hooks: control.hooks } : {}),
       stderr: (chunk) => {
@@ -1242,8 +1269,8 @@ export class ClaudeBridgeSession {
 
     // Keep the exact options produced by the real-turn builder, including MCP and thinking.
     const { hooks: _turnHooks, ...cacheOptions } = sdkOptions;
-    this.#lastSdkOptions = cacheOptions;
-    const promptArg = p.streamingInput || p.quotaRunId ? inputQueue : p.prompt;
+    if (!interactive) this.#lastSdkOptions = cacheOptions;
+    const promptArg = !interactive && (p.streamingInput || p.quotaRunId) ? inputQueue : p.prompt;
     const q = queryFn({ prompt: promptArg, options: sdkOptions });
 
     // 若调用同步期内状态已被 stop() 推进，立刻关闭并丢弃，禁止写入成员句柄
@@ -1269,9 +1296,18 @@ export class ClaudeBridgeSession {
         const { value: msg, done } = await frames.next();
         if (done || this.#turnGeneration !== turnGen) break;
         const resultAt = msg?.type === 'result' ? Date.now() : null;
-        if (p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
+        if (interactive && resultAt !== null) {
+          const rate = await q.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET?.();
+          const windows = usageWindows(rate,resultAt);
+          const reading = {windows, observed_at_ms: windows.length ? resultAt : null, stale: !windows.length};
+          if (windows.length) { this.#quota = reading; this.emit('quota',reading); }
+          if (p.quotaRunId) {
+            this.#turnQuotaSamples.set(p.quotaRunId,{...reading,run_id:p.quotaRunId,boundary_at_ms:resultAt});
+            if (this.#turnQuotaSamples.size > 32) this.#turnQuotaSamples.delete(this.#turnQuotaSamples.keys().next().value);
+          }
+        } else if (!interactive && p.legacyQuotaResultPoll && ((msg?.type === 'system' && msg.subtype === 'init') || msg?.type === 'result')) {
           await this.queryUsage(msg.type === 'result');
-        } else if (p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
+        } else if (!interactive && p.pollQuota && msg?.type === 'system' && msg.subtype === 'init') {
           void this.queryUsage();
         }
         const accepted = !control || await control.frame(msg);
@@ -1284,7 +1320,7 @@ export class ClaudeBridgeSession {
           receivedResult = true;
           this.#lastSdkCost = msg.total_cost_usd ?? 0;
           this.#lastSdkModelUsage = msg.modelUsage ?? {};
-          if (accepted && p.quotaRunId) {
+          if (!interactive && accepted && p.quotaRunId) {
             detached = true;
             this.#sampleResultQuota(p.quotaRunId, resultAt, q, frames, inputQueue, abortController);
             return;
@@ -1294,7 +1330,10 @@ export class ClaudeBridgeSession {
       }
     } catch (error) {
       abortController.abort();
-      try { q.close?.(); } catch { /* preserve original error */ }
+      try {
+        const closing = q.close?.();
+        if (interactive) await closing;
+      } catch { /* preserve original error */ }
       throw error;
     } finally {
       if (startupTimer) clearTimeout(startupTimer);
@@ -1309,6 +1348,7 @@ export class ClaudeBridgeSession {
       this.state !== SessionState.STOPPING &&
       !this.activeTurn?.interrupted
     ) {
+      if (interactive) throw new BridgeError('PTY_EOF_WITHOUT_RESULT', 'Interactive Claude CLI ended without a result event');
       throw new BridgeError('SDK_EOF_WITHOUT_RESULT', 'Agent SDK stream ended without a result event');
     }
   }
@@ -1330,7 +1370,7 @@ export class ClaudeBridgeSession {
 
     const child = this.#cliSpawn(this.cliExecutable, args, {
       cwd: this.cwd,
-      env: { ...process.env, ...LEAN_ENV, ...this.env, ...(p.env || {}) },
+      env: claudeProcessEnv({ ...process.env, ...LEAN_ENV, ...this.env, ...(p.env || {}) }, this.channel),
     });
     if (this.#turnGeneration !== turnGen) {
       try {
@@ -1587,6 +1627,7 @@ export class ClaudeBridgeSession {
       system_fingerprint: turn?.systemFingerprint,
       session_id: this.sessionId,
       is_error: Boolean(turn?.resultEvent?.is_error),
+      ...(this.channel === INTERACTIVE && turn?.interrupted ? { interrupted:true } : {}),
       result_text: turn?.resultEvent?.result ?? null,
       usage,
       cache_check: cacheCheck,
@@ -1612,6 +1653,7 @@ export class ClaudeBridgeSession {
   }
 
   async steer(content) {
+    if (this.channel === INTERACTIVE) throw new BridgeError('PTY_STEER_UNAVAILABLE', 'Interactive CLI does not accept in-flight steer; stop the turn and submit a new message');
     if (this.state !== SessionState.REQUESTING && this.state !== SessionState.GATED) {
       throw new BridgeError('INVALID_STATE_FOR_STEER', `Cannot steer in state=${this.state}`, {
         state: this.state,
@@ -1651,7 +1693,7 @@ export class ClaudeBridgeSession {
 
     if (this.#activeQuery && typeof this.#activeQuery.interrupt === 'function') {
       const receipt = await this.#activeQuery.interrupt();
-      return { interrupted: true, transport: 'sdk', receipt: receipt ?? null };
+      return { interrupted: true, transport: this.channel === INTERACTIVE ? 'cli' : 'sdk', receipt: receipt ?? null };
     }
     if (this.#activeChild?.stdin && !this.#activeChild.stdin.writableEnded) {
       const reqId = `int-${crypto.randomBytes(4).toString('hex')}`;
@@ -1803,7 +1845,15 @@ export class ClaudeBridgeSession {
     this.#turnQuotaSamples.clear();
     try { abort?.abort(); } catch { /* ignore */ }
     try { queue?.end(); } catch { /* ignore */ }
-    try { query?.close?.(); } catch { /* ignore */ }
+    try {
+      const closed = query?.close?.();
+      if (this.channel === INTERACTIVE) await closed;
+    } catch (error) {
+      if (this.channel === INTERACTIVE && owns()) {
+        this.transition(SessionState.FAILED, 'pty_exit_unconfirmed');
+        throw error;
+      }
+    }
     if (!owns()) return { state: this.state };
     if (child) {
       const result = await this.#terminateActiveChildAndWait(child, owns);

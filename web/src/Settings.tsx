@@ -2,6 +2,7 @@ import { For, Show, createEffect, createMemo, createSignal, onMount, type JSX } 
 import { ChatGptLogin, type ChatGptAction } from "./ChatGptLogin.tsx";
 import { ModelChoice } from "./ModelChoice.tsx";
 import { DecisionSection } from "./DecisionSettings.tsx";
+import { ClaudeChannelSettings, type ClaudeChannel } from "./ClaudeChannelSettings.tsx";
 import { CacheKeepaliveSettings } from "./CacheKeepaliveSettings.tsx";
 import { McpSettings } from "./McpSettings.tsx";
 import type { McpConfig, McpStateResponse } from "./mcpCore.ts";
@@ -76,6 +77,8 @@ const FLAG_DESC: Record<string, string> = {
 };
 
 export interface SettingsProps {
+  loadClaudeChannel?: () => Promise<ClaudeChannel>;
+  saveClaudeChannel?: (channel: ClaudeChannel) => Promise<ClaudeChannel>;
   loadCacheKeepalive?: () => Promise<CacheKeepaliveConfig>;
   saveCacheKeepalive?: (config: CacheKeepaliveConfig) => Promise<CacheKeepaliveConfig>;
   loadMcp?: () => Promise<McpStateResponse>;
@@ -498,7 +501,8 @@ export function Settings(props: SettingsProps) {
 
             <Show when={props.section === "providers"}>
               <Show when={props.chatgptAction}>{(action) => <ChatGptLogin action={action()} canManage={props.devices.canManage} />}</Show>
-              <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
+              <Show when={props.loadClaudeChannel && props.saveClaudeChannel}><ClaudeChannelSettings load={props.loadClaudeChannel!} save={props.saveClaudeChannel!} canManage={props.devices.canManage}/></Show>
+            <ProvidersSection items={props.providers} onRecheck={(id) => void recheck(id)} busyId={checkBusy()} checkError={checkError()} canManage={props.devices.canManage} onSave={props.onSaveProvider} onDelete={props.deleteProvider} />
             </Show>
 
             <Show when={props.section === "mcp"}>

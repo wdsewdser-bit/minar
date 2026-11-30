@@ -125,6 +125,7 @@ type HandlerFn = Arc<dyn Fn(&Value, &dyn Fn(Value)) + Send + Sync>;
 
 struct MockClaudeBridgeRunner {
     recorded_rpcs: Arc<Mutex<Vec<Value>>>,
+    spawn_env: Mutex<Vec<Vec<(String, String)>>>,
     handler: HandlerFn,
     fail_spawn: Option<String>,
     killed: Arc<AtomicBool>,
@@ -135,6 +136,7 @@ impl MockClaudeBridgeRunner {
     fn new(handler: HandlerFn) -> Self {
         Self {
             recorded_rpcs: Arc::new(Mutex::new(Vec::new())),
+            spawn_env: Mutex::new(Vec::new()),
             handler,
             fail_spawn: None,
             killed: Arc::new(AtomicBool::new(false)),
@@ -145,6 +147,7 @@ impl MockClaudeBridgeRunner {
     fn failing(msg: &str) -> Self {
         Self {
             recorded_rpcs: Arc::new(Mutex::new(Vec::new())),
+            spawn_env: Mutex::new(Vec::new()),
             handler: Arc::new(|_, _| {}),
             fail_spawn: Some(msg.to_owned()),
             killed: Arc::new(AtomicBool::new(false)),
@@ -159,8 +162,9 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
         _node_bin: &Path,
         _script_path: &Path,
         _cwd: &Path,
-        _env_vars: &[(String, String)],
+        env_vars: &[(String, String)],
     ) -> Result<SpawnedClaudeBridge, ProviderError> {
+        self.spawn_env.lock().unwrap().push(env_vars.to_vec());
         if let Some(ref err) = self.fail_spawn {
             return Err(ProviderError::Transport {
                 message: err.clone(),
@@ -211,6 +215,64 @@ impl ClaudeBridgeRunner for MockClaudeBridgeRunner {
             }),
         })
     }
+}
+
+#[tokio::test]
+async fn switching_claude_sdk_labels_changes_selfcheck_spawn_env() {
+    use harness_providers::ClaudeChannel;
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        emit(json!({"type":"response","id":req["id"],"ok":true,"result": {
+            "preferred_transport":"sdk","selfcheck":{"sdk":{"available":true,"resume_session_at_supported":true}}
+        }}));
+    })));
+    let bridge = ClaudeBridge::with_runner(ClaudeBridgeConfig {
+        bridge_script: Some(PathBuf::from("fake_main.mjs")),
+        extra_env: vec![("CLAUDE_CODE_ENTRYPOINT".into(), "existing".into())],
+        ..Default::default()
+    }, runner.clone());
+    assert_eq!(bridge.channel(), ClaudeChannel::Sdk);
+    assert!(bridge.startup_self_check().await.available);
+    bridge.set_channel(ClaudeChannel::SdkHarness);
+    assert!(bridge.cached_self_check().is_none());
+    assert!(bridge.startup_self_check().await.available);
+    bridge.set_channel(ClaudeChannel::Sdk);
+    assert!(bridge.startup_self_check().await.available);
+    let envs = runner.spawn_env.lock().unwrap();
+    let value = |i: usize, key: &str| envs[i].iter().find(|(k,_)| k == key).unwrap().1.as_str();
+    assert_eq!((value(0,"HARNESS_CLAUDE_CHANNEL"),value(0,"CLAUDE_CODE_ENTRYPOINT")), ("sdk","existing"));
+    assert_eq!((value(1,"HARNESS_CLAUDE_CHANNEL"),value(1,"CLAUDE_CODE_ENTRYPOINT")), ("sdk_harness","harness"));
+    assert_eq!(value(2,"CLAUDE_CODE_ENTRYPOINT"), "existing");
+}
+
+#[tokio::test]
+async fn interactive_channel_does_not_resume_an_sdk_native_reference() {
+    use harness_providers::ClaudeChannel;
+    let runner = Arc::new(MockClaudeBridgeRunner::new(Arc::new(|req, emit| {
+        let id = &req["id"];
+        match req["op"].as_str() {
+            Some("initialize") => emit(json!({"type":"response","id":id,"ok":true,"result":{
+                "preferred_transport":"sdk","selfcheck":{"sdk":{"available":true,"resume_session_at_supported":true}}
+            }})),
+            Some("send_turn") => {
+                emit(json!({"type":"response","id":id,"ok":true,"result":{"accepted":true}}));
+                emit(json!({"type":"event","event":"turn_completed","data":{"session_id":"old-sdk-reference","is_error":false}}));
+                emit(json!({"type":"event","event":"state_changed","data":{"from":"Draining","to":"Idle"}}));
+            }
+            _ => emit(json!({"type":"response","id":id,"ok":true,"result":{}})),
+        }
+    })));
+    let bridge = ClaudeBridge::with_runner(ClaudeBridgeConfig {
+        bridge_script: Some(PathBuf::from("fake_main.mjs")), auto_strip_tail_on_idle: false, ..Default::default()
+    }, runner.clone());
+    let mut first = bridge.run_turn("session","first","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await.unwrap();
+    while let Some(frame) = std::future::poll_fn(|cx| first.as_mut().poll_next(cx)).await {
+        assert!(frame.is_ok(), "unexpected fake stream error: {frame:?}");
+    }
+    assert_eq!(bridge.claude_session_id("session").as_deref(), Some("old-sdk-reference"));
+    bridge.set_channel(ClaudeChannel::InteractiveCli);
+    let second = bridge.run_turn("session","second","claude-haiku-5-5",".",vec![],"hello",None,ThinkingLevel::Low,CancellationToken::new()).await;
+    assert!(matches!(second, Err(ProviderError::CapabilityUnsupported{capability}) if capability.contains("另一 Claude 配置目录")));
+    assert_eq!(runner.spawn_env.lock().unwrap().len(),1);
 }
 
 #[test]

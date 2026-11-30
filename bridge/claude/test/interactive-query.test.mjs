@@ -1,0 +1,157 @@
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import os from 'node:os';
+import { EventEmitter } from 'node:events';
+import { PassThrough, Writable } from 'node:stream';
+import { createInteractiveQuery, preparePtyPrompt } from '../interactive-query.mjs';
+import { samePtyPrompt, statusQuota } from '../interactive-hook.mjs';
+import { ClaudeBridgeSession, buildCliArgs, LEAN_ENV } from '../session.mjs';
+import { INTERACTIVE } from '../channel.mjs';
+import { checkInteractiveCli, runSelfCheck } from '../selfcheck.mjs';
+import { supportedModels } from '../models.mjs';
+
+function fixture(t, scenario, options={}) {
+  const root=fs.mkdtempSync(path.join(os.tmpdir(),'claude-pty-test-'));
+  const cwd=fs.realpathSync(root);
+  t.after(()=>fs.rmSync(root,{recursive:true,force:true,maxRetries:5,retryDelay:70}));
+  const env={USERPROFILE:root,PATH:'fake',CLAUDE_CODE_ENTRYPOINT:'sdk-probe',Claude_Config_Dir:'bad',ANTHROPIC_API_KEY:'synthetic',MCP_OLD:'synthetic'};
+  const calls=[];
+  const inputs=[];
+  const cfg=path.join(root,'.harness','claude-cli');
+  function spawn(bin, args, spawnOpts) {
+    const value=k=>args[args.indexOf(k)+1];
+    const sid=value(args.includes('--resume')?'--resume':'--session-id');
+    const transcript=path.join(cfg,'projects',cwd.replace(/[^a-zA-Z0-9]/g,'-'),sid+'.jsonl');
+    const events=spawnOpts.env.HARNESS_PTY_EVENTS;
+    const event=(event,extra={})=>fs.appendFileSync(events,JSON.stringify({event,session_id:sid,prompt_id:'p1',...extra})+'\n');
+    fs.mkdirSync(path.dirname(transcript),{recursive:true});
+    calls.push({bin,args,env:spawnOpts.env,settings:JSON.parse(fs.readFileSync(value('--settings'),'utf8')),mcp:JSON.parse(fs.readFileSync(value('--mcp-config'),'utf8'))});
+    const fake=new EventEmitter();
+    fake.stdout=new PassThrough();fake.stderr=new PassThrough();
+    let closed=false;
+    const close=()=>{if(!closed){closed=true;queueMicrotask(()=>fake.emit('close',0));}};
+    fake.kill=close;
+    fake.stdin=new Writable({write(chunk,_,cb){
+      for(const line of String(chunk).trim().split('\n')) {
+        const input=JSON.parse(line);inputs.push(input);
+        if(input.type==='kill') {close();continue;}
+        if(scenario==='input-timeout') continue;
+        event('prompt',{matches:scenario!=='mismatch'});
+        if(scenario==='error'||scenario==='rate') {event('failure',{kind:scenario==='rate'?'rate_limit':'overloaded'});continue;}
+        if(scenario==='interrupt') continue;
+        if(scenario==='crash') {fake.stdout.write('{"event":"exit","code":1}\n');close();continue;}
+        const row=(uuid,content)=>({type:'assistant',uuid,sessionId:sid,message:{role:'assistant',id:'request-1',model:'claude-haiku-5-5',content,usage:{input_tokens:42,output_tokens:4,cache_read_input_tokens:17}}});
+        fs.appendFileSync(transcript,[row('thinking',[{type:'thinking',thinking:'brief'}]),row('text',[scenario==='tool'?{type:'tool_use',id:'tool',name:'Bash'}:{type:'text',text:'OK'}])].map(r=>JSON.stringify(r)).join('\n')+'\n');
+        event('status',{usage:statusQuota({five_hour:{used_percentage:12,resets_at:1_800_000_000}})});
+        event('stop');
+      }cb();
+    }});
+    queueMicrotask(()=>{
+      fake.stdout.write('{"event":"started","pid":123}\n');
+      if(scenario==='trust') fs.writeFileSync(value('--screen'),'Quick safety check: Is this a project you created or one you trust?');
+      if(!['trust','startup-timeout'].includes(scenario))event('start',{transcript_path:transcript, model:'claude-haiku-5-5'});
+    });
+    return fake;
+  }
+  const query=createInteractiveQuery({buildCliArgs,leanEnv:LEAN_ENV,env,spawn,python:'fake-python',bootMs:500,promptMs:500,turnMs:1000,pollMs:5,readyMs:0,settleMs:20,killMs:250,...options});
+  return {calls,inputs,query,cwd,cfg,options:{cwd,pathToClaudeCodeExecutable:'fake-claude.exe',model:'claude-haiku-5-5',effort:'low',systemPrompt:'Reply with OK.'}};
+}
+
+const collect = async q => {const frames=[];for await(const x of q)frames.push(x);return frames;};
+
+test('normalizes bracketed-paste escape and only accepts an exact or known wrapped prompt', () => {
+  const text='中文🙂\n'+ '汉字'.repeat(3000);
+  assert.equal(preparePtyPrompt(text+'\x1b[201~'),text);
+  assert.equal(samePtyPrompt(text,'\n\n<pasted_content id="abc1">\n'+text+'\n</pasted_content id="abc1">\n'),true);
+  assert.equal(samePtyPrompt(text,'\n\n<pasted_content id="abc1">\n'+text+'X\n</pasted_content id="abc1">\n'),false);
+  for (const prefix of ['/','!','#','@']) assert.throws(()=>preparePtyPrompt('  '+prefix+' literal'),{code:'PTY_RESERVED_PREFIX'});
+  assert.throws(()=>preparePtyPrompt('embedded\x1b[A'),{code:'PTY_INVALID_PROMPT'});
+  assert.throws(()=>preparePtyPrompt([{type:'image'}]),{code:'PTY_IMAGES_UNSUPPORTED'});
+});
+
+test('spawns only interactive CLI, derives SDK-shaped frames and quota, then closes host', async t => {
+  const f=fixture(t,'ok');
+  const query=f.query({prompt:'hello',options:f.options});
+  const frames=await collect(query);
+  assert.deepEqual(frames.map(x=>x.type),['system','assistant','assistant','result']);
+  assert.equal(frames.at(-1).usage.input_tokens,42);
+  assert.equal(frames.at(-1).result,'OK');
+  assert.equal((await query.usage_EXPERIMENTAL_MAY_CHANGE_DO_NOT_RELY_ON_THIS_API_YET()).rate_limits.five_hour.utilization,12);
+  assert.deepEqual(f.inputs,[{type:'input',text:'hello',paste:true},{type:'kill'}]);
+  const {args,env,settings,mcp}=f.calls[0];
+  for(const key of ['-p','--input-format','--output-format','--allowedTools']) assert.ok(!args.includes(key),key);
+  assert.equal(args[args.indexOf('--tools')+1],'');
+  assert.equal(args[args.indexOf('--disallowedTools')+1],'*');
+  assert.equal(args[args.indexOf('--setting-sources')+1],'');
+  assert.equal(args[args.indexOf('--permission-mode')+1],'dontAsk');
+  assert.deepEqual(settings.permissions.deny,['*']);
+  assert.deepEqual(mcp,{mcpServers:{}});
+  assert.equal(env.CLAUDE_CONFIG_DIR,f.cfg);
+  for(const key of ['CLAUDE_CODE_ENTRYPOINT','Claude_Config_Dir','ANTHROPIC_API_KEY','MCP_OLD']) assert.ok(!(key in env),key);
+});
+
+test('accepts the server extended-length cwd on Windows', { skip: process.platform !== 'win32' }, async t => {
+  const f = fixture(t, 'success');
+  const frames = [];
+  for await (const frame of f.query({prompt:'hello',options:{...f.options,cwd:path.toNamespacedPath(f.cwd)}})) frames.push(frame);
+  assert.equal(frames.at(-1)?.subtype, 'success');
+});
+
+test('resumes only the isolated transcript and does not replay old assistant rows', async t => {
+  const f=fixture(t,'ok');
+  const sid='11111111-1111-4111-8111-111111111111';
+  const options={...f.options,resume:sid};
+  await assert.rejects(collect(f.query({prompt:'hello',options})),{code:'PTY_RESUME_NOT_FOUND'});
+  assert.equal(f.calls.length,0);
+  const transcript=path.join(f.cfg,'projects',f.cwd.replace(/[^a-zA-Z0-9]/g,'-'),sid+'.jsonl');
+  fs.mkdirSync(path.dirname(transcript),{recursive:true});
+  fs.writeFileSync(transcript,JSON.stringify({type:'assistant',message:{role:'assistant',id:'old',content:[{type:'text',text:'Do not replay'}]}})+'\n');
+  const frames=await collect(f.query({prompt:'hello',options}));
+  assert.equal(frames.at(-1).result,'OK');
+  assert.equal(f.calls[0].args[f.calls[0].args.indexOf('--resume')+1],sid);
+  assert.ok(!f.calls[0].args.includes('--session-id'));
+});
+
+for(const [scenario,code] of [['trust','PTY_WORKSPACE_UNTRUSTED'],['startup-timeout','PTY_START_TIMEOUT'],['input-timeout','PTY_PROMPT_TIMEOUT'],['mismatch','PTY_PROMPT_MISMATCH'],['crash','PTY_CLI_EXIT'],['error','PTY_API_FAILED'],['rate','PTY_RATE_LIMIT'],['tool','PTY_UNEXPECTED_TOOL']]) {
+  test('PTY terminates and fails explicitly: '+scenario,async t=>{
+    const f=fixture(t,scenario);
+    await assert.rejects(collect(f.query({prompt:'hello',options:f.options})),{code});
+    assert.equal(f.inputs.at(-1).type,'kill');
+    if(scenario==='trust'||scenario==='startup-timeout') assert.equal(f.inputs.length,1);
+  });
+}
+
+test('self-check no-login is explicit and does not load SDK',async t=>{
+  const f=fixture(t,'ok');
+  let count=0;
+  const options={platform:'win32',inherited:{USERPROFILE:path.dirname(path.dirname(f.cfg)),CLAUDE_CODE_ENTRYPOINT:'inherited'},
+    pythonCheck:async()=>true,cliRunner:async (_exe,args,opts)=>{
+      count++;assert.equal(opts.env.CLAUDE_CONFIG_DIR,f.cfg);assert.equal(opts.env.CLAUDE_CODE_ENTRYPOINT,undefined);
+      return args[0]==='--version'?{code:0,stdout:'2.1.332'}:{code:1,stdout:'{"loggedIn":false,"private":"NEVER PRINT"}'};
+    }};
+  const check=await checkInteractiveCli(options);
+  assert.equal(count,2);assert.equal(check.code,'PTY_LOGIN_REQUIRED');assert.match(check.error,/claude auth login/);assert.doesNotMatch(check.error,/NEVER PRINT/);
+  const selfcheck=await runSelfCheck({...options,channel:INTERACTIVE,sdkModuleLoader:()=>assert.fail('SDK fallback')});
+  assert.equal(selfcheck.preferred_transport,'none');
+  await assert.rejects(supportedModels(INTERACTIVE),/不调用 SDK/);
+});
+
+test('session rejects unsupported modes, tools, forks, and steer; interrupt confirms kill', async t=>{
+  const f=fixture(t,'interrupt');
+  const s=new ClaudeBridgeSession({channel:INTERACTIVE,interactiveQuery:f.query,sdkQueryLoader:()=>assert.fail('SDK fallback'),selfCheckFn:async()=>({cli:{available:true,executable:'fake-claude.exe'},preferred_transport:'cli',warnings:[]})});
+  await s.initialize({cwd:f.cwd,model:'claude-haiku-5-5'});
+  await assert.rejects(s.sendTurn({prompt:'hi',transport:'sdk'}),{code:'PTY_NO_SDK_FALLBACK'});
+  await assert.rejects(s.sendTurn({prompt:'hi',mcp_servers:{harness:{}}}),{code:'PTY_TOOLS_UNSUPPORTED'});
+  await assert.rejects(s.sendTurn({prompt:'hi',use_safe_anchor:true}),{code:'PTY_REWIND_UNAVAILABLE'});
+  await assert.rejects(s.cacheKeepalive(),{code:'PTY_KEEPALIVE_UNAVAILABLE'});
+  await assert.rejects(s.sampleUsage(),{code:'PTY_FRESH_QUOTA_UNAVAILABLE'});
+  const turn=await s.sendTurn({prompt:'hi'});
+  await assert.rejects(s.steer('new input'),{code:'PTY_STEER_UNAVAILABLE'});
+  const ack=await s.interrupt();
+  assert.equal(ack.transport,'cli');assert.equal(ack.receipt.mode,'process_terminated');
+  assert.equal((await turn.completion).interrupted,true);
+  assert.equal(f.inputs.at(-1).type,'kill');
+  await s.stop();
+});

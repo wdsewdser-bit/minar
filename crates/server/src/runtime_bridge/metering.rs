@@ -46,6 +46,9 @@ impl RuntimeService {
             if class == "agy" {
                 result["cache_keepalive"] = json!({"state":"stopped","reason":"AGY 不支持已验证的无历史续期，已停用保活；禁止向原会话追加保活问答","ttl_secs":300,"ttl_source":"default","count":0,"max_idle_keepalives":1});
             }
+            if class == "claude-bridge" && self.registry.claude_bridge().is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli) {
+                result["cache_keepalive"] = json!({"state":"stopped","reason":"交互式 Claude CLI 无可验证的分叉保活，已停用","count":0});
+            }
             let buckets: Vec<Value> = result["quota_buckets"]
                 .as_array()
                 .into_iter()

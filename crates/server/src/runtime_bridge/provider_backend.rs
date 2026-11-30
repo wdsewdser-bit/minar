@@ -519,6 +519,7 @@ impl RuntimeBackend for ProviderRegistry {
                 let claude = claude_bridge.ok_or_else(|| ProviderError::CapabilityUnsupported {
                     capability: "claude_bridge".to_owned(),
                 })?;
+                let interactive = claude.channel() == harness_providers::ClaudeChannel::InteractiveCli;
                 let user_turn = request.messages.iter().rev().find(|message| {
                     matches!(message.source, Provenance::User { .. })
                         || message.native_items.iter().any(|item| item.kind == "job_notification")
@@ -540,7 +541,7 @@ impl RuntimeBackend for ProviderRegistry {
                         .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
-                let window = if features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && user_turn {
+                let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && user_turn {
                     agy_mcp.pin_claude_window(&session_id, &catalog).map(|id|
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
@@ -548,7 +549,11 @@ impl RuntimeBackend for ProviderRegistry {
                     ).transpose()?
                 } else { None };
                 let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
-                harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+                if interactive {
+                    request.system_layers.push("Harness interactive CLI is text-only. No tools are available. Do not claim to have executed anything.".into());
+                } else {
+                    harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+                }
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -733,7 +738,7 @@ impl RuntimeBackend for ProviderRegistry {
                         .collect::<Vec<_>>()
                         .join("\n")
                 });
-                opts.mcp_env = Some(mcp_env);
+                opts.mcp_env = (!interactive).then_some(mcp_env);
                 opts.restore_session_id = if reset { None } else { resume_ref.clone() };
                 let stream = claude
                     .run_turn_with_options(

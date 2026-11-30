@@ -37,6 +37,7 @@ impl ProviderRegistry {
             agy_gateway: Mutex::new(None),
             agy_gateway_sidecar: None,
             claude_bridge: Mutex::new(None),
+            claude_channel_write: Mutex::new(()),
             agy_mcp: Arc::new(crate::agy_mcp::AgyMcpServer::new()),
             mcp_host: Arc::new(harness_tools::mcp::McpHost::new()),
             store: Mutex::new(None),
@@ -136,6 +137,24 @@ impl ProviderRegistry {
         self.claude_bridge.lock().expect("claude_bridge").clone()
     }
 
+    pub fn claude_channel_get(&self) -> Value {
+        json!({"channel": self.claude_bridge().map(|bridge| bridge.channel()).unwrap_or_default()})
+    }
+
+    pub fn claude_channel_set(&self, device: &Device, params: Value) -> Result<Value> {
+        device.require(harness_types::DeviceScope::Manage)?;
+        let channel: harness_providers::ClaudeChannel = serde_json::from_value(params["channel"].clone()).map_err(|_| Error::invalid())?;
+        let _write = self.claude_channel_write.lock().expect("Claude channel settings");
+        let bridge = self.claude_bridge().ok_or_else(|| Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"))?;
+        let raw = serde_json::to_string(&channel)?;
+        self.store().ok_or_else(Error::internal)?.write_with(move |tx, _| {
+            tx.execute("INSERT INTO meta(key,value_json) VALUES ('claude_channel',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json", [raw])?;
+            Ok(())
+        })?;
+        bridge.set_channel(channel);
+        Ok(json!({"channel": channel}))
+    }
+
     pub fn agy_mcp(&self) -> Arc<crate::agy_mcp::AgyMcpServer> {
         Arc::clone(&self.agy_mcp)
     }
@@ -143,6 +162,14 @@ impl ProviderRegistry {
     /// 注入 store（由 RuntimeService 装配），用于持久化后端原生会话引用。
     /// Attach the store so backend-native resume refs can be persisted and restored.
     pub fn set_store(&self, store: Store) {
+        let _channel_write = self.claude_channel_write.lock().expect("Claude channel settings");
+        if let Some(bridge) = self.claude_bridge() {
+            let channel = store.read_with(|c| {
+                let raw = c.query_row("SELECT value_json FROM meta WHERE key='claude_channel'", [], |r| r.get::<_, String>(0));
+                Ok(raw.ok().and_then(|raw| serde_json::from_str(&raw).ok()).unwrap_or_default())
+            }).unwrap_or_default();
+            bridge.set_channel(channel);
+        }
         let states = store
             .read_with(|c| {
                 let raw = c.query_row(

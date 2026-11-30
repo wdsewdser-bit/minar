@@ -824,6 +824,9 @@ output,
             let bridge = registry
                 .claude_bridge()
                 .ok_or("Claude bridge unavailable")?;
+            if bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli {
+                return Err("交互式 Claude CLI 禁止工具；无法运行带工具的 Claude 子代理，请使用 SDK 通道".into());
+            }
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let mut options = ClaudeTurnOptions::with_thinking(thinking);
             options.effort_levels = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)

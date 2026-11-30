@@ -7,6 +7,25 @@ use crate::Error;
 
 pub(super) const ROUTES: &[Route] = &[
     Route::runtime(
+        ClaudeChannelGet, Read,
+        handler!(|server, _, _, _| match &server.runtime {
+            Some(rt) => Ok(rt.registry.claude_channel_get()),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
+        ClaudeChannelSet, Manage,
+        handler!(|server, device, _, params| match &server.runtime {
+            Some(rt) => {
+                let before = rt.registry.claude_channel_get();
+                let saved = rt.registry.claude_channel_set(device, params)?;
+                if saved != before { rt.registry.refresh_claude_catalog().await; }
+                Ok(saved)
+            },
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
         TierList,
         Read,
         handler!(|server, _, _, _| match &server.runtime {

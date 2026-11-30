@@ -1321,6 +1321,12 @@ export function App() {
                 activePreset={state().activePreset}
                 advertisedMethods={state().connection.advertisedMethods}
                 unsupportedMethods={state().connection.unsupportedMethods}
+                loadClaudeChannel={async () => (await client.call<{channel:import("./ClaudeChannelSettings.tsx").ClaudeChannel}>("claude.channel.get",{})).channel}
+                saveClaudeChannel={async channel => {
+                  const saved = await client.call<{channel:typeof channel}>("claude.channel.set",{channel});
+                  void safeRpc(refreshProviders);
+                  return saved.channel;
+                }}
                 loadCacheKeepalive={async () => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.get",{})).config}
                 saveCacheKeepalive={async config => (await client.call<{config:import("./cacheKeepaliveCore.ts").CacheKeepaliveConfig}>("cache.keepalive.set",{config})).config}
                 loadMcp={async () => await client.call<import("./mcpCore.ts").McpStateResponse>("mcp.get", {})}

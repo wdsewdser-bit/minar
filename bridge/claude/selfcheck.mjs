@@ -1,6 +1,8 @@
 // 启动自检：用 require.resolve/import.meta.resolve 定位 SDK、禁止 cmd.exe 拼接、shim 解析失败不阻断 SDK。
 // Startup self-check: locate SDK via require.resolve/import.meta.resolve, forbid cmd.exe, non-fatal shim fallback for SDK.
 import { execFileHidden } from './child-process.mjs';
+import { claudeChannel, claudeProcessEnv, INTERACTIVE } from './channel.mjs';
+import { checkPtyPython, interactiveEnv, INTERACTIVE_LOGIN } from './interactive-env.mjs';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -34,8 +36,8 @@ function resolveCmdShimToExe(cmdPath) {
   return null;
 }
 
-export function resolveClaudeExecutable(explicitPath = null) {
-  const rawCandidate = explicitPath || process.env.CLAUDE_EXE || null;
+export function resolveClaudeExecutable(explicitPath = null, inheritedOverride = true) {
+  const rawCandidate = explicitPath || (inheritedOverride ? process.env.CLAUDE_EXE : null) || null;
 
   if (process.platform !== 'win32') {
     return rawCandidate || 'claude';
@@ -78,9 +80,9 @@ export function resolveClaudeExecutable(explicitPath = null) {
  * 无异常安全解析 claude 可执行文件路径：shim 找不到 .exe 时不抛错，交由自检标记 CLI 不可用。
  * Non-throwing wrapper for resolveClaudeExecutable so constructor never aborts SDK startup on bad shims.
  */
-export function safeResolveClaudeExecutable(explicitPath = null) {
+export function safeResolveClaudeExecutable(explicitPath = null, inheritedOverride = true) {
   try {
-    return { executable: resolveClaudeExecutable(explicitPath), unsafeError: null };
+    return { executable: resolveClaudeExecutable(explicitPath, inheritedOverride), unsafeError: null };
   } catch (err) {
     return { executable: null, unsafeError: err.message, candidate: explicitPath || process.env.CLAUDE_EXE || null };
   }
@@ -221,7 +223,7 @@ export async function checkCliAvailability(options = {}) {
     cwd = os.tmpdir(),
   } = options;
 
-  const isolatedEnv = { ...process.env, ...SELFCHECK_LEAN_ENV };
+  const isolatedEnv = claudeProcessEnv({ ...process.env, ...SELFCHECK_LEAN_ENV }, options.channel ?? claudeChannel());
   const verRes = await cliRunner(cliExecutable, ['--version'], { timeoutMs, env: isolatedEnv, cwd });
   if (verRes.spawnError || (verRes.code !== 0 && !verRes.stdout.trim())) {
     return {
@@ -292,7 +294,35 @@ function checkTranscriptStripReadiness() {
   }
 }
 
+export async function checkInteractiveCli({cliExecutable, cliRunner=defaultCliRunner, timeoutMs=5000, inherited=process.env, platform=process.platform, pythonCheck=checkPtyPython}={}) {
+  const failure = (code,error) => ({available:false,code,error,resume_session_at_supported:false});
+  if (platform !== 'win32') return failure('PTY_PLATFORM_UNSUPPORTED','Interactive Claude CLI requires Windows ConPTY');
+  const resolved=safeResolveClaudeExecutable(cliExecutable, false);
+  if (!resolved.executable) return failure('PTY_CLI_MISSING','Install the official Claude CLI executable');
+  let env;
+  try { env=interactiveEnv(SELFCHECK_LEAN_ENV,inherited); }
+  catch (error) { return failure(error.code,error.message); }
+  const opts={env,cwd:os.tmpdir(),timeoutMs,input:''};
+  const [version,auth,python]=await Promise.all([
+    cliRunner(resolved.executable,['--version'],opts),
+    cliRunner(resolved.executable,['auth','status','--json'],opts),
+    pythonCheck(opts),
+  ]);
+  if (version.code !== 0) return failure('PTY_CLI_MISSING','Install the official Claude CLI executable on this machine');
+  let loggedIn=false;
+  try {loggedIn=JSON.parse(auth.stdout)?.loggedIn===true;} catch { /* never expose authentication output */ }
+  if (!loggedIn || auth.code !== 0) return failure('PTY_LOGIN_REQUIRED','请在 PowerShell 登录独立 Claude 配置：'+INTERACTIVE_LOGIN);
+  if (!python) return failure('PTY_PYTHON_MISSING','Interactive Claude CLI requires a native python.exe on PATH');
+  return {available:true,executable:resolved.executable,version:version.stdout.match(/\d+\.\d+\.\d+/)?.[0]??null,resume_session_at_supported:false};
+}
+
 export async function runSelfCheck(options = {}) {
+  if ((options.channel ?? claudeChannel()) === INTERACTIVE) {
+    const cli=await checkInteractiveCli(options);
+    return {checked_at:Date.now(),sdk:{available:false,error:'disabled in interactive mode'},cli,
+      rewind_available:false, preferred_transport:cli.available?'cli':'none', can_tail_strip_thinking:false,
+      warnings:[{code:cli.code??'INTERACTIVE_CLI_DEGRADED',message:cli.error??'Interactive CLI: text only; no tools, rewind, fork, keepalive, or in-turn handoff.'}]};
+  }
   const {
     sdkModuleLoader,
     sdkInspector,
@@ -305,7 +335,7 @@ export async function runSelfCheck(options = {}) {
 
   const [sdk, cli] = await Promise.all([
     checkSdkAvailability({ sdkModuleLoader, sdkInspector, sdkDirResolver }),
-    checkCliAvailability({ cliExecutable, cliRunner, timeoutMs, cwd }),
+    checkCliAvailability({ cliExecutable, cliRunner, timeoutMs, cwd, channel: options.channel }),
   ]);
 
   const warnings = [];

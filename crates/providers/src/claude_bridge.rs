@@ -44,6 +44,26 @@ pub const CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS: u64 = 870;
 pub const CLAUDE_RESUME_FIXED_DELTA_TOKENS: u64 = 620;
 pub const CLAUDE_CACHE_TTL_SECS: u64 = 3600;
 
+/// Machine-wide native Claude channel. The SDK choices share one transcript directory.
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClaudeChannel {
+    #[default]
+    Sdk,
+    SdkHarness,
+    InteractiveCli,
+}
+
+impl ClaudeChannel {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Sdk => "sdk",
+            Self::SdkHarness => "sdk_harness",
+            Self::InteractiveCli => "interactive_cli",
+        }
+    }
+}
+
 /// Claude 桥接配置 / Configuration for `ClaudeBridge`.
 #[derive(Clone, Debug)]
 pub struct ClaudeBridgeConfig {
@@ -391,6 +411,7 @@ fn is_auth_error_text(text: &str) -> bool {
         || lower.contains("authentication")
         || lower.contains("invalid api key")
         || lower.contains("login required")
+        || lower.contains("pty_login_required")
 }
 
 fn sanitize_path_token(raw: &str) -> String {
@@ -525,6 +546,9 @@ pub fn parse_selfcheck_from_init_result(
     }
     let mut caps = RequestCapabilities::claude_subscription();
     caps.squash_strategy = SquashStrategy::ResumeSessionAt;
+    if let Some(vision) = result["capabilities"]["supports_vision"].as_bool() {
+        caps.supports_vision = vision;
+    }
     caps.rewind_available = rewind_available;
     caps.can_tail_strip_thinking = cap_tail_strip;
     caps.thinking_counts_in_later_input = !cap_tail_strip;
@@ -1823,6 +1847,8 @@ struct ClaudeSessionState {
     pending_warnings: Vec<ClaudeSelfCheckWarning>,
     emitted_startup_warnings: bool,
     process: Option<Arc<BridgeProcessClient>>,
+    process_channel: ClaudeChannel,
+    process_selfcheck: Option<ClaudeSelfCheckReport>,
     mcp_config_file: Option<PathBuf>,
 }
 
@@ -1874,9 +1900,11 @@ impl Stream for ChannelBackendStream {
 /// Claude 官方订阅桥接 Rust 控制器 / Official Claude subscription bridge controller.
 pub struct ClaudeBridge {
     config: ClaudeBridgeConfig,
+    channel: Arc<Mutex<ClaudeChannel>>,
     runner: Arc<dyn ClaudeBridgeRunner>,
     startup_selfcheck: Arc<Mutex<Option<ClaudeSelfCheckReport>>>,
     quota: Arc<Mutex<Value>>,
+    interactive_quota: Arc<Mutex<Value>>,
     capabilities: Arc<Mutex<RequestCapabilities>>,
     concurrency: Arc<Semaphore>,
     sessions: Arc<Mutex<HashMap<String, Arc<ClaudeSessionEntry>>>>,
@@ -1898,9 +1926,11 @@ impl ClaudeBridge {
         }
         Self {
             config,
+            channel: Default::default(),
             runner,
             startup_selfcheck: Arc::new(Mutex::new(None)),
             quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
+            interactive_quota: Arc::new(Mutex::new(json!({"windows":[],"observed_at_ms":null,"stale":true}))),
             capabilities: Arc::new(Mutex::new(caps)),
             concurrency: Arc::new(Semaphore::new(permits)),
             sessions: Arc::new(Mutex::new(HashMap::new())),
@@ -1909,36 +1939,45 @@ impl ClaudeBridge {
         }
     }
 
-    pub fn cached_usage(&self)->Value {self.quota.lock().expect("quota").clone()}
+    fn channel_quota(&self, channel: ClaudeChannel) -> &Arc<Mutex<Value>> {
+        if channel == ClaudeChannel::InteractiveCli { &self.interactive_quota } else { &self.quota }
+    }
+    pub fn cached_usage(&self)->Value {self.channel_quota(self.channel()).lock().expect("quota").clone()}
     /// A single uncached account sample, using only an existing session's bridge.
     /// This off-path sampler never holds session state while querying the bridge.
     pub async fn sample_turn_quota(&self, session_id: &str, run_id: &str) -> Option<Value> {
         let entry = self.sessions.lock().expect("sessions").get(session_id)?.clone();
-        let process = tokio::time::timeout(Duration::from_millis(100), entry.state.lock())
-            .await.ok()?.process.clone()?;
+        let channel = self.channel();
+        let process = {
+            let state = tokio::time::timeout(Duration::from_millis(100), entry.state.lock()).await.ok()?;
+            if state.process_channel != channel { return None; }
+            state.process.clone()?
+        };
         let value = process.call_rpc("usage", json!({"fresh": true, "run_id": run_id}), Duration::from_secs(2)).await.ok()?;
         if value["stale"] == false {
-            update_quota_cache(&self.quota, &value);
+            update_quota_cache(self.channel_quota(channel), &value);
         }
         Some(value)
     }
 
     pub async fn refresh_usage(&self) {
         let entries:Vec<_>=self.sessions.lock().expect("sessions").values().cloned().collect();
-        let process=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
+        let channel = self.channel();
+        let quota = self.channel_quota(channel);
+        let process=entries.into_iter().find_map(|entry|entry.state.try_lock().ok().filter(|g|g.process_channel==channel).and_then(|g|g.process.clone()).filter(|p|!p.is_closed()));
         if let Some(p)=process {
             match p.call_rpc("usage",json!({}),Duration::from_secs(2)).await {
-                Ok(value)=>update_quota_cache(&self.quota,&value),
-                Err(_)=>self.quota.lock().expect("quota")["stale"]=json!(true),
+                Ok(value)=>update_quota_cache(quota,&value),
+                Err(_)=>quota.lock().expect("quota")["stale"]=json!(true),
             }
-        } else {self.quota.lock().expect("quota")["stale"]=json!(true);}
+        } else {quota.lock().expect("quota")["stale"]=json!(true);}
     }
     pub fn config(&self) -> &ClaudeBridgeConfig {
         &self.config
     }
 
     pub fn check_dependencies(&self) -> Option<String> {
-        check_bridge_dependencies(self.config.bridge_script.as_deref())
+        if self.channel() == ClaudeChannel::InteractiveCli { None } else { check_bridge_dependencies(self.config.bridge_script.as_deref()) }
     }
 
     pub fn capabilities(&self) -> RequestCapabilities {
@@ -1969,29 +2008,56 @@ impl ClaudeBridge {
         self.record_selfcheck(report)
     }
 
-    fn build_spawn_env(&self) -> Vec<(String, String)> {
+    pub fn channel(&self) -> ClaudeChannel {
+        *self.channel.lock().expect("Claude channel")
+    }
+
+    pub fn set_channel(&self, next: ClaudeChannel) {
+        let mut channel = self.channel.lock().expect("Claude channel");
+        if *channel != next {
+            *channel = next;
+            *self.startup_selfcheck.lock().expect("startup_selfcheck") = None;
+            let mut caps = RequestCapabilities::claude_subscription();
+            if next == ClaudeChannel::InteractiveCli { caps.supports_vision = false; }
+            caps.rewind_available = false;
+            caps.can_tail_strip_thinking = false;
+            *self.capabilities.lock().expect("capabilities") = caps;
+        }
+    }
+
+    fn build_spawn_env(&self, channel: ClaudeChannel) -> Vec<(String, String)> {
         let mut env = self.config.extra_env.clone();
-        if let Some(dir) = self.config.claude_config_dir.as_deref() {
+        if let Some(dir) = self.config.claude_config_dir.as_deref().filter(|_| channel != ClaudeChannel::InteractiveCli) {
             env.push((
                 "CLAUDE_CONFIG_DIR".to_owned(),
                 dir.to_string_lossy().into_owned(),
             ));
+        }
+        env.retain(|(key, _)| !key.eq_ignore_ascii_case("HARNESS_CLAUDE_CHANNEL") &&
+            (channel != ClaudeChannel::SdkHarness || !key.eq_ignore_ascii_case("CLAUDE_CODE_ENTRYPOINT")));
+        env.push(("HARNESS_CLAUDE_CHANNEL".to_owned(), channel.as_str().to_owned()));
+        if channel == ClaudeChannel::SdkHarness {
+            env.push(("CLAUDE_CODE_ENTRYPOINT".to_owned(), "harness".to_owned()));
         }
         env
     }
 
     /// 启动时自检：探测 SDK 与 CLI 可用性及 `resumeSessionAt` 支持度；失败时明确记录退化原因，绝不静默。
     pub fn startup_self_check(&self) -> BoxFuture<ClaudeSelfCheckReport> {
+        let channel_guard = self.channel.lock().expect("Claude channel");
         if let Some(cached) = self.cached_self_check() {
             return Box::pin(async move { cached });
         }
+        let channel = *channel_guard;
+        drop(channel_guard);
+        let selected = Arc::clone(&self.channel);
         let config = self.config.clone();
         let runner = Arc::clone(&self.runner);
         let cwd = std::env::current_dir().unwrap_or_else(|_| std::env::temp_dir());
-        let env_vars = self.build_spawn_env();
+        let env_vars = self.build_spawn_env(channel);
         let selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let caps_arc = Arc::clone(&self.capabilities);
-        let quota=Arc::clone(&self.quota);
+        let quota=Arc::clone(self.channel_quota(channel));
 
         Box::pin(async move {
             let node_bin = resolve_node_bin(config.node_bin.as_deref());
@@ -2023,8 +2089,10 @@ impl ClaudeBridge {
                     rep
                 }
             };
-            *caps_arc.lock().expect("capabilities") = report.capabilities.clone();
-            *selfcheck_arc.lock().expect("startup_selfcheck") = Some(report.clone());
+            if *selected.lock().expect("Claude channel") == channel {
+                *caps_arc.lock().expect("capabilities") = report.capabilities.clone();
+                *selfcheck_arc.lock().expect("startup_selfcheck") = Some(report.clone());
+            }
             report
         })
     }
@@ -2229,6 +2297,8 @@ impl ClaudeBridge {
                         pending_warnings: Vec::new(),
                         emitted_startup_warnings: false,
                         process: None,
+                        process_channel: ClaudeChannel::default(),
+                        process_selfcheck: None,
                         mcp_config_file: None,
                     }),
                     tail_strip_guard: Mutex::new(TailStripGuard::default()),
@@ -2458,10 +2528,21 @@ impl ClaudeBridge {
     /// Ephemeral SDK fork. Shares the real-turn start gate; never changes native refs or emits model messages.
     pub fn cache_keepalive(&self, session_id: &str) -> BoxFuture<Result<(TokenUsage, Option<f64>, Option<u64>), ProviderError>> {
         let entry=self.sessions.lock().expect("sessions").get(session_id).cloned();
+        let selected=Arc::clone(&self.channel);
         Box::pin(async move {
             let entry=entry.ok_or_else(||ProviderError::Protocol{message:"keepalive has no live SDK baseline".into()})?;
             let gate=entry.state.lock().await.start_gate.clone(); let _lock=gate.lock().await;
-            let client=entry.state.lock().await.process.clone().ok_or_else(||ProviderError::Protocol{message:"keepalive bridge closed".into()})?;
+            let client = {
+                let state = entry.state.lock().await;
+                let channel = *selected.lock().expect("Claude channel");
+                if channel == ClaudeChannel::InteractiveCli {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI has no verified ephemeral fork; keepalive unavailable".into() });
+                }
+                if state.process_channel != channel {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "keepalive requires a completed turn on the selected Claude channel".into() });
+                }
+                state.process.clone().ok_or_else(|| ProviderError::Protocol { message: "keepalive bridge closed".into() })?
+            };
             let value=client.call_rpc("cache_keepalive",json!({"timeout_ms":60000}),Duration::from_secs(70)).await?;
             Ok((parse_claude_usage(&value["usage"],&QuotaBucketId::new("claude:weekly")),value["cost_usd"].as_f64(),value["max_output_tokens"].as_u64()))
         })
@@ -2491,12 +2572,20 @@ impl ClaudeBridge {
         let active_turns = Arc::clone(&self.active_turns);
         let session_entry =
             self.ensure_session_entry(&session_id, &model_id, &workspace_root, &system_layers);
-        let env_vars = self.build_spawn_env();
+        let selected = Arc::clone(&self.channel);
+        let channel = self.channel();
+        let env_vars = self.build_spawn_env(channel);
         let startup_selfcheck_arc = Arc::clone(&self.startup_selfcheck);
         let capabilities_arc = Arc::clone(&self.capabilities);
-        let quota=Arc::clone(&self.quota);
+        let quota=Arc::clone(self.channel_quota(channel));
 
         Box::pin(async move {
+            let publish_check = |report: &ClaudeSelfCheckReport| {
+                if *selected.lock().expect("Claude channel") == channel {
+                    *capabilities_arc.lock().expect("capabilities") = report.capabilities.clone();
+                    *startup_selfcheck_arc.lock().expect("startup_selfcheck") = Some(report.clone());
+                }
+            };
             let start_gate = session_entry.state.lock().await.start_gate.clone();
             let _start_guard = start_gate.lock().await;
             let prev_turn = {
@@ -2565,7 +2654,26 @@ impl ClaudeBridge {
                 }
             }
 
-            let needs_spawn = guard.process.as_ref().is_none_or(|p| p.is_closed());
+            if channel == ClaudeChannel::InteractiveCli {
+                if options.mcp_env.is_some() || options.context_handoff.is_some() {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI cannot safely run tools or in-turn handoff; select an SDK channel".into() });
+                }
+                if !options.image_content.is_empty() || options.resume_session_at.is_some() || options.use_safe_anchor || guard.pending_rewind.is_some() {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "Interactive Claude CLI does not support images or rewind; select an SDK channel".into() });
+                }
+            }
+            if let Some(native) = guard.claude_session_id.as_deref() {
+                let interactive = channel == ClaudeChannel::InteractiveCli;
+                let known_other_profile = guard.process_selfcheck.is_some()
+                    && (guard.process_channel == ClaudeChannel::InteractiveCli) != interactive;
+                let is_interactive_transcript = std::env::var_os("USERPROFILE").map(PathBuf::from)
+                    .and_then(|home| resolve_claude_transcript_path(native, Path::new(&guard.workspace_root), Some(&home.join(".harness").join("claude-cli"))))
+                    .is_some_and(|p| p.is_file());
+                if known_other_profile || (!interactive && is_interactive_transcript) {
+                    return Err(ProviderError::CapabilityUnsupported { capability: "旧会话属于另一 Claude 配置目录；请切回原通道或新建 Harness 会话 / Native conversation belongs to a different Claude profile".into() });
+                }
+            }
+            let needs_spawn = guard.process_channel != channel || guard.process.as_ref().is_none_or(|p| p.is_closed());
             let mut recovery_warning = None;
             let mut recovery_input = None;
             if needs_spawn {
@@ -2581,7 +2689,7 @@ impl ClaudeBridge {
             let mcp_bundle = build_mcp_bundle(
                 &session_id,
                 &config,
-                options.mcp_env.as_ref(),
+                options.mcp_env.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli),
                 &mut guard.mcp_config_file,
             )?;
 
@@ -2590,8 +2698,7 @@ impl ClaudeBridge {
                 let script = config.bridge_script.as_deref().ok_or_else(|| {
                     let msg = "claude-bridge script (bridge/claude/main.mjs) not found".to_owned();
                     let degraded = ClaudeSelfCheckReport::degraded(msg.clone());
-                    *capabilities_arc.lock().expect("capabilities") = degraded.capabilities.clone();
-                    *startup_selfcheck_arc.lock().expect("startup_selfcheck") = Some(degraded);
+                    publish_check(&degraded);
                     ProviderError::Protocol { message: msg }
                 })?;
                 let node_bin = resolve_node_bin(config.node_bin.as_deref());
@@ -2599,9 +2706,7 @@ impl ClaudeBridge {
                     Ok(s) => s,
                     Err(e) => {
                         let degraded = ClaudeSelfCheckReport::degraded(e.to_string());
-                        *capabilities_arc.lock().expect("capabilities") =
-                            degraded.capabilities.clone();
-                        *startup_selfcheck_arc.lock().expect("startup_selfcheck") = Some(degraded);
+                        publish_check(&degraded);
                         return Err(e);
                     }
                 };
@@ -2638,17 +2743,14 @@ impl ClaudeBridge {
                         let degraded = ClaudeSelfCheckReport::degraded(format!(
                             "claude-bridge initialize failed: {e}"
                         ));
-                        *capabilities_arc.lock().expect("capabilities") =
-                            degraded.capabilities.clone();
-                        *startup_selfcheck_arc.lock().expect("startup_selfcheck") = Some(degraded);
+                        publish_check(&degraded);
                         return Err(e);
                     }
                 };
 
                 let report =
                     parse_selfcheck_from_init_result(&init_res, config.enable_thinking_tail_strip);
-                *capabilities_arc.lock().expect("capabilities") = report.capabilities.clone();
-                *startup_selfcheck_arc.lock().expect("startup_selfcheck") = Some(report.clone());
+                publish_check(&report);
                 guard.pending_warnings = report.warnings.clone();
                 guard.emitted_startup_warnings = false;
 
@@ -2664,6 +2766,8 @@ impl ClaudeBridge {
                 }
 
                 guard.process = Some(client);
+                guard.process_channel = channel;
+                guard.process_selfcheck = Some(report);
             }
 
             let client = guard
@@ -2684,13 +2788,11 @@ impl ClaudeBridge {
                 .clone()
                 .or_else(|| queued_rewind.and_then(|r| r.system_squash));
 
-            let active_caps = capabilities_arc.lock().expect("capabilities").clone();
+            let active_caps = &guard.process_selfcheck.as_ref().expect("live Claude selfcheck").capabilities;
             if (effective_resume_at.is_some() || options.use_safe_anchor)
                 && !active_caps.rewind_available
             {
-                let reason = startup_selfcheck_arc
-                    .lock()
-                    .expect("startup_selfcheck")
+                let reason = guard.process_selfcheck
                     .as_ref()
                     .and_then(|r| r.error.clone())
                     .unwrap_or_else(|| {
@@ -2731,7 +2833,7 @@ impl ClaudeBridge {
                 turn_params["streaming_input"]=json!(true);
             }
             if let Some(ttl)=options.cache_ttl_secs {turn_params["env"]=json!({"CLAUDE_CODE_PROMPT_CACHE_TTL":if ttl==3600{"1h"}else{"5m"}});}
-            if let Some(handoff)=&options.context_handoff { turn_params["context_handoff"]=handoff.0.clone(); }
+            if let Some(handoff)=options.context_handoff.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli) { turn_params["context_handoff"]=handoff.0.clone(); }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }
@@ -2763,7 +2865,7 @@ impl ClaudeBridge {
 
             let turn_tool_cancel = CancellationToken::new();
             let turn_tool_guard = turn_tool_cancel.clone().drop_guard();
-            if let Some(ref mcp) = options.mcp_env {
+            if let Some(mcp) = options.mcp_env.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli) {
                 if let Some(ref cb) = mcp.on_turn_tool_cancel {
                     cb(turn_tool_cancel.clone());
                 }
@@ -2971,7 +3073,7 @@ impl ClaudeBridge {
                             if is_idle_transition && !terminal_fault {
                                 reached_idle = true;
                                 let live_caps = capabilities_bg.lock().expect("capabilities").clone();
-                                let can_strip = config.enable_thinking_tail_strip
+                                let can_strip = channel != ClaudeChannel::InteractiveCli && config.enable_thinking_tail_strip
                                     && strip_for_turn
                                     && config.auto_strip_tail_on_idle
                                     && session_entry_bg.apply_capabilities(live_caps).can_tail_strip_thinking;

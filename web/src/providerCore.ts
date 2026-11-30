@@ -158,6 +158,15 @@ export function normalizeTarget(t: TierBindingTarget, p?: ProviderStatus, pool?:
 }
 /** 给出可操作说明；原始信息只在折叠详情中显示 / Actionable summaries; raw diagnostics stay collapsed. */
 export function explainError(raw: string): string {
+  // 交互式通道的 PTY_* 错误自带可操作的说明，不能归成网络超时 / PTY_* errors carry actionable text; never report them as network timeouts.
+  const pty = raw.match(/\[(PTY_[A-Z_]+)\]\s*([\s\S]*)/);
+  if (pty) {
+    if (pty[1] === "PTY_WORKSPACE_UNTRUSTED") {
+      const dir = pty[2].split("Directory: ")[1]?.trim();
+      return `交互式 CLI 尚未信任此目录${dir ? `（${dir}）` : ""}。请在该目录打开 PowerShell，运行 $env:CLAUDE_CONFIG_DIR = Join-Path $env:USERPROFILE ".harness/claude-cli"; claude，亲自确认信任后重试`;
+    }
+    return `交互式 Claude CLI：${pty[2].trim() || pty[1]}`;
+  }
   if (/NOTHING_TO_REVERT/.test(raw)) return "没有可回退的内容";
   if (/NOTHING_TO_UNDO/.test(raw)) return "没有可撤销的回退（发出新消息后不能再撤销）";
   if (/reasoning_extraction|safeguards flagged/i.test(raw)) return "所选模型拒绝了后续请求（安全策略），不是发送或网络超时；可在新会话重述请求";

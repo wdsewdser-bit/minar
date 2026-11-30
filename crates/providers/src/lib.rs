@@ -43,7 +43,7 @@ pub use agy_bridge::{
     HARNESS_MCP_SERVER_NAME,
 };
 pub use claude_bridge::{
-    ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeMcpSessionEnv,
+    ClaudeBridge, ClaudeBridgeConfig, ClaudeBridgeRunner, ClaudeChannel, ClaudeMcpSessionEnv,
     ClaudeSelfCheckReport, ClaudeSelfCheckWarning, ClaudeStreamParser, ClaudeTailStripResult,
     ClaudeTurnOptions, SpawnedClaudeBridge, CLAUDE_CACHE_TTL_SECS,
     CLAUDE_FIRST_TURN_FIXED_PREFIX_TOKENS, CLAUDE_RESUME_FIXED_DELTA_TOKENS,

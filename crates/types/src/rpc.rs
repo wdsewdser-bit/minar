@@ -213,6 +213,8 @@ rpc_methods! {
     DecisionSet => "decision.set",
     /// 预热决策 API 连接池，无参数、立即返回 / Warm the decision pool; no params, returns at once.
     DecisionWarm => "decision.warm",
+    ClaudeChannelGet => "claude.channel.get",
+    ClaudeChannelSet => "claude.channel.set",
     CacheKeepaliveGet => "cache.keepalive.get",
     CacheKeepaliveSet => "cache.keepalive.set",
     AuthLoginStart => "auth.login.start",

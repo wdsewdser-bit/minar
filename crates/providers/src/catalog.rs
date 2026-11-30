@@ -63,8 +63,9 @@ pub fn models_url(p: &ProviderConfig) -> String {
     if p.kind=="deepseek" || base.ends_with("/v1") {format!("{base}/models")} else {format!("{base}/v1/models")}
 }
 
-fn cli(program: &str, args: &[&str]) -> Result<String,String> {
+fn cli(program: &str, args: &[&str], channel: crate::ClaudeChannel) -> Result<String,String> {
     let mut cmd = if cfg!(windows) {let mut c=harness_process::command("cmd.exe");c.args(["/D","/C",program]);c} else {harness_process::command(program)};
+    if channel == crate::ClaudeChannel::SdkHarness { cmd.env("CLAUDE_CODE_ENTRYPOINT", "harness"); }
     let out=cmd.args(args).output().map_err(|_|format!("找不到 {program} CLI / CLI not installed"))?;
     if !out.status.success() { return Err(format!("{program} 未登录或命令失败，请运行 {program} {} / Login or CLI check failed",if program=="claude" {"auth login"} else {"login"})); }
     String::from_utf8(out.stdout).map_err(|_|"CLI 输出不是 UTF-8 / Invalid CLI output".into())
@@ -86,10 +87,10 @@ pub fn discovered_claude_models(raw:&Value)->Vec<String> {
     }
     models
 }
-async fn claude_models() -> Result<(Vec<String>,Value),String> {
+async fn claude_models(channel: crate::ClaudeChannel) -> Result<(Vec<String>,Value),String> {
     let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
     let mut command=tokio::process::Command::from(harness_process::command("node"));
-    command.arg(script).kill_on_drop(true);
+    command.arg(script).env("HARNESS_CLAUDE_CHANNEL", channel.as_str()).kill_on_drop(true);
     // Subscription discovery must not inherit the caller's unrelated native API overrides.
     for key in ["ANTHROPIC_AUTH_TOKEN","ANTHROPIC_API_KEY","ANTHROPIC_BASE_URL","ANTHROPIC_DEFAULT_HAIKU_MODEL","ANTHROPIC_DEFAULT_OPUS_MODEL","ANTHROPIC_DEFAULT_SONNET_MODEL","ANTHROPIC_MODEL","ANTHROPIC_SMALL_FAST_MODEL","CLAUDE_CODE_SUBAGENT_MODEL"] {command.env_remove(key);}
     let output=tokio::time::timeout(Duration::from_secs(15),command.output()).await.map_err(|_|"模型发现超时".to_owned())?.map_err(|_|"SDK模型发现启动失败".to_owned())?;
@@ -190,15 +191,15 @@ pub async fn inspect(p: &ProviderConfig) -> Value {
 }
 
 pub async fn inspect_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, false).await
+    inspect_with_clock_options(p, clock, false, crate::ClaudeChannel::default()).await
 }
 
 /// 重新检测入口：对 AGY 额外执行 `agy models` 拉取最新模型列表。
 pub async fn inspect_recheck_with_clock(p: &ProviderConfig, clock: &dyn harness_types::Clock) -> Value {
-    inspect_with_clock_options(p, clock, true).await
+    inspect_with_clock_options(p, clock, true, crate::ClaudeChannel::default()).await
 }
 
-async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool) -> Value {
+pub async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_types::Clock, discover_agy: bool, channel: crate::ClaudeChannel) -> Value {
     let checked = clock.now_ms();
     let mut result=json!({"provider_id":p.id,"kind":p.kind,"base_url":p.base_url,"api_key_env":p.api_key_env,"models":p.models,"available":false,"connectivity":"unchecked","conversation_status":"unavailable","checked_at_ms":checked,"models_source":"fallback","models_error":null,"account":null,"key_set":false});
     if p.kind=="agy" {
@@ -237,14 +238,30 @@ async fn inspect_with_clock_options(p: &ProviderConfig, clock: &dyn harness_type
         }
         return result;
     }
+    if p.kind.starts_with("claude") && channel == crate::ClaudeChannel::InteractiveCli {
+        let script=std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../bridge/claude/models.mjs");
+        let mut command=tokio::process::Command::from(harness_process::command("node"));
+        command.arg(script).arg("--interactive-status").env("HARNESS_CLAUDE_CHANNEL",channel.as_str()).kill_on_drop(true);
+        let probe=tokio::time::timeout(Duration::from_secs(12),command.output()).await;
+        let status=probe.ok().and_then(Result::ok).filter(|o|o.status.success()).and_then(|o|serde_json::from_slice::<Value>(&o.stdout).ok()).unwrap_or(Value::Null);
+        let available=status["available"]==true;
+        result["models"]=json!(CLAUDE_FALLBACK);
+        result["models_error"]=json!("交互式 CLI 不支持动态模型发现；显示静态清单，未调用 SDK");
+        result["available"]=json!(available);
+        result["key_set"]=json!(available);
+        result["connectivity"]=json!(if available {"reachable"} else {"unchecked"});
+        result["conversation_status"]=json!(if available {"ready"} else {"unavailable"});
+        result["reason"]=json!(status["reason"].as_str().unwrap_or(if available {"独立 CLI 配置已登录（实验、仅文本）"} else {"交互式 CLI 自检失败或超时"}));
+        return result;
+    }
     if p.kind.starts_with("claude") {
-        let output=tokio::time::timeout(Duration::from_secs(12),tokio::task::spawn_blocking(move || cli("claude", &["auth","status"]))).await;
+        let output=tokio::time::timeout(Duration::from_secs(12),tokio::task::spawn_blocking(move || cli("claude", &["auth","status"], channel))).await;
         match output {
             Ok(Ok(Ok(raw))) => {
                     let status:Value=serde_json::from_str(&raw).unwrap_or(Value::Null);
                     if status["loggedIn"]!=true {result["reason"]=json!("Claude 未登录，请运行 claude auth login / Claude not logged in");return result;}
                     result["account"]=status.get("email").cloned().unwrap_or(json!("Claude 订阅已登录 / Subscription authenticated"));
-                    match claude_models().await {
+                    match claude_models(channel).await {
                         Ok((models,capabilities))=>{result["models"]=json!(models);result["thinking_capabilities"]=capabilities;result["models_source"]=json!("sdk");}
                         Err(reason)=>{result["models"]=json!(CLAUDE_FALLBACK);result["models_source"]=json!("fallback");result["models_error"]=json!(format!("回退列表：{reason}"));}
                     }

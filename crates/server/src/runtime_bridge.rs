@@ -210,6 +210,7 @@ pub struct ProviderRegistry {
     agy_gateway: Mutex<Option<Arc<harness_providers::GeminiNativeProvider>>>,
     agy_gateway_sidecar: Option<Arc<harness_providers::agy_gateway_sidecar::AgyGatewaySidecar>>,
     claude_bridge: Mutex<Option<Arc<ClaudeBridge>>>,
+    claude_channel_write: Mutex<()>,
     agy_mcp: Arc<crate::agy_mcp::AgyMcpServer>,
     pub(crate) mcp_host: Arc<harness_tools::mcp::McpHost>,
     pub(crate) mcp_settings_write: Mutex<()>,
@@ -544,6 +545,10 @@ mod cache_keepalive_off_tests;
 mod cache_keepalive_tests;
 #[cfg(test)]
 mod chatgpt_tests;
+
+#[cfg(test)]
+#[path = "runtime_bridge/claude_channel_tests.rs"]
+mod claude_channel_tests;
 #[cfg(test)]
 #[path = "decision_settings_tests.rs"]
 mod decision_settings_tests;

@@ -348,6 +348,10 @@ impl ProviderRegistry {
         {
             p.blocked_reason = Some("Claude 分叉保活尚未通过三项真实验收".into());
         }
+        if kind.starts_with("claude") && self.claude_bridge().is_some_and(|bridge| bridge.channel() == harness_providers::ClaudeChannel::InteractiveCli) {
+            p.enabled = false;
+            p.blocked_reason = Some("交互式 Claude CLI 无可验证的分叉保活，已停用".into());
+        }
         if entry
                 .as_ref()
                 .and_then(|e| e.provider.as_ref())
