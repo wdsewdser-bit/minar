@@ -1423,15 +1423,15 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
             }
             if let Some(mut c) = child_reap.lock().expect("child").take() {
                 if let Ok(status) = c.wait() {
-                    if !status.success() {
-                        eprintln!("[claude-bridge {pid}] exited: {status}");
-                    }
+                    eprintln!("[claude-bridge {pid}] exited: {status}");
                 }
             }
         });
 
         let child_kill = Arc::clone(&child_arc);
         let kill_fn: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            // 区分服务端主动结束与进程自行退出 / Tell a requested kill apart from a crash.
+            eprintln!("[claude-bridge {pid}] kill requested");
             kill_process_tree(pid);
             if let Some(mut c) = child_kill.lock().expect("child").take() {
                 let _ = c.kill();
