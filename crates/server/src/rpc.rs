@@ -340,16 +340,23 @@ async fn serve(
     let mut normal: Option<BoxFuture<'_, Value>> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(30));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    // 上一页发出过消息且回放未完时立即取下一页；无进展则退回节拍，避免空转。
+    // Drain a pending replay without waiting for the tick, but only while pages make progress.
+    let mut drain = false;
     loop {
         tokio::select! {
             _ = conn.revoked.changed() => return Err(CloseReason::Unauthenticated),
             _ = tokio::time::sleep_until(deadline), if !initialized => return Err(CloseReason::InitTimeout),
-            _ = tick.tick() => {
+            // 每次只推一页就回到 select!，撤销、中断和普通回复仍能插入。
+            // One page per iteration so revocation, interrupts and replies still interleave.
+            _ = async { if drain { tokio::task::yield_now().await } else { tick.tick().await; } } => {
                 if server.auth.current(device, auth::now_ms()).is_err() {
                     return Err(CloseReason::Unauthenticated);
                 }
+                drain = false;
                 if let Some(sub) = subscription.as_mut() {
                     let messages = server.dispatcher.poll(sub).map_err(|error| CloseReason::SubscriptionPollError { error, through: sub.through })?;
+                    drain = !messages.is_empty() && sub.replay_pending();
                     for message in messages {
                         conn.send(message).await?;
                     }
@@ -400,6 +407,7 @@ async fn serve(
                     match replay {
                         Ok(replay) => {
                             conn.send(response(json!(id), Ok(replay.acceptance))).await?;
+                            drain = !replay.notifications.is_empty() && replay.subscription.replay_pending();
                             for message in replay.notifications {
                                 conn.send(message).await?;
                             }
