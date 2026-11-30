@@ -1416,12 +1416,17 @@ impl ClaudeBridgeRunner for SystemClaudeBridgeRunner {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) | Err(_) => break,
-                        Ok(_) => {}
+                        // 落进服务日志，否则进程自行退出时查不到原因 / Keep the reason when the bridge dies on its own.
+                        Ok(_) => eprintln!("[claude-bridge {pid}] {}", line.trim_end().chars().take(2000).collect::<String>()),
                     }
                 }
             }
             if let Some(mut c) = child_reap.lock().expect("child").take() {
-                let _ = c.wait();
+                if let Ok(status) = c.wait() {
+                    if !status.success() {
+                        eprintln!("[claude-bridge {pid}] exited: {status}");
+                    }
+                }
             }
         });
 
