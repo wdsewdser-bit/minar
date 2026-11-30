@@ -6,6 +6,7 @@ pub mod job_notifications;
 pub mod migrate;
 pub mod metering;
 pub mod message_cleanup;
+pub mod part_compaction;
 pub mod session_cleanup;
 pub mod queries;
 pub mod writer;

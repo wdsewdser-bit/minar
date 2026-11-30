@@ -383,7 +383,7 @@ impl RuntimeService {
             let mut wq = c.prepare(
                 "SELECT w.id, w.path_display, w.created_at_ms,
                         COALESCE(MAX(COALESCE(
-                            (SELECT MAX(e.at_ms) FROM event e WHERE e.stream_id = s.id),
+                            (SELECT MAX(COALESCE(e.part_max_at_ms,e.at_ms)) FROM event e WHERE e.stream_id = s.id),
                             s.updated_at_ms
                         )), 0) AS last_active_at_ms,
                         COUNT(s.id) AS session_count

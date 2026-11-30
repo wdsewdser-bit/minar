@@ -46,16 +46,17 @@ pub(super) const ROUTES: &[Route] = &[
             if params.get("bounded") == Some(&Value::Bool(true)) {
                 return server.dispatcher.history_page(session, after, before, limit as usize);
             }
-            let events = server
-                .auth
-                .store
-                .list_events(session, after, limit as u32)?;
-            let events:Vec<_>=events.into_iter().filter(|e|before.is_none_or(|b|e.seq<b)).map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
-            let through = server
-                .auth
-                .store
-                .get_stream_last_seq(session)?
-                .ok_or_else(Error::not_found)?;
+            let bounds = harness_store::part_compaction::EventBounds {
+                after_seq: after, through_seq: before.map(|n| n.saturating_sub(1)), ..Default::default()
+            };
+            let (through,events) = server.auth.store.read_with(|c| {
+                let snapshot = c.unchecked_transaction()?;
+                let through = harness_store::queries::get_stream_last_seq(&snapshot,session)?;
+                let events = harness_store::queries::list_event_range(&snapshot,session,bounds,limit as u32,true)?;
+                Ok((through,events))
+            })?;
+            let through = through.ok_or_else(Error::not_found)?;
+            let events:Vec<_>=events.into_iter().map(|e|{let mut event=json!({"event_id":e.event_id,"stream_id":e.stream_id,"seq":e.seq.to_string(),"gseq":e.gseq.to_string(),"type":e.event_type,"event_version":e.event_version,"at_ms":e.at_ms,"run_id":e.run_id,"data":e.payload_json});server.dispatcher.project_event(&mut event)?;Ok(event)}).collect::<Result<Vec<_>>>()?;
             Ok(
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )

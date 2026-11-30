@@ -347,18 +347,78 @@ function upsertMessage(messages: TimelineMessage[], msg: TimelineMessage): Timel
   return next;
 }
 
-function applyEventToSession(session: SessionView, evt: DurableEvent): SessionView {
-  if (session.seenGseqs[evt.gseq] || session.seenEventIds[evt.event_id]) {
-    return session;
-  }
+function freshReplaySession(sid: string, previous?: SessionView): SessionView {
+  return { ...createEmptySession(sid, previous?.title), workspaceId: previous?.workspaceId, workspacePath: previous?.workspacePath };
+}
 
-  // 基线合并过的分块覆盖一段 gseq，先去掉之前逐条收到的旧分块 / A coalesced part replaces the deltas already held.
-  const from = evt.type === "message.part" ? evt.data?.coalesced_from_gseq : undefined;
-  const last = session.events.at(-1);
-  const held = typeof from === "string" && last && compareDecimal(last.gseq, from) >= 0
-    ? session.events.filter((e) => !(e.type === "message.part" && e.data.message_id === evt.data.message_id
-      && compareDecimal(e.gseq, from) >= 0 && compareDecimal(e.gseq, evt.gseq) < 0))
-    : session.events;
+function carriesMessageText(event: DurableEvent): boolean {
+  return event.type === "message.finalized" || event.type === "input.enqueued";
+}
+
+function loadedFinalizedText(previous: SessionView | undefined): Map<string, string> {
+  const loaded = new Map<string, string>();
+  for (const event of previous?.events ?? []) {
+    if (carriesMessageText(event) && event.data.content_deferred === false && typeof event.data.text === "string") {
+      loaded.set(event.event_id, event.data.text);
+    }
+  }
+  return loaded;
+}
+
+function hydrateReplayEvent(event: DurableEvent, loaded?: Map<string, string>): DurableEvent {
+  if (!carriesMessageText(event) || event.data.content_deferred !== true) return event;
+  const text = loaded?.get(event.event_id);
+  return text === undefined ? event : { ...event, data: { ...event.data, text, content_deferred: false } };
+}
+
+function partStart(event: DurableEvent): string {
+  const from = event.type === "message.part" ? event.data?.coalesced_from_gseq : undefined;
+  return typeof from === "string" ? from : event.gseq;
+}
+
+/** Legacy aggregate deltas can cross a cached range without enough bytes to slice it. */
+export function needsPartBaseline(session: SessionView | undefined, evt: DurableEvent): boolean {
+  const from = partStart(evt);
+  if (!session || from === evt.gseq) return false;
+  return session.events.some(old => {
+    if (old.type !== "message.part" || old.data.message_id !== evt.data.message_id) return false;
+    const start = partStart(old);
+    if (compareDecimal(old.gseq, from) < 0 || compareDecimal(start, evt.gseq) > 0) return false;
+    const startOrder = compareDecimal(start, from);
+    const endOrder = compareDecimal(old.gseq, evt.gseq);
+    return (startOrder < 0 && endOrder < 0) || (startOrder > 0 && endOrder > 0);
+  });
+}
+
+function applyEventToSession(session: SessionView, evt: DurableEvent): SessionView {
+  let held = session.events;
+  const packed = evt.type === "message.part" && partStart(evt) !== evt.gseq;
+  if (!packed && (session.seenGseqs[evt.gseq] || session.seenEventIds[evt.event_id])) return session;
+  const from = partStart(evt);
+  const last = held.at(-1);
+  if (evt.type === "message.part" && last && compareDecimal(last.gseq, from) >= 0) {
+    let lo = 0;
+    let hi = held.length;
+    while (lo < hi) {
+      const mid = (lo + hi) >>> 1;
+      if (compareDecimal(held[mid].gseq, from) < 0) lo = mid + 1;
+      else hi = mid;
+    }
+    const replace = new Set<DurableEvent>();
+    for (let i = lo; i < held.length; ++i) {
+      const old = held[i];
+      const start = partStart(old);
+      if (compareDecimal(start, evt.gseq) > 0) break;
+      if (old.type !== "message.part" || old.data.message_id !== evt.data.message_id) continue;
+      // A raw retry can be inside a held baseline range even without a seen ID.
+      if (compareDecimal(start, from) <= 0 && compareDecimal(old.gseq, evt.gseq) >= 0) return session;
+      // Tail/resume send original envelopes, so only legacy aggregate inputs
+      // can cross an existing range. Do not discard text outside such an input.
+      if (compareDecimal(start, from) < 0 || compareDecimal(old.gseq, evt.gseq) > 0) return session;
+      replace.add(old);
+    }
+    if (replace.size) held = held.filter(e => !replace.has(e));
+  }
 
   let next: SessionView = {
     ...session,
@@ -693,9 +753,16 @@ export function reduceState(state: AppState, action: StateAction): AppState {
 
     case "baseline.commit": {
       const { baseline, logEpoch } = action;
-      const nextSessions: Record<string, SessionView> = {};
-      for (const [sid, prev] of Object.entries(state.sessions)) {
-        nextSessions[sid] = { ...prev };
+      const nextSessions = { ...state.sessions };
+      // A baseline owns its requested streams, not other cached sessions.
+      const replaced = new Set(baseline.sessionIds ?? []);
+      for (const evt of baseline.timeline) if (evt.stream_id && evt.stream_id !== "global") replaced.add(evt.stream_id);
+      for (const block of baseline.liveBlocks) replaced.add(block.session_id);
+      const loaded = new Map<string, Map<string, string>>();
+      for (const sid of replaced) {
+        const previous = state.sessions[sid];
+        loaded.set(sid, loadedFinalizedText(previous));
+        nextSessions[sid] = freshReplaySession(sid, previous);
       }
 
       // Group timeline events by stream_id
@@ -727,7 +794,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         const sid = evt.stream_id || "global";
         if (sid === "global" || deletedIds.has(sid)) continue;
         const cur = nextSessions[sid] ?? createEmptySession(sid);
-        nextSessions[sid] = applyEventToSession(cur, evt);
+        nextSessions[sid] = applyEventToSession(cur, hydrateReplayEvent(evt, loaded.get(sid)));
       }
 
       for (const block of baseline.liveBlocks) {
@@ -773,7 +840,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       if (!session) return state;
       const updated = { ...session,
         messages: session.messages.map((m) => m.message_id === action.messageId ? { ...m, text: action.text, contentDeferred: false } : m),
-        events: session.events.map((event) => event.type === "message.finalized" && event.data.message_id === action.messageId
+        events: session.events.map((event) => carriesMessageText(event) && (event.data.message_id ?? event.data.input_id) === action.messageId
           ? { ...event, data: { ...event.data, text: action.text, content_deferred: false } } : event),
       };
       return { ...state, sessions: { ...state.sessions, [action.sessionId]: updated } };
@@ -917,10 +984,16 @@ export function reduceState(state: AppState, action: StateAction): AppState {
     case "session.history_loaded": {
       const current = state.sessions[action.sessionId];
       if (!current?.archived) return state;
-      const history = action.events.reduce(applyEventToSession, current);
+      // Pages have all arrived: replace the timeline and its dedupe indexes together.
+      const loaded = loadedFinalizedText(current);
+      const history = action.events.reduce((session, event) => applyEventToSession(session, hydrateReplayEvent(event, loaded)),
+        freshReplaySession(action.sessionId, current));
       // This is an archive view, not a live stream; older events cannot change its directory status.
       return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
         ...history, archived: true, activeRunId: null, title: current.title, liveBlocks: {},
+        // 目录可能已同步到更新的修订号，旧快照不得让它倒退 / A newer directory revision must survive an older snapshot.
+        lastSeq: compareDecimal(current.lastSeq, history.lastSeq) > 0 ? current.lastSeq : history.lastSeq,
+        lastEventGseq: compareDecimal(current.lastEventGseq ?? "0", history.lastEventGseq ?? "0") > 0 ? current.lastEventGseq : history.lastEventGseq,
         pendingPermissions: [], baseline_tier: current.baseline_tier, active_tier: current.active_tier,
       } } };
     }

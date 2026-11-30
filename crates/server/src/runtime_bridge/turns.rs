@@ -854,6 +854,9 @@ pub(super) fn finalize_turn_outcome(
             )?;
             let mut next_seq = cur;
             for (nid, note) in &note_records {
+                if let Some(seq) = note.evidence_seq {
+                    harness_store::part_compaction::materialize_seq(tx, &sid_owned, seq)?;
+                }
                 next_seq += 1;
                 let n_evt_id = format!(
                     "evt_{}",
@@ -964,11 +967,12 @@ fn finish_turn(
     terminal_committed: bool,
 ) -> Result<()> {
     drop(pending);
-    if terminal_committed {
-        Ok(())
-    } else {
-        persistence::persist_terminal(dispatcher, sid, run, &outcome.events)
+    if !terminal_committed {
+        persistence::persist_terminal(dispatcher, sid, run, &outcome.events)?;
+    } else if let Err(error) = persistence::compact_turn_parts(dispatcher, sid, run) {
+        eprintln!("part compaction failed for {sid}/{run}; will retry at startup: {error}");
     }
+    Ok(())
 }
 
 impl RuntimeService {
@@ -1152,14 +1156,6 @@ async fn signal_claude_run_cancel(claude: &ClaudeBridge, run_id: &str) {
 fn load_session_seqs(store: &Store, session_id: &str) -> BTreeSet<u64> {
     let sid = session_id.to_owned();
     store
-        .read_with(move |c| {
-            let mut q = c.prepare("SELECT seq FROM event WHERE stream_id = ?1")?;
-            let mut rows = q.query([&sid])?;
-            let mut set = BTreeSet::new();
-            while let Some(r) = rows.next()? {
-                set.insert(r.get::<_, i64>(0)? as u64);
-            }
-            Ok(set)
-        })
+        .read_with(|c| harness_store::part_compaction::session_seqs(c,&sid,u64::MAX))
         .unwrap_or_default()
 }

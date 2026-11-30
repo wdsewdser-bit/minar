@@ -88,3 +88,133 @@ readline.createInterface({input:process.stdin}).on('line',async line=>{
     bridge.shutdown(Duration::from_millis(100)).await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn part_compaction_preserves_history_resume_and_startup_watermark() {
+    use harness_store::part_compaction as parts;
+    use crate::replay::{Cursor, Subscribe};
+    let f = Fixture::new();
+    let sid = f.create();
+    let store = &f.service.store;
+    let dispatcher = &f.service.dispatcher;
+    let append = |run: &str, kind: &str, data: Value| {
+        append_internal_event(dispatcher, &sid, kind, Some(run), data, None, auth::now_ms()).unwrap()
+    };
+    let chunk = |run: &str, text: &str| append(run,"message.part",json!({"message_id":run,"kind":"text","text":text}));
+    let rows = |run:&str| store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM event WHERE run_id=?1 AND type='message.part'",[run],|r|r.get::<_,usize>(0))?)).unwrap();
+    // Create a genuinely old start, then mark the same watermark migration 13 would record.
+    append("old","run.started",json!({"run_id":"old"}));
+    store.write_with(|tx,_| {tx.execute("UPDATE meta SET value_json=(SELECT CAST(seq AS TEXT) FROM sqlite_sequence WHERE name='event') WHERE key='part_compaction_start'",[])?;Ok(())}).unwrap();
+    chunk("old","旧"); chunk("old","🧭");
+    append("old","run.finished",json!({"status":"succeeded"}));
+    append("error","run.started",json!({"run_id":"error"}));
+    let values = ["中","文🙂","é","尾"];
+    let seqs:Vec<_>=values.iter().map(|text|chunk("error",text)).collect();
+    append("error","message.finalized",json!({"role":"assistant","message_id":"error","text":values.concat()}));
+    append("error","run.finished",json!({"status":"failed"}));
+    append("next","run.started",json!({"run_id":"next"}));
+    chunk("next","仍"); chunk("next","在跑");
+    let snapshot=store.list_events(&sid,0,u32::MAX).unwrap();
+    let request = |mode:&str, cursor| Subscribe {session_ids:vec![sid.clone()],include_global:false,mode:mode.into(),cursor};
+    let key=dispatcher.begin(&f.admin, request("baseline",None)).unwrap().subscription.key;
+    let gseq = |seq| snapshot.iter().find(|e|e.seq==seq).unwrap().gseq;
+    let mut expected=Vec::new();
+    for after in seqs[0]-1..=seqs[3] {
+        for before in seqs[0]..=seqs[3]+1 {
+            for limit in [1, 2, 32] {
+                expected.push((after,before,limit,dispatcher.history_page(&sid,after,Some(before),limit).unwrap()));
+            }
+        }
+    }
+    let resumed_text = |seq| {
+        let cursor=Cursor { subscription_key:key.clone(),log_epoch:dispatcher.log_epoch.clone(),gseq:gseq(seq).to_string() };
+        let replay=dispatcher.begin(&f.admin,request("resume",Some(cursor))).unwrap();
+        replay.notifications.iter().filter_map(|frame| {
+            let e=&frame["params"];
+            assert!(e.get("part_boundaries").is_none());
+            if e["type"] != "message.part" || e["run_id"] != "error" {return None;}
+            assert!(e["data"].get("coalesced_from_gseq").is_none());
+            Some(e["data"]["text"].as_str().unwrap().to_owned())
+        }).collect::<Vec<_>>()
+    };
+    let before:Vec<_>=seqs.iter().map(|&seq|resumed_text(seq)).collect();
+    let complete=dispatcher.history_page(&sid,0,None,32).unwrap();
+    persistence::compact_turn_parts(dispatcher,&sid,"error").unwrap();
+    assert_eq!(rows("error"),1);
+    assert_eq!(dispatcher.history_page(&sid,0,None,32).unwrap(),complete);
+    assert_eq!(rows("next"),2);
+    assert_eq!(store.list_events(&sid,0,u32::MAX).unwrap(),snapshot);
+    for (after,before,limit,page) in expected {assert_eq!(dispatcher.history_page(&sid,after,Some(before),limit).unwrap(),page,"{after}/{before}/{limit}");}
+    for (i,&seq) in seqs.iter().enumerate() {
+        assert_eq!(resumed_text(seq),before[i]);
+        let prefix=values[..=i].concat();
+        assert_eq!(prefix + &before[i].concat(),values.concat());
+    }
+    let old:Vec<_>=snapshot.into_iter().filter(|e|e.run_id.as_ref().is_some_and(|r|r.as_str()=="old")).collect();
+    let restored=f.restart();
+    assert_eq!(rows("old"),2);
+    assert_eq!(rows("next"),1);
+    assert!(restored.store.read_with(parts::pending_runs).unwrap().is_empty());
+    let after=store.list_events(&sid,0,u32::MAX).unwrap();
+    assert_eq!(after.iter().filter(|e|e.run_id.as_ref().is_some_and(|r|r.as_str()=="old")).cloned().collect::<Vec<_>>(),old);
+    assert!(after.iter().any(|e|e.run_id.as_ref().is_some_and(|r|r.as_str()=="next") && e.event_type=="run.finished" && e.payload_json["status"]=="cancelled"));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_terminal_is_visible_with_compaction_or_a_preserved_retry_marker() {
+    let f=Fixture::new();
+    let sid=f.create();
+    let store=&f.service.store;
+    let dispatcher=&f.service.dispatcher;
+    let seed=|run:&str| {
+        append_internal_event(dispatcher,&sid,"run.started",Some(run),json!({"run_id":run}),None,auth::now_ms()).unwrap();
+        for text in ["中","🙂"] { append_internal_event(dispatcher,&sid,"message.part",Some(run),json!({"message_id":run,"text":text}),None,auth::now_ms()).unwrap(); }
+    };
+    let finish=|run:&str| persistence::persist_terminal(dispatcher,&sid,run,&[PersistentEvent::RunFinished {
+        run_id:RunId::new(run),status:RunStatus::Cancelled,reason:"test".into(),pending_input_ids:vec![],reverted_to_baseline_tier:None,usage:None,
+    }]).unwrap();
+    let state=|run:&str| store.read_with(|c| Ok(c.query_row("SELECT sum(type='message.part'),sum(type='run.finished'),(SELECT count(*) FROM part_compaction_pending WHERE run_id=?1) FROM event WHERE run_id=?1",[run],|r|Ok((r.get::<_,usize>(0)?,r.get::<_,usize>(1)?,r.get::<_,usize>(2)?)))?)).unwrap();
+    seed("success");
+    finish("success");
+    assert_eq!(state("success"),(1,1,0));
+    seed("retry");
+    store.write_with(|tx,_|{tx.execute_batch("CREATE TRIGGER fail_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ABORT,'injected failure'); END;")?;Ok(())}).unwrap();
+    finish("retry");
+    assert_eq!(state("retry"),(2,1,1));
+    store.write_with(|tx,_|{tx.execute_batch("DROP TRIGGER fail_compaction")?;Ok(())}).unwrap();
+    let _restored=f.restart();
+    assert_eq!(state("retry"),(1,1,0));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ordinary_terminal_survives_a_compaction_that_rolls_back_the_outer_transaction() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let store = &f.service.store;
+    let dispatcher = &f.service.dispatcher;
+    let run = "rollback";
+    append_internal_event(dispatcher, &sid, "run.started", Some(run), json!({"run_id":run}), None, auth::now_ms()).unwrap();
+    for text in ["中", "🙂"] {
+        append_internal_event(dispatcher, &sid, "message.part", Some(run), json!({"message_id":run,"text":text}), None, auth::now_ms()).unwrap();
+    }
+    let before = store.list_events(&sid, 0, u32::MAX).unwrap();
+    store.write_with(|tx, _| {
+        tx.execute_batch("CREATE TRIGGER rollback_compaction BEFORE DELETE ON event WHEN old.type='message.part' BEGIN SELECT RAISE(ROLLBACK,'injected transaction rollback'); END;")?;
+        Ok(())
+    }).unwrap();
+    persistence::persist_terminal(dispatcher, &sid, run, &[PersistentEvent::RunFinished {
+        run_id: RunId::new(run), status: RunStatus::Cancelled, reason: "test rollback".into(),
+        pending_input_ids: vec![], reverted_to_baseline_tier: None, usage: None,
+    }]).unwrap();
+    let after = store.list_events(&sid, 0, u32::MAX).unwrap();
+    assert_eq!(&after[..before.len()], &before);
+    assert_eq!(after.len(), before.len() + 1);
+    let terminal = after.last().unwrap();
+    assert_eq!(terminal.event_type, "run.finished");
+    assert_eq!(terminal.seq, before.last().unwrap().seq + 1);
+    assert_eq!(terminal.payload_json["status"], "cancelled");
+    assert_eq!(terminal.payload_json["reason"], "test rollback");
+    assert_eq!(store.read_with(harness_store::part_compaction::pending_runs).unwrap(), vec![(sid.clone(), run.into())]);
+    let physical = store.read_with(|c| Ok(c.query_row("SELECT count(*), count(part_boundaries) FROM event WHERE run_id=?1 AND type='message.part'", [run], |row| Ok((row.get::<_,usize>(0)?, row.get::<_,usize>(1)?)))?)).unwrap();
+    assert_eq!(physical, (2, 0));
+}
+

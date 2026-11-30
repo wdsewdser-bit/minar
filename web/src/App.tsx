@@ -44,6 +44,7 @@ import { buildTierSetParams } from "./settingsCore.ts";
 import {
   buildCreateSessionParams,
   createAppStore,
+  needsPartBaseline,
   isMethodUnsupported,
   partitionSessions,
   shortWorkspaceLabel,
@@ -206,6 +207,10 @@ export function App() {
           scheduleDirectoryRefresh(note.baseline.cutGseq);
           break;
         case "event": {
+          if (needsPartBaseline(state().sessions[note.event.stream_id], note.event)) {
+            void safeRpc(() => client.rebaselineTimeline());
+            break;
+          }
           const awayDecision = evaluateAwayNotification({
             event: note.event,
             hidden: typeof document !== "undefined" ? document.hidden : false,

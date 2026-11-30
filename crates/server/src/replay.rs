@@ -3,7 +3,7 @@ use crate::{
     auth::{random_secret, Device},
     Error, Result,
 };
-use harness_store::Store;
+use harness_store::{part_compaction::{self, coalesce_part, slice_event, EventBounds}, Store};
 pub use harness_types::events::LiveBlock;
 use harness_types::DeviceScope;
 use serde::{Deserialize, Serialize};
@@ -16,32 +16,10 @@ use std::{
 pub const PAGE_ROWS: usize = 32;
 pub const PAGE_BYTES: usize = 256 * 1024;
 pub const BATCH_BYTES: usize = 512 * 1024;
-const ROW_BYTES: usize = 192 * 1024;
+const ROW_BYTES: usize = part_compaction::REPLAY_ROW_BYTES;
 /// 基线页最多扫描的行数倍数与单个合并分块的正文上限 / Baseline scan multiplier and merged part text cap.
 const PART_SCAN_FACTOR: usize = 64;
-const PART_TEXT_BYTES: usize = 32 * 1024;
 
-/// 同一段流式输出的相邻分块合并为一条，沿用后者的序号作游标；`coalesced_from_gseq` 供客户端去掉已有的旧分块
-/// Fold adjacent deltas of one stream into the later event (its ids stay the cursor); clients use
-/// `coalesced_from_gseq` to drop deltas they already hold.
-fn coalesce_part(previous: &mut Value, next: &Value) -> bool {
-    if previous["type"] != "message.part" || next["type"] != "message.part"
-        || previous["stream_id"] != next["stream_id"] || previous["run_id"] != next["run_id"] { return false; }
-    let (Some(a), Some(b)) = (previous["data"].as_object(), next["data"].as_object()) else { return false; };
-    let (Some(head), Some(tail)) = (a.get("text").and_then(Value::as_str), b.get("text").and_then(Value::as_str)) else { return false; };
-    let extra = |key: &String| key == "text" || key == "coalesced_from_gseq";
-    if head.len() + tail.len() > PART_TEXT_BYTES
-        || a.keys().filter(|k| !extra(k)).count() != b.keys().filter(|k| !extra(k)).count()
-        || b.iter().any(|(k, v)| !extra(k) && a.get(k) != Some(v)) { return false; }
-    let text = format!("{head}{tail}");
-    let from = a.get("coalesced_from_gseq").unwrap_or(&previous["gseq"]).clone();
-    let at_ms = previous["at_ms"].clone();
-    *previous = next.clone();
-    previous["data"]["text"] = json!(text);
-    previous["data"]["coalesced_from_gseq"] = from;
-    previous["at_ms"] = at_ms;
-    true
-}
 const LIVE_HANDLES: usize = 4096;
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cursor {
@@ -96,6 +74,7 @@ struct Pending {
     cut: u64,
     after: u64,
     mode: Mode,
+    exact_page: bool,
     events_done: bool,
     live: VecDeque<Arc<LiveBlock>>,
     part: u64,
@@ -274,7 +253,7 @@ impl Dispatcher {
         // H 与退役存在性判断在同一单写事务；只返回 bool/ID，无历史 JSON / H and retirement share a writer transaction; return only bool/IDs, never history JSON.
         let (h,floor,retired)=self.store.write_with(move |tx,_| {
             let h:u64=tx.query_row("SELECT COALESCE((SELECT seq FROM sqlite_sequence WHERE name='event'),0)",[],|r|r.get(0))?;
-            let floor:u64=tx.query_row("SELECT COALESCE(MIN(gseq),?1) FROM event",[h+1],|r|r.get(0))?;
+            let floor:u64=part_compaction::floor(tx,h+1)?;
             let mut retired=Vec::new();
             let mut q=tx.prepare("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND gseq<=?2 AND type='message.finalized' AND json_extract(payload_json,'$.message_id')=?3)")?;
             for (stream,id) in active {if q.query_row((&stream,h,&id),|r|r.get::<_,bool>(0))? {retired.push(id);}}
@@ -379,6 +358,7 @@ impl Dispatcher {
             cut: h,
             after,
             mode,
+            exact_page: false,
             events_done: after == h,
             live,
             part: 0,
@@ -464,11 +444,7 @@ impl Dispatcher {
                             if message.role == harness_types::Role::Assistant && !message.extracted_notes.is_empty() {
                                 let sid=event["stream_id"].as_str().unwrap_or("");
                                 let through=event["seq"].as_str().and_then(|s|s.parse::<u64>().ok()).unwrap_or(0);
-                                let valid: std::collections::BTreeSet<u64> = self.store.read_with(|c| {
-                                    let mut q=c.prepare("SELECT seq FROM event WHERE stream_id=?1 AND seq<=?2")?;
-                                    let rows=q.query_map((sid,through),|r|r.get(0))?;
-                                    rows.collect::<std::result::Result<_,_>>().map_err(harness_store::StoreError::from)
-                                })?;
+                                let valid = self.store.read_with(|c| part_compaction::session_seqs(c,sid,through))?;
                                 let parsed=harness_context::extract_notes_with_seqs(&text,&harness_types::HarnessFeatures::ultra_saver(),&valid);
                                 event["data"]["text"]=json!(parsed.cleaned_text);
                                 event["data"]["note_diagnostics"]=json!(parsed.diagnostics);
@@ -507,16 +483,11 @@ impl Dispatcher {
         before: Option<u64>,
         limit: usize,
     ) -> Result<Value> {
-        let bound = |n| i64::try_from(n).unwrap_or(i64::MAX);
         let (through, after, cut) = self.store.read_with(|c| {
-            let mut query = c.prepare(
-                "SELECT last_seq,
-                   COALESCE((SELECT gseq FROM event WHERE stream_id=?1 AND seq<=?2 ORDER BY seq DESC LIMIT 1),0),
-                   COALESCE((SELECT gseq FROM event WHERE stream_id=?1 AND seq<=?3 ORDER BY seq DESC LIMIT 1),0)
-                 FROM stream WHERE id=?1",
-            )?;
-            let mut rows = query.query((session, bound(after), bound(before.map_or(u64::MAX, |n| n.saturating_sub(1)))))?;
-            Ok(rows.next()?.map(|row| Ok::<_, harness_store::StoreError>((row.get::<_, u64>(0)?, row.get::<_, u64>(1)?, row.get::<_, u64>(2)?))).transpose()?)
+            let snapshot = c.unchecked_transaction()?;
+            let Some(through) = harness_store::queries::get_stream_last_seq(&snapshot, session)? else { return Ok(None); };
+            Ok(Some((through, part_compaction::gseq_at_seq(&snapshot,session,after)?,
+                part_compaction::gseq_at_seq(&snapshot,session,before.map_or(through,|n| n.saturating_sub(1)))?)))
         })?.ok_or_else(Error::not_found)?;
         let mut sub = Subscription {
             sessions: BTreeSet::from([session.to_owned()]),
@@ -533,6 +504,7 @@ impl Dispatcher {
             cut,
             after,
             mode: Mode::Baseline,
+            exact_page: true,
             events_done: after >= cut,
             live: VecDeque::new(),
             part: 0,
@@ -564,35 +536,50 @@ impl Dispatcher {
         let after = pending.after;
         let h = pending.cut;
         let manage = sub.manage;
-        // 只有基线合并分块：实时与续传按原事件投递 / Only baselines coalesce; live and resume deliver raw events.
+        let exact_page = pending.exact_page;
+        // Only baselines aggregate. Original incremental envelopes cannot
+        // partially overlap a client's cached aggregate at either edge.
         let merge = pending.mode == Mode::Baseline;
         let scan = if merge { row_limit * PART_SCAN_FACTOR } else { row_limit };
         let (events,last,done,read,decoded,floor)=self.store.read_with(move |c| {
-            let floor:u64=c.query_row("SELECT COALESCE(MIN(gseq),?1) FROM event",[h+1],|r|r.get(0))?;
+            let snapshot=c.unchecked_transaction()?;
+            let floor=part_compaction::floor(&snapshot,h+1)?;
             // 先用 stream 索引限制行和切点，再构造有大小上限的 JSON；SQL LIMIT 也限制排序缓冲 / Index-filter rows/cut before size-limited JSON construction; LIMIT also bounds the sorter.
-            let mut q=c.prepare("WITH selected AS MATERIALIZED (
+            let mut q=snapshot.prepare("WITH selected AS MATERIALIZED (
                 SELECT gseq FROM event INDEXED BY event_stream_gseq
-                WHERE stream_id IN (SELECT value FROM json_each(?1)) AND gseq>?2 AND gseq<=?3 AND (?4 OR type<>'device.changed')
+                WHERE stream_id IN (SELECT value FROM json_each(?1)) AND gseq>?2 AND gseq<=COALESCE((SELECT gseq FROM
+                    (SELECT gseq,part_boundaries IS NOT NULL AS packed FROM event WHERE gseq>?3 ORDER BY gseq LIMIT 1)
+                    WHERE packed),?3) AND (?4 OR type<>'device.changed')
                 ORDER BY gseq LIMIT ?5)
-                SELECT e.gseq,CASE WHEN length(CAST((CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END) AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
-                THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END)) END
+                SELECT CASE WHEN length(CAST((CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END) AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
+                THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(CASE WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object' THEN json_remove(e.payload_json,'$.text') ELSE e.payload_json END)) END, e.part_boundaries
                 FROM selected JOIN event e ON e.gseq=selected.gseq ORDER BY e.gseq")?;
             let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64))?;
             let mut out: Vec<Value>=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;let mut full=false;
-            while let Some(r)=rows.next()? {
-                read+=1;let gseq:u64=r.get(0)?;let raw:Option<String>=r.get(1)?;
-                let Some(raw)=raw else {return Ok((None,last,false,read,decoded,floor));};
-                if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read,decoded,floor));}
-                if bytes+raw.len()>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read,decoded,floor));}
+            'physical: while let Some(r)=rows.next()? {
+                let raw:Option<String>=r.get(0)?;
+                let Some(raw)=raw else {return Ok((None,last,false,read+1,decoded,floor));};
+                if raw.len()>PAGE_BYTES-2048 {return Ok((None,last,false,read+1,decoded,floor));}
+                let meta:Option<Vec<u8>>=r.get(1)?;
                 let event=serde_json::from_str::<Value>(&raw)?;
-                let added=event["data"]["text"].as_str().map_or(0,str::len);
-                if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
-                    bytes+=added;
-                } else {
-                    if out.len()>=row_limit {full=true;read-=1;break;}
-                    bytes+=raw.len();out.push(event);
+                let bounds=EventBounds {after_gseq:after,through_gseq:Some(h),..Default::default()};
+                let logical=slice_event(event,meta.as_deref(),bounds,exact_page || !merge)?;
+                for event in logical {
+                    // History's row/byte budgets are defined over the original rows.
+                    if read == scan as u64 { full=true; break 'physical; }
+                    let event=event?;
+                    let size=if meta.is_some() {serde_json::to_vec(&event)?.len()} else {raw.len()};
+                    if bytes+size>PAGE_BYTES-2048 {return Ok((Some(out),last,false,read+1,decoded,floor));}
+                    let gseq=event["gseq"].as_str().and_then(|s|s.parse::<u64>().ok()).ok_or_else(|| harness_store::StoreError::InvalidArgument("invalid stored gseq".into()))?;
+                    let added=event["data"]["text"].as_str().map_or(0,str::len);
+                    if merge && out.last_mut().is_some_and(|previous|coalesce_part(previous,&event)) {
+                        bytes+=added;
+                    } else {
+                        if out.len()>=row_limit {full=true;break 'physical;}
+                        bytes+=size;out.push(event);
+                    }
+                    read+=1;decoded+=size as u64;last=gseq;
                 }
-                decoded+=raw.len() as u64;last=gseq;
             }
             let done=(!full&&read<(scan as u64)&&out.len()<row_limit)||last==h;
             Ok((Some(out),last,done,read,decoded,floor))
@@ -729,6 +716,7 @@ impl Dispatcher {
                 cut: h,
                 after: sub.through,
                 mode: Mode::Tail,
+                exact_page: false,
                 events_done: h == sub.through,
                 live,
                 part: 0,

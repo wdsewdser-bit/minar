@@ -1154,6 +1154,7 @@ impl Store {
                 });
             }
 
+            crate::part_compaction::materialize_seq(tx, req.session_id.as_str(), req.through_seq)?;
             let actual_gseq: Option<i64> = tx
                 .query_row(
                     "SELECT gseq FROM event WHERE stream_id = ?1 AND seq = ?2",

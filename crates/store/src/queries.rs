@@ -6,7 +6,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
-use crate::StoreError;
+use crate::{part_compaction::{read_event, record, slice_event, EventBounds, EVENT_COLS}, StoreError};
 
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct EventRecord {
@@ -151,54 +151,7 @@ pub fn query_revert_plan(
             messages_after.push(r?);
         }
 
-        let mut ev_stmt = tx.prepare_cached(
-            "SELECT gseq, event_id, stream_id, seq, type, event_version, at_ms,
-                    operation_id, run_id, payload_json
-             FROM event
-             WHERE stream_id = ?1 AND seq > ?2
-             ORDER BY seq ASC",
-        )?;
-        let ev_rows = ev_stmt.query_map(params![session_id.as_str(), through_seq], |row| {
-            let payload_str: String = row.get(9)?;
-            Ok((
-                row.get::<_, i64>(0)? as u64,
-                row.get::<_, String>(1)?,
-                row.get::<_, String>(2)?,
-                row.get::<_, i64>(3)? as u64,
-                row.get::<_, String>(4)?,
-                row.get::<_, i64>(5)? as u32,
-                row.get::<_, i64>(6)?,
-                row.get::<_, Option<String>>(7)?,
-                row.get::<_, Option<String>>(8)?,
-                payload_str,
-            ))
-        })?;
-        for r in ev_rows {
-            let (
-                gseq,
-                event_id,
-                stream_id,
-                seq,
-                event_type,
-                event_version,
-                at_ms,
-                operation_id,
-                run_id,
-                payload_str,
-            ) = r?;
-            events_after.push(EventRecord {
-                gseq,
-                event_id: EventId::new(event_id),
-                stream_id: StreamId::new(stream_id),
-                seq,
-                event_type,
-                event_version,
-                at_ms,
-                operation_id: operation_id.map(OperationId::new),
-                run_id: run_id.map(RunId::new),
-                payload_json: serde_json::from_str(&payload_str)?,
-            });
-        }
+        events_after = list_events(&tx, session_id.as_str(), through_seq as u64, u32::MAX)?;
     }
 
     if matches!(mode, RevertMode::FilesOnly | RevertMode::Both) {
@@ -344,59 +297,27 @@ pub fn get_stream_last_seq(conn: &Connection, stream_id: &str) -> Result<Option<
 }
 
 pub fn list_events(
-    conn: &Connection,
-    stream_id: &str,
-    after_seq: u64,
-    limit: u32,
+    conn: &Connection, stream_id: &str, after_seq: u64, limit: u32,
 ) -> Result<Vec<EventRecord>, StoreError> {
-    let mut stmt = conn.prepare_cached(
-        "SELECT gseq, event_id, stream_id, seq, type, event_version, at_ms,
-                operation_id, run_id, payload_json
-         FROM event
-         WHERE stream_id = ?1 AND seq > ?2
-         ORDER BY seq ASC
-         LIMIT ?3",
-    )?;
-    let rows = stmt.query_map(params![stream_id, after_seq as i64, limit as i64], |row| {
-        Ok((
-            row.get::<_, i64>(0)? as u64,
-            row.get::<_, String>(1)?,
-            row.get::<_, String>(2)?,
-            row.get::<_, i64>(3)? as u64,
-            row.get::<_, String>(4)?,
-            row.get::<_, i64>(5)? as u32,
-            row.get::<_, i64>(6)?,
-            row.get::<_, Option<String>>(7)?,
-            row.get::<_, Option<String>>(8)?,
-            row.get::<_, String>(9)?,
-        ))
-    })?;
-    let mut out = Vec::new();
-    for r in rows {
-        let (
-            gseq,
-            event_id,
-            stream_id,
-            seq,
-            event_type,
-            event_version,
-            at_ms,
-            operation_id,
-            run_id,
-            payload_str,
-        ) = r?;
-        out.push(EventRecord {
-            gseq,
-            event_id: EventId::new(event_id),
-            stream_id: StreamId::new(stream_id),
-            seq,
-            event_type,
-            event_version,
-            at_ms,
-            operation_id: operation_id.map(OperationId::new),
-            run_id: run_id.map(RunId::new),
-            payload_json: serde_json::from_str(&payload_str)?,
-        });
+    list_event_range(conn, stream_id, EventBounds {after_seq,..Default::default()}, limit, true)
+}
+
+/// Legacy/event export queries keep their original logical row limit; runtime
+/// reconstruction needs only compact envelopes, with the same logical endpoints.
+pub fn list_event_range(conn: &Connection, stream_id: &str, bounds: EventBounds, limit: u32, raw: bool) -> Result<Vec<EventRecord>, StoreError> {
+    let clamp = |n| i64::try_from(n).unwrap_or(i64::MAX);
+    let mut stmt = conn.prepare_cached(&format!("SELECT {EVENT_COLS} FROM event
+        WHERE stream_id=?1 AND seq>?2 AND gseq>?3 AND (seq<=?4 OR seq=(SELECT min(seq) FROM event WHERE stream_id=?1 AND seq>?4))
+        AND (gseq<=?5 OR gseq=(SELECT min(gseq) FROM event WHERE stream_id=?1 AND gseq>?5)) ORDER BY seq LIMIT ?6"))?;
+    let mut rows = stmt.query((stream_id, clamp(bounds.after_seq), clamp(bounds.after_gseq),
+        clamp(bounds.through_seq.unwrap_or(u64::MAX)), clamp(bounds.through_gseq.unwrap_or(u64::MAX)), limit))?;
+    let mut events = Vec::new();
+    while let Some(row) = rows.next()? {
+        let (event, meta) = read_event(row)?;
+        for event in slice_event(event, meta.as_deref(), bounds, raw)?.take(limit as usize - events.len()) {
+            events.push(record(event?)?);
+            if events.len() == limit as usize { return Ok(events); }
+        }
     }
-    Ok(out)
+    Ok(events)
 }

@@ -459,6 +459,12 @@ impl RuntimeService {
         svc.seed_tiers_if_empty()?;
         svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None)?;
+        // Each call below releases the writer transaction and dispatcher gate before the next run.
+        for (sid, run) in svc.store.read_with(harness_store::part_compaction::pending_runs)? {
+            if let Err(error) = persistence::compact_turn_parts(&svc.dispatcher, &sid, &run) {
+                eprintln!("startup part compaction failed for {sid}/{run}: {error}");
+            }
+        }
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
         if tokio::runtime::Handle::try_current().is_ok() {
             svc.resume_pending_job_notifications()?;

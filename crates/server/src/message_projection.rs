@@ -45,20 +45,24 @@ pub(crate) fn project_message(store:&Store,sid:&str,data:&mut Value)->Result<()>
         // the number of chunks in a turn. The timeline retains every chunk.
         const INLINE_PARTS_BYTES: usize = 16 * 1024;
         let parts = store.read_with(|c| {
-            let mut q = c.prepare("SELECT seq,json_remove(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq")?;
+            let mut q = c.prepare("SELECT seq,gseq,part_boundaries IS NOT NULL,json_remove(payload_json,'$.text') FROM event WHERE stream_id=?1 AND type='message.part' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY seq")?;
             let mut rows = q.query((sid, &id))?;
             let mut parts = Vec::new();
             let mut bytes = 2;
             while let Some(row) = rows.next()? {
                 let seq: u64 = row.get(0)?;
-                let raw: String = row.get(1)?;
+                let raw: String = row.get(3)?;
                 let mut part: Value = serde_json::from_str(&raw)?;
-                part["seq"] = json!(seq.to_string());
-                bytes += serde_json::to_vec(&part)?.len() + 1;
-                if bytes > INLINE_PARTS_BYTES {
-                    return Ok(None);
+                let first = harness_store::part_compaction::first_seq(seq,row.get(1)?,row.get(2)?,&part)?;
+                if row.get::<_,bool>(2)? {
+                    if let Some(data) = part.as_object_mut() { data.remove("coalesced_from_gseq"); }
                 }
-                parts.push(part);
+                for seq in first..=seq {
+                    part["seq"] = json!(seq.to_string());
+                    bytes += serde_json::to_vec(&part)?.len() + 1;
+                    if bytes > INLINE_PARTS_BYTES { return Ok(None); }
+                    parts.push(part.clone());
+                }
             }
             Ok(Some(parts))
         })?;

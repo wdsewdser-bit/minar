@@ -326,6 +326,67 @@ fn init_store_and_session(
     store
 }
 
+#[test]
+fn part_compaction_rewind_rebuild_matches_every_original_cut() {
+    use harness_runtime::rewind::reconstruct_session_context_up_to;
+    use harness_store::part_compaction::{compact_run, gseq_at_seq};
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("packed-rewind");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("packed-ws"));
+    store.write_with(|tx,_| {
+        for (seq,text) in [(2,"中"),(3,"🙂"),(4,"尾")] {
+            tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES (?1,'packed-rewind',?2,'message.part',1,?2,'r',?3)",
+                (format!("part-{seq}"),seq,json!({"message_id":"m","text":text}).to_string()))?;
+        }
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES ('finished','packed-rewind',5,'run.finished',1,5,'r','{}')",[])?;
+        tx.execute("UPDATE stream SET last_seq=5 WHERE id='packed-rewind'",[])?;
+        Ok(())
+    }).unwrap();
+    let cuts:Vec<_> = (1..=5).map(|seq| {
+        let gseq=store.read_with(|c|gseq_at_seq(c,sid.as_str(),seq)).unwrap();
+        (seq,gseq,reconstruct_session_context_up_to(&store,&sid,Some(seq),None).unwrap())
+    }).collect();
+    assert_eq!(store.write_with(|tx,_|compact_run(tx,"packed-rewind","r")).unwrap(),2);
+    for (seq,gseq,before) in cuts {
+        assert_eq!(before.last_seq,seq);
+        assert_eq!(store.read_with(|c|gseq_at_seq(c,sid.as_str(),seq)).unwrap(),gseq);
+        assert_eq!(reconstruct_session_context_up_to(&store,&sid,Some(seq),None).unwrap(),before);
+        assert_eq!(reconstruct_session_context_up_to(&store,&sid,None,Some(gseq)).unwrap(),before);
+    }
+}
+
+#[test]
+fn a_new_note_restores_its_packed_evidence_in_the_same_transaction() {
+    use harness_runtime::rewind::execute_store_record_note;
+    use harness_store::part_compaction::compact_run;
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("evidence");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &WorkspaceId::new("evidence-ws"));
+    store.write_with(|tx, _| {
+        tx.execute_batch(r#"INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json) VALUES
+            ('evidence-a','evidence',2,'message.part',1,2,'r','{"text":"中"}'),
+            ('evidence-b','evidence',3,'message.part',1,3,'r','{"text":"🙂"}'),
+            ('evidence-done','evidence',4,'run.finished',1,4,'r','{}');
+            UPDATE stream SET last_seq=4 WHERE id='evidence';"#)?;
+        assert_eq!(compact_run(tx, "evidence", "r")?, 1);
+        tx.execute_batch("CREATE TRIGGER fail_note BEFORE INSERT ON ledger_note BEGIN SELECT RAISE(ABORT,'test note failure'); END;")?;
+        Ok(())
+    }).unwrap();
+    let note = LedgerNoteEntry { id:"ref".into(), kind:"progress".into(), task_key:None,
+        status:None, content:"retain evidence".into(), evidence_seq:Some(2), is_pinned:false };
+    let read = || store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM ledger_note n JOIN event e ON e.stream_id=n.session_id AND e.seq=n.evidence_seq WHERE n.id='ref' AND e.event_id='evidence-a' AND json_extract(e.payload_json,'$.text')='中'",[],|r|r.get::<_,u64>(0))?)).unwrap();
+    assert!(execute_store_record_note(&store, &sid, &note).is_err());
+    assert_eq!(store.read_with(|c| Ok(c.query_row("SELECT count(*) FROM event WHERE event_id='evidence-a'",[],|r|r.get::<_,u64>(0))?)).unwrap(),0);
+    store.write_with(|tx,_| {tx.execute_batch("DROP TRIGGER fail_note")?; Ok(())}).unwrap();
+    execute_store_record_note(&store, &sid, &note).unwrap();
+    assert_eq!(read(),1);
+    assert_eq!(store.write_with(|tx,_|compact_run(tx,"evidence","r")).unwrap(),0);
+}
+
 fn record_disk_and_store_write(
     store: &Store,
     workspace_id: &WorkspaceId,

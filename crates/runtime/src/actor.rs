@@ -3084,11 +3084,7 @@ where
                 self.window_messages.iter().map(|m| m.seq).collect();
             for m in &turn_messages { valid_seqs.insert(m.seq); }
             if let Some(store) = &self.store {
-                let stored: Vec<u64> = store.read_with(|c| {
-                    let mut q = c.prepare("SELECT seq FROM event WHERE stream_id=?1")?;
-                    let rows=q.query_map([self.session_id.as_str()],|r|r.get(0))?;
-                    rows.collect::<Result<Vec<u64>, _>>().map_err(StoreError::from)
-                }).unwrap_or_default();
+                let stored = store.read_with(|c| harness_store::part_compaction::session_seqs(c,self.session_id.as_str(),u64::MAX)).unwrap_or_default();
                 valid_seqs.extend(stored);
             }
             let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();

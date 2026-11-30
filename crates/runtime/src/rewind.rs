@@ -626,6 +626,8 @@ fn resolve_target_from_store(
     let target_cloned = target.clone();
     store
         .read_with(move |conn| {
+            let snapshot = conn.unchecked_transaction()?;
+            let conn = &*snapshot;
             let mut sess_stmt = conn.prepare(
                 "SELECT s.workspace_id, st.last_seq
                  FROM session s
@@ -692,20 +694,12 @@ fn resolve_target_from_store(
                     drop(cp_rows);
                     drop(cp_stmt);
 
-                    let cut_gseq: i64 = if target_seq == 0 {
-                        0
-                    } else {
-                        conn.query_row(
-                            "SELECT COALESCE(MAX(gseq), 0) FROM event WHERE stream_id = ?1 AND seq <= ?2",
-                            (sid.as_str(), target_seq as i64),
-                            |r| r.get(0),
-                        )?
-                    };
+                    let cut_gseq = harness_store::part_compaction::gseq_at_seq(conn, sid.as_str(), target_seq)?;
                     Ok(ResolvedTargetInfo {
                         checkpoint_id: None,
                         through_seq: target_seq,
-                        file_change_cut: cut_gseq as u64,
-                        through_gseq: Some(cut_gseq as u64),
+                        file_change_cut: cut_gseq,
+                        through_gseq: Some(cut_gseq),
                         workspace_id,
                     })
                 }
@@ -2606,6 +2600,9 @@ pub fn execute_store_record_note(
                 None::<&str>,
                 ev
             )?;
+            if let Some(seq) = note.evidence_seq {
+                harness_store::part_compaction::materialize_seq(tx, sid.as_str(), seq)?;
+            }
             tx.execute(
                 "INSERT OR REPLACE INTO ledger_note (
                     id, session_id, kind, task_key, status, content,
@@ -3017,6 +3014,9 @@ pub(crate) fn persist_turn_commit_with_notifications(
                     ev
                 )?;
                 max_gseq = max_gseq.max(gseq);
+                if let Some(seq) = note.evidence_seq {
+                    harness_store::part_compaction::materialize_seq(tx, sid.as_str(), seq)?;
+                }
                 tx.execute(
                     "INSERT OR REPLACE INTO ledger_note (
                         id, session_id, kind, task_key, status, content,
@@ -3367,22 +3367,22 @@ pub fn reconstruct_session_context_up_to(
     max_seq: Option<u64>,
     max_gseq: Option<u64>,
 ) -> Result<ReconstructedSessionContext, RuntimeError> {
-    let sid_meta = session_id.0.clone();
-    let cp_writes_map: BTreeMap<String, bool> = store.read_with(move |conn| {
-        let mut stmt = conn.prepare(
-            "SELECT id, has_applied_writes FROM checkpoint WHERE session_id = ?1",
-        )?;
-        let mut rows = stmt.query((sid_meta.as_str(),))?;
-        let mut out = BTreeMap::new();
-        while let Some(r) = rows.next()? {
-            let id: String = r.get(0)?;
-            let has_w: i64 = r.get(1)?;
-            out.insert(id, has_w != 0);
+    let bounds = harness_store::part_compaction::EventBounds {
+        through_gseq: max_gseq,
+        through_seq: if max_gseq.is_none() { max_seq } else { None },
+        ..Default::default()
+    };
+    let (cp_writes_map, events) = store.read_with(|conn| {
+        let snapshot = conn.unchecked_transaction()?;
+        let mut stmt = snapshot.prepare("SELECT id, has_applied_writes FROM checkpoint WHERE session_id = ?1")?;
+        let mut rows = stmt.query([session_id.as_str()])?;
+        let mut writes = BTreeMap::<String, bool>::new();
+        while let Some(row) = rows.next()? {
+            writes.insert(row.get(0)?, row.get::<_, i64>(1)? != 0);
         }
-        Ok(out)
+        let events = harness_store::queries::list_event_range(&snapshot,session_id.as_str(),bounds,u32::MAX,false)?;
+        Ok((writes, events))
     })?;
-
-    let events = store.list_events(session_id.as_str(), 0, u32::MAX)?;
     let mut last_seq = 0u64;
     let mut completed_turns = 0u64;
     let mut tower_state = TowerStateSnapshot::default();
@@ -3397,15 +3397,7 @@ pub fn reconstruct_session_context_up_to(
     let mut current_features = HarnessFeatures::default();
 
     for rec in events {
-        if let Some(mg) = max_gseq {
-            if rec.gseq > mg {
-                break;
-            }
-        } else if let Some(ms) = max_seq {
-            if rec.seq > ms {
-                break;
-            }
-        }
+
         last_seq = last_seq.max(rec.seq);
         // 桥接的 run.started 可为精简载荷；先消费单次提示，不依赖完整枚举解码 / Bridge run.started can be minimal; consume advice before typed decoding.
         if rec.event_type=="run.started" {tower_state.handoff_advice_prompt=None;}

@@ -815,6 +815,25 @@ test("switching timelines waits for synced and replaces the subscription, coales
   } finally { client.disconnect(); }
 });
 
+test("an overlap repair waits for the current barrier, then requests the same timeline without a cursor", async () => {
+  const { client, ws } = await connectMockClient();
+  try {
+    const pending = client.setTimelineSession("s");
+    await turn();
+    reply(ws, 1, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
+    assert.equal(client.rebaselineTimeline(), pending);
+    assert.equal(client.rebaselineTimeline(), pending);
+    await turn();
+    assert.equal(ws.sent.length, 2);
+    syncBaseline(ws, "s");
+    await turn();
+    assert.deepEqual(JSON.parse(ws.sent[2]).params, { session_ids: ["s"], include_global: true, mode: "baseline" });
+    reply(ws, 2, { subscription_key: "s", mode: "baseline", cut_gseq: "12" });
+    syncBaseline(ws, "s");
+    await pending;
+  } finally { client.disconnect(); }
+});
+
 test("opening an archive pages read-only history without sending a subscription", async () => {
   const { client, ws } = await connectMockClient();
   try {

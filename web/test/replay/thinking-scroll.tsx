@@ -16,9 +16,11 @@ Object.assign(window, { replayThinkingScroll: async () => {
   const send = (evt: DurableEvent) => store.dispatch({ type: "event.received", event: evt });
   const part = (seq: number, text: string, step: string) => record("durable", seq, "message.part", { message_id: "answer", kind: "reasoning", text, step_id: step });
   const start = (sid: string) => {
-    send(record(sid, 1, "input.enqueued", { input_id: "input-" + sid, message_id: "user-" + sid, text: "question" }));
-    send(record(sid, 2, "run.started", { input_ids: ["input-" + sid] }));
+    const initial = [record(sid, 1, "input.enqueued", { input_id: "input-" + sid, message_id: "user-" + sid, text: "question" }),
+      record(sid, 2, "run.started", { input_ids: ["input-" + sid] })];
+    initial.forEach(send);
     store.dispatch({ type: "session.select", sessionId: sid });
+    return initial;
   };
   const block = (sid: string, messageId: string, reasoning: string, rev: string): LiveBlock => ({
     session_id: sid, message_id: messageId, reasoning, text: "", role: "assistant", rev,
@@ -43,7 +45,7 @@ Object.assign(window, { replayThinkingScroll: async () => {
     return { top: pre.scrollTop, open: (pre.parentElement as HTMLDetailsElement).open,
       samePre: pre === original, sameDetails: pre.parentElement === original.parentElement, length: pre.textContent!.length };
   };
-  start("durable");
+  const initial = start("durable");
   const dispose = render(() => <ReplayTimeline session={store.state().sessions[store.state().activeSessionId!]} />, document.querySelector("#root")!);
   try {
     const first = sampleText("first");
@@ -56,8 +58,10 @@ Object.assign(window, { replayThinkingScroll: async () => {
     await frame();
     report.push({ step: "first durable part", marks: [mark("first", livePre)] });
     const firstPre = find("first");
-    send(record("durable", 15, "tool.state", { call_id: "read1", name: "read", state: "completed" }));
-    send(part(20, second, "request-2"));
+    const firstTool = record("durable", 15, "tool.state", { call_id: "read1", name: "read", state: "completed" });
+    const secondPart = part(20, second, "request-2");
+    send(firstTool);
+    send(secondPart);
     const secondPre = await scroll("second", 275);
     const marks = () => [mark("first", firstPre), mark("second", secondPre)];
     report.push({ step: "next request", marks: marks() });
@@ -66,7 +70,9 @@ Object.assign(window, { replayThinkingScroll: async () => {
     const lateTool = record("durable", 18, "tool.state", { call_id: "read2", name: "read", state: "completed" });
     const extraPart = part(21, "\nmore second", "request-2");
     store.dispatch({ type: "baseline.commit", logEpoch: "replay", baseline: {
-      subscriptionKey: "replay", cutGseq: extraPart.gseq, timeline: [missedReasoning, missedTool, firstPart, lateTool, extraPart],
+      // Reconnect sends an authoritative baseline, including previously seen events.
+      subscriptionKey: "replay", cutGseq: extraPart.gseq, sessionIds: ["durable"],
+      timeline: [...initial, missedReasoning, missedTool, firstPart, firstTool, lateTool, secondPart, extraPart],
       liveBlocks: [block("durable", "answer", first + second, "2")],
     } });
     await frame();

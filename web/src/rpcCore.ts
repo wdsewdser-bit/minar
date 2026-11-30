@@ -59,6 +59,8 @@ export interface AssembledBaseline {
   cutGseq: string;
   timeline: DurableEvent[];
   liveBlocks: LiveBlock[];
+  /** Requested session streams, including streams with no events in this cut. */
+  sessionIds?: readonly string[];
 }
 
 export class BaselineAssembler {
@@ -242,6 +244,7 @@ export class HarnessRpcClient {
   private includeGlobal = true;
   private timelineTarget: string | null = null;
   private timelineInFlight: Promise<void> | null = null;
+  private timelineBaselineRequested = false;
   private timelineSync?: { resolve: () => void; reject: (error: Error) => void };
 
   public initResult: InitializeResult | null = null;
@@ -448,6 +451,11 @@ export class HarnessRpcClient {
 
   /** Keep only one timeline subscribed. Serialize changes through the replay barrier,
    * not merely the RPC acceptance, so a new selection cannot discard in-flight chunks. */
+  rebaselineTimeline(): Promise<void> {
+    this.timelineBaselineRequested = true;
+    return this.setTimelineSession(this.timelineTarget);
+  }
+
   setTimelineSession(id: string | null): Promise<void> {
     this.timelineTarget = id;
     if (this.timelineInFlight) return this.timelineInFlight;
@@ -456,15 +464,17 @@ export class HarnessRpcClient {
         const target = this.timelineTarget;
         const same = target === null ? this.subscribedSessions.length === 0
           : this.subscribedSessions.length === 1 && this.subscribedSessions[0] === target;
-        if (same && this.subscribePhase === "live") return;
-        if (!same) this.appliedCursor = null;
+        const force = this.timelineBaselineRequested;
+        this.timelineBaselineRequested = false;
+        if (same && this.subscribePhase === "live" && !force) return;
+        if (!same || force) this.appliedCursor = null;
         const synced = new Promise<void>((resolve, reject) => { this.timelineSync = { resolve, reject }; });
         try {
           await Promise.all([this.subscribe(target ? [target] : [], true), synced]);
         } finally {
           this.timelineSync = undefined;
         }
-        if (target === this.timelineTarget) return;
+        if (target === this.timelineTarget && !this.timelineBaselineRequested) return;
       }
     };
     // Set the in-flight marker before a synchronous WebSocket callback can reenter.
@@ -693,7 +703,7 @@ export class HarnessRpcClient {
       case "subscription.snapshot": {
         this.assembler.pushChunk(params as SnapshotChunk);
         if (this.assembler.isReady()) {
-          const baseline = this.assembler.commit();
+          const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
           for (const block of baseline.liveBlocks) this.rememberLive(block);
           this.subscribePhase = "live";
           this.appliedCursor = {
@@ -713,7 +723,7 @@ export class HarnessRpcClient {
         if (this.activeSubscribeMode === "baseline") {
           this.assembler.markSynced(subKey, gseq);
           if (this.assembler.isReady()) {
-            const baseline = this.assembler.commit();
+            const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
             for (const block of baseline.liveBlocks) this.rememberLive(block);
             this.subscribePhase = "live";
             this.appliedCursor = {
