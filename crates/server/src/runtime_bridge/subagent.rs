@@ -129,6 +129,32 @@ fn build_readonly_subagent_schema(rationale_required: bool) -> Value {
     json!({ "mode": "classic_tools", "tools": tools })
 }
 
+pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
+    features: &HarnessFeatures,
+    external_mcp_tools: &[Value],
+) -> Value {
+    let mut schema = tool_surface_for_features(features);
+    if let Some(tools) = schema["tools"].as_array_mut() {
+        tools.retain(|t| {
+            t["name"].as_str().is_some_and(|n| {
+                is_supported_gateway_tool(n) && !matches!(n, "subagent" | "report" | "effort")
+            })
+        });
+        if !tools.iter().any(|t| t["name"] == "run_code") {
+            let mut rc = harness_types::features::run_code_tool_schema();
+            let notes = harness_types::features::run_code_feature_notes(features);
+            if !notes.is_empty() {
+                let base = rc["description"].as_str().unwrap_or_default().to_owned();
+                rc["description"] = json!(format!("{base}{notes}"));
+            }
+            harness_types::features::apply_rationale_schema(&mut rc, features.enable_rationale);
+            tools.push(rc);
+        }
+        tools.extend(external_mcp_tools.iter().cloned());
+    }
+    schema
+}
+
 fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
 }
@@ -143,6 +169,7 @@ struct ChildGuard {
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.cancel.cancel();
+        self.registry.cache_keepalive.active_subagents.lock().expect("active_subagents").remove(&self.id);
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
         if self.registry.finish_child_cache(&self.id){return;}
         self.registry.clear_child_cache(&self.id);
@@ -183,6 +210,18 @@ fn parse_context_mode(input: &Value) -> std::result::Result<&'static str, String
         None | Some("fork") => Ok("fork"),
         Some("fresh") => Ok("fresh"),
         Some(other) => Err(format!("unsupported subagent context '{other}'")),
+    }
+}
+
+fn parse_optional_resume(input: &Value) -> std::result::Result<Option<String>, String> {
+    match input.get("resume").filter(|v| !v.is_null()) {
+        None => Ok(None),
+        Some(val) => val
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(|s| Some(s.to_owned()))
+            .ok_or_else(|| "INVALID_ARGUMENT: subagent 'resume' must be a non-empty subagent ID".to_owned()),
     }
 }
 
@@ -543,6 +582,75 @@ output,
             }
             }
         };
+        let resume_id = match parse_optional_resume(&input) {
+            Ok(r) => r,
+            Err(reason) => {
+                let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
+                return (ToolExecResult {
+                    images: Vec::new(),
+                    output,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(), hot_files: Vec::new(),
+                }, SubagentRunMeta::default());
+            }
+        };
+        let mut resumed_meta: Option<sessions::ResumableChild> = None;
+        if let Some(ref rid) = resume_id {
+            if let Some(ref registry) = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade) {
+                if registry.cache_keepalive.active_subagents.lock().expect("active_subagents").contains(rid) {
+                    let output = format!("子代理失败，主会话保持原模型继续；原因：SUBAGENT_STILL_RUNNING: subagent '{rid}' is still running");
+                    return (ToolExecResult {
+                        images: Vec::new(),
+                        output,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                        slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(), hot_files: Vec::new(),
+                    }, SubagentRunMeta::default());
+                }
+            }
+            match sessions::lookup_resumable_child(&self.store, &self.session_id, rid) {
+                Ok(meta) => resumed_meta = Some(meta),
+                Err(reason) => {
+                    let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
+                    return (ToolExecResult {
+                        images: Vec::new(),
+                        output,
+                        is_error: true,
+                        applied_file_changes: 0,
+                        squash_requested: false,
+                        tracked_op_succeeded: false,
+                        preflight_status: None,
+                        slump_signal: None,
+                        slump_outcomes: Vec::new(),
+                        harness_notes: Vec::new(), hot_files: Vec::new(),
+                    }, SubagentRunMeta::default());
+                }
+            }
+        }
+        let is_resume = resumed_meta.is_some();
+        let insert_row = resumed_meta.as_ref().is_none_or(|m| m.parent_session_id.is_none());
+        let explicit_tier = input.get("tier").filter(|v| !v.is_null()).is_some()
+            || input.get("preset").and_then(Value::as_str).is_some_and(|p| {
+                matches!(p.to_ascii_lowercase().as_str(), "low" | "med" | "high" | "xhigh")
+            });
+        let explicit_allow_write = input.get("allow_write").and_then(Value::as_bool);
+        let explicit_model_opt = input
+            .get("model")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let brief_base = input.get("brief").and_then(Value::as_str).unwrap_or("");
         let extra_anchors = self.file_anchors_from_input(&input);
         let full_brief = if extra_anchors.is_empty() {
@@ -561,7 +669,9 @@ output,
             timeout_ms = ov.clamp(100, 3_600_000);
         }
         let trigger = input["trigger"].as_str().unwrap_or(if automatic { "anti_slump" } else { "manual" });
-        let readonly = automatic || input["allow_write"].as_bool() == Some(false);
+        let readonly = automatic || explicit_allow_write.map(|aw| !aw).unwrap_or_else(|| {
+            resumed_meta.as_ref().map(|m| m.readonly).unwrap_or(false)
+        });
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
         let trigger_reason = input
             .get("trigger_reason")
@@ -571,14 +681,24 @@ output,
                 if automatic {
                     Some("连续工具失败自动触发只读诊断".to_owned())
                 } else {
-                    rationale_opt.clone()
+                    rationale_opt.clone().or_else(|| resumed_meta.as_ref().and_then(|m| m.trigger_reason.clone()))
                 }
             });
         let started = std::time::Instant::now();
-        let child_id = format!("{}-subagent-{}", self.session_id, auth::random_secret().unwrap_or_else(|e| {
-            eprintln!("subagent invocation id generation failed for {call_id}: {e}");
-            format!("{}-{}", call_id, auth::now_ms())
-        }));
+        let child_id = resumed_meta
+            .as_ref()
+            .map(|m| m.child_id.clone())
+            .unwrap_or_else(|| {
+                format!("{}-subagent-{}", self.session_id, auth::random_secret().unwrap_or_else(|e| {
+                    eprintln!("subagent invocation id generation failed for {call_id}: {e}");
+                    format!("{}-{}", call_id, auth::now_ms())
+                }))
+            });
+        let mut resolved_tier = if !explicit_tier {
+            resumed_meta.as_ref().map(|m| m.tier).unwrap_or(tier)
+        } else {
+            tier
+        };
 
         append_observed_event(
             &self.dispatcher,
@@ -593,7 +713,7 @@ output,
                 "effect_class": if readonly { "read" } else { "exec" },
                 "rationale": rationale_opt,
                 "trigger_reason": trigger_reason,
-                "tier": tier,
+                "tier": resolved_tier,
                 "readonly": readonly,
                 "automatic": automatic,
                 "trigger": trigger,
@@ -603,16 +723,20 @@ output,
             auth::now_ms(),
         );
 
-        let target = self.store.read_with(|c| {
-            let mut q = c.prepare(
-                "SELECT primary_provider_id, primary_model_id, default_thinking FROM tier_binding WHERE tier = ?1 AND ((scope = 'machine' AND owner_id = 'default') OR (scope = 'project' AND owner_id = ?2)) ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
-            )?;
-            Ok(q.query_row(
-                (serde_json::to_value(tier).unwrap().as_str().unwrap(), &self.workspace_id),
-                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
-            )?)
-        });
-        let target = target.map_err(|e| e.to_string());
+        let target = if let Some(ref meta) = resumed_meta.as_ref().filter(|m| !explicit_tier && !m.provider_id.is_empty() && !m.model_id.is_empty()) {
+            let default_thinking = serde_json::to_value(meta.thinking).ok().and_then(|v| v.as_str().map(str::to_owned)).unwrap_or_else(|| "medium".to_owned());
+            Ok((meta.provider_id.clone(), meta.model_id.clone(), default_thinking))
+        } else {
+            self.store.read_with(|c| {
+                let mut q = c.prepare(
+                    "SELECT primary_provider_id, primary_model_id, default_thinking FROM tier_binding WHERE tier = ?1 AND ((scope = 'machine' AND owner_id = 'default') OR (scope = 'project' AND owner_id = ?2)) ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1",
+                )?;
+                Ok(q.query_row(
+                    (serde_json::to_value(resolved_tier).unwrap().as_str().unwrap(), &self.workspace_id),
+                    |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?)),
+                )?)
+            }).map_err(|e| e.to_string())
+        };
 
         let mut total_changes = 0usize;
         let mut usage_out: Option<TokenUsage> = None;
@@ -620,47 +744,53 @@ output,
         let mut usage_request_key = call_id.to_string();
         let mut resolved_provider: Option<String> = None;
         let mut resolved_model: Option<String> = None;
-        let mut resolved_tier = tier;
-        let mut actual_context: &'static str = "fresh";
+        let mut actual_context: &'static str = if is_resume { "resume" } else { "fresh" };
         let mut context_fallback_reason: Option<String> = None;
+        let mut resume_fallback_reason: Option<String> = None;
         let mut timed_out = false;
         let mut has_partial = false;
         let mut dispatched_child = None;
+        let mut has_child_session = false;
 
         let result = if brief_base.trim().is_empty() {
             Err("TaskBrief is required".into())
         } else if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
             let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
             if let Some(registry) = registry {
-                let parent_snap = registry
-                    .cache_keepalive
-                    .parents
-                    .lock()
-                    .expect("cache parents")
-                    .get(&self.session_id)
-                    .cloned();
-                let fork_snap = if requested_context == "fork" {
-                    match parent_snap {
-                        Some(ref snap) if snap.supports_fork => {
-                            actual_context = "fork";
-                            Some(snap.clone())
-                        }
-                        Some(snap) => {
-                            actual_context = "fresh";
-                            context_fallback_reason = snap
-                                .fallback_reason
-                                .or_else(|| Some("channel_fork_unsupported".to_owned()));
-                            None
-                        }
-                        None => {
-                            actual_context = "fresh";
-                            context_fallback_reason = Some("parent_context_unavailable".to_owned());
-                            None
-                        }
-                    }
-                } else {
-                    actual_context = "fresh";
+                let fork_snap = if is_resume {
+                    actual_context = "resume";
                     None
+                } else {
+                    let parent_snap = registry
+                        .cache_keepalive
+                        .parents
+                        .lock()
+                        .expect("cache parents")
+                        .get(&self.session_id)
+                        .cloned();
+                    if requested_context == "fork" {
+                        match parent_snap {
+                            Some(ref snap) if snap.supports_fork => {
+                                actual_context = "fork";
+                                Some(snap.clone())
+                            }
+                            Some(snap) => {
+                                actual_context = "fresh";
+                                context_fallback_reason = snap
+                                    .fallback_reason
+                                    .or_else(|| Some("channel_fork_unsupported".to_owned()));
+                                None
+                            }
+                            None => {
+                                actual_context = "fresh";
+                                context_fallback_reason = Some("parent_context_unavailable".to_owned());
+                                None
+                            }
+                        }
+                    } else {
+                        actual_context = "fresh";
+                        None
+                    }
                 };
 
                 let (thinking, fork_system, fork_tools_schema, fork_supports_effort, fork_catalog, fork_brief) =
@@ -672,12 +802,7 @@ output,
                         let prompt = build_fork_user_prompt(&notes, &full_brief);
                         (snap.thinking, Some(snap.system_layers), Some(snap.tools_schema), snap.supports_effort, snap.catalog, prompt)
                     } else {
-                        if let Some(explicit_model) = input
-                            .get("model")
-                            .and_then(Value::as_str)
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                        {
+                        if let Some(explicit_model) = explicit_model_opt.as_deref() {
                             if let Some((pid, mid)) = explicit_model.split_once('/') {
                                 if registry.get_provider(pid).is_some() {
                                     provider_id = pid.to_owned();
@@ -696,9 +821,29 @@ output,
                     };
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
-                // Provider tool call IDs may repeat across turns; the child invocation is unique.
-                usage_request_key = child_id.clone();
                 let child_cancel = cancel.child_token();
+                let already_active = {
+                    let mut active = registry.cache_keepalive.active_subagents.lock().expect("active_subagents");
+                    if !active.insert(child_id.clone()) {
+                        true
+                    } else {
+                        false
+                    }
+                };
+                if already_active {
+                    Err(format!("SUBAGENT_STILL_RUNNING: subagent '{child_id}' is still running"))
+                } else {
+                let child_run_seq = if is_resume {
+                    sessions::next_run_seq_for_stream(&self.store, &child_id)
+                } else {
+                    1
+                };
+                // Provider tool call IDs may repeat across turns; each dispatch invocation is unique.
+                usage_request_key = if child_run_seq == 1 {
+                    child_id.clone()
+                } else {
+                    format!("{child_id}-run-{child_run_seq}")
+                };
                 *registry.cache_keepalive.subagents.lock().expect("subagents").entry(self.session_id.clone()).or_default()+=1;
                 registry.cache_keepalive.child_parents.lock().expect("child parents").insert(child_id.clone(),self.session_id.clone());
                 let guard = ChildGuard {
@@ -708,6 +853,7 @@ output,
                     cancel: child_cancel.clone(),
                 };
                 dispatched_child = Some(child_id.clone());
+                let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
                 let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
                     !entry.kind.starts_with("claude")
                         && (entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id))
@@ -732,17 +878,23 @@ output,
                         trigger_reason: trigger_reason.as_deref(),
                         context: actual_context,
                         context_fallback_reason: context_fallback_reason.as_deref(),
+                        is_resume,
+                        insert_row,
+                        legacy_events,
                     }).await;
                     total_changes = result.changes;
                     usage_out = result.usage;
                     actual_model = result.actual_model;
                     timed_out = result.timed_out;
                     has_partial = result.partial;
+                    has_child_session = result.child_session;
+                    resume_fallback_reason = result.resume_fallback_reason;
                     drop(guard);
                     result.output
                 } else {
                     let mut child = self.clone();
                     child.is_subagent = true;
+                    child.child_event_session_id = Some(child_id.clone());
                     // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
                     child.jobs = Default::default();
                     child.readonly_tool_access = readonly.then_some(true);
@@ -768,107 +920,293 @@ output,
                     } else if readonly {
                         build_readonly_subagent_schema(features.enable_rationale)
                     } else {
-                        let mut schema = tool_surface_for_features(&features);
-                        schema["tools"].as_array_mut().unwrap().retain(|t| {
-                            t["name"].as_str().is_some_and(|n| is_supported_gateway_tool(n) && n != "report")
-                        });
-                        schema
+                        build_writable_subagent_schema(&features, &self.mcp_tools_schema())
                     };
-                    let child_runner: Arc<dyn ToolRunner> = Arc::new(child);
-                    registry
-                        .agy_mcp()
-                        .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
-                    registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
-                    registry.agy_mcp().set_disable_subagent(&child_id, true);
-                    registry.agy_mcp().set_is_subagent(&child_id, true);
-                    registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
-                    let activity = registry.agy_mcp().tool_activity(&child_id);
+                    let session_prep = if insert_row {
+                        sessions::insert_bridge_child_session(
+                            &self.dispatcher,
+                            &self.session_id,
+                            &child_id,
+                            &provider_id,
+                            &model_id,
+                            resolved_tier,
+                            thinking,
+                            &features,
+                            sessions::ChildSessionMeta {
+                                call_id: call_id.as_str(),
+                                trigger,
+                                trigger_reason: trigger_reason.as_deref(),
+                                brief: &brief_base,
+                                readonly,
+                                automatic,
+                            },
+                        )
+                    } else {
+                        sessions::touch_resumed_child_session(
+                            &self.dispatcher,
+                            &child_id,
+                            &provider_id,
+                            &model_id,
+                            resolved_tier,
+                            thinking,
+                            &features,
+                            readonly,
+                            None,
+                            &brief_base,
+                        )
+                    };
+                    if let Err(error) = session_prep {
+                        drop(guard);
+                        Err(error.to_string())
+                    } else {
+                        has_child_session = true;
+                        let child_run_id = format!("{child_id}-run-{child_run_seq}");
+                        let child_msg_id = format!("msg_{child_run_id}");
+                        let child_umsg_id = if child_run_seq == 1 {
+                            format!("umsg_{child_id}")
+                        } else {
+                            format!("umsg_{child_run_id}")
+                        };
+                        let started_at_ms = auth::now_ms();
+                        let task_blob = self.store.put_blob(fork_brief.as_bytes(), "text/plain").ok();
+                        let _ = append_internal_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "message.finalized",
+                            None,
+                            json!({
+                                "message_id": child_umsg_id,
+                                "role": "user",
+                                "content_ref": task_blob,
+                                "text": fork_brief,
+                                "extracted_notes": [],
+                                "finish": "stop",
+                                "complete": true,
+                            }),
+                            None,
+                            started_at_ms,
+                        );
+                        let _ = append_internal_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "run.started",
+                            Some(&child_run_id),
+                            json!({
+                                "run_id": child_run_id,
+                                "input_ids": [],
+                                "epoch_id": "ep-1",
+                                "tier": resolved_tier,
+                                "backend": provider_id,
+                                "model": model_id,
+                                "thinking": thinking,
+                                "budget_ref": harness_types::BlobRef::from_bytes(b"{}", "application/json"),
+                                "authorization_ref": "local",
+                            }),
+                            None,
+                            started_at_ms,
+                        );
 
-                    append_observed_event(
-                        &self.dispatcher,
-                        &self.session_id,
-                        "subagent.started",
-                        None,
-                        json!({
-                            "call_id": call_id,
-                            "tier": resolved_tier,
-                            "provider": provider_id,
-                            "model": model_id,
-                            "thinking": thinking,
-                            "child_id": child_id,
-                            "readonly": readonly,
-                            "automatic": automatic,
-                            "trigger": trigger,
-                            "trigger_reason": trigger_reason,
-                            "context": actual_context,
-                            "context_fallback_reason": context_fallback_reason,
-                        }),
-                        None,
-                        auth::now_ms(),
-                    );
-
-                    let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
-                    let mut work_changes = 0usize;
-                    let work = self.subagent_work(
-                        registry.clone(),
-                        child_id.clone(),
-                        provider_id,
-                        model_id,
-                        thinking,
-                        resolved_tier,
-                        fork_brief,
-                        fork_system,
-                        fork_supports_effort,
-                        fork_catalog,
-                        schema,
-                        child_cancel.clone(),
-                        readonly,
-                        activity.clone(),
-                        &mut work_changes,
-                        Arc::clone(&partial_state),
-                    );
-                    let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
-                    let mut completed_from_work = false;
-                    let outcome = {
-                        tokio::pin!(work);
-                        tokio::pin!(idle_sleep);
-                        tokio::select! {
-                            _ = cancel.cancelled() => {
-                                child_cancel.cancel();
-                                Err("子代理已取消 / cancelled".into())
-                            }
-                            _ = &mut idle_sleep => {
-                                timed_out = true;
-                                child_cancel.cancel();
-                                for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
-                                    total_changes += tool_res.applied_file_changes;
-                                    partial_state.lock().expect("partial").push_tool_finding(
-                                        &tool_name,
-                                        &json!({}),
-                                        &tool_res.output,
-                                    );
-                                }
-                                let rendered = partial_state.lock().expect("partial").render_partial();
-                                if let Some(partial_text) = rendered {
-                                    has_partial = true;
-                                    Ok(partial_text)
+                        let child_runner: Arc<dyn ToolRunner> = Arc::new(child);
+                        registry
+                            .agy_mcp()
+                            .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
+                        let vision = if let Some(entry) = registry.get_provider(&provider_id) {
+                            if entry.kind == "agy" && registry.session_agy_gateway_enabled(&self.session_id) {
+                                true
+                            } else {
+                                let base = crate::runtime_bridge::tool_images::visible_with_table(
+                                    &registry.capability_table(),
+                                    &entry,
+                                    &model_id,
+                                );
+                                if entry.kind.starts_with("claude") {
+                                    base && registry.claude_bridge().is_none_or(|b| b.capabilities().supports_vision)
                                 } else {
-                                    Err("未完成：子代理超时 / deadline exceeded".into())
+                                    base
                                 }
                             }
-                            r = &mut work => {
-                                completed_from_work = true;
-                                r
+                        } else {
+                            false
+                        };
+                        registry.agy_mcp().set_image_delivery(&child_id, Some(self.store.clone()), vision);
+                        registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
+                        registry.agy_mcp().set_disable_subagent(&child_id, true);
+                        registry.agy_mcp().set_is_subagent(&child_id, true);
+                        registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
+                        let activity = registry.agy_mcp().tool_activity(&child_id);
+
+                        append_observed_event(
+                            &self.dispatcher,
+                            &self.session_id,
+                            "subagent.started",
+                            None,
+                            json!({
+                                "call_id": call_id,
+                                "tier": resolved_tier,
+                                "provider": provider_id,
+                                "model": model_id,
+                                "thinking": thinking,
+                                "child_id": child_id,
+                                "child_session": true,
+                                "readonly": readonly,
+                                "automatic": automatic,
+                                "trigger": trigger,
+                                "trigger_reason": trigger_reason,
+                                "brief": bounded(&brief_base, 12000),
+                                "context": actual_context,
+                                "context_fallback_reason": context_fallback_reason,
+                                "resumed": is_resume,
+                            }),
+                            None,
+                            started_at_ms,
+                        );
+
+                        let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
+                        let mut work_changes = 0usize;
+                        let work = self.subagent_work(
+                            registry.clone(),
+                            child_id.clone(),
+                            child_run_id.clone(),
+                            provider_id,
+                            model_id,
+                            thinking,
+                            resolved_tier,
+                            fork_brief,
+                            fork_system,
+                            fork_supports_effort,
+                            fork_catalog,
+                            schema,
+                            child_cancel.clone(),
+                            readonly,
+                            is_resume,
+                            legacy_events,
+                            &mut resume_fallback_reason,
+                            activity.clone(),
+                            &mut work_changes,
+                            Arc::clone(&partial_state),
+                        );
+                        let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
+                        let mut completed_from_work = false;
+                        let mut was_cancelled = false;
+                        let outcome = {
+                            tokio::pin!(work);
+                            tokio::pin!(idle_sleep);
+                            tokio::select! {
+                                _ = cancel.cancelled() => {
+                                    was_cancelled = true;
+                                    child_cancel.cancel();
+                                    Err("子代理已取消 / cancelled".into())
+                                }
+                                _ = &mut idle_sleep => {
+                                    timed_out = true;
+                                    child_cancel.cancel();
+                                    for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
+                                        total_changes += tool_res.applied_file_changes;
+                                        partial_state.lock().expect("partial").push_tool_finding(
+                                            &tool_name,
+                                            &json!({}),
+                                            &tool_res.output,
+                                        );
+                                    }
+                                    let rendered = partial_state.lock().expect("partial").render_partial();
+                                    if let Some(partial_text) = rendered {
+                                        has_partial = true;
+                                        Ok(partial_text)
+                                    } else {
+                                        Err("未完成：子代理超时 / deadline exceeded".into())
+                                    }
+                                }
+                                r = &mut work => {
+                                    completed_from_work = true;
+                                    r
+                                }
                             }
+                        };
+                        if completed_from_work {
+                            total_changes += work_changes;
                         }
-                    };
-                    if completed_from_work {
-                        total_changes += work_changes;
+                        usage_out = partial_state.lock().expect("partial").usage.clone();
+                        actual_model = partial_state.lock().expect("partial").actual_model.clone();
+                        let streamed_partial = partial_state.lock().expect("partial").current_text.clone();
+                        let child_finished_at = auth::now_ms();
+                        let child_assistant_text = match &outcome {
+                            Ok(text) => text.clone(),
+                            Err(_) => streamed_partial,
+                        };
+                        let child_complete = outcome.is_ok() && !timed_out;
+                        if !child_assistant_text.trim().is_empty() {
+                            let body_ref = self.store.put_blob(child_assistant_text.as_bytes(), "text/plain").ok();
+                            let _ = append_internal_event(
+                                &self.dispatcher,
+                                &child_id,
+                                "message.finalized",
+                                Some(&child_run_id),
+                                json!({
+                                    "message_id": child_msg_id,
+                                    "role": "assistant",
+                                    "content_ref": body_ref,
+                                    "text": child_assistant_text,
+                                    "extracted_notes": [],
+                                    "finish": if was_cancelled { "cancelled" } else if !child_complete { "error" } else { "stop" },
+                                    "complete": child_complete,
+                                }),
+                                None,
+                                child_finished_at,
+                            );
+                        }
+                        if let Err(ref err_msg) = outcome {
+                            let _ = append_internal_event(
+                                &self.dispatcher,
+                                &child_id,
+                                "error.recorded",
+                                Some(&child_run_id),
+                                json!({
+                                    "code": if was_cancelled { "CANCELLED" } else if timed_out { "TIMEOUT" } else { "SUBAGENT_FAILED" },
+                                    "scope": "subagent",
+                                    "session_id": child_id,
+                                    "run_id": child_run_id,
+                                    "message_key": err_msg,
+                                    "retryable": false,
+                                    "terminal": true,
+                                }),
+                                None,
+                                child_finished_at,
+                            );
+                        } else if timed_out {
+                            let _ = append_internal_event(
+                                &self.dispatcher,
+                                &child_id,
+                                "error.recorded",
+                                Some(&child_run_id),
+                                json!({
+                                    "code": "TIMEOUT",
+                                    "scope": "subagent",
+                                    "session_id": child_id,
+                                    "run_id": child_run_id,
+                                    "message_key": "未完成：子代理超时 / deadline exceeded",
+                                    "retryable": false,
+                                    "terminal": true,
+                                }),
+                                None,
+                                child_finished_at,
+                            );
+                        }
+                        let _ = persistence::append_finished_event(
+                            &self.dispatcher,
+                            &child_id,
+                            &child_run_id,
+                            json!({
+                                "run_id": child_run_id,
+                                "status": if was_cancelled { "cancelled" } else if !child_complete { "failed" } else { "succeeded" },
+                                "reason": if was_cancelled { "cancelled" } else if timed_out { "timeout" } else if outcome.is_err() { "error" } else { "completed" },
+                                "pending_input_ids": [],
+                            }),
+                            child_finished_at,
+                        );
+                        drop(guard);
+                        outcome
                     }
-                    usage_out = partial_state.lock().expect("partial").usage.clone();
-                    actual_model = partial_state.lock().expect("partial").actual_model.clone();
-                    drop(guard);
-                    outcome
+                }
                 }
             } else {
                 Err("子代理后端未配置".into())
@@ -912,6 +1250,7 @@ output,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
                 "child_id": dispatched_child,
+                "child_session": has_child_session,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
@@ -944,15 +1283,23 @@ output,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
                 "child_id": dispatched_child,
+                "child_session": has_child_session,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
             None,
             finished_at,
         );
+        let mut returned_output = bounded(&output, 23800);
+        if let Some(ref cid) = dispatched_child {
+            if let Some(ref fb) = resume_fallback_reason {
+                returned_output.push_str(&format!("\n[subagent_resume_fallback: {fb}]"));
+            }
+            returned_output.push_str(&format!("\n\n[subagent_id: {cid}]"));
+        }
         (ToolExecResult {
             images: Vec::new(),
-            output: bounded(&output, 24000),
+            output: returned_output,
             is_error,
             applied_file_changes: total_changes,
             squash_requested: false,
@@ -975,6 +1322,7 @@ output,
         &self,
         registry: Arc<ProviderRegistry>,
         child_id: String,
+        child_run_id: String,
         provider_id: String,
         model_id: String,
         thinking: ThinkingLevel,
@@ -986,6 +1334,9 @@ output,
         schema: Value,
         cancel: CancellationToken,
         readonly: bool,
+        is_resume: bool,
+        legacy_events: Vec<(String, String, i64)>,
+        resume_fallback_reason: &mut Option<String>,
         activity: harness_providers::tool_activity::ToolActivity,
         total_changes: &mut usize,
         partial_state: Arc<Mutex<SubagentPartialState>>,
@@ -998,6 +1349,7 @@ output,
             "Handle only the self-contained TaskBrief. Return concise findings, evidence and a safe next step. Never repeat operations marked failed. Follow the parent session permission policy. Tool rationale is an operation purpose, at least 15 non-whitespace characters when enabled."
                 .to_owned(),
         ]);
+        let child_msg_id = format!("msg_{child_run_id}");
         let cache_request=PreparedRequest{session_id:SessionId::new(&child_id),run_id:RunId::new(&child_id),step_id:StepId::new("subagent-last"),provider_id:ProviderId::new(&provider_id),model_id:model_id.clone(),tier,thinking,quota_bucket_id:QuotaBucketId::new("subagent"),system_layers:system.clone(),messages:Vec::new(),tools_schema:schema.clone(),max_output_tokens:2048};
         registry.child_cache_start(cache_request);
         if entry.kind.starts_with("claude") {
@@ -1022,11 +1374,7 @@ output,
                 None => registry.agy_mcp().pin_tools(&child_id, &schema)?,
             };
             options.mcp_env = Some(ClaudeMcpSessionEnv {
-                catalog_tools: if forked {
-                    catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()
-                } else {
-                    Vec::new()
-                },
+                catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
                 catalog_id: Some(catalog.id),
                 endpoint,
                 token,
@@ -1038,6 +1386,34 @@ output,
                 tool_activity: registry.agy_mcp().tool_activity(&child_id),
                 ..Default::default()
             });
+            let mut prompt_to_send = brief.clone();
+            if is_resume {
+                let live = bridge.claude_session_id(&child_id);
+                let persisted = crate::runtime_bridge::checkpoints::load_backend_resume(
+                    &self.store,
+                    &entry.kind,
+                    &child_id,
+                );
+                if let Some(restore_id) = live.clone().or(persisted) {
+                    if live.is_none() {
+                        options.restore_session_id = Some(restore_id);
+                    }
+                } else {
+                    let summary = sessions::build_child_history_fallback_summary(
+                        &self.store,
+                        &child_id,
+                        &legacy_events,
+                    );
+                    if !summary.is_empty() {
+                        prompt_to_send = format!(
+                            "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}"
+                        );
+                    }
+                    *resume_fallback_reason = Some(
+                        "native_claude_session_unavailable_reconstructed_from_history".to_owned(),
+                    );
+                }
+            }
             let mut stream = bridge
                 .run_turn_with_options(
                     &child_id,
@@ -1045,15 +1421,28 @@ output,
                     &model_id,
                     self.workspace_root.to_string_lossy().into_owned(),
                     system,
-                    &brief,
+                    &prompt_to_send,
                     options,
                     cancel,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             let mut text = String::new();
+            let mut persisted_resume_ref = false;
             while let Some(event) = stream.next().await {
                 activity.touch();
+                if !persisted_resume_ref {
+                    if let Some(csid) = bridge.claude_session_id(&child_id) {
+                        crate::runtime_bridge::checkpoints::persist_backend_resume(
+                            &self.store,
+                            &entry.kind,
+                            &child_id,
+                            &csid,
+                            &child_run_id,
+                        );
+                        persisted_resume_ref = true;
+                    }
+                }
                 match event.map_err(|e| e.to_string())? {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
                         if text.len() + delta.len() > 24000 {
@@ -1061,6 +1450,26 @@ output,
                         }
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
+                        append_observed_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "message.part",
+                            Some(&child_run_id),
+                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "text", "text": delta}),
+                            None,
+                            auth::now_ms(),
+                        );
+                    }
+                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
+                        append_observed_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "message.part",
+                            Some(&child_run_id),
+                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "reasoning", "text": delta}),
+                            None,
+                            auth::now_ms(),
+                        );
                     }
                     BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
                         partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
@@ -1071,6 +1480,15 @@ output,
                     }
                     _ => {}
                 }
+            }
+            if let Some(csid) = bridge.claude_session_id(&child_id) {
+                crate::runtime_bridge::checkpoints::persist_backend_resume(
+                    &self.store,
+                    &entry.kind,
+                    &child_id,
+                    &csid,
+                    &child_run_id,
+                );
             }
             for (_, _, result) in registry.agy_mcp().take_completed(&child_id) {
                 *total_changes += result.applied_file_changes;
@@ -1099,6 +1517,36 @@ output,
                 tool_activity: registry.agy_mcp().tool_activity(&child_id),
             };
 
+            let mut prompt_to_send = brief.clone();
+            if is_resume {
+                let has_live = agy.session_conversation_id(&child_id).is_some();
+                let restored = if has_live {
+                    true
+                } else if let Some(persisted) = crate::runtime_bridge::checkpoints::load_backend_resume(
+                    &self.store,
+                    &entry.kind,
+                    &child_id,
+                ) {
+                    agy.restore_conversation(&child_id, &persisted)
+                } else {
+                    false
+                };
+                if !restored {
+                    let summary = sessions::build_child_history_fallback_summary(
+                        &self.store,
+                        &child_id,
+                        &legacy_events,
+                    );
+                    if !summary.is_empty() {
+                        prompt_to_send = format!(
+                            "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{brief}"
+                        );
+                    }
+                    *resume_fallback_reason = Some(
+                        "native_agy_conversation_unavailable_reconstructed_from_history".to_owned(),
+                    );
+                }
+            }
             let mut stream = agy
                 .run_turn(
                     &child_id,
@@ -1106,15 +1554,28 @@ output,
                     &agy_model,
                     self.workspace_root.to_string_lossy().into_owned(),
                     system,
-                    &brief,
+                    &prompt_to_send,
                     Some(mcp_env),
                     cancel,
                 )
                 .await
                 .map_err(|e| e.to_string())?;
             let mut text = String::new();
+            let mut persisted_resume_ref = false;
             while let Some(event) = stream.next().await {
                 activity.touch();
+                if !persisted_resume_ref {
+                    if let Some(conv_id) = agy.session_conversation_id(&child_id) {
+                        crate::runtime_bridge::checkpoints::persist_backend_resume(
+                            &self.store,
+                            &entry.kind,
+                            &child_id,
+                            &conv_id,
+                            &child_run_id,
+                        );
+                        persisted_resume_ref = true;
+                    }
+                }
                 match event.map_err(|e| e.to_string())? {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
                         if text.len() + delta.len() > 24000 {
@@ -1122,6 +1583,26 @@ output,
                         }
                         text.push_str(&delta);
                         partial_state.lock().expect("partial").push_delta(&delta);
+                        append_observed_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "message.part",
+                            Some(&child_run_id),
+                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "text", "text": delta}),
+                            None,
+                            auth::now_ms(),
+                        );
+                    }
+                    BackendEvent::Model(ModelEvent::ReasoningDelta { text: delta }) => {
+                        append_observed_event(
+                            &self.dispatcher,
+                            &child_id,
+                            "message.part",
+                            Some(&child_run_id),
+                            json!({"message_id": child_msg_id, "step_id": "step-1", "kind": "reasoning", "text": delta}),
+                            None,
+                            auth::now_ms(),
+                        );
                     }
                     BackendEvent::Model(ModelEvent::NativeItemCaptured { item }) if item.kind == "actual_model" => {
                         partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
@@ -1132,6 +1613,15 @@ output,
                     }
                     _ => {}
                 }
+            }
+            if let Some(conv_id) = agy.session_conversation_id(&child_id) {
+                crate::runtime_bridge::checkpoints::persist_backend_resume(
+                    &self.store,
+                    &entry.kind,
+                    &child_id,
+                    &conv_id,
+                    &child_run_id,
+                );
             }
             for (_, _, result) in registry.agy_mcp().take_completed(&child_id) {
                 *total_changes += result.applied_file_changes;

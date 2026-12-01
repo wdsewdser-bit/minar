@@ -1104,7 +1104,7 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
         )
         .await;
     assert!(!res.is_error, "active stream must reset idle timer and succeed: {}", res.output);
-    assert_eq!(res.output, "PACED_OK");
+    assert!(res.output.starts_with("PACED_OK") && res.output.contains("[subagent_id: "), "{}", res.output);
     drop(runner);
     f.shutdown().await;
 }
@@ -1398,3 +1398,736 @@ async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used
     assert!(summary.contains("换窗预算已用尽（1 次）") && summary.contains("只读完部分文件") && summary.contains("FORCE_PROGRESS"), "{summary}");
     assert_eq!(f.events(&child, "run.finished")[0]["status"], "failed");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_subagent_child_session_lifecycle_list_readonly_and_cleanup() {
+    let f = Fixture::new();
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("clue.txt"), "CLUE_99").unwrap();
+    let script = f._dir.path().join("claude-child-session-mock.mjs");
+    std::fs::write(
+        &script,
+        r#"
+import readline from 'node:readline';
+const emit = (x) => console.log(JSON.stringify(x));
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
+    return;
+  }
+  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
+  if (r.op !== 'send_turn') return;
+  const env = Object.values(p.mcp_servers)[0].env;
+  if (p.model === 'claude-low') {
+    const mode = String(p.prompt ?? '').includes('FAIL_CHILD') ? 'fail' : 'ok';
+    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({
+        call_id: mode === 'fail' ? 'cb-sub-fail' : 'cb-sub-ok',
+        tool: 'subagent',
+        arguments: {
+          brief: mode === 'fail' ? 'FAIL_TASK_BRIEF' : 'OK_TASK_BRIEF',
+          trigger_reason: mode === 'fail' ? '测试失败子会话' : '测试成功子会话',
+          context: 'fresh',
+          allow_write: false,
+        },
+      }),
+    });
+    const out = await res.json();
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'p-' + mode, message: { content: [{ type: 'text', text: (out.ok ? 'PARENT_OK:' : 'PARENT_ERR:') + out.output }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-parent', is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  } else {
+    const readRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'cb-child-read', tool: 'read', arguments: { path: 'clue.txt' } }),
+    });
+    const readJson = await readRes.json();
+    if (String(p.prompt ?? '').includes('FAIL_TASK_BRIEF')) {
+      emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child-fail', uuid: 'cf-1', message: { content: [
+        { type: 'thinking', thinking: 'THINK_PARTIAL' },
+        { type: 'text', text: 'PARTIAL_BEFORE_FAIL' },
+      ] } } });
+      emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child-fail', is_error: true, result: 'mock child boom' } });
+      emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+      return;
+    }
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-child-ok', uuid: 'co-1', message: { content: [
+      { type: 'thinking', thinking: 'THINK_OK' },
+      { type: 'text', text: 'CHILD_OK:' + readJson.output },
+    ] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-child-ok', is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  }
+});
+"#,
+    )
+    .unwrap();
+
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "cb".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://cb".into(),
+        models: vec!["claude-low".into(), "claude-med".into()],
+        has_key: true,
+        provider: None,
+    });
+    for (tier_s, model, thinking) in [
+        ("low", "claude-low", ThinkingLevel::Off),
+        ("med", "claude-med", ThinkingLevel::Medium),
+    ] {
+        f.service
+            .tier_set(
+                &f.admin,
+                command(
+                    &format!("cb-cs-tier-{tier_s}"),
+                    json!({
+                        "scope": "machine",
+                        "tier": tier_s,
+                        "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
+                    }),
+                ),
+            )
+            .await
+            .unwrap();
+    }
+    let sid = f
+        .service
+        .session_create(
+            &f.admin,
+            command(
+                "cb-cs-create",
+                json!({
+                    "workspace_id": "isolated",
+                    "baseline_tier": "low",
+                    "policy_id": "auto_approve",
+                    "features_override": {"enable_rationale": false, "enable_prefetch": false}
+                }),
+            ),
+        )
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+
+    // 1. Success turn
+    f.service
+        .turn_send(
+            &f.admin,
+            command("cb-cs-turn-1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "OK_CHILD"}]})),
+        )
+        .await
+        .unwrap();
+    let fin1 = f.finalized(&sid).await;
+    assert!(fin1["text"].as_str().unwrap().contains("PARENT_OK:CHILD_OK:"), "{fin1}");
+
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started.len(), 1);
+    assert_eq!(started[0]["child_session"], true);
+    let ok_child_id = started[0]["child_id"].as_str().unwrap().to_owned();
+
+    // Parent must NOT contain child's read tool.state
+    let parent_reads: Vec<_> = f.events(&sid, "tool.state").into_iter().filter(|e| e["name"] == "read").collect();
+    assert!(parent_reads.is_empty(), "child read leaked into parent tool.state: {parent_reads:?}");
+
+    // Child stream must contain task, run.started, parts, read tool.state, assistant message.finalized, run.finished
+    let child_msgs = f.events(&ok_child_id, "message.finalized");
+    assert!(child_msgs.iter().any(|m| m["role"] == "user" && m["text"].as_str().unwrap().contains("OK_TASK_BRIEF")));
+    assert!(child_msgs.iter().any(|m| m["role"] == "assistant" && m["complete"] == true && m["text"].as_str().unwrap().contains("CHILD_OK:")));
+    let child_parts = f.events(&ok_child_id, "message.part");
+    assert!(child_parts.iter().any(|p| p["kind"] == "reasoning" && p["text"] == "THINK_OK"));
+    assert!(child_parts.iter().any(|p| p["kind"] == "text" && p["text"].as_str().unwrap().contains("CHILD_OK:")));
+    let child_tools = f.events(&ok_child_id, "tool.state");
+    assert!(child_tools.iter().any(|t| t["name"] == "read" && t["state"] == "running"));
+    assert!(child_tools.iter().any(|t| t["name"] == "read" && t["state"] == "completed"));
+    let child_fin = f.events(&ok_child_id, "run.finished");
+    assert_eq!(child_fin.len(), 1);
+    assert_eq!(child_fin[0]["status"], "succeeded");
+
+    // 2. Failure turn
+    f.service
+        .turn_send(
+            &f.admin,
+            command("cb-cs-turn-2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "FAIL_CHILD"}]})),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let started_all = f.events(&sid, "subagent.started");
+    assert_eq!(started_all.len(), 2);
+    let fail_child_id = started_all[1]["child_id"].as_str().unwrap().to_owned();
+    let fail_fin = f.events(&fail_child_id, "run.finished");
+    assert_eq!(fail_fin.len(), 1);
+    assert_eq!(fail_fin[0]["status"], "failed");
+    assert!(!f.events(&fail_child_id, "error.recorded").is_empty());
+
+    // 3. session.list excludes child sessions; session.get & session.subagents expose them
+    let list_ids: Vec<String> = f
+        .service
+        .session_list(json!({}))
+        .unwrap()["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|i| i["session_id"].as_str().unwrap().to_owned())
+        .collect();
+    assert_eq!(list_ids, vec![sid.clone()]);
+
+    let summary = f.service.session_get(json!({"session_id": sid, "include": "summary"})).unwrap();
+    assert_eq!(summary["summary"]["subagent_count"], 2);
+
+    let subs = f.service.session_subagents(json!({"session_id": sid})).unwrap();
+    let items = subs["items"].as_array().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(items[0]["child_id"], fail_child_id);
+    assert_eq!(items[0]["state"], "failed");
+    assert_eq!(items[0]["trigger_reason"], "测试失败子会话");
+    assert_eq!(items[1]["child_id"], ok_child_id);
+    assert_eq!(items[1]["state"], "completed");
+    assert_eq!(items[1]["tier"], "med");
+    assert_eq!(items[1]["model"], "claude-med");
+    assert_eq!(items[1]["child_session"], true);
+
+    // 4. Non-API child session is strictly read-only
+    let err_turn = f.service.turn_send(&f.admin, command("deny-child-turn", json!({"session_id": ok_child_id, "content": [{"type": "text", "text": "hi"}]}))).await.unwrap_err();
+    assert!(err_turn.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_turn}");
+    let err_upd = f.service.session_update(&f.admin, command("deny-child-upd", json!({"session_id": ok_child_id, "expected_seq": "1", "patch": {"title": "hack"}}))).await.unwrap_err();
+    assert!(err_upd.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_upd}");
+    let err_ensure = f.service.ensure_session(&ok_child_id).err().unwrap();
+    assert!(err_ensure.to_string().contains("PRIVATE_SUBAGENT_SESSION"), "{err_ensure}");
+
+    // 5. Cascade archive & delete
+    f.service.session_archive(&f.admin, command("arch-parent", json!({"session_id": sid, "expected_seq": f.seq(&sid), "archived": true}))).await.unwrap();
+    let child_state: String = f.service.store.read_with(|c| Ok(c.query_row("SELECT state FROM session WHERE id=?1", [&ok_child_id], |r| r.get(0))?)).unwrap();
+    assert_eq!(child_state, "archived");
+    f.service.session_delete(&f.admin, command("del-parent", json!({"session_id": sid}))).await.unwrap();
+    let remaining: i64 = f.service.store.read_with(|c| Ok(c.query_row("SELECT COUNT(*) FROM session WHERE id IN (?1,?2,?3)", [&sid, &ok_child_id, &fail_child_id], |r| r.get(0))?)).unwrap();
+    assert_eq!(remaining, 0);
+
+    bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_image_delivery_and_writable_tools_parity() {
+    struct NoVisionProvider;
+    impl RequestProvider for NoVisionProvider {
+        fn capabilities(&self) -> RequestCapabilities {
+            RequestCapabilities {
+                supports_vision: false,
+                ..RequestCapabilities::native_api(200_000)
+            }
+        }
+        fn prepare(&self, _request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+            Err(ProviderError::Transport { message: "unused".into(), retryable: false })
+        }
+        fn start(&self, _wire: WireRequest, _cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+            Box::pin(async { Err(ProviderError::Transport { message: "unused".into(), retryable: false }) })
+        }
+    }
+
+    let mut feat = HarnessFeatures::default();
+    feat.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
+    feat.targeted_verify = true;
+    feat.proof_carrying_patch = true;
+    let ext = vec![json!({
+        "name": "mcp__custom__ping",
+        "description": "ping",
+        "parameters": {"type": "object", "properties": {}, "additionalProperties": false}
+    })];
+    let writable = super::subagent::build_writable_subagent_schema(&feat, &ext);
+    let writable_names: Vec<&str> = writable["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in ["read", "write", "edit", "glob", "grep", "bash", "browser", "verify_targets", "patch_proof", "run_code", "mcp__custom__ping"] {
+        assert!(writable_names.contains(&expected), "missing {expected} in {writable_names:?}");
+    }
+    for forbidden in ["subagent", "report", "effort", "history"] {
+        assert!(!writable_names.contains(&forbidden), "unexpected {forbidden} in {writable_names:?}");
+    }
+    let api_writable = super::subagent::api::ChildSettings { readonly: false, max_rollovers: 2 }.schema_with_mcp(&feat, &ext);
+    let api_names: Vec<&str> = api_writable["tools"].as_array().unwrap().iter().filter_map(|t| t["name"].as_str()).collect();
+    assert!(api_names.contains(&"run_code"));
+    assert!(api_names.contains(&"mcp__custom__ping"));
+
+    let f = Fixture::new();
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::create_dir_all(&ws).unwrap();
+    std::fs::write(ws.join("clue.txt"), "CLUE_PARITY").unwrap();
+    let png_bytes: &[u8] = &[
+        0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A,
+        0x00, 0x00, 0x00, 0x0D, 0x49, 0x48, 0x44, 0x52,
+        0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x01,
+        0x08, 0x06, 0x00, 0x00, 0x00, 0x1F, 0x15, 0xC4, 0x89,
+        0x00, 0x00, 0x00, 0x0A, 0x49, 0x44, 0x41, 0x54,
+        0x78, 0x9C, 0x63, 0x00, 0x01, 0x00, 0x00, 0x05, 0x00, 0x01,
+        0x0D, 0x0A, 0x2D, 0xB4,
+        0x00, 0x00, 0x00, 0x00, 0x49, 0x45, 0x4E, 0x44,
+        0xAE, 0x42, 0x60, 0x82,
+    ];
+    std::fs::write(ws.join("pixel.png"), png_bytes).unwrap();
+
+    let script = f._dir.path().join("claude-vision-parity-mock.mjs");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+const emit = (x) => console.log(JSON.stringify(x));
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
+    return;
+  }
+  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
+  if (r.op !== 'send_turn') return;
+  const env = Object.values(p.mcp_servers)[0].env;
+  const prompt = String(p.prompt ?? '');
+  if (p.model === 'claude-low') {
+    const mode = prompt.includes('NO_VISION') ? 'novision' : 'vision';
+    const args = mode === 'vision'
+      ? { brief: 'CHILD_VISION_PNG', context: 'fresh', allow_write: true }
+      : { brief: 'CHILD_NOVISION_PNG', context: 'fresh', model: 'cb_novision/custom-novision', allow_write: false };
+    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'call-' + mode, tool: 'subagent', arguments: args }),
+    });
+    const out = await res.json();
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'p-' + mode, uuid: 'p-' + mode, message: { content: [{ type: 'text', text: out.output }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'p-' + mode, is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  } else {
+    const headers = { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN };
+    if (env.HARNESS_MCP_CATALOG) headers['X-Harness-Mcp-Catalog'] = env.HARNESS_MCP_CATALOG;
+    const pngRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ call_id: 'img-read', tool: 'read', arguments: { path: 'pixel.png' } }),
+    });
+    const pngJson = await pngRes.json();
+    const content = Array.isArray(pngJson.content) ? pngJson.content : [];
+    const hasImage = content.some((b) => b.type === 'image' && b.mimeType === 'image/png' && typeof b.data === 'string' && b.data.length > 0);
+    const hasPlaceholder = content.some((b) => b.type === 'text' && String(b.text).includes('模型不可见'));
+    let runCodeText = 'SKIP';
+    if (prompt.includes('CHILD_VISION_PNG')) {
+      const rcRes = await fetch(env.HARNESS_MCP_ENDPOINT, {
+        method: 'POST',
+        headers,
+        body: JSON.stringify({ call_id: 'rc-1', tool: 'run_code', arguments: { code: "return await h.read('clue.txt')" } }),
+      });
+      const rcJson = await rcRes.json();
+      runCodeText = rcJson.ok ? rcJson.output : ('RC_ERR:' + rcJson.output);
+    }
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'c-' + p.model, uuid: 'c-1', message: { content: [{ type: 'text', text: JSON.stringify({ hasImage, hasPlaceholder, runCodeText }) }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'c-' + p.model, is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  }
+});
+"#).unwrap();
+
+    let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+        bridge_script: Some(script),
+        auto_strip_tail_on_idle: false,
+        ..Default::default()
+    }));
+    bridge.startup_self_check().await;
+    f.service.registry.set_claude_bridge(bridge.clone());
+    f.service.registry.register(ProviderEntry {
+        id: "cb".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://cb".into(),
+        models: vec!["claude-low".into(), "claude-med".into()],
+        has_key: true,
+        provider: None,
+    });
+    f.service.registry.register(ProviderEntry {
+        id: "cb_novision".into(),
+        kind: "claude-bridge".into(),
+        base_url: "cli://cb_nv".into(),
+        models: vec!["custom-novision".into()],
+        has_key: true,
+        provider: Some(Arc::new(NoVisionProvider)),
+    });
+    for (tier_s, model, thinking) in [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)] {
+        f.service.tier_set(&f.admin, command(&format!("vis-tier-{tier_s}"), json!({
+            "scope": "machine",
+            "tier": tier_s,
+            "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
+        }))).await.unwrap();
+    }
+    let sid = f.service.session_create(&f.admin, command("vis-create", json!({
+        "workspace_id": "isolated",
+        "baseline_tier": "low",
+        "policy_id": "auto_approve",
+        "features_override": {"enable_rationale": false, "enable_prefetch": false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+
+    // Verify ToolGateway parent attachment fallback reads parent attachment cleanly
+    let att_blob = f.service.store.put_blob(png_bytes, "image/png").unwrap();
+    let sid_att = sid.clone();
+    let png_len = png_bytes.len() as i64;
+    f.service.store.write_with(move |tx, _| {
+        tx.execute(
+            "INSERT INTO attachment(id,session_id,blob_hash,name,media_type,bytes,created_at_ms,claimed) VALUES(?1,?2,?3,?4,?5,?6,?7,1)",
+            ("att_parent_1", &sid_att, &att_blob.blake3, "parent_pic.png", "image/png", png_len, 1i64),
+        )?;
+        Ok(())
+    }).unwrap();
+    let att_path = f.service.store.attachment(&sid, "att_parent_1").unwrap().unwrap().path(&f.service.store);
+    std::fs::create_dir_all(att_path.parent().unwrap()).unwrap();
+    std::fs::write(&att_path, png_bytes).unwrap();
+    let mut child_gw = harness_tools::ToolGateway::new(ws.clone(), f.service.store.clone(), feat.clone());
+    child_gw.attach_session(WorkspaceId::new("isolated"), SessionId::new("child-att-test"));
+    child_gw.set_fallback_attachment_session(sid.clone());
+    let (_, imgs) = child_gw.call_tool_with_images("read", json!({"path": att_path.to_string_lossy()}), None).unwrap();
+    assert_eq!(imgs.len(), 1);
+
+    // 1. Vision-capable writable child
+    f.service.turn_send(&f.admin, command("vis-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "VISION"}]}))).await.unwrap();
+    let fin1 = f.finalized(&sid).await;
+    let fin1_body = fin1["text"].as_str().unwrap().split("\n\n[subagent_id:").next().unwrap();
+    let v1: Value = serde_json::from_str(fin1_body).unwrap();
+    assert_eq!(v1["hasImage"], true, "{v1}");
+    assert_eq!(v1["hasPlaceholder"], false, "{v1}");
+    assert!(v1["runCodeText"].as_str().unwrap().contains("CLUE_PARITY"), "{v1}");
+
+    let vision_child_id = f.events(&sid, "subagent.started")[0]["child_id"].as_str().unwrap().to_owned();
+    assert!(f.events(&sid, "tool.state").into_iter().all(|t| t["name"] != "read"), "parent should not get child image tool.state");
+    assert!(f.events(&vision_child_id, "tool.state").into_iter().any(|t| t["name"] == "read" && t["images"].as_array().is_some_and(|a| a.len() == 1)));
+
+    // 2. Non-vision child degrades gracefully without image block
+    f.service.turn_send(&f.admin, command("vis-t2", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "NO_VISION"}]}))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let msgs = f.events(&sid, "message.finalized");
+    let fin2 = msgs.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
+    let fin2_body = fin2["text"].as_str().unwrap().split("\n\n[subagent_id:").next().unwrap();
+    let v2: Value = serde_json::from_str(fin2_body).unwrap();
+    assert_eq!(v2["hasImage"], false, "{v2}");
+    assert_eq!(v2["hasPlaceholder"], true, "{v2}");
+
+    bridge.shutdown(Duration::from_secs(2)).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_resume_claude_native_restart_and_legacy_fallback() {
+    let f = Fixture::new();
+    let ws = f._dir.path().join("data/workspaces/isolated");
+    std::fs::create_dir_all(&ws).unwrap();
+
+    let script = f._dir.path().join("claude-resume-mock.mjs");
+    std::fs::write(&script, r#"
+import readline from 'node:readline';
+const emit = (x) => console.log(JSON.stringify(x));
+let initSessionId = null;
+readline.createInterface({ input: process.stdin }).on('line', async (line) => {
+  const r = JSON.parse(line), p = r.params ?? {};
+  if (r.op === 'initialize') {
+    initSessionId = p.session_id ?? null;
+    emit({ type: 'response', id: r.id, ok: true, result: { state: 'Idle', selfcheck: { sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, preferred_transport: 'sdk', warnings: [] } } });
+    return;
+  }
+  emit({ type: 'response', id: r.id, ok: true, result: { accepted: true } });
+  if (r.op !== 'send_turn') return;
+  const env = Object.values(p.mcp_servers)[0].env;
+  const prompt = String(p.prompt ?? '');
+  if (p.model === 'claude-low') {
+    let args;
+    const m = prompt.match(/^RESUME:([^:]+):(.*)$/);
+    if (m) {
+      args = { resume: m[1], brief: m[2] };
+    } else {
+      args = { brief: 'INITIAL_CLAUDE_BRIEF', context: 'fresh', tier: 'med', allow_write: false, trigger_reason: '初轮只读排查' };
+    }
+    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
+      body: JSON.stringify({ call_id: 'call-' + Math.random(), tool: 'subagent', arguments: args }),
+    });
+    const out = await res.json();
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'p-sess', uuid: 'p-1', message: { content: [{ type: 'text', text: out.output }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: 'p-sess', is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  } else {
+    const csid = initSessionId ?? 'claude-native-123';
+    const reply = JSON.stringify({ initSessionId, prompt, model: p.model });
+    emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: csid, uuid: 'c-1', message: { content: [{ type: 'text', text: reply }] } } });
+    emit({ type: 'event', event: 'turn_completed', data: { session_id: csid, is_error: false } });
+    emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
+  }
+});
+"#).unwrap();
+
+    let register_cb = |service: &RuntimeService, script_path: PathBuf| {
+        let bridge = Arc::new(ClaudeBridge::new(ClaudeBridgeConfig {
+            bridge_script: Some(script_path),
+            auto_strip_tail_on_idle: false,
+            ..Default::default()
+        }));
+        service.registry.set_claude_bridge(bridge.clone());
+        service.registry.register(ProviderEntry {
+            id: "cb".into(),
+            kind: "claude-bridge".into(),
+            base_url: "cli://cb".into(),
+            models: vec!["claude-low".into(), "claude-med".into()],
+            has_key: true,
+            provider: None,
+        });
+        bridge
+    };
+
+    let bridge1 = register_cb(&f.service, script.clone());
+    bridge1.startup_self_check().await;
+    for (tier_s, model, thinking) in [("low", "claude-low", ThinkingLevel::Off), ("med", "claude-med", ThinkingLevel::Medium)] {
+        f.service.tier_set(&f.admin, command(&format!("res-tier-{tier_s}"), json!({
+            "scope": "machine",
+            "tier": tier_s,
+            "primary": { "provider_id": "cb", "model_id": model, "default_thinking": thinking }
+        }))).await.unwrap();
+    }
+    let sid = f.service.session_create(&f.admin, command("res-create", json!({
+        "workspace_id": "isolated",
+        "baseline_tier": "low",
+        "policy_id": "auto_approve",
+        "features_override": {"enable_rationale": false, "enable_prefetch": false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+
+    // Turn 1: create initial Claude subagent
+    f.service.turn_send(&f.admin, command("res-t1", json!({"session_id": sid, "skip_prefetch": true, "content": [{"type": "text", "text": "INITIAL"}]}))).await.unwrap();
+    let fin1 = f.finalized(&sid).await;
+    let txt1 = fin1["text"].as_str().unwrap();
+    let child_id = txt1.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+    assert_eq!(
+        super::checkpoints::load_backend_resume(&f.service.store, "claude-bridge", &child_id).as_deref(),
+        Some("claude-native-123"),
+        "native claude_session_id must be persisted for child"
+    );
+
+    // Simulate server restart: fresh RuntimeService + empty ClaudeBridge sharing same Store/Dispatcher
+    bridge1.shutdown(Duration::from_secs(2)).await;
+    let registry2 = Arc::new(ProviderRegistry::new(f.service.dispatcher.clone()));
+    let service2 = RuntimeService::new(
+        f.service.store.clone(),
+        f.service.dispatcher.clone(),
+        Arc::clone(&registry2),
+        f.service.default_bindings.lock().unwrap().clone(),
+    ).unwrap();
+    let bridge2 = register_cb(&service2, script.clone());
+    bridge2.startup_self_check().await;
+
+    // Also alter med tier binding before resume to prove resume inherits original child model!
+    service2.tier_set(&f.admin, command("res-tier-med-new", json!({
+        "scope": "machine",
+        "tier": "med",
+        "primary": { "provider_id": "cb", "model_id": "claude-low", "default_thinking": "off" }
+    }))).await.unwrap();
+
+    // Turn 2 after restart: resume the same child_id
+    service2.turn_send(&f.admin, command("res-t2", json!({
+        "session_id": sid,
+        "skip_prefetch": true,
+        "content": [{"type": "text", "text": format!("RESUME:{child_id}:FOLLOWUP_QUESTION")}]
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let msgs2 = f.events(&sid, "message.finalized");
+    let fin2 = msgs2.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
+    let txt2 = fin2["text"].as_str().unwrap();
+    assert!(txt2.ends_with(&format!("[subagent_id: {child_id}]")), "{txt2}");
+    assert!(!txt2.contains("[subagent_resume_fallback:"), "{txt2}");
+    let body2: Value = serde_json::from_str(txt2.split("\n\n[subagent_id:").next().unwrap()).unwrap();
+    assert_eq!(body2["initSessionId"], "claude-native-123");
+    assert_eq!(body2["model"], "claude-med", "must inherit original model even if tier changed");
+    assert_eq!(body2["prompt"], "FOLLOWUP_QUESTION");
+
+    let subs = service2.session_subagents(json!({"session_id": sid})).unwrap();
+    assert_eq!(subs["items"].as_array().unwrap().len(), 1);
+    assert_eq!(f.events(&child_id, "run.finished").len(), 2);
+
+    // Pre-upgrade legacy <session>-subagent-<random> without session row / backend_resume
+    let legacy_id = format!("{sid}-subagent-legacy999");
+    let now = crate::auth::now_ms();
+    super::append_observed_event(&f.service.dispatcher, &sid, "subagent.started", None, json!({
+        "call_id": "legacy-call-1",
+        "child_id": legacy_id,
+        "tier": "med",
+        "provider": "cb",
+        "model": "claude-med",
+        "readonly": true,
+        "trigger_reason": "历史遗留子代理",
+    }), None, now);
+    super::append_observed_event(&f.service.dispatcher, &sid, "tool.state", None, json!({
+        "call_id": "legacy-call-1",
+        "name": "subagent",
+        "state": "completed",
+        "child_id": legacy_id,
+        "brief": "检查遗留日志",
+        "output": "LEGACY_OUTPUT_EVIDENCE",
+    }), None, now + 1);
+    super::append_observed_event(&f.service.dispatcher, &sid, "subagent.completed", None, json!({
+        "call_id": "legacy-call-1",
+        "child_id": legacy_id,
+        "summary": "LEGACY_SUMMARY_42",
+    }), None, now + 2);
+
+    service2.turn_send(&f.admin, command("res-t3", json!({
+        "session_id": sid,
+        "skip_prefetch": true,
+        "content": [{"type": "text", "text": format!("RESUME:{legacy_id}:CONTINUE_LEGACY")}]
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 3 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    }).await.unwrap();
+    let msgs3 = f.events(&sid, "message.finalized");
+    let fin3 = msgs3.into_iter().rfind(|m| m["role"] == "assistant" && m["complete"] == true).unwrap();
+    let txt3 = fin3["text"].as_str().unwrap();
+    assert!(txt3.contains("[subagent_resume_fallback:"), "legacy fallback must disclose explicitly: {txt3}");
+    assert!(txt3.contains(&format!("[subagent_id: {legacy_id}]")), "{txt3}");
+    let body3: Value = serde_json::from_str(txt3.split("\n[subagent_resume_fallback:").next().unwrap()).unwrap();
+    let sent_prompt = body3["prompt"].as_str().unwrap();
+    assert!(sent_prompt.contains("LEGACY_SUMMARY_42") && sent_prompt.contains("CONTINUE_LEGACY"), "{sent_prompt}");
+    assert_eq!(body3["model"], "claude-med");
+
+    let subs_after_legacy = service2.session_subagents(json!({"session_id": sid})).unwrap();
+    assert_eq!(subs_after_legacy["items"].as_array().unwrap().len(), 2, "legacy backfill should create child session row");
+
+    service2.shutdown().await;
+    bridge2.shutdown(Duration::from_secs(2)).await;
+    f.shutdown().await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_resume_api_history_and_errors() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    let other_sid = f.service.session_create(&f.admin, command("create-other", json!({
+        "workspace_id": "isolated",
+        "baseline_tier": "low",
+        "policy_id": "auto_approve",
+        "features_override": {"enable_rationale": false, "enable_prefetch": false}
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+
+    let runner1 = f.service.sessions.lock().unwrap().get(&sid).unwrap().session_tool_runner.clone();
+    let runner_other = f.service.sessions.lock().unwrap().get(&other_sid).unwrap().session_tool_runner.clone();
+
+    // Unknown ID error
+    let err_unknown = runner1.execute(CallId::new("c-unk"), "subagent".into(), json!({
+        "resume": "nonexistent-subagent-xyz",
+        "brief": "hello"
+    }), CancellationToken::new()).await;
+    assert!(err_unknown.is_error, "{}", err_unknown.output);
+    assert!(err_unknown.output.contains("UNKNOWN_SUBAGENT_ID"), "{}", err_unknown.output);
+
+    // 1. Dispatch initial API subagent
+    provider.push_med(vec![
+        ModelEvent::TextDelta { text: "FIRST_TURN_ANSWER".into() },
+        ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+    ]);
+    let res1 = runner1.execute(CallId::new("c-api-1"), "subagent".into(), json!({
+        "brief": "FIRST_STEP_TASK",
+        "context": "fresh",
+        "tier": "med",
+        "allow_write": false,
+        "rationale": "First turn investigation"
+    }), CancellationToken::new()).await;
+    assert!(!res1.is_error, "{}", res1.output);
+    let cid = res1.output.rsplit("[subagent_id: ").next().unwrap().trim_end_matches(']').to_owned();
+
+    // Cross-parent reject
+    let err_cross = runner_other.execute(CallId::new("c-cross"), "subagent".into(), json!({
+        "resume": cid,
+        "brief": "hijack"
+    }), CancellationToken::new()).await;
+    assert!(err_cross.is_error, "{}", err_cross.output);
+    assert!(err_cross.output.contains("CROSS_PARENT_SUBAGENT_RESUME"), "{}", err_cross.output);
+
+    // 2. Resume API subagent — reuses child_id, reconstructs history & ledger context
+    provider.push_med(vec![
+        ModelEvent::TextDelta { text: "SECOND_TURN_ANSWER".into() },
+        ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
+    ]);
+    let _ = provider.take_requests();
+    let res2 = runner1.execute(CallId::new("c-api-2"), "subagent".into(), json!({
+        "resume": cid,
+        "brief": "SECOND_STEP_FOLLOWUP",
+        "rationale": "Continue previous API subagent"
+    }), CancellationToken::new()).await;
+    assert!(!res2.is_error, "{}", res2.output);
+    assert!(res2.output.starts_with("SECOND_TURN_ANSWER") && res2.output.contains(&format!("[subagent_id: {cid}]")), "{}", res2.output);
+    assert!(!res2.output.contains("[subagent_resume_fallback:"), "API resume with history should not fall back: {}", res2.output);
+
+    let reqs2 = provider.take_requests();
+    assert_eq!(reqs2.len(), 1);
+    let msgs_text: String = reqs2[0].messages.iter()
+        .flat_map(|m| m.blocks.iter())
+        .filter_map(|b| match b { harness_types::Block::Text { text } => Some(text.as_str()), _ => None })
+        .collect::<Vec<_>>()
+        .join("\n");
+    assert!(msgs_text.contains("FIRST_STEP_TASK"), "missing turn 1 user msg: {msgs_text}");
+    assert!(msgs_text.contains("FIRST_TURN_ANSWER"), "missing turn 1 assistant msg: {msgs_text}");
+    assert!(msgs_text.contains("SECOND_STEP_FOLLOWUP"), "missing turn 2 user msg: {msgs_text}");
+    assert_eq!(f.events(&cid, "run.finished").len(), 2);
+
+    // 3. Running subagent resume reject
+    let cancelled_flag = Arc::new(AtomicBool::new(false));
+    provider.push_med_hang(cancelled_flag.clone());
+    let hang_cancel = CancellationToken::new();
+    let hang_cancel_clone = hang_cancel.clone();
+    let runner_bg = Arc::clone(&runner1);
+    let hang_handle = tokio::spawn(async move {
+        runner_bg.execute(CallId::new("c-hang"), "subagent".into(), json!({
+            "brief": "HANG_TASK",
+            "context": "fresh",
+            "tier": "med"
+        }), hang_cancel_clone).await
+    });
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            if !f.service.registry.cache_keepalive.active_subagents.lock().unwrap().is_empty() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    let hanging_cid = f.service.registry.cache_keepalive.active_subagents.lock().unwrap().iter().next().unwrap().clone();
+    let err_running = runner1.execute(CallId::new("c-busy"), "subagent".into(), json!({
+        "resume": hanging_cid,
+        "brief": "too early"
+    }), CancellationToken::new()).await;
+    assert!(err_running.is_error, "{}", err_running.output);
+    assert!(err_running.output.contains("SUBAGENT_STILL_RUNNING"), "{}", err_running.output);
+    let subs_while_running = f.service.session_subagents(json!({"session_id": sid})).unwrap();
+    let h_item = subs_while_running["items"].as_array().unwrap().iter().find(|i| i["child_id"] == hanging_cid).unwrap();
+    assert_eq!(h_item["state"], "running", "rejected resume must not corrupt active child state: {h_item}");
+
+    hang_cancel.cancel();
+    let _ = hang_handle.await.unwrap();
+    drop(runner1);
+    drop(runner_other);
+    f.shutdown().await;
+}
+
+

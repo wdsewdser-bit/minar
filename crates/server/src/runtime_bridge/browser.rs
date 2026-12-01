@@ -165,7 +165,7 @@ fn record(
     };
     append_observed_event(
         &runner.dispatcher,
-        &runner.session_id,
+        runner.tool_event_session_id(),
         "tool.state",
         None,
         json!({

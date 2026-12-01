@@ -8,7 +8,7 @@ use harness_types::{
 };
 use serde_json::{json, Value};
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     sync::{Arc, Mutex},
     time::Duration,
 };
@@ -43,6 +43,7 @@ pub(crate) struct State {
     pub native: Mutex<HashMap<String, (Arc<dyn RequestProvider>, WireRequest)>>,
     pub status: Mutex<HashMap<String, Value>>,
     pub subagents: Mutex<HashMap<String, usize>>,
+    pub active_subagents: Mutex<HashSet<String>>,
     pub claude_verified: std::sync::atomic::AtomicBool,
 }
 impl Default for State {
@@ -52,6 +53,7 @@ impl Default for State {
             native: Default::default(),
             status: Default::default(),
             subagents: Default::default(),
+            active_subagents: Default::default(),
             parents: Default::default(),
             children: Default::default(),
             child_parents: Default::default(),

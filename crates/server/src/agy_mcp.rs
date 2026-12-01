@@ -23,6 +23,7 @@ use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
     "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
+    "evidence_slice", "verify_targets", "patch_proof",
 ];
 
 pub(crate) mod window;
@@ -313,6 +314,15 @@ impl AgyMcpServer {
         if !builtin_defs.is_empty() {
             let wanted: std::collections::HashSet<&str> = builtin_defs.iter().filter_map(|t| t["name"].as_str()).collect();
             tools.retain(|t| t["name"].as_str().is_some_and(|n| n == "run_code" || wanted.contains(n)));
+            if reg.tool_runner.readonly_tool_access().is_none() {
+                for def in &builtin_defs {
+                    if let Some(name) = def["name"].as_str().filter(|n| matches!(*n, "verify_targets" | "patch_proof")) {
+                        if !tools.iter().any(|t| t["name"] == name) {
+                            tools.push(mcp_definition(def));
+                        }
+                    }
+                }
+            }
         }
         // 会话工具面里的 run_code 说明（v2 范式、按开关追加的字段说明）要原样带进桥目录；
         // 否则固定内置定义会把它静默换回 v1。只读会话保留自己的说明。

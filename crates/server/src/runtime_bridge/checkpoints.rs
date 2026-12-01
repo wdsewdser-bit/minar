@@ -47,7 +47,7 @@ pub(super) fn load_claude_resume_system_prompt(store: &Store, kind: &str, sid: &
 }
 
 /// 持久化某会话的后端原生会话引用（幂等覆盖）/ Persist the native resume ref of a session.
-fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) {
+pub(super) fn persist_backend_resume(store: &Store, backend_kind: &str, session_id: &str, native_ref: &str, run: &str) {
     let native_ref = native_ref.trim();
     if native_ref.is_empty() {
         return;
@@ -193,6 +193,9 @@ impl RuntimeService {
             > 0
         {
             return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
+        if sessions::is_child_session(&self.store, sid)? {
+            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
         }
         let handle = self.ensure_session(sid)?;
         let snapshot = handle.snapshot().await.map_err(runtime_rpc_error)?;

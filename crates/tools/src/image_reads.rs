@@ -36,29 +36,38 @@ impl ToolGateway {
         let resolved = match crate::files::resolve_workspace_path(&self.workspace_root, path) {
             Ok(path) => path.abs,
             Err(original) => {
-                let Some(session) = self.attachment_session.as_deref() else {
-                    return Err(original);
-                };
-                let ids = self.store.read_with(|c| {
-                    let mut q =
-                        c.prepare("SELECT id FROM attachment WHERE session_id=?1 AND claimed=1")?;
-                    let rows = q
-                        .query_map([session], |r| r.get::<_, String>(0))?
-                        .collect::<Result<Vec<_>, _>>()?;
-                    Ok(rows)
-                })?;
                 let mut owned = None;
-                for id in ids {
-                    if let Some(a) = self.store.attachment(session, &id)? {
-                        let p = a.path(&self.store);
-                        if p == std::path::Path::new(path) {
-                            let expected = std::fs::canonicalize(self.store.root_dir())?
-                                .join(p.strip_prefix(self.store.root_dir()).unwrap());
-                            if std::fs::canonicalize(&p)? == expected {
-                                owned = Some(p);
+                for session in [
+                    self.attachment_session.as_deref(),
+                    self.fallback_attachment_session.as_deref(),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    let ids = self.store.read_with(|c| {
+                        let mut q = c.prepare(
+                            "SELECT id FROM attachment WHERE session_id=?1 AND claimed=1",
+                        )?;
+                        let rows = q
+                            .query_map([session], |r| r.get::<_, String>(0))?
+                            .collect::<Result<Vec<_>, _>>()?;
+                        Ok(rows)
+                    })?;
+                    for id in ids {
+                        if let Some(a) = self.store.attachment(session, &id)? {
+                            let p = a.path(&self.store);
+                            if p == std::path::Path::new(path) {
+                                let expected = std::fs::canonicalize(self.store.root_dir())?
+                                    .join(p.strip_prefix(self.store.root_dir()).unwrap());
+                                if std::fs::canonicalize(&p)? == expected {
+                                    owned = Some(p);
+                                }
+                                break;
                             }
-                            break;
                         }
+                    }
+                    if owned.is_some() {
+                        break;
                     }
                 }
                 let Some(path) = owned else {

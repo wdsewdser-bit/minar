@@ -1,0 +1,227 @@
+import { compareDecimal } from "./stateCore.ts";
+import type { DurableEvent, SubagentItem } from "./types.ts";
+
+function collectSubagentCards(events: readonly DurableEvent[]): Record<string, unknown>[] {
+  const calls = new Map<string, Record<string, unknown>>();
+  for (const e of events) {
+    if (
+      (e.type === "tool.state" || e.type === "subagent.started" || e.type === "subagent.completed" || e.type === "subagent.failed")
+      && typeof e.data?.call_id === "string"
+    ) {
+      const extra =
+        e.type === "subagent.started" ? { name: "subagent" }
+        : e.type === "subagent.completed" ? { name: "subagent", state: "completed" }
+        : e.type === "subagent.failed" ? { name: "subagent", state: "failed" }
+        : {};
+      const previous = calls.get(e.data.call_id) ?? {};
+      calls.set(e.data.call_id, { ...previous, ...extra, ...e.data });
+    }
+  }
+  return [...calls.values()].filter((t) => t.name === "subagent");
+}
+
+export function isChildToolEvent(e: DurableEvent): boolean {
+  if (e.type !== "tool.state") return false;
+  const d = (e.data ?? {}) as Record<string, unknown>;
+  return (typeof d.parent_call_id === "string" && d.parent_call_id.length > 0)
+    || (typeof d.subagent_call_id === "string" && d.subagent_call_id.length > 0);
+}
+
+const STATE_LABELS: Record<string, string> = {
+  running: "运行中",
+  completed: "完成",
+  failed: "失败",
+  cancelled: "已取消",
+  interrupted: "已中断",
+};
+
+export function subagentStateLabel(state: string | undefined): string {
+  return STATE_LABELS[state ?? "running"] ?? (state || "运行中");
+}
+
+export function formatSubagentDuration(item: Pick<SubagentItem, "state" | "duration_ms" | "started_at_ms">, now: number): string {
+  if (item.state === "running" && typeof item.started_at_ms === "number") {
+    const ms = Math.max(Number(item.duration_ms ?? 0), now - item.started_at_ms);
+    return ms >= 60_000 ? `已 ${Math.floor(ms / 60_000)} 分 ${Math.floor((ms % 60_000) / 1000)} 秒` : `已 ${Math.max(0, Math.round(ms / 1000))} 秒`;
+  }
+  if (typeof item.duration_ms === "number") {
+    return item.duration_ms >= 1000 ? `${(item.duration_ms / 1000).toFixed(1)} s` : `${item.duration_ms} ms`;
+  }
+  return "";
+}
+
+function asStr(v: unknown): string | undefined {
+  return typeof v === "string" && v.length > 0 ? v : undefined;
+}
+
+export function mergeSubagentItems(
+  serverItems: readonly SubagentItem[],
+  sessionEvents: readonly DurableEvent[],
+  idle: boolean,
+): SubagentItem[] {
+  const byKey = new Map<string, SubagentItem>();
+  const keyOrder: string[] = [];
+  const callToKey = new Map<string, string>();
+
+  for (const raw of serverItems) {
+    const key = raw.child_id || raw.call_id || "";
+    if (!key) continue;
+    const item: SubagentItem = { ...raw, child_session: raw.child_session !== false };
+    byKey.set(key, item);
+    keyOrder.push(key);
+    if (item.call_id) callToKey.set(item.call_id, key);
+  }
+
+  const cards = collectSubagentCards(sessionEvents);
+  const startedAtByCall = new Map<string, number>();
+  for (const e of sessionEvents) {
+    if (typeof e.at_ms !== "number") continue;
+    const cid = asStr(e.data?.call_id);
+    if (cid && (e.type === "subagent.started" || (e.type === "tool.state" && e.data?.name === "subagent" && e.data?.state === "running"))) {
+      if (!startedAtByCall.has(cid)) startedAtByCall.set(cid, e.at_ms);
+    }
+  }
+
+  for (const card of cards) {
+    const callId = asStr(card.call_id);
+    const childId = asStr(card.child_id);
+    const mappedKey = (childId && byKey.has(childId) ? childId : undefined)
+      ?? (callId ? callToKey.get(callId) : undefined)
+      ?? childId
+      ?? callId;
+    if (!mappedKey) continue;
+
+    const existing = byKey.get(mappedKey);
+    const cardState = String(card.state ?? "running");
+    const mergedState = existing && existing.state !== "running" && cardState === "running"
+      ? existing.state
+      : cardState;
+    const merged: SubagentItem = {
+      child_id: childId ?? existing?.child_id ?? "",
+      call_id: callId ?? existing?.call_id,
+      child_session: card.child_session === true || existing?.child_session === true,
+      state: mergedState,
+      tier: asStr(card.tier) ?? existing?.tier,
+      provider: asStr(card.provider) ?? existing?.provider,
+      model: asStr(card.model) ?? existing?.model,
+      actual_model: asStr(card.actual_model) ?? existing?.actual_model,
+      trigger: asStr(card.trigger) ?? existing?.trigger,
+      trigger_reason: asStr(card.trigger_reason) ?? existing?.trigger_reason,
+      brief: asStr(card.brief) ?? existing?.brief,
+      readonly: typeof card.readonly === "boolean" ? card.readonly : existing?.readonly,
+      automatic: typeof card.automatic === "boolean" ? card.automatic : existing?.automatic,
+      started_at_ms: existing?.started_at_ms ?? (callId ? startedAtByCall.get(callId) : undefined) ?? (typeof card.started_at_ms === "number" ? card.started_at_ms : undefined),
+      finished_at_ms: existing?.finished_at_ms,
+      duration_ms: typeof card.duration_ms === "number" ? card.duration_ms : existing?.duration_ms,
+      timed_out: typeof card.timed_out === "boolean" ? card.timed_out : existing?.timed_out,
+      partial: typeof card.partial === "boolean" ? card.partial : existing?.partial,
+      error: asStr(card.error) ?? existing?.error,
+    };
+    if (!byKey.has(mappedKey)) keyOrder.push(mappedKey);
+    byKey.set(mappedKey, merged);
+    if (merged.call_id) callToKey.set(merged.call_id, mappedKey);
+  }
+
+  const list = keyOrder.map((k) => {
+    const item = byKey.get(k)!;
+    return idle && item.state === "running" ? { ...item, state: "interrupted" } : item;
+  });
+  return list.sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
+}
+
+export function mergeChildEvents(
+  existing: readonly DurableEvent[],
+  incoming: readonly DurableEvent[],
+): DurableEvent[] {
+  if (incoming.length === 0) return [...existing];
+  const byKey = new Map<string, DurableEvent>();
+  for (const e of existing) {
+    const k = e.event_id || `seq:${e.seq}`;
+    byKey.set(k, e);
+  }
+  for (const e of incoming) {
+    const k = e.event_id || `seq:${e.seq}`;
+    byKey.set(k, e);
+  }
+  return [...byKey.values()].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+}
+
+export interface ChildSessionViewData {
+  taskText: string;
+  toolEvents: DurableEvent[];
+  reasoningText: string;
+  assistantText: string;
+  notes: string[];
+  finished: boolean;
+  terminalStatus?: string;
+  terminalReason?: string;
+  modelLabel?: string;
+  lastSeq: string;
+}
+
+export function buildChildSessionView(events: readonly DurableEvent[]): ChildSessionViewData {
+  const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  let taskText = "";
+  const toolEvents: DurableEvent[] = [];
+  let partText = "";
+  let partReasoning = "";
+  let finalizedAssistant = "";
+  let finalizedReasoning = "";
+  const notes: string[] = [];
+  let finished = false;
+  let terminalStatus: string | undefined;
+  let terminalReason: string | undefined;
+  let modelLabel: string | undefined;
+  let lastSeq = "0";
+
+  for (const e of sorted) {
+    if (e.seq && compareDecimal(e.seq, lastSeq) > 0) lastSeq = e.seq;
+    const d = (e.data ?? {}) as Record<string, unknown>;
+    if (e.type === "session.created" || e.type === "run.started") {
+      const tier = asStr(d.active_tier) ?? asStr(d.tier);
+      const model = asStr(d.model);
+      if (tier || model) modelLabel = [tier, model].filter(Boolean).join(" · ");
+    } else if (e.type === "input.enqueued") {
+      if (!taskText && typeof d.text === "string" && d.text.trim()) taskText = d.text;
+    } else if (e.type === "message.finalized") {
+      if (d.role === "user") {
+        if (typeof d.text === "string" && d.text.trim()) taskText = d.text;
+      } else if (d.role === "assistant") {
+        if (typeof d.text === "string") finalizedAssistant = d.text;
+        if (typeof d.reasoning === "string" && d.reasoning.trim()) finalizedReasoning = d.reasoning;
+        const actual = asStr(d.actual_model);
+        if (actual) modelLabel = actual;
+      }
+    } else if (e.type === "message.part") {
+      if (typeof d.text === "string") {
+        if (d.kind === "reasoning") partReasoning += d.text;
+        else partText += d.text;
+      }
+    } else if (e.type === "tool.state") {
+      toolEvents.push(e);
+    } else if (e.type === "note.recorded") {
+      if (typeof d.content === "string" && d.content.trim()) notes.push(d.content.trim());
+    } else if (e.type === "error.recorded") {
+      const msg = asStr(d.message_key) ?? asStr(d.message);
+      if (msg) terminalReason = msg;
+    } else if (e.type === "run.finished") {
+      finished = true;
+      terminalStatus = asStr(d.status) ?? terminalStatus;
+      const reason = asStr(d.reason);
+      if (reason && !terminalReason && reason !== "completed") terminalReason = reason;
+    }
+  }
+
+  return {
+    taskText,
+    toolEvents,
+    reasoningText: finalizedReasoning || partReasoning,
+    assistantText: finalizedAssistant || partText,
+    notes,
+    finished,
+    terminalStatus,
+    terminalReason,
+    modelLabel,
+    lastSeq,
+  };
+}

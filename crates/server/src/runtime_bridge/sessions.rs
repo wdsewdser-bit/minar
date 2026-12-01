@@ -472,7 +472,8 @@ impl RuntimeService {
                 let mut q = c.prepare(
                     "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
                             s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id'),
-                            COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms
+                            COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
+                            (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted') AS subagent_count
                      FROM session s JOIN stream st ON st.id = s.id
                      WHERE s.id = ?1 AND s.state <> 'deleted'",
                 )?;
@@ -481,6 +482,7 @@ impl RuntimeService {
                     let features: Value = serde_json::from_str(&row.get::<_, String>(8)?)?;
                     let state: String = row.get(9)?;
                     let last_seq: i64 = row.get(12)?;
+                    let subagent_count: i64 = row.get(15)?;
                     Some(json!({
                         "summary": {
                             "session_id": row.get::<_, String>(0)?,
@@ -498,6 +500,7 @@ impl RuntimeService {
                             "created_at_ms": row.get::<_, i64>(10)?,
                             "updated_at_ms": row.get::<_, i64>(11)?,
                             "last_active_at_ms": row.get::<_, i64>(14)?,
+                            "subagent_count": subagent_count,
                         },
                         "view_revision": last_seq.to_string(),
                     }))
@@ -742,6 +745,12 @@ impl RuntimeService {
             }
             self.registry.clear_child_cache(&child);
             self.registry.agy_mcp().unregister_session(&child);
+            if let Some(agy) = self.registry.agy_bridge() {
+                agy.close_session(&child);
+            }
+            if let Some(claude) = self.registry.claude_bridge() {
+                claude.close_session(&child);
+            }
             self.dispatcher.remove_session_live(&child);
         }
         harness_store::remove_blob_files(&blob_files);
@@ -750,19 +759,270 @@ impl RuntimeService {
     }
 }
 
-pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
+impl RuntimeService {
+    pub fn session_subagents(&self, params: Value) -> Result<Value> {
+        let session_id = params
+            .get("session_id")
+            .and_then(Value::as_str)
+            .filter(|s| !s.is_empty() && *s != "global")
+            .ok_or_else(Error::invalid)?
+            .to_owned();
+        let limit = params
+            .get("limit")
+            .and_then(Value::as_u64)
+            .unwrap_or(100)
+            .clamp(1, 500) as i64;
+
+        let items = self.store.read_with(|c| {
+            let parent_exists: bool = c.query_row(
+                "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND state<>'deleted')",
+                [&session_id],
+                |r| r.get(0),
+            )?;
+            if !parent_exists {
+                return Err(harness_store::StoreError::NotFound {
+                    entity: "session",
+                    id: session_id.clone(),
+                });
+            }
+
+            let mut ev_q = c.prepare(
+                "SELECT type, payload_json, at_ms
+                 FROM event
+                 WHERE stream_id = ?1
+                   AND (type IN ('subagent.started','subagent.completed','subagent.failed')
+                        OR (type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent'))
+                 ORDER BY seq ASC",
+            )?;
+            let mut by_child: HashMap<String, Value> = HashMap::new();
+            let mut by_call: HashMap<String, Value> = HashMap::new();
+            let mut ev_rows = ev_q.query([&session_id])?;
+            while let Some(row) = ev_rows.next()? {
+                let etype: String = row.get(0)?;
+                let raw: String = row.get(1)?;
+                let at_ms: i64 = row.get(2)?;
+                let Ok(mut payload) = serde_json::from_str::<Value>(&raw) else { continue };
+                if payload.get("at_ms").is_none() {
+                    payload["at_ms"] = json!(at_ms);
+                }
+                if etype == "subagent.completed" {
+                    payload["state"] = json!("completed");
+                    payload["finished_at_ms"] = json!(at_ms);
+                } else if etype == "subagent.failed" {
+                    payload["state"] = json!("failed");
+                    payload["finished_at_ms"] = json!(at_ms);
+                } else if etype == "subagent.started" {
+                    payload["started_at_ms"] = json!(at_ms);
+                } else if etype == "tool.state" && payload["state"] != "running" {
+                    payload["finished_at_ms"] = json!(at_ms);
+                }
+                let child_key = payload["child_id"].as_str().map(str::to_owned);
+                let call_key = payload["call_id"].as_str().map(str::to_owned);
+                if let Some(cid) = child_key {
+                    let entry = by_child.entry(cid).or_insert_with(|| json!({}));
+                    if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
+                        if etype == "subagent.started" || (etype == "tool.state" && payload["state"] == "running") {
+                            for k in ["state", "finished_at_ms", "duration_ms", "error", "timed_out", "partial"] {
+                                dst.remove(k);
+                            }
+                        }
+                        for (k, v) in src {
+                            if !v.is_null() {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                } else if let Some(call) = call_key {
+                    let entry = by_call.entry(call).or_insert_with(|| json!({}));
+                    if let (Some(dst), Some(src)) = (entry.as_object_mut(), payload.as_object()) {
+                        for (k, v) in src {
+                            if !v.is_null() {
+                                dst.insert(k.clone(), v.clone());
+                            }
+                        }
+                    }
+                }
+            }
+
+            let mut q = c.prepare(
+                "SELECT s.id, s.baseline_tier, s.backend_id, s.model_id, s.current_thinking,
+                        s.settings_json, s.state, s.created_at_ms, s.updated_at_ms,
+                        r.state, r.started_at_ms, r.ended_at_ms
+                 FROM session s
+                 LEFT JOIN run r ON r.rowid = (
+                     SELECT r2.rowid FROM run r2
+                     WHERE r2.session_id = s.id
+                     ORDER BY r2.started_at_ms DESC, r2.rowid DESC LIMIT 1
+                 )
+                 WHERE s.parent_session_id = ?1 AND s.state <> 'deleted'
+                 ORDER BY s.created_at_ms DESC, s.rowid DESC
+                 LIMIT ?2",
+            )?;
+            let mut rows = q.query((&session_id, limit))?;
+            let mut out = Vec::new();
+            while let Some(r) = rows.next()? {
+                let child_id: String = r.get(0)?;
+                let tier: String = r.get(1)?;
+                let provider: String = r.get(2)?;
+                let model: String = r.get(3)?;
+                let thinking: String = r.get(4)?;
+                let settings_raw: String = r.get(5)?;
+                let sess_state: String = r.get(6)?;
+                let created_at_ms: i64 = r.get(7)?;
+                let updated_at_ms: i64 = r.get(8)?;
+                let run_state: Option<String> = r.get(9)?;
+                let run_started_at: Option<i64> = r.get(10)?;
+                let run_ended_at: Option<i64> = r.get(11)?;
+
+                let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
+                let call_id = settings.get("call_id").and_then(Value::as_str).map(str::to_owned);
+                let mut ev = by_child.get(&child_id).cloned().unwrap_or_else(|| json!({}));
+                if let Some(call) = call_id.as_deref() {
+                    if let Some(call_ev) = by_call.get(call).and_then(Value::as_object) {
+                        if let Some(dst) = ev.as_object_mut() {
+                            for (k, v) in call_ev {
+                                dst.entry(k.clone()).or_insert_with(|| v.clone());
+                            }
+                        }
+                    }
+                }
+
+                let is_active = self
+                    .registry
+                    .cache_keepalive
+                    .active_subagents
+                    .lock()
+                    .expect("active_subagents")
+                    .contains(&child_id);
+                let ev_state = ev["state"].as_str();
+                let state = if is_active {
+                    "running"
+                } else {
+                    match ev_state {
+                        Some("completed") => "completed",
+                        Some("failed") => "failed",
+                        Some("cancelled") => "cancelled",
+                        _ => match run_state.as_deref() {
+                            Some("running" | "starting" | "gated" | "stopping") => "running",
+                            Some("succeeded") => "completed",
+                            Some("cancelled") => "cancelled",
+                            Some("failed") => "failed",
+                            _ if sess_state == "running" => "running",
+                            _ => "interrupted",
+                        },
+                    }
+                };
+
+                let started_at_ms = ev["started_at_ms"]
+                    .as_i64()
+                    .or(run_started_at)
+                    .unwrap_or(created_at_ms);
+                let finished_at_ms = ev["finished_at_ms"].as_i64().or(run_ended_at);
+                let duration_ms = ev["duration_ms"].as_u64().or_else(|| {
+                    finished_at_ms.map(|end| end.saturating_sub(started_at_ms) as u64)
+                });
+                let brief = ev["brief"]
+                    .as_str()
+                    .or_else(|| settings.get("brief").and_then(Value::as_str))
+                    .map(|s| s.chars().take(240).collect::<String>());
+                let trigger = settings
+                    .get("trigger")
+                    .and_then(Value::as_str)
+                    .or_else(|| ev["trigger"].as_str());
+                let trigger_reason = settings
+                    .get("trigger_reason")
+                    .and_then(Value::as_str)
+                    .or_else(|| ev["trigger_reason"].as_str());
+                let readonly = settings
+                    .get("readonly")
+                    .and_then(Value::as_bool)
+                    .or_else(|| ev["readonly"].as_bool());
+                let automatic = settings
+                    .get("automatic")
+                    .and_then(Value::as_bool)
+                    .or_else(|| ev["automatic"].as_bool());
+
+                out.push(json!({
+                    "child_id": child_id,
+                    "call_id": call_id.as_deref().or_else(|| ev["call_id"].as_str()),
+                    "child_session": true,
+                    "state": state,
+                    "tier": tier,
+                    "provider": provider,
+                    "model": model,
+                    "actual_model": ev["actual_model"],
+                    "thinking": thinking,
+                    "trigger": trigger,
+                    "trigger_reason": trigger_reason,
+                    "brief": brief,
+                    "readonly": readonly,
+                    "automatic": automatic,
+                    "started_at_ms": started_at_ms,
+                    "finished_at_ms": finished_at_ms,
+                    "updated_at_ms": updated_at_ms,
+                    "duration_ms": duration_ms,
+                    "timed_out": ev["timed_out"],
+                    "partial": ev["partial"],
+                    "error": ev["error"],
+                }));
+            }
+            Ok(out)
+        })?;
+
+        Ok(json!({ "items": items }))
+    }
+}
+
+pub(super) fn is_child_session(store: &Store, sid: &str) -> Result<bool> {
     Ok(store.read_with(|c| Ok(c.query_row(
         "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_session_id IS NOT NULL)",
         [sid], |row| row.get(0),
     )?))?)
 }
 
+pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
+    is_child_session(store, sid)
+}
+
+pub(super) struct ChildSessionMeta<'a> {
+    pub call_id: &'a str,
+    pub trigger: &'a str,
+    pub trigger_reason: Option<&'a str>,
+    pub brief: &'a str,
+    pub readonly: bool,
+    pub automatic: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
-pub(super) fn insert_api_child_session(
-    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
-    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
+fn insert_child_session(
+    dispatcher: &Dispatcher,
+    parent: &str,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    tier: Tier,
+    thinking: ThinkingLevel,
+    features: &HarnessFeatures,
+    meta: ChildSessionMeta<'_>,
+    api_child: Option<subagent::api::ChildSettings>,
 ) -> Result<()> {
-    let settings = json!({ "tier": tier, "thinking": thinking, "explicit_model": format!("{provider}/{model}"), "api_child": child }).to_string();
+    let brief_excerpt: String = meta.brief.chars().take(2000).collect();
+    let mut settings_obj = json!({
+        "tier": tier,
+        "thinking": thinking,
+        "explicit_model": format!("{provider}/{model}"),
+        "child_mode": if api_child.is_some() { "api" } else { "bridge" },
+        "call_id": meta.call_id,
+        "trigger": meta.trigger,
+        "trigger_reason": meta.trigger_reason,
+        "brief": brief_excerpt,
+        "readonly": meta.readonly,
+        "automatic": meta.automatic,
+    });
+    if let Some(child) = api_child {
+        settings_obj["api_child"] = json!(child);
+    }
+    let settings = settings_obj.to_string();
     let features = serde_json::to_string(features)?;
     let (parent, sid, provider, model) = (parent.to_owned(), sid.to_owned(), provider.to_owned(), model.to_owned());
     let created = json!({ "session_id": sid, "parent_session_id": parent, "title": "子代理",
@@ -781,6 +1041,349 @@ pub(super) fn insert_api_child_session(
             VALUES (?1,?2,1,'session.created',1,?3,?4)", (&event,&sid,now,&created))?;
         Ok(())
     }).map_err(Error::from))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_api_child_session(
+    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
+    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
+    meta: ChildSessionMeta<'_>,
+) -> Result<()> {
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child))
+}
+
+
+pub(in crate::runtime_bridge) struct ResumableChild {
+    pub child_id: String,
+    pub parent_session_id: Option<String>,
+    pub provider_id: String,
+    pub model_id: String,
+    pub tier: Tier,
+    pub thinking: ThinkingLevel,
+    pub readonly: bool,
+    pub trigger_reason: Option<String>,
+    pub legacy_events: Vec<(String, String, i64)>,
+}
+
+pub(in crate::runtime_bridge) fn lookup_resumable_child(
+    store: &Store,
+    parent_session_id: &str,
+    resume_id: &str,
+) -> std::result::Result<ResumableChild, String> {
+    let sid = resume_id.to_owned();
+    let pid = parent_session_id.to_owned();
+    store
+        .read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT parent_session_id, active_tier, backend_id, model_id, current_thinking, settings_json
+                 FROM session WHERE id=?1 AND state<>'deleted'",
+            )?;
+            let mut rows = q.query([&sid])?;
+            let row = if let Some(r) = rows.next()? {
+                Some((
+                    r.get::<_, Option<String>>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                ))
+            } else {
+                None
+            };
+            if let Some((row_parent, tier_s, backend_id, model_id, thinking_s, settings_raw)) = row {
+                if row_parent.as_deref() != Some(pid.as_str()) {
+                    return Ok(Err(format!(
+                        "CROSS_PARENT_SUBAGENT_RESUME: subagent '{sid}' does not belong to parent session '{pid}'"
+                    )));
+                }
+                let settings: Value = serde_json::from_str(&settings_raw).unwrap_or_else(|_| json!({}));
+                let tier: Tier = serde_json::from_value(json!(tier_s)).unwrap_or(Tier::Med);
+                let thinking: ThinkingLevel =
+                    serde_json::from_value(json!(thinking_s)).unwrap_or(ThinkingLevel::Medium);
+                let readonly = settings
+                    .get("readonly")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
+                let trigger_reason = settings
+                    .get("trigger_reason")
+                    .and_then(Value::as_str)
+                    .map(str::to_owned);
+                return Ok(Ok(ResumableChild {
+                    child_id: sid,
+                    parent_session_id: row_parent,
+                    provider_id: backend_id,
+                    model_id,
+                    tier,
+                    thinking,
+                    readonly,
+                    trigger_reason,
+                    legacy_events: Vec::new(),
+                }));
+            }
+
+            // Legacy pre-upgrade subagents without a child session row still recorded child_id on parent events.
+            let mut q = c.prepare(
+                "SELECT stream_id, type, payload_json, at_ms
+                 FROM event
+                 WHERE (type IN ('subagent.started','subagent.completed','subagent.failed')
+                        OR (type = 'tool.state' AND json_extract(payload_json,'$.name') = 'subagent'))
+                   AND json_extract(payload_json,'$.child_id') = ?1
+                 ORDER BY seq ASC",
+            )?;
+            let mut rows = q.query([&sid])?;
+            let mut legacy_events = Vec::new();
+            while let Some(r) = rows.next()? {
+                let stream_id: String = r.get(0)?;
+                let etype: String = r.get(1)?;
+                let payload_json: String = r.get(2)?;
+                let at_ms: i64 = r.get(3)?;
+                if stream_id != pid {
+                    return Ok(Err(format!(
+                        "CROSS_PARENT_SUBAGENT_RESUME: subagent '{sid}' belongs to another parent session"
+                    )));
+                }
+                legacy_events.push((etype, payload_json, at_ms));
+            }
+            if legacy_events.is_empty() {
+                return Ok(Err(format!(
+                    "UNKNOWN_SUBAGENT_ID: subagent '{sid}' was not found"
+                )));
+            }
+            let (p_tier, p_backend, p_model, p_thinking) = match c.query_row(
+                "SELECT active_tier, backend_id, model_id, current_thinking FROM session WHERE id=?1 AND state<>'deleted'",
+                [&pid],
+                |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
+                        r.get::<_, String>(3)?,
+                    ))
+                },
+            ) {
+                Ok(p) => p,
+                Err(_) => (
+                    "med".to_owned(),
+                    String::new(),
+                    String::new(),
+                    "medium".to_owned(),
+                ),
+            };
+            let mut tier: Tier = serde_json::from_value(json!(p_tier)).unwrap_or(Tier::Med);
+            let mut thinking: ThinkingLevel =
+                serde_json::from_value(json!(p_thinking)).unwrap_or(ThinkingLevel::Medium);
+            let mut provider_id = p_backend;
+            let mut model_id = p_model;
+            let mut readonly = true;
+            let mut trigger_reason = None;
+            for (_, raw, _) in &legacy_events {
+                if let Ok(v) = serde_json::from_str::<Value>(raw) {
+                    if let Ok(t) = serde_json::from_value::<Tier>(v["tier"].clone()) {
+                        tier = t;
+                    }
+                    if let Ok(th) = serde_json::from_value::<ThinkingLevel>(v["thinking"].clone()) {
+                        thinking = th;
+                    }
+                    if let Some(p) = v["provider"].as_str().filter(|s| !s.is_empty()) {
+                        provider_id = p.to_owned();
+                    }
+                    if let Some(m) = v["model"].as_str().filter(|s| !s.is_empty()) {
+                        model_id = m.to_owned();
+                    }
+                    if let Some(ro) = v["readonly"].as_bool() {
+                        readonly = ro;
+                    }
+                    if let Some(tr) = v["trigger_reason"].as_str().filter(|s| !s.is_empty()) {
+                        trigger_reason = Some(tr.to_owned());
+                    }
+                }
+            }
+            Ok(Ok(ResumableChild {
+                child_id: sid,
+                parent_session_id: None,
+                provider_id,
+                model_id,
+                tier,
+                thinking,
+                readonly,
+                trigger_reason,
+                legacy_events,
+            }))
+        })
+        .map_err(|e| e.to_string())?
+}
+
+pub(in crate::runtime_bridge) fn next_run_seq_for_stream(store: &Store, sid: &str) -> u64 {
+    let sid = sid.to_owned();
+    let prefix = format!("{sid}-run-");
+    store
+        .read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT DISTINCT run_id FROM event WHERE stream_id = ?1 AND run_id IS NOT NULL",
+            )?;
+            let mut rows = q.query([&sid])?;
+            let mut max_n: u64 = 0;
+            while let Some(r) = rows.next()? {
+                let rid: String = r.get(0)?;
+                if let Some(rest) = rid.strip_prefix(&prefix) {
+                    if let Ok(n) = rest.parse::<u64>() {
+                        max_n = max_n.max(n);
+                    }
+                } else {
+                    max_n = max_n.max(1);
+                }
+            }
+            Ok(max_n)
+        })
+        .unwrap_or(0)
+        + 1
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(in crate::runtime_bridge) fn touch_resumed_child_session(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    provider: &str,
+    model: &str,
+    tier: Tier,
+    thinking: ThinkingLevel,
+    features: &HarnessFeatures,
+    readonly: bool,
+    api_child: Option<subagent::api::ChildSettings>,
+    brief: &str,
+) -> Result<()> {
+    let (sid, provider, model) = (sid.to_owned(), provider.to_owned(), model.to_owned());
+    let features_json = serde_json::to_string(features)?;
+    let brief_excerpt: String = brief.chars().take(2000).collect();
+    let now = auth::now_ms();
+    dispatcher.commit(move |store| {
+        store
+            .write_with(move |tx, _| {
+                let raw: String = tx.query_row(
+                    "SELECT settings_json FROM session WHERE id=?1",
+                    [&sid],
+                    |r| r.get(0),
+                )?;
+                let mut settings: Value = serde_json::from_str(&raw).unwrap_or_else(|_| json!({}));
+                settings["tier"] = json!(tier);
+                settings["thinking"] = json!(thinking);
+                settings["explicit_model"] = json!(format!("{provider}/{model}"));
+                settings["readonly"] = json!(readonly);
+                settings["brief"] = json!(brief_excerpt);
+                settings["child_mode"] = json!(if api_child.is_some() { "api" } else { "bridge" });
+                if let Some(child) = api_child {
+                    settings["api_child"] = json!(child);
+                } else if let Some(obj) = settings.as_object_mut() {
+                    obj.remove("api_child");
+                }
+                let settings_str = settings.to_string();
+                tx.execute(
+                    "UPDATE session SET active_tier=?2, backend_id=?3, model_id=?4, current_thinking=?5, features_json=?6, settings_json=?7, updated_at_ms=?8 WHERE id=?1",
+                    (
+                        &sid,
+                        tier_to_str(tier),
+                        &provider,
+                        &model,
+                        thinking_to_str(thinking),
+                        &features_json,
+                        &settings_str,
+                        now,
+                    ),
+                )?;
+                Ok(())
+            })
+            .map_err(Error::from)
+    })
+}
+
+pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
+    store: &Store,
+    child_id: &str,
+    legacy_events: &[(String, String, i64)],
+) -> String {
+    let mut parts = Vec::new();
+    if !legacy_events.is_empty() {
+        for (etype, raw, _) in legacy_events {
+            let Ok(v) = serde_json::from_str::<Value>(raw) else { continue };
+            match etype.as_str() {
+                "subagent.started" => {
+                    if let Some(tr) = v["trigger_reason"].as_str().filter(|s| !s.is_empty()) {
+                        parts.push(format!("Trigger reason: {}", tr.chars().take(300).collect::<String>()));
+                    }
+                }
+                "tool.state" => {
+                    if let Some(b) = v["brief"].as_str().filter(|s| !s.is_empty()) {
+                        parts.push(format!("Previous task: {}", b.chars().take(800).collect::<String>()));
+                    }
+                    if let Some(out) = v["output"].as_str().filter(|s| !s.is_empty()) {
+                        parts.push(format!("Previous output: {}", out.chars().take(1800).collect::<String>()));
+                    }
+                }
+                "subagent.completed" => {
+                    if let Some(sum) = v["summary"].as_str().filter(|s| !s.is_empty()) {
+                        parts.push(format!("Completed summary: {}", sum.chars().take(1800).collect::<String>()));
+                    }
+                }
+                "subagent.failed" => {
+                    if let Some(err) = v["error"].as_str().filter(|s| !s.is_empty()) {
+                        parts.push(format!("Previous failure: {}", err.chars().take(600).collect::<String>()));
+                    }
+                }
+                _ => {}
+            }
+        }
+    } else {
+        let sid = child_id.to_owned();
+        if let Ok(rows) = store.read_with(move |c| {
+            let mut q = c.prepare(
+                "SELECT type, payload_json FROM event WHERE stream_id=?1 AND type IN ('message.finalized','tool.state','error.recorded') ORDER BY seq ASC",
+            )?;
+            let mut rs = q.query([&sid])?;
+            let mut items = Vec::new();
+            while let Some(r) = rs.next()? {
+                items.push((r.get::<_, String>(0)?, r.get::<_, String>(1)?));
+            }
+            Ok(items)
+        }) {
+            for (etype, raw) in rows {
+                let Ok(v) = serde_json::from_str::<Value>(&raw) else { continue };
+                match etype.as_str() {
+                    "message.finalized" => {
+                        let role = v["role"].as_str().unwrap_or("unknown");
+                        let text = v["text"].as_str().unwrap_or("");
+                        if !text.trim().is_empty() {
+                            parts.push(format!("[{role}] {}", text.chars().take(1000).collect::<String>()));
+                        }
+                    }
+                    "tool.state" if v["state"] != "running" => {
+                        let name = v["name"].as_str().unwrap_or("tool");
+                        let summary = v["output"].as_str().or_else(|| v["error"].as_str()).unwrap_or("");
+                        if !summary.is_empty() {
+                            parts.push(format!("[tool:{name}] {}", summary.chars().take(350).collect::<String>()));
+                        }
+                    }
+                    "error.recorded" => {
+                        if let Some(msg) = v["message_key"].as_str() {
+                            parts.push(format!("[error] {}", msg.chars().take(400).collect::<String>()));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    let joined = parts.join("
+");
+    joined.chars().take(4000).collect()
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_bridge_child_session(
+    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
+    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,
+) -> Result<()> {
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None)
 }
 
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。

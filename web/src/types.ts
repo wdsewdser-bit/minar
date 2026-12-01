@@ -296,7 +296,31 @@ export interface SessionDirectoryItem {
 }
 
 export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
+export interface SubagentItem {
+  child_id: string;
+  call_id?: string;
+  child_session: boolean;
+  state: string;
+  tier?: string;
+  provider?: string;
+  model?: string;
+  actual_model?: string;
+  thinking?: string;
+  trigger?: string;
+  trigger_reason?: string;
+  brief?: string;
+  readonly?: boolean;
+  automatic?: boolean;
+  started_at_ms?: number;
+  finished_at_ms?: number;
+  duration_ms?: number;
+  timed_out?: boolean;
+  partial?: boolean;
+  error?: string;
+}
+
 export interface SessionView {
+  subagentCount?: number;
   turnQuotaEnabled?: boolean;
   contextUsage?: ContextUsage;
   selectionStatus?: SelectionStatus;

@@ -148,6 +148,7 @@ pub struct ToolGateway {
     jobs: JobRegistry,
     daemons: DaemonManager,
     pub(crate) attachment_session: Option<String>,
+    pub(crate) fallback_attachment_session: Option<String>,
     browser: crate::browser::BrowserSession,
     baseline_failures: Option<Vec<String>>,
     last_verify_result: Option<crate::targeted_verify::VerifyTargetsResult>,
@@ -194,6 +195,7 @@ impl ToolGateway {
             jobs,
             daemons,
             attachment_session: None,
+            fallback_attachment_session: None,
             baseline_failures: None,
             last_verify_result: None,
             patch_proofs: std::collections::HashMap::new(),
@@ -210,6 +212,10 @@ impl ToolGateway {
         self.jobs.attach_session(session_id.clone(), None);
         self.daemons
             .attach_session(workspace_id, session_id, None);
+    }
+
+    pub fn set_fallback_attachment_session(&mut self, session_id: String) {
+        self.fallback_attachment_session = Some(session_id);
     }
 
     /// 在 store 中初始化默认会话并绑定审计上下文 / Bootstrap default session rows in store and attach context.
@@ -744,7 +750,11 @@ impl ToolGateway {
         opts: ReadOptions,
         cancel: Option<&crate::CancelToken>,
     ) -> Result<ReadResult, ToolsError> {
-        if let Some(result)=crate::attachment_reads::read_attachment(&self.store,self.attachment_session.as_deref(),path,opts.clone(),cancel) {return result;}
+        for sess in [self.attachment_session.as_deref(), self.fallback_attachment_session.as_deref()].into_iter().flatten() {
+            if let Some(result) = crate::attachment_reads::read_attachment(&self.store, Some(sess), path, opts.clone(), cancel) {
+                return result;
+            }
+        }
         read_file_with_cancel(&self.workspace_root, path, opts, cancel)
     }
 

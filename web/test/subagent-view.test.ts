@@ -1,0 +1,113 @@
+import assert from "node:assert/strict";
+import test from "node:test";
+import { after } from "node:test";
+import { createComponent, renderToString } from "solid-js/web";
+import { createServer } from "vite";
+import solid from "vite-plugin-solid";
+import { turnFlow } from "../src/turnCore.ts";
+import { buildChildSessionView, mergeChildEvents, mergeSubagentItems, subagentStateLabel } from "../src/subagentCore.ts";
+import type { DurableEvent, SubagentItem } from "../src/types.ts";
+
+const vite = await createServer({
+  configFile: false,
+  plugins: [solid({ ssr: true })],
+  server: { middlewareMode: true },
+  appType: "custom",
+});
+after(() => vite.close());
+const { ChildSessionOpener, ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+
+test("attributed child tool events stay out of main timeline while legacy history stays unchanged", () => {
+  const events: DurableEvent[] = [
+    { event_id: "e1", stream_id: "s1", seq: "1", gseq: "1", type: "tool.state", event_version: 1, at_ms: 100, data: { call_id: "sub-1", name: "subagent", state: "running", child_id: "s1-sub-1", child_session: true, tier: "med", model: "claude-sonnet-5-5" } },
+    { event_id: "e2", stream_id: "s1", seq: "2", gseq: "2", type: "tool.state", event_version: 1, at_ms: 110, data: { call_id: "child-rc-1", name: "run_code", state: "completed", parent_call_id: "sub-1", output: "child only" } },
+    { event_id: "e3", stream_id: "s1", seq: "3", gseq: "3", type: "tool.state", event_version: 1, at_ms: 120, data: { call_id: "legacy-rc", name: "run_code", state: "completed", output: "legacy parent" } },
+  ];
+  const cards = toolActivity(events);
+  assert.equal(cards.length, 2);
+  assert.deepEqual(cards.map((c: Record<string, unknown>) => c.call_id), ["sub-1", "legacy-rc"]);
+
+  const flow = turnFlow([
+    { event_id: "p0", stream_id: "s1", seq: "0", gseq: "0", type: "message.part", event_version: 1, at_ms: 90, data: { message_id: "m1", kind: "text", text: "hi" } },
+    ...events,
+  ]);
+  const flowCalls = flow.flatMap((s) => s.kind === "group" ? s.items : [s]).filter((s) => s.kind === "tool").map((s) => s.callId);
+  assert.deepEqual(flowCalls, ["sub-1", "legacy-rc"]);
+});
+
+test("running subagent card with child_session exposes clickable button while running", () => {
+  const events: DurableEvent[] = [
+    { event_id: "e1", stream_id: "s1", seq: "1", gseq: "1", type: "tool.state", event_version: 1, at_ms: 100, data: { call_id: "sub-run", name: "subagent", state: "running", trigger_reason: "分析代码" } },
+    { event_id: "e2", stream_id: "s1", seq: "2", gseq: "2", type: "subagent.started", event_version: 1, at_ms: 105, data: { call_id: "sub-run", child_id: "s1-sub-run", child_session: true, tier: "med", model: "claude-sonnet-5-5" } },
+  ];
+  const html = renderToString(() =>
+    createComponent(ChildSessionOpener.Provider, {
+      value: () => {},
+      get children() {
+        return createComponent(ToolActivity, { events });
+      },
+    })
+  );
+  assert.match(html, /查看子会话/);
+  assert.match(html, /is-running/);
+  assert(!/disabled/.test(html.match(/<button[^>]*>查看子会话<\/button>/)?.[0] ?? ""));
+});
+
+test("mergeSubagentItems merges earlier server items with live events and marks idle running as interrupted", () => {
+  const serverItems: SubagentItem[] = [
+    { child_id: "c-old", call_id: "call-old", child_session: true, state: "completed", tier: "med", model: "claude-sonnet-5-5", brief: "earlier turn task", started_at_ms: 1000, duration_ms: 500 },
+    { child_id: "c-live", call_id: "call-live", child_session: true, state: "running", tier: "high", model: "claude-opus", brief: "current task", started_at_ms: 2000 },
+  ];
+  const liveEvents: DurableEvent[] = [
+    { event_id: "l1", stream_id: "s1", seq: "10", gseq: "10", type: "subagent.started", event_version: 1, at_ms: 2000, data: { call_id: "call-live", child_id: "c-live", child_session: true, tier: "high", model: "claude-opus" } },
+    { event_id: "l2", stream_id: "s1", seq: "11", gseq: "11", type: "subagent.completed", event_version: 1, at_ms: 2500, data: { call_id: "call-live", child_id: "c-live", child_session: true, duration_ms: 500, actual_model: "claude-opus-4" } },
+    { event_id: "l3", stream_id: "s1", seq: "12", gseq: "12", type: "tool.state", event_version: 1, at_ms: 3000, data: { call_id: "call-legacy", name: "subagent", state: "running", tier: "med", brief: "legacy" } },
+  ];
+  const activeMerged = mergeSubagentItems(serverItems, liveEvents, false);
+  assert.equal(activeMerged.length, 3);
+  assert.equal(activeMerged[0].child_id, "");
+  assert.equal(activeMerged[0].child_session, false);
+  assert.equal(activeMerged[0].state, "running");
+  assert.equal(activeMerged[1].child_id, "c-live");
+  assert.equal(activeMerged[1].state, "completed");
+  assert.equal(activeMerged[1].actual_model, "claude-opus-4");
+  assert.equal(activeMerged[2].child_id, "c-old");
+  assert.equal(activeMerged[2].brief, "earlier turn task");
+
+  const idleMerged = mergeSubagentItems(serverItems, liveEvents, true);
+  assert.equal(idleMerged[0].state, "interrupted");
+  assert.equal(subagentStateLabel(idleMerged[0].state), "已中断");
+});
+
+test("buildChildSessionView and mergeChildEvents support incremental live streaming and terminal state", () => {
+  const page1: DurableEvent[] = [
+    { event_id: "1", stream_id: "c1", seq: "1", gseq: "1", type: "session.created", event_version: 1, at_ms: 10, data: { active_tier: "med", model: "claude-sonnet-5-5" } },
+    { event_id: "2", stream_id: "c1", seq: "2", gseq: "2", type: "message.finalized", event_version: 1, at_ms: 11, data: { role: "user", text: "check repo" } },
+    { event_id: "3", stream_id: "c1", seq: "3", gseq: "3", type: "tool.state", event_version: 1, at_ms: 12, data: { call_id: "rc-1", name: "run_code", state: "running" } },
+    { event_id: "4", stream_id: "c1", seq: "4", gseq: "4", type: "message.part", event_version: 1, at_ms: 13, data: { kind: "reasoning", text: "thinking..." } },
+    { event_id: "5", stream_id: "c1", seq: "5", gseq: "5", type: "message.part", event_version: 1, at_ms: 14, data: { kind: "text", text: "partial " } },
+  ];
+  const liveView = buildChildSessionView(page1);
+  assert.equal(liveView.finished, false);
+  assert.equal(liveView.taskText, "check repo");
+  assert.equal(liveView.assistantText, "partial ");
+  assert.equal(liveView.reasoningText, "thinking...");
+  assert.equal(liveView.toolEvents.length, 1);
+  assert.equal(liveView.lastSeq, "5");
+
+  const page2: DurableEvent[] = [
+    { event_id: "5", stream_id: "c1", seq: "5", gseq: "5", type: "message.part", event_version: 1, at_ms: 14, data: { kind: "text", text: "partial " } },
+    { event_id: "6", stream_id: "c1", seq: "6", gseq: "6", type: "tool.state", event_version: 1, at_ms: 15, data: { call_id: "rc-1", name: "run_code", state: "completed", output: "ok" } },
+    { event_id: "7", stream_id: "c1", seq: "7", gseq: "7", type: "message.finalized", event_version: 1, at_ms: 16, data: { role: "assistant", text: "final conclusion" } },
+    { event_id: "8", stream_id: "c1", seq: "8", gseq: "8", type: "error.recorded", event_version: 1, at_ms: 17, data: { message_key: "deadline exceeded" } },
+    { event_id: "9", stream_id: "c1", seq: "9", gseq: "9", type: "run.finished", event_version: 1, at_ms: 18, data: { status: "failed", reason: "timeout" } },
+  ];
+  const merged = mergeChildEvents(page1, page2);
+  assert.equal(merged.length, 9);
+  const doneView = buildChildSessionView(merged);
+  assert.equal(doneView.finished, true);
+  assert.equal(doneView.assistantText, "final conclusion");
+  assert.equal(doneView.terminalStatus, "failed");
+  assert.equal(doneView.terminalReason, "deadline exceeded");
+  assert.equal(doneView.lastSeq, "9");
+});

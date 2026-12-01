@@ -138,10 +138,15 @@ impl RuntimeService {
         }
         let baseline_tier = parse_tier(&tier_s)?;
         let mut features: HarnessFeatures = serde_json::from_str(&features_s)?;
-        let child_settings = parent_id.as_ref().map(|_| -> Result<subagent::api::ChildSettings> {
+        let child_settings = if parent_id.is_some() {
             let settings: Value = serde_json::from_str(&settings_s)?;
-            Ok(serde_json::from_value(settings["api_child"].clone())?)
-        }).transpose()?;
+            match settings.get("api_child") {
+                Some(v) if !v.is_null() => Some(serde_json::from_value::<subagent::api::ChildSettings>(v.clone())?),
+                _ => return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION")),
+            }
+        } else {
+            None
+        };
         if let Some(settings) = child_settings { settings.restrict(&mut features); }
         let policy_val: Value = serde_json::from_str(&policy_s)?;
         let policy_id = policy_val

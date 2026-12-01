@@ -177,6 +177,9 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
       continue;
     }
     if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
+      if ((typeof d.parent_call_id === "string" && d.parent_call_id) || (typeof d.subagent_call_id === "string" && d.subagent_call_id)) {
+        continue;
+      }
       if (d.name === "report") {
         const reportText = extractReportText(d);
         const existing = reports.get(d.call_id);

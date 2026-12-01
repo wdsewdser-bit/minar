@@ -253,6 +253,17 @@ pub(super) fn compact_turn_parts(dispatcher: &Dispatcher, sid: &str, run: &str) 
 }
 
 /// Persist an ordinary run terminal event. Notification turns commit in the actor.
+pub(super) fn append_finished_event(
+    dispatcher: &Dispatcher,
+    sid: &str,
+    run: &str,
+    payload: Value,
+    at_ms: i64,
+) -> Result<()> {
+    append_event(dispatcher, sid, "run.finished", Some(run), payload, None, at_ms, true)?;
+    Ok(())
+}
+
 pub(super) fn persist_terminal(
     dispatcher: &Dispatcher,
     sid: &str,

@@ -42,6 +42,7 @@ impl SessionToolRunner {
             is_subagent: false,
             api_parent_id: None,
             api_child: None,
+            child_event_session_id: None,
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
             mcp_host: None,
@@ -98,6 +99,10 @@ impl SessionToolRunner {
 
     pub(crate) fn touched_files_snapshot(&self) -> Vec<String> {
         self.touched_files.lock().expect("touched_files").clone()
+    }
+
+    pub(super) fn tool_event_session_id(&self) -> &str {
+        self.child_event_session_id.as_deref().unwrap_or(&self.session_id)
     }
 }
 
@@ -326,7 +331,10 @@ impl ToolRunner for SessionToolRunner {
         use crate::agy_mcp::jobs;
         if let Some(child) = self.api_child.clone() {
             let allowed = !matches!(name.as_str(), "subagent" | "report" | "effort")
-                && (is_supported_gateway_tool(&name) || (self.readonly_tool_access.is_some() && name == "run_code"))
+                && (is_supported_gateway_tool(&name)
+                    || name == "run_code"
+                    || (self.readonly_tool_access.is_none()
+                        && harness_tools::mcp::is_mcp_tool_name(&name)))
                 && (self.readonly_tool_access.is_none() || name == "run_code"
                     || harness_types::features::readonly_tool_allowed(name.strip_prefix("h.").unwrap_or(&name), true));
             if !allowed {
@@ -435,6 +443,7 @@ impl SessionToolRunner {
         let features_lock = Arc::clone(&self.features);
         let policy_lock = Arc::clone(&self.policy_id);
         let dispatcher = self.dispatcher.clone();
+        let tool_event_session = self.tool_event_session_id().to_owned();
         let permissions = Arc::clone(&self.permissions);
         let gateway = Arc::clone(&self.gateway);
         let run_code_runner = Arc::clone(&self.run_code_runner);
@@ -506,7 +515,7 @@ impl SessionToolRunner {
                 }
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     running_payload,
@@ -522,7 +531,7 @@ impl SessionToolRunner {
                 let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -560,7 +569,7 @@ impl SessionToolRunner {
                     .to_owned();
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -618,7 +627,7 @@ impl SessionToolRunner {
                 let display = super::tool_display::build_tool_display(&name, &out_val);
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -667,7 +676,7 @@ impl SessionToolRunner {
                     let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
-                        &session_id,
+                        &tool_event_session,
                         "tool.state",
                         None,
                         json!({
@@ -711,7 +720,7 @@ impl SessionToolRunner {
                     None
                 };
                 let Some(_slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
+                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
                 };
                 let readonly_tool_access = self_subagent.readonly_tool_access;
                 let squash_transaction = readonly_tool_access.is_none()
@@ -916,7 +925,7 @@ impl SessionToolRunner {
                                 );
                                 append_observed_event(
                                     &dispatcher,
-                                    &session_id,
+                                    &tool_event_session,
                                     "tool.state",
                                     None,
                                     state_payload,
@@ -1001,7 +1010,7 @@ impl SessionToolRunner {
                                 );
                                 append_observed_event(
                                     &dispatcher,
-                                    &session_id,
+                                    &tool_event_session,
                                     "tool.state",
                                     None,
                                     {
@@ -1064,7 +1073,7 @@ impl SessionToolRunner {
                                     format_run_code_failure_json(&err_info, &[], Some(&report), features.compact_edit_ack);
                                 append_observed_event(
                                     &dispatcher,
-                                    &session_id,
+                                    &tool_event_session,
                                     "tool.state",
                                     None,
                                     json!({
@@ -1111,7 +1120,7 @@ impl SessionToolRunner {
                         let out_str = format_run_code_failure_json(&err_info, &[], None, features.compact_edit_ack);
                         append_observed_event(
                             &dispatcher,
-                            &session_id,
+                            &tool_event_session,
                             "tool.state",
                             None,
                             json!({
@@ -1174,7 +1183,7 @@ impl SessionToolRunner {
                 let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -1214,7 +1223,7 @@ impl SessionToolRunner {
                 let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -1250,7 +1259,7 @@ impl SessionToolRunner {
                 let display = super::tool_display::build_tool_error_display(&name, &msg);
                 append_observed_event(
                     &dispatcher,
-                    &session_id,
+                    &tool_event_session,
                     "tool.state",
                     None,
                     json!({
@@ -1292,7 +1301,7 @@ impl SessionToolRunner {
                     let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
-                        &session_id,
+                        &tool_event_session,
                         "tool.state",
                         None,
                         json!({
@@ -1379,7 +1388,7 @@ impl SessionToolRunner {
                     let display = super::tool_display::build_tool_error_display(&name, &msg);
                     append_observed_event(
                         &dispatcher,
-                        &session_id,
+                        &tool_event_session,
                         "tool.state",
                         None,
                         json!({
@@ -1458,7 +1467,7 @@ impl SessionToolRunner {
             let worker_features = features.clone();
             let _slot = if is_file_write_tool(&name) || matches!(name.as_str(), "bash" | "h.bash") {
                 let Some(slot) = self_subagent.acquire_execution_slot(&cancel).await else {
-                    return cancelled_queued_tool(&dispatcher, &session_id, &call_id, &name);
+                    return cancelled_queued_tool(&dispatcher, &tool_event_session, &call_id, &name);
                 };
                 Some(slot)
             } else { None };
@@ -1594,7 +1603,7 @@ impl SessionToolRunner {
                     }
                     append_observed_event(
                         &dispatcher,
-                        &session_id,
+                        &tool_event_session,
                         "tool.state",
                         None,
                         completed_payload,
@@ -1665,7 +1674,7 @@ impl SessionToolRunner {
                     }
                     append_observed_event(
                         &dispatcher,
-                        &session_id,
+                        &tool_event_session,
                         "tool.state",
                         None,
                         failed_payload,
@@ -1715,7 +1724,7 @@ async fn execute_mcp_tool(
     let fail = |msg: String| {
         append_observed_event(
             &runner.dispatcher,
-            &runner.session_id,
+            runner.tool_event_session_id(),
             "tool.state",
             None,
             json!({
@@ -1839,7 +1848,7 @@ async fn execute_mcp_tool(
         Ok(out) => {
             append_observed_event(
                 &runner.dispatcher,
-                &runner.session_id,
+                runner.tool_event_session_id(),
                 "tool.state",
                 None,
                 json!({

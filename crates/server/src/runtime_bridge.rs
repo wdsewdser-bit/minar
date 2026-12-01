@@ -332,6 +332,7 @@ pub struct SessionToolRunner {
     is_subagent: bool,
     api_parent_id: Option<String>,
     api_child: Option<Arc<subagent::api::Execution>>,
+    child_event_session_id: Option<String>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,

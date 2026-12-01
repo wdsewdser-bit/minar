@@ -23,19 +23,14 @@ impl ChildSettings {
     }
 
     pub fn schema(self, features: &HarnessFeatures) -> Value {
+        self.schema_with_mcp(features, &[])
+    }
+
+    pub fn schema_with_mcp(self, features: &HarnessFeatures, external_mcp_tools: &[Value]) -> Value {
         if self.readonly {
             build_readonly_subagent_schema(features.enable_rationale)
         } else {
-            let mut schema = tool_surface_for_features(features);
-            if let Some(tools) = schema["tools"].as_array_mut() {
-                tools.retain(|t| {
-                    t["name"].as_str().is_some_and(|name| {
-                        is_supported_gateway_tool(name)
-                            && !matches!(name, "subagent" | "report" | "effort")
-                    })
-                });
-            }
-            schema
+            subagent::build_writable_subagent_schema(features, external_mcp_tools)
         }
     }
 
@@ -46,6 +41,7 @@ impl ChildSettings {
     }
 
     pub fn apply_runner(self, runner: &mut SessionToolRunner, parent_id: String) {
+        runner.gateway.lock().expect("gateway").set_fallback_attachment_session(parent_id.clone());
         runner.is_subagent = true;
         runner.api_parent_id = Some(parent_id);
         runner.readonly_tool_access = self.readonly.then_some(true);
@@ -108,6 +104,9 @@ pub(super) struct Dispatch<'a> {
     pub trigger_reason: Option<&'a str>,
     pub context: &'a str,
     pub context_fallback_reason: Option<&'a str>,
+    pub is_resume: bool,
+    pub insert_row: bool,
+    pub legacy_events: Vec<(String, String, i64)>,
 }
 
 pub(super) struct Report {
@@ -117,6 +116,8 @@ pub(super) struct Report {
     pub actual_model: Option<String>,
     pub timed_out: bool,
     pub partial: bool,
+    pub child_session: bool,
+    pub resume_fallback_reason: Option<String>,
 }
 
 impl Report {
@@ -128,6 +129,8 @@ impl Report {
             actual_model: None,
             timed_out: false,
             partial: false,
+            child_session: false,
+            resume_fallback_reason: None,
         }
     }
 }
@@ -179,18 +182,77 @@ impl SessionToolRunner {
         {
             features.agy_gateway = true;
         }
-        if let Err(error) = sessions::insert_api_child_session(
+        if dispatch.insert_row {
+            if let Err(error) = sessions::insert_api_child_session(
+                &self.dispatcher,
+                &self.session_id,
+                child_id,
+                &dispatch.provider_id,
+                &dispatch.model_id,
+                dispatch.tier,
+                dispatch.thinking,
+                &features,
+                settings,
+                sessions::ChildSessionMeta {
+                    call_id: dispatch.call_id.as_str(),
+                    trigger: dispatch.trigger,
+                    trigger_reason: dispatch.trigger_reason,
+                    brief: &dispatch.brief,
+                    readonly: dispatch.readonly,
+                    automatic: dispatch.automatic,
+                },
+            ) {
+                return Report::error(error);
+            }
+        } else if let Err(error) = sessions::touch_resumed_child_session(
             &self.dispatcher,
-            &self.session_id,
             child_id,
             &dispatch.provider_id,
             &dispatch.model_id,
             dispatch.tier,
             dispatch.thinking,
             &features,
-            settings,
+            dispatch.readonly,
+            Some(settings),
+            &dispatch.brief,
         ) {
             return Report::error(error);
+        }
+        let initial_run_seq = if dispatch.is_resume {
+            sessions::next_run_seq_for_stream(&self.store, child_id)
+        } else {
+            1
+        };
+        let mut resume_fallback_reason: Option<String> = None;
+        let mut effective_brief = dispatch.brief.clone();
+        let reconstructed = if dispatch.is_resume && !dispatch.insert_row {
+            match harness_runtime::reconstruct_session_context_from_events(
+                &self.store,
+                &SessionId::new(child_id),
+            ) {
+                Ok(ctx) => Some(ctx),
+                Err(error) => return Report::error(error),
+            }
+        } else {
+            None
+        };
+        let needs_fallback = dispatch.is_resume
+            && reconstructed
+                .as_ref()
+                .is_none_or(|c| c.window_messages.is_empty() && c.completed_turns == 0);
+        if needs_fallback {
+            let summary = sessions::build_child_history_fallback_summary(
+                &self.store,
+                child_id,
+                &dispatch.legacy_events,
+            );
+            if !summary.is_empty() {
+                effective_brief = format!(
+                    "[Resumed Subagent Context Fallback]\n{summary}\n\n[Follow-up Task]\n{}",
+                    dispatch.brief,
+                );
+            }
+            resume_fallback_reason = Some("native_api_child_history_unavailable_reconstructed_from_summary".to_owned());
         }
         let window = registry
             .resolve_context_window(&dispatch.provider_id, &dispatch.model_id)
@@ -200,7 +262,7 @@ impl SessionToolRunner {
             model_id: dispatch.model_id.clone(),
             default_thinking: dispatch.thinking,
         };
-        let cfg = SessionActorConfig::new(
+        let mut cfg = SessionActorConfig::new(
             SessionId::new(child_id),
             features.clone(),
             TierRouterConfig {
@@ -214,6 +276,7 @@ impl SessionToolRunner {
                 enabled_pool: Vec::new(),
             },
         )
+        .with_initial_run_seq(initial_run_seq)
         .with_clock(Arc::clone(&registry.clock))
         .with_store(Arc::new(self.store.clone()))
         .with_workspace(
@@ -224,8 +287,11 @@ impl SessionToolRunner {
         .with_in_turn_rollovers(
             settings.max_rollovers,
             dispatch.fork_prefix.take(),
-            settings.schema(&features),
+            settings.schema_with_mcp(&features, &self.mcp_tools_schema()),
         );
+        if let Some(ctx) = reconstructed {
+            cfg = cfg.with_reconstructed_context(ctx);
+        }
         let execution = Arc::new(Execution::default());
         let mut runner = SessionToolRunner::new(
             child_id.clone(),
@@ -238,6 +304,11 @@ impl SessionToolRunner {
             Arc::clone(&self.permissions),
         );
         settings.apply_runner(&mut runner, self.session_id.clone());
+        if !settings.readonly {
+            if let Some(host) = &self.mcp_host {
+                runner.attach_mcp_host(Arc::clone(host));
+            }
+        }
         runner.api_child = Some(Arc::clone(&execution));
         let backend = Arc::new(SessionBackend {
             registry: Arc::clone(registry),
@@ -254,7 +325,9 @@ impl SessionToolRunner {
             "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
             "thinking": dispatch.thinking, "readonly": dispatch.readonly, "automatic": dispatch.automatic,
             "trigger": dispatch.trigger, "trigger_reason": dispatch.trigger_reason,
+            "brief": bounded(&dispatch.brief, 12000),
             "context": dispatch.context, "context_fallback_reason": dispatch.context_fallback_reason,
+            "resumed": dispatch.is_resume,
         });
         let now = auth::now_ms();
         append_observed_event(
@@ -268,7 +341,7 @@ impl SessionToolRunner {
         );
         let mut request = TurnRequest::new(format!(
             "{}\n\n换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。",
-            dispatch.brief,
+            effective_brief,
         ));
         request.max_output_tokens = registry
             .get_provider(&dispatch.provider_id)
@@ -285,7 +358,7 @@ impl SessionToolRunner {
             Ok(reply) => reply,
             Err(error) => return Report::error(error),
         };
-        let run_id = RunId::new(format!("{child_id}-run-1"));
+        let run_id = RunId::new(format!("{child_id}-run-{initial_run_seq}"));
         let idle = execution.activity.wait_idle_timeout(dispatch.timeout);
         tokio::pin!(idle);
         let mut timed_out = false;
@@ -404,6 +477,8 @@ impl SessionToolRunner {
             actual_model: partial.actual_model.clone(),
             timed_out,
             partial: has_partial,
+            child_session: true,
+            resume_fallback_reason,
         }
     }
 }

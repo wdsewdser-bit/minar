@@ -671,6 +671,9 @@ impl RuntimeService {
             }
         }
 
+        if sessions::is_child_session(&self.store, &session_id)? {
+            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+        }
         let handle = self.ensure_session(&session_id)?;
         let now = auth::now_ms();
 
@@ -848,6 +851,10 @@ impl RuntimeService {
                             "UPDATE session SET state=?1, updated_at_ms=?2 WHERE id=?3",
                             (st, now, &sid),
                         )?;
+                        tx.execute(
+                            "UPDATE session SET state=?1, updated_at_ms=?2 WHERE parent_session_id=?3 AND state<>'deleted'",
+                            (st, now, &sid),
+                        )?;
                     }
                     let next_seq = actual_seq + 1;
                     tx.execute(
@@ -936,6 +943,22 @@ impl RuntimeService {
             }
             if let Some(claude) = self.registry.claude_bridge() {
                 claude.close_session(&session_id);
+            }
+            let children: Vec<String> = self.store.read_with(|c| {
+                let mut q = c.prepare("SELECT id FROM session WHERE parent_session_id=?1 AND state<>'deleted'")?;
+                let rows = q.query_map([&session_id], |r| r.get(0))?;
+                Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+            }).unwrap_or_default();
+            for child in children {
+                self.registry.clear_child_cache(&child);
+                self.registry.agy_mcp().unregister_session(&child);
+                if let Some(agy) = self.registry.agy_bridge() {
+                    agy.close_session(&child);
+                }
+                if let Some(claude) = self.registry.claude_bridge() {
+                    claude.close_session(&child);
+                }
+                self.dispatcher.remove_session_live(&child);
             }
         } else if archived_upd == Some(false) {
             // 取消归档：MCP 凭证在归档时被注销，而 Actor 仍在 sessions 中，

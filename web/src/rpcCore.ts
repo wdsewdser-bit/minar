@@ -1147,6 +1147,30 @@ export async function readToolContent(client: Pick<HarnessRpcClient, "call">, se
   }
 }
 
+/** Incremental read-only event fetch for a session (used by live-updating child session viewer). */
+export async function readSessionEventsSince(
+  client: HarnessRpcClient,
+  id: string,
+  afterSeq: string,
+  stillOpen: () => boolean,
+): Promise<DurableEvent[]> {
+  let after = afterSeq;
+  const collected: DurableEvent[] = [];
+  while (stillOpen()) {
+    const page = await client.call<{ events: DurableEvent[]; through_seq: string; next_cursor: string | null }>(
+      "session.events",
+      { session_id: id, after_seq: after, limit: 100, bounded: true },
+    );
+    if (!stillOpen()) return collected;
+    collected.push(...page.events);
+    if (!page.next_cursor || BigInt(page.next_cursor) <= BigInt(after)) {
+      return collected;
+    }
+    after = page.next_cursor;
+  }
+  return collected;
+}
+
 /** Read-only history for an explicitly opened archive, independent of the live subscription cursor. */
 export async function readArchivedSession(client: HarnessRpcClient, id: string, stillOpen: () => boolean,
   apply: (events: DurableEvent[]) => void): Promise<void> {

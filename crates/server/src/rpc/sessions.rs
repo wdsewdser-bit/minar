@@ -58,6 +58,14 @@ pub(super) const ROUTES: &[Route] = &[
         }),
     ),
     Route::runtime(
+        SessionSubagents,
+        Read,
+        handler!(|server, _, _, params| match &server.runtime {
+            Some(rt) => rt.session_subagents(params),
+            None => Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED")),
+        }),
+    ),
+    Route::runtime(
         SessionUpdate,
         Send,
         handler!(|server, device, _, params| match &server.runtime {

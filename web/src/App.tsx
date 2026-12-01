@@ -8,8 +8,10 @@ import {createBuildVersionCheck,webCommit} from "./buildVersion.ts";
 import { displayTarget, explainError, modelLabel, modelVisionSupport, type ProviderStatus } from "./providerCore.ts";
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
+import { Markdown } from "./Markdown.tsx";
 import { MessageList } from "./Messages.tsx";
-import { ChildSessionOpener, ToolContentReader } from "./ToolActivity.tsx";
+import { Thinking } from "./Thinking.tsx";
+import { ChildSessionOpener, ToolActivity, ToolContentReader, toolActivity } from "./ToolActivity.tsx";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
@@ -20,13 +22,21 @@ import { evaluateAwayNotification, formatDocumentTitle, nextUnreadCount } from "
 import type { SessionFilter } from "./uiCore.ts";
 import { Dialog, Icon, Select, Sheet } from "./ui.tsx";
 import { makeDecisionWarmer, type DecisionSettings } from "./decisionCore.ts";
-import type { ContextUsage, CurrentProvider, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
+import type { ContextUsage, CurrentProvider, DurableEvent, SubagentItem, ThinkingLevel, Tier, TierBindingTarget, UsageResult } from "./types.ts";
+import {
+  buildChildSessionView,
+  formatSubagentDuration,
+  mergeChildEvents,
+  mergeSubagentItems,
+  subagentStateLabel,
+} from "./subagentCore.ts";
 import {
   HarnessRpcClient,
   RpcError,
   bootstrapSessionSubscription,
   refreshProviderCatalog,
   readArchivedSession,
+  readSessionEventsSince,
   readOlderTimeline,
   readToolContent,
   type SessionDirectory,
@@ -113,7 +123,21 @@ export function App() {
     // Refs can be assigned before Solid inserts this subtree into the document.
     if (container && content) onCleanup(followTimeline(container, content));
   });
-  const [childView, setChildView] = createSignal<{ id: string; loading: boolean; text: string; error?: string }>();
+  const [childView, setChildView] = createSignal<{ id: string; loading: boolean; events: DurableEvent[]; error?: string }>();
+  const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
+  const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
+  const [subagentListOpen, setSubagentListOpen] = createSignal(false);
+  const [subagentListLoading, setSubagentListLoading] = createSignal(false);
+  let childPollTimer: ReturnType<typeof setTimeout> | undefined;
+  let childPollGen = 0;
+  const clearChildPoll = () => {
+    childPollGen += 1;
+    if (childPollTimer !== undefined) {
+      clearTimeout(childPollTimer);
+      childPollTimer = undefined;
+    }
+  };
+  onCleanup(clearChildPoll);
   const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
   const stopping = () => !!stopInFlight() && stopInFlight()?.runId === activeSession()?.activeRunId;
   const [updatingSession,setUpdatingSession]=createSignal(false);
@@ -241,6 +265,12 @@ export function App() {
           if(note.event.type==="run.started" && note.event.stream_id===state().activeSessionId)setActionFeedback("");
           if(note.event.type==="run.finished" && note.event.stream_id===state().activeSessionId)setActionFeedback(prev=>/正在停止|正在收尾|等待同步|finalizing/.test(prev)?(note.event.data.status === "cancelled" ? "已停止" : "回合已结束"):prev);
           dispatch({ type: "event.received", event: note.event });
+          if (note.event.type === "subagent.started" || note.event.type === "subagent.completed" || note.event.type === "subagent.failed") {
+            const sid = note.event.stream_id;
+            if (sid && sid === state().activeSessionId) {
+              if (subagentListOpen()) void refreshSubagents(sid);
+            }
+          }
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
           if(note.event.type==="run.finished")setUsageRefreshPending(true);
           break;
@@ -715,25 +745,106 @@ export function App() {
     }
   };
 
-  // 按需逐块加载大正文，避免超出帧预算 / Load large bodies on demand in frame-bounded chunks.
-  async function openChildSession(id: string) {
-    const entry = { id, loading: true, text: "" };
-    setChildView(entry);
-    const lines: string[] = [];
+  async function refreshSubagents(sessionId: string) {
     try {
-      await readArchivedSession(client, id, () => childView() === entry, events => {
-        for (const event of events) {
-          const data = event.data;
-          if (event.type === "message.finalized" && typeof data?.text === "string" && data.text) {
-            lines.push(`${data.role === "user" ? "任务" : "子代理"}：${data.text}`);
-          } else if (event.type === "note.recorded" && typeof data?.content === "string") {
-            lines.push(`账本：${data.content}`);
-          }
-        }
-      });
-      if (childView() === entry) setChildView({ id, loading: false, text: lines.join("\n\n") });
+      const res = await client.call<{ items: SubagentItem[] }>("session.subagents", { session_id: sessionId, limit: 200 });
+      setSubagentsBySession(prev => ({ ...prev, [sessionId]: res.items ?? [] }));
+      setSubagentCountsBySession(prev => ({ ...prev, [sessionId]: (res.items ?? []).length }));
     } catch (error) {
-      if (childView() === entry) setChildView({ id, loading: false, text: "", error: String(error) });
+      if (error instanceof RpcError && (error.code === -32601 || error.code === -32007)) return;
+    }
+  }
+
+  let subagentFetchedKey = "";
+  createEffect(() => {
+    const sid = state().activeSessionId;
+    if (!ready() || !sid) return;
+    const key = `${state().connection.serverInstanceId ?? ""}:${sid}`;
+    if (key === subagentFetchedKey) return;
+    subagentFetchedKey = key;
+    void refreshSubagents(sid);
+  });
+
+  const activeSubagents = createMemo(() => {
+    const s = activeSession();
+    if (!s) return [] as SubagentItem[];
+    return mergeSubagentItems(subagentsBySession()[s.session_id] ?? [], s.events, !s.activeRunId);
+  });
+
+  const subagentCount = createMemo(() => {
+    const s = activeSession();
+    if (!s) return 0;
+    return Math.max(activeSubagents().length, subagentCountsBySession()[s.session_id] ?? 0);
+  });
+
+  const [subagentListNow, setSubagentListNow] = createSignal(Date.now());
+  createEffect(() => {
+    const hasRunning = (subagentListOpen() && activeSubagents().some(item => item.state === "running"))
+      || (!!childView() && !buildChildSessionView(childView()!.events).finished);
+    if (!hasRunning) return;
+    setSubagentListNow(Date.now());
+    const id = setInterval(() => setSubagentListNow(Date.now()), 1000);
+    onCleanup(() => clearInterval(id));
+  });
+
+  async function openSubagentList() {
+    setSubagentListOpen(true);
+    const sid = state().activeSessionId;
+    if (!sid || !ready()) return;
+    setSubagentListLoading(true);
+    try {
+      await refreshSubagents(sid);
+    } finally {
+      setSubagentListLoading(false);
+    }
+  }
+
+  const closeChildSession = () => {
+    clearChildPoll();
+    setChildView(undefined);
+  };
+
+  const scheduleChildPoll = (id: string, gen: number) => {
+    if (childPollGen !== gen || childView()?.id !== id) return;
+    const current = childView();
+    if (!current || buildChildSessionView(current.events).finished) return;
+    childPollTimer = setTimeout(() => void pollChildSession(id, gen), 800);
+  };
+
+  async function pollChildSession(id: string, gen: number) {
+    if (childPollGen !== gen || childView()?.id !== id) return;
+    try {
+      const current = childView();
+      if (!current) return;
+      const lastSeq = buildChildSessionView(current.events).lastSeq;
+      const incoming = await readSessionEventsSince(client, id, lastSeq, () => childPollGen === gen && childView()?.id === id);
+      if (childPollGen !== gen || childView()?.id !== id) return;
+      if (incoming.length > 0) {
+        setChildView(prev => prev && prev.id === id ? { ...prev, events: mergeChildEvents(prev.events, incoming) } : prev);
+      }
+      scheduleChildPoll(id, gen);
+    } catch {
+      if (childPollGen === gen && childView()?.id === id) {
+        childPollTimer = setTimeout(() => void pollChildSession(id, gen), 1500);
+      }
+    }
+  }
+
+  // 按需逐块加载子会话，运行中自动增量轮询 / Load child session incrementally and auto-poll while running.
+  async function openChildSession(id: string) {
+    clearChildPoll();
+    const gen = childPollGen;
+    setChildView({ id, loading: true, events: [] });
+    try {
+      const events = await readSessionEventsSince(client, id, "0", () => childPollGen === gen && childView()?.id === id);
+      if (childPollGen !== gen || childView()?.id !== id) return;
+      const merged = mergeChildEvents([], events);
+      setChildView({ id, loading: false, events: merged });
+      scheduleChildPoll(id, gen);
+    } catch (error) {
+      if (childPollGen === gen && childView()?.id === id) {
+        setChildView({ id, loading: false, events: [], error: String(error) });
+      }
     }
   }
 
@@ -1050,7 +1161,10 @@ export function App() {
     try {
       await safeRpc(async () => {
         const sessionId = s.session_id;
-        const result = await client.call<{ tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
+        const result = await client.call<{ summary?: { subagent_count?: number }; tower_summary: unknown; view_revision: string }>("session.get", { session_id: sessionId, include: "tower" });
+        if (typeof result.summary?.subagent_count === "number") {
+          setSubagentCountsBySession(prev => ({ ...prev, [sessionId]: result.summary!.subagent_count! }));
+        }
         setTower({ sessionId, revision: result.view_revision, raw: result.tower_summary, text: JSON.stringify(result.tower_summary, null, 2) });
       });
     } finally {
@@ -1347,6 +1461,14 @@ export function App() {
             <span class="spacer" />
             <div class="desktop-only"><QuotaIndicator {...quotaProps()} /></div>
             <Show when={view() === "chat"}>
+              <Show when={subagentCount() > 0}>
+                <button type="button" class="ledger-btn desktop-only" aria-label="子代理" title="查看当前会话子代理列表" onClick={() => void openSubagentList()}>
+                  <Icon name="cpu" /><span>子代理</span><span class="count">{subagentCount()}</span>
+                </button>
+                <button type="button" class="ledger-btn mobile-only subagent-mobile-btn" aria-label="子代理" onClick={() => void openSubagentList()}>
+                  <Icon name="cpu" size={15} /><span>子代理</span><span class="count">{subagentCount()}</span>
+                </button>
+              </Show>
               <button type="button" class={`ledger-btn desktop-only${ledgerOpen() ? " on" : ""}`} aria-pressed={ledgerOpen()} aria-label="账本" title="账本：记忆塔、已钉住、笔记" onClick={() => setLedgerOpen((v) => !v)}>
                 <Icon name="ledger" /><span>账本</span><Show when={ledgerCount() > 0}><span class="count">{ledgerCount()}</span></Show>
               </button>
@@ -1530,6 +1652,11 @@ export function App() {
                 <span class="sheet-k">当前回合</span>
                 <div class="sheet-v">{stopButton("touch")}</div>
               </div>
+              <Show when={subagentCount() > 0}>
+                <button type="button" class="sheet-row link" onClick={() => { setSheet(null); void openSubagentList(); }}>
+                  <span class="sheet-k">子代理</span><span class="sheet-v muted">{subagentCount()} 个 <Icon name="chevron" size={15} /></span>
+                </button>
+              </Show>
               <button type="button" class="sheet-row link" onClick={() => setSheet("ledger")}>
                 <span class="sheet-k">账本</span><span class="sheet-v muted">{ledgerCount()} 项 <Icon name="chevron" size={15} /></span>
               </button>
@@ -1561,16 +1688,110 @@ export function App() {
           </div>
         </Show>
 
-        <Show when={childView()}>{view => (
-          <Dialog title="子会话记录" onClose={() => setChildView(undefined)}
-            footer={<button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id)}>刷新</button>}>
-            <Show when={!view().loading} fallback={<p>正在读取…</p>}>
-              <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
-                <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{view().text || "暂无已保存内容。"}</pre>
+        <Show when={subagentListOpen()}>
+          <Dialog title="子代理列表" wide onClose={() => setSubagentListOpen(false)}
+            footer={<>
+              <button type="button" class="btn-secondary" disabled={subagentListLoading()} onClick={() => { const sid = state().activeSessionId; if (sid) void refreshSubagents(sid); }}>刷新</button>
+              <button type="button" class="btn-primary" onClick={() => setSubagentListOpen(false)}>关闭</button>
+            </>}>
+            <Show when={!subagentListLoading() || activeSubagents().length > 0} fallback={<p class="muted">正在加载子代理列表…</p>}>
+              <Show when={activeSubagents().length > 0} fallback={<p class="muted">当前会话暂无子代理记录。</p>}>
+                <div class="subagent-list">
+                  <For each={activeSubagents()}>{item => {
+                    const modelText = () => [item.tier, item.actual_model ?? item.model].filter(Boolean).join(" · ");
+                    const durText = () => formatSubagentDuration(item, subagentListNow());
+                    const summaryText = () => item.trigger_reason || item.brief || "子代理任务";
+                    return (
+                      <button
+                        type="button"
+                        class={`subagent-row${item.state === "running" ? " is-running" : ""}${item.state === "failed" ? " is-failed" : ""}`}
+                        disabled={!item.child_session || !item.child_id}
+                        onClick={() => { if (item.child_session && item.child_id) { setSubagentListOpen(false); void openChildSession(item.child_id); } }}
+                      >
+                        <div class="subagent-row-top">
+                          <span class={`subagent-badge state-${item.state}`}>
+                            <Show when={item.state === "running"}><span class="spinner sm" aria-hidden="true" /></Show>
+                            <span>{subagentStateLabel(item.state)}</span>
+                          </span>
+                          <Show when={modelText()}><span class="subagent-model mono">{modelText()}</span></Show>
+                          <Show when={item.readonly}><span class="subagent-tag">只读</span></Show>
+                          <Show when={item.automatic}><span class="subagent-tag">{item.trigger === "prefetch" ? "预取" : "防滑坡"}</span></Show>
+                          <Show when={durText()}><span class="subagent-dur mono">{durText()}</span></Show>
+                        </div>
+                        <div class="subagent-row-brief">{summaryText()}</div>
+                        <Show when={item.error}><div class="subagent-row-err">{item.error}</div></Show>
+                        <Show when={!item.child_session || !item.child_id}><div class="muted subagent-row-legacy">旧记录无独立子会话</div></Show>
+                      </button>
+                    );
+                  }}</For>
+                </div>
               </Show>
             </Show>
           </Dialog>
-        )}</Show>
+        </Show>
+
+        <Show when={childView()}>{view => {
+          const data = createMemo(() => buildChildSessionView(view().events));
+          return (
+            <Dialog title="子会话记录" wide onClose={closeChildSession}
+              footer={<>
+                <button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id)}>刷新</button>
+                <button type="button" class="btn-primary" onClick={closeChildSession}>关闭</button>
+              </>}>
+              <div class="child-session-head">
+                <span class={`subagent-badge state-${data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus === "cancelled" ? "cancelled" : "failed") : "running"}`}>
+                  <Show when={!data().finished && !view().loading && !view().error}><span class="spinner sm" aria-hidden="true" /></Show>
+                  <span>{data().finished ? subagentStateLabel(data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus) : "运行中 · 自动更新中"}</span>
+                </span>
+                <Show when={data().modelLabel}><span class="subagent-model mono">{data().modelLabel}</span></Show>
+              </div>
+              <Show when={!view().loading} fallback={<p class="muted">正在读取…</p>}>
+                <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
+                  <div class="child-session-view">
+                    <Show when={data().taskText}>
+                      <div class="child-session-section">
+                        <strong>任务</strong>
+                        <pre class="child-session-pre">{data().taskText}</pre>
+                      </div>
+                    </Show>
+                    <Show when={data().toolEvents.length > 0}>
+                      <div class="child-session-section">
+                        <strong>工具调用（{toolActivity(data().toolEvents).length}）</strong>
+                        <ToolContentReader.Provider value={loadToolContent}>
+                          <ToolActivity events={data().toolEvents} />
+                        </ToolContentReader.Provider>
+                      </div>
+                    </Show>
+                    <Show when={data().reasoningText}>
+                      <Thinking reasoning={data().reasoningText} live={!data().finished} foldId={`child-think:${view().id}`} />
+                    </Show>
+                    <Show when={data().assistantText}>
+                      <div class="child-session-section">
+                        <strong>{data().finished ? "子代理结论" : "正在输出"}</strong>
+                        <div class="child-session-md"><Markdown text={data().assistantText} /></div>
+                      </div>
+                    </Show>
+                    <Show when={data().notes.length > 0}>
+                      <div class="child-session-section">
+                        <strong>账本</strong>
+                        <For each={data().notes}>{note => <pre class="child-session-pre">{note}</pre>}</For>
+                      </div>
+                    </Show>
+                    <Show when={data().terminalReason}>
+                      <div class="inline-alert" role="alert">
+                        <Icon name="alert" size={15} />
+                        <div>{data().terminalReason}</div>
+                      </div>
+                    </Show>
+                    <Show when={!data().taskText && data().toolEvents.length === 0 && !data().assistantText && data().notes.length === 0 && !data().terminalReason}>
+                      <p class="muted">{data().finished ? "暂无已保存内容。" : "等待子代理产生输出…"}</p>
+                    </Show>
+                  </div>
+                </Show>
+              </Show>
+            </Dialog>
+          );
+        }}</Show>
 
         <Show when={createModalOpen()}>
           <Dialog

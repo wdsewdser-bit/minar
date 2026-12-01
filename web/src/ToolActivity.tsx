@@ -43,6 +43,10 @@ export function toolActivity(events:DurableEvent[]) {
     }
     if(e.type.startsWith("prefetch.")){mergePrefetch(calls,e);continue;}
     if(
+      e.type==="tool.state"
+      && ((typeof e.data.parent_call_id==="string"&&e.data.parent_call_id)||(typeof e.data.subagent_call_id==="string"&&e.data.subagent_call_id))
+    ) { continue; }
+    if(
       (e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
       &&typeof e.data.call_id==="string"
     ) {

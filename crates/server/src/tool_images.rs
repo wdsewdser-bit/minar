@@ -97,7 +97,7 @@ TOOL_IMAGE_REJECTED: {error}"
     let images:Vec<Value>=result.images.iter().map(|image|json!({"blob":image.blob,"path":image.path,"width":image.width,"height":image.height,"url":format!("/api/sessions/{}/attachments/{}",runner.session_id,id(&runner.session_id,image))})).collect();
     crate::runtime_bridge::append_observed_event(
         &runner.dispatcher,
-        &runner.session_id,
+        runner.tool_event_session_id(),
         "tool.state",
         None,
         json!({"call_id":call.as_str(),"name":name,"state":if result.is_error{"failed"}else{"completed"},"images":images}),

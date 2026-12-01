@@ -434,6 +434,34 @@ pre.fold-body { margin-left: 30px; }
 .subagent-section { margin: var(--s2) 0; }
 .subagent-section strong { display: block; color: var(--text); font-size: var(--fs-xs); font-weight: 600; }
 .subagent-meta { color: var(--mute); font-size: var(--fs-xs); }
+.subagent-mobile-btn { height: 32px; padding: 0 8px; flex: none; white-space: nowrap; }
+.subagent-list { display: flex; flex-direction: column; gap: var(--s2); }
+.subagent-row {
+  display: flex; flex-direction: column; gap: 4px; width: 100%; text-align: left;
+  padding: var(--s3); border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel);
+}
+.subagent-row:hover:not(:disabled) { border-color: var(--line-strong); background: var(--hover); }
+.subagent-row:disabled { opacity: 0.72; cursor: default; }
+.subagent-row-top { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; min-width: 0; }
+.subagent-badge {
+  display: inline-flex; align-items: center; gap: 5px; padding: 1px 7px; border-radius: 999px;
+  font-size: var(--fs-xs); font-weight: 500; background: var(--hover); color: var(--sub);
+}
+.subagent-badge.state-running { color: var(--ac-text); background: var(--ac-soft); }
+.subagent-badge.state-completed { color: var(--text); }
+.subagent-badge.state-failed { color: var(--warn-text); background: var(--warn-soft); }
+.subagent-model { font-size: var(--fs-xs); color: var(--sub); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; max-width: 240px; }
+.subagent-tag { font-size: var(--fs-xs); color: var(--mute); border: 1px solid var(--line); border-radius: 4px; padding: 0 5px; }
+.subagent-dur { margin-left: auto; font-size: var(--fs-xs); color: var(--mute); }
+.subagent-row-brief { font-size: var(--fs-sm); color: var(--text); display: -webkit-box; -webkit-line-clamp: 2; -webkit-box-orient: vertical; overflow: hidden; overflow-wrap: anywhere; }
+.subagent-row-err { font-size: var(--fs-xs); color: var(--warn-text); overflow-wrap: anywhere; }
+.subagent-row-legacy { font-size: var(--fs-xs); }
+.child-session-head { display: flex; align-items: center; gap: var(--s2); flex-wrap: wrap; }
+.child-session-view { display: flex; flex-direction: column; gap: var(--s3); }
+.child-session-section { display: flex; flex-direction: column; gap: 4px; }
+.child-session-section > strong { font-size: var(--fs-xs); color: var(--sub); font-weight: 600; }
+.child-session-pre { margin: 0; padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel); white-space: pre-wrap; overflow-wrap: anywhere; font-size: var(--fs-sm); max-height: 240px; overflow: auto; }
+.child-session-md { padding: var(--s2) var(--s3); border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel); font-size: var(--fs-sm); }
 details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .thinking-fold { margin: 2px 0 var(--s1); }
 
