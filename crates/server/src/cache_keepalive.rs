@@ -256,7 +256,8 @@ impl ProviderRegistry {
                 let clock = Arc::clone(&registry.clock);
                 let elapsed = |t| harness_runtime::clock_util::elapsed(clock.as_ref(), t);
                 let reason = keeper.reason_with(&p, false, registry.keeper_quota(&b.request), elapsed);
-                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|clock.now_ms()+(harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs) as i64*1000)-(elapsed(t).as_millis() as i64))}else{None}}));
+                let interval=p.effective_interval_secs();
+                registry.keeper_status(&b.request.session_id,json!({"state":if reason.is_none(){"keeping_alive"}else{"stopped"},"reason":reason,"ttl_secs":p.ttl_secs,"ttl_source":p.ttl_source,"interval_secs":interval,"interval_source":p.interval_source,"cache_metrics_note":p.cache_metrics_note,"count":keeper.count,"max_idle_keepalives":p.max_idle,"max_idle_source":p.max_idle_source,"next_at_ms":if reason.is_none(){keeper.started.map(|t|clock.now_ms()+(interval as i64*1000)-(elapsed(t).as_millis() as i64))}else{None}}));
                 if reason.is_some() {
                     break;
                 }
@@ -317,8 +318,8 @@ impl ProviderRegistry {
             value[k] = v.clone();
         }
         let config: Settings = serde_json::from_value(value)?;
-        if !config.valid() {
-            return Err(Error::invalid());
+        if let Err(msg) = config.validate() {
+            return Err(Error::rpc(-32602, msg));
         }
         let raw = serde_json::to_string(&config)?;
         self.store().ok_or_else(Error::internal)?.write_with(move|tx,_|{tx.execute("INSERT INTO meta(key,value_json) VALUES ('cache_keepalive_settings',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[raw])?;Ok(())})?;
@@ -401,6 +402,10 @@ impl ProviderRegistry {
                 },
             );
             p.ttl_source = "default".into();
+            if p.interval_secs < 30 || p.interval_secs >= p.ttl_secs {
+                p.interval_secs = harness_runtime::cache_keepalive::threshold_secs(p.ttl_secs);
+                p.interval_source = "auto".into();
+            }
         }
         p
     }

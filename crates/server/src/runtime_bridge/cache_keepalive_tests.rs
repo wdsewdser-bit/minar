@@ -312,3 +312,83 @@ fn override_defaults_fixed_count() {
         "provider"
     );
 }
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn keepalive_interval_validation_and_persistence() {
+    let f = Fixture::new();
+    // Invalid < 30s
+    let err = f
+        .service
+        .registry
+        .cache_keepalive_set(&f.admin, json!({"config":{"keepalive_interval_secs":29}}))
+        .unwrap_err();
+    assert!(err.message.contains("30"), "unexpected error: {}", err.message);
+
+    // Invalid >= provider TTL
+    let err2 = f
+        .service
+        .registry
+        .cache_keepalive_set(
+            &f.admin,
+            json!({"config":{"providers":{"test":300},"provider_keepalive_intervals":{"test":300}}}),
+        )
+        .unwrap_err();
+    assert!(err2.message.contains("TTL"), "unexpected error: {}", err2.message);
+
+    // Valid persistence across restart
+    let r = f
+        .service
+        .registry
+        .cache_keepalive_set(
+            &f.admin,
+            json!({"config":{
+                "keepalive_interval_secs": 120,
+                "providers": {"test": 600},
+                "provider_keepalive_intervals": {"test": 90},
+                "model_keepalive_intervals": {"test": {"one": 45}}
+            }}),
+        )
+        .unwrap();
+    assert_eq!(r["config"]["keepalive_interval_secs"], 120);
+    let restarted = f.restart();
+    let cfg = restarted.registry.cache_keepalive_get();
+    assert_eq!(cfg["config"]["keepalive_interval_secs"], 120);
+    assert_eq!(cfg["config"]["provider_keepalive_intervals"]["test"], 90);
+    assert_eq!(cfg["config"]["model_keepalive_intervals"]["test"]["one"], 45);
+}
+#[tokio::test(start_paused = true)]
+async fn subagent_keeper_uses_custom_interval() {
+    let clock = Arc::new(harness_types::ManualClock::new(1_000));
+    let f = Fixture::with_clock(clock.clone());
+    let registry = &f.service.registry;
+    registry
+        .cache_keepalive_set(
+            &f.admin,
+            json!({"config":{"providers":{"test":600},"provider_keepalive_intervals":{"test":75}}}),
+        )
+        .unwrap();
+    let req = PreparedRequest {
+        session_id: SessionId::new("child-iv"),
+        run_id: RunId::new("r"),
+        step_id: harness_types::StepId::new("s"),
+        provider_id: ProviderId::new("test"),
+        model_id: "one".into(),
+        tier: Tier::Low,
+        thinking: ThinkingLevel::Off,
+        quota_bucket_id: harness_types::QuotaBucketId::new("test"),
+        system_layers: vec![],
+        messages: vec![],
+        tools_schema: json!({}),
+        max_output_tokens: 1,
+    };
+    let p = registry.keeper_policy(&req);
+    assert_eq!(p.effective_interval_secs(), 75);
+    assert_eq!(p.interval_source, "provider");
+    registry.child_cache_start(req.clone());
+    registry.child_cache_usage("child-iv", &TokenUsage { cache_read_tokens: 8000, ..Default::default() });
+    assert!(registry.finish_child_cache("child-iv"));
+    tokio::task::yield_now().await;
+    let status = registry.cache_keepalive.status.lock().unwrap().get("child-iv").cloned().unwrap();
+    assert_eq!(status["interval_secs"], 75);
+    assert_eq!(status["next_at_ms"], 76_000);
+    registry.stop_child_keepers();
+}

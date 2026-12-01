@@ -18,6 +18,12 @@ pub struct Settings {
     pub providers: BTreeMap<String, u64>,
     /// Provider ID -> (exact model ID -> TTL seconds). Zero disables this model.
     pub models: BTreeMap<String, BTreeMap<String, u64>>,
+    /// 全局保活间隔（秒），None 表示按 TTL 自动计算 / Global keepalive interval in seconds (None = auto from TTL).
+    pub keepalive_interval_secs: Option<u64>,
+    /// 按供应商保活间隔（秒）/ Provider ID -> keepalive interval in seconds.
+    pub provider_keepalive_intervals: BTreeMap<String, u64>,
+    /// 按模型保活间隔（秒）/ Provider ID -> (exact model ID -> keepalive interval in seconds).
+    pub model_keepalive_intervals: BTreeMap<String, BTreeMap<String, u64>>,
 }
 impl Default for Settings {
     fn default() -> Self {
@@ -32,14 +38,18 @@ impl Default for Settings {
             subagent_max_idle_keepalives: 1,
             provider_max_idle_keepalives: Default::default(),
             model_max_idle_keepalives: Default::default(),
+            keepalive_interval_secs: None,
+            provider_keepalive_intervals: Default::default(),
+            model_keepalive_intervals: Default::default(),
         }
     }
 }
 impl Settings {
-    pub fn valid(&self) -> bool {
-        self.max_idle_keepalives <= 10000
-            && self.subagent_max_idle_keepalives <= 10000
-            && self
+    /// 校验配置合法性，返回清晰的静态错误信息 / Validate settings and return a clear error message.
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.max_idle_keepalives > 10000
+            || self.subagent_max_idle_keepalives > 10000
+            || self
                 .provider_max_idle_keepalives
                 .values()
                 .chain(
@@ -47,15 +57,66 @@ impl Settings {
                         .values()
                         .flat_map(|m| m.values()),
                 )
-                .all(|n| *n <= 10000)
-            && self.max_consecutive_failures > 0
-            && self.max_consecutive_failures <= 100
-            && self.max_rate_limit_percent <= 100
-            && self
-                .providers
-                .values()
-                .chain(self.models.values().flat_map(|m| m.values()))
-                .all(|t| *t == 0 || (31..=604800).contains(t))
+                .any(|n| *n > 10000)
+        {
+            return Err("保活次数上限必须在 0~10000 之间 / max_idle_keepalives must be <= 10000");
+        }
+        if self.max_consecutive_failures == 0 || self.max_consecutive_failures > 100 {
+            return Err("连续失败上限必须在 1~100 之间 / max_consecutive_failures must be 1..=100");
+        }
+        if self.max_rate_limit_percent > 100 {
+            return Err("额度停止阈值必须在 0~100 之间 / max_rate_limit_percent must be <= 100");
+        }
+        if self
+            .providers
+            .values()
+            .chain(self.models.values().flat_map(|m| m.values()))
+            .any(|t| *t != 0 && !(31..=604800).contains(t))
+        {
+            return Err("缓存 TTL 必须为 0 或 31~604800 秒 / Cache TTL must be 0 or 31..=604800 seconds");
+        }
+        if let Some(iv) = self.keepalive_interval_secs {
+            if iv < 30 {
+                return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
+            }
+            if iv >= 604800 {
+                return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
+            }
+        }
+        for (provider, &iv) in &self.provider_keepalive_intervals {
+            if iv < 30 {
+                return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
+            }
+            if iv >= 604800 {
+                return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
+            }
+            if self.providers.get(provider).is_some_and(|&ttl| ttl > 0 && iv >= ttl) {
+                return Err("供应商保活间隔必须小于对应缓存 TTL / Provider keepalive interval must be less than provider TTL");
+            }
+        }
+        for (provider, models) in &self.model_keepalive_intervals {
+            for (model, &iv) in models {
+                if iv < 30 {
+                    return Err("保活间隔下限为 30 秒 / Keepalive interval must be at least 30 seconds");
+                }
+                if iv >= 604800 {
+                    return Err("保活间隔必须小于最大 TTL (604800s) / Keepalive interval must be less than max TTL");
+                }
+                let ttl = self
+                    .models
+                    .get(provider)
+                    .and_then(|m| m.get(model))
+                    .copied()
+                    .or_else(|| self.providers.get(provider).copied());
+                if ttl.is_some_and(|t| t > 0 && iv >= t) {
+                    return Err("模型保活间隔必须小于对应缓存 TTL / Model keepalive interval must be less than model TTL");
+                }
+            }
+        }
+        Ok(())
+    }
+    pub fn valid(&self) -> bool {
+        self.validate().is_ok()
     }
     pub fn resolve(
         &self,
@@ -90,9 +151,29 @@ impl Settings {
                 "default",
             )
         };
+        let (interval_secs, interval_source) = match self
+            .model_keepalive_intervals
+            .get(provider)
+            .and_then(|m| m.get(model))
+            .copied()
+            .map(|iv| (iv, "model"))
+            .or_else(|| {
+                self.provider_keepalive_intervals
+                    .get(provider)
+                    .copied()
+                    .map(|iv| (iv, "provider"))
+            })
+            .or_else(|| self.keepalive_interval_secs.map(|iv| (iv, "global")))
+        {
+            // 运行时若继承组合导致间隔 >= TTL 或低于 30s，回退到自动阈值。
+            Some((iv, src)) if iv >= 30 && ttl > 0 && iv < ttl => (iv, src),
+            _ => (threshold_secs(ttl), "auto"),
+        };
         Policy {
             ttl_secs: ttl,
             ttl_source: source.into(),
+            interval_secs,
+            interval_source: interval_source.into(),
             enabled: self.enabled && ttl > 0,
             max_idle,
             max_idle_source: if self
@@ -125,6 +206,8 @@ pub fn threshold_secs(ttl: u64) -> u64 {
 pub struct Policy {
     pub ttl_secs: u64,
     pub ttl_source: String,
+    pub interval_secs: u64,
+    pub interval_source: String,
     pub enabled: bool,
     pub max_idle: u32,
     pub max_idle_source: String,
@@ -133,6 +216,17 @@ pub struct Policy {
     pub quota_limit: u8,
     pub blocked_reason: Option<String>,
     pub cache_metrics_note: Option<String>,
+}
+impl Policy {
+    /// 运行时有效保活间隔：自定义值需 >= 30s 且 < TTL，否则回退到自动阈值。
+    /// Effective keepalive interval: custom value must be >= 30s and < TTL, else auto threshold.
+    pub fn effective_interval_secs(&self) -> u64 {
+        if self.interval_secs >= 30 && self.ttl_secs > 0 && self.interval_secs < self.ttl_secs {
+            self.interval_secs
+        } else {
+            threshold_secs(self.ttl_secs)
+        }
+    }
 }
 #[derive(Clone, Debug, Default)]
 pub struct Probe {
@@ -230,7 +324,7 @@ impl Keeper {
         self.reason_with(p, running, quota, &elapsed).is_none()
             && self
                 .started
-                .is_some_and(|t| elapsed(t).as_secs() >= threshold_secs(p.ttl_secs))
+                .is_some_and(|t| elapsed(t).as_secs() >= p.effective_interval_secs())
             && (self.failures == 0
                 || self
                     .last_attempt
@@ -397,5 +491,97 @@ mod tests {
             tokio::time::advance(Duration::from_secs(5)).await;
         }
         assert_eq!(k.reason(&p, false, None).as_deref(), Some("failure_limit"));
+    }
+    #[test]
+    fn old_json_deserializes_with_defaults() {
+        let legacy = r#"{
+            "enabled": true,
+            "max_idle_keepalives": 2,
+            "subagent_max_idle_keepalives": 1,
+            "provider_max_idle_keepalives": {"anthropic": 3},
+            "model_max_idle_keepalives": {},
+            "min_prefix_tokens": 1024,
+            "max_consecutive_failures": 3,
+            "max_rate_limit_percent": 90,
+            "providers": {"anthropic": 300},
+            "models": {}
+        }"#;
+        let s: Settings = serde_json::from_str(legacy).unwrap();
+        assert_eq!(s.keepalive_interval_secs, None);
+        assert!(s.provider_keepalive_intervals.is_empty());
+        assert!(s.model_keepalive_intervals.is_empty());
+        assert!(s.valid());
+        let p = s.resolve("anthropic", "m", "anthropic", None);
+        assert_eq!(p.interval_secs, 245);
+        assert_eq!(p.interval_source, "auto");
+    }
+    #[test]
+    fn interval_precedence_and_runtime_fallback() {
+        let mut s = Settings::default();
+        s.keepalive_interval_secs = Some(400);
+        // Global 400 >= anthropic default 300 -> fallback to auto 245
+        let p1 = s.resolve("a", "m", "anthropic", None);
+        assert_eq!(p1.effective_interval_secs(), 245);
+        assert_eq!(p1.interval_source, "auto");
+        // Global 400 < claude default 3600 -> uses global 400
+        let p2 = s.resolve("c", "m", "claude", None);
+        assert_eq!(p2.effective_interval_secs(), 400);
+        assert_eq!(p2.interval_source, "global");
+        // Provider override beats global
+        s.provider_keepalive_intervals.insert("c".into(), 180);
+        let p3 = s.resolve("c", "m", "claude", None);
+        assert_eq!(p3.effective_interval_secs(), 180);
+        assert_eq!(p3.interval_source, "provider");
+        // Model override beats provider
+        s.model_keepalive_intervals.entry("c".into()).or_default().insert("m".into(), 90);
+        let p4 = s.resolve("c", "m", "claude", None);
+        assert_eq!(p4.effective_interval_secs(), 90);
+        assert_eq!(p4.interval_source, "model");
+        // Inherited provider interval >= model TTL -> fallback to auto
+        s.models.entry("c".into()).or_default().insert("short".into(), 120);
+        let p5 = s.resolve("c", "short", "claude", None);
+        assert_eq!(p5.effective_interval_secs(), threshold_secs(120));
+        assert_eq!(p5.interval_source, "auto");
+    }
+    #[test]
+    fn interval_validation_bounds_and_ttl_check() {
+        let mut s = Settings::default();
+        s.keepalive_interval_secs = Some(29);
+        assert!(s.validate().is_err());
+        s.keepalive_interval_secs = Some(604800);
+        assert!(s.validate().is_err());
+        s.keepalive_interval_secs = Some(30);
+        assert!(s.validate().is_ok());
+
+        s.providers.insert("p".into(), 300);
+        s.provider_keepalive_intervals.insert("p".into(), 300);
+        assert!(s.validate().is_err());
+        s.provider_keepalive_intervals.insert("p".into(), 299);
+        assert!(s.validate().is_ok());
+
+        s.model_keepalive_intervals.entry("p".into()).or_default().insert("m".into(), 300);
+        assert!(s.validate().is_err());
+        s.models.entry("p".into()).or_default().insert("m".into(), 600);
+        assert!(s.validate().is_ok());
+    }
+    #[tokio::test(start_paused = true)]
+    async fn keeper_uses_custom_interval() {
+        let mut s = Settings::default();
+        s.max_idle_keepalives = 2;
+        s.providers.insert("a".into(), 300);
+        s.provider_keepalive_intervals.insert("a".into(), 60);
+        let p = s.resolve("a", "m", "anthropic", None);
+        assert_eq!(p.effective_interval_secs(), 60);
+        let mut k = Keeper::default();
+        k.baseline(Instant::now(), 8000, 0);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!k.due(&p, false, None));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(k.due(&p, false, None));
+        k.probe_finished(Instant::now(), true);
+        tokio::time::advance(Duration::from_secs(59)).await;
+        assert!(!k.due(&p, false, None));
+        tokio::time::advance(Duration::from_secs(1)).await;
+        assert!(k.due(&p, false, None));
     }
 }

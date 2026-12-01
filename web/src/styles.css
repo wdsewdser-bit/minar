@@ -872,11 +872,19 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .pool-trigger { min-width: 200px; }
 .pool-panel { display: flex; flex-direction: column; }
 .pool-list { max-height: 360px; overflow-y: auto; }
-.pool-item { display: flex; align-items: center; gap: 8px; padding: 5px 8px; border-radius: 6px; }
+.pool-popover { max-width: calc(100vw - 16px) !important; box-sizing: border-box; }
+.pool-panel .select-group { flex-wrap: wrap; }
+.pool-item { display: flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; padding: 5px 8px; border-radius: 6px; }
 .pool-item:hover { background: var(--hover); }
 .pool-item.off .pool-name { color: var(--mute); }
-.pool-name { display: flex; align-items: center; gap: 6px; flex: 1; min-width: 0; font-size: var(--fs-sm); }
+.pool-name { display: flex; align-items: center; gap: 6px; flex: 1 1 140px; min-width: 140px; font-size: var(--fs-sm); }
 .pool-foot { font-size: var(--fs-xs); margin: 6px 8px 2px; }
+.pool-ka-group { display: inline-flex; align-items: center; gap: 4px; flex-wrap: wrap; max-width: 100%; }
+.pool-ka-input { width: 80px; min-height: 26px; padding: 2px 6px; font-size: var(--fs-xs); border: 1px solid var(--line); border-radius: var(--r1); background: var(--panel); color: var(--text); flex: none; }
+@media (max-width: 680px) { .pool-panel .ctx-win-input { width: 96px; min-width: 0; flex: none; } .pool-name { flex-basis: 110px; min-width: 110px; } }
+@media (max-width: 680px) {
+  .pool-ka-group { order: 10; flex: 1 0 100%; justify-content: flex-end; }
+}
 
 /* 供应商卡内编辑与删除 */
 .provider-card.editing { border-color: var(--line-strong); }

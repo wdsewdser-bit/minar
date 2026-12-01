@@ -437,7 +437,7 @@ export function Settings(props: SettingsProps) {
                 </div>
                 <Show when={props.listModels && props.setModelEnabled}>
                   <div class="row">
-                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
+                    <ModelPoolDropdown load={props.listModels!} setEnabled={props.setModelEnabled!} setProviderContextWindow={props.setProviderContextWindow} setModelContextWindow={props.setModelContextWindow} loadCacheKeepalive={props.loadCacheKeepalive} saveCacheKeepalive={props.saveCacheKeepalive} bound={new Set(props.tiers.flatMap((t) => [t.primary, t.fallback].filter(Boolean).map((x) => `${x!.provider_id}/${x!.model_id}`)))} />
                   </div>
                 </Show>
               </div>
