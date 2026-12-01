@@ -153,3 +153,163 @@ test('retention deletes only older deploy backups of the same port', { skip: pro
   assert.deepEqual(readdirSync(root).sort(), [...all.slice(1), 'releases'].sort());
   rmSync(root, { recursive: true, force: true });
 });
+
+test('Keep defaults to 2 and honors HARNESS_DEPLOY_KEEP_BACKUPS', { skip: process.platform !== 'win32' }, () => {
+  const runWithEnv = (name, envOverrides) => {
+    const home = path.join(root, name, 'home');
+    const releases = path.join(root, name, 'releases');
+    const env = { ...process.env, ...envOverrides };
+    if (envOverrides.HARNESS_DEPLOY_KEEP_BACKUPS === undefined) delete env.HARNESS_DEPLOY_KEEP_BACKUPS;
+    const p = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', script, commit, '-Port', '18899', '-HarnessHome', home, '-ReleaseRoot', releases, '-LanAddress', 'none', '-DryRun'],
+      { cwd: repo, env, encoding: 'utf8', timeout: 30000, windowsHide: true });
+    assert.ifError(p.error);
+    return { p, output: p.stdout + p.stderr };
+  };
+  const def = runWithEnv('keep-default', { HARNESS_DEPLOY_KEEP_BACKUPS: undefined });
+  assert.equal(def.p.status, 0, def.output);
+  assert.match(def.output, /Keep=2;/);
+
+  const custom = runWithEnv('keep-custom', { HARNESS_DEPLOY_KEEP_BACKUPS: '3' });
+  assert.equal(custom.p.status, 0, custom.output);
+  assert.match(custom.output, /Keep=3;/);
+
+  const invalid = runWithEnv('keep-invalid', { HARNESS_DEPLOY_KEEP_BACKUPS: '0' });
+  assert.notEqual(invalid.p.status, 0);
+  assert.match(invalid.output, /Invalid HARNESS_DEPLOY_KEEP_BACKUPS/);
+});
+
+test('AssertBackupDiskSpace aborts with bilingual error when free space is insufficient', { skip: process.platform !== 'win32' }, () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'harness-space-'));
+  try {
+    mkdirSync(path.join(home, 'data'), { recursive: true });
+    writeFileSync(path.join(home, 'data', 'blob.bin'), Buffer.alloc(100 * 1024, 1));
+    writeFileSync(path.join(home, 'config.json'), Buffer.alloc(1024, 2));
+    const quote = s => "'" + s.replaceAll("'", "''") + "'";
+    const loadFns = "$ast=[Management.Automation.Language.Parser]::ParseFile(" + quote(script) + ",[ref]$null,[ref]$null);" +
+      "foreach($name in @('FormatByteSize','GetDirectorySizeBytes','AssertBackupDiskSpace')){" +
+      "$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq $name},$true);" +
+      "Invoke-Expression $fn.Extent.Text};function Log($m){};";
+
+    const backupRoot = path.join(home, 'custom-backups');
+    const failCmd = "[Console]::OutputEncoding=[Text.Encoding]::UTF8; " + loadFns +
+      " try { AssertBackupDiskSpace " + quote(home) + " " + quote(backupRoot) + " " + (100 * 1024) + "; exit 0 } catch { Write-Output $_.Exception.Message; exit 1 }";
+    const failRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(failCmd, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(failRun.status, 1, failRun.stdout + failRun.stderr);
+    const errOut = failRun.stdout + failRun.stderr;
+    assert.match(errOut, /Insufficient disk space/);
+    assert.match(errOut, /available 100\.00 KB/);
+    assert.match(errOut, /custom-backups/);
+    assert.match(errOut, /可用空间不足/);
+    assert.match(errOut, /required .*1\.2/);
+
+    const okCmd = loadFns + " AssertBackupDiskSpace " + quote(home) + " " + quote(backupRoot) + " " + (200 * 1024) + "; Write-Output 'SPACE_OK'";
+    const okRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(okCmd, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(okRun.status, 0, okRun.stdout + okRun.stderr);
+    assert.match(okRun.stdout, /SPACE_OK/);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('CopySnapshot failure cleans up incomplete backup directory before stop', { skip: process.platform !== 'win32' }, () => {
+  const home = mkdtempSync(path.join(tmpdir(), 'harness-cleanup-'));
+  try {
+    const source = readFileSync(script, 'utf8');
+    const blockStart = source.indexOf('    AssertBackupDiskSpace $HarnessHome $BackupRoot');
+    const blockEnd = source.indexOf('    $Stopped = $true');
+    assert.ok(blockStart >= 0 && blockEnd > blockStart);
+    const backupBlock = source.slice(blockStart, blockEnd);
+    const quote = s => "'" + s.replaceAll("'", "''") + "'";
+    const code = "$ErrorActionPreference='Stop';" +
+      "$HarnessHome=" + quote(home) + "; $BackupRoot=" + quote(home) + "; $Stamp='20261202T000000000'; $Hash='abcdef0123456789'; $RunId='test';" +
+      "$Target=[pscustomobject]@{}; $Previous=$null; $Port=18899; $Backup=$null; $Stopped=$false;" +
+      "function Log($m){ Write-Output $m };" +
+      "function AssertBackupDiskSpace($h,$b){};" +
+      "function JsonWrite($p,$o){};" +
+      "function CopySnapshot([string]$Destination){" +
+      "  New-Item -ItemType Directory -Path $Destination -Force | Out-Null;" +
+      "  [IO.File]::WriteAllText((Join-Path $Destination 'partial.tmp'), 'half');" +
+      "  throw 'simulated ENOSPC';" +
+      "};" +
+      "try {\n" + backupBlock + "\n  throw 'expected failure';" +
+      "} catch {" +
+      "  if ($_.Exception.Message -ne 'simulated ENOSPC') { throw };" +
+      "  if ($null -ne $Backup) { throw 'Backup should be cleared' };" +
+      "  if ($Stopped) { throw 'Should fail before stop' };" +
+      "  Write-Output 'CLEANUP_OK';" +
+      "}";
+    const runCleanup = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(code, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(runCleanup.status, 0, runCleanup.stdout + runCleanup.stderr);
+    assert.match(runCleanup.stdout, /Cleaned up incomplete backup directory/);
+    assert.match(runCleanup.stdout, /CLEANUP_OK/);
+    assert.deepEqual(readdirSync(home), []);
+  } finally {
+    rmSync(home, { recursive: true, force: true });
+  }
+});
+
+test('HARNESS_DEPLOY_BACKUP_ROOT defaults to D:\\harness-backups, creates missing dir, and falls back with warning on unavailable drive', { skip: process.platform !== 'win32' }, () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'harness-broot-'));
+  try {
+    const home = path.join(tmp, 'home');
+    mkdirSync(home, { recursive: true });
+    const configured = path.join(tmp, 'new-backup-root');
+    const quote = s => "'" + s.replaceAll("'", "''") + "'";
+    const loadFn = "$ast=[Management.Automation.Language.Parser]::ParseFile(" + quote(script) + ",[ref]$null,[ref]$null);" +
+      "$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'ResolveBackupRoot'},$true);" +
+      "Invoke-Expression $fn.Extent.Text; function Log($m){ Write-Host $m };";
+
+    const createCmd = loadFn + " $r = ResolveBackupRoot " + quote(home) + " " + quote(configured) + " -CreateIfMissing; Write-Output ('ROOT=' + $r)";
+    const createRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(createCmd, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(createRun.status, 0, createRun.stdout + createRun.stderr);
+    assert.match(createRun.stdout, new RegExp('ROOT=' + configured.replaceAll('\\', '\\\\')));
+    assert.equal(existsSync(configured), true);
+
+    const fallbackCmd = loadFn + " $r = ResolveBackupRoot " + quote(home) + " 'Q:\\nonexistent-harness-backups' -CreateIfMissing; Write-Output ('ROOT=' + $r)";
+    const fallbackRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(fallbackCmd, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(fallbackRun.status, 0, fallbackRun.stdout + fallbackRun.stderr);
+    assert.match(fallbackRun.stdout, /WARNING:.*falling back/);
+    assert.match(fallbackRun.stdout, new RegExp('ROOT=' + home.replaceAll('\\', '\\\\')));
+
+    const dryEnv = { ...process.env };
+    delete dryEnv.HARNESS_DEPLOY_BACKUP_ROOT;
+    const dryRun = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-ExecutionPolicy', 'Bypass',
+      '-File', script, commit, '-Port', '18899', '-HarnessHome', path.join(tmp, 'dry-home'), '-ReleaseRoot', path.join(tmp, 'dry-rel'), '-LanAddress', 'none', '-DryRun'],
+      { cwd: repo, env: dryEnv, encoding: 'utf8', timeout: 30000, windowsHide: true });
+    assert.equal(dryRun.status, 0, dryRun.stdout + dryRun.stderr);
+    assert.match(dryRun.stdout + dryRun.stderr, /backup root=D:\\harness-backups/i);
+    assert.equal(existsSync(path.join(tmp, 'dry-home')), false);
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});
+
+test('retention prunes both BackupRoot and legacy HarnessHome without moving old backups', { skip: process.platform !== 'win32' }, () => {
+  const tmp = mkdtempSync(path.join(tmpdir(), 'harness-ret-split-'));
+  try {
+    const legacyHome = path.join(tmp, 'home');
+    const backupRoot = path.join(tmp, 'backups');
+    const releases = path.join(tmp, 'releases');
+    mkdirSync(legacyHome, { recursive: true });
+    mkdirSync(backupRoot, { recursive: true });
+    mkdirSync(releases, { recursive: true });
+    const name = (day, port) => 'backup-pre-202611' + day + 'T000000000-abcdefabcdef-202611' + day + 'T000000000-' + port + '-0123abcd';
+    for (const d of [name('01', 8787), name('02', 8787), name('03', 8787), 'backup-pre-manual']) {
+      mkdirSync(path.join(legacyHome, d, 'pre-stop'), { recursive: true });
+    }
+    for (const d of [name('04', 8787), name('05', 8787), name('06', 8787), name('01', 18900)]) {
+      mkdirSync(path.join(backupRoot, d, 'pre-stop'), { recursive: true });
+    }
+    const quote = s => "'" + s.replaceAll("'", "''") + "'";
+    const cmd = "$ast=[Management.Automation.Language.Parser]::ParseFile(" + quote(script) + ",[ref]$null,[ref]$null);" +
+      "$fn=$ast.Find({param($n) $n -is [Management.Automation.Language.FunctionDefinitionAst] -and $n.Name -eq 'Retention'},$true);" +
+      "function Log($m){}; Invoke-Expression $fn.Extent.Text; $HarnessHome=" + quote(legacyHome) + "; $BackupRoot=" + quote(backupRoot) + "; $ReleaseRoot=" + quote(releases) + "; $Port=8787; $Keep=2; Retention";
+    const runRet = spawnSync('powershell.exe', ['-NoProfile', '-NonInteractive', '-EncodedCommand', Buffer.from(cmd, 'utf16le').toString('base64')], { encoding: 'utf8', windowsHide: true });
+    assert.equal(runRet.status, 0, runRet.stdout + runRet.stderr);
+    assert.deepEqual(readdirSync(legacyHome).sort(), [name('02', 8787), name('03', 8787), 'backup-pre-manual'].sort());
+    assert.deepEqual(readdirSync(backupRoot).sort(), [name('01', 18900), name('05', 8787), name('06', 8787)].sort());
+  } finally {
+    rmSync(tmp, { recursive: true, force: true });
+  }
+});

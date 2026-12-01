@@ -9,7 +9,7 @@ param(
     [string]$HarnessHome = (Join-Path $env:USERPROFILE '.harness'),
     [string]$ReleaseRoot = 'D:\harness-releases',
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
-    [ValidateRange(1,10000)][int]$Keep = 5,
+    [ValidateRange(1,10000)][int]$Keep = 2,
     [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
     [string[]]$LanAddress = @()
 )
@@ -49,6 +49,13 @@ if (!$PSBoundParameters.ContainsKey('LanAddress')) {
         $last = (Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json).current.arguments
         $LanAddress = @([regex]::Matches($last, '--lan-address\s+"?([0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
     }
+}
+if (!$PSBoundParameters.ContainsKey('Keep') -and $env:HARNESS_DEPLOY_KEEP_BACKUPS) {
+    $parsedKeep = 0
+    if (![int]::TryParse($env:HARNESS_DEPLOY_KEEP_BACKUPS, [ref]$parsedKeep) -or $parsedKeep -lt 1 -or $parsedKeep -gt 10000) {
+        throw "Invalid HARNESS_DEPLOY_KEEP_BACKUPS '$($env:HARNESS_DEPLOY_KEEP_BACKUPS)': must be an integer between 1 and 10000"
+    }
+    $Keep = $parsedKeep
 }
 
 function Log([string]$Message) { Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Message" }
@@ -164,6 +171,90 @@ function InspectCurrent($State) {
     Log "Adopt existing PID $($proc.ProcessId) at $dir as rollback target"
     return [pscustomobject]@{id=$proc.ProcessId; ticks=$start; descriptor=$desc}
 }
+function FormatByteSize([long]$Bytes) {
+    if ($Bytes -ge 1GB) { return ('{0:N2} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:N2} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:N2} KB' -f ($Bytes / 1KB)) }
+    return "$Bytes B"
+}
+function GetDirectorySizeBytes([string]$Path) {
+    if (!(Test-Path -LiteralPath $Path)) { return [long]0 }
+    [long]$total = 0
+    $stack = New-Object 'System.Collections.Generic.Stack[IO.DirectoryInfo]'
+    $stack.Push((New-Object IO.DirectoryInfo($Path)))
+    while ($stack.Count -gt 0) {
+        $dir = $stack.Pop()
+        foreach ($file in $dir.EnumerateFiles()) {
+            if (($file.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $total += $file.Length
+            }
+        }
+        foreach ($sub in $dir.EnumerateDirectories()) {
+            if (($sub.Attributes -band [IO.FileAttributes]::ReparsePoint) -eq 0) {
+                $stack.Push($sub)
+            }
+        }
+    }
+    return $total
+}
+function ResolveBackupRoot([string]$HomePath, [string]$ConfiguredRoot = $env:HARNESS_DEPLOY_BACKUP_ROOT, [switch]$CreateIfMissing) {
+    $candidate = if ($ConfiguredRoot -and $ConfiguredRoot.Trim()) { $ConfiguredRoot.Trim() } else { 'D:\harness-backups' }
+    $candidate = [IO.Path]::GetFullPath($candidate)
+    $rootPath = [IO.Path]::GetPathRoot($candidate)
+    $driveAvailable = $false
+    try {
+        if ($rootPath -match '^[A-Za-z]:\\?$') {
+            $driveAvailable = ([IO.DriveInfo]::new($rootPath)).IsReady
+        } elseif ($rootPath) {
+            $driveAvailable = Test-Path -LiteralPath $rootPath
+        }
+    } catch {
+        $driveAvailable = $false
+    }
+    if (!$driveAvailable) {
+        Log "WARNING: Backup root '$candidate' (drive '$rootPath') is unavailable; falling back to '$HomePath'"
+        $candidate = $HomePath
+    }
+    if ($CreateIfMissing -and !(Test-Path -LiteralPath $candidate)) {
+        try {
+            New-Item -ItemType Directory -Path $candidate -Force | Out-Null
+        } catch {
+            if ($candidate -ne $HomePath) {
+                Log "WARNING: Failed to create backup root '$candidate' ($_); falling back to '$HomePath'"
+                $candidate = $HomePath
+                if (!(Test-Path -LiteralPath $candidate)) {
+                    New-Item -ItemType Directory -Path $candidate -Force | Out-Null
+                }
+            } else {
+                throw
+            }
+        }
+    }
+    return $candidate
+}
+function AssertBackupDiskSpace([string]$HomePath, [string]$TargetBackupRoot = $HomePath, [object]$AvailableBytesOverride = $null) {
+    [long]$sourceBytes = GetDirectorySizeBytes (Join-Path $HomePath 'data')
+    foreach ($name in @('config.json', 'auth.key')) {
+        $f = Join-Path $HomePath $name
+        if (Test-Path -LiteralPath $f) {
+            $sourceBytes += (Get-Item -LiteralPath $f).Length
+        }
+    }
+    [long]$requiredBytes = [long][Math]::Ceiling($sourceBytes * 1.2)
+    $rootPath = [IO.Path]::GetPathRoot([IO.Path]::GetFullPath($TargetBackupRoot))
+    [long]$freeBytes = if ($null -ne $AvailableBytesOverride) {
+        [long]$AvailableBytesOverride
+    } else {
+        ([IO.DriveInfo]::new($rootPath)).AvailableFreeSpace
+    }
+    Log ("Pre-stop backup space check on {0} (backup root {1}): source={2}, required(1.2x)={3}, available={4}" -f $rootPath, $TargetBackupRoot, (FormatByteSize $sourceBytes), (FormatByteSize $requiredBytes), (FormatByteSize $freeBytes))
+    if ($freeBytes -lt $requiredBytes) {
+        $enMsg = "Insufficient disk space on {0} for pre-stop backup: required {1} (source {2} * 1.2), available {3}. Clean up old backups under {4} or free disk space before deploying."
+        # UTF-8 encoded Chinese message for PowerShell 5.1 compatibility without file BOM:
+        $cnMsg = [Text.Encoding]::UTF8.GetString([Convert]::FromBase64String('5aSH5Lu95omA5Zyo55uYIHswfSDlj6/nlKjnqbrpl7TkuI3otrPvvJrpooTorqHpnIDopoEgezF977yI5rqQ5pWw5o2uIHsyfSDnmoQgMS4yIOWAje+8ie+8jOW9k+WJjeWPr+eUqCB7M33jgILor7flhYjmuIXnkIYgezR9IOS4i+eahOaXp+Wkh+S7veaIlumHiuaUvuejgeebmOepuumXtOWQjuWGjemDqOe9suOAgg=='))
+        throw (("$enMsg / $cnMsg") -f $rootPath, (FormatByteSize $requiredBytes), (FormatByteSize $sourceBytes), (FormatByteSize $freeBytes), $TargetBackupRoot)
+    }
+}
 function CopySnapshot([string]$Destination) {
     Native 'node' @((Join-Path $PSScriptRoot 'deploy-snapshot.mjs'),$HarnessHome,$Destination)
 }
@@ -255,14 +346,22 @@ function Smoke($Running) {
 function Retention {
     # Only this port's script-generated backups are pruned; other names (manual, other ports) stay.
     $pattern = "^backup-pre-\d{8}T\d{9}-[0-9a-f]{12}-\d{8}T\d{9}-$Port-[0-9a-f]{8}$"
-    $backups = @(Get-ChildItem -LiteralPath $HarnessHome -Directory -Filter 'backup-pre-*' | Where-Object Name -match $pattern | Sort-Object Name -Descending)
+    $effectiveBackupRoot = if (Get-Variable -Name BackupRoot -ErrorAction SilentlyContinue) { $BackupRoot } else { $HarnessHome }
+    $dirsToPrune = New-Object 'System.Collections.Generic.List[string]'
+    $dirsToPrune.Add([IO.Path]::GetFullPath($effectiveBackupRoot).TrimEnd('\','/'))
+    $normalizedHome = [IO.Path]::GetFullPath($HarnessHome).TrimEnd('\','/')
+    if ($dirsToPrune -notcontains $normalizedHome) { $dirsToPrune.Add($normalizedHome) }
     Log "Retention: keep newest $Keep backups for port $Port; delete older ones"
-    foreach ($old in @($backups | Select-Object -Skip $Keep)) {
-        try {
-            # .NET recursive delete removes junctions themselves without following them.
-            [IO.Directory]::Delete($old.FullName, $true)
-            Log "  deleted $($old.FullName)"
-        } catch { Log "  could not delete $($old.FullName): $_" }
+    foreach ($dirPath in $dirsToPrune) {
+        if (!(Test-Path -LiteralPath $dirPath)) { continue }
+        $backups = @(Get-ChildItem -LiteralPath $dirPath -Directory -Filter 'backup-pre-*' | Where-Object Name -match $pattern | Sort-Object Name -Descending)
+        foreach ($old in @($backups | Select-Object -Skip $Keep)) {
+            try {
+                # .NET recursive delete removes junctions themselves without following them.
+                [IO.Directory]::Delete($old.FullName, $true)
+                Log "  deleted $($old.FullName)"
+            } catch { Log "  could not delete $($old.FullName): $_" }
+        }
     }
     $releases = @(Get-ChildItem -LiteralPath $ReleaseRoot -Directory | Where-Object Name -match '^[a-f0-9]{12}$' | Sort-Object CreationTimeUtc -Descending)
     Log "Retention: keep newest $Keep releases; older entries listed only (never deleted):"
@@ -281,8 +380,9 @@ try {
         $Target = $state.previous
     }
     if ($DryRun) {
+        $plannedBackupRoot = ResolveBackupRoot $HarnessHome
         Log "DRY RUN: no directories, locks, builds, backups, history writes, process starts or stops"
-        Log "Commit=$Hash; port=$Port; home=$HarnessHome; release root=$ReleaseRoot"
+        Log "Commit=$Hash; port=$Port; home=$HarnessHome; backup root=$plannedBackupRoot; release root=$ReleaseRoot"
         Log "Plan: build/reuse (target dir $TargetDir) -> bridge check -> online SQLite and file backup -> verify/stop owner -> start hidden (--no-open) -> measure stop-to-health -> healthz/session.list/decision.get/cache.keepalive.get smoke -> commit state"
         Log "Failure after stop: restart recorded previous executable (no automatic data downgrade). Keep=$Keep; after success older deploy backups of this port are deleted, releases are kept."
         if ($Rollback) { Log "Rollback target=$($Target.release)" }
@@ -291,6 +391,7 @@ try {
         exit 0
     }
     New-Item -ItemType Directory -Path $HarnessHome,$ReleaseRoot,(Join-Path $HarnessHome 'logs') -Force | Out-Null
+    $BackupRoot = ResolveBackupRoot $HarnessHome -CreateIfMissing
     # Serialize across ports in the same home and across homes sharing build/release storage.
     $Locks += LockFile (Join-Path $HarnessHome 'deploy.lock')
     $Locks += LockFile (Join-Path $ReleaseRoot '.deploy.lock')
@@ -317,10 +418,24 @@ try {
         if (!(Test-Path -LiteralPath $Previous.exe)) { throw 'Previous executable missing: cannot guarantee rollback' }
         CheckBridge $Previous.working_dir
     }
-    $Backup = Join-Path $HarnessHome "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
+    AssertBackupDiskSpace $HarnessHome $BackupRoot
+    $Backup = Join-Path $BackupRoot "backup-pre-$Stamp-$($Hash.Substring(0,12))-$RunId"
     Log "Pre-stop backup: $Backup/pre-stop (online SQLite snapshot plus live file copy)"
-    CopySnapshot (Join-Path $Backup 'pre-stop')
-    JsonWrite (Join-Path $Backup 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
+    try {
+        CopySnapshot (Join-Path $Backup 'pre-stop')
+        JsonWrite (Join-Path $Backup 'deployment.json') ([ordered]@{time=[DateTime]::UtcNow.ToString('o'); target=$Target; previous=$Previous; port=$Port})
+    } catch {
+        if ($Backup -and (Test-Path -LiteralPath $Backup)) {
+            try {
+                [IO.Directory]::Delete($Backup, $true)
+                Log "Cleaned up incomplete backup directory: $Backup"
+            } catch {
+                Log "WARNING: Failed to clean up incomplete backup directory ${Backup}: $_"
+            }
+        }
+        $Backup = $null
+        throw
+    }
     # Set before stopping: even a stop timeout/failure attempts recovery, but never kills an unknown owner.
     $Stopped = $true
     $switchTimer = [Diagnostics.Stopwatch]::StartNew()
