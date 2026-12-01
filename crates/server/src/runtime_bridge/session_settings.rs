@@ -628,29 +628,39 @@ impl RuntimeService {
             .ok_or_else(Error::invalid)?;
         self.reject_while_rewinding(&session_id)?;
         let mut patch = params.get("patch").cloned().ok_or_else(Error::invalid)?;
-        let mut selection = patch
-            .get("auto_tier_selection")
-            .cloned()
-            .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
-            .transpose()?
-            .or_else(|| auto_selection::load(&self.store, &session_id))
-            .ok_or_else(Error::invalid)?;
-        // Concrete selector changes explicitly lock that dimension and remember its fallback baseline.
-        if let Some(t) = patch.get("baseline_tier").and_then(Value::as_str) {
-            selection.tier_auto = false;
-            selection.effort_auto = false;
-            selection.baseline_tier = parse_tier(t)?;
-        }
-        if let Some(e) = patch.get("thinking").and_then(Value::as_str) {
-            selection.effort_auto = false;
-            selection.tier_auto = false;
-            selection.baseline_effort = parse_thinking(e)?;
-        }
-        if patch.get("explicit_model").is_some_and(|v| !v.is_null()) {
-            selection.tier_auto = false;
-        }
-        patch["auto_tier_selection"] = serde_json::to_value(&selection)?;
-        let selection_json = serde_json::to_string(&selection)?;
+        let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
+        let ultra_upd = patch_obj
+            .get("ultra")
+            .map(|v| v.as_bool().ok_or_else(Error::invalid))
+            .transpose()?;
+        let ultra_only = ultra_upd.is_some() && patch_obj.len() == 1;
+        let selection_json = if ultra_only {
+            None
+        } else {
+            let mut selection = patch
+                .get("auto_tier_selection")
+                .cloned()
+                .map(serde_json::from_value::<harness_types::auto_tier::AutoSelection>)
+                .transpose()?
+                .or_else(|| auto_selection::load(&self.store, &session_id))
+                .ok_or_else(Error::invalid)?;
+            // Concrete selector changes explicitly lock that dimension and remember its fallback baseline.
+            if let Some(t) = patch.get("baseline_tier").and_then(Value::as_str) {
+                selection.tier_auto = false;
+                selection.effort_auto = false;
+                selection.baseline_tier = parse_tier(t)?;
+            }
+            if let Some(e) = patch.get("thinking").and_then(Value::as_str) {
+                selection.effort_auto = false;
+                selection.tier_auto = false;
+                selection.baseline_effort = parse_thinking(e)?;
+            }
+            if patch.get("explicit_model").is_some_and(|v| !v.is_null()) {
+                selection.tier_auto = false;
+            }
+            patch["auto_tier_selection"] = serde_json::to_value(&selection)?;
+            Some(serde_json::to_string(&selection)?)
+        };
         let patch_obj = patch.as_object().ok_or_else(Error::invalid)?;
 
         // 检查未装配字段：凡不支持的字段直接返回 -32007，不伪造 session.changed
@@ -666,6 +676,7 @@ impl RuntimeService {
                     | "policy_id"
                     | "archived"
                     | "auto_tier_selection"
+                    | "ultra"
             ) {
                 return Err(Error::rpc(-32007, "CAPABILITY_UNSUPPORTED"));
             }
@@ -709,39 +720,44 @@ impl RuntimeService {
             .get("policy_id")
             .and_then(Value::as_str)
             .map(str::to_owned);
-        let baseline: String = self.store.read_with(|c| {
-            Ok(c.query_row(
-                "SELECT baseline_tier FROM session WHERE id=?1",
-                [&session_id],
-                |r| r.get(0),
-            )?)
-        })?;
-        let tier = tier_upd
-            .as_ref()
-            .map(|(_, t)| *t)
-            .unwrap_or(parse_tier(&baseline)?);
-        let selector = self.session_selector(&session_id, tier, Some(&patch))?;
-        let workspace_id = self.sessions.lock().expect("sessions")[&session_id]
-            .workspace_id
-            .clone();
-        let mut validation_router =
-            TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
+        let (selector, model_write, agy_prewarm_model) = if ultra_only {
+            (None, None, None)
+        } else {
+            let baseline: String = self.store.read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT baseline_tier FROM session WHERE id=?1",
+                    [&session_id],
+                    |r| r.get(0),
+                )?)
+            })?;
+            let tier = tier_upd
+                .as_ref()
+                .map(|(_, t)| *t)
+                .unwrap_or(parse_tier(&baseline)?);
+            let selector = self.session_selector(&session_id, tier, Some(&patch))?;
+            let workspace_id = self.sessions.lock().expect("sessions")[&session_id]
+                .workspace_id
+                .clone();
+            let mut validation_router =
+                TierRouter::new(self.load_tier_config(&session_id, tier, Some(&workspace_id))?)
+                    .map_err(|_| Error::invalid())?;
+            validation_router
+                .update_baseline(selector.clone())
                 .map_err(|_| Error::invalid())?;
-        validation_router
-            .update_baseline(selector.clone())
-            .map_err(|_| Error::invalid())?;
-        let settings_str = serde_json::to_string(&selector)?;
-        let selected = validation_router.baseline().clone();
-        let agy_prewarm_model = (selected.provider_id.as_str() == "agy").then(|| {
-            self.registry.capability_table()
-                .expand_model(selected.provider_id.as_str(), "agy", &selected.model_id, selected.thinking)
-        });
-        if self
-            .registry
-            .provider_deleted(selected.provider_id.as_str())
-        {
-            return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
-        }
+            let settings_str = serde_json::to_string(&selector)?;
+            let selected = validation_router.baseline().clone();
+            let agy_prewarm_model = (selected.provider_id.as_str() == "agy").then(|| {
+                self.registry.capability_table()
+                    .expand_model(selected.provider_id.as_str(), "agy", &selected.model_id, selected.thinking)
+            });
+            if self
+                .registry
+                .provider_deleted(selected.provider_id.as_str())
+            {
+                return Err(Error::rpc(-32016, "PROVIDER_DELETED_RESELECT"));
+            }
+            (Some(selector), Some((settings_str, selected)), agy_prewarm_model)
+        };
         let archived_upd = patch_obj.get("archived").and_then(Value::as_bool);
         if archived_upd == Some(true) {
             if self
@@ -806,10 +822,20 @@ impl RuntimeService {
                             actual_seq,
                         });
                     }
-                    tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
-                    tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
-                    tx.execute("UPDATE session SET settings_json=?1, model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
-                        (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
+                    if let Some(selection_json) = selection_json {
+                        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",(format!("auto_selection:{sid}"),&selection_json))?;
+                        tx.execute("INSERT INTO meta(key,value_json) VALUES ('auto_selection:last',?1) ON CONFLICT(key) DO UPDATE SET value_json=excluded.value_json",[&selection_json])?;
+                    }
+                    if let Some((settings_str, selected)) = model_write {
+                        tx.execute("UPDATE session SET settings_json=json_set(?1,'$.ultra',json(COALESCE(settings_json -> '$.ultra','false'))), model_id=?2, backend_id=?3, current_thinking=?4 WHERE id=?5",
+                            (&settings_str, &selected.model_id, selected.provider_id.as_str(), thinking_to_str(selected.thinking), &sid))?;
+                    }
+                    if let Some(ultra) = ultra_upd {
+                        tx.execute(
+                            "UPDATE session SET settings_json=json_set(settings_json,'$.ultra',json(?1)), updated_at_ms=?2 WHERE id=?3",
+                            (if ultra { "true" } else { "false" }, now, &sid),
+                        )?;
+                    }
                     if let Some(t) = &title_clone {
                         tx.execute(
                             "UPDATE session SET title=?1, updated_at_ms=?2 WHERE id=?3",
@@ -885,12 +911,13 @@ impl RuntimeService {
         }
 
         // 同步更新存活 Actor 状态 / Sync live SessionActor state after CAS commit.
-        if tier_upd.is_some()
-            || explicit_model.is_some()
-            || thinking_upd.is_some()
-            || patch_obj.contains_key("explicit_model")
-            || patch_obj.contains_key("thinking")
-        {
+        if let Some(selector) = selector.filter(|_| {
+            tier_upd.is_some()
+                || explicit_model.is_some()
+                || thinking_upd.is_some()
+                || patch_obj.contains_key("explicit_model")
+                || patch_obj.contains_key("thinking")
+        }) {
             if let Err(e) = handle.update_baseline(selector).await {
                 record_runtime_error(
                     &self.dispatcher,

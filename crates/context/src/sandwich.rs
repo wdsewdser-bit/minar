@@ -27,6 +27,16 @@ pub const CLAUDE_BRIDGE_FIRST_TURN_OVERHEAD_TOKENS: u64 = 870;
 /// claude-bridge 第 2 轮起续接尾部固定差（Tokens）/ claude-bridge continuation tail delta.
 pub const CLAUDE_BRIDGE_CONTINUATION_DELTA_TOKENS: u64 = 620;
 
+/// 固定的 Ultra 系统提示后缀；放在稳定前缀之后，不进入锁定的窗口前缀。
+pub const ULTRA_ORCHESTRATION_RULES: &str = "Ultra 模式 · 编排规则
+1. 目标是不计成本把质量做到极致；先把任务拆成互不修改同一文件的子任务，并发派发给子代理。
+2. 每轮并行安排 5～8 个审查视角：正确性、边界与并发、安全、回归、用户真实流程、简化、文档一致性、对抗式找茬。审查者使用干净上下文，视角差异只放在共享前缀之后。
+3. 串行修复；也可在独立 worktree 中修复后合并，避免语义冲突。
+4. 每条审查意见必须带真实触发场景；没有触发场景的假设性加固一律驳回。
+5. 连续两轮没有新的「已复现」级问题就收尾。每轮修复后必须运行全部测试；使测试变红的修复必须回滚。
+6. 默认最多 20 轮，可调整上限。达到上限或额度见底时，写台账，停在可恢复点并汇报。
+7. 子代理预算沿用现有的「换窗次数」计量，不用 token 数。";
+
 /// 三明治拼装纯函数输入 / Pure input for 4-layer sandwich assembly.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct SandwichInput {

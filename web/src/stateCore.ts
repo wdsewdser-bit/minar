@@ -374,7 +374,18 @@ function upsertMessage(messages: TimelineMessage[], msg: TimelineMessage): Timel
 }
 
 function freshReplaySession(sid: string, previous?: SessionView): SessionView {
-  return { ...createEmptySession(sid, previous?.title), workspaceId: previous?.workspaceId, workspacePath: previous?.workspacePath };
+  return {
+    ...createEmptySession(sid, previous?.title),
+    workspaceId: previous?.workspaceId,
+    workspacePath: previous?.workspacePath,
+    ultra: previous?.ultra,
+    ultraSeq: previous?.ultraSeq,
+  };
+}
+
+function applyUltra(session: SessionView, value: unknown, seq?: string): SessionView {
+  if (typeof value !== "boolean" || compareDecimal(seq ?? "0", session.ultraSeq ?? "0") < 0) return session;
+  return { ...session, ultra: value, ultraSeq: seq };
 }
 
 function carriesMessageText(event: DurableEvent): boolean {
@@ -480,6 +491,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         thinking: d.thinking as SessionView["thinking"],
         policyId: typeof d.policy_id==="string"?d.policy_id:"default",
       };
+      next = applyUltra(next, d.ultra, evt.seq);
       break;
     }
     case "session.changed": {
@@ -497,6 +509,7 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
         baseline_tier: (patch.baseline_tier as Tier) ?? next.baseline_tier,
         active_tier: (patch.active_tier as Tier) ?? (patch.baseline_tier as Tier) ?? next.active_tier,
       };
+      next = applyUltra(next, patch.ultra, evt.seq);
       break;
     }
     case "tier.decision": {
@@ -1124,6 +1137,7 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           lastEventGseq,
           lastSeq,
         };
+        if (!stale) nextSessions[sid] = applyUltra(nextSessions[sid], item.ultra, item.seq);
       }
       const activePool = sortSessions(Object.values(nextSessions).filter((s) => !s.archived));
       const keepActive =

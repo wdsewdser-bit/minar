@@ -279,6 +279,7 @@ export interface WorkspaceInfo {
 }
 
 export interface SessionDirectoryItem {
+  ultra?: boolean;
   session_id: string;
   workspace_id?: string;
   workspace_path?: string;
@@ -321,6 +322,8 @@ export interface SubagentItem {
 }
 
 export interface SessionView {
+  ultra?: boolean;
+  ultraSeq?: string;
   subagentCount?: number;
   turnQuotaEnabled?: boolean;
   contextUsage?: ContextUsage;

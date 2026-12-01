@@ -96,8 +96,8 @@ export type GroupChildSegment =
   | { kind: "tool"; key: string; callId: string };
 
 export type FlowSegment =
-  | { kind: "reasoning" | "text"; key: string; text: string; messageId: string }
-  | { kind: "tool"; key: string; callId: string }
+  | GroupChildSegment
+  | { kind: "text"; key: string; text: string; messageId: string }
   | { kind: "report"; key: string; callId: string; text: string }
   | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; detail: string };
@@ -199,7 +199,7 @@ export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): Flo
     }
   }
   // 分块合并完再剥离，标签可能跨块 / Strip after merging; a tag can span parts.
-  const cleaned = out.flatMap((seg) => {
+  const cleaned = out.flatMap<FlowSegment>((seg) => {
     if (seg.kind !== "text") return [seg];
     const text = stripNotes(seg.text);
     return text ? [{ ...seg, text }] : [];

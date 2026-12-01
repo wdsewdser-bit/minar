@@ -25,6 +25,27 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
     }
 }
 
+fn append_ultra_rules(request: &mut PreparedRequest, kind: &str, store: Option<&Store>) {
+    // AGY Gateway still uses the AGY tool path, not the API child-session mechanism.
+    if matches!(kind, "claude" | "claude-bridge" | "agy") {
+        return;
+    }
+    let enabled = store.is_some_and(|store| {
+        store
+            .read_with(|c| {
+                Ok(c.query_row(
+                    "SELECT COALESCE(json_type(settings_json,'$.ultra')='true',0) FROM session WHERE id=?1",
+                    [request.session_id.as_str()],
+                    |row| row.get::<_, bool>(0),
+                )?)
+            })
+            .unwrap_or(false)
+    });
+    if enabled {
+        request.system_layers.push(harness_context::sandwich::ULTRA_ORCHESTRATION_RULES.into());
+    }
+}
+
 impl RuntimeBackend for SessionBackend {
     fn streamed_assistant_text(&self, run: &RunId) -> Option<String> {
         let states = self.registry.run_live_states.lock().expect("run_live");
@@ -452,6 +473,10 @@ impl ProviderRegistry {
             let entry = provider.ok_or_else(|| ProviderError::CapabilityUnsupported {
                 capability: format!("provider:{}", request.provider_id.as_str()),
             })?;
+            // Append at the wire boundary, after routing and the epoch-locked system layers.
+            if !api_child {
+                append_ultra_rules(&mut request, &entry.kind, resume_store.as_ref());
+            }
             let session_id = request.session_id.as_str().to_owned();
             let run_id = request.run_id.as_str().to_owned();
             let step_id = request.step_id.as_str().to_owned();

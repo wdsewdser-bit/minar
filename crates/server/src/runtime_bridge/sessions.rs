@@ -201,7 +201,14 @@ impl RuntimeService {
         router
             .update_baseline(selector.clone())
             .map_err(|_| Error::invalid())?;
-        let settings_str = serde_json::to_string(&selector)?;
+        let ultra = params
+            .get("ultra")
+            .map(|v| v.as_bool().ok_or_else(Error::invalid))
+            .transpose()?
+            .unwrap_or(false);
+        let mut settings = serde_json::to_value(&selector)?;
+        settings["ultra"] = json!(ultra);
+        let settings_str = serde_json::to_string(&settings)?;
         let resolved = router.baseline().clone();
         let selection = inherited_selection.unwrap_or_else(|| {
             harness_types::auto_tier::AutoSelection::manual(baseline_tier, resolved.thinking)
@@ -226,6 +233,7 @@ impl RuntimeService {
             "thinking": thinking_to_str(resolved.thinking),
             "features": features_json,
             "auto_tier_selection":selection,
+            "ultra": ultra,
             "policy_id": policy_id,
         }))?;
         let acceptance = json!({
@@ -329,7 +337,8 @@ impl RuntimeService {
                         s.created_at_ms, s.updated_at_ms, st.last_seq,
                         COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
                         COALESCE((SELECT e.gseq FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), 0) AS last_event_gseq,
-                        (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id
+                        (SELECT id FROM run WHERE session_id=s.id AND state IN ('starting','running','gated','stopping')) AS active_run_id,
+                        COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
                  FROM session s
                  JOIN stream st ON st.id = s.id
                  LEFT JOIN workspace w ON w.id = s.workspace_id
@@ -373,6 +382,7 @@ impl RuntimeService {
                     "last_active_at_ms": last_active_at_ms,
                     "last_event_gseq": last_event_gseq.to_string(),
                     "active_run_id": r.get::<_, Option<String>>(14)?,
+                    "ultra": r.get::<_, bool>(15)?,
                 }));
             }
 
@@ -473,7 +483,8 @@ impl RuntimeService {
                     "SELECT s.id, s.workspace_id, s.title, s.baseline_tier, s.active_tier, s.backend_id, s.model_id,
                             s.current_thinking, s.features_json, s.state, s.created_at_ms, s.updated_at_ms, st.last_seq, json_extract(s.policy_json,'$.policy_id'),
                             COALESCE((SELECT e.at_ms FROM event e WHERE e.stream_id = s.id ORDER BY e.gseq DESC LIMIT 1), s.updated_at_ms) AS last_active_at_ms,
-                            (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted') AS subagent_count
+                            (SELECT COUNT(*) FROM session ch WHERE ch.parent_session_id = s.id AND ch.state <> 'deleted') AS subagent_count,
+                            COALESCE(json_type(s.settings_json,'$.ultra')='true',0) AS ultra
                      FROM session s JOIN stream st ON st.id = s.id
                      WHERE s.id = ?1 AND s.state <> 'deleted'",
                 )?;
@@ -501,6 +512,7 @@ impl RuntimeService {
                             "updated_at_ms": row.get::<_, i64>(11)?,
                             "last_active_at_ms": row.get::<_, i64>(14)?,
                             "subagent_count": subagent_count,
+                            "ultra": row.get::<_, bool>(16)?,
                         },
                         "view_revision": last_seq.to_string(),
                     }))

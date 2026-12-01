@@ -193,6 +193,7 @@ export function Composer(props: {
   stopping: boolean;
   stopUnsupported: boolean;
   onStop: () => void;
+  ultra?: { enabled: boolean; disabled: boolean; onToggle: () => void };
   left?: JSX.Element;
   right?: JSX.Element;
 }) {
@@ -233,6 +234,13 @@ export function Composer(props: {
         <div class="bar-left">{props.attachButton}{props.left}</div>
         <div class="composer-actions">
           <Show when={props.running}><DeliveryToggle value={props.delivery} onChange={props.onDelivery} /></Show>
+          <Show when={props.ultra}>{(ultra) => (
+            <button type="button" class="ultra-toggle" aria-pressed={ultra().enabled}
+              title="不计成本打磨：并发子代理审查，直到收敛（仅 API 通道生效）"
+              disabled={ultra().disabled} onClick={() => ultra().onToggle()}>
+              <Show when={ultra().enabled}><span class="ultra-mark" aria-hidden="true" /></Show>Ultra
+            </button>
+          )}</Show>
           {props.right}
           <Show when={props.running || props.stopping}>
             <button

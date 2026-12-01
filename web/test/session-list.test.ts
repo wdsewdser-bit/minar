@@ -54,6 +54,26 @@ test("lightweight directory deltas preserve background run dots, activity and ti
   assert.equal(state.sessions.background.lastEventGseq, "10");
 });
 
+test("Ultra syncs from the directory and session events, including false", () => {
+  let state = reduceState(createInitialState(), { type: "session.directory_synced", items: [
+    { session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true },
+  ] });
+  assert.equal(state.sessions.ultra.ultra, true);
+  state = reduceState(state, { type: "event.received", event: makeEvt(3, "ultra", "session.changed", 3000, { patch: { ultra: false } }) });
+  assert.equal(state.sessions.ultra.ultra, false);
+  state = reduceState(state, { type: "session.directory_synced", items: [
+    { session_id: "ultra", seq: "2", last_event_gseq: "2", ultra: true },
+  ] });
+  assert.equal(state.sessions.ultra.ultra, false);
+  state = reduceState(state, { type: "baseline.commit", logEpoch: "1", baseline: {
+    subscriptionKey: "ultra", cutGseq: "3", sessionIds: ["ultra"], liveBlocks: [],
+    timeline: [makeEvt(2, "ultra", "session.changed", 2000, { patch: { ultra: true } })],
+  } });
+  assert.equal(state.sessions.ultra.ultra, false);
+  state = reduceState(state, { type: "event.received", event: makeEvt(4, "new", "session.created", 4000, { ultra: true }) });
+  assert.equal(state.sessions.new.ultra, true);
+});
+
 test("new sessions sort to the top and reorder in real time on user message and turn completion", () => {
   let state = createInitialState();
   state = reduceState(state, {

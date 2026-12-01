@@ -1132,10 +1132,14 @@ export function App() {
     const target=binding?.primary ?? {provider_id:"",model_id:"",default_thinking:"off" as const};
     return {...target,default_thinking:s?.thinking??target.default_thinking};
   };
+  const showUltra = () => {
+    const kind = providers().find(p => p.provider_id === currentTarget().provider_id)?.kind;
+    return !!kind && !["claude", "claude-bridge", "agy"].includes(kind);
+  };
   const changeSession=async(patch:Record<string,unknown>,target?:TierBindingTarget)=>{
     const s=activeSession();if(!s||updatingSession())return;setUpdatingSession(true);
     try {const res=await safeRpc(()=>client.mutate<{seq:string}>("session.update",{session_id:s.session_id,expected_seq:sessionRevisions.next(s.session_id,s.lastSeq),patch}));
-    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
+    if(res.ok){sessionRevisions.acknowledge(s.session_id,res.value.seq);if (!Object.hasOwn(patch, "ultra")) setSessionChoices(prev=>{const next={...prev};if(target)next[s.session_id]=target;else delete next[s.session_id];return next;});setUsageRefreshPending(true);setActionFeedback("会话设置已更新");}}finally{setUpdatingSession(false);}
   };
   const waitingSince=()=>{const s=activeSession();if(!s)return null;const started=s.events.filter(e=>e.type==="run.started"&&e.run_id===s.activeRunId).at(-1);const optimistic=sendingSince()[s.session_id];const ended=s.events.filter(e=>e.type==="run.finished").at(-1)?.at_ms??0;return started?.at_ms??(optimistic && optimistic>ended?optimistic:null);};
 
@@ -1639,6 +1643,11 @@ export function App() {
                     stopping={stopping()}
                     stopUnsupported={isUnsupported("turn.interrupt")}
                     onStop={() => void handleStopRun()}
+                    ultra={activeSession() && showUltra() ? {
+                      enabled: activeSession()?.ultra === true,
+                      disabled: !ready() || updatingSession() || isUnsupported("session.update"),
+                      onToggle: () => void changeSession({ ultra: activeSession()?.ultra !== true }),
+                    } : undefined}
                     left={<Show when={activeSession()}><PermissionTag policyId={activeSession()?.policyId} disabled={updatingSession()} onPolicy={controlsProps().onPolicy} /></Show>}
                     right={<Show when={activeSession()}><ModelThinkingPill {...pillProps()} /><ContextRing usage={contextUsage() ?? { context_tokens: null, context_window: null, used_percent: null, source: "none", provider_id: currentTarget().provider_id, model_id: currentTarget().model_id, observed_at_ms: 0 }} /></Show>}
                   />

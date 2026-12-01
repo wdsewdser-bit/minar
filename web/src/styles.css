@@ -484,6 +484,9 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 .composer-bar { display: flex; align-items: center; gap: var(--s1); padding: 2px 8px 8px; min-width: 0; }
 .bar-left { display: flex; align-items: center; gap: 4px; min-width: 0; flex: 1; }
 .composer-actions { display: flex; align-items: center; gap: 6px; flex: none; margin-left: auto; min-width: 0; }
+.ultra-toggle { display: inline-flex; align-items: center; gap: 4px; flex: none; border: 1px solid var(--line); border-radius: 999px; padding: 3px 7px; color: var(--sub); font-size: var(--fs-sm); }
+.ultra-toggle[aria-pressed="true"] { border-color: var(--ac); color: var(--ac); }
+.ultra-mark { width: 6px; height: 6px; border-radius: 50%; background: currentColor; }
 .attachment-add { color: var(--sub); border: 1px solid var(--line); border-radius: 50%; width: 30px; height: 30px; }
 .stop-btn.active { height: 32px; border-radius: 999px; padding: 0 12px; }
 .send-btn {
