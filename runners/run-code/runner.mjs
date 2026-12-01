@@ -472,6 +472,9 @@ const SANDBOX_BOOTSTRAP = `"use strict";
     bash: function bash(cmd, opts = {}) {
       const payload = { cmd };
       if (opts && typeof opts === "object") {
+        if (opts.foreground_wait_ms !== undefined || (opts.background !== undefined && opts.background !== false)) {
+          return _Promise.reject(makeCodedError("INVALID_ARGUMENT", "Nested h.bash cannot detach; set foreground_wait_ms on run_code instead"));
+        }
         if (opts.cwd !== undefined) payload.cwd = opts.cwd;
         if (opts.timeout_ms !== undefined) payload.timeout_ms = opts.timeout_ms;
         if (opts.shell !== undefined) payload.shell = opts.shell;

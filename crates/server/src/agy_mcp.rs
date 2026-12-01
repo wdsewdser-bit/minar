@@ -349,7 +349,9 @@ impl AgyMcpServer {
             tools.extend(defs.filter(|tool| tool["name"].as_str()
                 .is_some_and(harness_tools::mcp::is_mcp_tool_name)).map(mcp_definition));
         }
-        if background && reg.tool_runner.bridge_job_registry().is_some() { jobs::extend_catalog(&mut tools, "inputSchema"); }
+        if background && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()) {
+            jobs::extend_catalog(&mut tools, "inputSchema");
+        }
         let id = blake3::hash(&serde_json::to_vec(&tools).expect("serialize MCP catalog"))
             .to_hex().to_string();
         let tools = Arc::clone(reg.catalogs.lock().expect("mcp catalogs")
@@ -408,7 +410,7 @@ impl AgyMcpServer {
     pub(crate) fn supports_native_jobs(&self, session: &str) -> bool {
         // Subagent registrations do not own native actor turns or their job notifications.
         self.inner.sessions.lock().expect("mcp_sessions").get(session)
-            .is_some_and(|reg| !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some())
+            .is_some_and(|reg| !reg.disable_subagent && reg.tool_runner.bridge_job_registry().is_some_and(|jobs| jobs.has_durable_owner()))
     }
 
     pub(crate) fn wake_jobs(&self, session: &str) {
@@ -570,7 +572,7 @@ async fn handle_mcp_tool(
     };
     drop(active);
     if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {
-        exec_res.output.push_str("\nFor long scripts, use background:true and retrieve the result with job(wait).");
+        exec_res.output.push_str("\nThis is the hard timeout. For a shorter foreground wait without stopping execution, use foreground_wait_ms when available.");
     }
     let mut content=match crate::runtime_bridge::tool_images::mcp_content(reg.image_store.as_ref(),&exec_res,reg.vision){Ok(content)=>content,Err(error)=>vec![json!({"type":"text","text":format!("TOOL_IMAGE_DELIVERY_FAILED: {error}")})]};
     if let (Some(window),Some(input))=(window,history_input) {
@@ -684,8 +686,28 @@ mod tests {
             }
         }
         let srv = AgyMcpServer::with_auto_background(std::time::Duration::from_millis(120));
-        let runner = Arc::new(LongTool {jobs: Default::default(), launches: Default::default(), finish: Default::default()});
+        let temp = tempfile::tempdir().unwrap();
+        let store = harness_store::Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+        store.write_with(|tx, _| {
+            tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
+                INSERT INTO stream(id,kind) VALUES('jobs','session');
+                INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                    VALUES('jobs','work','Jobs','test','m','{}','{}','{}','idle',0,0);
+                INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+                    VALUES('origin-bash','jobs',1,'med','test','m','medium','succeeded','{}','{}',0),
+                          ('origin-run_code','jobs',1,'med','test','m','medium','succeeded','{}','{}',0);")?;
+            Ok(())
+        }).unwrap();
+        let registry = harness_tools::JobRegistry::new(Some(store.clone()));
+        registry.attach_session(harness_types::SessionId::new("jobs"), None);
+        let runner = Arc::new(LongTool { jobs: registry, launches: Default::default(), finish: Default::default() });
         let token = srv.register_session("jobs", PathBuf::from("."), runner.clone());
+        srv.set_image_delivery("jobs", Some(store.clone()), false);
+        let schema = harness_types::features::tool_surface(harness_types::features::ToolSurfaceMode::Compact2);
+        let catalog = srv.pin_catalog("jobs", &schema, false, true).unwrap();
+        let run_code = catalog.tools.iter().find(|tool| tool["name"] == "run_code").unwrap();
+        assert_eq!(run_code["inputSchema"]["properties"]["foreground_wait_ms"]["maximum"], 600_000);
+        assert!(catalog.tools.iter().any(|tool| tool["name"] == "job" && tool["inputSchema"]["properties"]["wait_ms"]["type"] == "integer"));
         let (url, _, _) = srv.session_env("jobs").unwrap();
         let addr = url.trim_start_matches("http://").trim_end_matches("/mcp/tool");
         let invoke = |request: Value| {
@@ -702,16 +724,27 @@ mod tests {
             let parent = CancellationToken::new();
             let native = CancellationToken::new();
             srv.set_bridge_turn("jobs", format!("origin-{name}"), &parent, native.clone());
-            let result = invoke(json!({"tool":name,"arguments":{"cmd":"build","code":"console.log('build')"}})).await;
+            let mut args = json!({"cmd":"build","code":"console.log('build')"});
+            if should_cancel { args["foreground_wait_ms"] = json!(60); }
+            let result = invoke(json!({"tool":name,"arguments":args})).await;
+            assert_eq!(result["background"], true);
+            assert_eq!(result["foreground_timed_out"], true);
+            assert_eq!(result["timed_out"], true);
+            assert_eq!(result["promoted"], true);
+            assert_eq!(result["detach_reason"], "foreground_timeout");
+            assert_eq!(result["origin_run_id"], format!("origin-{name}"));
             assert_eq!(result["output_summary"], "build started");
             assert!(!srv.tool_activity("jobs").is_active(), "detached job must not pause another turn");
-            assert!(result["elapsed_ms"].as_u64().unwrap() >= 120);
+            assert!(result["elapsed_ms"].as_u64().unwrap() >= if should_cancel { 60 } else { 120 });
             let id = result["job_id"].as_str().unwrap().to_owned();
             parent.cancel();
             native.cancel();
             srv.set_bridge_turn("jobs", format!("follow-{name}"), &CancellationToken::new(), CancellationToken::new());
             let status = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await;
             assert_eq!(status["job"]["state"], "running");
+            let bounded = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"wait","wait_ms":1}})).await;
+            assert_eq!(bounded["wait_timed_out"], true);
+            assert_eq!(bounded["job"]["state"], "running");
             if should_cancel {
                 let requested = invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"cancel"}})).await;
                 assert_eq!(requested["cancellation_requested"], true);
@@ -731,8 +764,38 @@ mod tests {
             };
             assert_eq!(result["job"]["state"], if should_cancel { "cancelled" } else { "succeeded" });
             assert_eq!(result["output"], if should_cancel { "worker cancelled" } else { "bash result from launch 1" });
+            assert!(store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
         }
         assert_eq!(runner.launches.load(Ordering::SeqCst), 2);
+        let parent = CancellationToken::new();
+        srv.set_bridge_turn("jobs", "origin-run_code".into(), &parent, CancellationToken::new());
+        let explicit = tokio::time::timeout(std::time::Duration::from_secs(5), invoke(json!({"tool":"run_code",
+            "arguments":{"code":"return 'held'","background":true}}))).await.unwrap();
+        assert_eq!(explicit["detach_reason"], "explicit");
+        assert_eq!(explicit["timed_out"], false);
+        assert_eq!(explicit["promoted"], false);
+        let id = explicit["job_id"].as_str().unwrap();
+        let wait_cancel = CancellationToken::new();
+        let query = json!({"job_id":id,"action":"wait"});
+        let pending = jobs::control(Some(&store), "jobs", &runner.jobs, &query, wait_cancel.clone());
+        tokio::pin!(pending);
+        assert!(std::future::poll_fn(|cx| std::task::Poll::Ready(std::future::Future::poll(pending.as_mut(), cx).is_pending())).await);
+        wait_cancel.cancel();
+        assert!(pending.await.is_error);
+        assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"status"}})).await["job"]["state"], "running");
+        assert_eq!(invoke(json!({"tool":"job","arguments":{"job_id":id,"action":"cancel"}})).await["cancellation_requested"], true);
+        assert_eq!(invoke(json!({"tool":"job","arguments":query})).await["job"]["state"], "cancelled");
+        assert_eq!(runner.launches.load(Ordering::SeqCst), 3);
+
+        let unavailable = Arc::new(LongTool { jobs: Default::default(), launches: Default::default(), finish: Default::default() });
+        let turn = jobs::TurnJobs::new("origin-run_code".into(), &parent);
+        for mut args in [json!({"background":true}), json!({"background":false,"foreground_wait_ms":1}),
+            json!({"background":true,"foreground_wait_ms":1}), json!({"foreground_wait_ms":0})] {
+            let (error, _) = jobs::dispatch(unavailable.clone(), Some(&turn), &CallId::new("invalid"), "run_code", &mut args,
+                CancellationToken::new(), std::time::Duration::from_secs(300)).await.unwrap();
+            assert!(error.is_error, "{}", error.output);
+        }
+        assert_eq!(unavailable.launches.load(Ordering::SeqCst), 0);
         srv.shutdown();
     }
 

@@ -689,7 +689,7 @@ pub fn run_code_tool_schema() -> Value {
                     "type": "integer",
                     "minimum": 1000,
                     "maximum": 600000,
-                    "description": "Whole-program timeout in milliseconds (default 30000)."
+                    "description": "Hard whole-program watchdog in milliseconds (default 30000). This terminates execution; it is not a foreground wait budget. Where advertised, use foreground_wait_ms to return early without stopping execution."
                 },
                 "maxChars": {
                     "type": "integer",

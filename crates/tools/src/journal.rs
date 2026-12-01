@@ -12,7 +12,7 @@ use harness_store::{
     RecordFileChangeRequest, Store, StoreError,
 };
 use harness_types::{
-    BlobRef, ChangeId, CommandId, DeviceId, DeviceScope, EventId, RejectionCode, SessionId,
+    BlobRef, ChangeId, CommandId, DeviceId, DeviceScope, EventId, JobId, RejectionCode, RunId, SessionId,
     StreamId, Tier, WorkspaceId,
 };
 use serde::{Deserialize, Serialize};
@@ -137,6 +137,8 @@ pub struct SessionContext {
 pub struct JournalEntry {
     pub change_id: ChangeId,
     pub batch_id: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    bridge_origin: Option<(JobId, RunId)>,
     pub path_display: String,
     pub path_key: String,
     pub abs_path: PathBuf,
@@ -296,6 +298,13 @@ impl ChangeJournal {
         operation: ChangeOperation,
         before_bytes: Option<&[u8]>,
     ) -> Result<usize, ToolsError> {
+        self.prepare_change_with_origin(batch_id, wp, operation, before_bytes, None)
+    }
+
+    pub(crate) fn prepare_change_with_origin(
+        &mut self, batch_id: Option<u64>, wp: &WorkspacePath, operation: ChangeOperation,
+        before_bytes: Option<&[u8]>, bridge_origin: Option<(JobId, RunId)>,
+    ) -> Result<usize, ToolsError> {
         let before_blob = match before_bytes {
             Some(bytes) => Some(self.store.put_blob(bytes, "application/octet-stream")?),
             None => None,
@@ -305,7 +314,7 @@ impl ChangeJournal {
 
         if let Some(ctx) = &self.session_ctx {
             let ev_seq = JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed);
-            self.store.record_file_change(RecordFileChangeRequest {
+            self.store.record_file_change_with_origin(RecordFileChangeRequest {
                 change_id: change_id.clone(),
                 workspace_id: ctx.workspace_id.clone(),
                 session_id: ctx.session_id.clone(),
@@ -320,12 +329,13 @@ impl ChangeJournal {
                 phase: ChangePhase::Prepared.as_str().to_owned(),
                 event_id: EventId::new(crate::journal::persistent_id(&format!("ev-fc-prep-{ev_seq}"), JOURNAL_SEQ.fetch_add(1, Ordering::Relaxed))),
                 at_ms: now_unix_ms(),
-            })?;
+            }, bridge_origin.clone())?;
         }
 
         self.entries.push(JournalEntry {
             change_id,
             batch_id,
+            bridge_origin,
             path_display: wp.display.clone(),
             path_key: wp.key.clone(),
             abs_path: wp.abs.clone(),
@@ -384,7 +394,7 @@ impl ChangeJournal {
             ) {
                 Ok(_) => {}
                 Err(StoreError::NotFound { entity: "file_change", .. }) => {
-                    self.store.record_file_change(RecordFileChangeRequest {
+                    self.store.record_file_change_with_origin(RecordFileChangeRequest {
                         change_id: entry.change_id.clone(),
                         workspace_id: ctx.workspace_id.clone(),
                         session_id: ctx.session_id.clone(),
@@ -399,7 +409,7 @@ impl ChangeJournal {
                         phase: ChangePhase::Applied.as_str().to_owned(),
                         event_id,
                         at_ms: now_ms,
-                    })?;
+                    }, entry.bridge_origin.clone())?;
                 }
                 Err(err) => return Err(ToolsError::Store(err)),
             }
@@ -470,7 +480,7 @@ impl ChangeJournal {
                     .before_blob
                     .as_ref()
                     .and_then(|b| self.store.get_blob(&b.blake3).ok().flatten());
-                let _ = self.store.record_file_change(RecordFileChangeRequest {
+                let _ = self.store.record_file_change_with_origin(RecordFileChangeRequest {
                     change_id: ChangeId::new(format!("{}-uncertain-{seq}", cloned.change_id.as_str())),
                     workspace_id: ctx.workspace_id.clone(),
                     session_id: ctx.session_id.clone(),
@@ -485,7 +495,7 @@ impl ChangeJournal {
                     phase: ChangePhase::Uncertain.as_str().to_owned(),
                     event_id: ev_id,
                     at_ms: now_ms,
-                });
+                }, cloned.bridge_origin);
             }
         }
     }

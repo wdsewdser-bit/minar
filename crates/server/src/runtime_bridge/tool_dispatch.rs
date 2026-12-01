@@ -304,7 +304,7 @@ impl ToolRunner for SessionToolRunner {
     fn readonly_tool_access(&self) -> Option<bool> { self.readonly_tool_access }
 
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> {
-        self.readonly_tool_access.is_none().then(|| self.jobs.clone())
+        (self.readonly_tool_access.is_none() && !self.is_subagent && self.api_child.is_none()).then(|| self.jobs.clone())
     }
 
     fn bridge_rationale_required(&self) -> bool {
@@ -376,7 +376,15 @@ impl ToolRunner for SessionToolRunner {
         input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
-        if name == "job" && self.readonly_tool_access.is_none() {
+        if matches!(name.as_str(), "run_code" | "bash" | "h.bash")
+            && (input.get("foreground_wait_ms").is_some() || input.get("background").is_some_and(|v| v != false))
+        {
+            return Box::pin(async { crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path") });
+        }
+        if name == "job" {
+            if self.bridge_job_registry().is_none() {
+                return Box::pin(async { crate::agy_mcp::jobs::failure("Background jobs are unavailable on this execution path") });
+            }
             let (store, sid, jobs) = (self.store.clone(), self.session_id.clone(), self.jobs.clone());
             return Box::pin(async move { crate::agy_mcp::jobs::control(Some(&store), &sid, &jobs, &input, cancel).await });
         }
@@ -738,7 +746,7 @@ impl SessionToolRunner {
                 let output_cap = super::run_code_host::output_cap(&input);
 
                 let tool_cancel = match &running_job {
-                    Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None),
+                    Some(job) => CancelToken::new().with_job_output(job.progress.clone(), None).with_job_execution(job.execution.clone()),
                     None => CancelToken::new(),
                 };
                 if cancel.is_cancelled() {
@@ -752,7 +760,9 @@ impl SessionToolRunner {
                 let gateway_clone = Arc::clone(&gateway);
                 let permissions_clone = Arc::clone(&permissions);
                 let observations_clone = observations.clone();
-                let managed_id = running_job.as_ref().map(|job| job.id.clone());
+                let bridge_origin = running_job.as_ref().map(|job| (job.id.clone(), job.origin.clone()));
+                let managed_timeout_ms = bridge_origin.as_ref().and(timeout_ms);
+                let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
 
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
@@ -766,11 +776,11 @@ impl SessionToolRunner {
                         gw.set_features(worker_features);
                         let mut b_opts = BatchOptions::with_two_tier();
                         b_opts.squash_transaction = squash_transaction;
-                        gw.begin_batch(b_opts)?;
+                        gw.begin_batch_with_origin(b_opts, bridge_origin)?;
                     }
                     let mut host = SessionRunCodeHost {
                         readonly_tool_access,
-                        managed_timeout_ms: managed_id.as_ref().and(timeout_ms),
+                        managed_timeout_ms,
                         images: Vec::new(),
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
@@ -793,6 +803,14 @@ impl SessionToolRunner {
                         Some(worker_cancel),
                         &mut host,
                     );
+                    if let Some(terminal) = terminal {
+                        let timed_out = match &exec_res {
+                            Ok(outcome) => outcome.error.as_ref().is_some_and(|err| err.code == "TIMEOUT"),
+                            Err(ToolsError::RunCode { code, .. }) => code == "TIMEOUT",
+                            _ => false,
+                        };
+                        if timed_out { *terminal.lock().unwrap() = Some((harness_tools::ExecStatus::TimedOut, None)); }
+                    }
                     let batch_res = {
                         let mut gw = gateway_clone.lock().expect("gateway");
                         gw.commit_batch()
@@ -805,15 +823,6 @@ impl SessionToolRunner {
                             return Err(e);
                         }
                     };
-                    if let Some(id) = managed_id {
-                        let ids: Vec<_> = report.changes.iter().map(|change| change.change_id.clone()).collect();
-                        if !ids.is_empty() {
-                            host.store.write_with(move |tx, _| {
-                                for change in ids { tx.execute("UPDATE file_change SET metadata_json=json_set(metadata_json,'$.bridge_job_id',?2) WHERE id=?1", (change, id.as_str()))?; }
-                                Ok(())
-                            })?;
-                        }
-                    }
                     let mut hot_files = host.h_summary.take_hot_files();
                     for change in &report.changes {
                         if !change.is_unchanged() {
@@ -1466,7 +1475,7 @@ impl SessionToolRunner {
             let exec_name = name.clone();
             let exec_input = input.clone();
             let tool_cancel = match &running_job {
-                Some(job) => CancelToken::new().with_job_output(job.progress.clone(), Some(job.id.clone())),
+                Some(job) => CancelToken::new().with_job_output(job.progress.clone(), Some(job.id.clone())).with_job_execution(job.execution.clone()),
                 None => CancelToken::new(),
             };
             if cancel.is_cancelled() {
@@ -2479,6 +2488,7 @@ fn build_repeat_key(name: &str, input: &Value) -> Option<String> {
         obj.remove("rationale");
         obj.remove("timeout_ms");
         obj.remove("background");
+        obj.remove("foreground_wait_ms");
     }
     Some(format!("{canonical}:{normalized}"))
 }

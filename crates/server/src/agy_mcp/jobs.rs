@@ -7,12 +7,16 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const FRONT_RUN_CODE_MS: u64 = 600_000;
+const MAX_FOREGROUND_WAIT_MS: u64 = 600_000;
+const MAX_JOB_WAIT_MS: u64 = 600_000;
 const BACKGROUND_DEFAULT_MS: u64 = 2 * 60 * 60 * 1000;
 const BACKGROUND_MAX_MS: u64 = 24 * 60 * 60 * 1000;
 
 #[derive(Clone)]
 pub(crate) struct RunningJob {
     pub(crate) id: JobId,
+    pub(crate) origin: RunId,
+    pub(crate) execution: harness_tools::jobs::JobExecution,
     pub(crate) progress: harness_tools::jobs::JobOutputTail,
     pub(crate) full_output: Arc<Mutex<Option<String>>>,
     pub(crate) exec_status: Arc<Mutex<Option<(harness_tools::ExecStatus, Option<i32>)>>>,
@@ -44,12 +48,13 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
     for schema in tools.iter_mut().filter(|t| matches!(t["name"].as_str(), Some("bash" | "run_code"))) {
         let is_code = schema["name"] == "run_code";
         let props = &mut schema[parameters_key]["properties"];
-        props["background"] = json!({"type":"boolean","description":"true: return a job ID immediately. Omit: automatically move long work to the background. false: stay foreground. Use job(status/wait/cancel). Detached completion will wake the session."});
+        props["background"] = json!({"type":"boolean","description":"true: return a durable job ID without waiting for execution. false: stay foreground until completion or hard timeout. Omit: allow promotion after the foreground wait budget. Cannot combine with foreground_wait_ms."});
+        props["foreground_wait_ms"] = json!({"type":"integer","minimum":1,"maximum":MAX_FOREGROUND_WAIT_MS,"description":"Soft foreground wait in milliseconds from admission, including queue/permission time (default: server automatic threshold, normally 300000). On expiry the same execution continues as a background job. For a 30-second wait set 30000 here, not in timeout_ms. Cannot combine with background."});
         props["timeout_ms"]["maximum"] = json!(BACKGROUND_MAX_MS);
         if is_code {
-            props["timeout_ms"]["description"] = json!("Whole-program watchdog in milliseconds. Default: 7200000 with automatic or explicit backgrounding. Strict foreground (background:false): default 30000, maximum 600000.");
+            props["timeout_ms"]["description"] = json!("Hard whole-program watchdog in milliseconds (terminates execution, not a foreground wait). Default: 7200000 with automatic or explicit backgrounding. Strict foreground (background:false): default 30000, maximum 600000.");
         } else {
-            props["timeout_ms"]["description"] = json!("Command watchdog in milliseconds. Default: 7200000 with automatic or explicit backgrounding, 30000 in strict foreground (background:false).");
+            props["timeout_ms"]["description"] = json!("Hard command watchdog in milliseconds (terminates execution, not a foreground wait). Default: 7200000 with automatic or explicit backgrounding, 30000 in strict foreground (background:false).");
         }
     }
     if !tools.iter().any(|tool| tool["name"] == "job") {
@@ -63,10 +68,10 @@ pub(crate) fn extend_catalog(tools: &mut Vec<Value>, parameters_key: &str) {
 }
 
 pub(crate) fn job_schema() -> Value {
-    json!({"name":"job","description":"Read status, wait for full output, or cancel a background bash/run_code job in this session.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"}},"required":["action","job_id"],"additionalProperties":false}})
+    json!({"name":"job","description":"Read status, wait for text output, or cancel a background bash/run_code job in this session. Run_code images and turn-control metadata are not included.","parameters":{"type":"object","properties":{"job_id":{"type":"string"},"action":{"enum":["status","wait","cancel"],"type":"string"},"wait_ms":{"type":"integer","minimum":1,"maximum":MAX_JOB_WAIT_MS,"description":"Only for wait. Return current status when this waiting budget expires; does not stop the job."}},"required":["action","job_id"],"additionalProperties":false}})
 }
 
-pub(super) fn failure(msg: &str) -> ToolExecResult {
+pub(crate) fn failure(msg: &str) -> ToolExecResult {
     ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(msg) }
 }
 
@@ -79,9 +84,12 @@ fn durable_control(store: Option<&harness_store::Store>, sid: &str, id: &JobId, 
     }).ok().flatten().and_then(|s| serde_json::from_str::<Value>(&s).ok());
     let Some(mut data) = data else { return failure("Unknown background job in this session"); };
     if action == "cancel" { return ToolExecResult::ok_readonly(json!({"job_id":id,"cancellation_requested":false}).to_string()); }
-    if action == "wait" {
-        data["output"] = json!(data["output_refs"][0]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()));
+    if data.get("job").is_none() {
+        data["job"] = json!({"job_id":id,"kind":data["job_kind"],"state":data["status"],"command":data["command"]});
     }
+    data["output"] = if action == "wait" {
+        json!(data["output_refs"][0]["blake3"].as_str().and_then(|hash| store.get_blob(hash).ok().flatten()).map(|b| String::from_utf8_lossy(&b).into_owned()))
+    } else { Value::Null };
     ToolExecResult::ok_readonly(data.to_string())
 }
 
@@ -89,7 +97,13 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
     let Some(id) = args["job_id"].as_str().map(JobId::new) else { return failure("job_id is required"); };
     let action = args["action"].as_str().unwrap_or("");
     if !matches!(action, "status" | "wait" | "cancel") { return failure("Use action status, wait, or cancel"); }
-    if !jobs.is_bridge_background(&id) {
+    let deadline = if let Some(value) = args.get("wait_ms") {
+        let Some(ms) = value.as_u64().filter(|ms| action == "wait" && (1..=MAX_JOB_WAIT_MS).contains(ms)) else {
+            return failure("wait_ms is only valid for wait and must be between 1 and 600000");
+        };
+        Some(Instant::now() + Duration::from_millis(ms))
+    } else { None };
+    if !jobs.owns_session(sid) || !jobs.is_bridge_background(&id) {
         return durable_control(store, sid, &id, action);
     }
     if action == "cancel" {
@@ -113,6 +127,19 @@ pub(crate) async fn control(store: Option<&harness_store::Store>, sid: &str, job
         tokio::select! {
             biased;
             _ = cancel.cancelled() => return failure("Turn cancelled"),
+            _ = async {
+                match deadline {
+                    Some(at) => tokio::time::sleep_until(at).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                // Settlement wins if it completed while the wait timer was waking up.
+                if jobs.is_settled(&id) { continue; }
+                return match jobs.get(&id) {
+                    Some(record) => ToolExecResult::ok_readonly(json!({"job":record,"output":null,"wait_timed_out":true}).to_string()),
+                    None => durable_control(store, sid, &id, action),
+                };
+            },
             _ = updates.changed() => {},
         }
     }
@@ -125,13 +152,24 @@ pub(crate) async fn dispatch(
 ) -> Option<(ToolExecResult, bool)> {
     if !matches!(name, "bash" | "run_code") { return None; }
     let background = args.as_object_mut().and_then(|a| a.remove("background"));
-    let fail = |msg| Some((failure(msg), true));
+    let fail = |msg| Some((failure(msg), false));
     if background.as_ref().is_some_and(|v| !v.is_boolean()) { return fail("background must be a boolean"); }
+    let wait = args.as_object_mut().and_then(|a| a.remove("foreground_wait_ms"));
+    if wait.is_some() && background.is_some() {
+        return fail("foreground_wait_ms cannot be combined with background");
+    }
+    let wait_budget = match wait {
+        Some(ref value) => match value.as_u64().filter(|ms| (1..=MAX_FOREGROUND_WAIT_MS).contains(ms)) {
+            Some(ms) => Duration::from_millis(ms),
+            None => return fail("foreground_wait_ms must be between 1 and 600000"),
+        },
+        None => auto_after,
+    };
     let timeout = args["timeout_ms"].as_u64();
     let explicit_bg = background == Some(Value::Bool(true));
     let context = turn.zip(runner.bridge_job_registry());
     if background == Some(Value::Bool(false)) || context.is_none() {
-        if explicit_bg { return fail("Background jobs are unavailable for this turn"); }
+        if explicit_bg || wait.is_some() { return fail("Background jobs are unavailable for this turn"); }
         if name == "run_code" && timeout.is_some_and(|t| t > FRONT_RUN_CODE_MS) {
             return fail("Foreground run_code exceeds 600000 ms; use background:true and retrieve its output with job(wait)");
         }
@@ -141,26 +179,35 @@ pub(crate) async fn dispatch(
         return fail("timeout_ms must be between 1 and 86400000");
     }
     let (turn, jobs) = context.unwrap();
+    if (explicit_bg || wait.is_some()) && !jobs.has_durable_owner() {
+        return fail("Background jobs are unavailable without a durable session owner");
+    }
     if cancel.is_cancelled() || turn.parent.is_cancelled() { return fail("Turn cancelled"); }
     let token = CancellationToken::new();
-    let job_cancel = CancelToken::new();
+    let execution = harness_tools::jobs::JobExecution::default();
+    let job_cancel = CancelToken::new().with_job_execution(execution.clone());
     let linked = token.clone();
     job_cancel.register_abort_hook(move || linked.cancel());
-    let id = jobs.register_bridge_job(
+    let started = Instant::now();
+    let Some(id) = jobs.admit_bridge_call(
         if name == "bash" { JobKind::Exec } else { JobKind::RunCode },
-        command_summary(name, args).unwrap_or_else(|| name.to_owned()), job_cancel, &turn.run_id,
-    );
+        command_summary(name, args).unwrap_or_else(|| name.to_owned()), job_cancel, &turn.run_id, call_id,
+    ) else { return fail("Managed queue is full or this tool call is already active; tool was not started"); };
     if explicit_bg {
-        if let Err(error) = jobs.promote(&id) {
-            jobs.finish_job(&id, JobState::Failed, None, Vec::new(), Some(json!(error.to_string())));
-            return fail("Could not persist background job");
+        if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
+        match jobs.promote_with_reason(&id, "explicit") {
+            Ok(true) => {}
+            result => {
+                if let Err(error) = result { eprintln!("could not persist bridge job {id}: {error}"); }
+                jobs.finish_job(&id, JobState::Failed, None, Vec::new(), None);
+                return fail("Could not register a durable background job; tool was not started");
+            }
         }
     }
-    let started = Instant::now();
     let progress = harness_tools::jobs::JobOutputTail::default();
     let full_output = Arc::new(Mutex::new(None));
     let exec_status = Arc::new(Mutex::new(None));
-    let context = RunningJob { id: id.clone(), progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
+    let context = RunningJob { id: id.clone(), origin: turn.run_id(), execution, progress: progress.clone(), full_output: full_output.clone(), exec_status: exec_status.clone() };
     let call_id = call_id.clone();
     let name = name.to_owned();
     let mut args = args.clone();
@@ -192,9 +239,10 @@ pub(crate) async fn dispatch(
         tokio::select! {
             biased;
             outcome = &mut worker => return Some((outcome.unwrap_or_else(|_| failure("Tool worker failed")), false)),
-            _ = tokio::time::sleep_until(started+auto_after) => {},
+            _ = tokio::time::sleep_until(started + wait_budget) => {},
         }
-        match jobs.promote(&id) {
+        if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
+        match jobs.promote_with_reason(&id, "foreground_timeout") {
             Ok(true) => {},
             Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
             Err(error) => {
@@ -203,7 +251,10 @@ pub(crate) async fn dispatch(
             }
         }
     }
-    Some((ToolExecResult::ok_readonly(json!({"job_id":id,"status":"running",
-        "elapsed_ms":started.elapsed().as_millis(), "output_summary":progress.summary(),
-        "next":"Use job(action: status | wait | cancel, job_id) to query, get the full result, or cancel. Completion wakes the session."}).to_string()), true))
+    Some((ToolExecResult::ok_readonly(json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
+        "promoted":!explicit_bg, "timed_out":!explicit_bg, "foreground_timed_out":!explicit_bg,
+        "detach_reason":if explicit_bg { "explicit" } else { "foreground_timeout" },
+        "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
+        "output_summary":progress.summary(),
+        "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."}).to_string()), true))
 }

@@ -362,6 +362,9 @@ impl SessionRunCodeHost {
         if matches!(tool, "browser" | "h.browser") {
             return browser::call_sync(self, args, cancel);
         }
+        if matches!(tool, "bash" | "h.bash") && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some()) {
+            return Err(ToolsError::InvalidArgument("Nested h.bash cannot use background or foreground_wait_ms; set foreground_wait_ms on run_code instead".to_owned()));
+        }
         if !is_supported_gateway_tool(tool) {
             return Err(ToolsError::CapabilityUnsupported(format!(
                 "CAPABILITY_UNSUPPORTED: tool '{tool}' is not supported"

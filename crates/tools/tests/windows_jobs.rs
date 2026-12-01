@@ -29,10 +29,19 @@ mod windows_job_fixture;
 
 #[test]
 fn promoted_bash_keeps_the_original_process_and_captured_output() {
-    use harness_tools::{execute_bash, jobs::JobOutputTail, JobKind, JobRegistry};
-    let temp = TempDir::new().unwrap();
-    let jobs = JobRegistry::default();
+    use harness_tools::{execute_bash, jobs::{JobExecution, JobOutputTail}, JobKind};
+    let fixture = TestFixture::new();
+    let store = fixture.open_store();
+    let mut gateway = ToolGateway::new(&fixture.workspace_root, store.clone(), HarnessFeatures::default());
+    let (_, session) = gateway.bootstrap_session().unwrap();
+    store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+            VALUES('test-run',?1,1,'med','test','m','medium','succeeded','{}','{}',0)", [session.as_str()])?;
+        Ok(())
+    }).unwrap();
+    let jobs = gateway.jobs().clone();
     let token = CancelToken::new();
+    let token = token.with_job_execution(JobExecution::default());
     let id = jobs.register_bridge_job(JobKind::Exec, "promote same executable".into(), token.clone(), "test-run");
     let tail = JobOutputTail::default();
     let (shell, cmd) = if cfg!(windows) {
@@ -42,7 +51,7 @@ fn promoted_bash_keeps_the_original_process_and_captured_output() {
     };
     std::thread::scope(|scope| {
         let opts = BashOptions { shell, timeout_ms: Some(20_000), cancel: Some(token.with_job_output(tail.clone(), Some(id.clone()))), ..Default::default() };
-        let worker = scope.spawn(|| execute_bash(temp.path(), cmd, opts, &HarnessFeatures::default(), &jobs, None).unwrap());
+        let worker = scope.spawn(|| execute_bash(&fixture.workspace_root, cmd, opts, &HarnessFeatures::default(), &jobs, None).unwrap());
         let deadline = Instant::now() + Duration::from_secs(15);
         while !tail.summary().is_some_and(|s| s.contains("promotion-ready")) {
             assert!(Instant::now() < deadline, "worker did not emit a progress line");

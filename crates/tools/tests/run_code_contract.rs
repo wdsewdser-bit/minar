@@ -374,6 +374,28 @@ fn crash_recovery_respawns_runner_and_mcp_skill_explicitly_unsupported() {
 
 
 #[test]
+fn nested_bash_keeps_its_own_hard_limit_and_returns_a_command_result() {
+    let (_dir, ws, mut gw) = new_gateway_harness();
+    let mut runner = RunCodeRunner::new(RunCodeConfig::default());
+    let (cmd, shell) = if cfg!(windows) {
+        ("Start-Sleep -Seconds 2; Set-Content nested-late.txt late", "power_shell")
+    } else {
+        ("sleep 2; echo late > nested-late.txt", "sh")
+    };
+    let script = format!("const nested = await h.bash({}, {{shell:{}, timeout_ms:150}}); return {{nested, still_running:true}};",
+        serde_json::json!(cmd), serde_json::json!(shell));
+    let outcome = runner.exec("nested-hard-only", &script, Some(8000), None, &mut gw).unwrap();
+    assert!(outcome.ok, "{:?}", outcome.error);
+    assert_eq!(outcome.value["nested"]["status"], "timed_out");
+    assert_eq!(outcome.value["nested"]["timed_out"], true);
+    // The existing BashResult has a foreground tracking ID, not a promotion receipt.
+    assert!(outcome.value["nested"]["job_id"].is_string());
+    assert!(outcome.value["nested"].get("background").is_none());
+    assert_eq!(outcome.value["still_running"], true);
+    assert!(!ws.join("nested-late.txt").exists());
+}
+
+#[test]
 fn overall_timeout_aborts_inflight_bash_job_and_prevents_late_write() {
     let (_dir, ws, mut gw) = new_gateway_harness();
     let mut runner = RunCodeRunner::new(RunCodeConfig::default());

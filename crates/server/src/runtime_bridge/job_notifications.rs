@@ -120,9 +120,9 @@ impl NotificationWorker {
 
 /// A persisted native job has no process owner after service restart.
 pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Result<()> {
-    let interrupted = store.write_with(|tx, _| {
+    store.write_with(|tx, _| {
         let jobs = {
-            let mut query = tx.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,json_extract(j.spec_json,'$.command') FROM job j JOIN session s ON s.id=j.session_id WHERE j.state='running' AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'")?;
+            let mut query = tx.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,json_extract(j.spec_json,'$.command') FROM job j JOIN session s ON s.id=j.session_id WHERE j.state IN ('queued','running') AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'")?;
             let rows = query.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?,r.get::<_,Option<String>>(4)?)))?;
             rows.collect::<std::result::Result<Vec<_>,_>>()?
         };
@@ -133,10 +133,29 @@ pub(super) fn recover_bridge_jobs(store: &Store, dispatcher: &Dispatcher) -> Res
             tx.execute("UPDATE job SET state='uncertain',result_json=?2,updated_at_ms=?3 WHERE id=?1", (id,payload.to_string(),now))?;
             harness_store::enqueue_job_notification_in_tx(tx,&format!("notif-job-{id}"),sid,"job.bridge",&payload.to_string(),now)?;
         }
-        Ok(jobs)
+        Ok(())
     })?;
-    for (id, sid, run, kind, command) in interrupted {
-        append_observed_event(dispatcher,&sid,"job.changed",Some(&run),json!({"job_id":id,"kind":kind,"state":"interrupted","background":true,"origin_run_id":run,"command_summary":command}),None,auth::now_ms());
+    // A crash after the row and notification commit may have skipped the UI event.
+    // Reconcile from the durable outcome; this never starts or reattaches a process.
+    let missing = store.read_with(|conn| {
+        let mut query = conn.prepare("SELECT j.id,j.session_id,j.parent_run_id,j.kind,j.result_json,j.updated_at_ms
+            FROM job j JOIN session s ON s.id=j.session_id
+            WHERE j.state NOT IN ('queued','running') AND j.result_json IS NOT NULL
+              AND json_extract(j.spec_json,'$.bridge_background')=1 AND s.state<>'deleted'
+              AND NOT EXISTS (SELECT 1 FROM event e WHERE e.stream_id=j.session_id AND e.type='job.changed'
+                AND json_extract(e.payload_json,'$.job_id')=j.id AND json_extract(e.payload_json,'$.background')=1
+                AND json_extract(e.payload_json,'$.state')=json_extract(j.result_json,'$.status'))")?;
+        let rows = query.query_map([], |row| Ok((row.get::<_,String>(0)?, row.get::<_,String>(1)?,
+            row.get::<_,String>(2)?, row.get::<_,String>(3)?, row.get::<_,String>(4)?, row.get::<_,i64>(5)?)))?;
+        Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+    })?;
+    for (id, sid, run, kind, data, at_ms) in missing {
+        let result: Value = serde_json::from_str(&data)?;
+        append_observed_event(dispatcher, &sid, "job.changed", Some(&run), json!({
+            "job_id":id,"kind":kind,"state":result["status"],"background":true,"origin_run_id":run,
+            "command_summary":result["command"],"output_summary":result["summary"],"exit_code":result["exit_code"],
+            "output_refs":result.get("output_refs").cloned().unwrap_or_else(|| json!([])),
+        }), Some(format!("ev-job-recovered-{id}")), at_ms);
     }
     Ok(())
 }
@@ -527,6 +546,157 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn real_run_code_soft_wait_keeps_one_execution_and_hard_watchdog_still_wins() {
+        use crate::agy_mcp::jobs::{self, TurnJobs};
+        let f = Fixture::new();
+        let sid = f.create();
+        f.service.ensure_session(&sid).unwrap();
+        seed_origin(&f, &sid, "script-origin");
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
+        *runner.policy_id.lock().unwrap() = "auto_approve".into();
+        let parent = CancellationToken::new();
+        let turn = TurnJobs::new("script-origin".into(), &parent);
+        let (cmd, shell) = if cfg!(windows) {
+            ("while (!(Test-Path release-script)) { Start-Sleep -Milliseconds 25 }; Write-Output same-script", "power_shell")
+        } else {
+            ("while [ ! -f release-script ]; do sleep 0.025; done; echo same-script", "sh")
+        };
+        let mut args = json!({
+            "code":format!("await h.write('script-once.txt','once'); console.log('live script output'); return await h.bash({}, {{shell: {}, timeout_ms:15000}});", json!(cmd), json!(shell)),
+            "rationale":"Verify the same script survives foreground detachment", "foreground_wait_ms":600000, "timeout_ms":20000,
+        });
+        let launched = {
+            let runner = runner.clone();
+            tokio::spawn(async move {
+                jobs::dispatch(runner, Some(&turn), &CallId::new("soft-script"), "run_code", &mut args,
+                    CancellationToken::new(), Duration::from_secs(300)).await.unwrap()
+            })
+        };
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while !root.join("script-once.txt").is_file() && !launched.is_finished() {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        }).await.unwrap();
+        assert!(root.join("script-once.txt").is_file() && !launched.is_finished());
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_millis(600001)).await;
+        tokio::time::resume();
+        let (receipt, detached) = tokio::time::timeout(Duration::from_secs(5), launched).await.unwrap().unwrap();
+        assert!(detached && !receipt.is_error, "{}", receipt.output);
+        let receipt: Value = serde_json::from_str(&receipt.output).unwrap();
+        assert_eq!(receipt["detach_reason"], "foreground_timeout");
+        let id = receipt["job_id"].as_str().unwrap();
+        // The write is attributed while the batch is still live, not only after commit.
+        let attributed: i64 = f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM file_change WHERE json_extract(metadata_json,'$.bridge_job_id')=?1 AND json_extract(metadata_json,'$.origin_run_id')='script-origin'",
+            [id], |row| row.get(0))?)).unwrap();
+        assert_eq!(attributed, 1);
+        parent.cancel();
+        std::fs::write(root.join("release-script"), "").unwrap();
+        let query = json!({"job_id":id,"action":"wait"});
+        let result = tokio::time::timeout(Duration::from_secs(10), jobs::control(Some(&f.service.store), &sid,
+            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let result: Value = serde_json::from_str(&result.output).unwrap();
+        assert_eq!(result["job"]["state"], "succeeded");
+        assert!(result["output"].as_str().unwrap().contains("same-script"));
+        assert_eq!(std::fs::read_to_string(root.join("script-once.txt")).unwrap(), "once");
+        let count: i64 = f.service.store.read_with(|c| Ok(c.query_row(
+            "SELECT COUNT(*) FROM file_change WHERE path_key='script-once.txt'", [], |row| row.get(0))?)).unwrap();
+        assert_eq!(count, 1, "the script must not be replayed after detachment");
+        assert!(f.service.store.get_job_notification(&format!("notif-job-{id}")).unwrap().is_some());
+
+        let turn = TurnJobs::new("script-origin".into(), &CancellationToken::new());
+        let strict = runner.execute_in_turn(&RunId::new("script-origin"), CallId::new("strict-script"), "run_code".into(), json!({
+            "code":"try { await h.bash('echo not executed', {foreground_wait_ms:1}); return 'unexpected'; } catch (e) { return e.code; }",
+            "timeout_ms":2000, "background":false, "rationale":"Verify strict run_code does not grant nested background capability",
+        }), CancellationToken::new()).await;
+        assert!(!strict.is_error, "{}", strict.output);
+        let strict: Value = serde_json::from_str(&strict.output).unwrap();
+        assert_eq!(strict["value"], "INVALID_ARGUMENT");
+        assert!(strict.get("job_id").is_none());
+
+        let mut hard_args = json!({"code":"while (true) {}", "timeout_ms":400, "foreground_wait_ms":10000,
+            "rationale":"Verify the hard watchdog terminates a running script"});
+        let (hard, detached) = tokio::time::timeout(Duration::from_secs(9), jobs::dispatch(runner.clone(), Some(&turn),
+            &CallId::new("hard-first"), "run_code", &mut hard_args, CancellationToken::new(), Duration::from_secs(300))).await.unwrap().unwrap();
+        assert!(!detached && hard.is_error && hard.output.contains("TIMEOUT"), "{}", hard.output);
+        let explicit_args = json!({"code":"while (true) {}", "timeout_ms":400, "background":true,
+            "rationale":"Verify detached jobs retain their hard watchdog"});
+        let mut input = explicit_args;
+        let (explicit, detached) = jobs::dispatch(runner.clone(), Some(&turn), &CallId::new("hard-detached"), "run_code",
+            &mut input, CancellationToken::new(), Duration::from_secs(300)).await.unwrap();
+        assert!(detached && !explicit.is_error, "{}", explicit.output);
+        let explicit: Value = serde_json::from_str(&explicit.output).unwrap();
+        assert_eq!(explicit["detach_reason"], "explicit");
+        assert_eq!(explicit["promoted"], false);
+        assert_eq!(explicit["foreground_timed_out"], false);
+        let query = json!({"job_id":explicit["job_id"],"action":"wait"});
+        let terminal = tokio::time::timeout(Duration::from_secs(9), jobs::control(Some(&f.service.store), &sid,
+            &runner.jobs, &query, CancellationToken::new())).await.unwrap();
+        let terminal: Value = serde_json::from_str(&terminal.output).unwrap();
+        assert_eq!(terminal["job"]["state"], "timed_out", "{terminal}");
+        drop(runner);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn bridge_recovery_reconciles_notification_and_terminal_event_failpoints() {
+        let f = Fixture::new();
+        let sid = f.create();
+        seed_origin(&f, &sid, "fault-origin");
+        let store = &f.service.store;
+        let jobs = JobRegistry::new(Some(store.clone()));
+        jobs.attach_session(harness_types::SessionId::new(&sid), None);
+        let register = || {
+            let id = jobs.register_bridge_job(JobKind::RunCode, "test crash window".into(), CancelToken::new(), "fault-origin");
+            assert!(jobs.promote(&id).unwrap());
+            id
+        };
+        // Promotion must fail closed without a durably owned origin; no worker is launched here.
+        let unowned = jobs.register_bridge_job(JobKind::RunCode, "missing origin".into(), CancelToken::new(), "missing-run");
+        assert!(!jobs.promote(&unowned).unwrap());
+        jobs.finish_job(&unowned, JobState::Failed, None, vec![], None);
+        let root = f.service.resolve_workspace_path("isolated").unwrap();
+        std::fs::write(root.join("crash-side-effect.txt"), "written once").unwrap();
+        let before_notification = register();
+        store.write_with(|tx, _| {
+            tx.execute_batch("CREATE TRIGGER fail_bridge_notice BEFORE INSERT ON job_notification
+                WHEN NEW.kind='job.bridge' BEGIN SELECT RAISE(ABORT, 'failpoint: before terminal and notification commit'); END;")?;
+            Ok(())
+        }).unwrap();
+        jobs.finish_job_with_result(&before_notification, JobState::Succeeded, None, vec![], None, Some("not committed".into()), 0);
+        assert!(store.get_job_notification(&format!("notif-job-{before_notification}")).unwrap().is_none());
+        store.write_with(|tx,_| { tx.execute_batch("DROP TRIGGER fail_bridge_notice")?; Ok(()) }).unwrap();
+
+        let before_event = register();
+        store.write_with(|tx, _| {
+            tx.execute_batch("CREATE TRIGGER fail_bridge_event BEFORE INSERT ON event WHEN NEW.type='job.changed'
+                AND json_extract(NEW.payload_json,'$.state')='succeeded'
+                BEGIN SELECT RAISE(ABORT, 'failpoint: after terminal and notification commit'); END;")?;
+            Ok(())
+        }).unwrap();
+        jobs.finish_job_with_result(&before_event, JobState::Succeeded, None, vec![], None, Some("committed once".into()), 0);
+        let notice_id = format!("notif-job-{before_event}");
+        let original = store.get_job_notification(&notice_id).unwrap().unwrap();
+        store.write_with(|tx,_| { tx.execute_batch("DROP TRIGGER fail_bridge_event")?; Ok(()) }).unwrap();
+        assert!(!f.events(&sid,"job.changed").iter().any(|ev| ev["job_id"]==before_event.as_str() && ev["state"]=="succeeded"));
+        drop(jobs);
+        let restarted = f.restart();
+        recover_bridge_jobs(store, &restarted.dispatcher).unwrap();
+        let receipt = store.get_job_notification(&format!("notif-job-{before_notification}")).unwrap().unwrap();
+        assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["status"], "interrupted");
+        let retained = store.get_job_notification(&notice_id).unwrap().unwrap();
+        assert_eq!(original.payload, retained.payload);
+        assert_eq!(std::fs::read_to_string(root.join("crash-side-effect.txt")).unwrap(), "written once");
+        for (id, state) in [(before_notification, "interrupted"), (before_event, "succeeded")] {
+            let events = f.events(&sid,"job.changed");
+            assert_eq!(events.iter().filter(|ev| ev["job_id"]==id.as_str() && ev["state"]==state).count(), 1);
+        }
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn no_op_files_rewind_preserves_cancelled_job_notification() {
         let f = Fixture::new();
         let sid = f.create();
@@ -634,7 +804,7 @@ mod tests {
 
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), origin: RunId::new("before-B"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("late-write"),"run_code".into(),json!({"code":"return await h.write('late.txt', 'before B');","rationale":"Verify restoration of a journalled file written before the checkpoint"}), CancellationToken::new())).await;
 
         assert_eq!(result.applied_file_changes,1,"{}",result.output);
@@ -697,7 +867,7 @@ mod tests {
         assert!(jobs.promote(&job).unwrap());
         let runner = f.service.sessions.lock().unwrap()[&sid].session_tool_runner.clone();
         *runner.policy_id.lock().unwrap() = "auto_approve".into();
-        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
+        let scope = crate::agy_mcp::jobs::RunningJob { id: job.clone(), origin: RunId::new("before-wake"), execution: Default::default(), progress: Default::default(), full_output: Default::default(), exec_status: Default::default() };
         let result = crate::agy_mcp::jobs::RUNNING_JOB.scope(scope, runner.execute(CallId::new("wake-write"), "run_code".into(),
             json!({"code":"return await h.write('wake.txt', 'keep this');","rationale":"Journal a background write before the wake starts"}), CancellationToken::new())).await;
         assert_eq!(result.applied_file_changes, 1, "{}", result.output);

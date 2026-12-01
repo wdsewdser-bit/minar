@@ -9,7 +9,7 @@ use std::time::Duration;
 use harness_store::{
     EvidenceAnchor, EvidenceHandleMeta, EvidenceSlice, EvidenceSliceRequest, HandleEvidenceSlice, Store, StoreError,
 };
-use harness_types::{BlobRef, HarnessFeatures, RejectionCode, SessionId, WorkspaceId};
+use harness_types::{BlobRef, HarnessFeatures, JobId, RejectionCode, RunId, SessionId, WorkspaceId};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
@@ -131,6 +131,7 @@ pub struct WorkspaceWriteLease<'a> {
 struct ActiveBatch {
     batch_id: u64,
     options: BatchOptions,
+    bridge_origin: Option<(JobId, RunId)>,
     entry_indices: Vec<usize>,
     touched_files: Vec<TouchedFile>,
     changes: Vec<FileMutationResult>,
@@ -812,11 +813,12 @@ impl ToolGateway {
 
         // 第一阶段：写盘前先持久化写前 BLAKE3 快照与 phase='prepared' 审计记录。
         // Phase 1: Persist pre-write BLAKE3 snapshot & phase='prepared' before modifying disk.
-        let entry_idx = self.journal.prepare_change(
+        let entry_idx = self.journal.prepare_change_with_origin(
             batch_id,
             &prepared.wp,
             ChangeOperation::Replace,
             Some(&prepared.before_bytes),
+            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
         )?;
         let change_id = self.journal.entries()[entry_idx].change_id.to_string();
 
@@ -919,11 +921,12 @@ impl ToolGateway {
 
         // 第一阶段：持久化写前快照与 phase='prepared'。
         // Phase 1: Persist pre-write snapshot and phase='prepared'.
-        let entry_idx = self.journal.prepare_change(
+        let entry_idx = self.journal.prepare_change_with_origin(
             batch_id,
             &prepared.wp,
             prepared.operation,
             prepared.before_bytes.as_deref(),
+            self.active_batch.as_ref().and_then(|b| b.bridge_origin.clone()),
         )?;
         let change_id = self.journal.entries()[entry_idx].change_id.to_string();
 
@@ -1002,6 +1005,12 @@ impl ToolGateway {
     /// 开启文件修改批次（批次内不中途预检，commit_batch 时统一双层预检）。
     /// Begin a file-mutation batch (preflight is deferred until commit_batch).
     pub fn begin_batch(&mut self, options: BatchOptions) -> Result<u64, ToolsError> {
+        self.begin_batch_with_origin(options, None)
+    }
+
+    pub fn begin_batch_with_origin(
+        &mut self, options: BatchOptions, bridge_origin: Option<(JobId, RunId)>,
+    ) -> Result<u64, ToolsError> {
         if self.active_batch.is_some() {
             return Err(ToolsError::InvalidArgument(
                 "a batch is already active on this ToolGateway".to_owned(),
@@ -1011,6 +1020,7 @@ impl ToolGateway {
         self.active_batch = Some(ActiveBatch {
             batch_id,
             options,
+            bridge_origin,
             entry_indices: Vec::new(),
             touched_files: Vec::new(),
             changes: Vec::new(),

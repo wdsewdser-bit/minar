@@ -841,6 +841,7 @@ mod win_impl {
         let deadline = config
             .deadline
             .unwrap_or_else(|| started + config.timeout);
+        let _job_execution = cancel.start_job_execution(deadline);
         let deadline_mono_ms = started_mono_ms.saturating_add(
             if config.deadline.is_some() {
                 deadline.saturating_duration_since(started).as_millis() as u64
@@ -1189,6 +1190,7 @@ mod unix_impl {
     ) -> io::Result<ProcessTreeOutcome> {
         let started = Instant::now();
         let deadline = config.deadline.unwrap_or_else(|| started + config.timeout);
+        let _job_execution = cancel.start_job_execution(deadline);
         if cancel.is_cancelled() {
             return Ok(ProcessTreeOutcome {
                 status: ProcessTreeStatus::Cancelled,

@@ -493,6 +493,7 @@ impl RunCodeRunner {
 
         let call_start = Instant::now();
         let js_deadline = call_start + Duration::from_millis(js_timeout_ms);
+        let _job_execution = cancel.as_ref().and_then(|token| token.start_job_execution(js_deadline));
         let outer_deadline = js_deadline + self.config.extra_grace_timeout;
 
         let watchdog_done = Arc::new((Mutex::new(false), Condvar::new()));

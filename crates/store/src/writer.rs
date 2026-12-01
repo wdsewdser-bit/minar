@@ -6,7 +6,7 @@ use std::thread::{self, JoinHandle};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use harness_types::{
-    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId,
+    BlobRef, CallId, ChangeId, CheckpointId, CommandId, DeviceId, DeviceScope, EventId, JobId,
     MessageId, OperationId, RevertMode, RunId, SessionId, StreamId, Tier, WorkspaceId,
 };
 use rusqlite::{
@@ -1234,6 +1234,14 @@ impl Store {
     }
 
     pub fn record_file_change(&self, req: RecordFileChangeRequest) -> Result<u64, StoreError> {
+        self.record_file_change_with_origin(req, None)
+    }
+
+    /// Record the prospective bridge owner in the same transaction as the pre-write row.
+    /// It may never become a durable job if the execution finishes in the foreground.
+    pub fn record_file_change_with_origin(
+        &self, req: RecordFileChangeRequest, origin: Option<(JobId, RunId)>,
+    ) -> Result<u64, StoreError> {
         validate_file_change_params(&req)?;
         let normalized_path_key = normalize_workspace_path_key(&req.path_key)?;
         self.write_with_config(move |tx, cfg, created| {
@@ -1314,7 +1322,7 @@ impl Store {
                 params![next_seq, req.session_id.as_str()],
             )?;
 
-            let fc_payload = serde_json::json!({
+            let mut fc_payload = serde_json::json!({
                 "change_id": req.change_id.as_str(),
                 "workspace_id": req.workspace_id.as_str(),
                 "path_key": &normalized_path_key,
@@ -1322,8 +1330,13 @@ impl Store {
                 "before_blake3": &before_blake3,
                 "after_blake3": &after_blake3,
                 "call_id": req.call_id.as_ref().map(|c| c.as_str()),
-            })
-            .to_string();
+            });
+            let metadata = if let Some((job, run)) = origin {
+                fc_payload["bridge_job_id"] = serde_json::json!(job);
+                fc_payload["origin_run_id"] = serde_json::json!(run);
+                serde_json::json!({"bridge_job_id":job,"origin_run_id":run}).to_string()
+            } else { "{}".to_owned() };
+            let fc_payload = fc_payload.to_string();
             tx.execute(
                 "INSERT INTO event (
                     event_id, stream_id, seq, type, event_version, at_ms, payload_json
@@ -1348,7 +1361,7 @@ impl Store {
                     operation, before_exists, before_blob_hash, before_blake3,
                     after_exists, after_blob_hash, after_blake3,
                     unified_diff, metadata_json, phase, prepared_gseq, completed_gseq
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, '{}', ?15, ?16, ?17)",
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18)",
                 params![
                     req.change_id.as_str(),
                     req.workspace_id.as_str(),
@@ -1364,6 +1377,7 @@ impl Store {
                     after_blob_hash,
                     after_blake3,
                     req.unified_diff,
+                    metadata,
                     req.phase,
                     gseq as i64,
                     completed_gseq,

@@ -4,7 +4,7 @@
 use std::collections::{HashMap, VecDeque};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use harness_store::{AppendEventRequest, IdempotentCommand, Store};
 use harness_types::events::{JobNotificationPayload, PersistentEvent};
@@ -38,6 +38,27 @@ impl JobOutputTail {
     }
 }
 
+/// The underlying execution stops being promotable once it returns or its hard
+/// clock runs out, even if process cleanup or tool settlement is still in flight.
+#[derive(Clone, Default)]
+pub struct JobExecution(Arc<Mutex<ExecutionPhase>>);
+
+#[derive(Default)]
+enum ExecutionPhase {
+    #[default]
+    Waiting,
+    RunningUntil(Instant),
+    Finished,
+}
+
+pub(crate) struct JobExecutionGuard(JobExecution);
+
+impl Drop for JobExecutionGuard {
+    fn drop(&mut self) {
+        *self.0.0.lock().unwrap() = ExecutionPhase::Finished;
+    }
+}
+
 type AbortHook = Box<dyn FnOnce() + Send>;
 
 #[derive(Default)]
@@ -59,6 +80,7 @@ pub struct CancelToken {
     inner: Arc<CancelInner>,
     pub(crate) job_output: Option<JobOutputTail>,
     pub(crate) managed_bash: Option<JobId>,
+    execution: Option<JobExecution>,
 }
 
 impl Default for CancelToken {
@@ -86,6 +108,7 @@ impl CancelToken {
             }),
             job_output: None,
             managed_bash: None,
+            execution: None,
         }
     }
 
@@ -93,6 +116,17 @@ impl CancelToken {
         self.job_output = Some(tail);
         self.managed_bash = bash;
         self
+    }
+
+    pub fn with_job_execution(mut self, execution: JobExecution) -> Self {
+        self.execution = Some(execution);
+        self
+    }
+
+    pub(crate) fn start_job_execution(&self, deadline: Instant) -> Option<JobExecutionGuard> {
+        let execution = self.execution.as_ref()?;
+        *execution.0.lock().unwrap() = ExecutionPhase::RunningUntil(deadline);
+        Some(JobExecutionGuard(execution.clone()))
     }
 
     /// 触发取消并立即执行所有已登记的中止回调（幂等）。
@@ -241,6 +275,8 @@ struct JobSessionContext {
 
 // One registry is owned by each session. Only durable, settled bridge jobs enter this LRU.
 const TERMINAL_BRIDGE_CACHE_LIMIT: usize = 128;
+const ACTIVE_BRIDGE_SESSION_LIMIT: usize = 32;
+const ACTIVE_BRIDGE_WORKSPACE_LIMIT: usize = 128;
 
 struct JobEntry {
     record: JobRecord,
@@ -249,6 +285,7 @@ struct JobEntry {
     result: Option<String>,
     result_ref: Option<BlobRef>,
     origin_run: Option<String>,
+    call_id: Option<CallId>,
     settled: bool,
 }
 
@@ -302,13 +339,13 @@ impl JobRegistry {
     /// 注册一个后台作业并分配唯一 JobId（完成时写入 job_notification 并唤醒会话）。
     /// Register a background job and allocate a unique JobId (notifies session on completion).
     pub fn register_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
-        self.register_job_with_mode(kind, command, cancel, true)
+        self.register_job_with_mode(kind, command, cancel, true, None, None).expect("unmanaged registration")
     }
 
     /// 注册一个同步前台作业（仅记录与发射 job.changed，不额外排队完成通知回合）。
     /// Register a synchronous foreground job (emits job.changed without queueing a follow-up notification turn).
     pub fn register_foreground_job(&self, kind: JobKind, command: impl Into<String>, cancel: CancelToken) -> JobId {
-        self.register_job_with_mode(kind, command, cancel, false)
+        self.register_job_with_mode(kind, command, cancel, false, None, None).expect("unmanaged registration")
     }
 
     fn register_job_with_mode(
@@ -317,7 +354,9 @@ impl JobRegistry {
         command: impl Into<String>,
         cancel: CancelToken,
         background: bool,
-    ) -> JobId {
+        origin_run: Option<&str>,
+        call_id: Option<&CallId>,
+    ) -> Option<JobId> {
         let seq = JOB_SEQ.fetch_add(1, Ordering::Relaxed);
         let job_id = JobId::new(crate::journal::persistent_id(&format!("job-{}",kind.as_str()),seq));
         let now_ms = now_unix_ms();
@@ -333,6 +372,17 @@ impl JobRegistry {
         };
         {
             let mut map = self.jobs.lock().unwrap_or_else(|e| e.into_inner());
+            if let (Some(run), Some(call)) = (origin_run, call_id) {
+                let mut active = map.values().filter(|entry| !entry.settled && entry.origin_run.is_some());
+                let mut count = 0;
+                if active.any(|entry| {
+                    count += 1;
+                    count >= ACTIVE_BRIDGE_SESSION_LIMIT
+                        || (entry.origin_run.as_deref() == Some(run) && entry.call_id.as_ref() == Some(call))
+                }) {
+                    return None;
+                }
+            }
             map.insert(
                 job_id.as_str().to_owned(),
                 JobEntry {
@@ -341,13 +391,14 @@ impl JobRegistry {
                     background,
                     result: None,
                     result_ref: None,
-                    origin_run: None,
+                    origin_run: origin_run.map(str::to_owned),
+                    call_id: call_id.cloned(),
                     settled: false,
                 },
             );
         }
         self.emit_job_changed(&record, Vec::new(), None);
-        job_id
+        Some(job_id)
     }
 
     /// 更新作业 PID / Update the root OS PID associated with a tracked job.
@@ -374,26 +425,58 @@ impl JobRegistry {
 
     /// Allocate the stable identity before launching. Promotion never restarts the worker.
     pub fn register_bridge_job(&self, kind: JobKind, summary: String, cancel: CancelToken, run: &str) -> JobId {
-        let id = self.register_job_with_mode(kind, summary, cancel, false);
-        self.jobs.lock().unwrap().get_mut(id.as_str()).unwrap().origin_run = Some(run.to_owned());
-        id
+        self.register_job_with_mode(kind, summary, cancel, false, Some(run), None).expect("internal registration")
+    }
+
+    pub fn admit_bridge_call(
+        &self, kind: JobKind, summary: String, cancel: CancelToken, run: &str, call: &CallId,
+    ) -> Option<JobId> {
+        self.register_job_with_mode(kind, summary, cancel, false, Some(run), Some(call))
     }
 
     pub fn promote(&self, id: &JobId) -> Result<bool, harness_store::StoreError> {
+        self.promote_with_reason(id, "foreground_timeout")
+    }
+
+    pub fn has_durable_owner(&self) -> bool {
+        self.store.is_some() && self.session_ctx.lock().unwrap().is_some()
+    }
+
+    pub fn owns_session(&self, session: &str) -> bool {
+        self.session_ctx.lock().unwrap().as_ref().is_some_and(|ctx| ctx.session_id.as_str() == session)
+    }
+
+    pub fn promote_with_reason(&self, id: &JobId, reason: &str) -> Result<bool, harness_store::StoreError> {
         let mut jobs = self.jobs.lock().unwrap();
         let Some(entry) = jobs.get_mut(id.as_str()) else { return Ok(false); };
         if entry.background { return Ok(true); }
         let Some(run) = entry.origin_run.as_ref() else { return Ok(false); };
         if entry.record.state.is_terminal() || entry.cancel.is_cancelled() { return Ok(false); }
-        if let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) {
+        if let Some(execution) = &entry.cancel.execution {
+            match *execution.0.lock().unwrap() {
+                ExecutionPhase::Finished => return Ok(false),
+                ExecutionPhase::RunningUntil(deadline) if Instant::now() >= deadline => return Ok(false),
+                _ => {}
+            }
+        }
+        let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else { return Ok(false); };
+        {
             let sid = ctx.session_id.to_string();
             let run = run.clone();
             let r = entry.record.clone();
-            store.write_with(move |tx, _| {
-                tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms) VALUES (?1,?2,?3,?4,'running',?5,?6,?7)",
-                    (r.job_id.as_str(), sid, run, r.kind.as_str(), json!({"bridge_background":true,"command":r.command}).to_string(), r.created_at_ms, now_unix_ms()))?;
-                Ok(())
+            let reason = reason.to_owned();
+            let call = entry.call_id.clone();
+            let persisted = store.write_with(move |tx, _| {
+                let inserted = tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+                     SELECT ?1,?2,?3,?4,'running',?5,?6,?7 FROM run
+                     JOIN session owner ON owner.id=run.session_id WHERE run.id=?3 AND owner.id=?2 AND owner.state<>'deleted'
+                     AND (SELECT COUNT(*) FROM job j JOIN session s ON s.id=j.session_id
+                       WHERE s.workspace_id=owner.workspace_id AND j.state IN ('queued','running')
+                         AND json_extract(j.spec_json,'$.bridge_background')=1) < ?8",
+                    (r.job_id.as_str(), sid, run, r.kind.as_str(), json!({"bridge_background":true,"command":r.command,"detach_reason":reason,"call_id":call}).to_string(), r.created_at_ms, now_unix_ms(), ACTIVE_BRIDGE_WORKSPACE_LIMIT))?;
+                Ok(inserted != 0)
             })?;
+            if !persisted { return Ok(false); }
         }
         entry.background = true;
         let snapshot = entry.record.clone();
@@ -451,6 +534,7 @@ impl JobRegistry {
             (entry.record.clone(), entry.background, entry.origin_run.clone())
         };
         let mut cacheable = false;
+        let mut publish_terminal = true;
         let notify = if background && snapshot.state.is_terminal() {
             if let Some(run) = origin_run.as_deref() {
                 let result_ref = self.store.as_ref().zip(result.as_deref()).and_then(|(store, output)| {
@@ -471,13 +555,16 @@ impl JobRegistry {
                     }
                 }
                 let (persisted, notify) = self.finish_bridge_job(&snapshot, run, &output_refs, result.as_deref(), applied_file_changes);
+                publish_terminal = persisted;
                 cacheable = persisted && output_is_durable;
                 notify
             } else {
                 self.enqueue_completion_notification(&snapshot, &output_refs, error.as_ref())
             }
         } else { false };
-        self.emit_job_changed_inner(&snapshot, output_refs, error, origin_run.as_deref(), background && origin_run.is_some(), result.as_deref());
+        if publish_terminal {
+            self.emit_job_changed_inner(&snapshot, output_refs, error, origin_run.as_deref(), background && origin_run.is_some(), result.as_deref());
+        }
         {
             let mut jobs = self.jobs.lock().unwrap();
             if !background && origin_run.is_some() && snapshot.state.is_terminal() {
@@ -779,7 +866,17 @@ impl JobRegistry {
 fn durable_job_releases_large_text_but_wait_can_reload_it() {
     let temp = tempfile::tempdir().unwrap();
     let store = Store::open(harness_store::StoreConfig::new(temp.path())).unwrap();
+    store.write_with(|tx, _| {
+            tx.execute_batch("INSERT INTO workspace(id,path_display,path_key,created_at_ms) VALUES('work','.','.',0);
+                INSERT INTO stream(id,kind) VALUES('jobs','session');
+                INSERT INTO session(id,workspace_id,title,backend_id,model_id,features_json,policy_json,settings_json,state,created_at_ms,updated_at_ms)
+                    VALUES('jobs','work','Jobs','test','m','{}','{}','{}','idle',0,0);
+                INSERT INTO run(id,session_id,epoch_no,tier,backend_id,model_id,thinking_level,state,budget_json,authorization_json,started_at_ms)
+                    VALUES('test','jobs',1,'med','test','m','medium','succeeded','{}','{}',0);")?;
+        Ok(())
+    }).unwrap();
     let registry = JobRegistry::new(Some(store));
+    registry.attach_session(SessionId::new("jobs"), None);
     let id = registry.register_bridge_job(JobKind::RunCode,"large output".into(),CancelToken::new(),"test");
     assert!(registry.promote(&id).unwrap());
     let output = "中".repeat(60_000);
@@ -791,6 +888,29 @@ fn durable_job_releases_large_text_but_wait_can_reload_it() {
         assert!(entry.result_ref.is_some());
     }
     assert_eq!(registry.result(&id).unwrap().1.as_deref(),Some(output.as_str()));
+
+    // A hard deadline can win even while the worker has not yet reported a
+    // terminal result (for example while a child process tree is cleaning up).
+    let execution = JobExecution::default();
+    let cancel = CancelToken::new().with_job_execution(execution);
+    let raced = registry.register_bridge_job(JobKind::RunCode, "hard deadline".into(), cancel.clone(), "test");
+    let running = cancel.start_job_execution(Instant::now());
+    assert!(!registry.promote(&raced).unwrap());
+    drop(running);
+    registry.finish_job(&raced, JobState::TimedOut, None, vec![], None);
+    assert!(!registry.promote(&raced).unwrap());
+    assert!(registry.get(&raced).is_none());
+
+    // Promotion wins before successful completion; a later foreground interrupt
+    // or a repeated terminal callback must not alter that result.
+    let cancel = CancelToken::new();
+    let raced = registry.register_bridge_job(JobKind::RunCode, "promote first".into(), cancel.clone(), "test");
+    assert!(registry.promote(&raced).unwrap());
+    registry.cancel_if_foreground(&raced);
+    assert!(!cancel.is_cancelled());
+    registry.finish_job(&raced, JobState::Succeeded, None, vec![], None);
+    registry.finish_job(&raced, JobState::Cancelled, None, vec![], None);
+    assert_eq!(registry.get(&raced).unwrap().state, JobState::Succeeded);
 }
 
 pub(crate) fn now_unix_ms() -> i64 {
