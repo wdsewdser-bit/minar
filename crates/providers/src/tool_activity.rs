@@ -36,6 +36,11 @@ impl ToolActivity {
         });
     }
 
+    pub async fn wait_inactive(&self) {
+        let mut rx = self.0.subscribe();
+        let _ = rx.wait_for(|state| state.active == 0).await;
+    }
+
     pub async fn wait_idle_timeout(&self, timeout: Duration) {
         let mut rx = self.0.subscribe();
         let start = Instant::now();

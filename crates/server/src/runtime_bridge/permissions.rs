@@ -22,17 +22,36 @@ impl PermissionManager {
     pub fn with_clock(dispatcher: Dispatcher, clock: Arc<dyn harness_types::Clock>) -> Self {
         Self {
             dispatcher,
-            entries: Mutex::new(HashMap::new()),
-            always_rules: Mutex::new(BTreeSet::new()),
+            entries: Default::default(),
+            always_rules: Default::default(),
+            background_child: None,
             clock,
         }
+    }
+
+    pub(super) fn for_background_child(&self, parent: &str, child: &str) -> Self {
+        Self {
+            dispatcher: self.dispatcher.clone(), entries: self.entries.clone(), always_rules: self.always_rules.clone(),
+            clock: self.clock.clone(), background_child: Some((parent.to_owned(), child.to_owned())),
+        }
+    }
+
+    pub(super) fn cancel_background_child(&self, child: &str) {
+        let ids: Vec<_> = self.entries.lock().expect("permissions").iter()
+            .filter(|(_, entry)| entry.background_child.as_deref() == Some(child) && entry.resolved_decision.is_none())
+            .map(|(id, _)| id.clone()).collect();
+        for id in ids { self.resolve_cancelled(&id); }
+    }
+
+    fn approval_session<'a>(&'a self, session_id: &'a str) -> &'a str {
+        self.background_child.as_ref().map_or(session_id, |(parent, _)| parent)
     }
 
     pub fn has_always_rule(&self, session_id: &str, action: &str) -> bool {
         self.always_rules
             .lock()
             .expect("always_rules")
-            .contains(&(session_id.to_owned(), action.to_owned()))
+            .contains(&(self.approval_session(session_id).to_owned(), action.to_owned()))
     }
 
     pub fn request_permission(
@@ -61,6 +80,8 @@ impl PermissionManager {
         oneshot::Receiver<PermissionDecisionKind>,
         tokio::time::Instant,
     )> {
+        let session_id = self.approval_session(session_id);
+        let background_child = self.background_child.as_ref().map(|(_, child)| child.clone());
         let permission_id = format!("perm_{}", auth::random_secret()?);
         let (tx, rx) = oneshot::channel();
         let now = self.clock.now_ms();
@@ -70,6 +91,7 @@ impl PermissionManager {
         let payload = json!({
             "permission_id": permission_id,
             "call_id": call_id,
+            "background_child_id": background_child,
             "action": action,
             "resources": resources,
             "preview": preview,
@@ -90,6 +112,7 @@ impl PermissionManager {
             permission_id.clone(),
             PendingPermission {
                 session_id: session_id.to_owned(),
+                background_child,
                 action: action.to_owned(),
                 waiter: Some(tx),
                 resolved_decision: None,

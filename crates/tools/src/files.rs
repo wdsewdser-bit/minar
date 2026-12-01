@@ -1,10 +1,12 @@
 //! 工作区文件读写、搜索（h.read / h.grep / h.edit / h.write）、BLAKE3 修订校验与 similar 内存 Diff。
 //! Workspace file ops (h.read / h.grep / h.edit / h.write), BLAKE3 rev CAS, and similar in-memory diff.
 
+use std::collections::HashMap;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, LazyLock, Mutex, Weak};
 
 use harness_types::RejectionCode;
 use ignore::WalkBuilder;
@@ -43,6 +45,40 @@ fn fire_test_cancel_hook(stage: &str) {
 fn fire_test_cancel_hook(_stage: &str) {}
 
 static TMP_WRITE_SEQ: AtomicU64 = AtomicU64::new(1);
+type PathWriteLocks = Mutex<HashMap<PathBuf, Weak<Mutex<()>>>>;
+static PATH_WRITE_LOCKS: LazyLock<PathWriteLocks> = LazyLock::new(Mutex::default);
+
+fn canonical_lock_parent(path: &Path) -> std::io::Result<PathBuf> {
+    let path = if path.as_os_str().is_empty() { Path::new(".") } else { path };
+    match fs::canonicalize(path) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            match (path.parent(), path.file_name()) {
+                (Some(parent), Some(leaf)) => Ok(canonical_lock_parent(parent)?.join(leaf)),
+                _ => Err(error),
+            }
+        }
+        result => result,
+    }
+}
+
+/// Take this lock across a pathname's revision check and mutation. Do not nest it
+/// around helpers such as atomic_write_bytes_cas that already take the same lock.
+pub fn file_write_lock(path: &Path) -> Result<Arc<Mutex<()>>, ToolsError> {
+    let parent = path.parent().ok_or_else(|| {
+        ToolsError::InvalidArgument(format!("path {} has no parent directory", path.display()))
+    })?;
+    let key = canonical_lock_parent(parent)?.join(path.file_name().ok_or_else(|| {
+        ToolsError::InvalidArgument(format!("path {} has no file name", path.display()))
+    })?);
+    #[cfg(windows)]
+    let key = PathBuf::from(key.to_string_lossy().to_lowercase());
+    let mut locks = PATH_WRITE_LOCKS.lock().unwrap_or_else(|e| e.into_inner());
+    locks.retain(|_, lock| lock.strong_count() != 0);
+    if let Some(lock) = locks.get(&key).and_then(Weak::upgrade) { return Ok(lock); }
+    let lock = Arc::new(Mutex::new(()));
+    locks.insert(key, Arc::downgrade(&lock));
+    Ok(lock)
+}
 const MAX_GREP_FILE_BYTES: u64 = 2 * 1024 * 1024;
 const MAX_GLOB_EXPANSIONS: usize = 256;
 
@@ -1404,6 +1440,10 @@ fn atomic_write_bytes_inner(
         f.sync_all()?;
         drop(f);
 
+        // Different gateways share the check-and-rename critical section for this path.
+        fire_test_cancel_hook("before_atomic_path_lock");
+        let lock = file_write_lock(abs_path)?;
+        let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
         // 在 rename 前最后一刻无条件复核目标与写前快照一致，关闭 prepare I/O 窗口期的 TOCTOU 竞态。
         // Unconditionally re-verify disk state matches expected_before_blake3 right before rename.
         if verify_cas {
@@ -1464,6 +1504,7 @@ fn atomic_write_bytes_inner(
             }
         }
 
+        fire_test_cancel_hook("before_atomic_rename");
         fs::rename(&tmp_path, abs_path)?;
         Ok(())
     })();
@@ -1472,6 +1513,50 @@ fn atomic_write_bytes_inner(
         let _ = fs::remove_file(&tmp_path);
     }
     write_res
+}
+
+#[test]
+fn atomic_writes_to_one_path_serialize_revision_check_and_rename() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("shared.txt");
+    fs::write(&path, b"old").unwrap();
+    let rev = compute_blake3(b"old").0;
+    let (held, holding) = mpsc::channel();
+    let (release, resume) = mpsc::channel();
+    let first = {
+        let path = path.clone();
+        let rev = rev.clone();
+        std::thread::spawn(move || {
+            TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage| {
+                if stage == "before_atomic_rename" {
+                    held.send(()).unwrap();
+                    let _ = resume.recv_timeout(Duration::from_secs(10));
+                }
+            })));
+            atomic_write_bytes_cas(&path, Some(&rev), b"first")
+        })
+    };
+    holding.recv_timeout(Duration::from_secs(10)).unwrap();
+    let (attempt, attempting) = mpsc::channel();
+    let (compared, comparing) = mpsc::channel();
+    let alias = dir.path().join(".").join("shared.txt");
+    let second = std::thread::spawn(move || {
+        TEST_CANCEL_HOOK.with(|slot| *slot.borrow_mut() = Some(Box::new(move |stage| {
+            if stage == "before_atomic_path_lock" { attempt.send(()).unwrap(); }
+            if stage == "before_atomic_rename" { compared.send(()).unwrap(); }
+        })));
+        atomic_write_bytes_cas(&alias, Some(&rev), b"second")
+    });
+    attempting.recv_timeout(Duration::from_secs(10)).unwrap();
+    let second_checked_early = comparing.recv_timeout(Duration::from_millis(100)).is_ok();
+    release.send(()).unwrap();
+    first.join().unwrap().unwrap();
+    assert!(!second_checked_early, "second writer checked the old revision before the first renamed");
+    assert_eq!(second.join().unwrap().unwrap_err().rejection_code(), Some(RejectionCode::StaleRevision));
+    assert_eq!(fs::read(path).unwrap(), b"first");
 }
 
 /// 原子删除磁盘文件（不存在则忽略）/ Remove a file on disk if it exists.

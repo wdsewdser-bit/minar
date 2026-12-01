@@ -1461,6 +1461,86 @@ async fn revert_multi_file_partial_io_error_stops_remaining_and_commits_restored
     assert_eq!(phase_of("c.txt"), harness_types::events::FileChangePhase::Applied);
 }
 
+#[test]
+fn revert_conflicts_on_interleaved_parent_and_child_journals() {
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("chain-parent");
+    let wid = WorkspaceId::new("chain-workspace");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    let child = SessionId::new("chain-child");
+    let other = SessionId::new("chain-other");
+    for session in [&child, &other] {
+        store.create_session(CreateSessionRequest {
+            session_id: session.clone(), workspace_id: wid.clone(), title: "chain fixture".into(),
+            baseline_tier: Tier::Med, backend_id: "test-provider".into(), model_id: "test-model".into(),
+            features_json: json!({}), policy_json: json!({}), settings_json: json!({}),
+            created_at_ms: 100, event_id: EventId::new(format!("created-{session}")), command: None,
+        }).unwrap();
+    }
+    store.write_with(|tx,_| { tx.execute("UPDATE session SET parent_session_id='chain-parent' WHERE id='chain-child'", [])?; Ok(()) }).unwrap();
+    for (index, (name, first)) in [("parent.txt", &sid), ("child.txt", &child)].into_iter().enumerate() {
+        let i = 3 * index as u64;
+        record_disk_and_store_write(&store, &wid, first, &root, name, "replace", Some(b"base"), Some(b"ours-1"), i+1, true);
+        record_disk_and_store_write(&store, &wid, &other, &root, name, "replace", Some(b"ours-1"), Some(b"other"), i+2, true);
+        record_disk_and_store_write(&store, &wid, &sid, &root, name, "replace", Some(b"other"), Some(b"ours-2"), i+3, true);
+    }
+    record_disk_and_store_write(&store, &wid, &child, &root, "clean.txt", "create", None, Some(b"clean"), 7, true);
+    let outcome = execute_store_revert_with_hook(&store, &RevertRequest {
+        session_id: sid, target: RevertTarget::Seq(1), mode: RevertMode::FilesOnly,
+        workspace_root: Some(root.clone()), context_revert_mode: ContextRevertMode::Truncate,
+        expected_seq: None, operation_id: None,
+    }, &test_context_config(200_000, ContextLimits::default()), &HarnessFeatures::default(), None).unwrap();
+    let report = outcome.file_report.unwrap();
+    assert_eq!(report.restored_paths, vec!["clean.txt"]);
+    assert_eq!(report.conflicts.iter().map(|c| c.path_display.as_str()).collect::<Vec<_>>(), vec!["child.txt", "parent.txt"]);
+    assert!(report.conflicts.iter().all(|c| c.code == RejectionCode::RestoreExternalModified && c.reason.contains("discontinuous")));
+    for name in ["child.txt", "parent.txt"] { assert_eq!(fs::read(root.join(name)).unwrap(), b"ours-2"); }
+}
+
+#[test]
+fn revert_delete_waits_for_the_shared_path_writer_and_rechecks() {
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    struct Ready(mpsc::Sender<()>);
+    impl RestoreApplyHook for Ready {
+        fn before_apply(&self, _: &Path) -> std::io::Result<()> { self.0.send(()).unwrap(); Ok(()) }
+    }
+    let tmp = TempDir::new().unwrap();
+    let root = tmp.path().join("workspace");
+    fs::create_dir_all(&root).unwrap();
+    let sid = SessionId::new("locked-delete");
+    let wid = WorkspaceId::new("locked-delete-ws");
+    let store = init_store_and_session(tmp.path(), &root, &sid, &wid);
+    record_disk_and_store_write(&store, &wid, &sid, &root, "created.txt", "create", None, Some(b"original"), 1, true);
+    let path = root.canonicalize().unwrap().join("created.txt");
+    let lock = harness_tools::files::file_write_lock(&path).unwrap();
+    let guard = lock.lock().unwrap();
+    let (ready, at_apply) = mpsc::channel();
+    let (done, complete) = mpsc::channel();
+    let restore = std::thread::spawn(move || {
+        let result = execute_store_revert_with_hook(&store, &RevertRequest {
+            session_id: sid, target: RevertTarget::Seq(1), mode: RevertMode::FilesOnly,
+            workspace_root: Some(root), context_revert_mode: ContextRevertMode::Truncate,
+            expected_seq: None, operation_id: None,
+        }, &test_context_config(200_000, ContextLimits::default()), &HarnessFeatures::default(), Some(Arc::new(Ready(ready))));
+        let _ = done.send(());
+        result
+    });
+    at_apply.recv_timeout(Duration::from_secs(10)).unwrap();
+    let completed_while_locked = complete.recv_timeout(Duration::from_millis(150)).is_ok();
+    let untouched = fs::read(&path).as_deref().ok() == Some(&b"original"[..]);
+    fs::write(&path, b"concurrent writer").unwrap();
+    drop(guard);
+    let report = restore.join().unwrap().unwrap().file_report.unwrap();
+    assert!(!completed_while_locked && untouched);
+    assert_eq!(report.conflicts.len(), 1);
+    assert_eq!(report.conflicts[0].code, RejectionCode::RestoreExternalModified);
+    assert_eq!(fs::read(&path).unwrap(), b"concurrent writer");
+}
+
 #[tokio::test]
 async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() {
     struct RaceModifyHook {

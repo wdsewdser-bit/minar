@@ -29,6 +29,7 @@ import {
   mergeChildEvents,
   mergeSubagentItems,
   subagentStateLabel,
+  restartChildPollOnDispatch,
 } from "./subagentCore.ts";
 import {
   HarnessRpcClient,
@@ -123,7 +124,8 @@ export function App() {
     // Refs can be assigned before Solid inserts this subtree into the document.
     if (container && content) onCleanup(followTimeline(container, content));
   });
-  const [childView, setChildView] = createSignal<{ id: string; loading: boolean; events: DurableEvent[]; error?: string }>();
+  const [childView, setChildView] = createSignal<{ id: string; parentId?: string; loading: boolean; events: DurableEvent[]; error?: string }>();
+  const [stoppingChild, setStoppingChild] = createSignal<string>();
   const [subagentsBySession, setSubagentsBySession] = createSignal<Record<string, SubagentItem[]>>({});
   const [subagentCountsBySession, setSubagentCountsBySession] = createSignal<Record<string, number>>({});
   const [subagentListOpen, setSubagentListOpen] = createSignal(false);
@@ -269,6 +271,10 @@ export function App() {
             const sid = note.event.stream_id;
             if (sid && sid === state().activeSessionId) {
               if (subagentListOpen()) void refreshSubagents(sid);
+              restartChildPollOnDispatch(note.event, childView(), id => {
+                clearChildPoll();
+                void pollChildSession(id, childPollGen);
+              });
             }
           }
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
@@ -807,7 +813,10 @@ export function App() {
   const scheduleChildPoll = (id: string, gen: number) => {
     if (childPollGen !== gen || childView()?.id !== id) return;
     const current = childView();
-    if (!current || buildChildSessionView(current.events).finished) return;
+    if (!current) return;
+    // 父会话显示运行中时继续轮询：续用的新事件可能尚未写入 / Keep polling while the parent reports a (resumed) run.
+    const item = activeSubagents().find(child => child.child_id === id);
+    if (item?.state !== "running" && (buildChildSessionView(current.events).finished || item?.background)) return;
     childPollTimer = setTimeout(() => void pollChildSession(id, gen), 800);
   };
 
@@ -831,19 +840,28 @@ export function App() {
   }
 
   // 按需逐块加载子会话，运行中自动增量轮询 / Load child session incrementally and auto-poll while running.
-  async function openChildSession(id: string) {
+  async function stopChildSession(parentId: string, id: string) {
+    setStoppingChild(id);
+    try {
+      await safeRpc(() => client.call("session.subagent_stop", { session_id: parentId, subagent_id: id }));
+    } finally {
+      setStoppingChild(undefined);
+    }
+  }
+
+  async function openChildSession(id: string, parentId = state().activeSessionId ?? undefined) {
     clearChildPoll();
     const gen = childPollGen;
-    setChildView({ id, loading: true, events: [] });
+    setChildView({ id, parentId, loading: true, events: [] });
     try {
       const events = await readSessionEventsSince(client, id, "0", () => childPollGen === gen && childView()?.id === id);
       if (childPollGen !== gen || childView()?.id !== id) return;
       const merged = mergeChildEvents([], events);
-      setChildView({ id, loading: false, events: merged });
+      setChildView({ id, parentId, loading: false, events: merged });
       scheduleChildPoll(id, gen);
     } catch (error) {
       if (childPollGen === gen && childView()?.id === id) {
-        setChildView({ id, loading: false, events: [], error: String(error) });
+        setChildView({ id, parentId, loading: false, events: [], error: String(error) });
       }
     }
   }
@@ -1351,7 +1369,7 @@ export function App() {
   );
 
   const stopButton = (extraClass = "") => (
-    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={stopping() || !running() || isUnsupported("turn.interrupt")} title={isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合" : "当前没有运行中的回合"} onClick={handleStopRun}>
+    <button type="button" class={`stop-btn ${running() ? "active" : ""} ${extraClass}`} disabled={stopping() || !running() || isUnsupported("turn.interrupt")} title={isUnsupported("turn.interrupt") ? "当前服务不支持停止" : running() ? "停止当前回合（后台子代理继续运行）" : "当前没有运行中的回合"} onClick={handleStopRun}>
       <Icon name="stop" size={14} /><span class="stop-text">{stopping() ? "正在停止…" : isUnsupported("turn.interrupt") ? "停止不可用" : "停止"}</span>
     </button>
   );
@@ -1732,22 +1750,40 @@ export function App() {
 
         <Show when={childView()}>{view => {
           const data = createMemo(() => buildChildSessionView(view().events));
+          const item = () => activeSubagents().find(child => child.child_id === view().id);
+          // 父会话的状态优先：续用的新一轮写入前，子会话末尾仍是上一轮终态 / The parent state wins while a resumed round is not yet written.
+          const status = () => item()?.state ?? (data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus ?? "failed") : "running");
           return (
             <Dialog title="子会话记录" wide onClose={closeChildSession}
               footer={<>
-                <button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id)}>刷新</button>
+                <Show when={status() === "running" && view().parentId && !isUnsupported("session.subagent_stop")}>
+                  <button type="button" class="btn-secondary" disabled={stoppingChild() === view().id} onClick={() => void stopChildSession(view().parentId!, view().id)}>停止子代理</button>
+                </Show>
+                <button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id, view().parentId)}>刷新</button>
                 <button type="button" class="btn-primary" onClick={closeChildSession}>关闭</button>
               </>}>
               <div class="child-session-head">
-                <span class={`subagent-badge state-${data().finished ? (data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus === "cancelled" ? "cancelled" : "failed") : "running"}`}>
-                  <Show when={!data().finished && !view().loading && !view().error}><span class="spinner sm" aria-hidden="true" /></Show>
-                  <span>{data().finished ? subagentStateLabel(data().terminalStatus === "succeeded" ? "completed" : data().terminalStatus) : "运行中 · 自动更新中"}</span>
+                <span class={`subagent-badge state-${status()}`}>
+                  <Show when={status() === "running" && !view().loading && !view().error}><span class="spinner sm" aria-hidden="true" /></Show>
+                  <span>{status() === "running" ? "运行中 · 自动更新中" : subagentStateLabel(status())}</span>
                 </span>
                 <Show when={data().modelLabel}><span class="subagent-model mono">{data().modelLabel}</span></Show>
               </div>
               <Show when={!view().loading} fallback={<p class="muted">正在读取…</p>}>
                 <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
                   <div class="child-session-view">
+                    <For each={data().earlier}>{(round, index) => (
+                      <details class="child-session-section">
+                        <summary>之前第 {index() + 1} 轮 · {subagentStateLabel(round.terminalStatus === "succeeded" ? "completed" : round.terminalStatus ?? "failed")}</summary>
+                        <pre class="child-session-pre">{round.taskText}</pre>
+                        <Show when={round.toolEvents.length > 0}>
+                          <ToolContentReader.Provider value={loadToolContent}>
+                            <ToolActivity events={round.toolEvents} />
+                          </ToolContentReader.Provider>
+                        </Show>
+                        <Show when={round.assistantText}><div class="child-session-md"><Markdown text={round.assistantText} /></div></Show>
+                      </details>
+                    )}</For>
                     <Show when={data().taskText}>
                       <div class="child-session-section">
                         <strong>任务</strong>

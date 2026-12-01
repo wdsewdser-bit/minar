@@ -2,6 +2,7 @@
 use super::*;
 use harness_tools::{CancelToken, JobKind, JobRegistry, JobState};
 use harness_types::JobId;
+use harness_types::RunId;
 use std::time::Duration;
 use tokio::time::Instant;
 
@@ -28,6 +29,8 @@ impl TurnJobs {
     pub(crate) fn new(run_id: String, parent: &CancellationToken) -> Self {
         Self { run_id, parent: parent.clone() }
     }
+
+    pub(super) fn run_id(&self) -> RunId { RunId::new(&self.run_id) }
 }
 
 pub(crate) fn auto_background_after() -> Duration {

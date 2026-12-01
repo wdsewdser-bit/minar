@@ -16,7 +16,7 @@ use harness_context::{
 };
 use harness_store::{FileChangeRecord, Store, StoreError, INLINE_BLOB_THRESHOLD};
 use harness_tools::files::{
-    atomic_remove_file, atomic_write_bytes_cas, resolve_workspace_path,
+    atomic_remove_file, atomic_write_bytes_cas, file_write_lock, resolve_workspace_path,
 };
 use harness_tools::ToolsError;
 use harness_types::events::{
@@ -790,7 +790,9 @@ fn query_file_changes_after_cut(
                  WHERE fc.workspace_id = ?1
                    AND fc.phase != 'restored'
                    AND fc.checkpoint_gseq > ?2
-                   AND (e.stream_id = ?3 OR e.stream_id = 'global')
+                   AND (e.stream_id IN (?3, 'global') OR EXISTS (
+                       SELECT 1 FROM session child WHERE child.id=e.stream_id AND child.parent_session_id=?3
+                   ))
                  ORDER BY fc.prepared_gseq ASC, fc.id ASC",
             )?;
             let mut rows = stmt.query((ws.as_str(), file_change_cut as i64, sid.as_str()))?;
@@ -875,6 +877,20 @@ fn prepare_file_restores(
         group.sort_by(|a, b| a.prepared_gseq.cmp(&b.prepared_gseq).then_with(|| a.id.cmp(&b.id)));
         let first = &group[0];
         let last = &group[group.len() - 1];
+        if let Some(pair) = group.windows(2).find(|pair| {
+            pair[0].after_exists != pair[1].before_exists || pair[0].after_blake3 != pair[1].before_blake3
+        }) {
+            conflicts.push(FileRestoreConflict {
+                change_id: last.id.clone(),
+                path_display: last.path_display.clone(),
+                path_key,
+                expected_after_blake3: last.after_blake3.clone(),
+                actual_disk_blake3: None,
+                reason: format!("discontinuous file change journal between {} and {}; refusing overwrite", pair[0].id, pair[1].id),
+                code: RejectionCode::RestoreExternalModified,
+            });
+            continue;
+        }
 
         let wp = match resolve_workspace_path(workspace_root, &last.path_display) {
             Ok(wp) => wp,
@@ -1075,6 +1091,16 @@ fn apply_prepared_file_restores(
                 }
             }
             None => {
+                // Keep recheck + delete indivisible with respect to other in-process writers.
+                let lock = match file_write_lock(&item.abs_path) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        partial_io_error = Some(err.to_string());
+                        unrestored_paths.extend(prepared[idx..].iter().map(|p| p.path_display.clone()));
+                        break;
+                    }
+                };
+                let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 // 删除分支执行前再复核文件存在性、类型与 BLAKE3 哈希。
                 match fs::symlink_metadata(&item.abs_path) {
                     Ok(meta) => {
@@ -1209,6 +1235,14 @@ fn compensate_restored_files(
             }
             None => {
                 // 回退前磁盘原本无此文件（例如 agent 删除后由回退重建）；补偿需在 CAS 校验后删除它。
+                let lock = match file_write_lock(&item.abs_path) {
+                    Ok(lock) => lock,
+                    Err(err) => {
+                        failures.push((item.path_display.clone(), err.to_string()));
+                        continue;
+                    }
+                };
+                let _path_guard = lock.lock().unwrap_or_else(|e| e.into_inner());
                 match fs::symlink_metadata(&item.abs_path) {
                     Ok(meta) => {
                         if is_reparse_or_symlink(&meta) || meta.is_dir() || !meta.is_file() {
@@ -1288,12 +1322,22 @@ pub fn execute_store_revert_with_hook(
     features: &HarnessFeatures,
     hook: Option<Arc<dyn RestoreApplyHook>>,
 ) -> Result<RevertOutcome, RuntimeError> {
+    Ok(execute_store_revert_inner(store, req, Some((context_cfg, features)), hook)?
+        .expect("applying a revert returns an outcome"))
+}
+
+/// Validate the same plan used by apply, without changing disk or context.
+pub fn preflight_store_revert(store: &Store, req: &RevertRequest) -> Result<(), RuntimeError> {
+    execute_store_revert_inner(store, req, None, None).map(|_| ())
+}
+
+fn execute_store_revert_inner(
+    store: &Store,
+    req: &RevertRequest,
+    apply: Option<(&ContextAssemblyConfig, &HarnessFeatures)>,
+    hook: Option<Arc<dyn RestoreApplyHook>>,
+) -> Result<Option<RevertOutcome>, RuntimeError> {
     let resolved = resolve_target_from_store(store, &req.session_id, &req.target)?;
-    let operation_id = req
-        .operation_id
-        .clone()
-        .unwrap_or_else(|| OperationId(next_uid("op-revert")));
-    let now_ms = now_unix_ms();
 
     // 预检前置：动磁盘之前校验 expected_seq 与流存在性。
     if let Some(exp) = req.expected_seq {
@@ -1327,7 +1371,9 @@ pub fn execute_store_revert_with_hook(
         let unreachable: bool = store.read_with(|c| Ok(c.query_row(
             "SELECT EXISTS(SELECT 1 FROM file_change fc JOIN event source ON source.gseq=fc.prepared_gseq
              WHERE fc.workspace_id=?1 AND fc.phase='restored' AND fc.completed_gseq>?2
-             AND (source.stream_id=?3 OR source.stream_id='global')
+             AND (source.stream_id IN (?3,'global') OR EXISTS (
+                 SELECT 1 FROM session child WHERE child.id=source.stream_id AND child.parent_session_id=?3
+             ))
               AND fc.checkpoint_gseq <= ?2)",
              (resolved.workspace_id.as_str(), resolved.file_change_cut, req.session_id.as_str()), |r| r.get(0),
          )?))?;
@@ -1409,22 +1455,24 @@ pub fn execute_store_revert_with_hook(
             }
         }
 
-        let next_epoch = latest_ctx.tower_state.epoch_no + 1;
-        let mut target_state = target_ctx.tower_state;
-        target_state.epoch_no = next_epoch;
-        target_state.epoch_id = EpochId(format!("epoch-{next_epoch}"));
-        let mut tower_engine = TowerEngine::from_snapshot(context_cfg.clone(), target_state);
-        if !tower_engine.state().pinned_items.is_empty()
-            || !tower_engine.state().notes.is_empty()
-            || !tower_engine.state().chapter_cards.is_empty()
-            || !tower_engine.state().hot_files.is_empty()
-            || !tower_engine.state().recent_skeletal_history.is_empty()
-        {
-            tower_engine.rebuild_sealed_layer3(features, &base_active_messages);
-        } else {
-            tower_engine.state_mut().sealed_layer3_text = None;
+        if let Some((context_cfg, features)) = apply {
+            let next_epoch = latest_ctx.tower_state.epoch_no + 1;
+            let mut target_state = target_ctx.tower_state;
+            target_state.epoch_no = next_epoch;
+            target_state.epoch_id = EpochId(format!("epoch-{next_epoch}"));
+            let mut tower_engine = TowerEngine::from_snapshot(context_cfg.clone(), target_state);
+            if !tower_engine.state().pinned_items.is_empty()
+                || !tower_engine.state().notes.is_empty()
+                || !tower_engine.state().chapter_cards.is_empty()
+                || !tower_engine.state().hot_files.is_empty()
+                || !tower_engine.state().recent_skeletal_history.is_empty()
+            {
+                tower_engine.rebuild_sealed_layer3(features, &base_active_messages);
+            } else {
+                tower_engine.state_mut().sealed_layer3_text = None;
+            }
+            rebuilt_tower_state = tower_engine.state().clone();
         }
-        rebuilt_tower_state = tower_engine.state().clone();
     }
 
     let context_changed = do_context && latest_ctx.window_messages.iter().map(|m|&m.id).collect::<Vec<_>>()
@@ -1434,6 +1482,9 @@ pub fn execute_store_revert_with_hook(
         return Err(RuntimeError::InvalidArgument("NOTHING_TO_REVERT: 没有可回退的内容".into()));
     }
 
+    if apply.is_none() { return Ok(None); }
+    let operation_id = req.operation_id.clone().unwrap_or_else(|| OperationId(next_uid("op-revert")));
+    let now_ms = now_unix_ms();
     // 全部只读预检已通过，现在才执行 CAS 磁盘恢复与删除复核。
     let (planned_restores, file_report) = match prepared_files {
         Some((prepared, initial_conflicts)) => {
@@ -1795,7 +1846,7 @@ pub fn execute_store_revert_with_hook(
         }
     };
 
-    Ok(RevertOutcome {
+    Ok(Some(RevertOutcome {
         session_id: req.session_id.clone(),
         mode: req.mode,
         resolved_checkpoint_id: resolved.checkpoint_id,
@@ -1816,7 +1867,7 @@ pub fn execute_store_revert_with_hook(
         },
         persisted_events,
         operation_id,
-    })
+    }))
 }
 
 /// 在 Store 单写事务中执行事务级 Rewind-Squash（组装 -> 标记已折叠消息 -> 写入 SystemSquash 与检查点）。
@@ -2860,7 +2911,7 @@ pub fn persist_turn_commit(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
 ) -> Result<TurnCommitOutcome, RuntimeError> {
-    persist_turn_commit_with_notifications(store, req, None)
+    persist_turn_commit_with_notifications(store, req, None, Vec::new())
 }
 
 pub(crate) struct NotificationTurnCommit {
@@ -2873,6 +2924,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
     notification: Option<NotificationTurnCommit>,
+    deferred_subagent_receipts: Vec<String>,
 ) -> Result<TurnCommitOutcome, RuntimeError> {
     let sid = req.session_id.clone();
     let run_id = req.run_id.clone();
@@ -3225,6 +3277,9 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 preflight_status,
             };
 
+            for id in deferred_subagent_receipts {
+                harness_store::mark_job_notification_delivered_in_tx(tx, &id, now_ms)?;
+            }
             if let Some(wake) = notification {
                 for id in wake.ids {
                     let job_id: Option<String> = tx.query_row(

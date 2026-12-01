@@ -1,4 +1,5 @@
 import { isServer } from "solid-js/web";
+import { subagentEventState } from "./subagentCore.ts";
 import {For,Show,createContext,createEffect,createMemo,createSignal,onCleanup,useContext} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
@@ -50,11 +51,6 @@ export function toolActivity(events:DurableEvent[]) {
       (e.type==="tool.state"||e.type==="subagent.started"||e.type==="subagent.completed"||e.type==="subagent.failed")
       &&typeof e.data.call_id==="string"
     ) {
-      const extra=
-        e.type==="subagent.started"?{name:"subagent"}
-        :e.type==="subagent.completed"?{name:"subagent",state:"completed"}
-        :e.type==="subagent.failed"?{name:"subagent",state:"failed"}
-        :{};
       const previous = { ...calls.get(e.data.call_id) };
       if (e.data.replay_content_deferred === true || e.data.replay_content_deferred === false) {
         delete previous.output;
@@ -63,8 +59,8 @@ export function toolActivity(events:DurableEvent[]) {
       }
       calls.set(e.data.call_id,{
         ...previous,
-        ...extra,
         ...e.data,
+        ...subagentEventState(previous, e),
         ...(e.type === "tool.state" && (e.data.replay_content_deferred !== undefined ||
           "output" in e.data || "display" in e.data || "error" in e.data) ? {
           replayContent: e.data.replay_content_deferred === true ? { sessionId: e.stream_id, seq: e.seq } : undefined,

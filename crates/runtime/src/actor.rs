@@ -1438,6 +1438,7 @@ enum InFlightPhase {
 struct ActiveTurn {
     run_id: RunId,
     request: TurnRequest,
+    deferred_subagent_receipts: Vec<String>,
     reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
     cancel: CancellationToken,
     phase: InFlightPhase,
@@ -2235,6 +2236,23 @@ where
                 payload: payload.clone(),
             });
         }
+        let mut deferred_subagent_receipts = Vec::new();
+        if queued.request.job_notification_meta.is_none()
+            && queued.request.accepted_message_id.is_some() && self.in_turn_rollover_limit.is_none()
+        {
+            if let Some(store) = &self.store {
+                match store.deferred_subagent_results(self.session_id.as_str()) {
+                    Ok(results) => for (receipt, child, status, output) in results {
+                        user_msg.blocks.push(Block::HarnessNote {
+                            source: "background_subagent".into(),
+                            text: format!("子代理 {child} · {status}\n{output}"),
+                        });
+                        deferred_subagent_receipts.push(receipt);
+                    },
+                    Err(error) => eprintln!("could not offer deferred subagent results for {}: {error}", self.session_id),
+                }
+            }
+        }
         user_msg.is_pinned = self.in_turn_rollover_limit.is_some();
         let mut initial_turn_messages = vec![user_msg];
         let initial_note_blocks: Vec<Block> = queued
@@ -2260,6 +2278,7 @@ where
         let mut turn = ActiveTurn {
             run_id,
             request: queued.request,
+            deferred_subagent_receipts,
             reply: Some(queued.reply),
             cancel,
             phase: InFlightPhase::RunningStep(tokio::spawn(async {
@@ -3521,7 +3540,7 @@ where
                         .expect("active turn always has a start event").clone(),
                     finished: terminal.clone(),
                 });
-                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification) {
+                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification, std::mem::take(&mut turn.deferred_subagent_receipts)) {
                     Ok(outcome) => {
                         turn_messages = commit_req.messages;
                         if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {

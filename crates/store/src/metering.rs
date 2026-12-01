@@ -61,6 +61,8 @@ pub fn project_event_in_tx(
             SELECT ?1,id,epoch_no,COALESCE(?3,active_tier),COALESCE(?4,backend_id),COALESCE(?5,model_id),COALESCE(?6,'off'),'running',?7,?8,?9 FROM session WHERE id=?2
             ON CONFLICT(id) DO NOTHING",
             params![rid,sid,p["tier"].as_str(),p["backend"].as_str(),p["model"].as_str(),p["thinking"].as_str(),p["budget_ref"].to_string(),p["authorization_ref"].to_string(),at])?;
+        tx.execute("UPDATE job SET parent_run_id=?1 WHERE session_id=?2 AND kind='subagent' AND parent_run_id IS NULL
+            AND json_extract(spec_json,'$.origin_run_id')=?1", (rid, sid))?;
     } else if kind == "run.finished" {
         if let Some(rid) = run.or_else(|| p["run_id"].as_str()) {
             tx.execute(

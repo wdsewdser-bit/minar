@@ -245,7 +245,7 @@ function TurnUsageLine(props: { usage?: TurnUsageSummary; quota?: string[] }) {
 
 /** 会话已无运行回合时，仍停在进行中的工具是被中断的 / With no active run, a still-running tool was interrupted. */
 const settledTool = (tool: Record<string, unknown>, idle: boolean) =>
-  idle && (tool.state ?? "running") === "running" ? { ...tool, state: "interrupted" } : tool;
+  idle && tool.background !== true && (tool.state ?? "running") === "running" ? { ...tool, state: "interrupted" } : tool;
 
 function WindowSwitchCard(props: { detail: string }) {
   return (

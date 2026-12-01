@@ -5,9 +5,13 @@ use harness_types::{TokenUsage, WireRequest};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, Ordering};
 
+#[path = "subagent_background_tests.rs"]
+mod background;
+
 enum ScriptAction {
     Events(Vec<ModelEvent>),
     Error(ProviderError),
+    Wait(Arc<tokio::sync::Notify>, Vec<ModelEvent>),
     Hang { cancelled: Arc<AtomicBool>, started: Option<Arc<AtomicBool>> },
 }
 
@@ -95,7 +99,15 @@ impl RequestProvider for RecordingSubagentProvider {
         .unwrap_or_else(|| ScriptAction::Events(vec![ModelEvent::TextDelta { text: "default-ok".into() }]));
 
         Box::pin(async move {
+            let action = match action {
+                ScriptAction::Wait(release, events) => tokio::select! {
+                    _ = release.notified() => ScriptAction::Events(events),
+                    _ = cancel.cancelled() => ScriptAction::Events(Vec::new()),
+                },
+                other => other,
+            };
             match action {
+                ScriptAction::Wait(..) => unreachable!(),
                 ScriptAction::Error(err) => Err(err),
                 ScriptAction::Hang { cancelled: flag, started } => {
                     struct CancelFlagGuard(CancellationToken, Arc<AtomicBool>);
@@ -476,7 +488,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
 
     provider.push_low(tool_call_events(
         "evidence-subagent", "subagent",
-        json!({"brief":"Inspect the fixture", "context":"fresh", "allow_write":false, "timeout_ms":2_000}),
+        json!({"background": false, "brief":"Inspect the fixture", "context":"fresh", "allow_write":false, "timeout_ms":2_000}),
     ));
     provider.push_med(tool_call_events(
         "evidence-read", "read", json!({"path":"timeout-evidence.txt"}),
@@ -523,11 +535,11 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     // 1. Timeout case
     let hung_cancelled = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(hung_cancelled.clone());
-    provider.push_low(tool_call_events("to-1", "subagent", json!({"brief": "check slow thing", "context": "fresh", "timeout_ms": 150})));
+    provider.push_low(tool_call_events("to-1", "subagent", json!({"background": false, "brief": "check slow thing", "context": "fresh", "timeout_ms": 150})));
     // 2. Explicit tier=high + allow_write=true -> must trigger parent permission request on write!
     provider.push_high(tool_call_events("child-w", "write", json!({"path": "sub.txt", "content": "from-high-subagent"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote sub.txt".into() }]);
-    provider.push_low(tool_call_events("hi-1", "subagent", json!({"brief": "write file", "context": "fresh", "tier": "high", "allow_write": true})));
+    provider.push_low(tool_call_events("hi-1", "subagent", json!({"background": false, "brief": "write file", "context": "fresh", "tier": "high", "allow_write": true})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
 
     f.service
@@ -571,7 +583,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     provider.med_scripts.lock().unwrap().push_back(ScriptAction::Hang {
         cancelled: cancel_flag.clone(), started: Some(child_provider_started.clone()),
     });
-    provider.push_low(tool_call_events("can-1", "subagent", json!({"brief": "long wait", "context": "fresh", "timeout_ms": 30000})));
+    provider.push_low(tool_call_events("can-1", "subagent", json!({"background": false, "brief": "long wait", "context": "fresh", "timeout_ms": 30000})));
     f.service
         .turn_send(
             &f.admin,
@@ -605,6 +617,15 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn claude_bridge_subagent_path_works_end_to_end() {
+    exercise_claude_bridge_subagent(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn claude_bridge_background_subagent_wakes_parent_via_mcp() {
+    exercise_claude_bridge_subagent(true).await;
+}
+
+async fn exercise_claude_bridge_subagent(background: bool) {
     let f = Fixture::new();
     let ws = f._dir.path().join("data/workspaces/isolated");
     std::fs::create_dir_all(&ws).unwrap();
@@ -625,12 +646,12 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (r.op !== 'send_turn') return;
   const env = Object.values(p.mcp_servers)[0].env;
   if (p.model === 'claude-low') {
-    const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
+    const prompt = JSON.stringify(p.prompt ?? '');
+    const out = prompt.includes('<task-notification>') ? { ok: true, output: 'NOTIFIED:' + prompt } : await (await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { brief: 'inspect clue.txt', context: 'fresh', allow_write: false } }),
-    });
-    const out = await res.json();
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { ...(__BACKGROUND__ ? {} : {background: false}), brief: 'inspect clue.txt', context: 'fresh', allow_write: false } }),
+    })).json();
     const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
     emit({ type: 'event', event: 'stream_message', data: { type: 'assistant', session_id: 'cb-parent', uuid: 'u1', message: { content: [{ type: 'text', text: reply }] } } });
     emit({ type: 'event', event: 'turn_completed', data: { session_id: 'cb-parent', is_error: false } });
@@ -684,7 +705,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     emit({ type: 'event', event: 'state_changed', data: { to: 'Idle' } });
   }
 });
-"#,
+"#.replace("__BACKGROUND__", if background { "true" } else { "false" }),
     )
     .unwrap();
 
@@ -754,9 +775,23 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         .unwrap();
     let fin = f.finalized(&sid).await;
     let text = fin["text"].as_str().unwrap();
-    assert!(text.contains("PARENT_GOT:CHILD_FOUND:"), "{text}");
+    if background {
+        assert!(text.contains("PARENT_GOT:子代理已在后台派发") && text.contains("[subagent_id:"), "{text}");
+        assert!(!text.contains("CLUE_42"), "{text}");
+        let report = tokio::time::timeout(Duration::from_secs(12), async {
+            loop {
+                if let Some(e) = f.events(&sid, "message.finalized").into_iter().find(|e| {
+                    e["text"].as_str().is_some_and(|text| text.contains("PARENT_GOT:NOTIFIED:"))
+                }) { break e; }
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+        }).await.unwrap();
+        assert!(report["text"].as_str().unwrap().contains("CHILD_FOUND:") && report["text"].as_str().unwrap().contains("CLUE_42"));
+    } else {
+        assert!(text.contains("PARENT_GOT:CHILD_FOUND:"), "{text}");
+        assert!(text.contains("CLUE_42"), "{text}");
+    }
     assert!(!ws.join("never.txt").exists());
-    assert!(text.contains("CLUE_42"), "{text}");
 
     let started = f.events(&sid, "subagent.started");
     assert_eq!(started.len(), 1);
@@ -972,7 +1007,7 @@ async fn subagent_fork_inherits_exact_system_and_tools_and_blocks_child_report_a
     provider.push_low(tool_call_events(
         "fork-sub-1",
         "subagent",
-        json!({ "brief": "check repo layout", "tier": "high", "allow_write": false }),
+        json!({ "background": false, "brief": "check repo layout", "tier": "high", "allow_write": false }),
     ));
     // Child attempts to call report and subagent (both must be suppressed/blocked; report must NOT enter parent tool.state)
     provider.push_low(vec![
@@ -1099,7 +1134,7 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
         .execute(
             CallId::new("idle-keep"),
             "subagent".into(),
-            json!({ "brief": "paced stream", "context": "fresh", "tier": "med", "timeout_ms": 140, "rationale": "Verify idle timeout resets on continuous stream activity." }),
+            json!({ "background": false, "brief": "paced stream", "context": "fresh", "tier": "med", "timeout_ms": 140, "rationale": "Verify idle timeout resets on continuous stream activity." }),
             CancellationToken::new(),
         )
         .await;
@@ -1125,7 +1160,8 @@ fn override_child_window(f: &Fixture, model: &str) {
     assert_eq!(f.service.registry.model_context_window_override("tiered", model), Some(4_000));
 }
 
-async fn dispatch_rollover_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, args: Value) -> String {
+async fn dispatch_rollover_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, mut args: Value) -> String {
+    args["background"] = json!(false);
     provider.push_low(tool_call_events("delegation", "subagent", args));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
     f.service.turn_send(&f.admin, command("rollover-turn", json!({
@@ -1167,7 +1203,7 @@ async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief()
     let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
     override_child_window(&f, "model-low");
     initialize_rollover_file(&f);
-    provider.push_low(tool_call_events("delegation", "subagent", json!({"brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":4})));
+    provider.push_low(tool_call_events("delegation", "subagent", json!({"background": false, "brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":4})));
     for i in 1..=3 { provider.push_low(rollover_step(i)); }
     provider.push_low(vec![ModelEvent::TextDelta { text: "ONLY_THE_FINAL_REPORT".into() }]);
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
@@ -1429,7 +1465,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
         call_id: mode === 'fail' ? 'cb-sub-fail' : 'cb-sub-ok',
         tool: 'subagent',
         arguments: {
-          brief: mode === 'fail' ? 'FAIL_TASK_BRIEF' : 'OK_TASK_BRIEF',
+          background: false, brief: mode === 'fail' ? 'FAIL_TASK_BRIEF' : 'OK_TASK_BRIEF',
           trigger_reason: mode === 'fail' ? '测试失败子会话' : '测试成功子会话',
           context: 'fresh',
           allow_write: false,
@@ -1701,8 +1737,8 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
   if (p.model === 'claude-low') {
     const mode = prompt.includes('NO_VISION') ? 'novision' : 'vision';
     const args = mode === 'vision'
-      ? { brief: 'CHILD_VISION_PNG', context: 'fresh', allow_write: true }
-      : { brief: 'CHILD_NOVISION_PNG', context: 'fresh', model: 'cb_novision/custom-novision', allow_write: false };
+      ? { background: false, brief: 'CHILD_VISION_PNG', context: 'fresh', allow_write: true }
+      : { background: false, brief: 'CHILD_NOVISION_PNG', context: 'fresh', model: 'cb_novision/custom-novision', allow_write: false };
     const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
@@ -1854,9 +1890,9 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     let args;
     const m = prompt.match(/^RESUME:([^:]+):(.*)$/);
     if (m) {
-      args = { resume: m[1], brief: m[2] };
+      args = { resume: m[1], background: false, brief: m[2] };
     } else {
-      args = { brief: 'INITIAL_CLAUDE_BRIEF', context: 'fresh', tier: 'med', allow_write: false, trigger_reason: '初轮只读排查' };
+      args = { background: false, brief: 'INITIAL_CLAUDE_BRIEF', context: 'fresh', tier: 'med', allow_write: false, trigger_reason: '初轮只读排查' };
     }
     const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
@@ -2036,7 +2072,7 @@ async fn subagent_resume_api_history_and_errors() {
     // Unknown ID error
     let err_unknown = runner1.execute(CallId::new("c-unk"), "subagent".into(), json!({
         "resume": "nonexistent-subagent-xyz",
-        "brief": "hello"
+        "background": false, "brief": "hello"
     }), CancellationToken::new()).await;
     assert!(err_unknown.is_error, "{}", err_unknown.output);
     assert!(err_unknown.output.contains("UNKNOWN_SUBAGENT_ID"), "{}", err_unknown.output);
@@ -2047,7 +2083,7 @@ async fn subagent_resume_api_history_and_errors() {
         ModelEvent::Finished { finish_reason: "stop".into(), native_finish_reason: None },
     ]);
     let res1 = runner1.execute(CallId::new("c-api-1"), "subagent".into(), json!({
-        "brief": "FIRST_STEP_TASK",
+        "background": false, "brief": "FIRST_STEP_TASK",
         "context": "fresh",
         "tier": "med",
         "allow_write": false,
@@ -2059,7 +2095,7 @@ async fn subagent_resume_api_history_and_errors() {
     // Cross-parent reject
     let err_cross = runner_other.execute(CallId::new("c-cross"), "subagent".into(), json!({
         "resume": cid,
-        "brief": "hijack"
+        "background": false, "brief": "hijack"
     }), CancellationToken::new()).await;
     assert!(err_cross.is_error, "{}", err_cross.output);
     assert!(err_cross.output.contains("CROSS_PARENT_SUBAGENT_RESUME"), "{}", err_cross.output);
@@ -2072,7 +2108,7 @@ async fn subagent_resume_api_history_and_errors() {
     let _ = provider.take_requests();
     let res2 = runner1.execute(CallId::new("c-api-2"), "subagent".into(), json!({
         "resume": cid,
-        "brief": "SECOND_STEP_FOLLOWUP",
+        "background": false, "brief": "SECOND_STEP_FOLLOWUP",
         "rationale": "Continue previous API subagent"
     }), CancellationToken::new()).await;
     assert!(!res2.is_error, "{}", res2.output);
@@ -2099,7 +2135,7 @@ async fn subagent_resume_api_history_and_errors() {
     let runner_bg = Arc::clone(&runner1);
     let hang_handle = tokio::spawn(async move {
         runner_bg.execute(CallId::new("c-hang"), "subagent".into(), json!({
-            "brief": "HANG_TASK",
+            "background": false, "brief": "HANG_TASK",
             "context": "fresh",
             "tier": "med"
         }), hang_cancel_clone).await
@@ -2115,7 +2151,7 @@ async fn subagent_resume_api_history_and_errors() {
     let hanging_cid = f.service.registry.cache_keepalive.active_subagents.lock().unwrap().iter().next().unwrap().clone();
     let err_running = runner1.execute(CallId::new("c-busy"), "subagent".into(), json!({
         "resume": hanging_cid,
-        "brief": "too early"
+        "background": false, "brief": "too early"
     }), CancellationToken::new()).await;
     assert!(err_running.is_error, "{}", err_running.output);
     assert!(err_running.output.contains("SUBAGENT_STILL_RUNNING"), "{}", err_running.output);

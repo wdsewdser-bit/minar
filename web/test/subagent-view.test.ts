@@ -5,7 +5,7 @@ import { createComponent, renderToString } from "solid-js/web";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { turnFlow } from "../src/turnCore.ts";
-import { buildChildSessionView, mergeChildEvents, mergeSubagentItems, subagentStateLabel } from "../src/subagentCore.ts";
+import { buildChildSessionView, mergeChildEvents, mergeSubagentItems, restartChildPollOnDispatch, subagentStateLabel } from "../src/subagentCore.ts";
 import type { DurableEvent, SubagentItem } from "../src/types.ts";
 
 const vite = await createServer({
@@ -16,6 +16,21 @@ const vite = await createServer({
 });
 after(() => vite.close());
 const { ChildSessionOpener, ToolActivity, toolActivity } = await vite.ssrLoadModule("/src/ToolActivity.tsx");
+
+test("a matching resumed subagent restarts polling the already-open history", () => {
+  const view = { id: "child", parentId: "parent", loading: false };
+  const started: DurableEvent = { event_id: "resumed", stream_id: "parent", seq: "40", gseq: "250",
+    type: "subagent.started", event_version: 1, at_ms: 250, data: { child_id: "child", resumed: true } };
+  const restarts: string[] = [];
+  const restart = (id: string) => { restarts.push(id); };
+  restartChildPollOnDispatch({ ...started, type: "subagent.completed" }, view, restart);
+  restartChildPollOnDispatch({ ...started, stream_id: "other-parent" }, view, restart);
+  restartChildPollOnDispatch({ ...started, data: { child_id: "another-child" } }, view, restart);
+  restartChildPollOnDispatch(started, { ...view, loading: true }, restart);
+  assert.deepEqual(restarts, []);
+  restartChildPollOnDispatch(started, view, restart);
+  assert.deepEqual(restarts, ["child"]);
+});
 
 test("attributed child tool events stay out of main timeline while legacy history stays unchanged", () => {
   const events: DurableEvent[] = [
@@ -51,6 +66,20 @@ test("running subagent card with child_session exposes clickable button while ru
   assert.match(html, /查看子会话/);
   assert.match(html, /is-running/);
   assert(!/disabled/.test(html.match(/<button[^>]*>查看子会话<\/button>/)?.[0] ?? ""));
+});
+
+test("background dispatch acknowledgments never settle the child card or list", () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({
+    event_id: "bg" + seq, stream_id: "s1", seq: String(seq), gseq: String(seq), type, event_version: 1, at_ms: seq,
+    data: { call_id: "background", ...data },
+  });
+  const started = event(1, "subagent.started", { child_id: "s1-child", child_session: true, background: true });
+  const ack = event(2, "tool.state", { name: "subagent", state: "completed", output: "dispatched" });
+  const terminal = event(3, "subagent.failed", { child_id: "s1-child", child_session: true, background: true, state: "cancelled" });
+  assert.equal(mergeSubagentItems([], [started, ack], true)[0].state, "running");
+  assert.equal(toolActivity([started, ack])[0].state, "running");
+  assert.equal(mergeSubagentItems([], [started, terminal, ack], true)[0].state, "cancelled");
+  assert.equal(toolActivity([started, terminal, ack])[0].state, "cancelled");
 });
 
 test("mergeSubagentItems merges earlier server items with live events and marks idle running as interrupted", () => {
@@ -131,4 +160,26 @@ test("resumed child shows the latest dispatch state, not an earlier completion",
   }
   const olderOnly = mergeSubagentItems(server, events.slice(0, 2), false);
   assert.equal(olderOnly[0].state, "running");
+});
+
+test("resumed child session view shows the latest round and keeps earlier ones", () => {
+  const ev = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({ event_id: String(seq), stream_id: "c1", seq: String(seq), gseq: String(seq), type, event_version: 1, at_ms: seq, data });
+  const events = [
+    ev(1, "message.finalized", { role: "user", text: "first task" }),
+    ev(2, "run.started", {}),
+    ev(3, "tool.state", { call_id: "a", name: "run_code", state: "completed" }),
+    ev(4, "message.finalized", { role: "assistant", text: "first conclusion" }),
+    ev(5, "run.finished", { status: "succeeded" }),
+    ev(6, "message.finalized", { role: "user", text: "follow-up task" }),
+    ev(7, "run.started", {}),
+  ];
+  const view = buildChildSessionView(events);
+  assert.equal(view.finished, false);
+  assert.equal(view.taskText, "follow-up task");
+  assert.equal(view.assistantText, "");
+  assert.equal(view.toolEvents.length, 0);
+  assert.equal(view.lastSeq, "7");
+  assert.equal(view.earlier.length, 1);
+  assert.equal(view.earlier[0].assistantText, "first conclusion");
+  assert.equal(view.earlier[0].toolEvents.length, 1);
 });

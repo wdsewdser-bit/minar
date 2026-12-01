@@ -2,6 +2,9 @@
 
 use super::*;
 
+// Immutable origin carried by this invocation, not inferred from the run projection.
+tokio::task_local! { static SUBAGENT_ORIGIN: RunId; }
+
 fn cancelled_queued_tool(dispatcher: &Dispatcher, sid: &str, call: &CallId, name: &str) -> ToolExecResult {
     let output = "CANCELLED: tool cancelled while waiting for the execution slot";
     append_observed_event(dispatcher,sid,"tool.state",None,json!({"call_id":call,"name":name,"state":"cancelled","error":output}),None,auth::now_ms());
@@ -348,6 +351,10 @@ impl ToolRunner for SessionToolRunner {
                 result
             });
         }
+        if name == "subagent" {
+            let execution = self.execute(call_id, name, input, cancel);
+            return Box::pin(SUBAGENT_ORIGIN.scope(run.clone(), execution));
+        }
         if !matches!(name.as_str(), "bash" | "run_code") || self.readonly_tool_access.is_some() {
             return self.execute(call_id, name, input, cancel);
         }
@@ -602,7 +609,7 @@ impl SessionToolRunner {
                 if features.soft_gate {
                     self_subagent.behavior_gate_record_subagent_adoption();
                 }
-                return self_subagent.execute_subagent(call_id, input, cancel).await;
+                return self_subagent.dispatch_subagent(call_id, input, cancel, SUBAGENT_ORIGIN.try_with(Clone::clone).ok()).await;
             }
 
             if matches!(name.as_str(), "session_logs" | "h.session_logs") {

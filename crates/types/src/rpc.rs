@@ -178,6 +178,7 @@ rpc_methods! {
     SessionCreate => "session.create",
     SessionGet => "session.get",
     SessionSubagents => "session.subagents",
+    SessionStopSubagent => "session.subagent_stop",
     SessionEvents => "session.events",
     /// 大正文分块只读读取 / Read large message bodies in bounded chunks.
     MessageContent => "message.content",

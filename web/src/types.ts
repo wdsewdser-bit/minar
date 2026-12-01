@@ -298,6 +298,7 @@ export interface SessionDirectoryItem {
 export interface AutoTierSelection {tier_auto:boolean;effort_auto:boolean;baseline_tier:Tier;baseline_effort:ThinkingLevel}
 export interface SubagentItem {
   child_id: string;
+  background?: boolean;
   call_id?: string;
   child_session: boolean;
   state: string;

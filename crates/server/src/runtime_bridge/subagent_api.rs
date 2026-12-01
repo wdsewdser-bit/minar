@@ -99,6 +99,8 @@ pub(super) struct Dispatch<'a> {
     pub max_rollovers: Option<&'a Value>,
     pub timeout: Duration,
     pub cancel: CancellationToken,
+    pub background: Option<&'a mut super::BackgroundDispatch>,
+    pub approvals: Option<Arc<PermissionManager>>,
     pub automatic: bool,
     pub trigger: &'a str,
     pub trigger_reason: Option<&'a str>,
@@ -115,6 +117,8 @@ pub(super) struct Report {
     pub usage: Option<TokenUsage>,
     pub actual_model: Option<String>,
     pub timed_out: bool,
+    pub cancelled: bool,
+    pub failed: bool,
     pub partial: bool,
     pub child_session: bool,
     pub resume_fallback_reason: Option<String>,
@@ -128,6 +132,8 @@ impl Report {
             usage: None,
             actual_model: None,
             timed_out: false,
+            cancelled: false,
+            failed: true,
             partial: false,
             child_session: false,
             resume_fallback_reason: None,
@@ -170,8 +176,8 @@ impl SessionToolRunner {
         else {
             return Report::error("subagent session host unavailable");
         };
-        let _parent_pending =
-            turns::PendingSubmission::new(Arc::clone(&submissions), self.session_id.clone());
+        let _parent_pending = dispatch.background.is_none().then(||
+            turns::PendingSubmission::new(Arc::clone(&submissions), self.session_id.clone()));
         let pending = turns::PendingSubmission::new(submissions, child_id.clone());
         let mut features = self.features.lock().expect("features").clone();
         settings.restrict(&mut features);
@@ -182,42 +188,46 @@ impl SessionToolRunner {
         {
             features.agy_gateway = true;
         }
-        if dispatch.insert_row {
-            if let Err(error) = sessions::insert_api_child_session(
-                &self.dispatcher,
-                &self.session_id,
-                child_id,
-                &dispatch.provider_id,
-                &dispatch.model_id,
-                dispatch.tier,
-                dispatch.thinking,
-                &features,
-                settings,
+        let job = dispatch.background.as_ref().and_then(|bg| bg.job.clone());
+        let prep = if dispatch.insert_row {
+            sessions::insert_api_child_session(
+                &self.dispatcher, &self.session_id, child_id, &dispatch.provider_id, &dispatch.model_id,
+                dispatch.tier, dispatch.thinking, &features, settings,
                 sessions::ChildSessionMeta {
-                    call_id: dispatch.call_id.as_str(),
-                    trigger: dispatch.trigger,
-                    trigger_reason: dispatch.trigger_reason,
-                    brief: &dispatch.brief,
-                    readonly: dispatch.readonly,
-                    automatic: dispatch.automatic,
-                },
-            ) {
-                return Report::error(error);
-            }
-        } else if let Err(error) = sessions::touch_resumed_child_session(
-            &self.dispatcher,
-            child_id,
-            &dispatch.provider_id,
-            &dispatch.model_id,
-            dispatch.tier,
-            dispatch.thinking,
-            &features,
-            dispatch.readonly,
-            Some(settings),
-            &dispatch.brief,
-        ) {
-            return Report::error(error);
+                    call_id: dispatch.call_id.as_str(), trigger: dispatch.trigger, trigger_reason: dispatch.trigger_reason,
+                    brief: &dispatch.brief, readonly: dispatch.readonly, automatic: dispatch.automatic,
+                }, job,
+            )
+        } else {
+            sessions::touch_resumed_child_session(
+                &self.dispatcher, child_id, &dispatch.provider_id, &dispatch.model_id, dispatch.tier,
+                dispatch.thinking, &features, dispatch.readonly, Some(settings), &dispatch.brief, job,
+            )
+        };
+        match prep {
+            Ok(seq) => super::set_dispatch_seq(registry, child_id, seq),
+            Err(error) => return Report::error(error),
         }
+        let info = json!({
+            "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
+            "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
+            "thinking": dispatch.thinking, "readonly": dispatch.readonly, "automatic": dispatch.automatic,
+            "trigger": dispatch.trigger, "trigger_reason": dispatch.trigger_reason,
+            "brief": bounded(&dispatch.brief, 12000),
+            "context": dispatch.context, "context_fallback_reason": dispatch.context_fallback_reason,
+            "resumed": dispatch.is_resume, "background": dispatch.background.is_some(),
+        });
+        let now = auth::now_ms();
+        append_observed_event(
+            &self.dispatcher,
+            &self.session_id,
+            "subagent.started",
+            None,
+            info,
+            None,
+            now,
+        );
+        if let Some(bg) = dispatch.background.as_deref_mut() { bg.admit(); }
         let initial_run_seq = if dispatch.is_resume {
             sessions::next_run_seq_for_stream(&self.store, child_id)
         } else {
@@ -301,7 +311,7 @@ impl SessionToolRunner {
             Arc::new(Mutex::new(features.clone())),
             Arc::clone(&self.policy_id),
             self.dispatcher.clone(),
-            Arc::clone(&self.permissions),
+            dispatch.approvals.take().unwrap_or_else(|| Arc::clone(&self.permissions)),
         );
         settings.apply_runner(&mut runner, self.session_id.clone());
         if !settings.readonly {
@@ -320,25 +330,7 @@ impl SessionToolRunner {
             Ok(handle) => handle,
             Err(error) => return Report::error(error),
         };
-        let info = json!({
-            "call_id": dispatch.call_id, "child_id": child_id, "child_session": true,
-            "tier": dispatch.tier, "provider": dispatch.provider_id, "model": dispatch.model_id,
-            "thinking": dispatch.thinking, "readonly": dispatch.readonly, "automatic": dispatch.automatic,
-            "trigger": dispatch.trigger, "trigger_reason": dispatch.trigger_reason,
-            "brief": bounded(&dispatch.brief, 12000),
-            "context": dispatch.context, "context_fallback_reason": dispatch.context_fallback_reason,
-            "resumed": dispatch.is_resume,
-        });
-        let now = auth::now_ms();
-        append_observed_event(
-            &self.dispatcher,
-            &self.session_id,
-            "subagent.started",
-            None,
-            info,
-            None,
-            now,
-        );
+
         let mut request = TurnRequest::new(format!(
             "{}\n\n换窗前请用 <note kind=\"progress\">…</note> 保存关键发现。调查完成后只提交一份最终报告。",
             effective_brief,
@@ -426,6 +418,7 @@ impl SessionToolRunner {
                     None
                 }
             });
+        let failed = error.is_some();
         let mut has_partial = false;
         let output = if let Some(error) = error {
             let ledger = self.store.read_with(|c| {
@@ -476,6 +469,8 @@ impl SessionToolRunner {
             usage: partial.usage.clone(),
             actual_model: partial.actual_model.clone(),
             timed_out,
+            cancelled: outcome.status == RunStatus::Cancelled && dispatch.cancel.is_cancelled() && !timed_out,
+            failed,
             partial: has_partial,
             child_session: true,
             resume_fallback_reason,

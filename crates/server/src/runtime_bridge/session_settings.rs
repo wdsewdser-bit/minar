@@ -937,6 +937,7 @@ impl RuntimeService {
         }
         if archived_upd == Some(true) {
             self.registry.agy_mcp().cancel_background(&session_id, None).await;
+            self.registry.cancel_subagents(Some(&session_id), None).await;
             self.registry.agy_mcp().unregister_session(&session_id);
             if let Some(agy) = self.registry.agy_bridge() {
                 agy.close_session(&session_id);
@@ -989,6 +990,7 @@ impl RuntimeService {
                     let _ = self.ensure_session(&session_id)?;
                 }
             }
+            self.registry.agy_mcp().wake_jobs(&session_id);
         }
 
         Ok(out)

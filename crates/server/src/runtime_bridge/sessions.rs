@@ -675,7 +675,9 @@ impl RuntimeService {
             let actual = self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get::<_,u64>(0))?))?;
             if expected != actual { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }
         }
-        let expected_seq = if self.registry.agy_mcp().cancel_background(&session_id, None).await && expected_seq.is_some() {
+        let stopped_jobs = self.registry.agy_mcp().cancel_background(&session_id, None).await;
+        let stopped_children = self.registry.cancel_subagents(Some(&session_id), None).await;
+        let expected_seq = if (stopped_jobs || stopped_children) && expected_seq.is_some() {
             Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
         } else { expected_seq };
         let (out, blob_files, deleted_children) = self.dispatcher.commit(move |store| {
@@ -809,7 +811,7 @@ impl RuntimeService {
                     payload["state"] = json!("completed");
                     payload["finished_at_ms"] = json!(at_ms);
                 } else if etype == "subagent.failed" {
-                    payload["state"] = json!("failed");
+                    if payload["state"].is_null() { payload["state"] = json!("failed"); }
                     payload["finished_at_ms"] = json!(at_ms);
                 } else if etype == "subagent.started" {
                     payload["started_at_ms"] = json!(at_ms);
@@ -902,6 +904,7 @@ impl RuntimeService {
                         Some("completed") => "completed",
                         Some("failed") => "failed",
                         Some("cancelled") => "cancelled",
+                        Some("interrupted") => "interrupted",
                         _ => match run_state.as_deref() {
                             Some("running" | "starting" | "gated" | "stopping") => "running",
                             Some("succeeded") => "completed",
@@ -944,9 +947,10 @@ impl RuntimeService {
 
                 out.push(json!({
                     "child_id": child_id,
-                    "call_id": call_id.as_deref().or_else(|| ev["call_id"].as_str()),
+                    "call_id": ev["call_id"].as_str().or(call_id.as_deref()),
                     "child_session": true,
                     "state": state,
+                    "background": ev["background"],
                     "tier": tier,
                     "provider": provider,
                     "model": model,
@@ -1005,7 +1009,8 @@ fn insert_child_session(
     features: &HarnessFeatures,
     meta: ChildSessionMeta<'_>,
     api_child: Option<subagent::api::ChildSettings>,
-) -> Result<()> {
+    background: Option<subagent_background::Job>,
+) -> Result<Option<u64>> {
     let brief_excerpt: String = meta.brief.chars().take(2000).collect();
     let mut settings_obj = json!({
         "tier": tier,
@@ -1039,7 +1044,7 @@ fn insert_child_session(
         if inserted == 0 { return Err(harness_store::StoreError::NotFound { entity: "parent session", id: parent }); }
         tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
             VALUES (?1,?2,1,'session.created',1,?3,?4)", (&event,&sid,now,&created))?;
-        Ok(())
+        background.as_ref().map(|job| job.insert(tx, now)).transpose()
     }).map_err(Error::from))
 }
 
@@ -1047,9 +1052,9 @@ fn insert_child_session(
 pub(super) fn insert_api_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
-    meta: ChildSessionMeta<'_>,
-) -> Result<()> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child))
+    meta: ChildSessionMeta<'_>, background: Option<subagent_background::Job>,
+) -> Result<Option<u64>> {
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, Some(child), background)
 }
 
 
@@ -1252,7 +1257,8 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
     readonly: bool,
     api_child: Option<subagent::api::ChildSettings>,
     brief: &str,
-) -> Result<()> {
+    background: Option<subagent_background::Job>,
+) -> Result<Option<u64>> {
     let (sid, provider, model) = (sid.to_owned(), provider.to_owned(), model.to_owned());
     let features_json = serde_json::to_string(features)?;
     let brief_excerpt: String = brief.chars().take(2000).collect();
@@ -1261,7 +1267,7 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
         store
             .write_with(move |tx, _| {
                 let raw: String = tx.query_row(
-                    "SELECT settings_json FROM session WHERE id=?1",
+                    "SELECT settings_json FROM session WHERE id=?1 AND state<>'deleted'",
                     [&sid],
                     |r| r.get(0),
                 )?;
@@ -1291,7 +1297,7 @@ pub(in crate::runtime_bridge) fn touch_resumed_child_session(
                         now,
                     ),
                 )?;
-                Ok(())
+                background.as_ref().map(|job| job.insert(tx, now)).transpose()
             })
             .map_err(Error::from)
     })
@@ -1382,8 +1388,9 @@ pub(in crate::runtime_bridge) fn build_child_history_fallback_summary(
 pub(super) fn insert_bridge_child_session(
     dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
     tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, meta: ChildSessionMeta<'_>,
-) -> Result<()> {
-    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None)
+    background: Option<subagent_background::Job>,
+) -> Result<Option<u64>> {
+    insert_child_session(dispatcher, parent, sid, provider, model, tier, thinking, features, meta, None, background)
 }
 
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。

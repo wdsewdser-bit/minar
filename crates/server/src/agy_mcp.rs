@@ -528,6 +528,9 @@ async fn handle_mcp_tool(
     };
     let cancel = reg.turn_cancel.lock().expect("turn_cancel").clone();
     let active = (req.tool != "job" || args["action"] == "wait").then(|| reg.activity.start());
+    if reg.is_subagent && cancel.is_cancelled() {
+        return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"Subagent cancelled"})));
+    }
     let history_input = window.map(|_| args.clone());
     let special = if let Some(window) = window_tool {
         Some((window.execute(&reg, &req.tool, args.clone()).await, true))
@@ -551,7 +554,10 @@ async fn handle_mcp_tool(
             set_effort(args).await
         }
     } else {
-        reg.tool_runner.execute(call_id.clone(), req.tool.clone(), args, cancel).await
+        match reg.turn_jobs.as_deref().filter(|_| req.tool == "subagent") {
+            Some(turn) => reg.tool_runner.execute_in_turn(&turn.run_id(), call_id.clone(), req.tool.clone(), args, cancel).await,
+            None => reg.tool_runner.execute(call_id.clone(), req.tool.clone(), args, cancel).await,
+        }
     };
     drop(active);
     if !was_special && req.tool == "run_code" && exec_res.is_error && exec_res.output.contains("TIMEOUT") {

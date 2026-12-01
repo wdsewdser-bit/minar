@@ -13,7 +13,7 @@ impl RuntimeService {
             let mut events: Vec<(String, String, Option<String>, Value, String)> = Vec::new();
             {
                 let mut q = tx.prepare("SELECT e.stream_id, json_extract(e.payload_json,'$.permission_id'), e.event_id FROM event e
-                    WHERE e.type='permission.requested' AND (?1 IS NULL OR e.stream_id=?1)
+                    WHERE e.type='permission.requested' AND (?1 IS NULL OR (e.stream_id=?1 AND json_extract(e.payload_json,'$.background_child_id') IS NULL))
                     AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id AND r.type='permission.resolved'
                       AND json_extract(r.payload_json,'$.permission_id')=json_extract(e.payload_json,'$.permission_id'))")?;
                 let rows = q.query_map([&session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?)))?;
@@ -55,7 +55,8 @@ impl RuntimeService {
             }
         }
         for entry in self.permissions.entries.lock().expect("permissions").values_mut() {
-            if memory_session.as_ref().is_none_or(|sid| sid == &entry.session_id) && entry.resolved_decision.is_none() {
+            if memory_session.as_ref().is_none_or(|sid| sid == &entry.session_id) && entry.resolved_decision.is_none()
+                && (memory_session.is_none() || entry.background_child.is_none()) {
                 entry.resolved_decision = Some(PermissionDecisionKind::Reject);
                 entry.waiter.take();
             }

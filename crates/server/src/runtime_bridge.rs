@@ -221,6 +221,7 @@ pub struct ProviderRegistry {
         BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
+    subagent_runs: Mutex<HashMap<String, subagent_background::LiveRun>>,
     pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
@@ -298,6 +299,7 @@ pub enum PermissionDecisionKind {
 
 struct PendingPermission {
     session_id: String,
+    background_child: Option<String>,
     action: String,
     waiter: Option<oneshot::Sender<PermissionDecisionKind>>,
     resolved_decision: Option<PermissionDecisionKind>,
@@ -308,8 +310,9 @@ struct PendingPermission {
 /// 权限门禁管理器 / In-flight permission request manager backed by Dispatcher.
 pub struct PermissionManager {
     dispatcher: Dispatcher,
-    entries: Mutex<HashMap<String, PendingPermission>>,
-    always_rules: Mutex<BTreeSet<(String, String)>>,
+    entries: Arc<Mutex<HashMap<String, PendingPermission>>>,
+    always_rules: Arc<Mutex<BTreeSet<(String, String)>>>,
+    background_child: Option<(String, String)>,
     clock: Arc<dyn harness_types::Clock>,
 }
 
@@ -416,6 +419,7 @@ mod data_controls;
 #[cfg(test)]
 mod data_controls_tests;
 mod job_notifications;
+mod subagent_background;
 mod recovery;
 
 impl RuntimeService {
@@ -475,6 +479,7 @@ impl RuntimeService {
             }
         }
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
+        subagent_background::recover(&svc.dispatcher)?;
         if tokio::runtime::Handle::try_current().is_ok() {
             svc.resume_pending_job_notifications()?;
         }
@@ -498,6 +503,10 @@ impl RuntimeService {
             st._job_notifications.shutdown().await;
             let _ = st.handle.shutdown().await;
         }
+        if let Err(error) = subagent_background::recover(&self.dispatcher) {
+            eprintln!("background subagent shutdown recovery failed: {error}");
+        }
+        self.registry.cancel_subagents(None, None).await;
         let _ = self.shutdown_backends(Duration::from_secs(2)).await;
         // Mark jobs interrupted before process teardown so cancellation cannot overwrite restart recovery.
         if let Err(error) = job_notifications::recover_bridge_jobs(&self.store, &self.dispatcher) {

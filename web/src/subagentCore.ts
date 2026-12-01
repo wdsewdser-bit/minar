@@ -1,6 +1,25 @@
 import { compareDecimal } from "./stateCore.ts";
 import type { DurableEvent, SubagentItem } from "./types.ts";
 
+export function restartChildPollOnDispatch(
+  event: DurableEvent,
+  view: { id: string; parentId?: string; loading: boolean } | undefined,
+  restart: (id: string) => void,
+): void {
+  if (event.type === "subagent.started" && view && !view.loading
+    && view.parentId === event.stream_id && view.id === event.data.child_id) restart(view.id);
+}
+
+export function subagentEventState(previous: Record<string, unknown>, event: DurableEvent): Record<string, unknown> {
+  if (event.type === "subagent.started") return { name: "subagent", state: "running" };
+  if (event.type === "subagent.completed" || event.type === "subagent.failed") {
+    return { name: "subagent", state: event.data.state ?? (event.type === "subagent.completed" ? "completed" : "failed") };
+  }
+  // The actor may settle the dispatch tool call before or after the child finishes.
+  if (previous.background === true && event.data.background !== true) return { state: previous.state };
+  return {};
+}
+
 function collectSubagentCards(events: readonly DurableEvent[]): Record<string, unknown>[] {
   const calls = new Map<string, Record<string, unknown>>();
   for (const e of events) {
@@ -8,13 +27,8 @@ function collectSubagentCards(events: readonly DurableEvent[]): Record<string, u
       (e.type === "tool.state" || e.type === "subagent.started" || e.type === "subagent.completed" || e.type === "subagent.failed")
       && typeof e.data?.call_id === "string"
     ) {
-      const extra =
-        e.type === "subagent.started" ? { name: "subagent" }
-        : e.type === "subagent.completed" ? { name: "subagent", state: "completed" }
-        : e.type === "subagent.failed" ? { name: "subagent", state: "failed" }
-        : {};
       const previous = calls.get(e.data.call_id) ?? {};
-      calls.set(e.data.call_id, { ...previous, ...extra, ...e.data });
+      calls.set(e.data.call_id, { ...previous, ...e.data, ...subagentEventState(previous, e) });
     }
   }
   // 续用会让同一子会话出现多次派发，只有最后一次代表当前状态 / A resumed child has several calls; only the latest one is current.
@@ -115,6 +129,7 @@ export function mergeSubagentItems(
       call_id: callId ?? existing?.call_id,
       child_session: card.child_session === true || existing?.child_session === true,
       state: mergedState,
+      background: typeof card.background === "boolean" ? card.background : existing?.background,
       tier: asStr(card.tier) ?? existing?.tier,
       provider: asStr(card.provider) ?? existing?.provider,
       model: asStr(card.model) ?? existing?.model,
@@ -138,7 +153,7 @@ export function mergeSubagentItems(
 
   const list = keyOrder.map((k) => {
     const item = byKey.get(k)!;
-    return idle && item.state === "running" ? { ...item, state: "interrupted" } : item;
+    return idle && !item.background && item.state === "running" ? { ...item, state: "interrupted" } : item;
   });
   return list.sort((a, b) => (b.started_at_ms ?? 0) - (a.started_at_ms ?? 0));
 }
@@ -171,10 +186,32 @@ export interface ChildSessionViewData {
   terminalReason?: string;
   modelLabel?: string;
   lastSeq: string;
+  /** 续用之前的各轮，按时间顺序 / Rounds before the latest resume, oldest first. */
+  earlier: ChildSessionViewData[];
 }
 
 export function buildChildSessionView(events: readonly DurableEvent[]): ChildSessionViewData {
   const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
+  // 每次续用都以结束后的一条新任务开头；顶层字段只描述最新一轮 / Each resume opens with a new task after a finished run.
+  const rounds: DurableEvent[][] = [[]];
+  let ended = false;
+  for (const e of sorted) {
+    const opens = e.type === "run.started" || e.type === "input.enqueued"
+      || (e.type === "message.finalized" && e.data?.role === "user");
+    if (ended && opens) {
+      rounds.push([]);
+      ended = false;
+    }
+    rounds[rounds.length - 1].push(e);
+    if (e.type === "run.finished") ended = true;
+  }
+  const views = rounds.map(buildRound);
+  for (let i = 1; i < views.length; i++) views[i].modelLabel ??= views[i - 1].modelLabel;
+  const latest = views.pop()!;
+  return { ...latest, earlier: views };
+}
+
+function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
   let taskText = "";
   const toolEvents: DurableEvent[] = [];
   let partText = "";
@@ -237,5 +274,6 @@ export function buildChildSessionView(events: readonly DurableEvent[]): ChildSes
     terminalReason,
     modelLabel,
     lastSeq,
+    earlier: [],
   };
 }

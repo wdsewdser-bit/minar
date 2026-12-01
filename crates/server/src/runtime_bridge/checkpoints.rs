@@ -268,14 +268,20 @@ impl RuntimeService {
                 RevertTarget::Seq(seq) => *seq,
                 _ => cp.map(|c| c.through_seq).unwrap_or(0),
             };
-            let expected;
-            (gate, expected) = self.cancel_rewound_jobs(sid, cutoff, params["expected_seq"].as_str().map(decimal).transpose()?.unwrap(), gate).await?;
+            let workspace_root = self.sessions.lock().expect("sessions").get(sid)
+                .map(|session| session.workspace_root.clone());
+            let plan = harness_runtime::rewind::RevertRequest {
+                session_id: SessionId::new(sid), target: revert_target.clone(), mode, workspace_root,
+                context_revert_mode: ContextRevertMode::Truncate, expected_seq: None, operation_id: None,
+            };
+            let refreshed;
+            (gate, refreshed) = self.cancel_rewound_jobs(sid, cutoff, Some(&plan), expected, gate).await?;
             let out = handle
                 .revert(ActorRevertRequest {
                     target: revert_target,
                     mode,
                     context_revert_mode: ContextRevertMode::Truncate,
-                    expected_seq: Some(expected),
+                    expected_seq: Some(refreshed),
                     operation_id: Some(harness_types::OperationId::new(&op)),
                 })
                 .await
@@ -302,7 +308,7 @@ impl RuntimeService {
             let expected = if mode == harness_types::rpc::CompactMode::RewindSquash {
                 let basis = harness_runtime::rewind::resolve_squash_checkpoint(&context.checkpoints, context.tx_start_checkpoint_id.as_ref(), target.map(harness_types::CheckpointId::new).as_ref()).map_err(runtime_rpc_error)?;
                 let refreshed;
-                (gate, refreshed) = self.cancel_rewound_jobs(sid, basis.map(|c| c.through_seq).unwrap_or(0), expected, gate).await?;
+                (gate, refreshed) = self.cancel_rewound_jobs(sid, basis.map(|c| c.through_seq).unwrap_or(0), None, expected, gate).await?;
                 refreshed
             } else { expected };
             let out = handle
@@ -380,7 +386,7 @@ impl RuntimeService {
         })?)
     }
 
-    async fn cancel_rewound_jobs(&self, sid: &str, cutoff: u64, expected: u64, gate: tokio::sync::OwnedMutexGuard<()>) -> Result<(tokio::sync::OwnedMutexGuard<()>,u64)> {
+    async fn cancel_rewound_jobs(&self, sid: &str, cutoff: u64, plan: Option<&harness_runtime::rewind::RevertRequest>, expected: u64, gate: tokio::sync::OwnedMutexGuard<()>) -> Result<(tokio::sync::OwnedMutexGuard<()>,u64)> {
         let (seq, runs) = self.store.read_with(|c| {
             let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid], |r| r.get::<_,u64>(0))?;
             let mut q = c.prepare("SELECT DISTINCT run_id FROM event WHERE stream_id=?1 AND seq>?2 AND type='run.started' AND run_id IS NOT NULL")?;
@@ -390,11 +396,20 @@ impl RuntimeService {
         if seq != expected { return Err(Error::rpc(-32005, "REVISION_CONFLICT")); }
         drop(gate);
         self.registry.agy_mcp.cancel_background(sid, Some(&runs)).await;
+        if let Some(plan) = plan {
+            harness_runtime::rewind::preflight_store_revert(&self.store, plan).map_err(runtime_rpc_error)?;
+        }
+        // A child started before the target can still have writes after the file cutoff.
+        match plan.map(|req| req.mode).unwrap_or(harness_types::rpc::RevertMode::ContextOnly) {
+            harness_types::rpc::RevertMode::FilesOnly => { self.registry.cancel_writable_subagents(sid).await; }
+            harness_types::rpc::RevertMode::Both => { self.registry.cancel_subagents(Some(sid), None).await; }
+            harness_types::rpc::RevertMode::ContextOnly => { self.registry.cancel_subagents(Some(sid), Some(cutoff)).await; }
+        }
         let gate = self.update_gate.clone().lock_owned().await;
         let (seq, changed) = self.store.read_with(|c| {
             let seq = c.query_row("SELECT last_seq FROM stream WHERE id=?1",[sid],|r| r.get(0))?;
             // Only tool settlement telemetry may advance the stream while admission is sealed.
-            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (sid,expected), |r| r.get::<_,bool>(0))?;
+            let changed = c.query_row("SELECT EXISTS(SELECT 1 FROM event WHERE stream_id=?1 AND seq>?2 AND type NOT IN ('job.changed','subagent.completed','subagent.failed','tool.state','permission.requested','permission.resolved','file.change','file.change.aborted','preflight.checked'))", (sid,expected), |r| r.get::<_,bool>(0))?;
             Ok((seq, changed))
         })?;
         if changed { return Err(Error::rpc(-32005,"REVISION_CONFLICT")); }

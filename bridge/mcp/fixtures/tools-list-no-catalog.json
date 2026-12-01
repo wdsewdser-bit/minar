@@ -181,12 +181,16 @@
       },
       {
         "name": "subagent",
-        "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work, or resume an existing subagent from this session via `resume`. Each call returns `[subagent_id: <id>]` at the end of its output; prefer passing `resume: <id>` to follow up with an existing subagent instead of creating a new one so its history and context are reused. When resuming, `brief` is sent as the next message and original model/tier/permissions are inherited unless overridden. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
+        "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work, or resume an existing subagent from this session via `resume`. By default (`background: true`) the call immediately returns `[subagent_id: <id>]`; continue other work. The result is delivered automatically when the subagent finishes: do not poll. Do not write the same files in parallel. Pass `background: false` only when your next step immediately depends on the result. Prefer passing `resume: <id>` to follow up with an existing subagent instead of creating a new one so its history and context are reused. When resuming, `brief` is sent as the next message and original model/tier/permissions are inherited unless overridden. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "brief": {
               "type": "string"
+            },
+            "background": {
+              "type": "boolean",
+              "default": true
             },
             "resume": {
               "type": "string",

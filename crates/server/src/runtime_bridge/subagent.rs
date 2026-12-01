@@ -155,8 +155,35 @@ pub(in crate::runtime_bridge) fn build_writable_subagent_schema(
     schema
 }
 
+fn set_dispatch_seq(registry: &ProviderRegistry, child: &str, seq: Option<u64>) {
+    if let Some(run) = registry.subagent_runs.lock().expect("subagent runs").get_mut(child) {
+        run.dispatch_seq = seq;
+        registry.cache_keepalive.active_subagents.lock().expect("active_subagents").insert(child.to_owned());
+    }
+}
+
+fn subagent_error(error: impl ToString) -> ToolExecResult {
+    ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly(error.to_string()) }
+}
+
 fn bounded(s: &str, n: usize) -> String {
     s.chars().take(n).collect()
+}
+
+struct BackgroundDispatch {
+    origin_run: String,
+    admission: Option<oneshot::Sender<ToolExecResult>>,
+    job: Option<subagent_background::Job>,
+}
+
+impl BackgroundDispatch {
+    fn admit(&mut self) {
+        if let (Some(job), Some(reply)) = (&self.job, self.admission.take()) {
+            let _ = reply.send(ToolExecResult::ok_readonly(format!(
+                "子代理已在后台派发。结果会自动送达，无需轮询。\n\n[subagent_id: {}]", job.child
+            )));
+        }
+    }
 }
 
 struct ChildGuard {
@@ -164,22 +191,25 @@ struct ChildGuard {
     id: String,
     cancel: CancellationToken,
     parent_id:String,
+    done: CancellationToken,
+    approvals: Option<Arc<PermissionManager>>,
+    keep_cache: bool,
 }
 
 impl Drop for ChildGuard {
     fn drop(&mut self) {
         self.cancel.cancel();
-        self.registry.cache_keepalive.active_subagents.lock().expect("active_subagents").remove(&self.id);
+        if let Some(permissions) = &self.approvals { permissions.cancel_background_child(&self.id); }
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
-        if self.registry.finish_child_cache(&self.id){return;}
-        self.registry.clear_child_cache(&self.id);
-        self.registry.agy_mcp().unregister_session(&self.id);
-        if let Some(b) = self.registry.claude_bridge() {
-            b.close_session(&self.id);
+        if !self.keep_cache || !self.registry.finish_child_cache(&self.id) {
+            self.registry.clear_child_cache(&self.id);
+            self.registry.agy_mcp().unregister_session(&self.id);
+            if let Some(b) = self.registry.claude_bridge() { b.close_session(&self.id); }
+            if let Some(b) = self.registry.agy_bridge() { b.close_session(&self.id); }
         }
-        if let Some(b) = self.registry.agy_bridge() {
-            b.close_session(&self.id);
-        }
+        self.registry.cache_keepalive.active_subagents.lock().expect("active_subagents").remove(&self.id);
+        self.registry.subagent_runs.lock().expect("subagent runs").remove(&self.id);
+        self.done.cancel();
     }
 }
 
@@ -508,6 +538,26 @@ impl SessionToolRunner {
         }
     }
 
+    pub(super) async fn dispatch_subagent(&self, call_id: CallId, input: Value, cancel: CancellationToken, origin: Option<RunId>) -> ToolExecResult {
+        match input.get("background") {
+            Some(Value::Bool(false)) => return self.execute_subagent(call_id, input, cancel).await,
+            None | Some(Value::Bool(true)) => {},
+            Some(_) => return subagent_error("INVALID_ARGUMENT: subagent 'background' must be a boolean"),
+        }
+        if cancel.is_cancelled() { return subagent_error("CANCELLED"); }
+        let Some(origin_run) = origin.map(|run| run.to_string()) else {
+            return subagent_error("后台子代理只能从活跃回合派发");
+        };
+        let runner = self.clone();
+        let (send, receive) = oneshot::channel();
+        tokio::spawn(async move {
+            let mut bg = BackgroundDispatch { origin_run, admission: Some(send), job: None };
+            let (result, _) = runner.run_subagent(call_id, input, CancellationToken::new(), Some(&mut bg)).await;
+            if let Some(reply) = bg.admission.take() { let _ = reply.send(result); }
+        });
+        receive.await.unwrap_or_else(|_| subagent_error("后台子代理派发中断"))
+    }
+
     pub(super) async fn execute_subagent(
         &self,
         call_id: CallId,
@@ -522,6 +572,16 @@ impl SessionToolRunner {
         call_id: CallId,
         input: Value,
         cancel: CancellationToken,
+    ) -> (ToolExecResult, SubagentRunMeta) {
+        self.run_subagent(call_id, input, cancel, None).await
+    }
+
+    async fn run_subagent(
+        &self,
+        call_id: CallId,
+        input: Value,
+        cancel: CancellationToken,
+        mut background: Option<&mut BackgroundDispatch>,
     ) -> (ToolExecResult, SubagentRunMeta) {
         let tier = match parse_optional_tier(&input) {
             Ok(t) => t,
@@ -603,7 +663,7 @@ output,
         let mut resumed_meta: Option<sessions::ResumableChild> = None;
         if let Some(ref rid) = resume_id {
             if let Some(ref registry) = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade) {
-                if registry.cache_keepalive.active_subagents.lock().expect("active_subagents").contains(rid) {
+                if registry.subagent_runs.lock().expect("subagent runs").contains_key(rid) {
                     let output = format!("子代理失败，主会话保持原模型继续；原因：SUBAGENT_STILL_RUNNING: subagent '{rid}' is still running");
                     return (ToolExecResult {
                         images: Vec::new(),
@@ -709,7 +769,7 @@ output,
                 "call_id": call_id,
                 "name": "subagent",
                 "state": "running",
-                "child_id": child_id,
+                "child_id": (!is_resume).then_some(child_id.as_str()),
                 "effect_class": if readonly { "read" } else { "exec" },
                 "rationale": rationale_opt,
                 "trigger_reason": trigger_reason,
@@ -751,6 +811,9 @@ output,
         let mut has_partial = false;
         let mut dispatched_child = None;
         let mut has_child_session = false;
+        let mut was_cancelled = false;
+        let mut api_failed = false;
+        let mut live_guard = None;
 
         let result = if brief_base.trim().is_empty() {
             Err("TaskBrief is required".into())
@@ -822,12 +885,17 @@ output,
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
                 let child_cancel = cancel.child_token();
+                let done = CancellationToken::new();
                 let already_active = {
-                    let mut active = registry.cache_keepalive.active_subagents.lock().expect("active_subagents");
-                    if !active.insert(child_id.clone()) {
-                        true
-                    } else {
-                        false
+                    let mut runs = registry.subagent_runs.lock().expect("subagent runs");
+                    match runs.entry(child_id.clone()) {
+                        std::collections::hash_map::Entry::Occupied(_) => true,
+                        std::collections::hash_map::Entry::Vacant(slot) => {
+                            slot.insert(subagent_background::LiveRun {
+                                parent: self.session_id.clone(), cancel: child_cancel.clone(), done: done.clone(), dispatch_seq: None, readonly,
+                            });
+                            false
+                        }
                     }
                 };
                 if already_active {
@@ -846,12 +914,19 @@ output,
                 };
                 *registry.cache_keepalive.subagents.lock().expect("subagents").entry(self.session_id.clone()).or_default()+=1;
                 registry.cache_keepalive.child_parents.lock().expect("child parents").insert(child_id.clone(),self.session_id.clone());
-                let guard = ChildGuard {
-                    parent_id:self.session_id.clone(),
-                    registry: registry.clone(),
-                    id: child_id.clone(),
-                    cancel: child_cancel.clone(),
-                };
+                let mut approvals = None;
+                if let Some(bg) = background.as_deref_mut() {
+                    bg.job = Some(subagent_background::Job {
+                        id: auth::random_secret().unwrap_or_else(|_| format!("{}-{child_id}-{call_id}", bg.origin_run)),
+                        parent: self.session_id.clone(), origin_run: bg.origin_run.clone(),
+                        child: child_id.clone(), call: call_id.to_string(),
+                    });
+                    approvals = Some(Arc::new(self.permissions.for_background_child(&self.session_id, &child_id)));
+                }
+                live_guard = Some(ChildGuard {
+                    parent_id: self.session_id.clone(), registry: registry.clone(), id: child_id.clone(),
+                    cancel: child_cancel.clone(), done, approvals: approvals.clone(), keep_cache: background.is_none(),
+                });
                 dispatched_child = Some(child_id.clone());
                 let legacy_events = resumed_meta.as_ref().map(|m| m.legacy_events.clone()).unwrap_or_default();
                 let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
@@ -872,7 +947,9 @@ output,
                         readonly,
                         max_rollovers: input.get("max_rollovers"),
                         timeout: Duration::from_millis(self.api_child_timeout_ms(input["timeout_ms"].as_u64())),
-                        cancel: cancel.clone(),
+                        cancel: child_cancel.clone(),
+                        background: background.as_deref_mut(),
+                        approvals,
                         automatic,
                         trigger,
                         trigger_reason: trigger_reason.as_deref(),
@@ -888,11 +965,18 @@ output,
                     timed_out = result.timed_out;
                     has_partial = result.partial;
                     has_child_session = result.child_session;
+                    was_cancelled = result.cancelled;
+                    api_failed = result.failed;
                     resume_fallback_reason = result.resume_fallback_reason;
-                    drop(guard);
                     result.output
                 } else {
-                    let mut child = self.clone();
+                    let mut child = if let Some(approvals) = approvals {
+                        let mut runner = Self::new(child_id.clone(), self.workspace_id.clone(), self.workspace_root.clone(),
+                            self.store.clone(), self.features.clone(), self.policy_id.clone(), self.dispatcher.clone(), approvals);
+                        runner.gateway.lock().expect("gateway").set_fallback_attachment_session(self.session_id.clone());
+                        runner.mcp_host = self.mcp_host.clone();
+                        runner
+                    } else { self.clone() };
                     child.is_subagent = true;
                     child.child_event_session_id = Some(child_id.clone());
                     // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
@@ -940,6 +1024,7 @@ output,
                                 readonly,
                                 automatic,
                             },
+                            background.as_ref().and_then(|bg| bg.job.as_ref()).cloned(),
                         )
                     } else {
                         sessions::touch_resumed_child_session(
@@ -953,12 +1038,13 @@ output,
                             readonly,
                             None,
                             &brief_base,
+                            background.as_ref().and_then(|bg| bg.job.as_ref()).cloned(),
                         )
                     };
-                    if let Err(error) = session_prep {
-                        drop(guard);
-                        Err(error.to_string())
-                    } else {
+                    match session_prep {
+                    Err(error) => Err(error.to_string()),
+                    Ok(dispatch_seq) => {
+                        set_dispatch_seq(&registry, &child_id, dispatch_seq);
                         has_child_session = true;
                         let child_run_id = format!("{child_id}-run-{child_run_seq}");
                         let child_msg_id = format!("msg_{child_run_id}");
@@ -1056,11 +1142,13 @@ output,
                                 "context": actual_context,
                                 "context_fallback_reason": context_fallback_reason,
                                 "resumed": is_resume,
+                                "background": background.is_some(),
                             }),
                             None,
                             started_at_ms,
                         );
 
+                        if let Some(bg) = background.as_deref_mut() { bg.admit(); }
                         let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
                         let mut work_changes = 0usize;
                         let work = self.subagent_work(
@@ -1087,12 +1175,11 @@ output,
                         );
                         let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
                         let mut completed_from_work = false;
-                        let mut was_cancelled = false;
                         let outcome = {
                             tokio::pin!(work);
                             tokio::pin!(idle_sleep);
                             tokio::select! {
-                                _ = cancel.cancelled() => {
+                                _ = child_cancel.cancelled() => {
                                     was_cancelled = true;
                                     child_cancel.cancel();
                                     Err("子代理已取消 / cancelled".into())
@@ -1122,6 +1209,9 @@ output,
                                 }
                             }
                         };
+                        // Seal MCP admission, then let in-flight tools stop writing before rewind/delete.
+                        child_cancel.cancel();
+                        activity.wait_inactive().await;
                         if completed_from_work {
                             total_changes += work_changes;
                         }
@@ -1203,8 +1293,8 @@ output,
                             }),
                             child_finished_at,
                         );
-                        drop(guard);
                         outcome
+                    }
                     }
                 }
                 }
@@ -1227,12 +1317,7 @@ output,
         let summary = (!is_error).then(|| bounded(&output, 2000));
         let out_truncated = output.chars().count() > 16000;
         let finished_at = auth::now_ms();
-        append_observed_event(
-            &self.dispatcher,
-            &self.session_id,
-            if is_error { "subagent.failed" } else { "subagent.completed" },
-            None,
-            json!({
+        let terminal_event = json!({
                 "call_id": call_id,
                 "tier": resolved_tier,
                 "provider": resolved_provider,
@@ -1253,19 +1338,20 @@ output,
                 "child_session": has_child_session,
                 "timed_out": timed_out,
                 "partial": has_partial,
-            }),
-            None,
-            finished_at,
-        );
-        append_observed_event(
-            &self.dispatcher,
-            &self.session_id,
-            "tool.state",
-            None,
-            json!({
+        });
+        let explicitly_cancelled = was_cancelled && !timed_out;
+        let bg_job = background.as_ref().filter(|bg| bg.admission.is_none()).and_then(|bg| bg.job.as_ref());
+        if bg_job.is_none() {
+            let mut event = terminal_event.clone();
+            if explicitly_cancelled { event["state"] = json!("cancelled"); }
+            append_observed_event(&self.dispatcher, &self.session_id,
+                if is_error { "subagent.failed" } else { "subagent.completed" }, None, event, None, finished_at);
+        }
+        let terminal_tool = json!({
                 "call_id": call_id,
                 "name": "subagent",
-                "state": if is_error { "failed" } else { "completed" },
+                "state": if explicitly_cancelled { "cancelled" } else if is_error || (bg_job.is_some() && (timed_out || api_failed)) { "failed" } else { "completed" },
+                "background": bg_job.is_some(),
                 "effect_class": if readonly { "read" } else { "exec" },
                 "tier": tier,
                 "provider": resolved_provider,
@@ -1286,10 +1372,7 @@ output,
                 "child_session": has_child_session,
                 "timed_out": timed_out,
                 "partial": has_partial,
-            }),
-            None,
-            finished_at,
-        );
+            });
         let mut returned_output = bounded(&output, 23800);
         if let Some(ref cid) = dispatched_child {
             if let Some(ref fb) = resume_fallback_reason {
@@ -1297,7 +1380,7 @@ output,
             }
             returned_output.push_str(&format!("\n\n[subagent_id: {cid}]"));
         }
-        (ToolExecResult {
+        let exec = ToolExecResult {
             images: Vec::new(),
             output: returned_output,
             is_error,
@@ -1308,7 +1391,27 @@ output,
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(), hot_files: Vec::new(),
-        }, SubagentRunMeta {
+        };
+        let wake = bg_job.is_some_and(|job| {
+            let status = if timed_out { "timed_out" } else if explicitly_cancelled { "cancelled" }
+                else if is_error || api_failed { "failed" } else { "succeeded" };
+            subagent_background::finish(job, &self.dispatcher, status, terminal_event, &exec, finished_at).unwrap_or_else(|error| {
+                eprintln!("background subagent {} could not persist completion: {error}", job.child);
+                false
+            })
+        });
+        if bg_job.is_none() || wake {
+            append_observed_event(&self.dispatcher, &self.session_id, "tool.state", None, terminal_tool, None, finished_at);
+        }
+        if wake && !is_error && !api_failed && !explicitly_cancelled && !timed_out {
+            if let Some(guard) = &mut live_guard { guard.keep_cache = true; }
+        }
+        let registry = live_guard.as_ref().map(|guard| guard.registry.clone());
+        drop(live_guard);
+        if wake {
+            if let Some(registry) = registry { registry.agy_mcp().wake_jobs(&self.session_id); }
+        }
+        (exec, SubagentRunMeta {
             request_key: usage_request_key,
             duration_ms,
             usage: usage_out,

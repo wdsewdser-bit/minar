@@ -2,6 +2,7 @@
 
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 
 use crate::{Store, StoreError};
 
@@ -56,7 +57,71 @@ pub fn withdraw_reverted_job_notifications(tx: &Transaction<'_>, sid: &str, cuto
         (SELECT run_id FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2)", params![sid,cutoff])?;
     tx.execute("UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.withdrawn',json('true')) WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.bridge' AND
         json_extract(payload,'$.origin_run_id') IN (SELECT run_id FROM event WHERE stream_id=?1 AND type='run.started' AND seq>?2)", params![sid,cutoff,at])?;
+    withdraw_reverted_subagent_notifications(tx, sid, cutoff, at)
+}
+
+fn withdraw_reverted_subagent_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE job SET spec_json=json_set(spec_json,'$.rollback_cancel',json('true')),
+        state=CASE WHEN state='running' THEN 'cancelled' ELSE state END,updated_at_ms=?3
+        WHERE session_id=?1 AND kind='subagent' AND json_extract(spec_json,'$.dispatch_seq')>?2", params![sid,cutoff,at])?;
+    tx.execute("UPDATE job_notification SET delivered_at=?3,payload=json_set(payload,'$.withdrawn',json('true'))
+        WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.subagent' AND json_extract(payload,'$.dispatch_seq')>?2", params![sid,cutoff,at])?;
     Ok(())
+}
+
+#[derive(Clone)]
+pub struct BackgroundSubagentJob {
+    pub id: String,
+    pub parent: String,
+    pub origin_run: String,
+    pub child: String,
+    pub call: String,
+}
+
+impl BackgroundSubagentJob {
+    // Written in the same transaction as the child session so an acknowledged
+    // ID always remains resumable, even if no provider request has started yet.
+    pub fn insert(&self, tx: &Transaction<'_>, now: i64) -> std::result::Result<u64, StoreError> {
+        let seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [&self.parent], |r| r.get(0))?;
+        // The turn is authoritative even if its metering row has not been projected yet.
+        let spec = json!({"child_id":self.child,"call_id":self.call,"dispatch_seq":seq,"origin_run_id":self.origin_run});
+        tx.execute("INSERT INTO job(id,session_id,parent_run_id,kind,state,spec_json,created_at_ms,updated_at_ms)
+                    VALUES (?1,?2,(SELECT id FROM run WHERE id=?3 AND session_id=?2),'subagent','running',?4,?5,?5)",
+            (&self.id, &self.parent, &self.origin_run, spec.to_string(), now))?;
+        Ok(seq)
+    }
+
+}
+
+pub fn settle_background_subagent_in_tx(tx: &Transaction<'_>, job: &BackgroundSubagentJob, status: &str, mut event: Value, mut payload: Value, now: i64) -> std::result::Result<bool, StoreError> {
+    let state = match status {
+        "succeeded" | "cancelled" => status,
+        "interrupted" => "uncertain",
+        _ => "failed",
+    };
+    let mut stmt = tx.prepare("UPDATE job SET state=?2,result_json=json_set(?3,'$.dispatch_seq',json_extract(spec_json,'$.dispatch_seq')),updated_at_ms=?4
+        WHERE id=?1 AND state='running' AND NOT COALESCE(json_extract(spec_json,'$.rollback_cancel'),0)
+        AND EXISTS(SELECT 1 FROM session WHERE id=?5 AND state<>'deleted')
+        RETURNING json_extract(spec_json,'$.dispatch_seq')")?;
+    let mut rows = stmt.query((&job.id, state, payload.to_string(), now, &job.parent))?;
+    let Some(row) = rows.next()? else { return Ok(false) };
+    let dispatch_seq: u64 = row.get(0)?;
+    drop(rows);
+    drop(stmt);
+    payload["dispatch_seq"] = json!(dispatch_seq);
+    enqueue_job_notification_in_tx(tx, &format!("notif-subagent-{}",job.id), &job.parent, "job.subagent", &payload.to_string(), now)?;
+    let event_type = if state == "succeeded" { "subagent.completed" } else { "subagent.failed" };
+    let display_state = if state == "succeeded" { "completed" } else if status == "cancelled" || status == "interrupted" { status } else { "failed" };
+    event["state"] = json!(display_state);
+    event["background"] = json!(true);
+    event["child_id"] = json!(job.child);
+    event["child_session"] = json!(true);
+    let seq: i64 = tx.query_row("UPDATE stream SET last_seq=last_seq+1 WHERE id=?1 RETURNING last_seq", [&job.parent], |r| r.get(0))?;
+    tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,run_id,payload_json)
+        VALUES (?1,?2,?3,?4,1,?5,?6,?7)",
+        (format!("evt_subagent_{}",job.id), &job.parent, seq, event_type, now, &job.origin_run, event.to_string()))?;
+    crate::metering::project_event_in_tx(tx, &job.parent, event_type, Some(&job.origin_run), &event, now)?;
+    Ok(true)
 }
 
 impl Store {
@@ -103,6 +168,19 @@ impl Store {
                     delivered_at: row.get(5)?,
                 })
             })?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
+        })
+    }
+
+    /// Parked results are offered only to real user turns, not to automatic wake workers.
+    pub fn deferred_subagent_results(&self, session_id: &str) -> Result<Vec<(String, String, String, String)>, StoreError> {
+        let sid = session_id.to_owned();
+        self.read_with(move |conn| {
+            let mut q = conn.prepare("SELECT id, json_extract(payload,'$.job_id'), json_extract(payload,'$.status'),
+                    COALESCE(json_extract(payload,'$.output'),json_extract(payload,'$.summary'),'')
+                FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.subagent'
+                  AND json_extract(payload,'$.deferred_until_user')=1 ORDER BY created_at,rowid")?;
+            let rows = q.query_map([&sid], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)))?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }

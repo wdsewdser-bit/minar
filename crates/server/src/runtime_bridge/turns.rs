@@ -1069,7 +1069,7 @@ impl RuntimeService {
                 .lock()
                 .expect("permissions")
                 .iter()
-                .filter(|(_, p)| p.session_id == session_id && p.resolved_decision.is_none())
+                .filter(|(_, p)| p.session_id == session_id && p.background_child.is_none() && p.resolved_decision.is_none())
                 .map(|(id, _)| id.clone())
                 .collect();
             for id in ids {

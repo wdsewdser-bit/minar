@@ -17,10 +17,21 @@ export function sessionImages(): GalleryItem[] {
 }
 const galleryPos = (key: string) => sessionImages().findIndex((x) => x.key === key) + 1;
 
-const [openKey, setOpenKey] = createSignal<string | null>(null);
+// 新事件会让工具卡重新挂载、卡片 id 随之改变，所以灯箱同时记住内容寻址的图片地址 /
+// New events can remount tool cards and change their ids, so the lightbox also remembers the content-addressed URL.
+const [opened, setOpened] = createSignal<GalleryItem | null>(null);
+function openedItem(): GalleryItem | undefined {
+  const cur = opened();
+  if (!cur) return undefined;
+  const list = sessionImages();
+  // 卡片被折叠或卸载时仍显示打开时的那张，只有用户能关闭 / Only the user closes it, even if the card unmounts.
+  return list.find((x) => x.key === cur.key && x.preview.url === cur.preview.url) ?? list.find((x) => x.preview.url === cur.preview.url) ?? cur;
+}
 let lightboxHost: HTMLElement | null = null;
 export function openChatLightbox(key: string) {
-  setOpenKey(key);
+  const item = sessionImages().find((x) => x.key === key);
+  if (!item) return;
+  setOpened(item);
   if (!lightboxHost) {
     lightboxHost = document.createElement("div");
     document.body.appendChild(lightboxHost);
@@ -29,13 +40,13 @@ export function openChatLightbox(key: string) {
 }
 function stepLightbox(delta: number) {
   const list = sessionImages();
-  const cur = openKey();
-  const i = list.findIndex((x) => x.key === cur);
-  if (i < 0 || list.length === 0) return;
-  setOpenKey(list[(i + delta + list.length) % list.length].key);
+  const cur = openedItem();
+  const i = list.findIndex((x) => x.key === cur?.key);
+  if (list.length === 0) return;
+  setOpened(list[(Math.max(i, 0) + delta + list.length) % list.length]);
 }
 function closeLightbox() {
-  setOpenKey(null);
+  setOpened(null);
 }
 
 const baseName = (p: unknown) => (typeof p === "string" ? p.split(/[\\/]/).pop() ?? "" : "");
@@ -109,7 +120,7 @@ export function ChatImageThumbs(props: {name: () => string; images: unknown}) {
 
 function ChatLightbox() {
   const onKey = (e: KeyboardEvent) => {
-    if (!openKey()) return;
+    if (!opened()) return;
     if (e.key === "Escape") closeLightbox();
     else if (e.key === "ArrowLeft") {
       e.preventDefault();
@@ -122,7 +133,7 @@ function ChatLightbox() {
   onMount(() => window.addEventListener("keydown", onKey));
   onCleanup(() => window.removeEventListener("keydown", onKey));
   return (
-    <Show when={openKey() ? sessionImages().find((x) => x.key === openKey()) : undefined}>
+    <Show when={openedItem()}>
       {(it) => (
         <div class="chat-lightbox" role="dialog" aria-modal="true" aria-label="会话图片预览" onClick={closeLightbox}>
           <div class="chat-lightbox-body" onClick={(e) => e.stopPropagation()}>
