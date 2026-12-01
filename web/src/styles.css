@@ -419,9 +419,10 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .fold .k { color: var(--text); font-weight: 500; flex: none; }
 .fold .s { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .fold .t { margin-left: auto; color: var(--mute); font-size: var(--fs-xs); flex: none; font-variant-numeric: tabular-nums; }
-.fold.is-running .k { color: var(--ac-text); }
+.fold.is-running > summary .k { color: var(--ac-text); }
 .fold.is-running > summary .chev::after { content: ""; }
-.fold.is-failed .k, .fold.is-failed .s { color: var(--warn-text); }
+/* 只作用于自身标题，不染到嵌套折叠；分组仅用失败徽标 / Own summary only; groups rely on the badge. */
+.fold.is-failed:not(.flow-group) > summary .k, .fold.is-failed:not(.flow-group) > summary .s { color: var(--warn-text); }
 .fold-body { margin: 2px 0 var(--s2) 30px; font-size: var(--fs-sm); color: var(--sub); }
 .fold-body p { margin: 4px 0; }
 .fold-body pre, pre.fold-body { max-height: 320px; white-space: pre-wrap; overflow-wrap: anywhere; }
