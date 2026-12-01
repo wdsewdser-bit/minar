@@ -14,6 +14,7 @@ pub struct DeleteSessionResult {
     pub prior_seq: u64,
     pub deleted_blobs: usize,
     pub blob_files_to_delete: Vec<PathBuf>,
+    pub deleted_children: Vec<String>,
 }
 
 /// Remove unreferenced external blob files after the delete transaction has committed.
@@ -179,6 +180,23 @@ pub fn delete_session_in_tx(
         }
     }
 
+    // Delete descendants through the same path, including their external blobs.
+    let children = {
+        let mut query = tx.prepare("SELECT id FROM session WHERE parent_session_id=?1")?;
+        let rows = query.query_map([session_id], |row| row.get::<_, String>(0))?;
+        rows.collect::<rusqlite::Result<Vec<_>>>()?
+    };
+    let mut deleted_children = Vec::new();
+    let mut deleted_blobs = 0usize;
+    let mut blob_files_to_delete = Vec::new();
+    for child in children {
+        let deleted = delete_session_in_tx(tx, root_dir, &child, None)?;
+        deleted_children.push(child);
+        deleted_children.extend(deleted.deleted_children);
+        deleted_blobs += deleted.deleted_blobs;
+        blob_files_to_delete.extend(deleted.blob_files_to_delete);
+    }
+
     // 1. Collect candidate blob hashes before deleting rows.
     let mut candidate_blobs = BTreeSet::new();
     collect_hashes(tx,"SELECT blob_hash FROM attachment WHERE session_id=?1",session_id,&mut candidate_blobs)?;
@@ -269,10 +287,6 @@ pub fn delete_session_in_tx(
         "UPDATE session
          SET active_checkpoint_id = NULL, tx_start_checkpoint_id = NULL
          WHERE id = ?1",
-        [session_id],
-    )?;
-    tx.execute(
-        "UPDATE session SET parent_session_id = NULL WHERE parent_session_id = ?1",
         [session_id],
     )?;
     tx.execute(
@@ -383,8 +397,7 @@ pub fn delete_session_in_tx(
     tx.execute("DELETE FROM stream WHERE id = ?1", [session_id])?;
 
     // 4. Garbage-collect blobs no longer referenced by any remaining record.
-    let mut deleted_blobs = 0usize;
-    let mut blob_files_to_delete = vec![attachment_dir];
+    blob_files_to_delete.push(attachment_dir);
     for hash in candidate_blobs {
         if is_blob_referenced(tx, &hash)? {
             continue;
@@ -412,5 +425,6 @@ pub fn delete_session_in_tx(
         prior_seq: actual_seq_u64,
         deleted_blobs,
         blob_files_to_delete,
+        deleted_children,
     })
 }

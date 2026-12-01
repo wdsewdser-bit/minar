@@ -69,7 +69,7 @@ pub fn project_event_in_tx(
             )?;
             // A failed/cancelled turn before provider launch still has an explicit unknown row.
             let identity: Option<(String, String)> = {
-                let mut q=tx.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1)")?;
+                let mut q=tx.prepare("SELECT backend_id,model_id FROM run WHERE id=?1 AND NOT EXISTS(SELECT 1 FROM usage WHERE run_id=?1) AND NOT EXISTS(SELECT 1 FROM session WHERE id=run.session_id AND parent_session_id IS NOT NULL)")?;
                 let mut rows = q.query([rid])?;
                 rows.next()?
                     .map(|r| Ok::<_, rusqlite::Error>((r.get(0)?, r.get(1)?)))

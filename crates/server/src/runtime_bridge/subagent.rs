@@ -1,4 +1,6 @@
-//! Stateless bounded subagent consultations. The parent never changes model, prefix or permissions.
+//! Subagent dispatch. API delegations own a durable session; native bridges keep their own loop.
+#[path = "subagent_api.rs"]
+pub(super) mod api;
 use super::*;
 use harness_types::features::{AntiSlumpMode, tool_surface_for_features};
 use harness_types::TokenUsage;
@@ -143,7 +145,7 @@ impl Drop for ChildGuard {
         self.cancel.cancel();
         if let Some(n)=self.registry.cache_keepalive.subagents.lock().expect("subagents").get_mut(&self.parent_id){*n=n.saturating_sub(1);}
         if self.registry.finish_child_cache(&self.id){return;}
-        self.registry.cache_keepalive.child_parents.lock().expect("child parents").remove(&self.id);
+        self.registry.clear_child_cache(&self.id);
         self.registry.agy_mcp().unregister_session(&self.id);
         if let Some(b) = self.registry.claude_bridge() {
             b.close_session(&self.id);
@@ -573,6 +575,10 @@ output,
                 }
             });
         let started = std::time::Instant::now();
+        let child_id = format!("{}-subagent-{}", self.session_id, auth::random_secret().unwrap_or_else(|e| {
+            eprintln!("subagent invocation id generation failed for {call_id}: {e}");
+            format!("{}-{}", call_id, auth::now_ms())
+        }));
 
         append_observed_event(
             &self.dispatcher,
@@ -583,6 +589,7 @@ output,
                 "call_id": call_id,
                 "name": "subagent",
                 "state": "running",
+                "child_id": child_id,
                 "effect_class": if readonly { "read" } else { "exec" },
                 "rationale": rationale_opt,
                 "trigger_reason": trigger_reason,
@@ -618,6 +625,7 @@ output,
         let mut context_fallback_reason: Option<String> = None;
         let mut timed_out = false;
         let mut has_partial = false;
+        let mut dispatched_child = None;
 
         let result = if brief_base.trim().is_empty() {
             Err("TaskBrief is required".into())
@@ -688,14 +696,6 @@ output,
                     };
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
-                let child_id = format!(
-                    "{}-subagent-{}",
-                    self.session_id,
-                    auth::random_secret().unwrap_or_else(|e| {
-                        eprintln!("subagent invocation id generation failed for {call_id}: {e}");
-                        format!("{}-{}", call_id, auth::now_ms())
-                    })
-                );
                 // Provider tool call IDs may repeat across turns; the child invocation is unique.
                 usage_request_key = child_id.clone();
                 let child_cancel = cancel.child_token();
@@ -707,135 +707,169 @@ output,
                     id: child_id.clone(),
                     cancel: child_cancel.clone(),
                 };
-                let mut child = self.clone();
-                child.is_subagent = true;
-                // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
-                child.jobs = Default::default();
-                child.readonly_tool_access = readonly.then_some(true);
-                child.subagent_registry = None;
-                child.slump_context = Default::default();
-                child.rationale_repairs = Default::default();
-                child.observations = Default::default();
-                child.behavior_gate = Default::default();
-                child.behavior_gate_clock = Default::default();
-                child.behavior_gate_context_tokens = Default::default();
-                child.behavior_gate_subagent_exposed = Default::default();
-                child.behavior_gate_forbids_delegation = Default::default();
-                child.behavior_gate_readonly_intent = Default::default();
-                child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled()).with_root(Some(self.workspace_root.clone()));
-                let mut features = child.features.lock().expect("features").clone();
-                features.enable_anti_slump = false;
-                features.soft_gate = false;
-                features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
-                features.enable_browser = child.browser.enabled();
-                child.features = Arc::new(Mutex::new(features.clone()));
-                let schema = if let Some(parent_schema) = fork_tools_schema {
-                    parent_schema
-                } else if readonly {
-                    build_readonly_subagent_schema(features.enable_rationale)
+                dispatched_child = Some(child_id.clone());
+                let api_child = registry.get_provider(&provider_id).is_some_and(|entry| {
+                    !entry.kind.starts_with("claude")
+                        && (entry.kind != "agy" || registry.session_agy_gateway_enabled(&self.session_id))
+                });
+                if api_child {
+                    let result = self.run_api_child(api::Dispatch {
+                        registry,
+                        child_id,
+                        call_id: &call_id,
+                        provider_id,
+                        model_id,
+                        thinking,
+                        tier: resolved_tier,
+                        brief: fork_brief,
+                        fork_prefix: fork_system.zip(fork_tools_schema),
+                        readonly,
+                        max_rollovers: input.get("max_rollovers"),
+                        timeout: Duration::from_millis(self.api_child_timeout_ms(input["timeout_ms"].as_u64())),
+                        cancel: cancel.clone(),
+                        automatic,
+                        trigger,
+                        trigger_reason: trigger_reason.as_deref(),
+                        context: actual_context,
+                        context_fallback_reason: context_fallback_reason.as_deref(),
+                    }).await;
+                    total_changes = result.changes;
+                    usage_out = result.usage;
+                    actual_model = result.actual_model;
+                    timed_out = result.timed_out;
+                    has_partial = result.partial;
+                    drop(guard);
+                    result.output
                 } else {
-                    let mut schema = tool_surface_for_features(&features);
-                    schema["tools"].as_array_mut().unwrap().retain(|t| {
-                        t["name"].as_str().is_some_and(|n| is_supported_gateway_tool(n) && n != "report")
-                    });
-                    schema
-                };
-                let child_runner: Arc<dyn ToolRunner> = Arc::new(child);
-                registry
-                    .agy_mcp()
-                    .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
-                registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
-                registry.agy_mcp().set_disable_subagent(&child_id, true);
-                registry.agy_mcp().set_is_subagent(&child_id, true);
-                registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
-                let activity = registry.agy_mcp().tool_activity(&child_id);
+                    let mut child = self.clone();
+                    child.is_subagent = true;
+                    // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
+                    child.jobs = Default::default();
+                    child.readonly_tool_access = readonly.then_some(true);
+                    child.subagent_registry = None;
+                    child.slump_context = Default::default();
+                    child.rationale_repairs = Default::default();
+                    child.observations = Default::default();
+                    child.behavior_gate = Default::default();
+                    child.behavior_gate_clock = Default::default();
+                    child.behavior_gate_context_tokens = Default::default();
+                    child.behavior_gate_subagent_exposed = Default::default();
+                    child.behavior_gate_forbids_delegation = Default::default();
+                    child.behavior_gate_readonly_intent = Default::default();
+                    child.browser = harness_tools::browser::BrowserService::global().session(!readonly && self.browser.enabled()).with_root(Some(self.workspace_root.clone()));
+                    let mut features = child.features.lock().expect("features").clone();
+                    features.enable_anti_slump = false;
+                    features.soft_gate = false;
+                    features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
+                    features.enable_browser = child.browser.enabled();
+                    child.features = Arc::new(Mutex::new(features.clone()));
+                    let schema = if let Some(parent_schema) = fork_tools_schema {
+                        parent_schema
+                    } else if readonly {
+                        build_readonly_subagent_schema(features.enable_rationale)
+                    } else {
+                        let mut schema = tool_surface_for_features(&features);
+                        schema["tools"].as_array_mut().unwrap().retain(|t| {
+                            t["name"].as_str().is_some_and(|n| is_supported_gateway_tool(n) && n != "report")
+                        });
+                        schema
+                    };
+                    let child_runner: Arc<dyn ToolRunner> = Arc::new(child);
+                    registry
+                        .agy_mcp()
+                        .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
+                    registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
+                    registry.agy_mcp().set_disable_subagent(&child_id, true);
+                    registry.agy_mcp().set_is_subagent(&child_id, true);
+                    registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
+                    let activity = registry.agy_mcp().tool_activity(&child_id);
 
-                append_observed_event(
-                    &self.dispatcher,
-                    &self.session_id,
-                    "subagent.started",
-                    None,
-                    json!({
-                        "call_id": call_id,
-                        "tier": resolved_tier,
-                        "provider": provider_id,
-                        "model": model_id,
-                        "thinking": thinking,
-                        "child_id": child_id,
-                        "readonly": readonly,
-                        "automatic": automatic,
-                        "trigger": trigger,
-                        "trigger_reason": trigger_reason,
-                        "context": actual_context,
-                        "context_fallback_reason": context_fallback_reason,
-                    }),
-                    None,
-                    auth::now_ms(),
-                );
+                    append_observed_event(
+                        &self.dispatcher,
+                        &self.session_id,
+                        "subagent.started",
+                        None,
+                        json!({
+                            "call_id": call_id,
+                            "tier": resolved_tier,
+                            "provider": provider_id,
+                            "model": model_id,
+                            "thinking": thinking,
+                            "child_id": child_id,
+                            "readonly": readonly,
+                            "automatic": automatic,
+                            "trigger": trigger,
+                            "trigger_reason": trigger_reason,
+                            "context": actual_context,
+                            "context_fallback_reason": context_fallback_reason,
+                        }),
+                        None,
+                        auth::now_ms(),
+                    );
 
-                let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
-                let mut work_changes = 0usize;
-                let work = self.subagent_work(
-                    registry.clone(),
-                    child_id.clone(),
-                    provider_id,
-                    model_id,
-                    thinking,
-                    resolved_tier,
-                    fork_brief,
-                    fork_system,
-                    fork_supports_effort,
-                    fork_catalog,
-                    schema,
-                    child_runner,
-                    child_cancel.clone(),
-                    readonly,
-                    activity.clone(),
-                    &mut work_changes,
-                    Arc::clone(&partial_state),
-                );
-                let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
-                let mut completed_from_work = false;
-                let outcome = {
-                    tokio::pin!(work);
-                    tokio::pin!(idle_sleep);
-                    tokio::select! {
-                        _ = cancel.cancelled() => {
-                            child_cancel.cancel();
-                            Err("子代理已取消 / cancelled".into())
-                        }
-                        _ = &mut idle_sleep => {
-                            timed_out = true;
-                            child_cancel.cancel();
-                            for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
-                                total_changes += tool_res.applied_file_changes;
-                                partial_state.lock().expect("partial").push_tool_finding(
-                                    &tool_name,
-                                    &json!({}),
-                                    &tool_res.output,
-                                );
+                    let partial_state = Arc::new(Mutex::new(SubagentPartialState::default()));
+                    let mut work_changes = 0usize;
+                    let work = self.subagent_work(
+                        registry.clone(),
+                        child_id.clone(),
+                        provider_id,
+                        model_id,
+                        thinking,
+                        resolved_tier,
+                        fork_brief,
+                        fork_system,
+                        fork_supports_effort,
+                        fork_catalog,
+                        schema,
+                        child_cancel.clone(),
+                        readonly,
+                        activity.clone(),
+                        &mut work_changes,
+                        Arc::clone(&partial_state),
+                    );
+                    let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
+                    let mut completed_from_work = false;
+                    let outcome = {
+                        tokio::pin!(work);
+                        tokio::pin!(idle_sleep);
+                        tokio::select! {
+                            _ = cancel.cancelled() => {
+                                child_cancel.cancel();
+                                Err("子代理已取消 / cancelled".into())
                             }
-                            let rendered = partial_state.lock().expect("partial").render_partial();
-                            if let Some(partial_text) = rendered {
-                                has_partial = true;
-                                Ok(partial_text)
-                            } else {
-                                Err("未完成：子代理超时 / deadline exceeded".into())
+                            _ = &mut idle_sleep => {
+                                timed_out = true;
+                                child_cancel.cancel();
+                                for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
+                                    total_changes += tool_res.applied_file_changes;
+                                    partial_state.lock().expect("partial").push_tool_finding(
+                                        &tool_name,
+                                        &json!({}),
+                                        &tool_res.output,
+                                    );
+                                }
+                                let rendered = partial_state.lock().expect("partial").render_partial();
+                                if let Some(partial_text) = rendered {
+                                    has_partial = true;
+                                    Ok(partial_text)
+                                } else {
+                                    Err("未完成：子代理超时 / deadline exceeded".into())
+                                }
+                            }
+                            r = &mut work => {
+                                completed_from_work = true;
+                                r
                             }
                         }
-                        r = &mut work => {
-                            completed_from_work = true;
-                            r
-                        }
+                    };
+                    if completed_from_work {
+                        total_changes += work_changes;
                     }
-                };
-                if completed_from_work {
-                    total_changes += work_changes;
+                    usage_out = partial_state.lock().expect("partial").usage.clone();
+                    actual_model = partial_state.lock().expect("partial").actual_model.clone();
+                    drop(guard);
+                    outcome
                 }
-                usage_out = partial_state.lock().expect("partial").usage.clone();
-                actual_model = partial_state.lock().expect("partial").actual_model.clone();
-                drop(guard);
-                outcome
             } else {
                 Err("子代理后端未配置".into())
             }
@@ -877,6 +911,7 @@ output,
                 "usage": usage_out,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
+                "child_id": dispatched_child,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
@@ -908,6 +943,7 @@ output,
                 "usage": usage_out,
                 "actual_model": actual_model,
                 "usage_request_key": usage_request_key,
+                "child_id": dispatched_child,
                 "timed_out": timed_out,
                 "partial": has_partial,
             }),
@@ -948,7 +984,6 @@ output,
         fork_supports_effort: bool,
         fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
         schema: Value,
-        tools: Arc<dyn ToolRunner>,
         cancel: CancellationToken,
         readonly: bool,
         activity: harness_providers::tool_activity::ToolActivity,
@@ -1045,7 +1080,7 @@ output,
             } else {
                 Ok(text)
             }
-        } else if entry.kind == "agy" && !registry.session_agy_gateway_enabled(&self.session_id) {
+        } else if entry.kind == "agy" {
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
@@ -1107,164 +1142,7 @@ output,
                 Ok(text)
             }
         } else {
-            let table = registry.capability_table();
-            let expanded_model = table.expand_model(&provider_id, &entry.kind, &model_id, thinking);
-            let provider: Arc<dyn RequestProvider> = if entry.kind == "agy" {
-                registry.agy_gateway()
-            } else {
-                entry.provider.ok_or("subagent API unavailable")?
-            };
-            let mut next_seq = 0u64;
-            let mut messages = vec![Message {
-                id: harness_types::MessageId::new("subagent-user"),
-                seq: next_seq,
-                role: Role::User,
-                blocks: vec![Block::Text { text: brief }],
-                extracted_notes: Vec::new(),
-                skeletal_summary: String::new(),
-                canonical_bytes_ref: None,
-                source: Provenance::CoreSynthetic,
-                is_pinned: false,
-                complete: true,
-                native_items: Vec::new(),
-            }];
-            next_seq += 1;
-            // Anthropic 等接口要求 max_tokens ≥ 1：用模型能力上限，不另设上限 / Native APIs need max_tokens ≥ 1; use the model capability.
-            let max_output_tokens = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)
-                .map(|cap| cap.max_output_tokens).filter(|&n| n > 0).unwrap_or(8_192);
-            for step in 0..64 {
-                let step_schema = if step == 63 {
-                    json!({ "mode": "classic_tools", "tools": [] })
-                } else {
-                    schema.clone()
-                };
-                let mut request = PreparedRequest {
-                    session_id: SessionId::new(&child_id),
-                    run_id: RunId::new(&child_id),
-                    step_id: StepId::new(format!("subagent-{step}")),
-                    provider_id: ProviderId::new(&provider_id),
-                    model_id: model_id.clone(),
-                    tier,
-                    thinking,
-                    quota_bucket_id: QuotaBucketId::new("subagent"),
-                    system_layers: system.clone(),
-                    messages: messages.clone(),
-                    tools_schema: step_schema,
-                    max_output_tokens,
-                };
-                let policy=registry.keeper_policy(&request);
-                registry.child_cache_start(request.clone());
-                request.model_id = expanded_model.clone();
-                let mut wire = provider.prepare_with_capability_table(request, &table).map_err(|e| e.to_string())?;
-                if matches!(policy.ttl_secs,300|3600){crate::cache_keepalive::set_wire_ttl(&mut wire.payload,policy.ttl_secs);}
-                if wire.payload.get("max_output_tokens").is_some(){wire.payload["store"]=json!(false);}
-                registry.cache_keepalive.native.lock().expect("cache native").insert(child_id.clone(),(provider.clone(),wire.clone()));
-                let mut stream = provider
-                    .start(wire, cancel.clone())
-                    .await
-                    .map_err(|e| e.to_string())?;
-                let mut text = String::new();
-                let mut calls = Vec::new();
-                let mut step_native_items = Vec::new();
-                while let Some(event) = stream.next().await {
-                    activity.touch();
-                    match event.map_err(|e| e.to_string())? {
-                        ModelEvent::TextDelta { text: delta } => {
-                            if text.len() + delta.len() > 24000 {
-                                return Err("subagent output limit".into());
-                            }
-                            text.push_str(&delta);
-                            partial_state.lock().expect("partial").push_delta(&delta);
-                        }
-                        ModelEvent::ToolCall {
-                            call_id,
-                            name,
-                            input,
-                        } => calls.push((call_id, name, input)),
-                        ModelEvent::NativeItemCaptured { item } => {
-                            if item.kind == "actual_model" {
-                                partial_state.lock().expect("partial").actual_model = item.payload["model"].as_str().map(str::to_owned);
-                            }
-                            step_native_items.push(item);
-                        }
-                        ModelEvent::Usage { usage } => {
-                            registry.child_cache_usage(&child_id,&usage);
-                        partial_state.lock().expect("partial").add_usage(usage);
-                        }
-                        _ => {}
-                    }
-                }
-                partial_state.lock().expect("partial").finish_step_text();
-                if calls.is_empty() {
-                    return if text.is_empty() {
-                        Err("subagent returned no public answer".into())
-                    } else {
-                        Ok(text)
-                    };
-                }
-                let mut assistant = messages[0].clone();
-                assistant.id = harness_types::MessageId::new(format!("subagent-assistant-{step}"));
-                assistant.seq = next_seq;
-                next_seq += 1;
-                assistant.role = Role::Assistant;
-                assistant.blocks = if text.is_empty() {
-                    Vec::new()
-                } else {
-                    vec![Block::Text { text }]
-                };
-                for (id, name, input) in &calls {
-                    assistant.blocks.push(Block::ToolUse {
-                        call_id: id.clone(),
-                        name: name.clone(),
-                        input: input.clone(),
-                        rationale: None,
-                    });
-                }
-                assistant.native_items = step_native_items;
-                messages.push(assistant);
-                let mut results = Vec::new();
-                for (id, name, input) in calls {
-                    let allowed = !matches!(name.as_str(), "subagent" | "report")
-                        && (is_supported_gateway_tool(&name) || (readonly && name == "run_code"))
-                        && (!readonly || name == "run_code" || harness_types::features::readonly_tool_allowed(
-                            name.strip_prefix("h.").unwrap_or(&name), true,
-                        ));
-                    let result = if !allowed {
-                        ToolExecResult {
-                            images: Vec::new(),
-                            is_error: true,
-                            ..ToolExecResult::ok_readonly("subagent tool not allowed")
-                        }
-                    } else {
-                        let _tool_guard = activity.start();
-                        let out = tools
-                            .execute(id.clone(), name.clone(), input.clone(), cancel.child_token())
-                            .await;
-                        partial_state.lock().expect("partial").push_tool_finding(
-                            &name,
-                            &input,
-                            &out.output,
-                        );
-                        out
-                    };
-                    *total_changes += result.applied_file_changes;
-                    results.push(Block::ToolResult {
-                        call_id: id,
-                        content: result.output,
-                        is_error: result.is_error,
-                        images: Vec::new(),
-                        artifact_ref: None,
-                    });
-                }
-                let mut tool_msg = messages[0].clone();
-                tool_msg.id = harness_types::MessageId::new(format!("subagent-results-{step}"));
-                tool_msg.seq = next_seq;
-                next_seq += 1;
-                tool_msg.role = Role::Tool;
-                tool_msg.blocks = results;
-                messages.push(tool_msg);
-            }
-            Err("subagent step limit exceeded".into())
+            Err("subagent provider route changed; retry the dispatch".into())
         }
     }
 }

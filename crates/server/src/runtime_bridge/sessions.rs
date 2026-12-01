@@ -333,7 +333,7 @@ impl RuntimeService {
                  FROM session s
                  JOIN stream st ON st.id = s.id
                  LEFT JOIN workspace w ON w.id = s.workspace_id
-                 WHERE s.state <> 'deleted'
+                 WHERE s.state <> 'deleted' AND s.parent_session_id IS NULL
                    AND (?1 IS NULL OR s.workspace_id = ?1)
                    AND (?2 IS NULL OR (?2 = 1 AND s.state = 'archived') OR (?2 = 0 AND s.state <> 'archived'))
                    AND (?4 IS NULL OR last_event_gseq > ?4)
@@ -675,11 +675,11 @@ impl RuntimeService {
         let expected_seq = if self.registry.agy_mcp().cancel_background(&session_id, None).await && expected_seq.is_some() {
             Some(self.store.read_with(|c| Ok(c.query_row("SELECT last_seq FROM stream WHERE id=?1",[&session_id],|r| r.get(0))?))?)
         } else { expected_seq };
-        let (out, blob_files) = self.dispatcher.commit(move |store| {
+        let (out, blob_files, deleted_children) = self.dispatcher.commit(move |store| {
             store
                 .write_with(move |tx, root_dir| {
                     if let Some(prev) = query_dedupe_in_tx!(tx, &cmd_clone)? {
-                        return Ok((prev, Vec::new()));
+                        return Ok((prev, Vec::new(), Vec::new()));
                     }
                     let del = harness_store::delete_session_in_tx(
                         tx,
@@ -711,7 +711,7 @@ impl RuntimeService {
                     });
                     let acceptance_str = serde_json::to_string(&acceptance)?;
                     insert_dedupe_in_tx!(tx, &cmd_clone, gseq, &acceptance_str)?;
-                    Ok((acceptance, del.blob_files_to_delete))
+                    Ok((acceptance, del.blob_files_to_delete, del.deleted_children))
                 })
                 .map_err(Error::from)
         })?;
@@ -733,10 +733,54 @@ impl RuntimeService {
             claude.close_session(&session_id);
         }
         self.dispatcher.remove_session_live(&session_id);
+        self.registry.clear_child_cache(&session_id);
+        for child in deleted_children {
+            let state = self.sessions.lock().expect("sessions").remove(&child);
+            if let Some(st) = state {
+                st._job_notifications.shutdown().await;
+                let _ = st.handle.shutdown().await;
+            }
+            self.registry.clear_child_cache(&child);
+            self.registry.agy_mcp().unregister_session(&child);
+            self.dispatcher.remove_session_live(&child);
+        }
         harness_store::remove_blob_files(&blob_files);
 
         Ok(out)
     }
+}
+
+pub(super) fn is_api_child(store: &Store, sid: &str) -> Result<bool> {
+    Ok(store.read_with(|c| Ok(c.query_row(
+        "SELECT EXISTS(SELECT 1 FROM session WHERE id=?1 AND parent_session_id IS NOT NULL)",
+        [sid], |row| row.get(0),
+    )?))?)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn insert_api_child_session(
+    dispatcher: &Dispatcher, parent: &str, sid: &str, provider: &str, model: &str,
+    tier: Tier, thinking: ThinkingLevel, features: &HarnessFeatures, child: subagent::api::ChildSettings,
+) -> Result<()> {
+    let settings = json!({ "tier": tier, "thinking": thinking, "explicit_model": format!("{provider}/{model}"), "api_child": child }).to_string();
+    let features = serde_json::to_string(features)?;
+    let (parent, sid, provider, model) = (parent.to_owned(), sid.to_owned(), provider.to_owned(), model.to_owned());
+    let created = json!({ "session_id": sid, "parent_session_id": parent, "title": "子代理",
+        "baseline_tier": tier, "active_tier": tier, "backend": provider, "model": model, "thinking": thinking }).to_string();
+    let now = auth::now_ms();
+    let event = format!("evt_{}", auth::random_secret()?);
+    dispatcher.commit(move |store| store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO stream (id,kind,last_seq) VALUES (?1,'session',1)", [&sid])?;
+        let inserted = tx.execute("INSERT INTO session (id,workspace_id,title,baseline_tier,active_tier,backend_id,model_id,
+                features_json,policy_json,settings_json,current_thinking, state,created_at_ms,updated_at_ms,parent_session_id)
+            SELECT ?1,workspace_id,'子代理',?2,?2,?3,?4,?5,policy_json,?6,?7,'idle',?8,?8,id
+            FROM session WHERE id=?9 AND state<>'deleted' AND parent_session_id IS NULL",
+            (&sid,tier_to_str(tier),&provider,&model,&features,&settings,thinking_to_str(thinking),now,&parent))?;
+        if inserted == 0 { return Err(harness_store::StoreError::NotFound { entity: "parent session", id: parent }); }
+        tx.execute("INSERT INTO event(event_id,stream_id,seq,type,event_version,at_ms,payload_json)
+            VALUES (?1,?2,1,'session.created',1,?3,?4)", (&event,&sid,now,&created))?;
+        Ok(())
+    }).map_err(Error::from))
 }
 
 /// 标题是否仍是创建时的占位符（服务端统一判定，避免各端各自猜测）。

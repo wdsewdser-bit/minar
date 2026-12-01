@@ -1,5 +1,5 @@
 import { isServer } from "solid-js/web";
-import {For,Show,createEffect,createMemo,createSignal,onCleanup} from "solid-js";
+import {For,Show,createContext,createEffect,createMemo,createSignal,onCleanup,useContext} from "solid-js";
 import {formatToolDisplay,formatToolOutput,toolDisplayName} from "./toolOutputCore";
 import {ToolImages} from "./ToolImages.tsx";
 import {ChatImageThumbs, chatImagePreviewOn} from "./ChatImagePreview.tsx";
@@ -9,6 +9,7 @@ import type {DurableEvent} from "./types.ts";
 import {prefetchReasonLabel} from "./turnCore.ts";
 
 type Rec=Record<string,unknown>;
+export const ChildSessionOpener = createContext<(id: string) => void>();
 /** 预取按 input_id 只建一张卡；兼容 call_id='prefetch-'+input_id / One prefetch card per input id. */
 const prefetchKey=(d:Rec)=>"prefetch-"+String(d.input_id??String(d.call_id??"").replace(/^prefetch-/,""));
 function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
@@ -182,6 +183,8 @@ export function ReportLine(props:{text:string}){
 
 export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
   const [skipError,setSkipError]=createSignal("");
+  const openChild = useContext(ChildSessionOpener);
+  const childId = () => props.tool.child_session === true && typeof props.tool.child_id === "string" ? props.tool.child_id : undefined;
   // 折叠时不渲染正文 / Render the body only once opened.
   const [toggled,setToggled]=createSignal(false);
   const tool=()=>props.tool;
@@ -210,6 +213,7 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
       <summary><span class="chev" aria-hidden="true"/><Show when={isRunning()}><span class="spinner sm" aria-hidden="true"/></Show><span class="k">{label()}</span> <span class="s">{detail()}</span><Show when={showTime()}><span class="t">{elapsedLabel()}</span></Show><Show when={chatImagePreviewOn()}><ChatImageThumbs name={chatName} images={tool().images}/></Show></summary>
       <Show when={isServer||toggled()||isFoldOpen(foldId())}><Show when={isPrefetch()} fallback={<div class="fold-body">
       <Show when={!isSubagent()&&tool().rationale&&String(tool().rationale).trim()!==firstLine(tool().rationale)}><p>{String(tool().rationale)}</p></Show>
+      <Show when={openChild && childId()}>{id => <button type="button" class="btn-secondary" onClick={() => openChild?.(id())}>查看子会话</button>}</Show>
       <Show when={isSubagent()&&(tool().trigger_reason||tool().brief)}>
         <div class="subagent-section subagent-trigger">
           <strong>触发原因</strong>

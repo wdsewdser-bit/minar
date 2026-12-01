@@ -40,6 +40,8 @@ impl SessionToolRunner {
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
             is_subagent: false,
+            api_parent_id: None,
+            api_child: None,
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
             mcp_host: None,
@@ -322,6 +324,22 @@ impl ToolRunner for SessionToolRunner {
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
+        if let Some(child) = self.api_child.clone() {
+            let allowed = !matches!(name.as_str(), "subagent" | "report" | "effort")
+                && (is_supported_gateway_tool(&name) || (self.readonly_tool_access.is_some() && name == "run_code"))
+                && (self.readonly_tool_access.is_none() || name == "run_code"
+                    || harness_types::features::readonly_tool_allowed(name.strip_prefix("h.").unwrap_or(&name), true));
+            if !allowed {
+                return Box::pin(async { ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("subagent tool not allowed") } });
+            }
+            let future = self.execute(call_id, name.clone(), input.clone(), cancel);
+            return Box::pin(async move {
+                let _active = child.activity.start();
+                let result = future.await;
+                child.tool_finding(&name, &input, &result);
+                result
+            });
+        }
         if !matches!(name.as_str(), "bash" | "run_code") || self.readonly_tool_access.is_some() {
             return self.execute(call_id, name, input, cancel);
         }
@@ -421,6 +439,7 @@ impl SessionToolRunner {
         let gateway = Arc::clone(&self.gateway);
         let run_code_runner = Arc::clone(&self.run_code_runner);
         let observations = self.observations.clone();
+        let permission_session = self.api_parent_id.clone().unwrap_or_else(|| session_id.clone());
         let self_subagent = self.clone();
         let mcp_host = self.mcp_host.clone();
 
@@ -1265,7 +1284,7 @@ impl SessionToolRunner {
             if is_mutating_tool(&name)
                 && policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(&name))
-                && !permissions.has_always_rule(&session_id, &name)
+                && !permissions.has_always_rule(&permission_session, &name)
             {
                 if policy == "deny_unapproved" {
                     let msg =
@@ -1310,7 +1329,7 @@ impl SessionToolRunner {
                     .map(|v| if v.is_array() { v } else { json!([v]) })
                     .unwrap_or_else(|| json!([]));
                 let Ok((perm_id, rx, deadline)) = permissions.request_permission_details(
-                    &session_id,
+                    &permission_session,
                     call_id.as_str(),
                     &name,
                     resources,

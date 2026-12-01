@@ -11,6 +11,7 @@ impl RuntimeService {
         let sessions: BTreeSet<_> = self.store.list_undelivered_job_notifications(None)?
             .into_iter().map(|row| row.session_id).collect();
         for sid in sessions {
+            if sessions::is_api_child(&self.store, &sid)? { continue; }
             if let Err(error) = self.ensure_session(&sid) {
                 // Leave the rows pending. Opening the session later also wakes its worker.
                 eprintln!("could not resume job notifications for {sid}: {error}");
@@ -92,7 +93,7 @@ impl NotificationWorker {
                         let features = features.lock().expect("features").clone();
                         turns::finalize_turn_outcome(
                             &dispatcher, &store, &registry, &sid, &run_id, &features,
-                            &mut outcome, pending, true,
+                            &mut outcome, pending, true, None,
                         )?;
                     }
                     Ok(())

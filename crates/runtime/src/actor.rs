@@ -368,6 +368,9 @@ pub struct SessionActorConfig {
     pub estimated_window_tokens: u64,
     pub max_steps_per_turn: usize,
     pub max_pending_turns: usize,
+    in_turn_rollover_limit: Option<u64>,
+    initial_prompt_prefix: Option<(Vec<String>, Value)>,
+    delegation_tools_schema: Option<Value>,
     downgrade_store: Option<(Arc<dyn CapabilityDowngradeStore>, String, Arc<dyn Clock>)>,
     /// 跨重启单调起始回合序号（默认 1）/ Initial monotonic run sequence across restarts (default: 1).
     pub initial_run_seq: u64,
@@ -412,6 +415,9 @@ impl SessionActorConfig {
             // 达到上限会把回合判为失败。/ Runaway guard only; long native-loop turns routinely exceed 32 steps.
             max_steps_per_turn: 1000,
             max_pending_turns: DEFAULT_MAX_PENDING_TURNS,
+            in_turn_rollover_limit: None,
+            initial_prompt_prefix: None,
+            delegation_tools_schema: None,
             downgrade_store: None,
             initial_run_seq: 1,
             initial_baseline: None,
@@ -424,6 +430,20 @@ impl SessionActorConfig {
             job_wake: Arc::new(Notify::new()),
             idle_wake_tx: None,
         }
+    }
+
+    /// Continue a private API delegation across skeletal context windows.
+    pub fn with_in_turn_rollovers(
+        mut self,
+        limit: u64,
+        initial_prompt_prefix: Option<(Vec<String>, Value)>,
+        tools_schema: Value,
+    ) -> Self {
+        self.in_turn_rollover_limit = Some(limit);
+        self.initial_prompt_prefix = initial_prompt_prefix;
+        self.delegation_tools_schema = Some(tools_schema);
+        self.max_steps_per_turn = usize::MAX;
+        self
     }
 
     /// 注入会话时钟（用于测试确定性缓存 TTL 到期评估）/ Inject clock for deterministic cache TTL checks.
@@ -975,6 +995,16 @@ impl SessionActorHandle {
         } else {
             None
         };
+        let mut tower_engine = tower_engine;
+        if let (Some(engine), Some(schema)) = (&mut tower_engine, config.delegation_tools_schema) {
+            engine.configure_delegation(schema);
+        }
+        if let (Some(engine), Some((layers, schema))) =
+            (&mut tower_engine, config.initial_prompt_prefix)
+        {
+            let state = engine.state_mut();
+            state.legacy_prompt_prefix = Some((state.epoch_no, layers, schema));
+        }
         let actor = SessionActor {
             session_id: config.session_id,
             state: SessionActorState::Idle,
@@ -986,6 +1016,7 @@ impl SessionActorHandle {
             last_canonical_input_usage,
             window_usage_source,
             max_steps_per_turn: config.max_steps_per_turn,
+            in_turn_rollover_limit: config.in_turn_rollover_limit,
             max_pending_turns: config.max_pending_turns,
             backend,
             tools,
@@ -1413,6 +1444,8 @@ struct ActiveTurn {
     last_usage: Option<TokenUsage>,
     /// 当前步最近一次单请求输入量（0 = 未上报）；回合失败或取消也保留 / Latest single-request input size of the current step.
     context_sample: Arc<std::sync::atomic::AtomicU64>,
+    rollovers: u64,
+    note_only_without_rollover: bool,
     last_assembled: Option<AssembledContext>,
     pre_request_handoff_decision: Option<HandoffDecision>,
     steps_executed: usize,
@@ -1449,6 +1482,7 @@ struct SessionActor<B, T> {
     last_canonical_input_usage: Option<HandoffInputUsage>,
     window_usage_source: WindowUsageSource,
     max_steps_per_turn: usize,
+    in_turn_rollover_limit: Option<u64>,
     max_pending_turns: usize,
     backend: Arc<B>,
     tools: Arc<T>,
@@ -2198,6 +2232,7 @@ where
                 payload: payload.clone(),
             });
         }
+        user_msg.is_pinned = self.in_turn_rollover_limit.is_some();
         let mut initial_turn_messages = vec![user_msg];
         let initial_note_blocks: Vec<Block> = queued
             .request
@@ -2234,6 +2269,8 @@ where
             reasoning_text: String::new(),
             last_usage: None,
             context_sample: Default::default(),
+            rollovers: 0,
+            note_only_without_rollover: false,
             last_assembled: None,
             pre_request_handoff_decision: None,
             steps_executed: 0,
@@ -2264,6 +2301,12 @@ where
         ) {
             self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
             return true;
+        }
+        if self.in_turn_rollover_limit.is_some() {
+            if let Err(error) = self.persist_delegation_segment(&mut turn) {
+                self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                return true;
+            }
         }
         self.launch_next_step(&mut turn);
         self.state = SessionActorState::Running;
@@ -2319,7 +2362,7 @@ where
         let caps = self.backend.capabilities_for(&self.tier_router.active().provider_id);
 
         // 回合首步请求组装前评估真实空闲缓存 TTL，防止缓存静默失效继续冷扩。
-        if turn.steps_executed == 0 {
+        if turn.steps_executed == 0 && self.in_turn_rollover_limit.is_none() {
             if let Some(engine_ref) = self.tower_engine.as_ref() {
                 let idle_secs = self.last_cache_activity_ms
                     .map(|last_ms| ((self.clock.now_ms() - last_ms).max(0) / 1000) as u64).unwrap_or(0);
@@ -2507,7 +2550,9 @@ where
         let cancel = turn.cancel.child_token();
         turn.context_sample.store(0, std::sync::atomic::Ordering::Relaxed);
         let context_sample = Arc::clone(&turn.context_sample);
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, self.store.clone(), self.current_epoch_no(), bg_context_sink, context_sample));
+        // The parent subagent event owns the aggregate usage of a private delegation.
+        let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
+        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink, context_sample));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
@@ -2643,7 +2688,7 @@ where
                         turn.explicit_squash_requested = true;
                     }
 
-                    if tc.name == "effort" {
+                    if tc.name == "effort" && self.in_turn_rollover_limit.is_none() {
                         let (out_text, is_err) = self.apply_effort_tool_call(&mut turn, &tc.input);
                         turn.tool_outputs.push(ToolOutputRecord {
                             call_id: tc.call_id.clone(),
@@ -2721,11 +2766,141 @@ where
                     return;
                 }
 
+                if let Err(error) = self.maybe_roll_over(&mut turn, false) {
+                    self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                    return;
+                }
                 self.state = SessionActorState::Running;
                 self.launch_next_step(&mut turn);
                 self.active_turn = Some(turn);
             }
         }
+    }
+
+    fn extract_turn_notes(&self, turn_messages: &mut [Message], rejections: &mut Vec<RejectionError>) -> Vec<LedgerNoteEntry> {
+        let mut valid_seqs: BTreeSet<u64> = self.window_messages.iter().map(|m| m.seq).collect();
+        for m in turn_messages.iter() { valid_seqs.insert(m.seq); }
+        if let Some(store) = &self.store {
+            let stored = store.read_with(|c| harness_store::part_compaction::session_seqs(c,self.session_id.as_str(),u64::MAX)).unwrap_or_default();
+            valid_seqs.extend(stored);
+        }
+        let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
+        for msg in turn_messages {
+            if self.in_turn_rollover_limit.is_some() && msg.role != Role::Assistant {
+                continue;
+            }
+            let mut note_idx = 0usize;
+            for blk in &msg.blocks {
+                if let Block::Text { text } = blk {
+                    let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
+                    rejections.extend(res.diagnostics);
+                    for mut tag in res.notes {
+                        // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
+                        // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
+                        if !matches!(tag.kind.as_str(),"decision"|"progress"|"constraint"|"reasoning"|"pinned_slice") {tag.kind="progress".into();}
+                        if tag.status.as_deref()==Some("completed") {tag.status=Some("done".into());}
+                        else if tag.status.as_deref().is_some_and(|s|!matches!(s,"todo"|"active"|"done"|"blocked"|"revoked"|"unverified_evidence")) {tag.status=None;}
+                        note_idx += 1;
+                        msg.extracted_notes.push(tag.clone());
+                        extracted_notes.push(LedgerNoteEntry {
+                            id: format!("note-{}-{note_idx}", msg.id.0),
+                            kind: tag.kind,
+                            task_key: tag.task_key,
+                            status: tag.status,
+                            content: tag.content,
+                            evidence_seq: tag.evidence_seq,
+                            is_pinned: false,
+                        });
+                    }
+                }
+            }
+        }
+        extracted_notes
+    }
+
+    // Seal completed exchanges before changing epochs so both history and the ledger
+    // are available to the shared skeletal handoff and to recovery.
+    fn persist_delegation_segment(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
+        let Some(store) = self.store.clone() else { return Ok(()); };
+        if turn.messages.is_empty() { return Ok(()); }
+        let mut messages = turn.messages.clone();
+        let extracted_notes = self.extract_turn_notes(&mut messages, &mut turn.rejections);
+        let engine = self.tower_engine.as_ref().expect("delegation context tower");
+        let mut request = StoreTurnCommitRequest {
+            session_id: self.session_id.clone(),
+            run_id: turn.run_id.clone(),
+            messages,
+            prior_window_messages: self.window_messages.clone(),
+            extracted_notes,
+            checkpoint_id: CheckpointId(next_uid("ckpt-delegation")),
+            is_tx_start: false,
+            has_applied_writes: turn.applied_file_changes > 0,
+            preflight_status: None,
+            mark_tx_start_checkpoint_id: None,
+            last_cache_activity_ms: self.last_cache_activity_ms,
+            last_canonical_input_usage: None,
+            tower_state: engine.state().clone(),
+            context_hash: engine.snapshot_blob().blake3,
+            at_ms: now_unix_ms_actor(),
+        };
+        let outcome = crate::rewind::persist_turn_commit(&store, &mut request)?;
+        self.next_msg_seq = self.next_msg_seq.max(outcome.final_seq + 1);
+        self.last_file_change_cut = outcome.checkpoint.file_change_cut;
+        apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
+            &mut self.tx_start_checkpoint, outcome.checkpoint);
+        if let Some(engine) = self.tower_engine.as_mut() {
+            for note in request.extracted_notes { engine.upsert_note(note); }
+        }
+        self.window_messages.extend(request.messages);
+        turn.messages.clear();
+        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+        Ok(())
+    }
+
+    fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, note_only: bool) -> Result<bool, RuntimeError> {
+        let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
+        let target = self.tier_router.active();
+        let caps = self.backend.capabilities_for(&target.provider_id);
+        let engine = self.tower_engine.as_mut().expect("delegation context tower");
+        let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
+        let input = if sample > 0 { sample } else {
+            turn.last_usage.as_ref().map(|u| compute_handoff_input_usage(u).total_input_tokens)
+                .or_else(|| turn.last_assembled.as_ref().map(|a| a.budget.total_tokens)).unwrap_or(0)
+        };
+        let decision = engine.evaluate_handoff(input, &self.features, &caps, None);
+        let reason = match decision.action {
+            HandoffAction::ForceHandoff { reason } => reason,
+            HandoffAction::MicroWindowRebuild => HandoffReason::AgyMicroWindow,
+            HandoffAction::Urge if note_only && turn.rollovers < limit => HandoffReason::UrgeThreshold,
+            _ => {
+                if let Some(event) = engine.advise_handoff(&decision) { turn.events.push(event); }
+                return Ok(false);
+            }
+        };
+        self.persist_delegation_segment(turn)?;
+        if turn.rollovers >= limit {
+            return Err(RuntimeError::InvalidArgument(format!(
+                "子代理换窗预算已用尽（{limit} 次）；任务未完成，由主代理决定追加、换法或停止"
+            )));
+        }
+        let store = self.store.as_ref().expect("delegation store");
+        let engine = self.tower_engine.as_mut().expect("delegation context tower");
+        let outcome = execute_store_skeletal_handoff(store, &self.session_id, engine,
+            &self.features, &self.window_messages, reason, self.last_file_change_cut)?;
+        turn.rollovers += 1;
+        turn.note_only_without_rollover = false;
+        turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
+        apply_checkpoint_sealed(&mut self.checkpoints, &mut self.active_checkpoint,
+            &mut self.tx_start_checkpoint, outcome.sealed_checkpoint);
+        self.window_messages = outcome.handoff.retained_messages;
+        self.last_cache_activity_ms = None;
+        self.last_canonical_input_usage = None;
+        self.estimated_window_tokens = 0;
+        self.window_usage_source = WindowUsageSource::LocalEstimated;
+        turn.last_usage = None;
+        self.tier_router.notify_all_context_compacted();
+        self.hot_cache_preserved = false;
+        Ok(true)
     }
 
     fn set_auto_slump_protection(&mut self,n:u8) {
@@ -2848,7 +3023,11 @@ where
         }
 
         if output.tool_calls.is_empty() {
-            let early_stop = self.backend.early_stop_enabled();
+            let note_only = self.in_turn_rollover_limit.is_some() && {
+                let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
+                !notes.notes.is_empty() && notes.cleaned_text.trim().is_empty()
+            };
+            let early_stop = self.in_turn_rollover_limit.is_none() && self.backend.early_stop_enabled();
             let context = EarlyStopContext {
                 session_id: self.session_id.clone(), run_id: turn.run_id.clone(),
                 step_id: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
@@ -2879,6 +3058,31 @@ where
                 );
                 assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
+            }
+            if note_only {
+                match self.maybe_roll_over(&mut turn, true) {
+                    Ok(true) => {}
+                    Ok(false) if turn.note_only_without_rollover => {
+                        self.finish_turn(turn, RunStatus::Failed, Some(
+                            "子代理连续两次只记录笔记，任务未完成，已交回主代理".into(),
+                        ));
+                        return;
+                    }
+                    Ok(false) => {
+                        turn.note_only_without_rollover = true;
+                        // End the next provider request on a user message, not an assistant prefill.
+                        turn.messages.push(self.make_message(Role::User, vec![Block::Text {
+                            text: "请继续原任务；完成后给出公开报告，不要只回复笔记。".into(),
+                        }], Provenance::CoreSynthetic));
+                    }
+                    Err(error) => {
+                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                        return;
+                    }
+                }
+                self.launch_next_step(&mut turn);
+                self.active_turn = Some(turn);
+                return;
             }
             if early_stop {
                 let blocked = if turn.early_stop_resumed { Some("resume_limit") }
@@ -2912,6 +3116,7 @@ where
             return;
         }
 
+        turn.note_only_without_rollover = false;
         let mut blocks = Vec::new();
         if !output.reasoning_text.is_empty() {
             blocks.push(Block::Reasoning {
@@ -2960,6 +3165,7 @@ where
         let tools_runner = Arc::clone(&self.tools);
         let cancel = turn.cancel.child_token();
         let calls = output.tool_calls;
+        let is_delegation = self.in_turn_rollover_limit.is_some();
         let run_id = turn.run_id.clone();
         let handle = tokio::spawn(async move {
             let mut executed = Vec::with_capacity(calls.len());
@@ -2967,7 +3173,7 @@ where
                 if cancel.is_cancelled() {
                     break;
                 }
-                if tc.name == "effort" {
+                if tc.name == "effort" && !is_delegation {
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
                     let res = tools_runner
@@ -3121,6 +3327,13 @@ where
             usage: None,
         };
         let notification_turn = !turn.request.job_notification_ids.is_empty();
+        if self.in_turn_rollover_limit.is_some() && status != RunStatus::Succeeded {
+            if let Err(error) = self.persist_delegation_segment(&mut turn) {
+                turn.warnings.push(EphemeralNotification::ServerWarning {
+                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                });
+            }
+        }
         if notification_turn && (self.store.is_none() || self.tower_engine.is_none()) {
             self.state = SessionActorState::Closed;
             if let Some(reply) = turn.reply.take() {
@@ -3134,41 +3347,7 @@ where
             if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}",turn.run_id.as_str()));
             }
-            let mut valid_seqs: BTreeSet<u64> =
-                self.window_messages.iter().map(|m| m.seq).collect();
-            for m in &turn_messages { valid_seqs.insert(m.seq); }
-            if let Some(store) = &self.store {
-                let stored = store.read_with(|c| harness_store::part_compaction::session_seqs(c,self.session_id.as_str(),u64::MAX)).unwrap_or_default();
-                valid_seqs.extend(stored);
-            }
-            let mut extracted_notes: Vec<LedgerNoteEntry> = Vec::new();
-            for msg in &mut turn_messages {
-                let mut note_idx = 0usize;
-                for blk in &msg.blocks {
-                    if let Block::Text { text } = blk {
-                        let res = extract_notes_with_seqs(text, &self.features, &valid_seqs);
-                        turn.rejections.extend(res.diagnostics);
-                        for mut tag in res.notes {
-                            // 与服务端旧路径一致地规范化枚举，避免笔记使整回合事务失败。
-                            // Normalize enums like the legacy server path so notes cannot abort a turn transaction.
-                            if !matches!(tag.kind.as_str(),"decision"|"progress"|"constraint"|"reasoning"|"pinned_slice") {tag.kind="progress".into();}
-                            if tag.status.as_deref()==Some("completed") {tag.status=Some("done".into());}
-                            else if tag.status.as_deref().is_some_and(|s|!matches!(s,"todo"|"active"|"done"|"blocked"|"revoked"|"unverified_evidence")) {tag.status=None;}
-                            note_idx += 1;
-                            msg.extracted_notes.push(tag.clone());
-                            extracted_notes.push(LedgerNoteEntry {
-                                id: format!("note-{}-{note_idx}", msg.id.0),
-                                kind: tag.kind,
-                                task_key: tag.task_key,
-                                status: tag.status,
-                                content: tag.content,
-                                evidence_seq: tag.evidence_seq,
-                                is_pinned: false,
-                            });
-                        }
-                    }
-                }
-            }
+            let extracted_notes = self.extract_turn_notes(&mut turn_messages, &mut turn.rejections);
 
             let turn_exploration_tokens: u64 = turn_messages
                 .iter()
@@ -3497,7 +3676,7 @@ where
                 engine.update_model_context(window, native_bytes.max(serialized_bytes));
             }
 
-            if let Some(engine) = self.tower_engine.as_ref() {
+            if let Some(engine) = self.tower_engine.as_ref().filter(|_| self.in_turn_rollover_limit.is_none()) {
                 let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let idle_secs = self
                     .last_cache_activity_ms

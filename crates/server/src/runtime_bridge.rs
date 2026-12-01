@@ -221,6 +221,7 @@ pub struct ProviderRegistry {
         BTreeMap<String, BTreeMap<String, harness_providers::ModelCapabilityOverride>>,
     >,
     prefetch_controls: Arc<Mutex<HashMap<String, (String, CancellationToken)>>>,
+    pending_submissions: Mutex<std::sync::Weak<Mutex<HashMap<String, usize>>>>,
     pub clock: Arc<dyn harness_types::Clock>,
 }
 
@@ -230,6 +231,7 @@ struct SessionBackend {
     registry: Arc<ProviderRegistry>,
     session_id: String,
     provider: Mutex<String>,
+    api_child: Option<Arc<subagent::api::Execution>>,
 }
 /// Real prefetch decision adapter calling the low-tier RequestProvider and parsing JSON slice decisions.
 #[derive(Default, Clone, Debug, serde::Serialize)]
@@ -328,6 +330,8 @@ pub struct SessionToolRunner {
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
     is_subagent: bool,
+    api_parent_id: Option<String>,
+    api_child: Option<Arc<subagent::api::Execution>>,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,
@@ -458,6 +462,8 @@ impl RuntimeService {
             rewinding: Default::default(),
             startup_warnings,
         };
+        *svc.registry.pending_submissions.lock().expect("pending submissions host") =
+            Arc::downgrade(&svc.pending_submissions);
         svc.seed_tiers_if_empty()?;
         svc.backfill_legacy_session_titles()?;
         svc.recover_interrupted(None)?;

@@ -116,23 +116,33 @@ impl RuntimeService {
         if let Some(s) = sessions.get(session_id) {
             return Ok(s.handle.clone());
         }
-        let row: Option<(String, String, String, String, String)> = self.store.read_with(|c| {
+        let row = self.store.read_with(|c| {
             let mut q = c.prepare(
-                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json
+                "SELECT s.workspace_id, w.path_display, s.baseline_tier, s.features_json, s.policy_json, s.parent_session_id, s.settings_json
                  FROM session s JOIN workspace w ON w.id = s.workspace_id
                  WHERE s.id=?1 AND s.state<>'deleted'",
             )?;
             let mut r = q.query([session_id])?;
             Ok(if let Some(row) = r.next()? {
-                Some((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?))
+                Some((row.get::<_, String>(0)?, row.get::<_, String>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, String>(3)?, row.get::<_, String>(4)?,
+                    row.get::<_, Option<String>>(5)?, row.get::<_, String>(6)?))
             } else {
                 None
             })
         })?;
-        let (workspace_id, ws_path, tier_s, features_s, policy_s) =
+        let (workspace_id, ws_path, tier_s, features_s, policy_s, parent_id, settings_s) =
             row.ok_or_else(Error::not_found)?;
+        if parent_id.is_some() && self.pending_submissions.lock().expect("pending").contains_key(session_id) {
+            return Err(Error::rpc(-32006, "SESSION_BUSY"));
+        }
         let baseline_tier = parse_tier(&tier_s)?;
-        let features: HarnessFeatures = serde_json::from_str(&features_s)?;
+        let mut features: HarnessFeatures = serde_json::from_str(&features_s)?;
+        let child_settings = parent_id.as_ref().map(|_| -> Result<subagent::api::ChildSettings> {
+            let settings: Value = serde_json::from_str(&settings_s)?;
+            Ok(serde_json::from_value(settings["api_child"].clone())?)
+        }).transpose()?;
+        if let Some(settings) = child_settings { settings.restrict(&mut features); }
         let policy_val: Value = serde_json::from_str(&policy_s)?;
         let policy_id = policy_val
             .get("policy_id")
@@ -189,6 +199,13 @@ impl RuntimeService {
                     )
                     .map_err(runtime_rpc_error)?,
                 );
+        if let Some(settings) = child_settings {
+            let (provider, model) = initial_selector.explicit_model.as_deref()
+                .and_then(|m| m.split_once('/')).ok_or_else(Error::invalid)?;
+            let window = self.registry.resolve_context_window(provider, model).tokens;
+            cfg = cfg.with_context_config(settings.context(window))
+                .with_in_turn_rollovers(settings.max_rollovers, None, settings.schema(&features));
+        }
         cfg.initial_baseline = Some(initial_selector);
 
         let features_arc = Arc::new(Mutex::new(features));
@@ -205,7 +222,12 @@ impl RuntimeService {
         );
         tool_runner_impl.subagent_registry = Some(Arc::downgrade(&self.registry));
         tool_runner_impl.set_job_wake_notify(Arc::clone(&job_wake));
-        tool_runner_impl.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
+        if let Some(settings) = child_settings {
+            settings.apply_runner(&mut tool_runner_impl, parent_id.expect("child parent"));
+            tool_runner_impl.api_child = Some(Arc::new(subagent::api::Execution::default()));
+        } else {
+            tool_runner_impl.attach_mcp_host(Arc::clone(&self.registry.mcp_host));
+        }
         let prefetch_observations = crate::prefetch_outcome::TurnObservations::default();
         tool_runner_impl.attach_observations(prefetch_observations.clone());
         let tool_runner = Arc::new(tool_runner_impl);
@@ -232,10 +254,15 @@ impl RuntimeService {
             registry: Arc::clone(&self.registry),
             session_id: session_id.to_owned(),
             provider: Mutex::new(selected),
+            api_child: session_tool_runner.api_child.clone(),
         });
         let handle =
             SessionActorHandle::spawn(cfg, backend, tool_runner).map_err(|_| Error::internal())?;
         self.registry.agy_mcp().attach_actor(session_id, &handle);
+        if child_settings.is_some() {
+            self.registry.agy_mcp().set_disable_subagent(session_id, true);
+            self.registry.agy_mcp().set_is_subagent(session_id, true);
+        }
         let job_notifications = job_notifications::NotificationWorker::spawn(
             self, session_id.to_owned(), handle.clone(), Arc::clone(&features_arc), idle_wake_rx,
         );

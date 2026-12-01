@@ -167,6 +167,16 @@ impl ProviderRegistry {
             .expect("children")
             .clear();
     }
+    pub(crate) fn clear_child_cache(&self, id: &str) {
+        let state = &self.cache_keepalive;
+        if let Some(task) = state.child_tasks.lock().expect("child tasks").remove(id) { task.abort(); }
+        state.children.lock().expect("children").remove(id);
+        state.child_parents.lock().expect("child parents").remove(id);
+        state.native.lock().expect("native").remove(id);
+        state.parents.lock().expect("cache parents").remove(id);
+        state.status.lock().expect("cache status").remove(id);
+    }
+
     pub(crate) fn child_cache_start(&self, request: PreparedRequest) {
         self.cache_keepalive
             .children
@@ -280,6 +290,7 @@ impl ProviderRegistry {
                     b.close_session(&id);
                 }
                 r.cache_keepalive.native.lock().expect("native").remove(&id);
+                r.cache_keepalive.parents.lock().expect("cache parents").remove(&id);
                 r.cache_keepalive
                     .child_parents
                     .lock()

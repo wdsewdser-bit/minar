@@ -189,6 +189,7 @@ pub struct TowerEngine {
     config: ContextAssemblyConfig,
     base_config: ContextAssemblyConfig,
     local_data_bytes: u64,
+    delegation_tools_schema: Option<serde_json::Value>,
     state: TowerStateSnapshot,
 }
 
@@ -198,12 +199,13 @@ impl TowerEngine {
             base_config: config.clone(),
             config,
             local_data_bytes: 0,
+            delegation_tools_schema: None,
             state: TowerStateSnapshot::default(),
         }
     }
 
     pub fn from_snapshot(config: ContextAssemblyConfig, state: TowerStateSnapshot) -> Self {
-        Self { base_config: config.clone(), config, local_data_bytes: 0, state }
+        Self { base_config: config.clone(), config, local_data_bytes: 0, state, delegation_tools_schema: None }
     }
 
     /// 每次路由后更新容量，离开 AGY 时恢复原配置 / Refresh after routing; restore base policy when leaving AGY.
@@ -231,6 +233,10 @@ impl TowerEngine {
         self.state.handoff_advice_level=rank;
         self.state.handoff_advice_prompt=Some(message.into());
         Some(harness_types::PersistentEvent::ContextHandoffAdvised {epoch_id:self.state.epoch_id.clone(),level:level.into(),current_usage_tokens:decision.current_usage_tokens,effective_limit:decision.effective_limit,message:message.into()})
+    }
+
+    pub(crate) fn configure_delegation(&mut self, schema: serde_json::Value) {
+        self.delegation_tools_schema = Some(schema);
     }
 
     pub fn config(&self) -> &ContextAssemblyConfig {
@@ -352,9 +358,14 @@ impl TowerEngine {
         };
 
         let mut assembled = assemble_sandwich(&input);
-        if let Some((epoch,layers,schema))=&self.state.legacy_prompt_prefix {
-            if *epoch==self.state.epoch_no {harness_context::sandwich::retain_epoch_prefix(&mut assembled,layers.clone(),schema.clone());}
-            else {self.state.legacy_prompt_prefix=None;}
+        if self.state.legacy_prompt_prefix.as_ref().is_some_and(|(epoch, _, _)| *epoch != self.state.epoch_no) {
+            self.state.legacy_prompt_prefix = None;
+        }
+        if let Some((_, layers, schema)) = &self.state.legacy_prompt_prefix {
+            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers.clone(), schema.clone());
+        } else if let Some(schema) = &self.delegation_tools_schema {
+            let layers = assembled.system_layers.clone();
+            harness_context::sandwich::retain_epoch_prefix(&mut assembled, layers, schema.clone());
         }
         self.state.last_prefix_blake3 = Some(assembled.prefix_blob.blake3.clone());
         self.state.last_canonical_blake3 = Some(assembled.canonical_blob.blake3.clone());
@@ -532,6 +543,18 @@ impl TowerEngine {
             initial_tower
         };
 
+        // Retain the actual brief and newest complete assistant/tool exchange.
+        let retained_messages = if self.delegation_tools_schema.is_some() {
+            let recent_tool = combined_messages.iter().rposition(|m| m.role == harness_types::Role::Tool);
+            let recent_assistant = recent_tool.and_then(|i| i.checked_sub(1)).filter(|&i| {
+                combined_messages[i].role == harness_types::Role::Assistant
+            });
+            combined_messages.iter().enumerate().filter(|(i, m)| {
+                m.is_pinned || Some(*i) == recent_tool || Some(*i) == recent_assistant
+            }).map(|(_, m)| m.clone()).collect()
+        } else {
+            Vec::new()
+        };
         self.state.recent_skeletal_history = tier3_retained;
 
         let new_epoch_no = previous_epoch_no + 1;
@@ -557,7 +580,7 @@ impl TowerEngine {
             tower: final_tower,
             new_chapter_card,
             tokens_freed,
-            retained_messages: Vec::new(),
+            retained_messages,
         }
     }
 

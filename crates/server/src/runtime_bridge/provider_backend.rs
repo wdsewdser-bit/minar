@@ -12,6 +12,13 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
                     || harness_tools::mcp::is_mcp_tool_name(name)
             }));
         }
+        // Advertise the new option only to API callers; native bridge catalogs retain their shapes.
+        if let Some(subagent) = tools.iter_mut().find(|tool| tool["name"] == "subagent") {
+            subagent["parameters"]["properties"]["max_rollovers"] = json!({
+                "type": "integer", "minimum": 0, "default": subagent::api::DEFAULT_MAX_ROLLOVERS,
+                "description": "Maximum skeletal context rollovers for an API subagent dispatch (default 2). Ignored by the Claude and AGY native bridges."
+            });
+        }
         if jobs_available {
             crate::agy_mcp::jobs::extend_catalog(tools, "parameters");
         }
@@ -23,7 +30,7 @@ impl RuntimeBackend for SessionBackend {
         &self,
         r: &PreparedRequest,
     ) -> Option<harness_runtime::cache_keepalive::Policy> {
-        Some(self.registry.keeper_policy(r))
+        self.api_child.is_none().then(|| self.registry.keeper_policy(r))
     }
     fn cache_keepalive_quota(&self, r: &PreparedRequest) -> Option<f64> {
         self.registry.keeper_quota(r)
@@ -40,7 +47,7 @@ impl RuntimeBackend for SessionBackend {
         self.registry.keeper_status(s, v);
     }
     fn early_stop_enabled(&self) -> bool {
-        self.registry.decision.config().early_stop
+        self.api_child.is_none() && self.registry.decision.config().early_stop
     }
     fn early_stop_threshold(&self) -> f64 {
         self.registry.decision.config().early_stop_threshold
@@ -225,7 +232,7 @@ impl RuntimeBackend for SessionBackend {
         events: &[PersistentEvent],
         user_turn: bool,
     ) -> std::result::Result<(), RuntimeError> {
-        if user_turn {
+        if user_turn && self.api_child.is_none() {
             turn_quota::on_turn_start(&self.registry, session.as_str(), run.as_str(), events);
         }
         for event in events {
@@ -310,7 +317,19 @@ impl RuntimeBackend for SessionBackend {
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        self.registry.run_step(request, cancel)
+        let Some(child) = &self.api_child else { return self.registry.run_step(request, cancel); };
+        let child = Arc::clone(child);
+        let registry = Arc::clone(&self.registry);
+        let id = self.session_id.clone();
+        child.begin_step();
+        registry.child_cache_start(request.clone());
+        let stream = registry.run_step_with_origin(request, cancel, true);
+        Box::pin(async move {
+            let stream = stream.await?;
+            Ok(Box::pin(stream.inspect(move |event| {
+                if let Ok(event) = event { child.observe(&id, &registry, event); }
+            })) as ModelStream)
+        })
     }
 }
 
@@ -339,8 +358,19 @@ impl RuntimeBackend for ProviderRegistry {
 
     fn run_step(
         &self,
+        request: PreparedRequest,
+        cancel: CancellationToken,
+    ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        self.run_step_with_origin(request, cancel, false)
+    }
+}
+
+impl ProviderRegistry {
+    fn run_step_with_origin(
+        &self,
         mut request: PreparedRequest,
         cancel: CancellationToken,
+        api_child: bool,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         if self.provider_deleted(request.provider_id.as_str()) {
             return Box::pin(async {
@@ -351,7 +381,7 @@ impl RuntimeBackend for ProviderRegistry {
             });
         }
         let mut fallback_reason = None;
-        if self.catalog_available(request.provider_id.as_str()) == Some(false) {
+        if !api_child && self.catalog_available(request.provider_id.as_str()) == Some(false) {
             if let Some(store) = self.store() {
                 let route:Option<(String,String,String,String,String)>=store.read_with(|c|{
                     let mut q=c.prepare("SELECT primary_provider_id,primary_model_id,fallback_provider_id,fallback_model_id,fallback_thinking FROM tier_binding WHERE tier=?1 AND ((scope='machine' AND owner_id='default') OR (scope='project' AND owner_id=(SELECT workspace_id FROM session WHERE id=?2))) AND fallback_provider_id IS NOT NULL ORDER BY CASE scope WHEN 'project' THEN 0 ELSE 1 END LIMIT 1")?;
@@ -852,7 +882,9 @@ impl RuntimeBackend for ProviderRegistry {
                     "[agy] session={} run={} step={} model={} thinking={:?} route=agy_gateway url={}",
                     session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
                 );
-                prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+                if !api_child {
+                    prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+                }
                 keeper.parents.lock().expect("cache parents").insert(
                     session_id.clone(),
                     crate::cache_keepalive::ParentTurnSnapshot {
@@ -1127,7 +1159,9 @@ impl RuntimeBackend for ProviderRegistry {
             let provider = entry.provider.ok_or_else(|| ProviderError::AuthRequired {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
-            prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+            if !api_child {
+                prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+            }
             keeper.parents.lock().expect("cache parents").insert(
                 session_id.clone(),
                 crate::cache_keepalive::ParentTurnSnapshot {

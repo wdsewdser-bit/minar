@@ -8,6 +8,7 @@ import { displayTarget, explainError, modelLabel, modelVisionSupport, type Provi
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { MessageList } from "./Messages.tsx";
+import { ChildSessionOpener } from "./ToolActivity.tsx";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
@@ -108,6 +109,7 @@ export function App() {
     // Refs can be assigned before Solid inserts this subtree into the document.
     if (container && content) onCleanup(followTimeline(container, content));
   });
+  const [childView, setChildView] = createSignal<{ id: string; loading: boolean; text: string; error?: string }>();
   const [stopInFlight, setStopInFlight] = createSignal<{ sessionId: string; runId: string }>();
   const stopping = () => !!stopInFlight() && stopInFlight()?.runId === activeSession()?.activeRunId;
   const [updatingSession,setUpdatingSession]=createSignal(false);
@@ -692,6 +694,27 @@ export function App() {
   };
 
   // 按需逐块加载大正文，避免超出帧预算 / Load large bodies on demand in frame-bounded chunks.
+  async function openChildSession(id: string) {
+    const entry = { id, loading: true, text: "" };
+    setChildView(entry);
+    const lines: string[] = [];
+    try {
+      await readArchivedSession(client, id, () => childView() === entry, events => {
+        for (const event of events) {
+          const data = event.data;
+          if (event.type === "message.finalized" && typeof data?.text === "string" && data.text) {
+            lines.push(`${data.role === "user" ? "任务" : "子代理"}：${data.text}`);
+          } else if (event.type === "note.recorded" && typeof data?.content === "string") {
+            lines.push(`账本：${data.content}`);
+          }
+        }
+      });
+      if (childView() === entry) setChildView({ id, loading: false, text: lines.join("\n\n") });
+    } catch (error) {
+      if (childView() === entry) setChildView({ id, loading: false, text: "", error: String(error) });
+    }
+  }
+
   const loadMessageContent = async (sessionId: string, messageId: string) => safeRpc(async () => {
     let offset: number | null = 0;
     let text = "";
@@ -1384,6 +1407,7 @@ export function App() {
                         <ul><For each={backgroundJobs()}>{job => <li><strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> · {backgroundJobState(String(job.state))}<code> {String(job.job_id)}</code><Show when={typeof job.output_summary === "string" && job.output_summary}><pre>{String(job.output_summary)}</pre></Show></li>}</For></ul>
                       </details>
                     </Show>
+                    <ChildSessionOpener.Provider value={id => void openChildSession(id)}>
                     <MessageList
                       session={activeSession()}
                       turnQuotaReadings={turnQuotaBySession()[activeSession()?.session_id ?? ""]}
@@ -1400,6 +1424,7 @@ export function App() {
                       onSkipPrefetch={(sessionId, callId) => client.mutate("prefetch.skip", { session_id: sessionId, call_id: callId })}
                       onFeedback={setActionFeedback}
                     />
+                    </ChildSessionOpener.Provider>
                   </div>
                 </div>
                 <div class="composer-dock col">
@@ -1488,6 +1513,17 @@ export function App() {
             {stopButton()}
           </div>
         </Show>
+
+        <Show when={childView()}>{view => (
+          <Dialog title="子会话记录" onClose={() => setChildView(undefined)}
+            footer={<button type="button" class="btn-secondary" disabled={view().loading} onClick={() => void openChildSession(view().id)}>刷新</button>}>
+            <Show when={!view().loading} fallback={<p>正在读取…</p>}>
+              <Show when={!view().error} fallback={<p role="alert">{view().error}</p>}>
+                <pre style={{ "white-space": "pre-wrap", "overflow-wrap": "anywhere" }}>{view().text || "暂无已保存内容。"}</pre>
+              </Show>
+            </Show>
+          </Dialog>
+        )}</Show>
 
         <Show when={createModalOpen()}>
           <Dialog

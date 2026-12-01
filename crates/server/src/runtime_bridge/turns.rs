@@ -73,6 +73,9 @@ impl RuntimeService {
             .map(parse_thinking)
             .transpose()?;
 
+        if sessions::is_api_child(&self.store, &session_id)? {
+            return Err(Error::rpc(-32602, "PRIVATE_SUBAGENT_SESSION"));
+        }
         let handle = self.ensure_session(&session_id)?;
         self.validate_selected_provider(&handle, &session_id, tier_ov, model_ov.as_deref())
             .await?;
@@ -695,6 +698,7 @@ impl RuntimeService {
                     &mut outcome,
                     pending,
                     false,
+                    None,
                 ) {
                     record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
                 } else if let Some(quota) = quota {
@@ -719,12 +723,17 @@ pub(super) fn finalize_turn_outcome(
     outcome: &mut harness_runtime::TurnOutcome,
     pending_guard: PendingSubmission,
     terminal_committed: bool,
+    delegation_partial: Option<&str>,
 ) -> Result<()> {
     let (msg_id, already_started, partial_text) = registry
         .take_message_id(run_id_str)
         .unwrap_or_else(|| (format!("msg_{run_id_str}"), false, String::new()));
-    if outcome.status != RunStatus::Succeeded && !partial_text.is_empty() {
-        outcome.assistant_text = partial_text;
+    if outcome.status != RunStatus::Succeeded {
+        if let Some(text) = delegation_partial {
+            outcome.assistant_text = text.to_owned();
+        } else if !partial_text.is_empty() {
+            outcome.assistant_text = partial_text;
+        }
     }
 
     for ev in &outcome.events {
@@ -738,6 +747,7 @@ pub(super) fn finalize_turn_outcome(
                 | PersistentEvent::NoteRecorded { .. }
                 | PersistentEvent::CheckpointSealed { .. }
                 | PersistentEvent::ContextActivated { .. }
+                | PersistentEvent::ChapterSealed { .. }
                 | PersistentEvent::RunFinished { .. }
         ) {
             continue;
@@ -756,16 +766,12 @@ pub(super) fn finalize_turn_outcome(
         }
     }
 
-    if (terminal_committed || outcome.status == RunStatus::Succeeded)
-        && outcome.events.iter().any(|e| {
-            matches!(
-                e,
-                PersistentEvent::MessageFinalized {
-                    role: Role::Assistant,
-                    ..
-                }
-            )
-        })
+    let has_final_assistant = outcome.events.iter().any(|e| {
+        matches!(e, PersistentEvent::MessageFinalized { role: Role::Assistant, message_id, .. }
+            if delegation_partial.is_none() || message_id.as_str() == msg_id)
+    });
+    if ((terminal_committed || outcome.status == RunStatus::Succeeded) && has_final_assistant)
+        || (outcome.status != RunStatus::Succeeded && delegation_partial == Some(""))
     {
         let _ = dispatcher.clear_live_message(sid, &msg_id);
         return finish_turn(dispatcher, sid, run_id_str, outcome, pending_guard, terminal_committed);

@@ -8,7 +8,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 enum ScriptAction {
     Events(Vec<ModelEvent>),
     Error(ProviderError),
-    Hang(Arc<AtomicBool>),
+    Hang { cancelled: Arc<AtomicBool>, started: Option<Arc<AtomicBool>> },
 }
 
 #[derive(Default)]
@@ -32,7 +32,7 @@ impl RecordingSubagentProvider {
         self.med_scripts.lock().unwrap().push_back(ScriptAction::Error(err));
     }
     fn push_med_hang(&self, cancelled_flag: Arc<AtomicBool>) {
-        self.med_scripts.lock().unwrap().push_back(ScriptAction::Hang(cancelled_flag));
+        self.med_scripts.lock().unwrap().push_back(ScriptAction::Hang { cancelled: cancelled_flag, started: None });
     }
     fn push_high(&self, events: Vec<ModelEvent>) {
         self.high_scripts.lock().unwrap().push_back(ScriptAction::Events(events));
@@ -97,7 +97,7 @@ impl RequestProvider for RecordingSubagentProvider {
         Box::pin(async move {
             match action {
                 ScriptAction::Error(err) => Err(err),
-                ScriptAction::Hang(flag) => {
+                ScriptAction::Hang { cancelled: flag, started } => {
                     struct CancelFlagGuard(CancellationToken, Arc<AtomicBool>);
                     impl Drop for CancelFlagGuard {
                         fn drop(&mut self) {
@@ -108,6 +108,7 @@ impl RequestProvider for RecordingSubagentProvider {
                         }
                     }
                     let guard = CancelFlagGuard(cancel.clone(), flag.clone());
+                    if let Some(started) = started { started.store(true, Ordering::SeqCst); }
                     let s = futures_util::stream::unfold(Some((cancel, flag, guard)), |state| async move {
                         let (c, f, _g) = state?;
                         c.cancelled().await;
@@ -566,7 +567,10 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
 
     // 3. Parent turn cancellation cancels running subagent cleanly.
     let cancel_flag = Arc::new(AtomicBool::new(false));
-    provider.push_med_hang(cancel_flag.clone());
+    let child_provider_started = Arc::new(AtomicBool::new(false));
+    provider.med_scripts.lock().unwrap().push_back(ScriptAction::Hang {
+        cancelled: cancel_flag.clone(), started: Some(child_provider_started.clone()),
+    });
     provider.push_low(tool_call_events("can-1", "subagent", json!({"brief": "long wait", "context": "fresh", "timeout_ms": 30000})));
     f.service
         .turn_send(
@@ -576,7 +580,9 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
         .await
         .unwrap();
     tokio::time::timeout(Duration::from_secs(5), async {
-        while !f.events(&sid, "subagent.started").iter().any(|e| e["call_id"] == "can-1") {
+        // The persisted child dispatch is announced before its actor starts the provider.
+        // Cancel an actual in-flight request, not the gap before it is launched.
+        while !child_provider_started.load(Ordering::SeqCst) {
             tokio::time::sleep(Duration::from_millis(20)).await;
         }
     })
@@ -1101,4 +1107,237 @@ async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
     assert_eq!(res.output, "PACED_OK");
     drop(runner);
     f.shutdown().await;
+}
+
+fn rollover_step(number: u64) -> Vec<ModelEvent> {
+    let mut events = tool_call_events(&format!("read-{number}"), "read", json!({"path":"rollover.txt"}));
+    events.insert(0, ModelEvent::ContextSnapshot { input_tokens: 2_700 });
+    events.insert(0, ModelEvent::TextDelta {
+        text: format!("Progress {number}. <note kind=\"progress\">LEDGER_STEP_{number}</note>"),
+    });
+    events
+}
+
+fn override_child_window(f: &Fixture, model: &str) {
+    f.service.registry.config_model_overrides.lock().unwrap().entry("tiered".into()).or_default().insert(
+        model.into(), harness_providers::ModelCapabilityOverride { context_window: Some(4_000), ..Default::default() },
+    );
+    assert_eq!(f.service.registry.model_context_window_override("tiered", model), Some(4_000));
+}
+
+async fn dispatch_rollover_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, args: Value) -> String {
+    provider.push_low(tool_call_events("delegation", "subagent", args));
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
+    f.service.turn_send(&f.admin, command("rollover-turn", json!({
+        "session_id": sid, "skip_prefetch": true,
+        "content": [{"type":"text", "text":"Delegate the window test"}]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(sid).await["text"], "parent-done");
+    let started = f.events(sid, "subagent.started");
+    assert_eq!(started.len(), 1);
+    started[0]["child_id"].as_str().unwrap().to_owned()
+}
+
+fn initialize_rollover_file(f: &Fixture) {
+    std::fs::write(f._dir.path().join("data/workspaces/isolated/rollover.txt"), "RECENT_TOOL_EVIDENCE").unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_default_rollover_budget_returns_latest_text_and_private_ledger() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    initialize_rollover_file(&f);
+    for i in 1..=3 { provider.push_med(rollover_step(i)); }
+    let child = dispatch_rollover_test(&f, &provider, &sid,
+        json!({"brief":"PINNED_CHILD_TASK", "context":"fresh", "allow_write":false})).await;
+    let activations = f.events(&child, "context.activated");
+    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 2, "activations={activations:?}; usage={:?}; child result={:?}", f.events(&child, "context.usage"), f.events(&sid, "subagent.completed"));
+    let states = f.events(&sid, "tool.state");
+    let result = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
+    assert_eq!(result["child_id"], child);
+    let text = result["output"].as_str().unwrap();
+    assert!(text.contains("换窗预算已用尽（2 次）") && text.contains("Progress 3.") && text.contains("LEDGER_STEP_3"), "{text}");
+    assert!(f.events(&sid, "note.recorded").is_empty());
+    let stored = f.service.store.read_with(|c| Ok(c.query_row("SELECT json_extract(settings_json,'$.api_child.max_rollovers') FROM session WHERE id=?1", [&child], |r| r.get::<_, u64>(0))?)).unwrap();
+    assert_eq!(stored, 2);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_continues_past_default_budget_with_fork_and_surviving_brief() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-low");
+    initialize_rollover_file(&f);
+    provider.push_low(tool_call_events("delegation", "subagent", json!({"brief":"PINNED_CHILD_TASK","context":"fork","allow_write":false,"max_rollovers":4})));
+    for i in 1..=3 { provider.push_low(rollover_step(i)); }
+    provider.push_low(vec![ModelEvent::TextDelta { text: "ONLY_THE_FINAL_REPORT".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
+    f.service.turn_send(&f.admin, command("rollover-fork", json!({"session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Delegate the fork window test"}]}))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "parent-done");
+    let started = f.events(&sid, "subagent.started");
+    let child = started[0]["child_id"].as_str().unwrap();
+    let activations = f.events(child, "context.activated");
+    assert_eq!(activations.iter().filter(|e| e["reason"] == "skeletal_handoff").count(), 3, "activations={activations:?}; usage={:?}; child result={:?}", f.events(child, "context.usage"), f.events(&sid, "subagent.completed"));
+    let completed = f.events(&sid, "subagent.completed");
+    assert_eq!(completed[0]["summary"], "ONLY_THE_FINAL_REPORT");
+    let requests = provider.take_requests();
+    let parent = requests.iter().find(|r| r.session_id.as_str() == sid).unwrap();
+    let child_requests: Vec<_> = requests.iter().filter(|r| r.session_id.as_str() == child).collect();
+    assert_eq!(child_requests.len(), 4);
+    assert_eq!(child_requests[0].system_layers, parent.system_layers);
+    assert_eq!(child_requests[0].tools_schema, parent.tools_schema);
+    let subagent_schema = parent.tools_schema["tools"].as_array().unwrap().iter().find(|tool| tool["name"] == "subagent").unwrap();
+    assert_eq!(subagent_schema["parameters"]["properties"]["max_rollovers"]["default"], 2);
+    assert!(subagent_schema["parameters"]["properties"]["max_rollovers"].get("maximum").is_none());
+    let first_new_window = child_requests[1];
+    assert_ne!(first_new_window.system_layers, parent.system_layers);
+    assert!(first_new_window.system_layers.iter().any(|s| s.contains("LEDGER_STEP_1")));
+    assert!(first_new_window.messages.iter().any(|m| m.is_pinned && m.blocks.iter().any(|b| matches!(b, Block::Text { text } if text.contains("PINNED_CHILD_TASK")))));
+    assert!(first_new_window.messages.iter().flat_map(|m| &m.blocks).any(|b| matches!(b, Block::ToolResult { content, .. } if content.contains("RECENT_TOOL_EVIDENCE"))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_provider_failure_returns_partial_and_child_lifecycle_is_private() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    initialize_rollover_file(&f);
+    provider.push_med(rollover_step(1));
+    provider.push_med_error(ProviderError::Transport { message: "mock child failure".into(), retryable: false });
+    let child = dispatch_rollover_test(&f, &provider, &sid, json!({"brief":"FAILURE_TASK", "context":"fresh", "allow_write":false, "max_rollovers":7})).await;
+    let states = f.events(&sid, "tool.state");
+    let partial = states.iter().find(|e| e["call_id"] == "delegation" && e["partial"] == true).unwrap();
+    let text = partial["output"].as_str().unwrap();
+    assert!(text.contains("mock child failure") && text.contains("Progress 1.") && text.contains("LEDGER_STEP_1"), "{text}");
+    assert!(f.events(&sid, "note.recorded").is_empty());
+    let directory = f.service.session_list(json!({})).unwrap();
+    assert!(directory["items"].as_array().unwrap().iter().any(|row| row["session_id"] == sid));
+    assert!(directory["items"].as_array().unwrap().iter().all(|row| row["session_id"] != child));
+    assert!(f.service.session_get(json!({"session_id":child,"include":"timeline"})).is_ok());
+
+    // The live dispatch actor was discarded; ensure_session must rebuild from the DB.
+    assert!(!f.service.sessions.lock().unwrap().contains_key(&child));
+    let handle = f.service.ensure_session(&child).unwrap();
+    let snapshot = handle.snapshot().await.unwrap();
+    assert!(snapshot.features.enable_inline_notes && snapshot.features.enable_skeletal_handoff);
+    assert!(!snapshot.features.enable_anti_slump && !snapshot.features.soft_gate && !snapshot.features.enable_browser);
+    assert_eq!(snapshot.features.tool_surface_mode, harness_types::ToolSurfaceMode::ClassicTools);
+    let runner = f.service.sessions.lock().unwrap()[&child].session_tool_runner.clone();
+    assert_eq!(runner.readonly_tool_access, Some(true));
+    for name in ["report", "subagent", "write"] {
+        let denied = runner.execute_in_turn(&RunId::new("test"), CallId::new(name), name.into(), json!({}), CancellationToken::new()).await;
+        assert!(denied.is_error, "{name} must remain blocked after rebuild");
+    }
+    f.service.session_delete(&f.admin, command("delete-parent-and-child", json!({"session_id":sid}))).await.unwrap();
+    assert!(f.service.session_get(json!({"session_id":child})).is_err());
+    assert!(!f.service.sessions.lock().unwrap().contains_key(&child));
+    assert!(f.events(&child, "note.recorded").is_empty());
+}
+
+// The 4k override gives an effective 2250-token limit after output/rollover reserve.
+const NOTE_LOW: u64 = 900;
+const NOTE_HINT: u64 = 1_300;
+const NOTE_URGE: u64 = 1_550;
+const NOTE_FORCE: u64 = 1_800;
+
+fn note_step(marker: &str, input_tokens: u64) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::ContextSnapshot { input_tokens },
+        ModelEvent::TextDelta { text: format!("<note kind=\"progress\">{marker}</note>") },
+    ]
+}
+
+async fn dispatch_note_test(f: &Fixture, provider: &RecordingSubagentProvider, sid: &str, limit: u64) -> String {
+    dispatch_rollover_test(f, provider, sid, json!({
+        "brief": "Continue until the investigation has a public answer",
+        "context": "fresh", "allow_write": false, "max_rollovers": limit,
+    })).await
+}
+
+fn note_test_rollovers(f: &Fixture, child: &str) -> usize {
+    f.events(child, "context.activated").iter()
+        .filter(|e| e["reason"] == "skeletal_handoff").count()
+}
+
+fn note_test_requests(provider: &RecordingSubagentProvider, child: &str) -> Vec<PreparedRequest> {
+    provider.take_requests().into_iter().filter(|r| r.session_id.as_str() == child).collect()
+}
+
+fn assert_note_followup(request: &PreparedRequest) {
+    let last = request.messages.last().expect("continuation requires a user tail");
+    assert_eq!(last.role, Role::User);
+    assert!(last.blocks.iter().any(|block| matches!(block, Block::Text { text } if text.contains("请继续原任务"))));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_note_only_with_zero_budget_continues_at_urge_but_hands_back_at_force() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    provider.push_med(note_step("URGE_LEDGER", NOTE_URGE));
+    provider.push_med(note_step("FORCE_LEDGER", NOTE_FORCE));
+    let child = dispatch_note_test(&f, &provider, &sid, 0).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 2, "at zero budget Urge should continue, but Force must stop");
+    assert_note_followup(&requests[1]);
+    assert_eq!(note_test_rollovers(&f, &child), 0);
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["partial"], true);
+    let summary = reports[0]["summary"].as_str().unwrap();
+    assert!(summary.contains("换窗预算已用尽（0 次）") && summary.contains("URGE_LEDGER") && summary.contains("FORCE_LEDGER"), "{summary}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_note_only_rolls_at_urge_not_hint_and_resets_streak_in_new_window() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    provider.push_med(note_step("HINT_LEDGER", NOTE_HINT));
+    provider.push_med(note_step("URGE_LEDGER", NOTE_URGE));
+    provider.push_med(note_step("NEW_WINDOW_LEDGER", NOTE_LOW));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "FINAL_AFTER_NOTES".into() }]);
+    let child = dispatch_note_test(&f, &provider, &sid, 1).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 4);
+    assert_eq!(requests[0].system_layers, requests[1].system_layers, "Hint must not change the epoch");
+    assert_note_followup(&requests[1]);
+    assert!(requests[2].system_layers.iter().any(|layer| layer.contains("URGE_LEDGER")), "Urge with budget seals the ledger into the next window");
+    assert_note_followup(&requests[3]);
+    assert_eq!(note_test_rollovers(&f, &child), 1);
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["summary"], "FINAL_AFTER_NOTES");
+    assert_eq!(reports[0]["partial"], false);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_two_note_only_responses_without_rollover_return_partial_ledger() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    provider.push_med(note_step("FIRST_DIFFERENT_NOTE", NOTE_LOW));
+    provider.push_med(note_step("SECOND_DIFFERENT_NOTE", NOTE_HINT));
+    let child = dispatch_note_test(&f, &provider, &sid, 2).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 2);
+    assert_note_followup(&requests[1]);
+    assert_eq!(note_test_rollovers(&f, &child), 0);
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["partial"], true);
+    let summary = reports[0]["summary"].as_str().unwrap();
+    assert!(summary.contains("连续两次只记录笔记") && summary.contains("FIRST_DIFFERENT_NOTE") && summary.contains("SECOND_DIFFERENT_NOTE"), "{summary}");
+    assert!(!summary.contains("换窗预算已用尽"), "{summary}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_tool_step_breaks_the_note_only_streak_without_rollover() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    initialize_rollover_file(&f);
+    provider.push_med(note_step("BEFORE_TOOL", NOTE_LOW));
+    let mut tool = tool_call_events("read-between-notes", "read", json!({"path":"rollover.txt"}));
+    tool.insert(0, ModelEvent::ContextSnapshot { input_tokens: NOTE_LOW });
+    provider.push_med(tool);
+    provider.push_med(note_step("AFTER_TOOL", NOTE_LOW));
+    provider.push_med(vec![ModelEvent::TextDelta { text: "FINAL_AFTER_TOOL".into() }]);
+    let child = dispatch_note_test(&f, &provider, &sid, 0).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 4);
+    assert_note_followup(&requests[1]);
+    assert_note_followup(&requests[3]);
+    assert_eq!(note_test_rollovers(&f, &child), 0);
+    assert_eq!(f.events(&sid, "subagent.completed")[0]["summary"], "FINAL_AFTER_TOOL");
 }
