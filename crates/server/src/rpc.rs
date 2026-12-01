@@ -337,6 +337,7 @@ async fn serve(
     let mut initialized = false;
     let mut live_deltas = false;
     let mut timeline_v1 = false;
+    let mut compact_baseline = false;
     let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
@@ -392,9 +393,10 @@ async fn serve(
                                 initialized=true;
                                 live_deltas = p.features.iter().any(|f| f == LIVE_BLOCK_DELTA_V1);
                                 timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
+                                compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
                                 baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
                                 let methods = registry::advertised_methods(server.runtime.is_some());
-                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true},"log_epoch":server.dispatcher.log_epoch}))
+                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true},"log_epoch":server.dispatcher.log_epoch}))
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
                     }
@@ -415,7 +417,7 @@ async fn serve(
                             Some(crate::replay::BaselineResume { checkpoint })
                         } else { None };
                         let request = serde_json::from_value::<Subscribe>(params)?;
-                        server.dispatcher.begin_with_timeline(device, request, live_deltas, timeline_v1, resume)
+                        server.dispatcher.begin_with_timeline(device, request, live_deltas, timeline_v1, compact_baseline, resume)
                     })();
                     match replay {
                         Ok(replay) => {

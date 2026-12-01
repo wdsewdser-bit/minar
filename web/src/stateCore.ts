@@ -48,6 +48,17 @@ export function orderedTurnParts(events:DurableEvent[]):Array<{seq:string;kind:"
   }
   return result;
 }
+/** The background panel merges partial job transitions in durable order. */
+export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string, unknown>[] {
+  const jobs = new Map<string, Record<string, unknown>>();
+  for (const { type, data } of events) {
+    if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
+      jobs.set(data.job_id, { ...jobs.get(data.job_id), ...data });
+    }
+  }
+  return [...jobs.values()].reverse();
+}
+
 export function currentQuotaBuckets(usage:import("./types.ts").UsageResult) {const ids=new Set(usage.current_provider?.quota_bucket_ids??[]);return usage.quota_buckets.filter(b=>ids.has(b.quota_bucket_id));}
 export function compareDecimal(a: string, b: string): number {
   const ba = BigInt(a || "0");

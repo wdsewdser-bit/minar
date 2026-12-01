@@ -1,3 +1,4 @@
+import { backgroundJobsFromEvents } from "./stateCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
@@ -397,25 +398,19 @@ export function App() {
     try {
       const connection = await client.connect();
       const firstBootstrap = !bootstrapped;
-      const { count, listSupported } = await bootstrapSessionSubscription(client, {
+      const boot = bootstrapSessionSubscription(client, {
         ...catalogTargets,
         applyDirectory,
         activeSession: () => state().activeSessionId,
         onError: (err) => dispatch({ type: "notice.push", message: err instanceof Error ? err.message : String(err) }),
       });
-      if (connection !== client.initResult) return;
-      bootstrapped = true;
-      setTimelineEnabled(true);
-      if (!firstBootstrap) return;
-      if (listSupported && count === 0 && state().tiers.some((t) => tierReady(t.tier))) {
-        await createDefaultSession();
-      }
-      await safeRpc(async () => {
+      const features = firstBootstrap ? safeRpc(async () => {
         const featRes = await client.call<{
           features: HarnessFeatures;
           active_preset?: FeaturePreset;
           global_context_window?: number;
         }>("features.get", { scope: "machine" });
+        if (connection !== client.initResult) return;
         if (typeof featRes?.global_context_window === "number") {
           setGlobalContextWindow(featRes.global_context_window);
         }
@@ -426,7 +421,16 @@ export function App() {
             activePreset: featRes.active_preset ?? null,
           });
         }
-      });
+      }) : undefined;
+      const [{ count, listSupported }] = await Promise.all([boot, features]);
+      if (connection !== client.initResult) return;
+      bootstrapped = true;
+      setTimelineEnabled(true);
+      if (!firstBootstrap) return;
+      if (listSupported && count === 0 && state().tiers.some((t) => tierReady(t.tier))) {
+        await createDefaultSession();
+      }
+      if (connection !== client.initResult) return;
       await safeRpc(async () => {
         const usageRes = await client.call<{
           quota_buckets?: QuotaBucketStatus[];
@@ -435,6 +439,7 @@ export function App() {
           refreshing?: boolean;
           turn_quota?: UsageResult["turn_quota"];
         }>("usage.get", {session_id:state().activeSessionId??undefined});
+        if (connection !== client.initResult) return;
         if (usageRes?.refreshing || usageRes?.turn_quota?.pending) setUsageRefreshPending(true);
         if (usageRes) {
           applyUsage(usageRes as Partial<UsageResult>);
@@ -532,15 +537,7 @@ export function App() {
   });
 
   const partitionedSessions = createMemo(() => partitionSessions(state().sessions));
-  const backgroundJobs = createMemo(() => {
-    const jobs = new Map<string, Record<string, unknown>>();
-    for (const { type, data } of activeSession()?.events ?? []) {
-      if (type === "job.changed" && data.background === true && typeof data.job_id === "string") {
-        jobs.set(data.job_id, { ...jobs.get(data.job_id), ...data });
-      }
-    }
-    return [...jobs.values()].reverse();
-  });
+  const backgroundJobs = createMemo(() => backgroundJobsFromEvents(activeSession()?.events ?? []));
   const backgroundJobState = (status: string) => ({ running: "正在运行", succeeded: "已完成", failed: "失败", timed_out: "超时", cancelled: "已取消", interrupted: "重启中断" } as Record<string, string>)[status] ?? status;
   const activeSessions = createMemo(() => partitionedSessions().active);
   const archivedSessions = createMemo(() => partitionedSessions().archived);

@@ -64,6 +64,36 @@ export interface AssembledBaseline {
   historyBeforeSeq?: string;
 }
 
+/** Restore canonical final bodies without losing the original interleaved part layout. */
+function restoreBaselineBodies(events: DurableEvent[]): DurableEvent[] {
+  if (!events.some(event => event.type === "message.finalized" && event.data.baseline_from_parts)) return events;
+  const parts = new Map<string, { gseq: string; text: string }[]>();
+  return events.map(event => {
+    const data = event.data;
+    const key = (kind: unknown) => JSON.stringify([event.stream_id, data.message_id, kind]);
+    if (event.type === "message.part" && (data.kind === "text" || data.kind === "reasoning") && typeof data.text === "string") {
+      const id = key(data.kind);
+      const rows = parts.get(id) ?? [];
+      rows.push({ gseq: event.gseq, text: data.text });
+      parts.set(id, rows);
+    } else if (event.type === "message.finalized") {
+      const { baseline_from_parts: references, ...rest } = data;
+      for (const field of ["text", "reasoning"] as const) {
+        const id = key(field);
+        const rows = parts.get(id);
+        parts.delete(id);
+        const first = (references as Record<string, unknown> | undefined)?.[field];
+        if (typeof first !== "string") continue;
+        const start = rows?.findIndex(row => row.gseq === first) ?? -1;
+        if (!rows || start < 0) throw new Error("Missing baseline message parts");
+        rest[field] = rows.slice(start).map(row => row.text).join("");
+      }
+      if (references) return { ...event, data: rest };
+    }
+    return event;
+  });
+}
+
 export class BaselineAssembler {
   private subscriptionKey: string | null = null;
   private cutGseq: string | null = null;
@@ -154,7 +184,7 @@ export class BaselineAssembler {
     const result: AssembledBaseline = {
       subscriptionKey: this.subscriptionKey,
       cutGseq: this.cutGseq,
-      timeline,
+      timeline: restoreBaselineBodies(timeline),
       liveBlocks,
       ...(this.chunks.get(0)?.history_before_seq ? { historyBeforeSeq: this.chunks.get(0)!.history_before_seq } : {}),
     };
@@ -319,6 +349,7 @@ export class HarnessRpcClient {
             "live_block_delta_v1",
             "timeline_window_v1",
             "baseline_resume_v1",
+            "baseline_compact_v1",
             "skeletal_tower_v1",
             "tier_matrix_v1",
             "feature_flags_v1",
@@ -906,10 +937,14 @@ type CatalogTargets = {
 };
 
 export async function refreshProviderCatalog(client: HarnessRpcClient, targets: CatalogTargets) {
+  const connection = client.initResult;
   const replies = await Promise.allSettled([
-    client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => targets.onProviders(reply.items)),
-    client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) =>
-      targets.onTiers(reply.tiers, reply.available_models)),
+    client.call<{ items: ProviderStatus[] }>("provider.list", {}).then((reply) => {
+      if (connection === client.initResult) targets.onProviders(reply.items);
+    }),
+    client.call<{ tiers: TierBindingInfo[]; available_models: ModelPoolItem[] }>("tier.list", {}).then((reply) => {
+      if (connection === client.initResult) targets.onTiers(reply.tiers, reply.available_models);
+    }),
   ]);
   for (const reply of replies) {
     if (reply.status === "rejected") throw reply.reason;
@@ -926,20 +961,20 @@ export async function bootstrapSessionSubscription(client: HarnessRpcClient, opt
   const report = (err: unknown) => {
     if (!(err instanceof RpcError && err.isCapabilityUnsupported)) options.onError?.(err);
   };
-  await refreshProviderCatalog(client, options).catch(report);
+  // Pipeline independent reads, but keep the subscription behind catalog and directory application.
+  const [, directory] = await Promise.all([
+    refreshProviderCatalog(client, options).catch(report),
+    client.call<SessionDirectory>("session.list", {}).catch(err => { report(err); return undefined; }),
+  ]);
   if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
-  let items: SessionDirectoryItem[] = [];
+  const items = Array.isArray(directory?.items) ? directory.items : [];
   let listSupported = false;
-  try {
-    const directory = await client.call<SessionDirectory>("session.list", {});
-    items = Array.isArray(directory?.items) ? directory.items : [];
-    if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
-    options.applyDirectory(directory);
-    listSupported = true;
-  } catch (err) {
-    report(err);
+  if (directory) {
+    try {
+      options.applyDirectory(directory);
+      listSupported = true;
+    } catch (err) { report(err); }
   }
-  if (connection !== client.initResult) throw new Error("Connection replaced during bootstrap");
   const active = options.activeSession();
   const selected = items.find((item) => item.session_id === active);
   const isOpen = (item: SessionDirectoryItem) => item.session_id && !item.archived && item.state !== "archived";

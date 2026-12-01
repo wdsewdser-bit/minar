@@ -110,6 +110,7 @@ export interface InitializeResult {
     live_block_delta_v1?: boolean;
     timeline_window_v1?: boolean;
     baseline_resume_v1?: boolean;
+    baseline_compact_v1?: boolean;
   };
   log_epoch: string;
 }

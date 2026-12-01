@@ -1575,6 +1575,117 @@ async fn timeline_window_keeps_legacy_wire_and_pages_back_without_loss() {
 }
 
 #[tokio::test]
+async fn compact_baseline_is_opt_in_and_preserves_used_payloads_and_order() {
+    let f = Fixture::new();
+    let sid = "s-a";
+    let reasoning = "🦀 one more inference step ".repeat(32);
+    let partial_text = "original stream with markup ".repeat(20);
+    let visible_text = "final formatted text ".repeat(25);
+    let context = json!({"context_tokens":4,"context_window":40,"used_percent":10,"source":"reported_canonical","observed_at_ms":100});
+    let note = json!({"note_id":"keep-note","kind":"progress","content":"ledger"});
+    let tool_display = json!({"kind":"generic","body":"shown"});
+    for turn in 0..8 {
+        f.append(sid, "input.enqueued", json!({"input_id":format!("i{turn}"),"text":"question"}));
+        for step in 0..12 {
+            let message = format!("m-{turn}-{step}");
+            f.append(sid, "message.part", json!({"message_id":message,"kind":"reasoning","text":reasoning}));
+            for n in 0..4 {
+                f.append(sid, "tool.state", json!({"call_id":format!("{turn}-{step}-{n}"),"name":"run_code","state":"completed",
+                    "display":tool_display,"output":"shown", "images":[{"id":"keep"}],"h_summary":{"detail":"tool batch counters ".repeat(24)}}));
+                f.append(sid, "job.changed", json!({"job_id":format!("fg-{turn}-{step}-{n}"),"background":false,"command_summary":"foreground only ".repeat(18)}));
+                f.append(sid, "usage.recorded", json!({"detail":"metering internals ".repeat(21),"cache_ttl_remaining_ms":4100}));
+                f.append(sid, "decision.completed", json!({"details":"audit ".repeat(45)}));
+                f.append(sid, "file.change", json!({"path":"internal/path.txt","diff":"a line ".repeat(22)}));
+            }
+            f.append(sid, "message.part", json!({"message_id":message,"kind":"text","text":partial_text}));
+            f.append(sid, "message.finalized", json!({"message_id":message,"role":"assistant","text":visible_text,"reasoning":reasoning}));
+            f.append(sid, "context.usage", context.clone());
+        }
+    }
+    f.append(sid, "note.recorded", note.clone());
+    f.append(sid, "job.changed", json!({"job_id":"bg","background":true,"kind":"exec","state":"running","command_summary":"command","internal":"unused"}));
+    f.append(sid, "job.changed", json!({"job_id":"bg","background":true,"state":"succeeded","output_summary":"result","internal":"unused"}));
+    let server = Running::start(&f).await;
+    let mut compat = server.connect(Some(&f.token), None, true).await.unwrap();
+    let mut modern = server.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut compat, &["timeline_window_v1", "baseline_resume_v1"]).await;
+    replay_features(&mut modern, &["timeline_window_v1", "baseline_resume_v1", "baseline_compact_v1"]).await;
+    let params = json!({"session_ids":[sid],"include_global":true,"mode":"baseline"});
+    let legacy = call(&mut compat, "sub", "event.subscribe", params.clone()).await;
+    let new = call(&mut modern, "sub", "event.subscribe", params).await;
+    assert_eq!(legacy["result"]["cut_gseq"], new["result"]["cut_gseq"]);
+    assert_ne!(legacy["result"]["subscription_key"], new["result"]["subscription_key"]);
+    let (full, _, full_bytes) = baseline_until_synced(&mut compat).await;
+    let (compact, _, compact_bytes) = baseline_until_synced(&mut modern).await;
+    println!("first-screen WebSocket JSON payload: {full_bytes} B before / {compact_bytes} B compact ({} events)", full.len());
+    assert!(compact_bytes * 4 < full_bytes * 3);
+    assert_eq!(full.len(), compact.len());
+    for (old, new) in full.iter().zip(&compact) {
+        for key in ["type","seq","gseq","event_id","operation_id","run_id","at_ms"] { assert_eq!(old[key], new[key]); }
+        match old["type"].as_str().unwrap() {
+            "message.finalized" => {
+                assert_eq!(old["data"]["reasoning"], reasoning);
+                assert!(new["data"].get("reasoning").is_none());
+                let reference = new["data"]["baseline_from_parts"]["reasoning"].as_str().unwrap();
+                let part = full.iter().find(|part| part["gseq"] == reference).unwrap();
+                assert_eq!(part["type"], "message.part");
+                assert_eq!(part["data"]["message_id"], new["data"]["message_id"]);
+                assert_eq!(part["data"]["text"], reasoning);
+                assert_eq!(new["data"]["text"], visible_text, "non-identical final text must not be deduplicated");
+            }
+            "tool.state" => {
+                assert!(old["data"]["h_summary"].is_object());
+                assert!(new["data"].get("h_summary").is_none());
+                for key in ["display","output","images","call_id","state"] { assert_eq!(old["data"][key], new["data"][key]); }
+            }
+            "usage.recorded" => assert_eq!(new["data"], json!({"cache_ttl_remaining_ms":4100})),
+            "job.changed" if old["data"]["background"] == true => {
+                assert_eq!(new["data"]["background"], true);
+                assert!(new["data"].get("internal").is_none());
+                for key in ["job_id","kind","state","command_summary","output_summary"] { assert_eq!(old["data"][key], new["data"][key]); }
+            }
+            "job.changed" | "decision.completed" | "file.change" => assert_eq!(new["data"], json!({})),
+            _ => assert_eq!(old, new),
+        }
+    }
+    drop(compat);
+    drop(modern);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn compact_baseline_reconnect_does_not_reference_untracked_parts() {
+    let f = Fixture::new();
+    let sid = "s-a";
+    let reasoning = "prior reasoning ".repeat(30);
+    f.append(sid, "message.part", json!({"message_id":"crossing", "kind":"reasoning", "text":reasoning}));
+    for _ in 0..31 { f.append(sid, "example", json!({})); }
+    f.append(sid, "message.finalized", json!({"message_id":"crossing", "reasoning":reasoning}));
+    f.append(sid, "message.part", json!({"message_id":"local", "kind":"reasoning", "text":reasoning}));
+    f.append(sid, "message.finalized", json!({"message_id":"local", "reasoning":reasoning}));
+    let server = Running::start(&f).await;
+    let features = ["baseline_resume_v1", "baseline_compact_v1"];
+    let mut first = server.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut first, &features).await;
+    let mut params = json!({"session_ids":[sid],"include_global":false,"mode":"baseline"});
+    let accepted = call(&mut first, "sub", "event.subscribe", params.clone()).await;
+    let first_chunk = recv(&mut first).await;
+    assert_eq!(first_chunk["params"]["timeline"].as_array().unwrap().len(), 32);
+    params["baseline_checkpoint"] = first_chunk["params"]["baseline_checkpoint"].clone();
+    drop(first);
+    let mut second = server.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut second, &features).await;
+    assert_eq!(call(&mut second, "sub", "event.subscribe", params).await["result"], accepted["result"]);
+    let (replayed, _, _) = baseline_until_synced(&mut second).await;
+    assert_eq!(replayed.len(), 3);
+    assert_eq!(replayed[0]["data"]["reasoning"], reasoning);
+    assert!(replayed[2]["data"].get("reasoning").is_none());
+    assert_eq!(replayed[2]["data"]["baseline_from_parts"]["reasoning"], replayed[1]["gseq"]);
+    drop(second);
+    server.stop().await;
+}
+
+#[tokio::test]
 async fn timeline_window_retains_crossing_run_and_bounds_oversized_tool_rows() {
     let f = Fixture::new();
     let sid = "s-a";

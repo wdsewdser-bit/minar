@@ -24,6 +24,7 @@ const LIVE_HANDLES: usize = 4096;
 const RECENT_TURNS: usize = 8;
 const TOOL_INLINE_BYTES: usize = 8 * 1024;
 pub(crate) const TIMELINE_WINDOW_V1: &str = "timeline_window_v1";
+pub(crate) const BASELINE_COMPACT_V1: &str = "baseline_compact_v1";
 pub(crate) const BASELINE_RESUME_V1: &str = "baseline_resume_v1";
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Cursor {
@@ -90,6 +91,44 @@ enum Mode {
     Resume,
     Tail,
 }
+// A bounded dictionary of parts actually sent on this connection. References are
+// emitted only for byte-identical bodies; after a reconnect the dictionary starts empty.
+#[derive(Default)]
+struct BaselineParts(BTreeMap<(String, String, String), (String, String)>);
+
+impl BaselineParts {
+    fn compact(&mut self, events: &mut [Value]) {
+        for event in events {
+            let kind = event["type"].as_str().unwrap_or_default();
+            if !matches!(kind, "message.part" | "message.finalized") { continue; }
+            let (Some(stream), Some(message)) = (event["stream_id"].as_str(), event["data"]["message_id"].as_str()) else { continue; };
+            if kind == "message.part" {
+                let (Some(field @ ("text" | "reasoning")), Some(gseq), Some(text)) = (
+                    event["data"]["kind"].as_str(), event["gseq"].as_str(), event["data"]["text"].as_str(),
+                ) else { continue; };
+                let key = (stream.to_owned(), message.to_owned(), field.to_owned());
+                if self.0.len() >= 32 && !self.0.contains_key(&key) { self.0.clear(); }
+                let (_, body) = self.0.entry(key.clone()).or_insert_with(|| (gseq.to_owned(), String::new()));
+                if body.len().saturating_add(text.len()) <= 64 * 1024 { body.push_str(text); }
+                else { self.0.remove(&key); }
+                continue;
+            }
+            let mut references = serde_json::Map::new();
+            for field in ["text", "reasoning"] {
+                if let Some((first, body)) = self.0.remove(&(stream.to_owned(), message.to_owned(), field.to_owned())) {
+                    if body.len() >= 128 && event["data"][field].as_str() == Some(body.as_str()) {
+                        references.insert(field.into(), Value::String(first));
+                    }
+                }
+            }
+            if let Some(data) = event["data"].as_object_mut().filter(|_| !references.is_empty()) {
+                for field in references.keys() { data.remove(field); }
+                data.insert("baseline_from_parts".into(), Value::Object(references));
+            }
+        }
+    }
+}
+
 struct Pending {
     cut: u64,
     after: u64,
@@ -111,6 +150,7 @@ pub struct Subscription {
     live_deltas: bool,
     timeline_v1: bool,
     baseline_resumable: bool,
+    baseline_parts: Option<BaselineParts>,
     live_bases: BTreeMap<String, LiveBase>,
     pending: Option<Pending>,
     pub metrics: ReplayMetrics,
@@ -318,12 +358,12 @@ impl Dispatcher {
         request: Subscribe,
         live_deltas: bool,
     ) -> Result<Replay> {
-        self.begin_with_timeline(device, request, live_deltas, false, None)
+        self.begin_with_timeline(device, request, live_deltas, false, false, None)
     }
 
     pub(crate) fn begin_with_timeline(
         &self, device: &Device, request: Subscribe, live_deltas: bool, timeline_v1: bool,
-        baseline_resume: Option<BaselineResume>,
+        compact_baseline: bool, baseline_resume: Option<BaselineResume>,
     ) -> Result<Replay> {
         device.require(DeviceScope::Read)?;
         if request.session_ids.len() > 500
@@ -339,7 +379,7 @@ impl Dispatcher {
             serde_json::to_string(&json!([
                 sessions,
                 request.include_global,
-                [1, if timeline_v1 { 1 } else { 0 }],
+                [1, (if timeline_v1 { 1 } else { 0 }) | (if compact_baseline { 2 } else { 0 })],
                 device.id,
                 device.auth_revision
             ]))?
@@ -358,6 +398,7 @@ impl Dispatcher {
             live_deltas,
             timeline_v1,
             baseline_resumable,
+            baseline_parts: (compact_baseline && request.mode == "baseline").then(BaselineParts::default),
             live_bases: BTreeMap::new(),
             pending: None,
             metrics: ReplayMetrics::default(),
@@ -592,6 +633,7 @@ impl Dispatcher {
             live_deltas: false,
             timeline_v1,
             baseline_resumable: false,
+            baseline_parts: None,
             live_bases: BTreeMap::new(),
             pending: None,
             metrics: ReplayMetrics::default(),
@@ -641,6 +683,7 @@ impl Dispatcher {
         let timeline_v1 = sub.timeline_v1;
         // Control events before the window already traveled in the first screen.
         let older_history = timeline_v1 && exact_page;
+        let compact = sub.baseline_parts.is_some();
         // Only baselines aggregate. Original incremental envelopes cannot
         // partially overlap a client's cached aggregate at either edge.
         let merge = pending.mode == Mode::Baseline;
@@ -665,17 +708,25 @@ impl Dispatcher {
                      WHEN e.type='message.finalized' AND json_type(e.payload_json,'$.content_ref')='object'
                      THEN json_remove(e.payload_json,'$.text')
                      WHEN ?8 AND e.type='context.bridge_action' THEN '{}'
-                     WHEN ?8 AND e.type='tool.state' AND COALESCE(json_extract(e.payload_json,'$.name'),'') NOT IN ('report','prefetch')
+                     WHEN ?11 AND e.type IN ('decision.completed','file.change') THEN '{}'
+                     WHEN ?11 AND e.type='usage.recorded' THEN CASE WHEN json_type(e.payload_json,'$.cache_ttl_remaining_ms') IN ('integer','real')
+                         THEN json_object('cache_ttl_remaining_ms',json_extract(e.payload_json,'$.cache_ttl_remaining_ms')) ELSE '{}' END
+                     WHEN ?11 AND e.type='job.changed' THEN CASE WHEN json_type(e.payload_json,'$.background')='true'
+                         THEN (SELECT json_group_object(key,json(e.payload_json -> key)) FROM json_each(e.payload_json)
+                             WHERE key IN ('job_id','background','kind','state','command_summary','output_summary')) ELSE '{}' END
+                     WHEN (?8 OR ?11) AND e.type='tool.state' AND COALESCE(json_extract(e.payload_json,'$.name'),'') NOT IN ('report','prefetch')
                          AND (COALESCE(length(CAST(json_extract(e.payload_json,'$.output') AS BLOB)),0)
                              +COALESCE(length(CAST(json_extract(e.payload_json,'$.display') AS BLOB)),0)
                              +COALESCE(length(CAST(json_extract(e.payload_json,'$.error') AS BLOB)),0))>?9
-                     THEN json_set(json_remove(e.payload_json,'$.output','$.display','$.error'),'$.replay_content_deferred',json('true'))
+                     THEN json_set(CASE WHEN ?11 THEN json_remove(e.payload_json,'$.output','$.display','$.error','$.h_summary')
+                                       ELSE json_remove(e.payload_json,'$.output','$.display','$.error') END,'$.replay_content_deferred',json('true'))
+                     WHEN ?11 AND e.type='tool.state' THEN json_remove(e.payload_json,'$.h_summary')
                      ELSE e.payload_json END AS data
                  FROM selected JOIN event e ON e.gseq=selected.gseq)
                  SELECT CASE WHEN length(CAST(e.data AS BLOB))+length(CAST(e.event_id AS BLOB))+length(CAST(e.stream_id AS BLOB))+length(CAST(e.type AS BLOB))+COALESCE(length(CAST(e.operation_id AS BLOB)),0)+COALESCE(length(CAST(e.run_id AS BLOB)),0)<=?6
                  THEN json_object('event_id',e.event_id,'stream_id',e.stream_id,'seq',CAST(e.seq AS TEXT),'gseq',CAST(e.gseq AS TEXT),'type',e.type,'event_version',e.event_version,'at_ms',e.at_ms,'operation_id',e.operation_id,'run_id',e.run_id,'data',json(e.data)) END, e.part_boundaries
                  FROM projected e ORDER BY e.gseq")?;
-            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history))?;
+            let mut rows=q.query((streams,after,h,manage,scan as u64,ROW_BYTES as u64,window_gseq,timeline_v1,TOOL_INLINE_BYTES as u64,older_history,compact))?;
             let mut out: Vec<Value>=Vec::new();let mut bytes=0;let mut last=after;let mut read=0;let mut decoded=0;let mut full=false;
             'physical: while let Some(r)=rows.next()? {
                 let raw:Option<String>=r.get(0)?;
@@ -743,7 +794,8 @@ impl Dispatcher {
         let Some(mut pending) = sub.pending.take() else {
             return Ok(Vec::new());
         };
-        let events = self.page(sub, &mut pending, PAGE_ROWS)?;
+        let mut events = self.page(sub, &mut pending, PAGE_ROWS)?;
+        if let Some(parts) = sub.baseline_parts.as_mut() { parts.compact(&mut events); }
         let mut out = Vec::new();
         let mut bytes = 0;
         if pending.mode == Mode::Baseline {
@@ -821,6 +873,7 @@ impl Dispatcher {
                 out.push(notify("subscription.watermark",json!({"subscription_key":sub.key,"gseq":pending.cut.to_string(),"log_epoch":self.log_epoch})));
             }
             sub.through = pending.cut;
+            sub.baseline_parts = None;
         } else {
             sub.pending = Some(pending);
         }

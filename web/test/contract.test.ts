@@ -1,4 +1,5 @@
-import { turnFlow } from "../src/turnCore.ts";
+import { eventsByTurn, turnFlow, turnUsageByRun } from "../src/turnCore.ts";
+import { undoableRevert } from "../src/interactionCore.ts";
 import assert from "node:assert/strict";
 import test from "node:test";
 import {
@@ -23,6 +24,7 @@ import {
   directorySessionIds,
   sessionDirectoryId,
   backendNotices,
+  backgroundJobsFromEvents,
 } from "../src/stateCore.ts";
 import type { DurableEvent, InitializeResult } from "../src/types.ts";
 
@@ -561,6 +563,70 @@ async function connectMockClient(
   return { client, ws };
 }
 
+test("compact replay restores final bodies and preserves timeline, jobs, ledger, quota and revert UI", () => {
+  const row = (n: number, type: string, data: Record<string, unknown>) => makeEvent(String(n), String(n), type, data);
+  const reasoning = "中文🦀".repeat(40);
+  const text = "same durable text ".repeat(20);
+  const context = { context_tokens: 11, context_window: 88, used_percent: 12.5, source: "reported_canonical",
+    provider_id: "p", model_id: "m", observed_at_ms: 123 };
+  const lease = { job_id: "bg", background: true, kind: "exec", state: "running", command_summary: "background command" };
+  const done = { job_id: "bg", background: true, state: "succeeded", output_summary: "result" };
+  const final = { message_id: "assistant", role: "assistant", reasoning, text, raw_thinking_tokens: 8 };
+  const full = [
+    row(1, "session.created", { title: "s" }),
+    row(2, "input.enqueued", { input_id: "i", message_id: "u", text: "question" }),
+    { ...row(3, "run.started", { input_ids: ["i"] }), run_id: "r" },
+    row(4, "message.part", { message_id: "assistant", kind: "reasoning", text: "中文🦀".repeat(20) }),
+    row(5, "tool.state", { name: "read", call_id: "call", state: "completed", output: "visible", h_summary: { ignored: 1 } }),
+    row(6, "decision.completed", { debug: "unused" }),
+    row(7, "message.part", { message_id: "assistant", kind: "reasoning", text: "中文🦀".repeat(20) }),
+    row(8, "message.part", { message_id: "assistant", kind: "text", text }),
+    { ...row(9, "message.finalized", final), run_id: "r" },
+    row(10, "job.changed", { job_id: "foreground", state: "running", background: false }),
+    row(11, "job.changed", { ...lease, hidden: "ignored" }),
+    row(12, "job.changed", { ...done, hidden: "ignored" }),
+    row(13, "usage.recorded", { cache_ttl_remaining_ms: 4200, other: 19 }),
+    row(14, "context.usage", context),
+    row(15, "note.recorded", { note_id: "n", kind: "progress", content: "ledger note" }),
+    row(16, "pin.changed", { target_kind: "message", target_id: "assistant", pinned: true }),
+    row(17, "quota.updated", { quota_bucket_id: "q", provider_id: "p", label: "quota" }),
+    { ...row(18, "run.finished", { status: "completed" }), run_id: "r" },
+    { ...row(19, "file.change", { path: "private.txt" }), operation_id: "both" },
+    { ...row(20, "context.activated", { reason: "revert" }), operation_id: "both" },
+  ];
+  const { reasoning: _reasoning, text: _text, ...metadata } = final;
+  const compact = full.map(event => {
+    const data = ({
+      "5": { name: "read", call_id: "call", state: "completed", output: "visible" },
+      "6": {}, "9": { ...metadata, baseline_from_parts: { reasoning: "4", text: "8" } },
+      "10": {}, "11": lease, "12": done, "13": { cache_ttl_remaining_ms: 4200 }, "19": {},
+    } as Record<string, Record<string, unknown>>)[event.seq];
+    return data ? { ...event, data } : event;
+  });
+  const run = (timeline: DurableEvent[]) => {
+    const assembler = new BaselineAssembler();
+    const cut = { subscription_key: "s", cut_gseq: "20", live_blocks: [] };
+    assembler.pushChunk({ ...cut, chunk_index: "0", complete: false, timeline: timeline.slice(0, 5), baseline_checkpoint: "cp" });
+    assert.equal(assembler.retainCheckpoint(), "cp");
+    assembler.pushChunk({ ...cut, chunk_index: "1", complete: true, timeline: timeline.slice(5) });
+    assembler.markSynced("s", "20");
+    const baseline = assembler.commit();
+    const state = reduceState(createInitialState(), { type: "baseline.commit", baseline, logEpoch: "epoch" });
+    const session = state.sessions["sess-1"];
+    const panel = backgroundJobsFromEvents(session.events).map(({ job_id, kind, state, command_summary, output_summary }) =>
+      ({ job_id, kind, state, command_summary, output_summary }));
+    return { messages: session.messages, lastSeq: session.lastSeq, lastGseq: session.lastEventGseq,
+      ledger: session.ledgerNotes, pins: session.pinnedItems, quota: state.quotaBuckets, ttl: state.cacheTtlRemainingMs,
+      context: session.contextUsage, undo: undoableRevert(session.events), panel,
+      flow: turnFlow(eventsByTurn(session.events).get("u") ?? []), usage: turnUsageByRun(session.events) };
+  };
+  const reference = run(full);
+  assert.equal(reference.messages.find(m => m.message_id === "assistant")?.reasoning, reasoning);
+  assert.equal(reference.panel[0]?.output_summary, "result");
+  assert.equal(reference.undo, false);
+  assert.deepEqual(run(compact), reference);
+});
+
 test("first baseline reconnect keeps its durable chunk and commits exactly once", async () => {
   const commits: string[][] = [];
   const { client, ws } = await connectMockClient({ capabilities: { methods: [], baseline_resume_v1: true } }, note => {
@@ -837,17 +903,15 @@ test("bootstrap and automatic reconnect load both catalogs before subscribing to
     reply(ws, 0, { log_epoch: "epoch-1", capabilities: {} });
   };
   const drive = async (ws: MockWebSocket, id: string | null) => {
-    assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "provider.list", "tier.list"]);
-    reply(ws, 1, { items: [] });
-    await turn();
-    assert.equal(ws.sent.length, 3, "a pending tier.list must keep the snapshot off the wire");
-    reply(ws, 2, { tiers: [], available_models: [] });
-    await turn();
-    assert.equal(method(ws, 3), "session.list");
+    assert.deepEqual(ws.sent.map((req) => JSON.parse(req).method), ["initialize", "provider.list", "tier.list", "session.list"]);
     reply(ws, 3, { items: [
       { session_id: "archived", archived: true }, { session_id: "other" },
       { session_id: "open" }, { session_id: "legacy-archived", state: "archived" },
     ] });
+    reply(ws, 1, { items: [] });
+    await turn();
+    assert.equal(ws.sent.length, 4, "a pending tier.list must keep the subscription off the wire");
+    reply(ws, 2, { tiers: [], available_models: [] });
     await turn();
     const sub = JSON.parse(ws.sent[4]);
     assert.equal(sub.method, "event.subscribe");
