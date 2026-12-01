@@ -2857,7 +2857,7 @@ where
         Ok(())
     }
 
-    fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, note_only: bool) -> Result<bool, RuntimeError> {
+    fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
         let Some(limit) = self.in_turn_rollover_limit else { return Ok(false); };
         let target = self.tier_router.active();
         let caps = self.backend.capabilities_for(&target.provider_id);
@@ -2871,7 +2871,7 @@ where
         let reason = match decision.action {
             HandoffAction::ForceHandoff { reason } => reason,
             HandoffAction::MicroWindowRebuild => HandoffReason::AgyMicroWindow,
-            HandoffAction::Urge if note_only && turn.rollovers < limit => HandoffReason::UrgeThreshold,
+            HandoffAction::Urge if has_notes && turn.rollovers < limit => HandoffReason::UrgeThreshold,
             _ => {
                 if let Some(event) = engine.advise_handoff(&decision) { turn.events.push(event); }
                 return Ok(false);
@@ -3023,9 +3023,12 @@ where
         }
 
         if output.tool_calls.is_empty() {
-            let note_only = self.in_turn_rollover_limit.is_some() && {
+            let (has_notes, note_only) = if self.in_turn_rollover_limit.is_some() {
                 let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
-                !notes.notes.is_empty() && notes.cleaned_text.trim().is_empty()
+                let has_notes = !notes.notes.is_empty();
+                (has_notes, has_notes && notes.cleaned_text.trim().is_empty())
+            } else {
+                (false, false)
             };
             let early_stop = self.in_turn_rollover_limit.is_none() && self.backend.early_stop_enabled();
             let context = EarlyStopContext {
@@ -3059,30 +3062,32 @@ where
                 assistant_msg.native_items = output.native_items;
                 turn.messages.push(assistant_msg);
             }
-            if note_only {
-                match self.maybe_roll_over(&mut turn, true) {
-                    Ok(true) => {}
-                    Ok(false) if turn.note_only_without_rollover => {
+            // Notes on a no-tool response can mark a rollover even when the model also wrote prose.
+            // A report without notes is terminal regardless of context usage.
+            if has_notes {
+                let rolled_over = match self.maybe_roll_over(&mut turn, true) {
+                    Ok(rolled_over) => rolled_over,
+                    Err(error) => {
+                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
+                        return;
+                    }
+                };
+                if rolled_over || note_only {
+                    if !rolled_over && turn.note_only_without_rollover {
                         self.finish_turn(turn, RunStatus::Failed, Some(
                             "子代理连续两次只记录笔记，任务未完成，已交回主代理".into(),
                         ));
                         return;
                     }
-                    Ok(false) => {
-                        turn.note_only_without_rollover = true;
-                        // End the next provider request on a user message, not an assistant prefill.
-                        turn.messages.push(self.make_message(Role::User, vec![Block::Text {
-                            text: "请继续原任务；完成后给出公开报告，不要只回复笔记。".into(),
-                        }], Provenance::CoreSynthetic));
-                    }
-                    Err(error) => {
-                        self.finish_turn(turn, RunStatus::Failed, Some(error.to_string()));
-                        return;
-                    }
+                    turn.note_only_without_rollover = !rolled_over;
+                    // End on a user message, including in the newly activated window.
+                    turn.messages.push(self.make_message(Role::User, vec![Block::Text {
+                        text: "请继续原任务；任务未完成时继续用工具执行，不要写交接稿。完成后给出不含笔记的公开报告。".into(),
+                    }], Provenance::CoreSynthetic));
+                    self.launch_next_step(&mut turn);
+                    self.active_turn = Some(turn);
+                    return;
                 }
-                self.launch_next_step(&mut turn);
-                self.active_turn = Some(turn);
-                return;
             }
             if early_stop {
                 let blocked = if turn.early_stop_resumed { Some("resume_limit") }

@@ -224,9 +224,12 @@ impl TowerEngine {
 
     /// 级别单调升级，不因用量抖动重复提示 / Monotonic level prevents repeated advice on usage jitter.
     pub fn advise_handoff(&mut self, decision: &HandoffDecision) -> Option<harness_types::PersistentEvent> {
-        let (rank,level,message)=match decision.action {
-            harness_context::HandoffAction::Hint => (1,"hint","上下文已到提示线，可以在自然断点换窗。 / Context hint: consider handoff at a natural breakpoint."),
-            harness_context::HandoffAction::Urge => (2,"urge","上下文已到催促线，请收尾当前步骤、整理账本，并在下一个断点准备交接。 / Context urge: wrap up, update the ledger, and prepare handoff at the next breakpoint."),
+        let delegation = self.delegation_tools_schema.is_some();
+        let (rank,level,message)=match (&decision.action, delegation) {
+            (harness_context::HandoffAction::Hint, true) => (1,"hint","子任务上下文已到提示线。请用 <note> 记录进度，然后继续用工具完成原任务。系统会自动换窗；任务未完成时不要写交接稿或最终报告。 / Delegation context hint: record progress with <note>, then keep working with tools. Windows switch automatically; do not write a handoff or final report before the task is complete."),
+            (harness_context::HandoffAction::Urge, true) => (2,"urge","子任务上下文已到催促线。请先用 <note> 记录当前进度，然后继续用工具完成原任务。系统会自动换窗；任务未完成时不要写交接稿或最终报告。 / Delegation context urge: record progress with <note> now, then keep working with tools. Windows switch automatically; do not write a handoff or final report before the task is complete."),
+            (harness_context::HandoffAction::Hint, false) => (1,"hint","上下文已到提示线，可以在自然断点换窗。 / Context hint: consider handoff at a natural breakpoint."),
+            (harness_context::HandoffAction::Urge, false) => (2,"urge","上下文已到催促线，请收尾当前步骤、整理账本，并在下一个断点准备交接。 / Context urge: wrap up, update the ledger, and prepare handoff at the next breakpoint."),
             _ => return None,
         };
         if self.state.handoff_advice_level>=rank {return None;}

@@ -1341,3 +1341,60 @@ async fn api_child_tool_step_breaks_the_note_only_streak_without_rollover() {
     assert_eq!(note_test_rollovers(&f, &child), 0);
     assert_eq!(f.events(&sid, "subagent.completed")[0]["summary"], "FINAL_AFTER_TOOL");
 }
+
+fn prose_with_note_step(prose: &str, marker: &str, input_tokens: u64) -> Vec<ModelEvent> {
+    vec![
+        ModelEvent::ContextSnapshot { input_tokens },
+        ModelEvent::TextDelta { text: format!("{prose}\n<note kind=\"progress\">{marker}</note>") },
+    ]
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_prose_with_note_rolls_after_urge_and_continues_to_the_real_report() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    initialize_rollover_file(&f);
+    let mut read = tool_call_events("read-before-urge", "read", json!({"path":"rollover.txt"}));
+    read.insert(0, ModelEvent::ContextSnapshot { input_tokens: NOTE_URGE });
+    provider.push_med(read);
+    provider.push_med(prose_with_note_step("已到催促线，账本已落盘，下一步由续接方继续。", "URGE_PROGRESS", NOTE_URGE));
+    // Even with another rollover available, a real report at Force must end the turn.
+    provider.push_med(vec![
+        ModelEvent::ContextSnapshot { input_tokens: NOTE_FORCE },
+        ModelEvent::TextDelta { text: "FINAL_AFTER_ROLLOVER".into() },
+    ]);
+    let child = dispatch_note_test(&f, &provider, &sid, 2).await;
+    let requests = note_test_requests(&provider, &child);
+    assert_eq!(requests.len(), 3);
+    assert_eq!(requests[0].system_layers, requests[1].system_layers);
+    let advice = requests[1].messages.last().unwrap().blocks.iter().find_map(|block| match block {
+        Block::Text { text } if text.contains("子任务上下文已到催促线") => Some(text),
+        _ => None,
+    }).expect("the delegated request must receive its own Urge advice");
+    assert!(advice.contains("继续用工具") && advice.contains("系统会自动换窗") && advice.contains("不要写交接稿"), "{advice}");
+    assert!(!advice.contains("准备交接"), "{advice}");
+    assert!(requests[2].system_layers.iter().any(|layer| layer.contains("URGE_PROGRESS")));
+    assert_note_followup(&requests[2]);
+    assert_eq!(note_test_rollovers(&f, &child), 1);
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["summary"], "FINAL_AFTER_ROLLOVER");
+    assert_eq!(reports[0]["partial"], false);
+    assert_eq!(f.events(&child, "run.finished")[0]["status"], "succeeded");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn api_child_prose_with_note_at_force_returns_partial_after_budget_is_used() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+    override_child_window(&f, "model-med");
+    initialize_rollover_file(&f);
+    provider.push_med(rollover_step(1));
+    provider.push_med(prose_with_note_step("只读完部分文件，下一步还有文件待查。", "FORCE_PROGRESS", NOTE_FORCE));
+    let child = dispatch_note_test(&f, &provider, &sid, 1).await;
+    assert_eq!(note_test_requests(&provider, &child).len(), 2);
+    assert_eq!(note_test_rollovers(&f, &child), 1);
+    let reports = f.events(&sid, "subagent.completed");
+    assert_eq!(reports[0]["partial"], true);
+    let summary = reports[0]["summary"].as_str().unwrap();
+    assert!(summary.contains("换窗预算已用尽（1 次）") && summary.contains("只读完部分文件") && summary.contains("FORCE_PROGRESS"), "{summary}");
+    assert_eq!(f.events(&child, "run.finished")[0]["status"], "failed");
+}
