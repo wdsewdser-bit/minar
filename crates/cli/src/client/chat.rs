@@ -129,7 +129,7 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
     let mut baseline = true;
     let mut interrupted = false;
     let mut pending_input: Option<String> = None;
-    eprintln!("Loading history; live changes from every client will follow. /exit quits.");
+    eprintln!("Loading history; live changes from every client will follow. /help for commands, /exit quits.");
     loop {
         tokio::select! {
             biased;
@@ -196,6 +196,10 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                 } else if decision(&line).is_some() {
                     // Never turn a late approval response (already handled elsewhere) into a user turn.
                     eprintln!("No pending approval; answer ignored.");
+                } else if let Some(cmd) = parse_local_command(&line) {
+                    handle_local_command(rpc, cmd).await;
+                    eprint!("> ");
+                    std::io::stderr().flush()?;
                 } else if !line.trim().is_empty() {
                     interrupted=false;
                     let summary=rpc.call("session.get",json!({"session_id":sid})).await?;
@@ -203,6 +207,57 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                     pending_input=Some(string(&accepted,"input_id"));
                 }
             }
+        }
+    }
+}
+
+enum LocalCommand<'a> {
+    Help,
+    Settings(Option<&'a str>),
+}
+
+fn parse_local_command(line: &str) -> Option<LocalCommand<'_>> {
+    let trimmed = line.trim();
+    if trimmed == "/help" {
+        return Some(LocalCommand::Help);
+    }
+    if trimmed == "/settings" {
+        return Some(LocalCommand::Settings(None));
+    }
+    if let Some(rest) = trimmed.strip_prefix("/settings ") {
+        let arg = rest.trim();
+        return Some(LocalCommand::Settings(if arg.is_empty() { None } else { Some(arg) }));
+    }
+    None
+}
+
+async fn handle_local_command(rpc: &mut Rpc, cmd: LocalCommand<'_>) {
+    match cmd {
+        LocalCommand::Help => {
+            println!("Chat commands:");
+            println!("  /help                 Show this help");
+            println!("  /settings [section]   Show read-only settings ({})", settings::SECTION_NAMES.join(", "));
+            println!("  /exit                 Quit chat");
+            println!("  1 / 2 / 3             Approve once / always / reject when prompted");
+            println!("  Ctrl+C                Stop current turn; press again to exit");
+        }
+        LocalCommand::Settings(raw) => {
+            let section = match raw {
+                None => settings::SettingsSection::All,
+                Some(name) => match settings::SettingsSection::parse(name) {
+                    Some(sec) => sec,
+                    None => {
+                        eprintln!(
+                            "Unknown settings section '{}'. Available: {}",
+                            clean(name),
+                            settings::SECTION_NAMES.join(", ")
+                        );
+                        return;
+                    }
+                },
+            };
+            let snap = settings::fetch(rpc, section).await;
+            print!("{}", snap.to_text(section));
         }
     }
 }

@@ -138,11 +138,15 @@ pub fn draw(frame: &mut Frame, state: &State) {
                 horizontal,
             ))
             .block(Block::default().borders(Borders::ALL).title(
-                " Enter send/queue | F3 model F4 effort F5 tier | Ctrl+N new | Ctrl+C stop/exit ",
+                " Enter send | F1 help | F3/4/5 model/effort/tier | F6 settings | Ctrl+N new | Ctrl+C ",
             )),
         vertical[1],
     );
-    if state.chooser.is_none() && state.current().is_none_or(|s| s.approvals.is_empty()) {
+    if state.chooser.is_none()
+        && !state.help_open
+        && state.settings.is_none()
+        && state.current().is_none_or(|s| s.approvals.is_empty())
+    {
         frame.set_cursor_position((
             vertical[1].x + 1 + last_width.min(input_width.saturating_sub(1)) as u16,
             vertical[1].y + 1 + input_lines.saturating_sub(1).min(1) as u16,
@@ -208,6 +212,80 @@ pub fn draw(frame: &mut Frame, state: &State) {
                     .borders(Borders::ALL)
                     .title(" Permission approval "),
             ),
+            popup,
+        );
+    } else if state.help_open {
+        // 默认控制台高度较小，帮助浮层占满高度避免截断 / Full height so the list fits short consoles.
+        let popup = popup(area, 76, 100);
+        frame.render_widget(Clear, popup);
+        let help_text = [
+            "Global:",
+            "  Ctrl+C        Stop active turn (press twice to exit)",
+            "  Ctrl+Q        Quit TUI",
+            "  F1            Toggle this help overlay",
+            "  F6            Toggle read-only settings overlay",
+            "Navigation & Chat:",
+            "  Alt+Up/Down   Switch session",
+            "  Ctrl+N        Create new session",
+            "  PageUp/Down   Scroll conversation",
+            "  Enter         Send / queue message",
+            "  Shift+Enter   Insert newline",
+            "  F2            Toggle thinking display",
+            "Model & Session:",
+            "  F3            Choose model",
+            "  F4            Choose thinking effort",
+            "  F5            Choose baseline tier",
+            "Overlays & Approvals:",
+            "  1 / 2 / 3     Approve once / always / reject (when prompted)",
+            "  Up/Down       Scroll or move selection",
+            "  Left/Right    Switch settings section (in Settings)",
+            "  Esc           Close active overlay",
+        ]
+        .join("\n");
+        frame.render_widget(
+            Paragraph::new(help_text)
+                .wrap(Wrap { trim: false })
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Keyboard Shortcuts [Esc / F1 close] "),
+                ),
+            popup,
+        );
+    } else if let Some(overlay) = &state.settings {
+        let popup = popup(area, 84, 82);
+        frame.render_widget(Clear, popup);
+        let tabs = super::model::SettingsOverlay::tabs();
+        let tab_line: Vec<Span> = tabs
+            .iter()
+            .enumerate()
+            .flat_map(|(i, sec)| {
+                let style = if i == overlay.section_idx {
+                    Style::default()
+                        .fg(Color::Black)
+                        .bg(Color::Cyan)
+                        .add_modifier(Modifier::BOLD)
+                } else {
+                    Style::default().fg(Color::Gray)
+                };
+                vec![Span::styled(format!(" {} ", sec.key()), style), Span::raw(" ")]
+            })
+            .collect();
+        let current = overlay.current_section();
+        let body = safe(&overlay.snapshot.to_text(current));
+        let mut text_lines = vec![Line::from(tab_line), Line::raw("")];
+        for l in body.lines() {
+            text_lines.push(Line::raw(l.to_owned()));
+        }
+        frame.render_widget(
+            Paragraph::new(text_lines)
+                .wrap(Wrap { trim: false })
+                .scroll((overlay.scroll, 0))
+                .block(
+                    Block::default()
+                        .borders(Borders::ALL)
+                        .title(" Settings (Read-only) [Left/Right section | Up/Down scroll | Esc / F6 close] "),
+                ),
             popup,
         );
     }

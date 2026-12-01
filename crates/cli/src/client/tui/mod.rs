@@ -318,14 +318,47 @@ impl Driver {
             }
             return Ok(false);
         }
+        if self.state.help_open {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(1) => self.state.help_open = false,
+                _ => {}
+            }
+            return Ok(false);
+        }
+        if let Some(overlay) = self.state.settings.as_mut() {
+            match key.code {
+                KeyCode::Esc | KeyCode::F(6) => self.state.settings = None,
+                KeyCode::Left | KeyCode::BackTab => overlay.prev_section(),
+                KeyCode::Right | KeyCode::Tab => overlay.next_section(),
+                KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
+                KeyCode::Down => overlay.scroll = overlay.scroll.saturating_add(1),
+                KeyCode::PageUp => overlay.scroll = overlay.scroll.saturating_sub(8),
+                KeyCode::PageDown => overlay.scroll = overlay.scroll.saturating_add(8),
+                _ => {}
+            }
+            return Ok(false);
+        }
         match key.code {
             KeyCode::Char('n') if key.modifiers.contains(KeyModifiers::CONTROL) => {
                 self.new_session().await?;
             }
             KeyCode::Up if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(-1),
             KeyCode::Down if key.modifiers.contains(KeyModifiers::ALT) => self.state.select(1),
+            KeyCode::F(1) => {
+                self.state.settings = None;
+                self.state.help_open = !self.state.help_open;
+            }
             KeyCode::F(2) => self.state.show_thinking = !self.state.show_thinking,
             KeyCode::F(3) | KeyCode::F(4) | KeyCode::F(5) => self.chooser(key.code).await?,
+            KeyCode::F(6) => {
+                self.state.help_open = false;
+                let snapshot = super::settings::fetch(&mut self.rpc, super::settings::SettingsSection::All).await;
+                self.state.settings = Some(model::SettingsOverlay {
+                    section_idx: 0,
+                    scroll: 0,
+                    snapshot,
+                });
+            }
             KeyCode::PageUp => self.state.scroll = self.state.scroll.saturating_add(5),
             KeyCode::PageDown => self.state.scroll = self.state.scroll.saturating_sub(5),
             KeyCode::Enter if key.modifiers.contains(KeyModifiers::SHIFT) => {

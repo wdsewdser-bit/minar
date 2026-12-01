@@ -3,6 +3,7 @@ mod auth;
 mod bootstrap;
 mod chat;
 mod rpc;
+pub mod settings;
 pub mod tui;
 use chat::chat;
 use harness_server::replay::Cursor;
@@ -79,16 +80,20 @@ const USAGE: &str = "Harness CLI
   harness session create [--cwd DIR] [--title TITLE] [--features k=v] [--features-json JSON] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--json] [--url URL] [--no-autostart]
   harness session set <ID> [--title TITLE] [--tier TIER] [--effort EFFORT] [--policy POLICY] [--no-auto-tier] [--features k=v] [--features-json JSON] [--json] [--url URL] [--no-autostart]
   harness session get <ID> [--json] [--url URL] [--no-autostart]
+  harness settings [SECTION] [--json] [--url URL] [--no-autostart]
+    Sections: features, tiers, decision, providers, mcp, devices, usage, appearance
   harness cache-keepalive [JSON_PATCH] [--url URL] [--no-autostart]
   harness chatgpt login [--device] [--url URL] [--no-autostart]
   harness chatgpt status|import|logout [--url URL]
+  harness help [COMMAND] | <COMMAND> --help
+  harness --version | -V
 
 URL: --url > HARNESS_URL > http://127.0.0.1:8787
 Auth: automatic local login; remote addresses require a pairing code.
 Local serve starts automatically when absent; --no-autostart disables this.
 Home: HARNESS_HOME or ~/.harness; default port: HARNESS_PORT or 8787
 Approval: once / always / reject (1 / 2 / 3). EOF rejects.
-Ctrl+C: stop current turn; again exits. /exit leaves chat.
+Ctrl+C: stop current turn; again exits. /help and /settings in chat; /exit leaves chat.
 Exit: 0 success, 1 failure, 2 usage, 3 permission denied, 130 interrupted.";
 #[derive(Debug)]
 struct Options {
@@ -114,7 +119,7 @@ struct Options {
 impl Options {
     fn parse(command: Option<String>, args: Vec<String>) -> Result<Self> {
         let command = command.unwrap_or_else(|| "tui".into());
-        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "session" | "chatgpt" | "cache-keepalive") {
+        if !matches!(command.as_str(), "tui" | "chat" | "run" | "sessions" | "session" | "settings" | "chatgpt" | "cache-keepalive") {
             return Err(Error::usage(USAGE));
         }
         let mut options = Self {
@@ -155,7 +160,7 @@ impl Options {
                     "--new" if matches!(options.command.as_str(), "chat" | "tui") => {
                         options.new = true
                     }
-                    "--json" if matches!(options.command.as_str(), "run" | "session") => options.json = true,
+                    "--json" if matches!(options.command.as_str(), "run" | "session" | "settings") => options.json = true,
                     "--no-stream" if options.command == "run" => options.no_stream = true,
                     "--no-autostart" => options.no_autostart = true,
                     "--no-auto-tier" if options.command == "session" => options.no_auto_tier = true,
@@ -183,7 +188,7 @@ impl Options {
                     }
                     _ => return Err(Error::usage("Unknown option; use harness --help")),
                 }
-            } else if matches!(options.command.as_str(),"run"|"chatgpt"|"cache-keepalive"|"session") && options.prompt.is_none() {
+            } else if matches!(options.command.as_str(),"run"|"chatgpt"|"cache-keepalive"|"session"|"settings") && options.prompt.is_none() {
                 options.prompt = Some(arg);
             } else if options.command == "session" && options.target_id.is_none() {
                 options.target_id = Some(arg);
@@ -199,6 +204,17 @@ impl Options {
         }
         if options.session.is_some() && options.new || (options.cwd.is_some() && options.command != "session" && !options.new) {
             return Err(Error::usage("Use --session ID or --new [--cwd DIR]"));
+        }
+        if options.command == "settings" {
+            if let Some(sec) = options.prompt.as_deref() {
+                if settings::SettingsSection::parse(sec).is_none() {
+                    return Err(Error::usage(format!(
+                        "Unknown settings section '{}'. Available: {}",
+                        clean(sec),
+                        settings::SECTION_NAMES.join(", ")
+                    )));
+                }
+            }
         }
         if options.command == "chatgpt" && !matches!(options.prompt.as_deref(),Some("login"|"status"|"import"|"logout")) {return Err(Error::usage("Use harness chatgpt login [--device] | status | import | logout"));}
         if options.command == "session" {
@@ -285,6 +301,13 @@ pub async fn entry(command: Option<String>, args: Vec<String>) -> i32 {
     #[cfg(windows)]
     unsafe {
         windows_sys::Win32::System::Console::SetConsoleCtrlHandler(None, 0);
+    }
+    if command
+        .as_deref()
+        .is_some_and(|s| matches!(s, "--version" | "-V"))
+    {
+        println!("harness {}", env!("CARGO_PKG_VERSION"));
+        return 0;
     }
     if command
         .as_deref()
@@ -376,20 +399,42 @@ async fn execute(options: Options, token: &str, rpc: &mut Rpc, input: &mut Input
         return tokio::select!{r=tokio::time::timeout(std::time::Duration::from_secs(920),wait)=>r.map_err(|_|Error::client("ChatGPT login timed out"))?,_=tokio::signal::ctrl_c()=>Err(Error::interrupted())};
 
     }
+    if options.command == "settings" {
+        let section = options
+            .prompt
+            .as_deref()
+            .and_then(settings::SettingsSection::parse)
+            .unwrap_or(settings::SettingsSection::All);
+        let snap = settings::fetch(rpc, section).await;
+        if options.json {
+            println!(
+                "{}",
+                serde_json::to_string_pretty(&snap.to_json(section))
+                    .map_err(|e| Error::client(e.to_string()))?
+            );
+        } else {
+            print!("{}", snap.to_text(section));
+        }
+        return Ok(0);
+    }
     if options.command == "session" {
         return execute_session(options, rpc).await;
     }
     if options.command == "sessions" {
         let list = rpc.call("session.list", json!({"limit":500})).await?;
-        println!("SESSION	STATE	ARCHIVED	LAST ACTIVE (ms)	TITLE	WORKSPACE");
+        println!("SESSION	STATE	ARCHIVED	LAST ACTIVE	TITLE	WORKSPACE");
         // The server sorts by last_active_at_ms and event gseq (not creation time).
         for item in list["items"].as_array().into_iter().flatten() {
+            let last_active = item["last_active_at_ms"]
+                .as_i64()
+                .map(settings::format_timestamp_ms)
+                .unwrap_or_else(|| "-".into());
             println!(
                 "{}	{}	{}	{}	{}	{}",
                 one_line(&string(item, "session_id")),
                 one_line(&string(item, "state")),
                 item["archived"],
-                item["last_active_at_ms"],
+                last_active,
                 one_line(&string(item, "title")),
                 one_line(&string(item, "workspace_path"))
             );
@@ -989,6 +1034,25 @@ mod tests {
         assert!(parse("chatgpt", &["login", "--device", "--no-autostart"]).unwrap().device);
         assert!(parse("chatgpt", &["status"]).is_ok());
         for args in [vec![],vec!["invalid"],vec!["login","--session","id"]] {assert!(parse("chatgpt",&args).is_err());}
+    }
+    #[test]
+    fn settings_arguments() {
+        assert!(parse("settings", &[]).is_ok());
+        assert!(parse("settings", &["--json"]).is_ok());
+        for sec in settings::SECTION_NAMES {
+            assert!(parse("settings", &[sec]).is_ok());
+            assert!(parse("settings", &[sec, "--json", "--no-autostart"]).is_ok());
+        }
+        for bad in [
+            vec!["unknown_section"],
+            vec!["features", "extra"],
+            vec!["--session", "s1"],
+            vec!["--new"],
+            vec!["--no-stream"],
+        ] {
+            let err = parse("settings", &bad).unwrap_err();
+            assert_eq!(err.code, 2, "expected usage exit 2 for {bad:?}");
+        }
     }
     #[test]
     fn approvals_and_terminal_safety() {

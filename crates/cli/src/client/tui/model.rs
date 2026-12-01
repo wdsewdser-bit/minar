@@ -33,8 +33,37 @@ pub struct State {
     pub show_thinking: bool,
     pub scroll: u16,
     pub chooser: Option<Choice>,
+    pub help_open: bool,
+    pub settings: Option<SettingsOverlay>,
     pub seen: HashSet<String>,
     pub synced: bool,
+}
+#[derive(Clone)]
+pub struct SettingsOverlay {
+    pub section_idx: usize,
+    pub scroll: u16,
+    pub snapshot: super::super::settings::SettingsSnapshot,
+}
+impl SettingsOverlay {
+    pub fn tabs() -> Vec<super::super::settings::SettingsSection> {
+        let mut tabs = vec![super::super::settings::SettingsSection::All];
+        tabs.extend_from_slice(super::super::settings::INDIVIDUAL_SECTIONS);
+        tabs
+    }
+    pub fn current_section(&self) -> super::super::settings::SettingsSection {
+        let tabs = Self::tabs();
+        tabs.get(self.section_idx).copied().unwrap_or(super::super::settings::SettingsSection::All)
+    }
+    pub fn next_section(&mut self) {
+        let len = Self::tabs().len();
+        self.section_idx = (self.section_idx + 1) % len;
+        self.scroll = 0;
+    }
+    pub fn prev_section(&mut self) {
+        let len = Self::tabs().len();
+        self.section_idx = if self.section_idx == 0 { len - 1 } else { self.section_idx - 1 };
+        self.scroll = 0;
+    }
 }
 #[derive(Clone)]
 pub struct Choice {

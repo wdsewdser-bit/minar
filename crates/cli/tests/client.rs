@@ -709,3 +709,92 @@ async fn real_serve_cli_roundtrip_and_demo() {
     );
     // Fixture Drop kills/waits for serve and joins provider; TempDir removes all test data.
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn settings_help_version_and_chat_local_commands() {
+    // 1. --version / -V / help / --help
+    for args in [["--version"].as_slice(), &["-V"]] {
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("harness"), "version stdout: {stdout}");
+    }
+    for args in [
+        ["help", "settings"].as_slice(),
+        &["settings", "--help"],
+        &["--help"],
+    ] {
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let stdout = String::from_utf8_lossy(&out.stdout);
+        assert!(stdout.contains("Harness CLI"), "help stdout: {stdout}");
+        assert!(stdout.contains("harness settings"), "help stdout: {stdout}");
+    }
+    for bad in [
+        ["settings", "nonexistent"].as_slice(),
+        &["settings", "--session", "s1"],
+    ] {
+        let out = harness_process::command(env!("CARGO_BIN_EXE_harness"))
+            .args(bad)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {bad:?}");
+    }
+
+    // 2. Live server tests via temporary Fixture
+    let mut f = Fixture::start();
+
+    // All sections overview (text)
+    let all = f.cli(&["settings"], "");
+    assert_eq!(all.0, 0, "stderr: {}", all.2);
+    println!("$ harness settings\n{}", all.1);
+    for header in [
+        "=== Features & Presets (features) ===",
+        "=== Model Tiers (tiers) ===",
+        "=== Decision API (decision) ===",
+        "=== Providers & Accounts (providers) ===",
+        "=== MCP Servers (mcp) ===",
+        "=== Devices (devices) ===",
+        "=== Usage & Quota (usage) ===",
+        "=== Appearance & Language (appearance) ===",
+    ] {
+        assert!(all.1.contains(header), "missing {header} in:\n{}", all.1);
+    }
+
+    // Individual sections + JSON
+    for sec in ["features", "tiers", "decision", "providers", "mcp", "devices", "usage", "appearance"] {
+        let txt = f.cli(&["settings", sec], "");
+        assert_eq!(txt.0, 0, "section {sec} failed: {}", txt.2);
+        let js = f.cli(&["settings", sec, "--json"], "");
+        assert_eq!(js.0, 0, "section {sec} --json failed: {}", js.2);
+        let parsed: Value = serde_json::from_str(&js.1)
+            .unwrap_or_else(|e| panic!("invalid json for {sec}: {e}\n{}", js.1));
+        assert!(parsed.is_object(), "expected object for {sec}");
+    }
+
+    // Verify sessions shows readable UTC timestamp
+    let ws = f.dir.path().join("ws");
+    std::fs::create_dir(&ws).unwrap();
+    let _sid = f.session(&ws).await;
+    let sess = f.cli(&["sessions"], "");
+    assert_eq!(sess.0, 0);
+    assert!(sess.1.contains("LAST ACTIVE\t"), "header: {}", sess.1);
+    assert!(sess.1.contains("UTC\t"), "expected readable UTC time in:\n{}", sess.1);
+
+    // Chat local slash commands (/help, /settings appearance) must not trigger model run
+    let cwd = f.dir.path().to_string_lossy().into_owned();
+    let chat = f.cli(
+        &["chat", "--new", "--cwd", &cwd],
+        "/help\n/settings appearance\n/exit\n",
+    );
+    assert_eq!(chat.0, 0, "chat stderr: {}", chat.2);
+    assert!(chat.1.contains("Chat commands:"), "chat stdout: {}", chat.1);
+    assert!(chat.1.contains("Appearance & Language (appearance)"), "chat stdout: {}", chat.1);
+    assert!(!chat.1.contains("hello from mock"), "local slash command must not hit model");
+}
