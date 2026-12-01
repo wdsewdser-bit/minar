@@ -1450,6 +1450,194 @@ async fn call(ws: &mut Ws, id: &str, method: &str, params: Value) -> Value {
 async fn initialize(ws: &mut Ws) -> Value {
     call(ws,"init","initialize",json!({"client":{"name":"test","version":"1"},"protocol":{"major":1,"min_minor":0,"max_minor":0},"features":[],"client_instance_id":"test"})).await
 }
+async fn replay_features(ws: &mut Ws, features: &[&str]) {
+    let initialized = call(ws, "init", "initialize", json!({
+        "client":{"name":"test","version":"1"}, "protocol":{"major":1,"min_minor":0,"max_minor":0},
+        "features":features, "client_instance_id":"test"
+    })).await;
+    for feature in features {
+        assert_eq!(initialized["result"]["capabilities"][*feature], true);
+    }
+}
+
+async fn baseline_until_synced(ws: &mut Ws) -> (Vec<Value>, Option<String>, usize) {
+    let mut events = Vec::new();
+    let mut earlier = None;
+    let mut bytes = 0;
+    loop {
+        let wire = tokio::time::timeout(Duration::from_secs(5), ws.next()).await.unwrap().unwrap().unwrap();
+        let text = wire.to_text().unwrap();
+        bytes += text.len();
+        let frame: Value = serde_json::from_str(text).unwrap();
+        match frame["method"].as_str() {
+            Some("subscription.synced") => return (events, earlier, bytes),
+            Some("subscription.snapshot") => {
+                earlier = frame["params"]["history_before_seq"].as_str().map(str::to_owned);
+                events.extend(frame["params"]["timeline"].as_array().unwrap().iter().cloned());
+            }
+            _ => panic!("unexpected replay frame: {frame}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn timeline_window_keeps_legacy_wire_and_pages_back_without_loss() {
+    let f = Fixture::new();
+    let sid = "s-a";
+    let big = "界個🦀 line\n".repeat(3800);
+    let mut expected_tool_seq = 0;
+    f.append(sid, "session.created", json!({"title":"Large synthetic session"}));
+    for turn in 0..73 {
+        f.append(sid, "input.enqueued", json!({"input_id":format!("i-{turn}"), "text":"question"}));
+        for step in 0..6 {
+            let output = if step == 0 { big.clone() } else { "tool output line\n".repeat(120) };
+            let seq = f.append(sid, "tool.state", json!({
+                "call_id": format!("{turn}-{step}"), "name":"read", "state":"completed", "output": output,
+                "display":{"kind":"detail", "body": [1, "二"]}, "error": null
+            }));
+            if step == 0 { expected_tool_seq = seq; }
+            f.append(sid, "context.bridge_action", json!({"description":"bridge internals ".repeat(190)}));
+            f.append(sid, "message.finalized", json!({"message_id":format!("m-{turn}-{step}"),"role":"assistant","text":"answer"}));
+            f.append(sid, "note.recorded", json!({"note_id":format!("n-{turn}-{step}"),"content":"note"}));
+        }
+    }
+    let running = Running::start(&f).await;
+    let mut old = running.connect(Some(&f.token), None, true).await.unwrap();
+    let mut web = running.connect(Some(&f.token), None, true).await.unwrap();
+    initialize(&mut old).await;
+    replay_features(&mut web, &["timeline_window_v1"]).await;
+    let params = json!({"session_ids":[sid],"include_global":false,"mode":"baseline"});
+    let old_accept = call(&mut old,"subscribe","event.subscribe",params.clone()).await;
+    assert!(old_accept.get("result").is_some());
+    let (legacy, legacy_boundary, legacy_bytes) = baseline_until_synced(&mut old).await;
+    let new_accept = call(&mut web,"subscribe","event.subscribe",params).await;
+    assert!(new_accept.get("result").is_some());
+    let (recent, mut earlier, recent_bytes) = baseline_until_synced(&mut web).await;
+    println!("first-screen WebSocket JSON payload: {legacy_bytes} B legacy / {recent_bytes} B timeline window ({} total events / {} baseline events)", legacy.len(), recent.len());
+    assert!(recent_bytes * 3 < legacy_bytes);
+    assert_eq!(legacy.len(), 1826);
+    assert_eq!(legacy_boundary, None);
+    assert_eq!(recent.iter().filter(|e| e["type"] == "input.enqueued").count(), 8);
+    let tool_seq = expected_tool_seq.to_string();
+    let select_tool = |events: &[Value]| events.iter().find(|e| e["gseq"] == tool_seq).unwrap().clone();
+    assert_eq!(select_tool(&legacy)["data"]["output"], big);
+    assert!(legacy.iter().any(|e| e["type"] == "context.bridge_action" && e["data"]["description"].is_string()));
+    let projected = select_tool(&recent);
+    assert_eq!(projected["data"]["replay_content_deferred"], true);
+    assert!(projected["data"].get("output").is_none());
+    assert!(recent.iter().filter(|e| e["type"] == "context.bridge_action").all(|e| e["data"] == json!({})));
+    let mut offset = 0;
+    let mut body = String::new();
+    let mut content_pages = 0;
+    loop {
+        let reply = call(&mut web,"detail","tool.content",json!({"session_id":sid,"seq":projected["seq"],"offset":offset})).await;
+        body.push_str(reply["result"]["text"].as_str().unwrap());
+        content_pages += 1;
+        let Some(next) = reply["result"]["next_offset"].as_u64() else { break; };
+        assert!(next > offset);
+        offset = next;
+    }
+    assert!(content_pages > 1);
+    assert_eq!(serde_json::from_str::<Value>(&body).unwrap(), json!({"output":big,"display":{"kind":"detail","body":[1,"二"]},"error":null}));
+    let not_tool = call(&mut web, "detail", "tool.content", json!({"session_id":sid,"seq":"1"})).await;
+    assert!(not_tool.get("error").is_some());
+
+    let ids = |events: &[Value]| events.iter().map(|e| e["event_id"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    let mut seen = ids(&recent);
+    let mut paged = std::collections::BTreeSet::new();
+    while let Some(before) = earlier.take() {
+        let mut after = "0".to_string();
+        let mut first = true;
+        loop {
+            let mut request = json!({"session_id":sid,"bounded":true,"timeline_v1":true,"after_seq":after,"before_seq":before});
+            if first { request["recent"] = json!(true); }
+            let reply = call(&mut web,"history","session.events",request).await;
+            let result = &reply["result"];
+            let events = result["events"].as_array().unwrap();
+            for event in events {
+                let id = event["event_id"].as_str().unwrap().to_string();
+                let seq: u64 = event["seq"].as_str().unwrap().parse().unwrap();
+                assert!(seq > after.parse::<u64>().unwrap() && seq < before.parse::<u64>().unwrap());
+                assert!(paged.insert(id.clone()), "two history pages contain {id}");
+                assert!(seen.insert(id), "history repeats an already delivered event");
+            }
+            if first { earlier = result["history_before_seq"].as_str().map(str::to_owned); }
+            first = false;
+            let Some(next) = result["next_cursor"].as_str() else { break; };
+            assert!(next.parse::<u64>().unwrap() > after.parse::<u64>().unwrap());
+            after = next.to_string();
+        }
+    }
+    assert_eq!(seen, ids(&legacy));
+    drop(web);
+    drop(old);
+    running.stop().await;
+}
+
+#[tokio::test]
+async fn timeline_window_retains_crossing_run_and_bounds_oversized_tool_rows() {
+    let f = Fixture::new();
+    let sid = "s-a";
+    f.append(sid, "input.enqueued", json!({"input_id":"earlier"}));
+    let owner = f.append(sid, "input.enqueued", json!({"input_id":"owner"}));
+    let started = f.append(sid, "run.started", json!({"input_ids":["owner"]}));
+    for i in 0..10 { f.append(sid, "input.enqueued", json!({"input_id":format!("queued-{i}")})); }
+    let tool = f.append(sid, "tool.state", json!({"call_id":"call", "name":"read", "output":"界".repeat(90_000)}));
+    f.append(sid, "run.finished", json!({"status":"completed"}));
+    let server = Running::start(&f).await;
+    let mut ws = server.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut ws, &["timeline_window_v1"]).await;
+    let sub = call(&mut ws,"subscribe","event.subscribe",json!({"session_ids":[sid],"include_global":false,"mode":"baseline"})).await;
+    assert!(sub.get("result").is_some(), "{sub}");
+    let (events, before, _) = baseline_until_synced(&mut ws).await;
+    let seq = |n: u64| n.to_string();
+    assert_eq!(events.first().unwrap()["gseq"], seq(owner));
+    assert_eq!(before.as_deref(), events[0]["seq"].as_str());
+    assert!(events.iter().any(|event| event["gseq"] == seq(started)));
+    let projected = events.iter().find(|event| event["gseq"] == seq(tool)).unwrap();
+    assert_eq!(projected["data"]["replay_content_deferred"], true);
+    drop(ws);
+    server.stop().await;
+}
+
+#[tokio::test]
+async fn interrupted_baseline_resumes_at_signed_position_and_then_tails() {
+    let f = Fixture::new();
+    for i in 0..90 { f.append("s-a", "example", json!({"i":i})); }
+    let running = Running::start(&f).await;
+    let mut first = running.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut first, &["timeline_window_v1", "baseline_resume_v1"]).await;
+    let subscribe = json!({"session_ids":["s-a"],"include_global":false,"mode":"baseline"});
+    let accepted = call(&mut first, "subscribe", "event.subscribe", subscribe.clone()).await;
+    let first_chunk = recv(&mut first).await;
+    let cp = first_chunk["params"]["baseline_checkpoint"].as_str().unwrap();
+    let mut already_received = first_chunk["params"]["timeline"].as_array().unwrap().clone();
+    assert_eq!(already_received.len(), 32);
+    drop(first);
+    f.append("s-a", "example", json!({"i":90}));
+    let mut next = running.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut next, &["timeline_window_v1", "baseline_resume_v1"]).await;
+    let mut forged: Value = serde_json::from_str(cp).unwrap();
+    forged["after"] = json!(1);
+    let mut request = subscribe;
+    request["baseline_checkpoint"] = json!(forged.to_string());
+    assert_eq!(call(&mut next,"forged","event.subscribe",request.clone()).await["error"]["message"], "RESET_REQUIRED");
+    request["baseline_checkpoint"] = json!(cp);
+    let resumed = call(&mut next,"resumed","event.subscribe",request).await;
+    assert_eq!(resumed["result"], accepted["result"]);
+    let first_resumed = recv(&mut next).await;
+    assert_eq!(first_resumed["params"]["chunk_index"], "1");
+    already_received.extend(first_resumed["params"]["timeline"].as_array().unwrap().iter().cloned());
+    already_received.extend(baseline_until_synced(&mut next).await.0);
+    assert_eq!(already_received.iter().map(|e| e["data"]["i"].as_u64().unwrap()).collect::<Vec<_>>(), (0..90).collect::<Vec<_>>());
+    let live = recv(&mut next).await;
+    assert_eq!(live["method"], "event");
+    assert_eq!(live["params"]["data"]["i"], 90);
+    assert_eq!(recv(&mut next).await["method"], "subscription.watermark");
+    drop(next);
+    running.stop().await;
+}
+
 async fn closed_code(ws: &mut Ws) -> u16 {
     loop {
         let m = tokio::time::timeout(Duration::from_secs(7), ws.next())

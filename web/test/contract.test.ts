@@ -520,18 +520,22 @@ test("6. CAPABILITY_UNSUPPORTED (-32007) marks method unavailable without crashi
 import {
   bootstrapSessionSubscription,
   readArchivedSession,
+  readOlderTimeline,
+  readToolContent,
   sendComposerDraft,
 } from "../src/rpcCore.ts";
 import { isMethodUnsupported } from "../src/stateCore.ts";
 
 async function connectMockClient(
   initOverrides: Partial<InitializeResult> = {},
+  onNotification?: ConstructorParameters<typeof HarnessRpcClient>[0]["onNotification"],
 ): Promise<{ client: HarnessRpcClient; ws: MockWebSocket }> {
   MockWebSocket.instances = [];
   const client = new HarnessRpcClient({
     url: "ws://127.0.0.1:8787/rpc",
     WebSocketImpl: MockWebSocket as any,
     reconnectDelayMs: 50000,
+    onNotification,
   });
   const cp = client.connect();
   const ws = MockWebSocket.instances[0];
@@ -556,6 +560,83 @@ async function connectMockClient(
   await cp;
   return { client, ws };
 }
+
+test("first baseline reconnect keeps its durable chunk and commits exactly once", async () => {
+  const commits: string[][] = [];
+  const { client, ws } = await connectMockClient({ capabilities: { methods: [], baseline_resume_v1: true } }, note => {
+    if (note.type === "baseline.commit") commits.push(note.baseline.timeline.map(e => e.event_id));
+  });
+  const cut = { subscription_key: "s", cut_gseq: "20" };
+  const accept = (socket: MockWebSocket) => socket.receiveJson({ id: JSON.parse(socket.sent.at(-1)!).id, result: cut });
+  const first = client.subscribe(["sess-1"]);
+  accept(ws);
+  await first;
+  ws.receiveJson({ method: "subscription.snapshot", params: { ...cut, chunk_index: "0", complete: false,
+    timeline: [makeEvent("10", "1", "input.enqueued", { input_id: "a" })], live_blocks: [], baseline_checkpoint: "opaque" } });
+  ws.close(1006);
+  assert.deepEqual(commits, []);
+  const failedRetry = client.connect();
+  const transient = MockWebSocket.instances.at(-1)!;
+  transient.open();
+  transient.close(1006);
+  await assert.rejects(failedRetry, /before initialize/);
+  const reconnect = async () => {
+    const connected = client.connect();
+    const replacement = MockWebSocket.instances.at(-1)!;
+    replacement.open();
+    replacement.receiveJson({ id: JSON.parse(replacement.sent[0]).id,
+      result: { log_epoch: "epoch-1", capabilities: { methods: [], baseline_resume_v1: true } } });
+    await connected;
+    return replacement;
+  };
+  (await reconnect()).close(1006); // Initialization succeeded; catalog/bootstrap did not.
+  const replacement = await reconnect();
+  const continued = client.subscribe(["sess-1"]);
+  assert.equal(JSON.parse(replacement.sent.at(-1)!).params.baseline_checkpoint, "opaque");
+  accept(replacement);
+  await continued;
+  replacement.receiveJson({ method: "subscription.snapshot", params: { ...cut, chunk_index: "1", complete: true,
+    timeline: [makeEvent("20", "2", "message.finalized", { message_id: "b" })], live_blocks: [] } });
+  replacement.receiveJson({ method: "subscription.synced", params: { subscription_key: "s", gseq: "20" } });
+  assert.deepEqual(commits, [["evt-10", "evt-20"]]);
+  assert.equal(client.appliedCursor?.gseq, "20");
+  client.disconnect();
+});
+
+test("older pages use a fixed exclusive bound and merge around live events without duplicates", async () => {
+  const old = makeEvent("1", "1", "input.enqueued", { input_id: "old", text: "old" });
+  const meta = makeEvent("2", "2", "session.changed", { patch: { title: "kept" } });
+  const recent = makeEvent("9", "9", "input.enqueued", { input_id: "recent", text: "recent" });
+  const live = makeEvent("10", "10", "input.enqueued", { input_id: "live", text: "live" });
+  const requests: Record<string, unknown>[] = [];
+  const client = { call: async (_: string, params: Record<string, unknown>) => {
+    requests.push(params);
+    return requests.length === 1 ? { events: [old], next_cursor: "1", history_before_seq: null } : { events: [meta], next_cursor: null };
+  }} as Pick<HarnessRpcClient, "call">;
+  const page = (await readOlderTimeline(client, "sess-1", "9", () => true))!;
+  assert.deepEqual(requests.map(p => [p.before_seq, p.after_seq, p.recent]), [["9", "0", true], ["9", "1", undefined]]);
+  let state = reduceState(createInitialState(), { type: "baseline.commit", logEpoch: "e", baseline: {
+    subscriptionKey: "s", cutGseq: "9", sessionIds: ["sess-1"], timeline: [meta, recent], liveBlocks: [], historyBeforeSeq: "9",
+  } });
+  state = reduceState(state, { type: "event.received", event: live });
+  const cursor = state.cursor;
+  state = reduceState(state, { type: "session.history_prepended", sessionId: "sess-1", before: "9", ...page });
+  assert.deepEqual(state.sessions["sess-1"].events.map(e => e.seq), ["1", "2", "9", "10"]);
+  assert.deepEqual(state.sessions["sess-1"].messages.map(m => m.text), ["old", "recent", "live"]);
+  assert.equal(state.sessions["sess-1"].lastSeq, "10");
+  assert.equal(state.sessions["sess-1"].historyBeforeSeq, undefined);
+  assert.equal(state.cursor, cursor);
+});
+
+test("tool output is recovered from bounded chunks for exactly the requested event", async () => {
+  const calls: unknown[] = [];
+  const client = { call: async (method: string, params: { offset: number }) => {
+    calls.push({ method, ...params });
+    return params.offset === 0 ? { text: '{"output":"中文', next_offset: 17 } : { text: '🦀","error":null}', next_offset: null };
+  }} as Pick<HarnessRpcClient, "call">;
+  assert.deepEqual(await readToolContent(client, "sess-1", "12"), { output: "中文🦀", error: null });
+  assert.deepEqual(calls, [0, 17].map(offset => ({ method: "tool.content", session_id: "sess-1", seq: "12", offset })));
+});
 
 test("7. duplicate chunk is idempotent and missing middle chunk keeps isReady false", () => {
   const assembler = new BaselineAssembler();

@@ -10,6 +10,7 @@ import {prefetchReasonLabel} from "./turnCore.ts";
 
 type Rec=Record<string,unknown>;
 export const ChildSessionOpener = createContext<(id: string) => void>();
+export const ToolContentReader = createContext<(sessionId: string, seq: string) => Promise<void>>();
 /** 预取按 input_id 只建一张卡；兼容 call_id='prefetch-'+input_id / One prefetch card per input id. */
 const prefetchKey=(d:Rec)=>"prefetch-"+String(d.input_id??String(d.call_id??"").replace(/^prefetch-/,""));
 function mergePrefetch(calls:Map<string,Rec>,e:DurableEvent){
@@ -50,10 +51,20 @@ export function toolActivity(events:DurableEvent[]) {
         :e.type==="subagent.completed"?{name:"subagent",state:"completed"}
         :e.type==="subagent.failed"?{name:"subagent",state:"failed"}
         :{};
+      const previous = { ...calls.get(e.data.call_id) };
+      if (e.data.replay_content_deferred === true || e.data.replay_content_deferred === false) {
+        delete previous.output;
+        delete previous.display;
+        delete previous.error;
+      }
       calls.set(e.data.call_id,{
-        ...calls.get(e.data.call_id),
+        ...previous,
         ...extra,
         ...e.data,
+        ...(e.type === "tool.state" && (e.data.replay_content_deferred !== undefined ||
+          "output" in e.data || "display" in e.data || "error" in e.data) ? {
+          replayContent: e.data.replay_content_deferred === true ? { sessionId: e.stream_id, seq: e.seq } : undefined,
+        } : {}),
       });
     }
   }
@@ -188,6 +199,18 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   // 折叠时不渲染正文 / Render the body only once opened.
   const [toggled,setToggled]=createSignal(false);
   const tool=()=>props.tool;
+  const readContent = useContext(ToolContentReader);
+  const contentRef = () => tool().replayContent as { sessionId: string; seq: string } | undefined;
+  const [contentError, setContentError] = createSignal<string>();
+  const [contentLoading, setContentLoading] = createSignal<string>();
+  const loadContent = async (ref: { sessionId: string; seq: string }) => {
+    if (!readContent) return;
+    setContentError(undefined);
+    setContentLoading(ref.seq);
+    try { await readContent(ref.sessionId, ref.seq); }
+    catch { if (contentRef()?.seq === ref.seq) setContentError(ref.seq); }
+    finally { setContentLoading(active => active === ref.seq ? undefined : active); }
+  };
   const chatName=()=>[label(),firstLine(tool().command_summary)].filter(Boolean).join(" · ");
   if(tool().name==="tier") {
     const t=tool();const advice=t.advice as Rec | undefined;
@@ -202,6 +225,10 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
   const conclusion=()=>isFailed()?(tool().error??tool().output):(tool().output??tool().summary??tool().error);
   const usageText=()=>isSubagent()?usageLabel(tool().usage):null;
   const foldId=()=>`tool:${String(tool().call_id??"")}`;
+  createEffect(() => {
+    const ref = contentRef();
+    if (ref && (toggled() || isFoldOpen(foldId()))) void loadContent(ref);
+  });
   const elapsed=()=>isRunning()&&(isPrefetch()||typeof tool().started_at_ms==="number")?Math.max(Number(tool().duration_ms??0),props.now-Number(tool().started_at_ms??props.now)):Number(tool().duration_ms??0);
   const label=()=>isPrefetch()?"预取":isSubagent()?"子代理":toolDisplayName(String(tool().name??"工具"));
   const detail=()=>isPrefetch()?prefetchSummary(tool()):isSubagent()?subagentSummary(tool()):[stateLabel(tool().state),isRunning()?firstLine(tool().command_summary):null,firstLine(tool().rationale)].filter(Boolean).join(" · ");
@@ -232,6 +259,10 @@ export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:st
           <Show when={usageText()}><span>{typeof tool().duration_ms==="number"?` · ${usageText()}`:usageText()}</span></Show>
         </p>
       </Show>
+      <Show when={contentRef()}>{ref => <p class="muted" role="status">
+        {contentLoading() === ref().seq ? "正在加载完整工具输出…" : "完整工具输出尚未加载"}
+        <Show when={contentError() === ref().seq}><button type="button" class="btn-secondary" onClick={() => void loadContent(ref())}>重试</button></Show>
+      </p>}</Show>
       <Show when={isSubagent()} fallback={<pre data-tool-kind={typeof (tool().display as Rec|undefined)?.kind==="string"?String((tool().display as Rec).kind):undefined}>{formatToolDisplay(tool().display,label())??(tool().output!=null?formatToolOutput(tool().output,label()):String(tool().error??"等待工具结果"))}</pre>}>
         <div class="subagent-section subagent-conclusion">
           <strong>{isFailed()?"失败原因":"子代理结论"}</strong>

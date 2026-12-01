@@ -61,6 +61,7 @@ export interface AssembledBaseline {
   liveBlocks: LiveBlock[];
   /** Requested session streams, including streams with no events in this cut. */
   sessionIds?: readonly string[];
+  historyBeforeSeq?: string;
 }
 
 export class BaselineAssembler {
@@ -97,6 +98,20 @@ export class BaselineAssembler {
     if (this.subscriptionKey === subscriptionKey && this.cutGseq === gseq) {
       this.syncedGseq = gseq;
     }
+  }
+
+  /** The server can reproduce durable chunks; live snapshots are refreshed. */
+  retainCheckpoint(): string | undefined {
+    let latest: { index: number; token: string } | undefined;
+    for (let index = 0; this.chunks.has(index); ++index) {
+      const token = this.chunks.get(index)!.baseline_checkpoint;
+      if (typeof token === "string" && token) latest = { index, token };
+    }
+    if (!latest) return undefined;
+    for (const index of this.chunks.keys()) if (index > latest.index) this.chunks.delete(index);
+    this.finalIndex = null;
+    this.syncedGseq = null;
+    return latest.token;
   }
 
   hasPartial(): boolean {
@@ -141,6 +156,7 @@ export class BaselineAssembler {
       cutGseq: this.cutGseq,
       timeline,
       liveBlocks,
+      ...(this.chunks.get(0)?.history_before_seq ? { historyBeforeSeq: this.chunks.get(0)!.history_before_seq } : {}),
     };
     this.discard();
     return result;
@@ -231,6 +247,7 @@ export class HarnessRpcClient {
   private pending = new Map<string, PendingRequest>();
   private inFlightMutations = new Map<string, Promise<unknown>>();
   private assembler = new BaselineAssembler();
+  private partialBaselineEpoch: string | undefined;
   // Wire bases belong to the subscription, not the UI projection. E.g. a late
   // run.finished may clear the displayed live blocks while the next run streams.
   private liveBases = new Map<string, LiveBlock>();
@@ -300,6 +317,8 @@ export class HarnessRpcClient {
           features: [
             "ephemeral_blocks_v1",
             "live_block_delta_v1",
+            "timeline_window_v1",
+            "baseline_resume_v1",
             "skeletal_tower_v1",
             "tier_matrix_v1",
             "feature_flags_v1",
@@ -336,8 +355,13 @@ export class HarnessRpcClient {
 
       const onClose = (ev: { code?: number; reason?: string }) => {
         if(this.ws!==ws){if(!settled){settled=true;reject(new Error("Connection replaced"));}return;}
-        // Discard any incomplete baseline chunks and live wire bases on disconnect
-        this.assembler.discard();
+        if (ev?.code === 4401) this.discardPartialBaseline();
+        else if (this.subscribePhase === "baseline_pending") {
+          const init = this.initResult;
+          if (init?.capabilities.baseline_resume_v1 && this.assembler.retainCheckpoint()) this.partialBaselineEpoch = init.log_epoch;
+          else this.discardPartialBaseline();
+        }
+        // While idle (handshake/catalog bootstrap), keep the previous checkpoint for the next retry.
         this.liveBases.clear();
         this.subscribePhase = "idle";
         this.timelineSync?.reject(new Error("WebSocket closed during subscription"));
@@ -381,7 +405,7 @@ export class HarnessRpcClient {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
     }
-    this.assembler.discard();
+    this.discardPartialBaseline();
     this.subscribePhase = "idle";
     this.timelineSync?.reject(new Error("Connection disconnected"));
     for (const [, pending] of this.pending) pending.reject(new Error("Connection disconnected"));
@@ -401,6 +425,8 @@ export class HarnessRpcClient {
   }
 
   private emitSessionRevoked(): void {
+    this.discardPartialBaseline();
+    this.appliedCursor = null;
     this.opts.onNotification?.({
       type: "server.warning",
       warning: { code: "SESSION_REVOKED" },
@@ -467,7 +493,10 @@ export class HarnessRpcClient {
         const force = this.timelineBaselineRequested;
         this.timelineBaselineRequested = false;
         if (same && this.subscribePhase === "live" && !force) return;
-        if (!same || force) this.appliedCursor = null;
+        if (!same || force) {
+          this.appliedCursor = null;
+          this.discardPartialBaseline();
+        }
         const synced = new Promise<void>((resolve, reject) => { this.timelineSync = { resolve, reject }; });
         try {
           await Promise.all([this.subscribe(target ? [target] : [], true), synced]);
@@ -486,16 +515,26 @@ export class HarnessRpcClient {
     return [...this.subscribedSessions];
   }
 
+  private discardPartialBaseline(): void {
+    this.assembler.discard();
+    this.partialBaselineEpoch = undefined;
+  }
+
   async subscribe(
     sessionIds: string[],
     includeGlobal = true,
   ): Promise<{ subscription_key: string; mode: "baseline" | "resume"; cut_gseq: string }> {
-    this.subscribedSessions = Array.from(new Set(sessionIds)).sort();
+    const sessions = Array.from(new Set(sessionIds)).sort();
+    const same = this.includeGlobal === includeGlobal && sessions.length === this.subscribedSessions.length &&
+      sessions.every((id, index) => this.subscribedSessions[index] === id);
+    const checkpoint = same && this.initResult?.capabilities.baseline_resume_v1 &&
+      this.partialBaselineEpoch === this.initResult.log_epoch ? this.assembler.retainCheckpoint() : undefined;
+    this.subscribedSessions = sessions;
     this.includeGlobal = includeGlobal;
-    this.assembler.discard();
+    if (!checkpoint) this.discardPartialBaseline();
 
     const canResume =
-      this.appliedCursor !== null &&
+      !checkpoint && this.appliedCursor !== null &&
       this.initResult !== null &&
       this.appliedCursor.log_epoch === this.initResult.log_epoch;
 
@@ -526,12 +565,21 @@ export class HarnessRpcClient {
 
     this.activeSubscribeMode = "baseline";
     this.subscribePhase = "baseline_pending";
+    const params = { session_ids: this.subscribedSessions, include_global: includeGlobal, mode: "baseline" };
+    if (checkpoint) {
+      try {
+        return await this.call("event.subscribe", { ...params, baseline_checkpoint: checkpoint });
+      } catch (err) {
+        // A restarted server or a pruned log can no longer honor the fixed cut.
+        if (!(err instanceof RpcError) || !["RESET_REQUIRED", "CURSOR_EXPIRED", "CURSOR_AHEAD"].includes(err.codeName)) {
+          this.subscribePhase = "idle";
+          throw err;
+        }
+        this.discardPartialBaseline();
+      }
+    }
     try {
-      return await this.call("event.subscribe", {
-        session_ids: this.subscribedSessions,
-        include_global: includeGlobal,
-        mode: "baseline",
-      });
+      return await this.call("event.subscribe", params);
     } catch (err) {
       // 被拒时复位，避免阶段卡在 baseline_pending 使游标永不前进。
       // Reset on rejection so the phase never sticks at baseline_pending.
@@ -704,6 +752,7 @@ export class HarnessRpcClient {
         this.assembler.pushChunk(params as SnapshotChunk);
         if (this.assembler.isReady()) {
           const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
+          this.partialBaselineEpoch = undefined;
           for (const block of baseline.liveBlocks) this.rememberLive(block);
           this.subscribePhase = "live";
           this.appliedCursor = {
@@ -724,6 +773,7 @@ export class HarnessRpcClient {
           this.assembler.markSynced(subKey, gseq);
           if (this.assembler.isReady()) {
             const baseline = { ...this.assembler.commit(), sessionIds: [...this.subscribedSessions] };
+            this.partialBaselineEpoch = undefined;
             for (const block of baseline.liveBlocks) this.rememberLive(block);
             this.subscribePhase = "live";
             this.appliedCursor = {
@@ -896,6 +946,41 @@ export async function bootstrapSessionSubscription(client: HarnessRpcClient, opt
   const timeline = selected ? (isOpen(selected) ? selected.session_id : null) : items.find(isOpen)?.session_id ?? null;
   await client.setTimelineSession(timeline);
   return { count: items.length, listSupported };
+}
+
+/** Read one older turn window at a fixed exclusive revision. It commits atomically. */
+export async function readOlderTimeline(client: Pick<HarnessRpcClient, "call">, id: string, before: string,
+  stillOpen: () => boolean): Promise<{ events: DurableEvent[]; earlier?: string } | undefined> {
+  let after = "0";
+  let earlier: string | undefined;
+  let first = true;
+  const events: DurableEvent[] = [];
+  while (stillOpen()) {
+    const page = await client.call<{ events: DurableEvent[]; next_cursor: string | null; history_before_seq?: string | null }>(
+      "session.events", { session_id: id, after_seq: after, before_seq: before, bounded: true, timeline_v1: true,
+        ...(first ? { recent: true } : {}) });
+    if (!stillOpen()) return;
+    if (first) earlier = page.history_before_seq ?? undefined;
+    first = false;
+    events.push(...page.events);
+    if (page.next_cursor == null) return { events, earlier };
+    if (BigInt(page.next_cursor) <= BigInt(after) || BigInt(page.next_cursor) >= BigInt(before)) {
+      throw new Error("Invalid history cursor");
+    }
+    after = page.next_cursor;
+  }
+}
+
+export async function readToolContent(client: Pick<HarnessRpcClient, "call">, sessionId: string, seq: string): Promise<Record<string, unknown>> {
+  let offset = 0;
+  let text = "";
+  for (;;) {
+    const chunk = await client.call<{ text: string; next_offset: number | null }>("tool.content", { session_id: sessionId, seq, offset });
+    text += chunk.text;
+    if (chunk.next_offset === null) return JSON.parse(text);
+    if (!Number.isSafeInteger(chunk.next_offset) || chunk.next_offset <= offset) throw new Error("Invalid tool content offset");
+    offset = chunk.next_offset;
+  }
 }
 
 /** Read-only history for an explicitly opened archive, independent of the live subscription cursor. */

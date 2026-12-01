@@ -44,7 +44,10 @@ pub(super) const ROUTES: &[Route] = &[
                 return Err(Error::invalid());
             }
             if params.get("bounded") == Some(&Value::Bool(true)) {
-                return server.dispatcher.history_page(session, after, before, limit as usize);
+                let timeline_v1 = params["timeline_v1"] == true;
+                let recent = timeline_v1 && params["recent"] == true;
+                if recent && (after != 0 || before.is_none_or(|seq| seq == 0)) { return Err(Error::invalid()); }
+                return server.dispatcher.history_page_with_window(session, after, before, limit as usize, timeline_v1, recent);
             }
             let bounds = harness_store::part_compaction::EventBounds {
                 after_seq: after, through_seq: before.map(|n| n.saturating_sub(1)), ..Default::default()
@@ -61,6 +64,11 @@ pub(super) const ROUTES: &[Route] = &[
                 json!({"events":events,"through_seq":through.to_string(),"next_cursor":events.last().and_then(|e|e.get("seq"))}),
             )
         }),
+    ),
+    Route::core(
+        ToolContent,
+        Read,
+        handler!(|server, _, _, params| server.dispatcher.tool_content(params)),
     ),
     Route::core(
         MessageContent,

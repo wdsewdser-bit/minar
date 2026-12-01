@@ -8,7 +8,7 @@ import { displayTarget, explainError, modelLabel, modelVisionSupport, type Provi
 import { SessionPanel, GlobalActions } from "./Sidebar.tsx";
 import { QuotaDetails, QuotaIndicator, TitleButton, connectionLabel } from "./TopBar.tsx";
 import { MessageList } from "./Messages.tsx";
-import { ChildSessionOpener } from "./ToolActivity.tsx";
+import { ChildSessionOpener, ToolContentReader } from "./ToolActivity.tsx";
 import {AttachmentPicker,createAttachmentDrafts} from "./AttachmentPicker.tsx";
 import {visionNotice} from "./attachmentsCore.ts";
 import { ApprovalCards, Composer, ContextRing, PermissionTag, SessionControls, policyLabel } from "./Composer.tsx";
@@ -26,6 +26,8 @@ import {
   bootstrapSessionSubscription,
   refreshProviderCatalog,
   readArchivedSession,
+  readOlderTimeline,
+  readToolContent,
   type SessionDirectory,
   fetchAuthSession,
   sendComposerDraft,
@@ -104,6 +106,7 @@ export function App() {
   const [actionFeedback,setActionFeedback]=createSignal("");
   const [timelineContainer, setTimelineContainer] = createSignal<HTMLDivElement>();
   const [timelineContent, setTimelineContent] = createSignal<HTMLDivElement>();
+  let lastTimelineScrollTop = 0;
   createEffect(() => {
     const container = timelineContainer(), content = timelineContent();
     // Refs can be assigned before Solid inserts this subtree into the document.
@@ -334,6 +337,28 @@ export function App() {
     const id = state().activeSessionId;
     return !!id && loadedTimeline() !== id && (timelineTarget() === id || archiveTarget() === id);
   };
+
+  const [olderLoading, setOlderLoading] = createSignal(false);
+  async function loadOlderHistory() {
+    const session = activeSession();
+    const connection = client.initResult;
+    const before = session?.historyBeforeSeq;
+    const container = timelineContainer();
+    if (!connection || !session || !before || !container || olderLoading() || historyLoading()) return;
+    const id = session.session_id;
+    const stillOpen = () => connection === client.initResult && timelineTarget() === id &&
+      state().sessions[id]?.historyBeforeSeq === before && container === timelineContainer();
+    setOlderLoading(true);
+    try {
+      const result = await safeRpc(() => readOlderTimeline(client, id, before, stillOpen));
+      if (!result.ok || !result.value || !stillOpen()) return;
+      const { scrollHeight, scrollTop } = container;
+      dispatch({ type: "session.history_prepended", sessionId: id, before, ...result.value });
+      container.scrollTop = scrollTop + (container.scrollHeight - scrollHeight);
+    } finally {
+      setOlderLoading(false);
+    }
+  }
 
   const archiveTarget = createMemo(() => {
     const id = openedArchive();
@@ -714,6 +739,19 @@ export function App() {
       if (childView() === entry) setChildView({ id, loading: false, text: "", error: String(error) });
     }
   }
+
+  const toolReads = new Map<string, Promise<void>>();
+  const loadToolContent = (sessionId: string, seq: string): Promise<void> => {
+    const key = JSON.stringify([sessionId, seq]);
+    const existing = toolReads.get(key);
+    if (existing) return existing;
+    const connection = client.initResult;
+    const request = readToolContent(client, sessionId, seq).then(fields => {
+      if (connection === client.initResult) dispatch({ type: "tool.content.loaded", sessionId, seq, fields });
+    }).finally(() => toolReads.delete(key));
+    toolReads.set(key, request);
+    return request;
+  };
 
   const loadMessageContent = async (sessionId: string, messageId: string) => safeRpc(async () => {
     let offset: number | null = 0;
@@ -1399,7 +1437,12 @@ export function App() {
           >
             <div class="chat-area">
               <div class="chat-col">
-                <div class="messages-scroll" ref={setTimelineContainer}>
+                <div class="messages-scroll" ref={el => { lastTimelineScrollTop = el.scrollTop; setTimelineContainer(el); }} onScroll={e => {
+                  const top = e.currentTarget.scrollTop;
+                  const movingUp = top < lastTimelineScrollTop;
+                  lastTimelineScrollTop = top;
+                  if (movingUp && top < 96) void loadOlderHistory();
+                }}>
                   <div class="timeline-content col" ref={setTimelineContent}>
                     <Show when={backgroundJobs().length > 0}>
                       <details class="fold" aria-label="后台作业">
@@ -1407,6 +1450,12 @@ export function App() {
                         <ul><For each={backgroundJobs()}>{job => <li><strong>{String(job.command_summary ?? job.kind ?? "作业")}</strong> · {backgroundJobState(String(job.state))}<code> {String(job.job_id)}</code><Show when={typeof job.output_summary === "string" && job.output_summary}><pre>{String(job.output_summary)}</pre></Show></li>}</For></ul>
                       </details>
                     </Show>
+                    <Show when={activeSession()?.historyBeforeSeq}>
+                      <button type="button" class="btn-secondary" disabled={olderLoading()} onClick={() => void loadOlderHistory()}>
+                        {olderLoading() ? "正在加载更早的回合…" : "加载更早的回合"}
+                      </button>
+                    </Show>
+                    <ToolContentReader.Provider value={loadToolContent}>
                     <ChildSessionOpener.Provider value={id => void openChildSession(id)}>
                     <MessageList
                       session={activeSession()}
@@ -1425,6 +1474,7 @@ export function App() {
                       onFeedback={setActionFeedback}
                     />
                     </ChildSessionOpener.Provider>
+                    </ToolContentReader.Provider>
                   </div>
                 </div>
                 <div class="composer-dock col">

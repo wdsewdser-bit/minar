@@ -108,6 +108,8 @@ export interface InitializeResult {
     methods: string[];
     ephemeral_blocks_v1?: boolean;
     live_block_delta_v1?: boolean;
+    timeline_window_v1?: boolean;
+    baseline_resume_v1?: boolean;
   };
   log_epoch: string;
 }
@@ -165,6 +167,8 @@ export interface SnapshotChunk {
   subscription_key: string;
   cut_gseq: string;
   chunk_index: string;
+  history_before_seq?: string;
+  baseline_checkpoint?: string;
   complete: boolean;
   timeline: DurableEvent[];
   live_blocks: LiveBlock[];
@@ -310,6 +314,7 @@ export interface SessionView {
   thinking?: ThinkingLevel;
   explicit_model?: string | null;
   events: DurableEvent[];
+  historyBeforeSeq?: string;
   seenGseqs: Record<string, true>;
   seenEventIds: Record<string, true>;
   /** 换窗后移出模型上下文、但界面仍显示的消息 / Messages folded out of model context yet still shown. */

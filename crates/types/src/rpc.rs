@@ -180,6 +180,7 @@ rpc_methods! {
     SessionEvents => "session.events",
     /// 大正文分块只读读取 / Read large message bodies in bounded chunks.
     MessageContent => "message.content",
+    ToolContent => "tool.content",
     SessionUpdate => "session.update",
     SessionRevert => "session.revert",
     SessionCompact => "session.compact",

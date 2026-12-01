@@ -330,6 +330,43 @@ pub(crate) fn record(mut event: Value) -> Result<EventRecord> {
     })
 }
 
+/// Find an inclusive turn start. A window is unnecessary unless at least one earlier
+/// turn exists. Also keep an open/overlapping run and its owning queued input intact.
+pub fn recent_window(
+    c: &Connection, session: &str, cut: u64, keep_open: bool, turns: usize,
+) -> Result<Option<(u64, u64)>> {
+    let mut q = c.prepare_cached("SELECT seq,gseq FROM event INDEXED BY event_stream_gseq
+        WHERE stream_id=?1 AND gseq<=?2 AND type='input.enqueued'
+        ORDER BY gseq DESC LIMIT ?3 OFFSET ?4")?;
+    let mut rows = q.query((session, cut, 2, turns.saturating_sub(1)))?;
+    let Some(row) = rows.next()? else { return Ok(None); };
+    let (mut seq, mut gseq): (u64, u64) = (row.get(0)?, row.get(1)?);
+    if rows.next()?.is_none() { return Ok(None); }
+    if keep_open {
+        // Keep the run crossing the start and any earlier queued input used by a visible run.
+        let older: Option<(u64, u64)> = c.query_row("WITH prior AS (
+            SELECT seq,gseq,type,payload_json FROM event INDEXED BY event_stream_gseq
+            WHERE stream_id=?1 AND gseq<?3 AND type IN ('run.started','run.finished')
+            ORDER BY gseq DESC LIMIT 1
+        ), runs AS (
+            SELECT seq,gseq,payload_json FROM prior WHERE type='run.started'
+            UNION ALL SELECT seq,gseq,payload_json FROM event INDEXED BY event_stream_gseq
+            WHERE stream_id=?1 AND gseq BETWEEN ?3 AND ?2 AND type='run.started'
+        ), candidates AS (
+            SELECT seq,gseq FROM runs WHERE gseq<?3
+            UNION ALL SELECT seq,gseq FROM event INDEXED BY event_stream_gseq
+            WHERE stream_id=?1 AND gseq<?3 AND type='input.enqueued'
+              AND json_extract(payload_json,'$.input_id') IN (
+                SELECT ids.value FROM runs, json_each(runs.payload_json,'$.input_ids') AS ids
+              )
+        ) SELECT seq,gseq FROM candidates ORDER BY gseq LIMIT 1",
+            (session, cut, gseq), |r| Ok((r.get(0)?, r.get(1)?)))
+            .optional()?;
+        if let Some(older) = older { (seq, gseq) = older; }
+    }
+    Ok(Some((seq, gseq)))
+}
+
 /// Last logical gseq at/before a session revision, even if that event is now packed.
 pub fn gseq_at_seq(c: &Connection, sid: &str, seq: u64) -> Result<u64> {
     let seq = i64::try_from(seq).unwrap_or(i64::MAX);

@@ -336,6 +336,8 @@ async fn serve(
     let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
     let mut initialized = false;
     let mut live_deltas = false;
+    let mut timeline_v1 = false;
+    let mut baseline_resumable = false;
     let mut subscription: Option<Subscription> = None;
     let mut normal: Option<BoxFuture<'_, Value>> = None;
     let mut tick = tokio::time::interval(Duration::from_millis(30));
@@ -373,7 +375,7 @@ async fn serve(
                     None => return Ok(()),
                     _ => return Err(CloseReason::Protocol),
                 };
-                let (id, method, params) = match parse(&text) {
+                let (id, method, mut params) = match parse(&text) {
                     Ok(r) => r,
                     Err(e) => {
                         conn.send(response(Value::Null, Err(e))).await?;
@@ -389,8 +391,10 @@ async fn serve(
                             Ok(p) if p.protocol.major==1 && p.protocol.min_minor==0 && p.protocol.max_minor>=p.protocol.min_minor=>{
                                 initialized=true;
                                 live_deltas = p.features.iter().any(|f| f == LIVE_BLOCK_DELTA_V1);
+                                timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
+                                baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
                                 let methods = registry::advertised_methods(server.runtime.is_some());
-                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true},"log_epoch":server.dispatcher.log_epoch}))
+                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true},"log_epoch":server.dispatcher.log_epoch}))
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
                     }
@@ -402,8 +406,17 @@ async fn serve(
                             rt.registry.decision.warm();
                         }
                     }
-                    let replay = serde_json::from_value::<Subscribe>(params).map_err(Error::from)
-                        .and_then(|request| server.dispatcher.begin_with_live_deltas(device, request, live_deltas));
+                    let replay = (|| {
+                        let resume = if baseline_resumable {
+                            let checkpoint = params.as_object_mut().and_then(|params| params.remove("baseline_checkpoint")).map(|value| {
+                                let token = value.as_str().filter(|s| s.len() <= 512).ok_or_else(Error::invalid)?;
+                                serde_json::from_str::<crate::replay::BaselineCheckpoint>(token).map_err(|_| Error::invalid())
+                            }).transpose()?;
+                            Some(crate::replay::BaselineResume { checkpoint })
+                        } else { None };
+                        let request = serde_json::from_value::<Subscribe>(params)?;
+                        server.dispatcher.begin_with_timeline(device, request, live_deltas, timeline_v1, resume)
+                    })();
                     match replay {
                         Ok(replay) => {
                             conn.send(response(json!(id), Ok(replay.acceptance))).await?;

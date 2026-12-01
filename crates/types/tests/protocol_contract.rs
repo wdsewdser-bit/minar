@@ -470,7 +470,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     // 1.3 方法清单唯一性
     let method_strs: HashSet<&str> = RpcMethod::ALL.iter().map(|m| m.as_str()).collect();
     assert_eq!(method_strs.len(), RpcMethod::ALL.len());
-    assert_eq!(RpcMethod::ALL.len(), 65);
+    assert_eq!(RpcMethod::ALL.len(), 66);
     assert!(method_strs.contains("claude.channel.get"));
     assert!(method_strs.contains("claude.channel.set"));
     assert!(method_strs.contains("provider.set_context_window"));
@@ -487,6 +487,7 @@ fn rpc_methods_handshake_events_message_and_backend_types() {
     assert!(method_strs.contains("decision.set"));
     assert!(method_strs.contains("decision.warm"));
     assert!(method_strs.contains("message.content"));
+    assert!(method_strs.contains("tool.content"));
 
     // 1.2 握手与 MutationHeader 往返
     let init_req = InitializeParams {

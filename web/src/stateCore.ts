@@ -301,6 +301,8 @@ export type StateAction =
     }
   | { type: "baseline.commit"; baseline: AssembledBaseline; logEpoch: string }
   | { type: "event.received"; event: DurableEvent }
+  | { type: "session.history_prepended"; sessionId: string; before: string; events: DurableEvent[]; earlier?: string }
+  | { type: "tool.content.loaded"; sessionId: string; seq: string; fields: Record<string, unknown> }
   | { type: "message.content.loaded"; sessionId: string; messageId: string; text: string }
   | { type: "stream.delta"; delta: StreamDelta }
   | { type: "stream.snapshot"; block: LiveBlock }
@@ -759,10 +761,18 @@ export function reduceState(state: AppState, action: StateAction): AppState {
       for (const evt of baseline.timeline) if (evt.stream_id && evt.stream_id !== "global") replaced.add(evt.stream_id);
       for (const block of baseline.liveBlocks) replaced.add(block.session_id);
       const loaded = new Map<string, Map<string, string>>();
+      const loadedTools = new Map<string, DurableEvent>();
       for (const sid of replaced) {
         const previous = state.sessions[sid];
+        for (const event of previous?.events ?? []) {
+          if (event.type === "tool.state" && event.data.replay_content_deferred === false) loadedTools.set(event.event_id, event);
+        }
         loaded.set(sid, loadedFinalizedText(previous));
         nextSessions[sid] = freshReplaySession(sid, previous);
+      }
+
+      if (baseline.historyBeforeSeq && baseline.sessionIds?.length === 1) {
+        nextSessions[baseline.sessionIds[0]].historyBeforeSeq = baseline.historyBeforeSeq;
       }
 
       // Group timeline events by stream_id
@@ -794,7 +804,8 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         const sid = evt.stream_id || "global";
         if (sid === "global" || deletedIds.has(sid)) continue;
         const cur = nextSessions[sid] ?? createEmptySession(sid);
-        nextSessions[sid] = applyEventToSession(cur, hydrateReplayEvent(evt, loaded.get(sid)));
+        const cachedTool = evt.type === "tool.state" && evt.data.replay_content_deferred === true ? loadedTools.get(evt.event_id) : undefined;
+        nextSessions[sid] = applyEventToSession(cur, cachedTool ?? hydrateReplayEvent(evt, loaded.get(sid)));
       }
 
       for (const block of baseline.liveBlocks) {
@@ -833,6 +844,14 @@ export function reduceState(state: AppState, action: StateAction): AppState {
           gseq: baseline.cutGseq,
         },
       };
+    }
+
+    case "tool.content.loaded": {
+      const current = state.sessions[action.sessionId];
+      if (!current) return state;
+      const events = current.events.map(event => event.type === "tool.state" && event.seq === action.seq && event.data.replay_content_deferred === true
+        ? { ...event, data: { ...event.data, ...action.fields, replay_content_deferred: false } } : event);
+      return { ...state, sessions: { ...state.sessions, [action.sessionId]: { ...current, events } } };
     }
 
     case "message.content.loaded": {
@@ -979,6 +998,21 @@ export function reduceState(state: AppState, action: StateAction): AppState {
         ...state,
         cursor: action.cursor,
       };
+    }
+
+    case "session.history_prepended": {
+      const current = state.sessions[action.sessionId];
+      if (!current || current.archived || current.historyBeforeSeq !== action.before) return state;
+      const events = new Map(action.events.map(event => [event.event_id, event]));
+      for (const event of current.events) events.set(event.event_id, event);
+      // Rebuild historical derivations in order without rewinding the live/CAS state.
+      const history = [...events.values()].sort((a, b) => compareDecimal(a.gseq, b.gseq))
+        .reduce(applyEventToSession, freshReplaySession(action.sessionId, current));
+      return { ...state, sessions: { ...state.sessions, [action.sessionId]: {
+        ...current, historyBeforeSeq: action.earlier, events: history.events,
+        seenGseqs: history.seenGseqs, seenEventIds: history.seenEventIds, messages: history.messages,
+        foldedMessageIds: history.foldedMessageIds,
+      } } };
     }
 
     case "session.history_loaded": {
