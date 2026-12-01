@@ -417,6 +417,23 @@
           ],
           "additionalProperties": false
         }
+      },
+      {
+        "name": "report",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few to a dozen steps, never every step (tool rationale already conveys per-step intent); skip for short tasks.",
+        "inputSchema": {
+          "type": "object",
+          "properties": {
+            "text": {
+              "type": "string",
+              "description": "1-2 sentences summarizing what was completed/found and what comes next."
+            }
+          },
+          "required": [
+            "text"
+          ],
+          "additionalProperties": false
+        }
       }
     ]
   }

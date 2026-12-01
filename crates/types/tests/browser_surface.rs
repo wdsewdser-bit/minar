@@ -34,7 +34,7 @@ fn browser_surface_default_on_and_explicitly_disabled() {
             .as_array()
             .unwrap()
             .len(),
-        2
+        3
     );
     let mut old = serde_json::to_value(HarnessFeatures::default()).unwrap();
     old.as_object_mut().unwrap().remove("enable_browser");

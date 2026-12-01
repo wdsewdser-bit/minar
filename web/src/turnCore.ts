@@ -91,9 +91,15 @@ export function eventsByTurn(events: DurableEvent[]): Map<string, DurableEvent[]
   return out;
 }
 
+export type GroupChildSegment =
+  | { kind: "reasoning"; key: string; text: string; messageId: string }
+  | { kind: "tool"; key: string; callId: string };
+
 export type FlowSegment =
   | { kind: "reasoning" | "text"; key: string; text: string; messageId: string }
   | { kind: "tool"; key: string; callId: string }
+  | { kind: "report"; key: string; callId: string; text: string }
+  | { kind: "group"; key: string; callId: string; items: GroupChildSegment[] }
   | { kind: "window"; key: string; detail: string };
 
 export const isWindowSwitch = (e: DurableEvent) => e.type === "context.activated" && e.data?.reason === "skeletal_handoff";
@@ -115,10 +121,46 @@ export const stripNotes = (text: string) =>
  * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
  * 同一 call_id 只占首次出现的位置 / Interleave parts and tool calls by seq; one slot per call_id.
  */
-export function turnFlow(events: DurableEvent[]): FlowSegment[] {
+function extractReportText(d: Record<string, unknown>): string {
+  if (typeof d.text === "string" && d.text.trim()) return d.text.trim();
+  for (const field of [d.arguments, d.input]) {
+    if (field && typeof field === "object" && !Array.isArray(field)) {
+      const t = (field as Record<string, unknown>).text;
+      if (typeof t === "string" && t.trim()) return t.trim();
+    }
+  }
+  return "";
+}
+
+export interface TurnFlowOptions {
+  isPinnedOutside?: (seg: GroupChildSegment) => boolean;
+}
+
+export function resolveGroupFoldKey(callIds: readonly string[], liveGroupKeys: Map<string, string>): string {
+  let key: string | undefined;
+  for (const id of callIds) {
+    const existing = liveGroupKeys.get(id);
+    if (existing) {
+      key = existing;
+      break;
+    }
+  }
+  if (!key && callIds.length > 0) {
+    key = "group:" + callIds[0];
+  }
+  if (key) {
+    for (const id of callIds) {
+      liveGroupKeys.set(id, key);
+    }
+  }
+  return key ?? "group:";
+}
+
+export function turnFlow(events: DurableEvent[], options?: TurnFlowOptions): FlowSegment[] {
   const sorted = [...events].sort((a, b) => compareDecimal(a.seq ?? "0", b.seq ?? "0"));
   const out: FlowSegment[] = [];
   const seen = new Set<string>();
+  const reports = new Map<string, Extract<FlowSegment, { kind: "report" }>>();
   for (const e of sorted) {
     const d = (e.data ?? {}) as Record<string, unknown>;
     if (isWindowSwitch(e)) {
@@ -135,17 +177,54 @@ export function turnFlow(events: DurableEvent[]): FlowSegment[] {
       continue;
     }
     if (e.type === "tool.state" && typeof d.call_id === "string" && !String(d.call_id).startsWith("prefetch")) {
+      if (d.name === "report") {
+        const reportText = extractReportText(d);
+        const existing = reports.get(d.call_id);
+        if (existing) {
+          if (reportText) existing.text = reportText;
+          continue;
+        }
+        seen.add(d.call_id);
+        const seg: Extract<FlowSegment, { kind: "report" }> = { kind: "report", key: e.seq, callId: d.call_id, text: reportText };
+        reports.set(d.call_id, seg);
+        out.push(seg);
+        continue;
+      }
       if (seen.has(d.call_id)) continue;
       seen.add(d.call_id);
       out.push({ kind: "tool", key: e.seq, callId: d.call_id });
     }
   }
   // 分块合并完再剥离，标签可能跨块 / Strip after merging; a tag can span parts.
-  return out.flatMap((seg) => {
+  const cleaned = out.flatMap((seg) => {
     if (seg.kind !== "text") return [seg];
     const text = stripNotes(seg.text);
     return text ? [{ ...seg, text }] : [];
   });
+  // 连续的思考+工具调用（至少含2个工具）折叠为一组；report、正文和换窗作为分隔点。
+  const grouped: FlowSegment[] = [];
+  let run: GroupChildSegment[] = [];
+  const flushRun = () => {
+    if (run.length === 0) return;
+    const tools = run.filter((s): s is Extract<GroupChildSegment, { kind: "tool" }> => s.kind === "tool");
+    if (tools.length >= 2) {
+      grouped.push({ kind: "group", key: tools[0].callId, callId: tools[0].callId, items: run });
+    } else {
+      grouped.push(...run);
+    }
+    run = [];
+  };
+  const isPinned = options?.isPinnedOutside;
+  for (const seg of cleaned) {
+    if ((seg.kind === "tool" || seg.kind === "reasoning") && !isPinned?.(seg)) {
+      run.push(seg);
+    } else {
+      flushRun();
+      grouped.push(seg);
+    }
+  }
+  flushRun();
+  return grouped;
 }
 
 export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");

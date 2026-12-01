@@ -81,7 +81,7 @@ function usageLabel(usage:unknown):string|null {
 }
 
 /** 摘要行只取首个非空行 / One-line preview from the first non-empty line. */
-function firstLine(value:unknown):string {
+export function firstLine(value:unknown):string {
   const line=String(value??"").split(/\r?\n/).map(l=>l.trim()).find(Boolean)??"";
   return line.length>90?line.slice(0,90)+"…":line;
 }
@@ -161,6 +161,25 @@ function PrefetchBody(props:{tool:Rec}){
  * 单个工具 / 预取 / 子代理卡：默认折叠成一行，状态、耗时、失败在摘要可见，展开保留全部细节 /
  * One collapsed card; running, failure and timing stay visible, details on expand.
  */
+export function isInteractiveTool(tool:Rec):boolean {
+  return tool.state==="pending"||tool.skippable===true||tool.requires_action===true||tool.needs_input===true;
+}
+
+export function reportToolText(tool:Rec):string {
+  if(typeof tool.text==="string"&&tool.text.trim())return tool.text.trim();
+  for(const field of [tool.arguments,tool.input]){
+    if(field&&typeof field==="object"&&!Array.isArray(field)){
+      const t=(field as Rec).text;
+      if(typeof t==="string"&&t.trim())return t.trim();
+    }
+  }
+  return "";
+}
+
+export function ReportLine(props:{text:string}){
+  return <p class="flow-report" role="status"><span class="flow-report-dot" aria-hidden="true"/><span>{props.text||"进度汇报"}</span></p>;
+}
+
 export function ToolCard(props:{tool:Rec; now:number; onSkipPrefetch?:(callId:string)=>Promise<unknown>}){
   const [skipError,setSkipError]=createSignal("");
   // 折叠时不渲染正文 / Render the body only once opened.
@@ -230,5 +249,5 @@ export function ToolActivity(props:{events:DurableEvent[]; onSkipPrefetch?:(call
   // 只有仍在进行的工具需要走表 / Only unfinished tools need the clock.
   const ticking=createMemo(()=>list().some(tool=>(tool.state??"running")==="running"&&!tool.final));
   createEffect(()=>{if(!ticking())return;setNow(Date.now());const id=setInterval(()=>setNow(Date.now()),250);onCleanup(()=>clearInterval(id));});
-  return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=><ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
+  return <section class="tool-activity" aria-label="工具调用"><For each={list()}>{tool=>tool.name==="report"?<ReportLine text={reportToolText(tool)}/>:<ToolCard tool={tool} now={now()} onSkipPrefetch={props.onSkipPrefetch}/>}</For></section>;
 }

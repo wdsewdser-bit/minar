@@ -11,7 +11,7 @@ const baseline = JSON.parse(await readFile(new URL('./fixtures/tools-list-no-cat
 test('baseline rationale is optional and has no minimum length', () => {
   for (const tool of baseline.result.tools) {
     assert.ok(!tool.inputSchema.required.includes('rationale'));
-    assert.equal(tool.inputSchema.properties.rationale.minLength, undefined);
+    assert.equal(tool.inputSchema.properties.rationale?.minLength, undefined);
   }
 });
 
@@ -214,7 +214,7 @@ test('tools/list exposes browser plus classic tools when env vars are set and to
   try {
     const list = await client.call('tools/list');
     const names = list.result.tools.map((t) => t.name);
-    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'browser', 'run_code']);
+    assert.deepEqual(names, ['read', 'edit', 'write', 'grep', 'bash', 'subagent', 'glob', 'browser', 'run_code', 'report']);
 
     const readRes = await client.call('tools/call', { name: 'read', arguments: { path: 'a.txt' } });
     assert.equal(readRes.result.isError, false);

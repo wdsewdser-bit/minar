@@ -501,6 +501,7 @@ pub fn tool_surface_for_features(features: &HarnessFeatures) -> Value {
     if features.proof_carrying_patch && features.tool_surface_mode == ToolSurfaceMode::ClassicTools {
         surface["tools"].as_array_mut().unwrap().push(patch_proof_tool_schema());
     }
+    surface["tools"].as_array_mut().unwrap().push(report_tool_schema());
     let notes = run_code_feature_notes(features);
     if !notes.is_empty() {
         if let Some(rc) = surface["tools"]
@@ -544,7 +545,7 @@ pub fn run_code_feature_notes(features: &HarnessFeatures) -> String {
 }
 
 fn apply_rationale_schema(tool: &mut Value, required: bool) {
-    if tool["name"] == "effort" { return; }
+    if matches!(tool["name"].as_str(), Some("effort" | "report")) { return; }
     let params = &mut tool["parameters"];
     params["properties"]["rationale"] = json!({
         "type": "string",
@@ -598,6 +599,9 @@ pub fn bridge_tool_definitions(
         run_code["parameters"]["properties"].as_object_mut().unwrap().remove("squash_transaction");
     }
     tools.push(run_code);
+    if !readonly {
+        tools.push(report_tool_schema());
+    }
     for tool in &mut tools {
         apply_rationale_schema(tool, rationale_required);
     }
@@ -607,6 +611,24 @@ pub fn bridge_tool_definitions(
 /// run_code 工具说明：接口、规则与示例（示例由服务端测试真跑）。
 /// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
 pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
+
+pub fn report_tool_schema() -> Value {
+    json!({
+        "name": "report",
+        "description": "Emit a brief 1-2 sentence progress update (what was completed or found, and what comes next). Always call concurrently alongside other tool calls—never spend a turn on report alone. Report roughly every few to a dozen steps, never every step (tool rationale already conveys per-step intent); skip for short tasks.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "text": {
+                    "type": "string",
+                    "description": "1-2 sentences summarizing what was completed/found and what comes next."
+                }
+            },
+            "required": ["text"],
+            "additionalProperties": false
+        }
+    })
+}
 
 fn run_code_tool_schema() -> Value {
     json!({

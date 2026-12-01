@@ -22,7 +22,7 @@ pub(crate) mod jobs;
 use harness_providers::tool_activity::ToolActivity;
 
 const ALLOWED_MCP_TOOLS: &[&str] = &[
-    "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code",
+    "read", "write", "edit", "glob", "grep", "bash", "subagent", "session_logs", "browser", "run_code", "report",
 ];
 
 pub(crate) mod window;
@@ -725,19 +725,22 @@ mod tests {
         headers.insert("x-harness-mcp-catalog", pinned.id.parse().unwrap());
         let Json(filtered) = handle_mcp_catalog(State(srv.inner.clone()), headers.clone()).await.unwrap();
         let tools = filtered["tools"].as_array().unwrap();
-        // ultra_saver 是 compact_2：桥只下发 run_code（477111a 起固定发传统工具是遗漏）。
-        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["run_code"]);
+        // ultra_saver 是 compact_2：桥只下发 run_code 和 report（477111a 起固定发传统工具是遗漏）。
+        assert_eq!(tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(), ["run_code", "report"]);
         let mut classic_features = harness_types::HarnessFeatures::ultra_saver();
         classic_features.tool_surface_mode = harness_types::features::ToolSurfaceMode::ClassicTools;
         let classic = srv.pin_tools("writable", &harness_types::features::tool_surface_for_features(&classic_features)).unwrap();
         assert_eq!(classic.tools.iter().map(|tool| tool["name"].as_str().unwrap()).collect::<Vec<_>>(),
-            ["read", "edit", "write", "grep", "bash", "glob", "run_code"]);
-        for tool in tools {
+            ["read", "edit", "write", "grep", "bash", "glob", "run_code", "report"]);
+        for tool in tools.iter().filter(|t| t["name"] != "report") {
             assert_eq!(tool["inputSchema"]["properties"]["rationale"]["minLength"], 15);
             assert!(tool["inputSchema"]["required"].as_array().unwrap().contains(&json!("rationale")));
         }
-        assert_eq!(tools.last().unwrap()["inputSchema"], required["tools"][0]["parameters"]);
-        assert_eq!(tools.last().unwrap()["description"], required["tools"][0]["description"]);
+        let report_tool = tools.iter().find(|t| t["name"] == "report").unwrap();
+        assert!(report_tool["inputSchema"]["properties"].get("rationale").is_none());
+        let rc_tool = tools.iter().find(|t| t["name"] == "run_code").unwrap();
+        assert_eq!(rc_tool["inputSchema"], required["tools"][0]["parameters"]);
+        assert_eq!(rc_tool["description"], required["tools"][0]["description"]);
 
         let readonly = srv.register_session("readonly", PathBuf::from("."), Arc::new(EchoToolRunner(Some(false))));
         headers.insert("x-harness-mcp-token", readonly.parse().unwrap());

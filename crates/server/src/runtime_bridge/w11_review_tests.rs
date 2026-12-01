@@ -952,11 +952,12 @@ async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
     for req in &reqs {
         assert_eq!(req.tools_schema["mode"], "compact_2");
         let tools = req.tools_schema["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 3);
+        assert_eq!(tools.len(), 4);
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(tools[0]["parameters"]["properties"]["background"]["type"], "boolean");
         assert_eq!(tools[1]["name"], "effort");
-        assert_eq!(tools[2]["name"], "job");
+        assert_eq!(tools[2]["name"], "report");
+        assert_eq!(tools[3]["name"], "job");
     }
     let req_str = serde_json::to_string(&reqs).unwrap();
     assert!(req_str.contains("MISSING_RATIONALE"));
@@ -1041,7 +1042,7 @@ fn rationale_schema_tracks_feature_in_both_tool_surfaces() {
             let schema = harness_types::features::tool_surface_for_features(&features);
             for tool in schema["tools"].as_array().unwrap() {
                 let required = tool["parameters"]["required"].as_array().cloned().unwrap_or_default();
-                if tool["name"] == "effort" { assert!(!required.iter().any(|x| x == "rationale")); continue; }
+                if matches!(tool["name"].as_str(), Some("effort" | "report")) { assert!(!required.iter().any(|x| x == "rationale")); continue; }
                 assert_eq!(required.iter().any(|x| x == "rationale"), enabled);
                 assert_eq!(tool["parameters"]["properties"]["rationale"]["minLength"], if enabled {json!(15)} else {Value::Null});
             }

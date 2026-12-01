@@ -824,3 +824,58 @@ line 4
         rc_large.output
     );
 }
+
+#[tokio::test]
+async fn d4_report_exempts_rationale_ignores_behavior_gate_and_persists_text() {
+    let f = Fixture::new();
+    let sid = create_isolated_session(&f, "c-report", true, "auto_approve", true, false);
+    let runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        sessions.get(&sid).unwrap().session_tool_runner.clone()
+    };
+    let gate = runner.behavior_gate.lock().unwrap().clone().expect("soft_gate enabled");
+
+    // Pre-seed no_write_streak = 2
+    {
+        let mut g = gate.lock().unwrap();
+        g.record_no_write_step(&sid);
+        g.record_no_write_step(&sid);
+        assert_eq!(g.no_write_streak(&sid), 2);
+    }
+
+    let res = runner
+        .execute(
+            CallId::new("call-report-1"),
+            "report".into(),
+            json!({ "text": "已完成接口排查，接下来修改前端分组。" }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error);
+    assert_eq!(res.output, "ok");
+    assert_eq!(res.applied_file_changes, 0);
+    assert!(res.slump_signal.is_none());
+    // no_write_streak must be unchanged (neither incremented nor reset)
+    assert_eq!(gate.lock().unwrap().no_write_streak(&sid), 2);
+    drop(gate);
+    drop(runner);
+
+    // Durable tool.state events (both running and completed) carry arguments.text
+    let states: Vec<_> = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .filter(|e| e["call_id"] == "call-report-1")
+        .collect();
+    assert_eq!(states.len(), 2);
+    assert_eq!(states[0]["state"], "running");
+    assert_eq!(
+        states[0]["arguments"]["text"],
+        "已完成接口排查，接下来修改前端分组。"
+    );
+    assert_eq!(states[1]["state"], "completed");
+    assert_eq!(
+        states[1]["arguments"]["text"],
+        "已完成接口排查，接下来修改前端分组。"
+    );
+    f.shutdown().await;
+}

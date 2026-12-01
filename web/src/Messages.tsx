@@ -3,8 +3,9 @@ import {MessageAttachments} from "./AttachmentPicker.tsx";
 import { For, Match, Show, Switch, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
-import { ToolActivity, ToolCard, toolActivity } from "./ToolActivity.tsx";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, isWindowSwitch, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT } from "./turnCore.ts";
+import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
+import { toolDisplayName } from "./toolOutputCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, isWindowSwitch, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -255,6 +256,91 @@ function WindowSwitchCard(props: { detail: string }) {
   );
 }
 
+function ToolGroup(props: {
+  foldId: string;
+  items: GroupChildSegment[];
+  callData: Map<string, DurableEvent[]>;
+  idle: boolean;
+  now: number;
+  running: boolean;
+  isLast: boolean;
+  thinkingScroll: Map<string, number>;
+  layoutOrder: readonly string[];
+  reasoningFoldId: (item: Extract<GroupChildSegment, { kind: "reasoning" }>) => string;
+}) {
+  const foldId = () => props.foldId;
+  const open = createMemo(() => isFoldOpen(foldId()));
+  const [toggled, setToggled] = createSignal(false);
+  const toolFor = (callId: string) => {
+    const t = toolActivity(props.callData.get(callId) ?? [])[0];
+    return t ? settledTool(t, props.idle) : undefined;
+  };
+  const tools = createMemo(() =>
+    props.items
+      .filter((item): item is Extract<GroupChildSegment, { kind: "tool" }> => item.kind === "tool")
+      .map((item) => toolFor(item.callId) ?? { call_id: item.callId, state: props.idle ? "interrupted" : "running" }),
+  );
+  const stepCount = () => tools().length;
+  const isRunning = () => tools().some((t) => (t.state ?? "running") === "running");
+  const failedCount = () => tools().filter((t) => t.state === "failed").length;
+  const interactiveTools = () => tools().filter(isInteractiveTool);
+  const activeTool = () => [...tools()].reverse().find((t) => (t.state ?? "running") === "running") ?? tools().at(-1);
+  const actionSummary = () => {
+    const t = activeTool();
+    if (!t) return "工具调用";
+    return firstLine(t.rationale) || firstLine(t.command_summary) || (t.name ? toolDisplayName(String(t.name)) : "工具调用");
+  };
+  return (
+    <div class="fold-wrap flow-group-wrap">
+      <details
+        class={`fold flow-group${isRunning() ? " is-running" : ""}${failedCount() > 0 ? " is-failed" : ""}`}
+        open={open()}
+        onToggle={(e) => {
+          setToggled(e.currentTarget.open);
+          setFoldOpen(foldId(), e.currentTarget.open);
+        }}
+      >
+        <summary>
+          <span class="chev" aria-hidden="true" />
+          <Show when={isRunning()}><span class="spinner sm" aria-hidden="true" /></Show>
+          <span class="k">{`${stepCount()} 步`}</span>
+          <span class="s">{actionSummary()}</span>
+          <Show when={failedCount() > 0}><span class="t group-fail-badge">{`${failedCount()} 项失败`}</span></Show>
+        </summary>
+        <Show when={isServer || toggled() || open()}>
+          <div class="flow-group-body">
+            <For each={props.items}>
+              {(item, idx) => (
+                <Show
+                  when={item.kind === "tool"}
+                  fallback={
+                    <Thinking
+                      reasoning={(item as Extract<GroupChildSegment, { kind: "reasoning" }>).text}
+                      live={props.running && props.isLast && idx() === props.items.length - 1}
+                      foldId={props.reasoningFoldId(item as Extract<GroupChildSegment, { kind: "reasoning" }>)}
+                      scrollPositions={props.thinkingScroll}
+                      layoutOrder={props.layoutOrder}
+                    />
+                  }
+                >
+                  <Show when={toolFor((item as Extract<GroupChildSegment, { kind: "tool" }>).callId)}>
+                    {(t) => <div class="flow-tool"><ToolCard tool={t()} now={props.now} /></div>}
+                  </Show>
+                </Show>
+              )}
+            </For>
+          </div>
+        </Show>
+      </details>
+      <Show when={!open() && interactiveTools().length > 0}>
+        <div class="flow-group-alerts">
+          <For each={interactiveTools()}>{(t) => <div class="flow-tool"><ToolCard tool={t} now={props.now} /></div>}</For>
+        </div>
+      </Show>
+    </div>
+  );
+}
+
 function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: boolean; thinkingScroll: Map<string, number>; fallbackUsage?: TurnUsageSummary; fallbackQuota?: string[]; onSkipPrefetch: (callId: string) => Promise<unknown> }) {
   const [now, setNow] = createSignal(Date.now());
   // 历史回合不需要计时，只在会话仍有运行时走表 / Settled history needs no clock; tick only while something can still run.
@@ -266,20 +352,60 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
   const pre = createMemo(() => props.events.filter((e) => PRE_TYPES(e.type)));
   const parts = createMemo(() => hasDurableParts(props.events));
   const liveFoldParts = new Map<string, string>();
+  const liveGroupKeys = new Map<string, string>();
+  const seenOutside = new Set<string>();
+  const pinnedOutside = new Set<string>();
+  const reasoningKeyFor = (messageId: string, partKey: string, allKeys?: Set<string>) => {
+    if (!messageId) return "part:" + partKey;
+    let livePart = liveFoldParts.get(messageId);
+    if (livePart === undefined || (allKeys && !allKeys.has(livePart))) {
+      livePart = partKey;
+      liveFoldParts.set(messageId, livePart);
+    }
+    const fold = thinkingFoldId(messageId);
+    return livePart === partKey ? fold : fold + ":" + partKey;
+  };
+  const childFoldId = (seg: GroupChildSegment, allKeys?: Set<string>) =>
+    seg.kind === "tool" ? "tool:" + seg.callId : reasoningKeyFor(seg.messageId, seg.key, allKeys);
   const flow = createMemo(() => {
-    const segments = parts() ? turnFlow(props.events) : [];
-    const segmentKeys = new Set(segments.map((seg) => seg.key));
+    if (!parts()) return new Map();
+    for (const fid of seenOutside) {
+      if (isFoldOpen(fid)) pinnedOutside.add(fid);
+    }
+    const base = turnFlow(props.events);
+    const allKeys = new Set<string>();
+    for (const seg of base) {
+      if (seg.kind === "group") {
+        for (const item of seg.items) allKeys.add(item.key);
+      } else {
+        allKeys.add(seg.key);
+      }
+    }
+    for (const seg of base) {
+      if (seg.kind === "reasoning" && seg.messageId) {
+        reasoningKeyFor(seg.messageId, seg.key, allKeys);
+      }
+    }
+    const segments = turnFlow(props.events, {
+      isPinnedOutside: (seg) => pinnedOutside.has(childFoldId(seg, allKeys)),
+    });
     return new Map(segments.map((seg) => {
       let key = "part:" + seg.key;
-      if (seg.kind === "reasoning" && seg.messageId) {
-        // Keep the live fold's first assigned part, even if resync fills an earlier slot.
-        let livePart = liveFoldParts.get(seg.messageId);
-        if (livePart === undefined || !segmentKeys.has(livePart)) {
-          livePart = seg.key;
-          liveFoldParts.set(seg.messageId, livePart);
-        }
-        const fold = thinkingFoldId(seg.messageId);
-        key = livePart === seg.key ? fold : fold + ":" + seg.key;
+      if (seg.kind === "group") {
+        const toolCallIds = seg.items
+          .filter((item): item is Extract<GroupChildSegment, { kind: "tool" }> => item.kind === "tool")
+          .map((item) => item.callId);
+        key = resolveGroupFoldKey(toolCallIds, liveGroupKeys);
+      } else if (seg.kind === "report") {
+        key = "report:" + seg.callId;
+      } else if (seg.kind === "tool") {
+        const fid = "tool:" + seg.callId;
+        seenOutside.add(fid);
+        if (isFoldOpen(fid)) pinnedOutside.add(fid);
+      } else if (seg.kind === "reasoning") {
+        key = reasoningKeyFor(seg.messageId, seg.key, allKeys);
+        seenOutside.add(key);
+        if (isFoldOpen(key)) pinnedOutside.add(key);
       }
       return [key, seg] as const;
     }));
@@ -310,6 +436,32 @@ function TurnBody(props: { events: DurableEvent[]; running: boolean; idle?: bool
               <Switch fallback={<div class="msg-body"><Markdown text={(seg() as { text: string }).text} /></div>}>
                 <Match when={seg().kind === "tool"}>
                   <Show when={toolActivity(callData().get((seg() as { callId: string }).callId) ?? [])[0]}>{(t) => <div class="flow-tool"><ToolCard tool={settledTool(t(), !!props.idle)} now={now()} /></div>}</Show>
+                </Match>
+                <Match when={seg().kind === "report"}>
+                  <ReportLine text={(seg() as { text: string }).text} />
+                </Match>
+                <Match when={seg().kind === "group"}>
+                  <ToolGroup
+                    foldId={id}
+                    items={(seg() as { items: GroupChildSegment[] }).items}
+                    callData={callData()}
+                    idle={!!props.idle}
+                    now={now()}
+                    running={props.running}
+                    isLast={id === flowKeys().at(-1)}
+                    thinkingScroll={props.thinkingScroll}
+                    layoutOrder={flowKeys()}
+                    reasoningFoldId={(item) => {
+                      if (!item.messageId) return "part:" + item.key;
+                      const fold = thinkingFoldId(item.messageId);
+                      const livePart = liveFoldParts.get(item.messageId);
+                      if (livePart === undefined) {
+                        liveFoldParts.set(item.messageId, item.key);
+                        return fold;
+                      }
+                      return livePart === item.key ? fold : fold + ":" + item.key;
+                    }}
+                  />
                 </Match>
                 <Match when={seg().kind === "window"}>
                   <WindowSwitchCard detail={(seg() as { detail: string }).detail} />

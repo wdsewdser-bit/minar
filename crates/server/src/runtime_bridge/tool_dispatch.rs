@@ -356,11 +356,12 @@ impl ToolRunner for SessionToolRunner {
         }
         // New transport call IDs still refer to the same logical argument repair.
         let key = format!("{}:{}", name.trim_start_matches("h."), arguments);
-        let invalid = validate_rationale(
-            input.get("rationale").and_then(Value::as_str),
-            &self.features.lock().expect("features"),
-        )
-        .is_err();
+        let invalid = name != "report"
+            && validate_rationale(
+                input.get("rationale").and_then(Value::as_str),
+                &self.features.lock().expect("features"),
+            )
+            .is_err();
         let mut repairs = self.rationale_repairs.lock().expect("rationale repairs");
         if let Some(state) = repairs.get_mut(&key) {
             if let Some(result) = state {
@@ -451,23 +452,29 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
-            let rationale_valid =
-                is_mcp || validate_rationale(rationale_opt.as_deref(), &features).is_ok();
+            let rationale_valid = is_mcp
+                || name == "report"
+                || validate_rationale(rationale_opt.as_deref(), &features).is_ok();
             if name != "subagent" || !rationale_valid {
+                let mut running_payload = json!({
+                    "call_id": call_id.as_str(),
+                    "state": "running",
+                    "name": name,
+                    "rationale": rationale_opt,
+                    "effect_class": effect_class,
+                    "started_at_ms": auth::now_ms(),
+                    "command_summary": crate::agy_mcp::command_summary(&name, &input),
+                });
+                if name == "report" {
+                    let text = input.get("text").and_then(Value::as_str).unwrap_or("").trim();
+                    running_payload["arguments"] = json!({ "text": text });
+                }
                 append_observed_event(
                     &dispatcher,
                     &session_id,
                     "tool.state",
                     None,
-                    json!({
-                        "call_id": call_id.as_str(),
-                        "state": "running",
-                        "name": name,
-                        "rationale": rationale_opt,
-                        "effect_class": effect_class,
-                        "started_at_ms": auth::now_ms(),
-                        "command_summary": crate::agy_mcp::command_summary(&name, &input),
-                    }),
+                    running_payload,
                     None,
                     auth::now_ms(),
                 );
@@ -498,6 +505,43 @@ impl SessionToolRunner {
                     images: Vec::new(),
                     output: msg,
                     is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                };
+            }
+
+            if name == "report" {
+                let text = input
+                    .get("text")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .trim()
+                    .to_owned();
+                append_observed_event(
+                    &dispatcher,
+                    &session_id,
+                    "tool.state",
+                    None,
+                    json!({
+                        "call_id": call_id.as_str(),
+                        "state": "completed",
+                        "name": name,
+                        "effect_class": effect_class,
+                        "arguments": { "text": text },
+                        "output": "ok",
+                    }),
+                    None,
+                    auth::now_ms(),
+                );
+                return ToolExecResult {
+                    images: Vec::new(),
+                    output: "ok".to_owned(),
+                    is_error: false,
                     applied_file_changes: 0,
                     squash_requested: false,
                     tracked_op_succeeded: false,

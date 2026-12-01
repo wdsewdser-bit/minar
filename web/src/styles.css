@@ -846,7 +846,17 @@ details.nested > summary { color: var(--sub); font-size: var(--fs-xs); }
 /* 穿插时间线 */
 .turn-flow { margin-bottom: 0; }
 .turn-flow > .msg-body { margin: 2px 0 6px; }
-.flow-tool { margin: 2px 0; }
+.flow-tool { margin: 2px 0; min-width: 0; }
+.flow-group-wrap { min-width: 0; max-width: 100%; margin: 2px 0; }
+.flow-group > summary { min-width: 0; max-width: 100%; overflow: hidden; }
+.flow-group-body { margin: 2px 0 4px 16px; padding-left: 8px; border-left: 1px solid var(--line); min-width: 0; }
+.flow-group-alerts { margin: 2px 0 4px 16px; min-width: 0; }
+.group-fail-badge { color: var(--warn-text) !important; font-weight: 500; flex: none; }
+.flow-report { display: flex; align-items: baseline; gap: 8px; margin: 6px 0; padding: 4px 2px; font-size: var(--fs-sm); color: var(--sub); line-height: 1.5; min-width: 0; max-width: 100%; overflow-wrap: anywhere; }
+.flow-report-dot { width: 6px; height: 6px; border-radius: 50%; background: var(--ac); flex: none; transform: translateY(-1px); }
+@media (max-width: 640px) {
+  .flow-group-body, .flow-group-alerts { margin-left: 8px; padding-left: 6px; }
+}
 .msg-footer { margin-top: -4px; }
 .msg-time { font-weight: 400; font-variant-numeric: tabular-nums; color: var(--mute); font-size: var(--fs-xs); flex: none; }
 .msg-foot-meta { display: inline-flex; gap: 8px; margin-right: 6px; font-size: var(--fs-xs); color: var(--mute); }
