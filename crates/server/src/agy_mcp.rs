@@ -39,6 +39,7 @@ struct SessionMcpRegistration {
     image_store: Option<harness_store::Store>,
     vision: bool,
     token: String,
+    scoped_token: Option<String>,
     workspace_root: PathBuf,
     tool_runner: Arc<dyn ToolRunner>,
     browser_enabled: bool,
@@ -145,6 +146,7 @@ impl AgyMcpServer {
         let app = Router::new()
             .route("/mcp/tool", get(handle_mcp_catalog).post(handle_mcp_tool))
             .route("/mcp/window", axum::routing::post(window::handle))
+            .route("/mcp/input-boundary", get(handle_input_boundary))
             .with_state(inner);
         let handle = rt.spawn(async move {
             let _ = axum::serve(listener, app).await;
@@ -184,6 +186,7 @@ impl AgyMcpServer {
                 image_store: None,
                 vision: false,
                 token: token.clone(),
+                scoped_token: None,
                 workspace_root,
                 tool_runner,
                 browser_enabled: true,
@@ -262,11 +265,9 @@ impl AgyMcpServer {
         if let Some(reg) = removed {
             reg.turn_cancel.lock().expect("turn_cancel").cancel();
             if let Some(jobs) = reg.tool_runner.bridge_job_registry() { jobs.cancel_all(); }
-            self.inner
-                .token_index
-                .lock()
-                .expect("token_index")
-                .remove(&reg.token);
+            let mut index = self.inner.token_index.lock().expect("token_index");
+            index.remove(&reg.token);
+            if let Some(token) = reg.scoped_token { index.remove(&token); }
         }
     }
 
@@ -399,10 +400,22 @@ impl AgyMcpServer {
     }
 
     pub(crate) fn set_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken) {
-        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session) {
+        self.bind_bridge_turn(session, run, parent, native, None);
+    }
+
+    pub(crate) fn bind_bridge_turn(&self, session: &str, run: String, parent: &CancellationToken, native: CancellationToken,
+        scope: Option<(String, Arc<harness_runtime::TurnInputControl>)>) {
+        let mut sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        if let Some(reg) = sessions.get_mut(session) {
+            let mut index = self.inner.token_index.lock().expect("token_index");
+            if let Some(old) = reg.scoped_token.take() { index.remove(&old); }
+            if let Some((token, _)) = &scope {
+                index.insert(token.clone(), session.to_owned());
+                reg.scoped_token = Some(token.clone());
+            }
             reg.completed = Default::default();
             reg.turn_cancel = Arc::new(Mutex::new(native));
-            reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent)));
+            reg.turn_jobs = Some(Arc::new(jobs::TurnJobs::new(run, parent).with_input_control(scope.map(|(_, control)| control))));
             reg.window = None;
         }
     }
@@ -438,6 +451,7 @@ impl AgyMcpServer {
         if let Some(reg) = sessions.get_mut(session_id) {
             reg.completed = Default::default();
             reg.turn_jobs = None;
+            if let Some(token) = reg.scoped_token.take() { self.inner.token_index.lock().expect("token_index").remove(&token); }
             reg.window = None;
             reg.turn_cancel = Arc::new(Mutex::new(cancel));
         }
@@ -467,8 +481,14 @@ fn authorized_session(inner: &AgyMcpInner, headers: &HeaderMap) -> Result<Sessio
     let sid = inner.token_index.lock().expect("token_index").get(token).cloned()
         .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: invalid or expired session token"))?;
     let sessions = inner.sessions.lock().expect("mcp_sessions");
-    sessions.get(&sid).filter(|r| r.token == token).cloned()
+    sessions.get(&sid).filter(|r| r.scoped_token.as_deref().unwrap_or(&r.token) == token).cloned()
         .ok_or_else(|| unauthorized("MCP_UNAUTHORIZED: session closed"))
+}
+
+async fn handle_input_boundary(State(inner): State<Arc<AgyMcpInner>>, headers: HeaderMap) -> Result<Json<Value>, McpHttpReply> {
+    let reg = authorized_session(&inner, &headers)?;
+    let state = reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()).map(|control| control.state());
+    Ok(Json(json!({"waiting":state.is_some_and(|state| state.waiting && !state.hard_stopped)})))
 }
 
 async fn handle_mcp_catalog(
@@ -497,6 +517,9 @@ async fn handle_mcp_tool(
         Err(reply) => return reply,
     };
 
+    if reg.turn_jobs.as_ref().and_then(|turn| turn.input_control.as_ref()).is_some_and(|control| control.admit(|| ()).is_none()) {
+        return (StatusCode::OK, Json(json!({"ok":false,"is_error":true,"output":"NOT_STARTED: original run is no longer admitting tools"})));
+    }
     let readonly = reg.tool_runner.readonly_tool_access();
     let external_tool = readonly.is_none() && harness_tools::mcp::is_mcp_tool_name(&req.tool)
         && reg.tool_runner.mcp_tools_schema().iter().any(|tool| tool["name"] == req.tool);

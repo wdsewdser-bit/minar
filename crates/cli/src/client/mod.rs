@@ -719,12 +719,14 @@ async fn turn(
                             written_live_revs.remove(id);
                         }
                     }
-                    if kind == "run.started" && data["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id == &input_id)) {
+                    if (kind == "run.started" && data["input_ids"].as_array().is_some_and(|ids|ids.iter().any(|id|id == &input_id)))
+                        || (kind == "input.delivered" && data["input_id"] == input_id) {
                         output.run = Some(string(data,"run_id"));
                         if output.stopped { endpoint.mutate(rpc, "turn.interrupt", json!({"session_id":sid,"run_id":output.run})).await?; }
                     }
                     if kind == "input.rejected" && data["input_id"] == input_id { return Err(Error::client(format!("Input rejected: {}", one_line(&string(data,"reason"))))); }
                     if kind == "input.cancelled" && data["input_id"] == input_id { return Ok(130); }
+                    if kind == "input.uncertain" && data["input_id"] == input_id { return Err(Error::client("Input delivery was not confirmed; it was not retried")); }
                     if output.run.is_none() { continue; }
                     // Durable events carry run_id at the top level; permission events do not.
                     if let Some(run) = params["run_id"].as_str().or_else(||data["run_id"].as_str()) { if Some(run) != output.run.as_deref() { continue; } }

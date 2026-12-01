@@ -2793,6 +2793,75 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
 }
 
 #[tokio::test]
+async fn steer_waits_for_unsafe_tool_but_skips_the_unopened_batch_tail() {
+    use harness_runtime::{InputDisposition, InputPolicy};
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("kept result")));
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_scripts([
+        FakeStepScript::tool_calls(vec![(CallId::new("one"), "external".into(), json!({})),(CallId::new("two"), "external".into(), json!({}))]),
+        FakeStepScript::text("new run"),
+    ]);
+    let cfg = SessionActorConfig::new(SessionId::new("steer-unsafe"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+    let entered = started.notified();
+    let old = actor.submit_turn_channel(TurnRequest::new("first")).await.unwrap();
+    entered.await;
+    let (disposition, prepare, next) = actor.admit_turn(TurnRequest::new("steer"), InputPolicy::Steer).await.unwrap();
+    assert_eq!(actor.snapshot().await.unwrap().pending_turns, 1);
+    assert_eq!(backend.recorded_requests().len(), 1);
+    release.notify_one();
+    let old = tokio::time::timeout(Duration::from_secs(3), old).await.expect("unopened call must not run").unwrap().unwrap();
+    assert!(old.events.iter().any(|e| matches!(e, PersistentEvent::RunFinished { reason, .. } if reason == "user_steered")));
+    assert_eq!(old.tool_outputs[0].output, "kept result");
+    assert!(old.tool_outputs[1].is_error);
+    assert_eq!(disposition.await.unwrap(), InputDisposition::Prepare);
+    prepare.send(TurnRequest::new("steer")).unwrap();
+    assert_ne!(next.await.unwrap().unwrap().run_id, old.run_id);
+}
+
+#[tokio::test]
+async fn accepted_queue_inputs_follow_the_whole_batch_in_fifo_order() {
+    use harness_runtime::{InputDisposition, InputPolicy};
+    use harness_types::Block;
+    let started = Arc::new(Notify::new());
+    let release = Arc::new(Notify::new());
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::default()));
+    backend.push_script(FakeStepScript::tool_calls(vec![
+        (CallId::new("a"), "read".into(), json!({})),
+        (CallId::new("b"), "read".into(), json!({})),
+    ]));
+    backend.push_script(FakeStepScript::text("finished"));
+    let cfg = SessionActorConfig::new(SessionId::new("fifo"), HarnessFeatures::default(), test_router_config(Tier::Low));
+    let tools = Arc::new(BarrierToolRunner::new(started.clone(), release.clone(), ToolExecResult::ok_readonly("ok")));
+    let actor = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+    let first_started = started.notified();
+    let output = actor.submit_turn_channel(TurnRequest::new("initial")).await.unwrap();
+    first_started.await;
+    let (a, _, _) = actor.admit_turn(TurnRequest::new("queued A").with_input_id("A"), InputPolicy::Queue).await.unwrap();
+    let (b, _, _) = actor.admit_turn(TurnRequest::new("queued B").with_input_id("B"), InputPolicy::Queue).await.unwrap();
+    let second_started = started.notified();
+    release.notify_one();
+    second_started.await;
+    assert_eq!(backend.recorded_requests().len(), 1);
+    release.notify_one();
+    assert_eq!(a.await.unwrap(), InputDisposition::Injected);
+    assert_eq!(b.await.unwrap(), InputDisposition::Injected);
+    let outcome = output.await.unwrap().unwrap();
+    let requests = backend.recorded_requests();
+    assert_eq!(requests.len(), 2);
+    assert_eq!(requests[0].run_id, requests[1].run_id);
+    let tail: Vec<_> = requests[1].messages.iter().flat_map(|m| &m.blocks).filter_map(|block| match block {
+        Block::ToolResult { call_id, .. } => Some(call_id.as_str()),
+        Block::Text { text } if text.starts_with("queued") => Some(text.as_str()),
+        _ => None,
+    }).collect();
+    assert_eq!(tail, ["a", "b", "queued A", "queued B"]);
+    assert_eq!(outcome.status, RunStatus::Succeeded);
+}
+
+#[tokio::test]
 async fn queue_capacity_limit_and_shutdown_or_drop_reject_pending_and_abort_inflight() {
     {
         let started = Arc::new(Notify::new());

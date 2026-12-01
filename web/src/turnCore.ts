@@ -333,6 +333,32 @@ export function runIdsByUserTurn(events: DurableEvent[]): Map<string, string> {
   return map;
 }
 
+/** Delivery belongs to the input card, not ownership of the assistant, tools or usage. */
+export function inputDeliveryByMessage(events: DurableEvent[]): Map<string, { label: string; runId?: string }> {
+  const byInput = new Map<string, string>();
+  const status = new Map<string, { label: string; runId?: string }>();
+  for (const event of [...events].sort((a, b) => compareDecimal(a.seq, b.seq))) {
+    const data = event.data;
+    const inputId = typeof data.input_id === "string" ? data.input_id : "";
+    if (event.type === "input.enqueued" && inputId && data.role !== "system_notification") {
+      const id = String(data.message_id ?? inputId);
+      byInput.set(inputId, id);
+      if (data.requested_delivery === "steer") status.set(id, { label: "插话 · 等待当前回合到安全边界，不停止工具" });
+      else if (data.requested_delivery === "queue") status.set(id, { label: "已排队" });
+    } else if (event.type === "run.started" && Array.isArray(data.input_ids)) {
+      for (const input of data.input_ids) { const id = byInput.get(String(input)); if (id) status.delete(id); }
+    } else if (["input.delivered", "input.uncertain", "input.cancelled"].includes(event.type)) {
+      const id = byInput.get(inputId) ?? (typeof data.message_id === "string" ? data.message_id : undefined);
+      if (!id) continue;
+      if (event.type === "input.cancelled") status.set(id, { label: "未投递" });
+      else if (event.type === "input.uncertain") status.set(id, { label: "投递未确认 · 不会自动重发", runId: event.run_id });
+      else if (data.effective_at === "next_step") status.set(id, { label: "已注入当前回合", runId: event.run_id });
+      else status.delete(id);
+    }
+  }
+  return status;
+}
+
 /** 12300 → 12.3k；800 → 800；1.2M 同理 / Compact token counts with one decimal under 100k. */
 export function fmtUsageTokens(n: number): string {
   if (!Number.isFinite(n)) return "—";

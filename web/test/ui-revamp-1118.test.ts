@@ -3,7 +3,23 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
-import { contextRingInfo, selectContextUsage, eventsByTurn, parseContextWindowInput, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
+import { contextRingInfo, selectContextUsage, eventsByTurn, inputDeliveryByMessage, runIdsByUserTurn, parseContextWindowInput, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
+
+test("replay associates injected input without duplicating the owning turn", () => {
+  const event = (seq: number, type: string, data: Record<string, unknown>) => ({
+    seq: String(seq), gseq: String(seq), event_id: String(seq), stream_id: "s", type,
+    event_version: 1, at_ms: 0, run_id: "run", data,
+  });
+  const first = event(1, "input.enqueued", {input_id: "a", message_id: "u1"});
+  const started = event(2, "run.started", {input_ids: ["a"]});
+  const queued = event(3, "input.enqueued", {input_id: "b", message_id: "u2", requested_delivery: "queue"});
+  const steer = event(4, "input.enqueued", {input_id: "c", message_id: "u3", requested_delivery: "steer"});
+  const delivered = event(5, "input.delivered", {input_id: "b", message_id: "u2", run_id: "run", effective_at: "next_step"});
+  const history = [delivered, queued, first, steer, started];
+  assert.deepEqual(inputDeliveryByMessage(history).get("u2"), {label: "已注入当前回合", runId: "run"});
+  assert.match(inputDeliveryByMessage(history).get("u3")!.label, /等待当前回合到安全边界/);
+  assert.deepEqual([...runIdsByUserTurn(history)], [["u1", "run"]]);
+});
 
 test("restored usage wins over replay, but later settled readings can decrease", () => {
   const restored = { context_tokens: 112212, context_window: 256000, context_window_source: "model" as const,

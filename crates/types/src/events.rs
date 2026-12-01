@@ -183,9 +183,14 @@ impl Message {
             })
     }
 
+    /// A step injection is a real user message, but not a new cache/turn anchor.
+    pub fn starts_user_turn(&self) -> bool {
+        self.is_real_user_input() && !self.native_items.iter().any(|item| item.backend == "harness" && item.kind == "step_input")
+    }
+
     /// Start of the active user turn; preserve all thinking if no user input is visible.
     pub fn active_user_turn_start(messages: &[Self]) -> usize {
-        messages.iter().rposition(Self::is_real_user_input).unwrap_or(0)
+        messages.iter().rposition(Self::starts_user_turn).unwrap_or(0)
     }
 }
 
@@ -528,11 +533,25 @@ pub enum PersistentEvent {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         model_id: Option<String>,
     },
+    #[serde(rename = "input.dispatching")]
+    InputDispatching {
+        input_id: InputId,
+        run_id: RunId,
+        message_id: MessageId,
+        step_id: StepId,
+        segment_ref: BlobRef,
+    },
+    #[serde(rename = "input.uncertain")]
+    InputUncertain { input_id: InputId, run_id: RunId, step_id: StepId },
     #[serde(rename = "input.delivered")]
     InputDelivered {
         input_id: InputId,
         run_id: RunId,
         effective_at: EffectiveAt,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        message_id: Option<MessageId>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        step_id: Option<StepId>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         backend_ack_ref: Option<String>,
     },

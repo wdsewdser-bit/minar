@@ -365,6 +365,7 @@ export class ClaudeBridgeSession {
     this.enableThinkingTailStrip = options.enableThinkingTailStrip ?? false;
     this.transcriptPath = options.transcriptPath || null;
     this.transcriptResolver = options.transcriptResolver || null;
+    this.batchTranscriptTimeoutMs = options.batchTranscriptTimeoutMs ?? 10_000;
     this.backupDir = options.backupDir || null;
     this.env = options.env || {};
     this.channel = options.channel ?? claudeChannel();
@@ -974,6 +975,7 @@ export class ClaudeBridgeSession {
         : undefined),
       streamingInput: Array.isArray(prompt) || (params.streaming_input ?? true),
       contextHandoff: params.context_handoff,
+      inputBoundaryEndpoint: params.input_boundary_endpoint,
       pollQuota: params.poll_quota !== false,
       legacyQuotaResultPoll: params.poll_quota === undefined,
       quotaRunId,
@@ -1267,6 +1269,35 @@ export class ClaudeBridgeSession {
 
     const resolvedCli = interactive ? this.cliExecutable : this.#resolvedSdkExecutable();
 
+    const hooks = control?.hooks ?? {};
+    const windowBatch = hooks.PostToolBatch?.[0];
+    let requestedStop = false;
+    let stoppedBatch = null;
+    const tryBatchStop = async () => {
+      const turn = this.activeTurn;
+      const active = () => this.#turnGeneration === turnGen && turn && turn === this.activeTurn && !turn.interrupted && !turn.windowTransition;
+      if (!active()) return false;
+      let waiting = false;
+      const token = p.mcpServers?.harness?.env?.HARNESS_MCP_TOKEN;
+      if (p.inputBoundaryEndpoint && token) {
+        try {
+          const res = await fetch(p.inputBoundaryEndpoint, { headers: { 'x-harness-mcp-token': token }, signal: AbortSignal.timeout(1000) });
+          waiting = res.ok && (await res.json()).waiting === true;
+        } catch { /* If the host cannot confirm, keep normal next-turn delivery. */ }
+      }
+      if (!waiting || !active()) return false;
+      requestedStop = true;
+      return true;
+    };
+    const stop = { continue: false, stopReason: 'Harness user input waiting at a completed tool batch' };
+    const batchHook = async (...args) => {
+      // A subagent's completed batch is not the parent SDK turn's boundary.
+      if (args[0]?.agent_id) return {};
+      if (await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
+      const decision = await windowBatch?.hooks[0](...args) ?? {};
+      if (windowBatch && decision.continue !== false && await tryBatchStop()) { stoppedBatch = args[0] ?? {}; return stop; }
+      return decision;
+    };
     const sdkOptions = buildSdkOptions({
       cwd: this.cwd,
       model: p.model,
@@ -1282,7 +1313,7 @@ export class ClaudeBridgeSession {
       env: { ...this.env, ...(p.env || {}) },
       channel: this.channel,
       abortController,
-      ...(control ? { hooks: control.hooks } : {}),
+      ...(!interactive ? { hooks: { ...hooks, PostToolBatch: [{ ...windowBatch, hooks: [batchHook] }] } } : {}),
       stderr: (chunk) => {
         if (!detached && chunk && chunk.trim()) {
           this.emit('stderr', { text: chunk });
@@ -1337,7 +1368,18 @@ export class ClaudeBridgeSession {
         if (this.#turnGeneration !== turnGen) break;
         if (accepted) {
           if (startupTimer) clearTimeout(startupTimer);
-          this.#handleStreamMessage(msg);
+          // The batch hook is a dispatch barrier, not a transcript commit. Report
+          // a boundary end only on the matching successful SDK result.
+          const boundaryEnd = resultAt !== null && requestedStop && !this.activeTurn?.interrupted &&
+            msg.subtype === 'success' && msg.is_error === false && msg.stop_reason === 'tool_use';
+          // The next turn resumes this native session: wait until the stopped
+          // batch's tool results are on disk, or say explicitly that they are not.
+          if (boundaryEnd && !await this.#awaitBatchTranscript(stoppedBatch)) {
+            this.emit('warning', { code: 'BATCH_TRANSCRIPT_UNCONFIRMED', message: 'Stopped tool batch was not confirmed in the native transcript before resume',
+              details: { timeout_ms: this.batchTranscriptTimeoutMs } });
+          }
+          if (this.#turnGeneration !== turnGen) break;
+          this.#handleStreamMessage(boundaryEnd ? { ...msg, harness_batch_boundary_end: true } : msg);
         }
         if (resultAt !== null) {
           receivedResult = true;
@@ -1373,6 +1415,32 @@ export class ClaudeBridgeSession {
     ) {
       if (interactive) throw new BridgeError('PTY_EOF_WITHOUT_RESULT', 'Interactive Claude CLI ended without a result event');
       throw new BridgeError('SDK_EOF_WITHOUT_RESULT', 'Agent SDK stream ended without a result event');
+    }
+  }
+
+  /** True once every tool_result of the stopped batch is in a complete transcript tail. */
+  async #awaitBatchTranscript(batch) {
+    const ids = (batch?.tool_calls ?? []).map((c) => c?.tool_use_id).filter(Boolean);
+    const file = batch?.transcript_path || this.transcriptPath ||
+      (this.transcriptResolver ? this.transcriptResolver(batch?.session_id || this.sessionId, this.cwd) : null);
+    if (!file || !ids.length) return false;
+    const deadline = Date.now() + this.batchTranscriptTimeoutMs;
+    for (;;) {
+      try {
+        const raw = await fs.promises.readFile(file, 'utf8');
+        if (raw.endsWith('\n')) {
+          const seen = new Set();
+          for (const line of raw.split('\n')) {
+            if (!line.trim()) continue;
+            let row; try { row = JSON.parse(line); } catch { continue; }
+            const content = row?.type === 'user' && Array.isArray(row.message?.content) ? row.message.content : [];
+            for (const block of content) if (block?.type === 'tool_result') seen.add(block.tool_use_id);
+          }
+          if (ids.every((id) => seen.has(id))) return true;
+        }
+      } catch { /* not created yet */ }
+      if (Date.now() >= deadline) return false;
+      await new Promise((resolve) => setTimeout(resolve, 50));
     }
   }
 
@@ -1659,6 +1727,7 @@ export class ClaudeBridgeSession {
       system_fingerprint: turn?.systemFingerprint,
       session_id: this.sessionId,
       is_error: Boolean(turn?.resultEvent?.is_error),
+      ...(turn?.resultEvent?.harness_batch_boundary_end ? { batch_boundary_end: true } : {}),
       ...(this.channel === INTERACTIVE && turn?.interrupted ? { interrupted:true } : {}),
       result_text: turn?.resultEvent?.result ?? null,
       usage,

@@ -155,6 +155,7 @@ pub struct ClaudeTurnOptions {
     pub enable_thinking_tail_strip: Option<bool>,
     pub cache_ttl_secs:Option<u64>,
     pub context_handoff: Option<ClaudeContextHandoff>,
+    pub input_boundary_endpoint: Option<String>,
 }
 
 impl Default for ClaudeTurnOptions {
@@ -174,6 +175,7 @@ impl Default for ClaudeTurnOptions {
             enable_thinking_tail_strip: None,
             cache_ttl_secs:None,
             context_handoff:None,
+            input_boundary_endpoint: None,
         }
     }
 }
@@ -919,7 +921,7 @@ impl ClaudeStreamParser {
                         } else {
                             let fin = ModelEvent::Finished {
                                 finish_reason: "stop".to_owned(),
-                                native_finish_reason: Some("success".to_owned()),
+                                native_finish_reason: Some(if data["batch_boundary_end"].as_bool() == Some(true) { "harness_batch_boundary_end" } else { "success" }.to_owned()),
                             };
                             if self.defer_finished_until_idle {
                                 self.pending_finished = Some(fin);
@@ -1211,11 +1213,11 @@ impl ClaudeStreamParser {
                         }
                     }
                 }
-                let native_finish = v
-                    .get("stop_reason")
-                    .or_else(|| v.get("subtype"))
-                    .and_then(Value::as_str)
-                    .map(str::to_owned);
+                let native_finish = if v["harness_batch_boundary_end"].as_bool() == Some(true) {
+                    Some("harness_batch_boundary_end".to_owned())
+                } else {
+                    v.get("stop_reason").or_else(|| v.get("subtype")).and_then(Value::as_str).map(str::to_owned)
+                };
                 let fin = ModelEvent::Finished {
                     finish_reason: "stop".to_owned(),
                     native_finish_reason: native_finish,
@@ -2869,6 +2871,7 @@ impl ClaudeBridge {
             }
             if let Some(ttl)=options.cache_ttl_secs {turn_params["env"]=json!({"CLAUDE_CODE_PROMPT_CACHE_TTL":if ttl==3600{"1h"}else{"5m"}});}
             if let Some(handoff)=options.context_handoff.as_ref().filter(|_| channel != ClaudeChannel::InteractiveCli) { turn_params["context_handoff"]=handoff.0.clone(); }
+            if let Some(endpoint) = &options.input_boundary_endpoint { turn_params["input_boundary_endpoint"] = json!(endpoint); }
             if let Some(eff) = effort_opt {
                 turn_params["effort"] = json!(eff);
             }
@@ -3111,6 +3114,7 @@ impl ClaudeBridge {
                                 let can_strip = channel != ClaudeChannel::InteractiveCli && config.enable_thinking_tail_strip
                                     && strip_for_turn
                                     && config.auto_strip_tail_on_idle
+                                    && !matches!(&parser.pending_finished, Some(ModelEvent::Finished { native_finish_reason: Some(reason), .. }) if reason == "harness_batch_boundary_end")
                                     && session_entry_bg.apply_capabilities(live_caps).can_tail_strip_thinking;
                                 if can_strip && !was_cancelled {
                                     if let Some(csid) = parser.claude_session_id() {

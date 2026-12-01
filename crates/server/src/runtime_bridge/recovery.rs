@@ -2,6 +2,43 @@
 use super::*;
 
 impl RuntimeService {
+    /// Restore only previously accepted inputs for which no run or dispatch was started.
+    pub(super) fn resume_pending_inputs(&self) -> Result<()> {
+        let pending = self.store.read_with(|db| {
+            let mut q = db.prepare("SELECT e.stream_id,e.payload_json FROM event e JOIN session s ON s.id=e.stream_id
+                WHERE e.type='input.enqueued' AND s.state<>'deleted' AND json_extract(e.payload_json,'$.admission_version')=1
+                AND NOT EXISTS (SELECT 1 FROM event d WHERE d.stream_id=e.stream_id AND d.seq>e.seq AND (
+                    (d.type IN ('input.dispatching','input.delivered','input.uncertain','input.cancelled')
+                    AND json_extract(d.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))
+                    OR (d.type='run.started' AND EXISTS (SELECT 1 FROM json_each(d.payload_json,'$.input_ids') j
+                        WHERE j.value=json_extract(e.payload_json,'$.input_id')))))
+                ORDER BY e.stream_id,e.seq")?;
+            let rows = q.query_map([], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>,_>>()?)
+        })?;
+        for (sid, body) in pending {
+            let body: Value = serde_json::from_str(&body)?;
+            let id = body["input_id"].as_str().ok_or_else(Error::invalid)?;
+            let restore = || -> Result<()> {
+                let hash = body["content_ref"]["blake3"].as_str().ok_or_else(Error::invalid)?;
+                let bytes = self.store.get_blob(hash)?.ok_or_else(Error::not_found)?;
+                let blocks: Vec<Block> = serde_json::from_slice(&bytes)?;
+                let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks)).with_input_id(id).with_content(blocks);
+                request.accepted_message_id = Some(harness_types::MessageId::new(body["message_id"].as_str().ok_or_else(Error::invalid)?));
+                request.override_selector = serde_json::from_value(body["override_selector"].clone())?;
+                let device = DeviceId::new(body["device_id"].as_str().ok_or_else(Error::invalid)?);
+                let handle = self.ensure_session(&sid)?;
+                self.schedule_accepted_input(&sid, handle, request, harness_runtime::InputPolicy::NextTurn,
+                    device, body["skip_prefetch"].as_bool() == Some(true))
+            };
+            if let Err(error) = restore() {
+                append_observed_event(&self.dispatcher, &sid, "input.cancelled", None,
+                    json!({"input_id":id,"reason":format!("restart admission: {error}")}), None, auth::now_ms());
+            }
+        }
+        Ok(())
+    }
+
     /// Atomically retire abandoned runs/approvals. Re-running emits no duplicate events.
     /// Only call for the whole store at startup, or a session known to have no live work.
     pub(super) fn recover_interrupted(&self, session: Option<&str>) -> Result<()> {
@@ -33,6 +70,19 @@ impl RuntimeService {
                     if !finished {
                         events.push((sid.clone(),"run.finished".into(),Some(rid.clone()),json!({"run_id":rid,"status":"cancelled","reason":reason,"retryable":true,"cancelled_pending_input_ids":[]}),format!("evt_restart_{sid}_{rid}")));
                     }
+                }
+            }
+            {
+                let mut q = tx.prepare("SELECT e.stream_id,e.run_id,e.event_id,e.payload_json FROM event e
+                    WHERE e.type='input.dispatching' AND (?1 IS NULL OR e.stream_id=?1)
+                      AND NOT EXISTS (SELECT 1 FROM event r WHERE r.stream_id=e.stream_id
+                      AND r.type IN ('input.delivered','input.uncertain')
+                      AND json_extract(r.payload_json,'$.input_id')=json_extract(e.payload_json,'$.input_id'))")?;
+                let rows = q.query_map([&session], |r| Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,String>(3)?)))?;
+                for row in rows {
+                    let (sid, rid, source, body) = row?;
+                    let body: Value = serde_json::from_str(&body)?;
+                    events.push((sid,"input.uncertain".into(),Some(rid.clone()),json!({"input_id":body["input_id"],"run_id":rid,"step_id":body["step_id"]}),format!("evt_restart_{source}")));
                 }
             }
             for (sid, kind, run, payload, id) in events {

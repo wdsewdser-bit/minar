@@ -328,9 +328,31 @@ impl ToolRunner for SessionToolRunner {
         run: &RunId,
         call_id: CallId,
         name: String,
-        mut input: Value,
+        input: Value,
         cancel: CancellationToken,
     ) -> BoxFuture<ToolExecResult> {
+        self.execute_owned_turn(run, call_id, name, input, cancel, None)
+    }
+
+    fn execute_in_turn_controlled(&self, run: &RunId, call_id: CallId, name: String, input: Value,
+        cancel: CancellationToken, control: Arc<harness_runtime::TurnInputControl>) -> BoxFuture<ToolExecResult> {
+        self.execute_owned_turn(run, call_id, name, input, cancel, Some(control))
+    }
+
+    fn execute(
+        &self,
+        call_id: CallId,
+        name: String,
+        input: Value,
+        cancel: CancellationToken,
+    ) -> BoxFuture<ToolExecResult> {
+        self.execute_checked(call_id, name, input, cancel)
+    }
+}
+
+impl SessionToolRunner {
+    fn execute_owned_turn(&self, run: &RunId, call_id: CallId, name: String, mut input: Value,
+        cancel: CancellationToken, control: Option<Arc<harness_runtime::TurnInputControl>>) -> BoxFuture<ToolExecResult> {
         use crate::agy_mcp::jobs;
         if let Some(child) = self.api_child.clone() {
             let allowed = !matches!(name.as_str(), "subagent" | "report" | "effort")
@@ -359,7 +381,7 @@ impl ToolRunner for SessionToolRunner {
             return self.execute(call_id, name, input, cancel);
         }
         let runner: Arc<dyn ToolRunner> = Arc::new(self.clone());
-        let turn = jobs::TurnJobs::new(run.to_string(), &cancel);
+        let turn = jobs::TurnJobs::new(run.to_string(), &cancel).with_input_control(control);
         Box::pin(async move {
             match jobs::dispatch(runner.clone(), Some(&turn), &call_id, &name, &mut input,
                 cancel.clone(), jobs::auto_background_after()).await {
@@ -369,7 +391,7 @@ impl ToolRunner for SessionToolRunner {
         })
     }
 
-    fn execute(
+    fn execute_checked(
         &self,
         call_id: CallId,
         name: String,
@@ -763,6 +785,8 @@ impl SessionToolRunner {
                 let bridge_origin = running_job.as_ref().map(|job| (job.id.clone(), job.origin.clone()));
                 let managed_timeout_ms = bridge_origin.as_ref().and(timeout_ms);
                 let terminal = running_job.as_ref().map(|job| job.exec_status.clone());
+                let job_execution = running_job.as_ref().map(|job| job.execution.clone());
+                let pinned_policy = job_execution.as_ref().map(|_| policy.clone());
 
                 let worker_features = features.clone();
                 let worker_browser = self_subagent.browser.clone();
@@ -785,6 +809,8 @@ impl SessionToolRunner {
                         session_id: session_id_clone,
                         call_id: call_id_str.clone(),
                         policy: policy_lock,
+                        job_execution,
+                        pinned_policy,
                         permissions: permissions_clone,
                         gateway: Arc::clone(&gateway_clone),
                         browser: worker_browser,

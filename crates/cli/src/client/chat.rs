@@ -169,7 +169,16 @@ pub(super) async fn chat(rpc: &mut Rpc, input: &mut Input, sid: &str) -> Result<
                                 }
                             }
                         }
-                        if params["type"]=="input.cancelled" && pending_input.as_deref()==params["data"]["input_id"].as_str() {pending_input=None;}
+                        if pending_input.as_deref() == params["data"]["input_id"].as_str() {
+                            match params["type"].as_str() {
+                                Some("input.delivered") => {
+                                    pending_input = None;
+                                    if interrupted { rpc.mutate("turn.interrupt", json!({"session_id":sid,"run_id":params["data"]["run_id"]})).await?; }
+                                }
+                                Some("input.cancelled" | "input.uncertain") => pending_input = None,
+                                _ => {}
+                            }
+                        }
                         if params["type"]=="run.finished" {eprint!("> ");}
                     }
                     "stream.snapshot" if params["session_id"]==sid => {view.live(params, false)?;}

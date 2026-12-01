@@ -360,6 +360,12 @@ impl SessionRunCodeHost {
             return gw.evidence_slice_from_args_with_caller(Some(&self.session_id), &args, "ptc");
         }
         if matches!(tool, "browser" | "h.browser") {
+            if let Some(execution) = &self.job_execution {
+                execution.block_steer();
+                if execution.was_steered() {
+                    return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot enter the browser approval flow".into()));
+                }
+            }
             return browser::call_sync(self, args, cancel);
         }
         if matches!(tool, "bash" | "h.bash") && (args.get("background").is_some_and(|value| value != false) || args.get("foreground_wait_ms").is_some()) {
@@ -387,15 +393,25 @@ impl SessionRunCodeHost {
             }
         }
 
+        let execution = self.job_execution.as_ref();
+        if let Some(execution) = &execution {
+            if is_mutating_tool(tool) && !matches!(name, "bash") { execution.block_steer(); }
+        }
         if is_mutating_tool(tool) {
+            let _approval_fence = execution.as_ref().map(|e| e.protect_from_steer());
+            let detached = execution.as_ref().is_some_and(|e| e.was_steered());
             let action = canonical_permission_action(tool);
-            let always = self.permissions.has_always_rule(&self.session_id, tool)
-                || self.permissions.has_always_rule(&self.session_id, action);
-            let policy = self.policy.lock().expect("policy").clone();
+            let always = !detached && (self.permissions.has_always_rule(&self.session_id, tool)
+                || self.permissions.has_always_rule(&self.session_id, action));
+            let policy = if detached { self.pinned_policy.clone().unwrap_or_else(|| "deny_unapproved".into()) }
+                else { self.policy.lock().expect("policy").clone() };
             if policy != "auto_approve"
                 && !(policy == "auto_edits" && is_file_write_tool(tool))
                 && !always
             {
+                if detached {
+                    return Err(ToolsError::PermissionDenied("PERMISSION_DENIED: a steered job cannot acquire new foreground approval".into()));
+                }
                 if policy == "deny_unapproved" {
                     return Err(ToolsError::PermissionDenied(format!(
                         "PERMISSION_DENIED: policy '{}' forbids unapproved '{tool}'",
@@ -525,8 +541,9 @@ impl SessionRunCodeHost {
         let val = result?;
         // h.read 已成功返回，才计入本回合的读取观察。
         // Count h.read only after it returned successfully.
-        self.observations
-            .record_read_tool_call(tool, &recorded_args);
+        if !self.job_execution.as_ref().is_some_and(|e| e.was_steered()) {
+            self.observations.record_read_tool_call(tool, &recorded_args);
+        }
         if is_mutating_tool(tool) {
             let bash_aborted = matches!(tool, "bash" | "h.bash") && val["status"] != "succeeded";
             if !bash_aborted && gateway_slump_signal(tool, Ok(&val)).is_none() {

@@ -41,7 +41,29 @@ impl JobOutputTail {
 /// The underlying execution stops being promotable once it returns or its hard
 /// clock runs out, even if process cleanup or tool settlement is still in flight.
 #[derive(Clone, Default)]
-pub struct JobExecution(Arc<Mutex<ExecutionPhase>>);
+pub struct JobExecution(Arc<Mutex<Execution>>);
+
+#[derive(Default)]
+struct Execution {
+    phase: ExecutionPhase,
+    steer_blocked: bool,
+    protection: usize,
+    steered: bool,
+}
+
+pub struct SteerProtection(JobExecution);
+impl Drop for SteerProtection {
+    fn drop(&mut self) { self.0.0.lock().unwrap().protection -= 1; }
+}
+
+impl JobExecution {
+    pub fn protect_from_steer(&self) -> SteerProtection {
+        self.0.lock().unwrap().protection += 1;
+        SteerProtection(self.clone())
+    }
+    pub fn block_steer(&self) { self.0.lock().unwrap().steer_blocked = true; }
+    pub fn was_steered(&self) -> bool { self.0.lock().unwrap().steered }
+}
 
 #[derive(Default)]
 enum ExecutionPhase {
@@ -55,7 +77,7 @@ pub(crate) struct JobExecutionGuard(JobExecution);
 
 impl Drop for JobExecutionGuard {
     fn drop(&mut self) {
-        *self.0.0.lock().unwrap() = ExecutionPhase::Finished;
+        self.0.0.lock().unwrap().phase = ExecutionPhase::Finished;
     }
 }
 
@@ -125,7 +147,7 @@ impl CancelToken {
 
     pub(crate) fn start_job_execution(&self, deadline: Instant) -> Option<JobExecutionGuard> {
         let execution = self.execution.as_ref()?;
-        *execution.0.lock().unwrap() = ExecutionPhase::RunningUntil(deadline);
+        execution.0.lock().unwrap().phase = ExecutionPhase::RunningUntil(deadline);
         Some(JobExecutionGuard(execution.clone()))
     }
 
@@ -452,13 +474,22 @@ impl JobRegistry {
         if entry.background { return Ok(true); }
         let Some(run) = entry.origin_run.as_ref() else { return Ok(false); };
         if entry.record.state.is_terminal() || entry.cancel.is_cancelled() { return Ok(false); }
-        if let Some(execution) = &entry.cancel.execution {
-            match *execution.0.lock().unwrap() {
+        let execution = entry.cancel.execution.clone();
+        let mut execution = execution.as_ref().map(|e| e.0.lock().unwrap());
+        if reason == "user_steer" && execution.as_ref().is_none_or(|e| e.steer_blocked || e.protection > 0
+            || !matches!(e.phase, ExecutionPhase::RunningUntil(deadline) if Instant::now() < deadline)) {
+            return Ok(false);
+        }
+        if let Some(execution) = &execution {
+            match execution.phase {
                 ExecutionPhase::Finished => return Ok(false),
                 ExecutionPhase::RunningUntil(deadline) if Instant::now() >= deadline => return Ok(false),
                 _ => {}
             }
         }
+        // The user-steer safety check shares a lock with nested permission and
+        // file-transaction admission until ownership is durable.
+        if reason != "user_steer" { execution = None; }
         let (Some(store), Some(ctx)) = (&self.store, self.session_ctx.lock().unwrap().clone()) else { return Ok(false); };
         {
             let sid = ctx.session_id.to_string();
@@ -478,6 +509,8 @@ impl JobRegistry {
             })?;
             if !persisted { return Ok(false); }
         }
+        if let Some(execution) = execution.as_mut() { execution.steered = true; }
+        drop(execution);
         entry.background = true;
         let snapshot = entry.record.clone();
         let run = run.clone();

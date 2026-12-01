@@ -27,11 +27,17 @@ tokio::task_local! { pub(crate) static RUNNING_JOB: RunningJob; }
 pub(crate) struct TurnJobs {
     run_id: String,
     parent: CancellationToken,
+    pub(super) input_control: Option<Arc<harness_runtime::TurnInputControl>>,
 }
 
 impl TurnJobs {
     pub(crate) fn new(run_id: String, parent: &CancellationToken) -> Self {
-        Self { run_id, parent: parent.clone() }
+        Self { run_id, parent: parent.clone(), input_control: None }
+    }
+
+    pub(crate) fn with_input_control(mut self, input_control: Option<Arc<harness_runtime::TurnInputControl>>) -> Self {
+        self.input_control = input_control;
+        self
     }
 
     pub(super) fn run_id(&self) -> RunId { RunId::new(&self.run_id) }
@@ -189,10 +195,19 @@ pub(crate) async fn dispatch(
     let linked = token.clone();
     job_cancel.register_abort_hook(move || linked.cancel());
     let started = Instant::now();
-    let Some(id) = jobs.admit_bridge_call(
+    if args["squash_transaction"].as_bool() == Some(true) { execution.block_steer(); }
+    let admit = || jobs.admit_bridge_call(
         if name == "bash" { JobKind::Exec } else { JobKind::RunCode },
         command_summary(name, args).unwrap_or_else(|| name.to_owned()), job_cancel, &turn.run_id, call_id,
-    ) else { return fail("Managed queue is full or this tool call is already active; tool was not started"); };
+    );
+    let id = match &turn.input_control {
+        Some(control) => match control.admit(admit) {
+            Some(id) => id,
+            None => return fail("NOT_STARTED: run no longer admits foreground tools"),
+        },
+        None => admit(),
+    };
+    let Some(id) = id else { return fail("Managed queue is full or this tool call is already active; tool was not started"); };
     if explicit_bg {
         if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
         match jobs.promote_with_reason(&id, "explicit") {
@@ -235,14 +250,27 @@ pub(crate) async fn dispatch(
         worker_jobs.finish_job_with_result(&worker_id, state, exit, Vec::new(), None, Some(output), result.applied_file_changes);
         result
     });
+    let mut reason = "explicit";
     if !explicit_bg {
-        tokio::select! {
+        let steered = async {
+            let Some(control) = &turn.input_control else { return std::future::pending::<()>().await; };
+            let mut events = control.subscribe();
+            loop {
+                if events.borrow_and_update().steer { break; }
+                if events.changed().await.is_err() { return; }
+            }
+        };
+        reason = tokio::select! {
             biased;
             outcome = &mut worker => return Some((outcome.unwrap_or_else(|_| failure("Tool worker failed")), false)),
-            _ = tokio::time::sleep_until(started + wait_budget) => {},
-        }
+            _ = steered => "user_steer",
+            _ = tokio::time::sleep_until(started + wait_budget) => "foreground_timeout",
+        };
         if cancel.is_cancelled() || turn.parent.is_cancelled() { jobs.cancel_if_foreground(&id); }
-        match jobs.promote_with_reason(&id, "foreground_timeout") {
+        let promotion = if reason == "user_steer" {
+            turn.input_control.as_ref().and_then(|control| control.promote(|| jobs.promote_with_reason(&id, reason))).unwrap_or(Ok(false))
+        } else { jobs.promote_with_reason(&id, reason) };
+        match promotion {
             Ok(true) => {},
             Ok(false) => return Some((worker.await.unwrap_or_else(|_| failure("Tool worker failed")), false)),
             Err(error) => {
@@ -252,8 +280,8 @@ pub(crate) async fn dispatch(
         }
     }
     Some((ToolExecResult::ok_readonly(json!({"job_id":id,"status":if explicit_bg { "queued" } else { "running" }, "background":true,
-        "promoted":!explicit_bg, "timed_out":!explicit_bg, "foreground_timed_out":!explicit_bg,
-        "detach_reason":if explicit_bg { "explicit" } else { "foreground_timeout" },
+        "promoted":!explicit_bg, "timed_out":reason == "foreground_timeout", "foreground_timed_out":reason == "foreground_timeout",
+        "detach_reason":reason,
         "origin_run_id":turn.run_id(), "elapsed_ms":started.elapsed().as_millis(),
         "output_summary":progress.summary(),
         "next":"Use job(action: status | wait | cancel, job_id) to query, get text output, or cancel. Completion can wake the session."}).to_string()), true))

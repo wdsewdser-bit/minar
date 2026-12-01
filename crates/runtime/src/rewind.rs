@@ -2926,6 +2926,126 @@ pub(crate) struct NotificationTurnCommit {
     pub quota_recovery_scheduled: bool,
 }
 
+// Both a turn seal and an in-flight step commit publish exactly the same canonical message format.
+macro_rules! append_canonical_message {
+    ($tx:ident, $root:ident, $sid:ident, $run:ident, $now:ident, $seq:ident, $max:ident, $events:ident, $msg:ident) => {{
+                $seq += 1;
+                $msg.seq = $seq;
+                let updated_bytes = serde_json::to_vec($msg)?;
+                let body_ref = insert_blob_in_tx!(
+                $tx,
+                $root,
+                    &updated_bytes,
+                    "application/json",
+                    $now
+                )?;
+                let ev_id = next_uid("ev-msg");
+                let note_ids: Vec<NoteId> = $msg
+                    .extracted_notes
+                    .iter()
+                    .enumerate()
+                    .map(|(i, _)| NoteId(format!("note-{}-{}", $msg.id.0, i + 1)))
+                    .collect();
+                let ev = PersistentEvent::MessageFinalized {
+                    message_id: $msg.id.clone(),
+                    role: $msg.role,
+                    content_ref: body_ref.clone(),
+                    extracted_notes: note_ids,
+                    finish: if $msg.complete { "stop" } else { "partial" }.to_string(),
+                    complete: $msg.complete,
+                };
+                let gseq = append_persistent_event_in_tx!(
+                    $tx,
+                    $sid.as_str(),
+                    $seq,
+                    ev_id.as_str(),
+                    $now,
+                    None::<&str>,
+                    Some($run.as_str()),
+                    ev
+                )?;
+                $max = $max.max(gseq);
+
+                let db_role = match $msg.role {
+                    Role::User => "user",
+                    Role::Assistant => "assistant",
+                    Role::Tool => "tool",
+                    Role::System => "system_squash",
+                };
+                $tx.execute(
+                    "INSERT OR IGNORE INTO message (
+                        id, session_id, run_id, role, finalized_seq, body_hash,
+                        skeletal_summary, is_pinned, complete, source_event_id, raw_thinking_tokens
+                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
+                     ON CONFLICT(id) DO UPDATE SET finalized_seq=excluded.finalized_seq,body_hash=excluded.body_hash,skeletal_summary=excluded.skeletal_summary,complete=excluded.complete,source_event_id=excluded.source_event_id,raw_thinking_tokens=excluded.raw_thinking_tokens",
+                    (
+                        $msg.id.as_str(),
+                        $sid.as_str(),
+                        db_role,
+                        $seq as i64,
+                        body_ref.blake3.as_str(),
+                        $msg.skeletal_summary.as_str(),
+                        i64::from($msg.is_pinned),
+                        i64::from($msg.complete),
+                        ev_id.as_str(),
+                        $msg.native_items.iter().rev().find(|i|i.kind=="token_usage")
+                            .and_then(|i|i.payload["reasoning_tokens"].as_u64()).unwrap_or(0).min(i64::MAX as u64) as i64,
+                    ),
+                )?;
+                $events.push(($seq, ev));
+    }};
+}
+
+/// Commit step delivery independently of the run's eventual checkpoint. No file
+/// cut, synthetic assistant message, epoch transition, or second usage entry.
+pub(crate) fn persist_input_dispatch(
+    store: &Store,
+    sid: SessionId,
+    run_id: RunId,
+    mut messages: Vec<Message>,
+    records: Vec<(harness_types::InputId, MessageId)>,
+    step_id: harness_types::StepId,
+    phase: crate::input_dispatch::DispatchPhase,
+) -> Result<(Vec<Message>, Vec<PersistentEvent>, u64), StoreError> {
+    store.write_with(move |tx, tx_root_dir| {
+        let now_ms = crate::actor::now_unix_ms_actor();
+        let mut next_seq: u64 = tx.query_row("SELECT last_seq FROM stream WHERE id=?1", [sid.as_str()], |r| r.get(0))?;
+        let mut max_gseq = 0;
+        let mut events_out = Vec::new();
+        let segment_ref = if phase == crate::input_dispatch::DispatchPhase::Claim {
+            Some(insert_blob_in_tx!(tx, tx_root_dir, &serde_json::to_vec(&messages)?, "application/json", now_ms)?)
+        } else { None };
+        if phase == crate::input_dispatch::DispatchPhase::Commit {
+            for msg in &mut messages {
+                append_canonical_message!(tx, tx_root_dir, sid, run_id, now_ms, next_seq, max_gseq, events_out, msg);
+            }
+        }
+        let _ = max_gseq;
+        for (input_id, message_id) in records {
+            let event = match &phase {
+                crate::input_dispatch::DispatchPhase::Claim => PersistentEvent::InputDispatching {
+                    input_id, run_id: run_id.clone(), message_id, step_id: step_id.clone(),
+                    segment_ref: segment_ref.clone().expect("claim has segment"),
+                },
+                crate::input_dispatch::DispatchPhase::Commit => PersistentEvent::InputDelivered {
+                    input_id, run_id: run_id.clone(), effective_at: harness_types::events::EffectiveAt::NextStep,
+                    message_id: Some(message_id), step_id: Some(step_id.clone()), backend_ack_ref: None,
+                },
+                crate::input_dispatch::DispatchPhase::Uncertain => PersistentEvent::InputUncertain {
+                    input_id, run_id: run_id.clone(), step_id: step_id.clone(),
+                },
+            };
+            next_seq += 1;
+            let ev_id = next_uid("ev-input");
+            append_persistent_event_in_tx!(tx, sid.as_str(), next_seq, ev_id.as_str(), now_ms,
+                None::<&str>, Some(run_id.as_str()), event)?;
+            events_out.push((next_seq, event));
+        }
+        tx.execute("UPDATE stream SET last_seq=?2 WHERE id=?1", (sid.as_str(), next_seq))?;
+        Ok((messages, events_out.into_iter().map(|(_, event)| event).collect(), next_seq))
+    })
+}
+
 pub(crate) fn persist_turn_commit_with_notifications(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
@@ -2998,70 +3118,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
             )? as u64;
 
             for msg in messages.iter_mut() {
-                next_seq += 1;
-                msg.seq = next_seq;
-                let updated_bytes = serde_json::to_vec(msg)?;
-                let body_ref = insert_blob_in_tx!(
-                tx,
-                tx_root_dir,
-                    &updated_bytes,
-                    "application/json",
-                    now_ms
-                )?;
-                let ev_id = next_uid("ev-msg");
-                let note_ids: Vec<NoteId> = msg
-                    .extracted_notes
-                    .iter()
-                    .enumerate()
-                    .map(|(i, _)| NoteId(format!("note-{}-{}", msg.id.0, i + 1)))
-                    .collect();
-                let ev = PersistentEvent::MessageFinalized {
-                    message_id: msg.id.clone(),
-                    role: msg.role,
-                    content_ref: body_ref.clone(),
-                    extracted_notes: note_ids,
-                    finish: if msg.complete { "stop" } else { "partial" }.to_string(),
-                    complete: msg.complete,
-                };
-                let gseq = append_persistent_event_in_tx!(
-                    tx,
-                    sid.as_str(),
-                    next_seq,
-                    ev_id.as_str(),
-                    now_ms,
-                    None::<&str>,
-                    Some(run_id.as_str()),
-                    ev
-                )?;
-                max_gseq = max_gseq.max(gseq);
-
-                let db_role = match msg.role {
-                    Role::User => "user",
-                    Role::Assistant => "assistant",
-                    Role::Tool => "tool",
-                    Role::System => "system_squash",
-                };
-                tx.execute(
-                    "INSERT OR IGNORE INTO message (
-                        id, session_id, run_id, role, finalized_seq, body_hash,
-                        skeletal_summary, is_pinned, complete, source_event_id, raw_thinking_tokens
-                     ) VALUES (?1, ?2, NULL, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)
-                     ON CONFLICT(id) DO UPDATE SET finalized_seq=excluded.finalized_seq,body_hash=excluded.body_hash,skeletal_summary=excluded.skeletal_summary,complete=excluded.complete,source_event_id=excluded.source_event_id,raw_thinking_tokens=excluded.raw_thinking_tokens",
-                    (
-                        msg.id.as_str(),
-                        sid.as_str(),
-                        db_role,
-                        next_seq as i64,
-                        body_ref.blake3.as_str(),
-                        msg.skeletal_summary.as_str(),
-                        i64::from(msg.is_pinned),
-                        i64::from(msg.complete),
-                        ev_id.as_str(),
-                        msg.native_items.iter().rev().find(|i|i.kind=="token_usage")
-                            .and_then(|i|i.payload["reasoning_tokens"].as_u64()).unwrap_or(0).min(i64::MAX as u64) as i64,
-                    ),
-                )?;
-                events_out.push((next_seq, ev));
+                append_canonical_message!(tx, tx_root_dir, sid, run_id, now_ms, next_seq, max_gseq, events_out, msg);
             }
 
             for note in &notes {

@@ -1,6 +1,42 @@
 use super::*;
 use super::w11_review_tests::{Fixture, command};
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn restart_reserves_undispatched_input_once_and_does_not_resend_a_claim() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let contents = serde_json::to_vec(&[Block::Text { text: "durable queued input".into() }]).unwrap();
+    let content_ref = f.service.store.put_blob(&contents, "application/json").unwrap();
+    for input_id in ["maybe-sent", "never-sent"] {
+        append_internal_event(&f.service.dispatcher, &sid, "input.enqueued", None, json!({
+            "input_id": input_id, "message_id":format!("msg-{input_id}"), "requested_delivery":"queue",
+            "content_ref":content_ref, "admission_version":1, "skip_prefetch":true, "device_id":f.admin.id,
+        }), None, auth::now_ms()).unwrap();
+    }
+    append_internal_event(&f.service.dispatcher, &sid, "run.started", Some("dead"), json!({"run_id":"dead"}), None, auth::now_ms()).unwrap();
+    append_internal_event(&f.service.dispatcher, &sid, "input.dispatching", Some("dead"), json!({"input_id":"maybe-sent","run_id":"dead","step_id":"dead-step-2","message_id":"msg-maybe-sent","segment_ref":content_ref}), None, auth::now_ms()).unwrap();
+    f.service.shutdown().await;
+    let restarted = f.restart();
+    tokio::time::timeout(Duration::from_secs(3), async {
+        loop {
+            if f.events(&sid, "run.finished").len() == 2 { break; }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.expect("the never-dispatched input should resume");
+    let uncertain = f.events(&sid, "input.uncertain");
+    assert_eq!(uncertain.len(), 1);
+    assert_eq!(uncertain[0]["input_id"], "maybe-sent");
+    let starts = f.events(&sid, "run.started");
+    assert_eq!(starts.len(), 2);
+    assert_eq!(starts[1]["input_ids"], json!(["never-sent"]));
+    restarted.shutdown().await;
+    let again = f.restart();
+    assert_eq!(f.events(&sid, "run.started").len(), 2);
+    assert_eq!(f.events(&sid, "input.uncertain").len(), 1);
+    again.shutdown().await;
+}
+
+
 fn abandon(f: &Fixture, sid: &str, run: &str) -> String {
     append_internal_event(&f.service.dispatcher,sid,"run.started",Some(run),json!({"run_id":run}),None,auth::now_ms()).unwrap();
     let (permission, _, _) = f.service.permissions.request_permission(sid,"orphan","bash",json!([])).unwrap();

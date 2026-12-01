@@ -5,7 +5,7 @@ import { Markdown } from "./Markdown.tsx";
 import { Thinking } from "./Thinking.tsx";
 import { ToolActivity, ToolCard, ReportLine, firstLine, isInteractiveTool, toolActivity } from "./ToolActivity.tsx";
 import { toolDisplayName } from "./toolOutputCore.ts";
-import { eventsByTurn, formatTurnUsage, hasDurableParts, isWindowSwitch, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
+import { eventsByTurn, formatTurnUsage, hasDurableParts, inputDeliveryByMessage, isWindowSwitch, resolveGroupFoldKey, runIdsByUserTurn, turnFlow, turnQuotaByRun, turnUsageByRun, windowSwitchDetail, TURN_QUOTA_HINT, type GroupChildSegment } from "./turnCore.ts";
 import { explainError, modelMismatch } from "./providerCore.ts";
 import { backendNotices } from "./state.tsx";
 import { zhOnly } from "./prefs.ts";
@@ -79,7 +79,8 @@ export function MessageList(props: MessageListProps) {
     return hasVisibleContent(m);
   }).map((m) => m.message_id), [], { equals: (a, b) => a.length === b.length && a.every((v, i) => v === b[i]) });
   const live = createMemo(() => new Map(props.live.filter((b) => !partMessageIds().has(b.message_id)).map((b) => [b.message_id, b])));
-  const lastInput = createMemo(() => [...messages()].reverse().find(isTurnInput)?.message_id);
+  const inputDelivery = createMemo(() => inputDeliveryByMessage(props.session?.events ?? []));
+  const lastInput = createMemo(() => [...messages()].reverse().find(m => isTurnInput(m) && !inputDelivery().has(m.message_id))?.message_id);
   const userTurn = createMemo(() => {
     const turns = new Map<string, number>();
     let n = 0;
@@ -145,6 +146,7 @@ export function MessageList(props: MessageListProps) {
                     thinkingScroll={thinkingScroll}
                     footer={footers().has(id)}
                     turn={userTurn().get(id)}
+                    deliveryLabel={inputDelivery().get(id)?.label}
                     pinned={pinned().has(id)}
                     running={!!props.session?.activeRunId}
                     turnUsage={
@@ -165,7 +167,8 @@ export function MessageList(props: MessageListProps) {
                     <TurnBody
                       events={turns().get(id) ?? []}
                       thinkingScroll={thinkingScroll}
-                      running={!!props.session?.activeRunId && lastInput() === id}
+                      running={!!props.session?.activeRunId && (inputRunIds().get(id) === props.session.activeRunId ||
+                        (!inputDelivery().has(id) && inputRunIds().size === 0 && lastInput() === id))}
                       idle={!props.session?.activeRunId}
                       fallbackUsage={(() => {
                         const rid = inputRunIds().get(id);
@@ -484,6 +487,7 @@ function MessageItem(props: {
   msg: TimelineMessage;
   thinkingScroll: Map<string, number>;
   turn?: number;
+  deliveryLabel?: string;
   pinned: boolean;
   running: boolean;
   turnUsage?: TurnUsageSummary;
@@ -529,6 +533,7 @@ function MessageItem(props: {
         <div class="inline-alert" role="alert"><Icon name="alert" size={15} /><div>已收到回复，但后续步骤失败：{zhOnly(explainError(m().failureReason ?? ""))}<details class="raw"><summary>原因</summary><pre>{m().failureReason}</pre></details></div></div>
       </Show>
       <Show when={m().status === "interrupted" || m().status === "cancelled"}><div class="inline-note">已中断</div></Show>
+      <Show when={isUser() && props.deliveryLabel}><div class="inline-note" role="status">{props.deliveryLabel}</div></Show>
       <Show when={m().role === "tool"}>
         <details class="fold tool-result" open={isFoldOpen(`msg:${m().message_id}`)} onToggle={(e) => { setToggled(e.currentTarget.open); setFoldOpen(`msg:${m().message_id}`, e.currentTarget.open); }}>
           <summary><span class="chev" aria-hidden="true" /><span class="k">工具结果</span> <span class="s">{m().text.split(/\r?\n/).find((l) => l.trim()) ?? ""}</span></summary>

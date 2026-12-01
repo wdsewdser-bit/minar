@@ -198,12 +198,14 @@ impl Driver {
                 }
                 self.state.event(&event);
                 self.dirty = true;
-                if event["type"] == "run.started"
-                    && self.pending_stop.as_ref().is_some_and(|wanted| {
-                        event["data"]["input_ids"]
-                            .as_array()
-                            .is_some_and(|ids| ids.iter().any(|id| id == wanted))
-                    })
+                let direct_receipt = self.pending_stop.as_ref().is_some_and(|wanted| event["data"]["input_id"] == *wanted);
+                if direct_receipt && matches!(event["type"].as_str(), Some("input.cancelled" | "input.uncertain")) {
+                    self.pending_stop = None;
+                }
+                if (event["type"] == "input.delivered" && direct_receipt)
+                    || (event["type"] == "run.started" && self.pending_stop.as_ref().is_some_and(|wanted| {
+                        event["data"]["input_ids"].as_array().is_some_and(|ids| ids.iter().any(|id| id == wanted))
+                    }))
                 {
                     self.pending_stop = None;
                     if self.interrupted {

@@ -359,6 +359,8 @@ pub struct SessionToolRunner {
 }
 
 struct SessionRunCodeHost {
+    job_execution: Option<harness_tools::jobs::JobExecution>,
+    pinned_policy: Option<String>,
     readonly_tool_access: Option<bool>,
     managed_timeout_ms: Option<u64>,
     images: Vec<harness_types::ToolImage>,
@@ -483,6 +485,7 @@ impl RuntimeService {
         job_notifications::recover_bridge_jobs(&svc.store, &svc.dispatcher)?;
         subagent_background::recover(&svc.dispatcher)?;
         if tokio::runtime::Handle::try_current().is_ok() {
+            svc.resume_pending_inputs()?;
             svc.resume_pending_job_notifications()?;
         }
         Ok(svc)
@@ -587,6 +590,8 @@ mod prefetch_next_tests;
 mod prefetch_tests;
 #[cfg(test)]
 mod recovery_tests;
+#[cfg(test)]
+mod input_delivery_tests;
 #[cfg(test)]
 mod revert_target_tests;
 #[cfg(test)]

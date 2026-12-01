@@ -57,6 +57,7 @@ impl RuntimeService {
             .and_then(Value::as_str)
             .unwrap_or("queue")
             .to_owned();
+        if !matches!(delivery.as_str(), "queue" | "steer") { return Err(Error::invalid()); }
 
         let tier_ov = params
             .get("tier_override")
@@ -88,16 +89,6 @@ impl RuntimeService {
             &blocks,
         )
         .await?;
-        let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
-            let map = self.sessions.lock().expect("sessions");
-            let st = map.get(&session_id).ok_or_else(Error::not_found)?;
-            (
-                st.workspace_id.clone(),
-                st.workspace_root.clone(),
-                st.observations.clone(),
-                Arc::clone(&st.session_tool_runner),
-            )
-        };
 
         let input_id = format!("inp_{}", auth::random_secret()?);
         let now = auth::now_ms();
@@ -118,6 +109,16 @@ impl RuntimeService {
         let dev_tx = device.id.clone();
         let auto_title_text = user_text.clone();
         let title_evt_id = format!("evt_{}", auth::random_secret()?);
+        let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
+            Some(harness_types::ModelSelector {
+                tier: tier_ov,
+                explicit_model: model_ov,
+                thinking: thinking_ov,
+                duration: harness_types::OverrideDuration::Turn,
+            })
+        } else {
+            None
+        };
         let payload_str = serde_json::to_string(&json!({
             "input_id": inp_tx,
             "message_id": user_msg_id,
@@ -127,6 +128,9 @@ impl RuntimeService {
             "model_content_ref": content_ref,
             "display_content_ref": display_content_ref,
             "requested_delivery": delivery,
+            "admission_version": 1,
+            "skip_prefetch": skip_prefetch,
+            "override_selector": override_sel,
             "device_id": dev_tx,
             "attachments": attachments,
             "attachment_delivery": attachment_delivery,
@@ -222,57 +226,85 @@ impl RuntimeService {
         })?;
 
         if !was_replayed {
-            if delivery == "steer" {
-                let agy_run_before = self
-                    .registry
-                    .agy_bridge()
-                    .and_then(|agy| agy.active_turn_run_id(&session_id));
-                let was_cancelling = self
-                    .registry
-                    .agy_bridge()
-                    .is_some_and(|agy| agy.is_turn_cancelling(&session_id));
-                let claude_run_before = self
-                    .registry
-                    .claude_bridge()
-                    .and_then(|claude| claude.active_turn_run_id(&session_id));
-                let agy = self.registry.agy_bridge();
-                let (actor_cancelled, _) = cancel_with_agy_fallback(
-                    agy.as_deref(),
-                    &session_id,
-                    agy_run_before.as_deref(),
-                    was_cancelling,
-                    async { Ok::<_, Error>(handle.cancel_active_turn().await.unwrap_or(false)) },
-                )
-                .await?;
-                if !actor_cancelled {
-                    if let (Some(claude), Some(run_id)) =
-                        (self.registry.claude_bridge(), claude_run_before.as_deref())
-                    {
-                        signal_claude_run_cancel(&claude, run_id).await;
-                    }
+            let mut request = TurnRequest::new(crate::attachments::plain_text(&blocks))
+                .with_input_id(input_id.clone()).with_content(blocks);
+            request.accepted_message_id = Some(accepted_message_id);
+            request.override_selector = override_sel;
+            let policy = if delivery == "steer" { harness_runtime::InputPolicy::Steer }
+                else if request.override_selector.is_none() && attachments.is_empty() { harness_runtime::InputPolicy::Queue }
+                else { harness_runtime::InputPolicy::NextTurn };
+            if let Err(error) = self.schedule_accepted_input(&session_id, handle, request, policy, DeviceId::new(&device.id), skip_prefetch) {
+                append_observed_event(&self.dispatcher, &session_id, "input.cancelled", None,
+                    json!({"input_id":input_id,"reason":error.to_string()}), None, auth::now_ms());
+            }
+        }
+
+        self.registry.agy_mcp.wake_jobs(&session_id);
+        Ok(acceptance)
+    }
+
+    pub(super) fn schedule_accepted_input(&self, session_id: &str, handle: SessionActorHandle, request: TurnRequest,
+        policy: harness_runtime::InputPolicy, device_id: DeviceId, skip_prefetch: bool) -> Result<()> {
+        use harness_runtime::InputDisposition;
+        let (workspace_id, workspace_root, prefetch_observations, session_tool_runner) = {
+            let map = self.sessions.lock().expect("sessions");
+            let st = map.get(session_id).ok_or_else(Error::not_found)?;
+            (st.workspace_id.clone(), st.workspace_root.clone(), st.observations.clone(), Arc::clone(&st.session_tool_runner))
+        };
+        let inp_id = request.input_id.clone().ok_or_else(Error::invalid)?;
+        let accepted_message_id = request.accepted_message_id.clone().ok_or_else(Error::invalid)?;
+        let blocks = request.user_content.clone();
+        let user_text = request.user_input.clone();
+        let override_sel = request.override_selector.clone();
+        let dispatcher = self.dispatcher.clone();
+        let store = self.store.clone();
+        let registry = Arc::clone(&self.registry);
+        let tier_cfg = self.load_tier_config(session_id, Tier::Med, Some(&workspace_id))?;
+        let price_tier_config = override_sel.as_ref().and_then(|sel| sel.tier)
+            .map(|tier| self.load_tier_config(session_id, tier, Some(&workspace_id))).transpose()?;
+        let sid = session_id.to_owned();
+        let features = self.load_features("session", session_id)?;
+        let prefetch_slots = Arc::clone(&self.prefetch_slots);
+        let pending = PendingSubmission::new(Arc::clone(&self.pending_submissions), sid.clone());
+        // The caller serializes admission (update_gate or startup), not network preparation.
+        let channels = handle.try_admit_turn(request, policy, device_id);
+        let update_gate = Arc::clone(&self.update_gate);
+        let rewinding = Arc::clone(&self.rewinding);
+        tokio::spawn(async move {
+            let (disposition, prepared, reply_rx) = match channels {
+                Ok(channels) => channels,
+                Err(error) => {
+                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
+                        json!({"input_id":inp_id,"reason":error.to_string()}), None, auth::now_ms());
+                    return;
+                }
+            };
+            match disposition.await {
+                Ok(InputDisposition::Prepare) => {}
+                Ok(InputDisposition::Injected | InputDisposition::Uncertain) => return,
+                Err(_) => {
+                    let reason = match reply_rx.await {
+                        Ok(Err(RuntimeError::ActorClosed)) | Err(_) => return, // durable pending survives host shutdown
+                        Ok(Err(error)) => error.to_string(),
+                        Ok(Ok(_)) => return,
+                    };
+                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
+                        json!({"input_id":inp_id,"reason":reason}), None, auth::now_ms());
+                    return;
                 }
             }
-            let override_sel = if tier_ov.is_some() || model_ov.is_some() || thinking_ov.is_some() {
-                Some(harness_types::ModelSelector {
-                    tier: tier_ov,
-                    explicit_model: model_ov,
-                    thinking: thinking_ov,
-                    duration: harness_types::OverrideDuration::Turn,
-                })
-            } else {
-                None
+            // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
+            // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
+            let snapshot = match handle.snapshot().await {
+                Ok(snapshot) => snapshot,
+                Err(error) => {
+                    drop(prepared);
+                    append_observed_event(&dispatcher, &sid, "input.cancelled", None,
+                        json!({"input_id":inp_id,"reason":error.to_string()}), None, auth::now_ms());
+                    return;
+                }
             };
-
-            let dispatcher = self.dispatcher.clone();
-            let store = self.store.clone();
-            let registry = Arc::clone(&self.registry);
-            let tier_cfg = self.load_tier_config(&session_id, Tier::Med, Some(&workspace_id))?;
-            // Read the actual active target; never assume main == med or change the main router.
-            let snapshot = handle.snapshot().await.map_err(|_| Error::internal())?;
-            let mut main_price_key = format!(
-                "{}/{}",
-                snapshot.active.provider_id, snapshot.active.model_id
-            );
+            let mut main_price_key = format!("{}/{}", snapshot.active.provider_id, snapshot.active.model_id);
             if let Some(sel) = &override_sel {
                 if let Some(model) = &sel.explicit_model {
                     main_price_key = if model.contains('/') {
@@ -280,468 +312,423 @@ impl RuntimeService {
                     } else {
                         String::new()
                     };
-                } else if let Some(tier) = sel.tier {
-                    if let Ok(r) = TierRouter::new(self.load_tier_config(
-                        &session_id,
-                        tier,
-                        Some(&workspace_id),
-                    )?) {
+                } else if sel.tier.is_some() {
+                    if let Ok(r) = TierRouter::new(price_tier_config.unwrap_or_else(|| tier_cfg.clone())) {
                         main_price_key =
                             format!("{}/{}", r.active().provider_id, r.active().model_id);
                     }
                 }
             }
-            let sid = session_id.clone();
-            let inp_id = input_id.clone();
-            let features = self.load_features("session", &session_id)?;
-            let prefetch_slots = Arc::clone(&self.prefetch_slots);
-            let pending =
-                PendingSubmission::new(Arc::clone(&self.pending_submissions), sid.clone());
-
-            let update_gate = Arc::clone(&self.update_gate);
-            let rewinding = Arc::clone(&self.rewinding);
-            tokio::spawn(async move {
-                let pending = pending;
-                // 1. 真实预取决策与上下文采集（热文件、账本、近期消息）
-                // 1. Real prefetch decision with workspace hot files, ledger notes, and recent turns.
-                let pf_total_start = std::time::Instant::now();
-                let clock = registry.clock.as_ref();
-                let manual_start = clock.is_manual().then(|| harness_runtime::clock_util::now(clock));
-                let pre_turn_elapsed = || match manual_start {
-                    Some(start) => harness_runtime::clock_util::elapsed(clock, start),
-                    None => pf_total_start.elapsed(),
-                };
-                let timings = Arc::new(Mutex::new(PrefetchStageTimings {
-                    input_id: inp_id.clone(),
-                    main_model: main_price_key,
-                    ..Default::default()
-                }));
-                let decision_config = registry.decision.config();
-                let decision_model = Arc::new(ProviderPrefetchModel {
-                    registry: Arc::clone(&registry),
-                    session_id: sid.clone(),
-                    workspace_root: workspace_root.clone(),
-                    timings: Arc::clone(&timings),
-                    tool_runner: Some(Arc::clone(&session_tool_runner)),
-                });
-                let prefetcher =
-                    SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents))
-                        .with_clock(Arc::clone(&registry.clock));
-                let touched_snapshot = session_tool_runner.touched_files_snapshot();
-                let collect_start = std::time::Instant::now();
-                let store_bg = store.clone();
-                let sid_bg = sid.clone();
-                let inp_bg = inp_id.clone();
-                let reg_bg = Arc::clone(&registry);
-                let need_tail = decision_config.auto_tier || decision_config.auto_tier_shadow;
-                let (
-                    (
-                        hot_files,
-                        ledger_text,
-                        recent_turns,
-                        recent_tool_outputs,
-                        collect_fs_ms,
-                        collect_db_ms,
-                    ),
-                    prep_res,
-                ) = tokio::join!(
-                    collect_prefetch_bounded(
-                        &features,
-                        skip_prefetch,
-                        store.clone(),
-                        sid.clone(),
-                        workspace_root.clone(),
-                        touched_snapshot,
-                        prefetch_slots,
-                    ),
-                    tokio::task::spawn_blocking(move || {
-                        let sel = auto_selection::load(&store_bg, &sid_bg);
-                        let tail = if need_tail {
-                            auto_selection::assistant_tail(&store_bg, &sid_bg)
-                        } else {
-                            String::new()
-                        };
-                        let auto_off = reg_bg.check_prefetch_auto_off(&sid_bg, Some(&inp_bg));
-                        (sel, tail, auto_off)
-                    })
-                );
-                let (loaded_sel, tail, auto_off) = prep_res.unwrap_or_default();
-                let selection = loaded_sel.unwrap_or_else(|| {
-                    harness_types::auto_tier::AutoSelection::manual(
-                        snapshot.active.tier,
-                        snapshot.active.thinking,
-                    )
-                });
-                let selection_enabled = decision_config.auto_tier
-                    && selection.enabled(decision_config.auto_tier_mode)
-                    && override_sel.is_none();
-                let shadow = decision_config.auto_tier_shadow && !selection_enabled;
-                let auto_mode =
-                    (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
-                let collect_total_ms = collect_start.elapsed().as_millis() as u64;
-                {
-                    let mut t = timings.lock().expect("timings");
-                    t.auto_mode = auto_mode;
-                    t.auto_off_checked = true;
-                    if auto_off.is_some() {
-                        t.skip_decision_reason = Some("net_negative_auto_off".into());
-                    }
-                    t.collect_fs_ms = collect_fs_ms;
-                    t.collect_db_ms = collect_db_ms;
-                    t.collect_total_ms = collect_total_ms;
-                }
-                // Exactly one logical pre-turn API call. It runs even for first turns, skip_prefetch,
-                // disabled prefetch; manual selection adds no question unless shadow mode is enabled.
-                if auto_mode.is_some() {
-                    let decision_text = harness_types::auto_tier::decision_input(
-                        snapshot.active.tier,
-                        snapshot.active.thinking,
-                        &user_text,
-                        &tail,
-                    );
-                    let prompt = PrefetchPrompt {
-                        target: snapshot.active.clone(),
-                        user_text: decision_text,
-                        ledger_and_notes: ledger_text.clone(),
-                        hot_files: hot_files.clone(),
-                        recent_text_turns: recent_turns.clone(),
-                        recent_tool_outputs: recent_tool_outputs.clone(),
-                    };
-                    let start = std::time::Instant::now();
-                    let result = decision_model.request_merged(&prompt).await;
-                    let mut t = timings.lock().expect("timings");
-                    t.decision_api_ms = start.elapsed().as_millis() as u64;
-                    t.turn_decision = Some(result);
-                }
-                let prefetch_mode_name = registry.decision.config().prefetch_mode;
-                let mut prefetched_slices = Vec::new();
-                let mut outcome_slices = Vec::new();
-                let mut prefetch_harness_notes = Vec::new();
-                let mut prefetch_agent_meta = None;
-                if let Ok(router) = TierRouter::new(tier_cfg) {
-                    let run_start = std::time::Instant::now();
-                    let pre_out = prefetcher.run(
-                        &features,
-                        &router,
-                        PrefetchInput {
-                            input_id: InputId::new(&inp_id),
-                            skip_prefetch,
-                            workspace_root,
-                            ledger_and_notes: ledger_text,
-                            hot_files,
-                            recent_text_turns: recent_turns,
-                            recent_tool_outputs,
-                            user_text: user_text.clone(),
-                            screenshots: vec![],
-                            main_supports_vision: false,
-                        },
-                    );
-                    // Auto tier does not add another pre-turn latency window.
-                    let pre_out = if auto_mode.is_some() {
-                        let budget = harness_runtime::prefetch::HARD_TIMEOUT;
-                        if let Some(start) = manual_start {
-                            harness_runtime::clock_util::timeout_at(clock, start + budget, pre_out).await.ok()
-                        } else {
-                            tokio::time::timeout(budget.saturating_sub(pre_turn_elapsed()), pre_out).await.ok()
-                        }
-                    } else {
-                        Some(pre_out.await)
-                    };
-                    if let Some(mut pre_out) = pre_out {
-                        let run_ms = run_start.elapsed().as_millis() as u64;
-                        prefetch_next::annotate_completion(&timings, &mut pre_out.event);
-                        if let Err(e) =
-                            commit_persistent_event(&dispatcher, &sid, None, &pre_out.event)
-                        {
-                            record_runtime_error(
-                                &dispatcher,
-                                &sid,
-                                None,
-                                "prefetch.event",
-                                &e.to_string(),
-                            );
-                        }
-                        if features.enable_prefetch && !skip_prefetch {
-                            let mut t = timings.lock().expect("timings").clone();
-                            t.prefetch_run_ms = run_ms;
-                            t.materialize_ms = run_ms.saturating_sub(
-                                t.rules_ms
-                                    + t.decision_api_ms
-                                    + t.low_locate_ms
-                                    + t.locate_ms
-                                    + t.subagent_duration_ms,
-                            );
-                            t.total_ms = pre_turn_elapsed().as_millis() as u64;
-                            t.action = format!("{:?}", pre_out.action).to_lowercase();
-                            if t.resolved_path.is_empty() {
-                                t.resolved_path = if t.action == "skipped" {
-                                    "skipped"
-                                } else {
-                                    "fallback"
-                                }
-                                .into();
-                            }
-                            append_observed_event(
-                                &dispatcher,
-                                &sid,
-                                "prefetch.timing",
-                                None,
-                                serde_json::to_value(&t).unwrap_or(Value::Null),
-                                None,
-                                auth::now_ms(),
-                            );
-                        }
-                        prefetched_slices = pre_out.slices;
-                        outcome_slices = pre_out.outcome_slices;
-                        prefetch_harness_notes = pre_out.harness_notes;
-                        prefetch_agent_meta = pre_out.agent_meta;
-                    } else {
-                        append_observed_event(
-                            &dispatcher,
-                            &sid,
-                            "prefetch.timeout",
-                            None,
-                            json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),
-                            None,
-                            auth::now_ms(),
-                        );
-                    }
-                }
-                let mut req = TurnRequest::new(crate::attachments::plain_text(&blocks))
-                    .with_input_id(inp_id.clone())
-                    .with_content(blocks);
-                if auto_mode.is_some() {
-                    let result = timings.lock().expect("timings").turn_decision.clone();
-                    let (direction, confidence, reason) = match result {
-                        Some(harness_providers::decision::DecisionResult::Available(d)) => {
-                            let reason = match d.direction.as_deref() {
-                                Some("up") => "持续任务需要更深入推理",
-                                Some("down") => "难任务已结束且后续更简单",
-                                _ => "保持当前，避免短跟进误降",
-                            };
-                            (d.direction, d.confidence, reason.to_owned())
-                        }
-                        Some(harness_providers::decision::DecisionResult::Unavailable(r)) => {
-                            (None, None, r)
-                        }
-                        None => (None, None, "decision_not_run".into()),
-                    };
-                    req.tier_advice = Some(harness_types::auto_tier::TierAdvice {
-                        input_id: inp_id.clone(),
-                        mode: auto_mode.unwrap(),
-                        suggested: None,
-                        suggested_effort: None,
-                        baseline_tier: selection.baseline_tier,
-                        baseline_effort: selection.baseline_effort,
-                        score: confidence,
-                        reason,
-                        downgrade_confirmations: decision_config.tier_downgrade_confirmations,
-                        shadow,
-                        direction,
-                        confidence,
-                    });
-                }
-                req.accepted_message_id = Some(accepted_message_id);
-                if let Some(sel) = override_sel {
-                    req = req.with_override(sel);
-                }
-                // 保留本回合实际注入的切片，回合结束时与读取观察对照。
-                // Keep this turn's injected slices for the outcome comparison at turn end.
-                req.prefetched_slices = prefetched_slices.clone();
-                if !prefetch_harness_notes.is_empty() {
-                    req = req.with_harness_notes(prefetch_harness_notes);
-                }
-                // 清空上一回合遗留的观察，保证统计只覆盖本回合。
-                // Clear stale observations so the stats cover this turn only.
-                prefetch_observations.clear();
-
-                // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
-                // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
-                let reply_rx = match handle.submit_turn_channel(req).await {
-                    Ok(rx) => rx,
-                    Err(err) => {
-                        append_observed_event(
-                            &dispatcher,
-                            &sid,
-                            "input.cancelled",
-                            None,
-                            json!({"input_id": inp_id, "reason": err.to_string()}),
-                            None,
-                            auth::now_ms(),
-                        );
-                        return;
-                    }
-                };
-                // 保留可回退屏障直到正文、笔记和终态全部落盘 / Keep the revert barrier through all finalization writes.
-                let mut outcome = match reply_rx.await {
-                    Ok(Ok(o)) => o,
-                    Ok(Err(err)) => {
-                        append_observed_event(
-                            &dispatcher,
-                            &sid,
-                            "input.cancelled",
-                            None,
-                            json!({"input_id": inp_id, "reason": err.to_string()}),
-                            None,
-                            auth::now_ms(),
-                        );
-                        return;
-                    }
-                    Err(_) => {
-                        append_observed_event(
-                            &dispatcher,
-                            &sid,
-                            "input.cancelled",
-                            None,
-                            json!({"input_id": inp_id, "reason": "actor_closed"}),
-                            None,
-                            auth::now_ms(),
-                        );
-                        return;
-                    }
-                };
-
-                let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
-                if let (Ok(ctx), Ok(snap)) =
-                    (handle.context_snapshot().await, handle.snapshot().await)
-                {
-                    let source = serde_json::to_value(ctx.window_usage_source)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_else(|| "local_estimated".into());
-                    let provider = snap.active.provider_id.as_str();
-                    let model = &snap.active.model_id;
-                    let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
-                        super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
-                    } else {
-                        None
-                    };
-                    let mut value = if let Some((tokens, at_ms)) = reported {
-                        let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
-                        value["observed_at_ms"] = json!(at_ms);
-                        value
-                    } else {
-                        registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
-                    };
-                    value["settled"] = json!(outcome.status == RunStatus::Succeeded);
-                    append_observed_event(
-                        &dispatcher,
-                        &sid,
-                        "context.usage",
-                        Some(outcome.run_id.as_str()),
-                        value,
-                        None,
-                        auth::now_ms(),
-                    );
-                }
-                if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
-                    &outcome.squash_outcome
-                {
-                    append_observed_event(
-                        &dispatcher,
-                        &sid,
-                        "provider.warning",
-                        None,
-                        json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
-                        None,
-                        auth::now_ms(),
-                    );
-                }
-                let run_id_str = outcome.run_id.as_str().to_owned();
-                if registry.decision.config().prefetch_next {
-                    append_observed_event(
-                        &dispatcher,
-                        &sid,
-                        "prefetch.turn_link",
-                        None,
-                        json!({"input_id":inp_id,"run_id":run_id_str}),
-                        None,
-                        auth::now_ms(),
-                    );
-                }
-                // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
-                // Turn end: drain this turn's observations and write the verdict event.
-                if !outcome_slices.is_empty() || prefetch_agent_meta.is_some() {
-                    let (reads, tool_inputs) = prefetch_observations.drain();
-                    let status_str = serde_json::to_value(outcome.status)
-                        .ok()
-                        .and_then(|v| v.as_str().map(str::to_owned))
-                        .unwrap_or_default();
-                    let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
-                        prefetch_mode: prefetch_mode_name.clone(),
-                        subagent: prefetch_agent_meta.clone(),
-                    };
-                    write_prefetch_outcome_with_meta(
-                        &dispatcher,
-                        &sid,
-                        &inp_id,
-                        &run_id_str,
-                        &status_str,
-                        &outcome_slices,
-                        &reads,
-                        crate::prefetch_outcome::TurnSignals {
-                            final_text: &outcome.assistant_text,
-                            tool_inputs: &tool_inputs,
-                        },
-                        Some(&meta),
-                    );
-                    let reg_ao = Arc::clone(&registry);
-                    let sid_ao = sid.clone();
-                    let inp_ao = inp_id.clone();
-                    let _ = tokio::task::spawn_blocking(move || {
-                        reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
-                    })
-                    .await;
-                }
-                if let Err(error) = finalize_turn_outcome(
-                    &dispatcher,
-                    &store,
-                    &registry,
-                    &sid,
-                    &run_id_str,
-                    &features,
-                    &mut outcome,
-                    pending,
-                    false,
-                    None,
-                ) {
-                    record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
-                } else {
-                    if let Some(quota) = quota {
-                        quota.persist(store.clone(), sid.clone(), run_id_str.clone());
-                    }
-                    if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
-                        use crate::agy_mcp::window::AUTO_WAKE_DELAY;
-                        match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
-                            Ok(Some(wake)) => {
-                                tokio::time::sleep(AUTO_WAKE_DELAY).await;
-                                // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
-                                let _gate = update_gate.lock().await;
-                                let queued = if !rewinding.lock().expect("rewinding").contains(&sid)
-                                    && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
-                                {
-                                    wake.enqueue(&store, &sid).unwrap_or_else(|error| {
-                                        eprintln!("automatic handoff enqueue for {sid}: {error}");
-                                        false
-                                    })
-                                } else { false };
-                                if queued {
-                                    registry.agy_mcp.wake_jobs(&sid);
-                                } else {
-                                    append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
-                                        Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
-                                }
-                            }
-                            Ok(None) => (),
-                            Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
-                        }
-                    }
-                }
+            let pf_total_start = std::time::Instant::now();
+            let clock = registry.clock.as_ref();
+            let manual_start = clock.is_manual().then(|| harness_runtime::clock_util::now(clock));
+            let pre_turn_elapsed = || match manual_start {
+                Some(start) => harness_runtime::clock_util::elapsed(clock, start),
+                None => pf_total_start.elapsed(),
+            };
+            let timings = Arc::new(Mutex::new(PrefetchStageTimings {
+                input_id: inp_id.clone(),
+                main_model: main_price_key,
+                ..Default::default()
+            }));
+            let decision_config = registry.decision.config();
+            let decision_model = Arc::new(ProviderPrefetchModel {
+                registry: Arc::clone(&registry),
+                session_id: sid.clone(),
+                workspace_root: workspace_root.clone(),
+                timings: Arc::clone(&timings),
+                tool_runner: Some(Arc::clone(&session_tool_runner)),
             });
-        }
+            let prefetcher =
+                SmartSlicePrefetcher::new(decision_model.clone(), Arc::new(NoopPrefetchEvents))
+                    .with_clock(Arc::clone(&registry.clock));
+            let touched_snapshot = session_tool_runner.touched_files_snapshot();
+            let collect_start = std::time::Instant::now();
+            let store_bg = store.clone();
+            let sid_bg = sid.clone();
+            let inp_bg = inp_id.clone();
+            let reg_bg = Arc::clone(&registry);
+            let need_tail = decision_config.auto_tier || decision_config.auto_tier_shadow;
+            let (
+                (
+                    hot_files,
+                    ledger_text,
+                    recent_turns,
+                    recent_tool_outputs,
+                    collect_fs_ms,
+                    collect_db_ms,
+                ),
+                prep_res,
+            ) = tokio::join!(
+                collect_prefetch_bounded(
+                    &features,
+                    skip_prefetch,
+                    store.clone(),
+                    sid.clone(),
+                    workspace_root.clone(),
+                    touched_snapshot,
+                    prefetch_slots,
+                ),
+                tokio::task::spawn_blocking(move || {
+                    let sel = auto_selection::load(&store_bg, &sid_bg);
+                    let tail = if need_tail {
+                        auto_selection::assistant_tail(&store_bg, &sid_bg)
+                    } else {
+                        String::new()
+                    };
+                    let auto_off = reg_bg.check_prefetch_auto_off(&sid_bg, Some(&inp_bg));
+                    (sel, tail, auto_off)
+                })
+            );
+            let (loaded_sel, tail, auto_off) = prep_res.unwrap_or_default();
+            let selection = loaded_sel.unwrap_or_else(|| {
+                harness_types::auto_tier::AutoSelection::manual(
+                    snapshot.active.tier,
+                    snapshot.active.thinking,
+                )
+            });
+            let selection_enabled = decision_config.auto_tier
+                && selection.enabled(decision_config.auto_tier_mode)
+                && override_sel.is_none();
+            let shadow = decision_config.auto_tier_shadow && !selection_enabled;
+            let auto_mode =
+                (selection_enabled || shadow).then_some(decision_config.auto_tier_mode);
+            let collect_total_ms = collect_start.elapsed().as_millis() as u64;
+            {
+                let mut t = timings.lock().expect("timings");
+                t.auto_mode = auto_mode;
+                t.auto_off_checked = true;
+                if auto_off.is_some() {
+                    t.skip_decision_reason = Some("net_negative_auto_off".into());
+                }
+                t.collect_fs_ms = collect_fs_ms;
+                t.collect_db_ms = collect_db_ms;
+                t.collect_total_ms = collect_total_ms;
+            }
+            // Exactly one logical pre-turn API call. It runs even for first turns, skip_prefetch,
+            // disabled prefetch; manual selection adds no question unless shadow mode is enabled.
+            if auto_mode.is_some() {
+                let decision_text = harness_types::auto_tier::decision_input(
+                    snapshot.active.tier,
+                    snapshot.active.thinking,
+                    &user_text,
+                    &tail,
+                );
+                let prompt = PrefetchPrompt {
+                    target: snapshot.active.clone(),
+                    user_text: decision_text,
+                    ledger_and_notes: ledger_text.clone(),
+                    hot_files: hot_files.clone(),
+                    recent_text_turns: recent_turns.clone(),
+                    recent_tool_outputs: recent_tool_outputs.clone(),
+                };
+                let start = std::time::Instant::now();
+                let result = decision_model.request_merged(&prompt).await;
+                let mut t = timings.lock().expect("timings");
+                t.decision_api_ms = start.elapsed().as_millis() as u64;
+                t.turn_decision = Some(result);
+            }
+            let prefetch_mode_name = registry.decision.config().prefetch_mode;
+            let mut prefetched_slices = Vec::new();
+            let mut outcome_slices = Vec::new();
+            let mut prefetch_harness_notes = Vec::new();
+            let mut prefetch_agent_meta = None;
+            if let Ok(router) = TierRouter::new(tier_cfg) {
+                let run_start = std::time::Instant::now();
+                let pre_out = prefetcher.run(
+                    &features,
+                    &router,
+                    PrefetchInput {
+                        input_id: InputId::new(&inp_id),
+                        skip_prefetch,
+                        workspace_root,
+                        ledger_and_notes: ledger_text,
+                        hot_files,
+                        recent_text_turns: recent_turns,
+                        recent_tool_outputs,
+                        user_text: user_text.clone(),
+                        screenshots: vec![],
+                        main_supports_vision: false,
+                    },
+                );
+                // Auto tier does not add another pre-turn latency window.
+                let pre_out = if auto_mode.is_some() {
+                    let budget = harness_runtime::prefetch::HARD_TIMEOUT;
+                    if let Some(start) = manual_start {
+                        harness_runtime::clock_util::timeout_at(clock, start + budget, pre_out).await.ok()
+                    } else {
+                        tokio::time::timeout(budget.saturating_sub(pre_turn_elapsed()), pre_out).await.ok()
+                    }
+                } else {
+                    Some(pre_out.await)
+                };
+                if let Some(mut pre_out) = pre_out {
+                    let run_ms = run_start.elapsed().as_millis() as u64;
+                    prefetch_next::annotate_completion(&timings, &mut pre_out.event);
+                    if let Err(e) =
+                        commit_persistent_event(&dispatcher, &sid, None, &pre_out.event)
+                    {
+                        record_runtime_error(
+                            &dispatcher,
+                            &sid,
+                            None,
+                            "prefetch.event",
+                            &e.to_string(),
+                        );
+                    }
+                    if features.enable_prefetch && !skip_prefetch {
+                        let mut t = timings.lock().expect("timings").clone();
+                        t.prefetch_run_ms = run_ms;
+                        t.materialize_ms = run_ms.saturating_sub(
+                            t.rules_ms
+                                + t.decision_api_ms
+                                + t.low_locate_ms
+                                + t.locate_ms
+                                + t.subagent_duration_ms,
+                        );
+                        t.total_ms = pre_turn_elapsed().as_millis() as u64;
+                        t.action = format!("{:?}", pre_out.action).to_lowercase();
+                        if t.resolved_path.is_empty() {
+                            t.resolved_path = if t.action == "skipped" {
+                                "skipped"
+                            } else {
+                                "fallback"
+                            }
+                            .into();
+                        }
+                        append_observed_event(
+                            &dispatcher,
+                            &sid,
+                            "prefetch.timing",
+                            None,
+                            serde_json::to_value(&t).unwrap_or(Value::Null),
+                            None,
+                            auth::now_ms(),
+                        );
+                    }
+                    prefetched_slices = pre_out.slices;
+                    outcome_slices = pre_out.outcome_slices;
+                    prefetch_harness_notes = pre_out.harness_notes;
+                    prefetch_agent_meta = pre_out.agent_meta;
+                } else {
+                    append_observed_event(
+                        &dispatcher,
+                        &sid,
+                        "prefetch.timeout",
+                        None,
+                        json!({"input_id":inp_id,"reason":"shared_pre_turn_deadline"}),
+                        None,
+                        auth::now_ms(),
+                    );
+                }
+            }
+            let mut req = TurnRequest::new(crate::attachments::plain_text(&blocks))
+                .with_input_id(inp_id.clone())
+                .with_content(blocks);
+            if auto_mode.is_some() {
+                let result = timings.lock().expect("timings").turn_decision.clone();
+                let (direction, confidence, reason) = match result {
+                    Some(harness_providers::decision::DecisionResult::Available(d)) => {
+                        let reason = match d.direction.as_deref() {
+                            Some("up") => "持续任务需要更深入推理",
+                            Some("down") => "难任务已结束且后续更简单",
+                            _ => "保持当前，避免短跟进误降",
+                        };
+                        (d.direction, d.confidence, reason.to_owned())
+                    }
+                    Some(harness_providers::decision::DecisionResult::Unavailable(r)) => {
+                        (None, None, r)
+                    }
+                    None => (None, None, "decision_not_run".into()),
+                };
+                req.tier_advice = Some(harness_types::auto_tier::TierAdvice {
+                    input_id: inp_id.clone(),
+                    mode: auto_mode.unwrap(),
+                    suggested: None,
+                    suggested_effort: None,
+                    baseline_tier: selection.baseline_tier,
+                    baseline_effort: selection.baseline_effort,
+                    score: confidence,
+                    reason,
+                    downgrade_confirmations: decision_config.tier_downgrade_confirmations,
+                    shadow,
+                    direction,
+                    confidence,
+                });
+            }
+            req.accepted_message_id = Some(accepted_message_id);
+            if let Some(sel) = override_sel {
+                req = req.with_override(sel);
+            }
+            // 保留本回合实际注入的切片，回合结束时与读取观察对照。
+            // Keep this turn's injected slices for the outcome comparison at turn end.
+            req.prefetched_slices = prefetched_slices.clone();
+            if !prefetch_harness_notes.is_empty() {
+                req = req.with_harness_notes(prefetch_harness_notes);
+            }
+            // 清空上一回合遗留的观察，保证统计只覆盖本回合。
+            // Clear stale observations so the stats cover this turn only.
+            prefetch_observations.clear();
 
-        self.registry.agy_mcp.wake_jobs(&session_id);
-        Ok(acceptance)
+            // 2. 向 SessionActor 提交回合，若 QueueFull 或关闭则显式落盘终态 input.cancelled
+            // 2. Submit turn to SessionActor; commit terminal input.cancelled if QueueFull/closed.
+            let _ = prepared.send(req);
+            // 保留可回退屏障直到正文、笔记和终态全部落盘 / Keep the revert barrier through all finalization writes.
+            let mut outcome = match reply_rx.await {
+                Ok(Ok(o)) => o,
+                Ok(Err(RuntimeError::ActorClosed)) | Err(_) => return, // recovery uses the durable claim/start barrier
+                Ok(Err(err)) => {
+                    append_observed_event(
+                        &dispatcher,
+                        &sid,
+                        "input.cancelled",
+                        None,
+                        json!({"input_id": inp_id, "reason": err.to_string()}),
+                        None,
+                        auth::now_ms(),
+                    );
+                    return;
+                }
+            };
+
+            let quota = turn_quota::request_end_sample(&registry, &store, &sid, outcome.run_id.as_str());
+            if let (Ok(ctx), Ok(snap)) =
+                (handle.context_snapshot().await, handle.snapshot().await)
+            {
+                let source = serde_json::to_value(ctx.window_usage_source)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_else(|| "local_estimated".into());
+                let provider = snap.active.provider_id.as_str();
+                let model = &snap.active.model_id;
+                let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
+                    super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
+                } else {
+                    None
+                };
+                let mut value = if let Some((tokens, at_ms)) = reported {
+                    let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
+                    value["observed_at_ms"] = json!(at_ms);
+                    value
+                } else {
+                    registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
+                };
+                value["settled"] = json!(outcome.status == RunStatus::Succeeded);
+                append_observed_event(
+                    &dispatcher,
+                    &sid,
+                    "context.usage",
+                    Some(outcome.run_id.as_str()),
+                    value,
+                    None,
+                    auth::now_ms(),
+                );
+            }
+            if let Some(harness_context::SquashOutcome::DegradeToHandoffOnly { warning }) =
+                &outcome.squash_outcome
+            {
+                append_observed_event(
+                    &dispatcher,
+                    &sid,
+                    "provider.warning",
+                    None,
+                    json!({"code":"SQUASH_HANDOFF_ONLY","message":warning}),
+                    None,
+                    auth::now_ms(),
+                );
+            }
+            let run_id_str = outcome.run_id.as_str().to_owned();
+            if registry.decision.config().prefetch_next {
+                append_observed_event(
+                    &dispatcher,
+                    &sid,
+                    "prefetch.turn_link",
+                    None,
+                    json!({"input_id":inp_id,"run_id":run_id_str}),
+                    None,
+                    auth::now_ms(),
+                );
+            }
+            // 回合结束：取走本回合的观察并写判定事件（agent 模式也记录耗时、token 与超时）。
+            // Turn end: drain this turn's observations and write the verdict event.
+            if !outcome_slices.is_empty() || prefetch_agent_meta.is_some() {
+                let (reads, tool_inputs) = prefetch_observations.drain();
+                let status_str = serde_json::to_value(outcome.status)
+                    .ok()
+                    .and_then(|v| v.as_str().map(str::to_owned))
+                    .unwrap_or_default();
+                let meta = crate::prefetch_outcome::PrefetchOutcomeMeta {
+                    prefetch_mode: prefetch_mode_name.clone(),
+                    subagent: prefetch_agent_meta.clone(),
+                };
+                write_prefetch_outcome_with_meta(
+                    &dispatcher,
+                    &sid,
+                    &inp_id,
+                    &run_id_str,
+                    &status_str,
+                    &outcome_slices,
+                    &reads,
+                    crate::prefetch_outcome::TurnSignals {
+                        final_text: &outcome.assistant_text,
+                        tool_inputs: &tool_inputs,
+                    },
+                    Some(&meta),
+                );
+                let reg_ao = Arc::clone(&registry);
+                let sid_ao = sid.clone();
+                let inp_ao = inp_id.clone();
+                let _ = tokio::task::spawn_blocking(move || {
+                    reg_ao.check_prefetch_auto_off(&sid_ao, Some(&inp_ao))
+                })
+                .await;
+            }
+            if let Err(error) = finalize_turn_outcome(
+                &dispatcher,
+                &store,
+                &registry,
+                &sid,
+                &run_id_str,
+                &features,
+                &mut outcome,
+                pending,
+                false,
+                None,
+            ) {
+                record_runtime_error(&dispatcher, &sid, Some(&run_id_str), "run.terminal", &error.to_string());
+            } else {
+                if let Some(quota) = quota {
+                    quota.persist(store.clone(), sid.clone(), run_id_str.clone());
+                }
+                if let Some(window) = registry.agy_mcp.idle_claude_window(&sid) {
+                    use crate::agy_mcp::window::AUTO_WAKE_DELAY;
+                    match window.plan_auto_handoff(&run_id_str, &inp_id, outcome.status, &outcome.assistant_text).await {
+                        Ok(Some(wake)) => {
+                            tokio::time::sleep(AUTO_WAKE_DELAY).await;
+                            // Serialize against user input acceptance and rewinds. The queue checks again at delivery.
+                            let _gate = update_gate.lock().await;
+                            let queued = if !rewinding.lock().expect("rewinding").contains(&sid)
+                                && registry.agy_mcp.idle_claude_window(&sid).is_some_and(|w| Arc::ptr_eq(&w, &window))
+                            {
+                                wake.enqueue(&store, &sid).unwrap_or_else(|error| {
+                                    eprintln!("automatic handoff enqueue for {sid}: {error}");
+                                    false
+                                })
+                            } else { false };
+                            if queued {
+                                registry.agy_mcp.wake_jobs(&sid);
+                            } else {
+                                append_observed_event(&dispatcher, &sid, "context.bridge_auto_handoff_cancelled",
+                                    Some(&run_id_str), json!({"source":"claude_sdk"}), None, auth::now_ms());
+                            }
+                        }
+                        Ok(None) => (),
+                        Err(error) => eprintln!("automatic handoff check for {sid}: {error}"),
+                    }
+                }
+            }
+        });
+        Ok(())
     }
 }
 
@@ -777,6 +764,8 @@ pub(super) fn finalize_turn_outcome(
         if matches!(
             ev,
             PersistentEvent::MessageFinalized { .. }
+                | PersistentEvent::InputDelivered { .. }
+                | PersistentEvent::InputUncertain { .. }
                 | PersistentEvent::NoteRecorded { .. }
                 | PersistentEvent::CheckpointSealed { .. }
                 | PersistentEvent::ContextActivated { .. }

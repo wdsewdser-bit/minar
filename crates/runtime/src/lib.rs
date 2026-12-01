@@ -5,6 +5,10 @@
 //! This crate enforces lifetime-free (`no 'a`) boundaries and reuses domain types directly from `harness-types`.
 
 pub mod actor;
+mod input_dispatch;
+pub use input_dispatch::StepDispatch;
+mod turn_control;
+pub use turn_control::{TurnInputControl, TurnInputState};
 pub mod behavior_gate;
 mod user_content;
 pub mod early_stop;
@@ -24,7 +28,7 @@ pub mod tower;
 pub use actor::{
     ActorCompactRequest, ActorRevertRequest, CompactOutcome, ContextStateSnapshot, RuntimeBackend,
     RuntimeError, SessionActorConfig, SessionActorHandle, SessionActorSnapshot, SessionActorState,
-    ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowUsageSource,
+    AcceptedInputChannels, InputBoundary, InputDisposition, InputPolicy, ToolExecResult, ToolRunner, TurnOutcome, TurnRequest, WindowUsageSource,
     DEFAULT_MAX_PENDING_TURNS,
     RUN_FINISHED_REASON_CANCELLED, RUN_FINISHED_REASON_EMPTY_RESPONSE,
     RUN_FINISHED_REASON_FAILED, RUN_FINISHED_REASON_SUCCEEDED,

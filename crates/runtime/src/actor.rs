@@ -139,6 +139,16 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     }
     fn cache_keepalive_status(&self, _session:&SessionId, _status:Value) {}
 
+    /// Whether the actor or the native backend owns the tool loop for this route.
+    fn input_boundary(&self, _session: &SessionId, _provider: &ProviderId, _run: &RunId) -> InputBoundary { InputBoundary::Api }
+
+    fn run_step_with_dispatch(&self, request: PreparedRequest, cancel: CancellationToken, dispatch: Option<Arc<crate::StepDispatch>>, _input_control: Arc<crate::TurnInputControl>) -> BoxFuture<Result<ModelStream, ProviderError>> {
+        if let Some(dispatch) = dispatch {
+            if let Err(error) = dispatch.begin() { return Box::pin(async { Err(error) }); }
+        }
+        self.run_step(request, cancel)
+    }
+
     /// 启动单步模型请求流 / Start a single model inference step stream.
     fn run_step(
         &self,
@@ -248,6 +258,10 @@ pub trait ToolRunner: Send + Sync + 'static {
     fn readonly_tool_access(&self) -> Option<bool> { None }
     fn bridge_rationale_required(&self) -> bool { false }
     fn bridge_job_registry(&self) -> Option<harness_tools::JobRegistry> { None }
+    fn execute_in_turn_controlled(&self, run: &RunId, call: CallId, name: String, input: Value, cancel: CancellationToken,
+        _control: Arc<crate::TurnInputControl>) -> BoxFuture<ToolExecResult> {
+        self.execute_in_turn(run, call, name, input, cancel)
+    }
     /// 返回已连接 MCP 服务器的指令摘要（写入 Layer 2 静态锚点）。
     fn mcp_skills_entries(&self) -> Vec<String> { Vec::new() }
     /// 挂载（或卸载）Actor 持有的 D4 BehaviorGate 状态机。
@@ -758,9 +772,32 @@ pub struct ContextStateSnapshot {
     pub effective_window_tokens: u64,
 }
 
+/// Policy for a user input already accepted by the host.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputPolicy { NextTurn, Queue, Steer }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputBoundary { Api, ClaudeSdk, NextTurn }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InputDisposition { Prepare, Injected, Uncertain }
+
+type TurnReply = oneshot::Receiver<Result<TurnOutcome, RuntimeError>>;
+pub type AcceptedInputChannels = (oneshot::Receiver<InputDisposition>, oneshot::Sender<TurnRequest>, TurnReply);
+
+struct DeferredInput {
+    policy: InputPolicy,
+    route: Option<ResolvedModelTarget>,
+    origin_run: Option<RunId>,
+    device_id: DeviceId,
+    disposition: oneshot::Sender<InputDisposition>,
+    prepared: oneshot::Receiver<TurnRequest>,
+}
+
 enum ActorCommand {
     SubmitTurn {
         request: TurnRequest,
+        deferred: Option<DeferredInput>,
         reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
     },
     SetEffort {
@@ -1043,6 +1080,7 @@ impl SessionActorHandle {
             clock: config.clock,
             shutdown_status: shutdown_status_tx,
             pending_turns: VecDeque::new(),
+            preparing: None,
             active_turn: None,
             hot_cache_preserved: true,
             completed_turns,
@@ -1076,11 +1114,36 @@ impl SessionActorHandle {
         self.tx
             .send(ActorCommand::SubmitTurn {
                 request,
+                deferred: None,
                 reply: reply_tx,
             })
             .await
             .map_err(|_| RuntimeError::ActorClosed)?;
         Ok(reply_rx)
+    }
+
+    /// Reserve a FIFO position before any independent preparation.
+    pub async fn admit_turn(&self, request: TurnRequest, policy: InputPolicy) -> Result<AcceptedInputChannels, RuntimeError> {
+        let (command, channels) = Self::accepted_command(request, policy, DeviceId::new("local-device"));
+        self.tx.send(command).await.map_err(|_| RuntimeError::ActorClosed)?;
+        Ok(channels)
+    }
+
+    pub fn try_admit_turn(&self, request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> Result<AcceptedInputChannels, RuntimeError> {
+        let (command, channels) = Self::accepted_command(request, policy, device_id);
+        self.tx.try_send(command).map_err(|error| match error {
+            mpsc::error::TrySendError::Closed(_) => RuntimeError::ActorClosed,
+            mpsc::error::TrySendError::Full(_) => RuntimeError::QueueFull { capacity: self.tx.max_capacity() },
+        })?;
+        Ok(channels)
+    }
+
+    fn accepted_command(request: TurnRequest, policy: InputPolicy, device_id: DeviceId) -> (ActorCommand, AcceptedInputChannels) {
+        let (disposition, rx) = oneshot::channel();
+        let (prepare, prepared) = oneshot::channel();
+        let (reply, outcome) = oneshot::channel();
+        let deferred = Some(DeferredInput { policy, route: None, origin_run: None, device_id, disposition, prepared });
+        (ActorCommand::SubmitTurn { request, deferred, reply }, (rx, prepare, outcome))
     }
 
     /// 提交一条回合消息（并发提交将由 Actor 严格按 FIFO 串行化执行）。
@@ -1411,7 +1474,9 @@ impl SessionActorHandle {
 
 struct QueuedTurn {
     input_id: InputId,
+    device_id: DeviceId,
     request: TurnRequest,
+    deferred: Option<DeferredInput>,
     reply: oneshot::Sender<Result<TurnOutcome, RuntimeError>>,
 }
 
@@ -1423,6 +1488,7 @@ struct StepModelOutput {
     tool_calls: Vec<CollectedToolCall>,
     last_usage: Option<TokenUsage>,
     finished_normally: bool,
+    batch_boundary_end: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -1476,6 +1542,11 @@ struct ActiveTurn {
     run_id: RunId,
     request: TurnRequest,
     deferred_job_receipts: Option<(MessageId, Vec<String>)>,
+    tool_boundary: bool,
+    input_control: Arc<crate::TurnInputControl>,
+    end_reason: Option<&'static str>,
+    closed_for_steer: bool,
+    dispatching: Option<(Arc<crate::StepDispatch>, Vec<QueuedTurn>)>,
     provider_failed: bool,
     quota_recovery_scheduled: bool,
     reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
@@ -1546,6 +1617,7 @@ struct SessionActor<B, T> {
     clock: Arc<dyn Clock>,
     shutdown_status: watch::Sender<Option<Result<(), RuntimeError>>>,
     pending_turns: VecDeque<QueuedTurn>,
+    preparing: Option<(QueuedTurn, oneshot::Receiver<TurnRequest>)>,
     active_turn: Option<ActiveTurn>,
     hot_cache_preserved: bool,
     completed_turns: u64,
@@ -1578,14 +1650,29 @@ where
                 None => match tokio::select! {
                     biased;
                     cmd = rx.recv() => cmd,
+                    result = async { (&mut self.preparing.as_mut().expect("polled only while preparing").1).await }, if self.preparing.is_some() => {
+                        let (mut queued, _) = self.preparing.take().expect("prepared input");
+                        let started = match result {
+                            Ok(mut request) => {
+                                request.input_id = queued.request.input_id.take();
+                                request.accepted_message_id = queued.request.accepted_message_id.take();
+                                request.override_selector = queued.request.override_selector.take();
+                                queued.request = request;
+                                self.try_start_turn(queued)
+                            }
+                            Err(_) => { let _ = queued.reply.send(Err(RuntimeError::ActorClosed)); false }
+                        };
+                        if !started { self.start_next_queued_turn(); }
+                        continue;
+                    }
                     // Notify retains one permit while busy. The worker drains the durable queue.
-                    _ = self.job_wake.notified(), if self.idle_wake_tx.is_some() => {
+                    _ = self.job_wake.notified(), if self.idle_wake_tx.is_some() && self.preparing.is_none() => {
                         if let Some(tx) = &self.idle_wake_tx {
                             let _ = tx.try_send(());
                         }
                         continue;
                     }
-                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() => {
+                    _ = crate::clock_util::sleep_for(self.clock.as_ref(), Duration::from_secs(1)), if self.cache_request.is_some() && self.preparing.is_none() => {
                         self.tick_cache_keepalive().await;
                         continue;
                     }
@@ -1672,6 +1759,7 @@ where
             turn.phase
         });
         self.pending_once_override = None;
+        if let Some((queued, _)) = self.preparing.take() { let _ = queued.reply.send(Err(RuntimeError::ActorClosed)); }
         while let Some(queued) = self.pending_turns.pop_front() {
             let _ = queued.reply.send(Err(RuntimeError::ActorClosed));
         }
@@ -1774,30 +1862,30 @@ where
 
     async fn handle_command(&mut self, cmd: ActorCommand) -> Option<Option<oneshot::Sender<()>>> {
         match cmd {
-            ActorCommand::SubmitTurn { request, reply } => {
+            ActorCommand::SubmitTurn { request, mut deferred, reply } => {
                 let input_id = InputId(request.input_id.clone().unwrap_or_else(|| format!("input-{}", self.next_input_seq)));
                 self.next_input_seq += 1;
-                if self.active_turn.is_some() {
-                    // The durable notification worker has at most one request in flight.
-                    // Reserve space for it if a user turn wins the race after the idle wake.
-                    if self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
-                        let _ = reply.send(Err(RuntimeError::QueueFull {
-                            capacity: self.max_pending_turns,
-                        }));
-                    } else {
-                        self.pending_turns.push_back(QueuedTurn {
-                            input_id,
-                            request,
-                            reply,
-                        });
-                    }
-                } else {
-                    let _ = self.try_start_turn(QueuedTurn {
-                        input_id,
-                        request,
-                        reply,
-                    });
+                let busy = self.active_turn.is_some() || self.preparing.is_some();
+                if busy && self.pending_turns.len() >= self.max_pending_turns && request.job_notification_meta.is_none() {
+                    let _ = reply.send(Err(RuntimeError::QueueFull { capacity: self.max_pending_turns }));
+                    return None;
                 }
+                if let (Some(input), Some(turn)) = (deferred.as_mut(), self.active_turn.as_mut()) {
+                    input.route = turn.last_executed_target.clone();
+                    input.origin_run = Some(turn.run_id.clone());
+                    let boundary = self.backend.input_boundary(&self.session_id, &turn.step_provider_id, &turn.run_id);
+                    if boundary != InputBoundary::NextTurn {
+                        turn.input_control.enqueue(input.policy == InputPolicy::Steer);
+                    }
+                    if input.policy == InputPolicy::Steer && boundary == InputBoundary::Api && !turn.cancel.is_cancelled() {
+                        turn.end_reason = Some("user_steered");
+                        // In-flight tools get the fence, not the hard stop token.
+                        if !matches!(turn.phase, InFlightPhase::RunningTools(_)) { turn.cancel.cancel(); }
+                    }
+                }
+                let device_id = deferred.as_ref().map_or_else(|| DeviceId::new("local-device"), |d| d.device_id.clone());
+                self.pending_turns.push_back(QueuedTurn { input_id, device_id, request, deferred, reply });
+                if !busy { self.start_next_queued_turn(); }
                 None
             }
             ActorCommand::SetEffort { selector, reply } => {
@@ -1916,6 +2004,8 @@ where
             ActorCommand::CancelActiveTurn { reply } => {
                 if let Some(turn) = self.active_turn.as_mut() {
                     self.state = SessionActorState::Cancelling;
+                    turn.input_control.hard_stop();
+                    turn.end_reason = None;
                     turn.cancel.cancel();
                     let _ = reply.send(Ok(true));
                 } else {
@@ -1930,6 +2020,8 @@ where
                 if let Some(turn) = self.active_turn.as_mut() {
                     if turn.run_id == expected_run_id {
                         self.state = SessionActorState::Cancelling;
+                        turn.input_control.hard_stop();
+                        turn.end_reason = None;
                         turn.cancel.cancel();
                         let _ = reply.send(Ok(true));
                     } else {
@@ -2263,11 +2355,16 @@ where
                 Provenance::CoreSynthetic
             } else {
                 Provenance::User {
-                    device_id: DeviceId("local-device".to_string()),
+                    device_id: queued.device_id.clone(),
                 }
             },
             queued.request.accepted_message_id.clone(),
         );
+        if queued.request.accepted_message_id.is_some() {
+            user_msg.native_items.push(harness_types::NativeItem {
+                backend: "harness".into(), kind: "ingress_input".into(), payload: serde_json::json!(queued.input_id),
+            });
+        }
         if let Some(payload) = &queued.request.job_notification_meta {
             user_msg.native_items.push(harness_types::NativeItem {
                 backend: "harness".to_owned(),
@@ -2324,6 +2421,11 @@ where
             run_id,
             request: queued.request,
             deferred_job_receipts,
+            tool_boundary: false,
+            input_control: Default::default(),
+            end_reason: None,
+            closed_for_steer: false,
+            dispatching: None,
             provider_failed: false,
             quota_recovery_scheduled: false,
             reply: Some(queued.reply),
@@ -2384,7 +2486,16 @@ where
     }
 
     fn start_next_queued_turn(&mut self) {
-        while let Some(next) = self.pending_turns.pop_front() {
+        debug_assert!(self.preparing.is_none());
+        while let Some(mut next) = self.pending_turns.pop_front() {
+            if let Some(input) = next.deferred.take() {
+                if input.disposition.send(InputDisposition::Prepare).is_ok() {
+                    self.preparing = Some((next, input.prepared));
+                    break;
+                }
+                let _ = next.reply.send(Err(RuntimeError::ActorClosed));
+                continue;
+            }
             if self.try_start_turn(next) {
                 break;
             }
@@ -2411,6 +2522,13 @@ where
             }
         }
         let active = self.tier_router.active().clone();
+        let boundary = std::mem::take(&mut turn.tool_boundary);
+        let injection_allowed = boundary && turn.last_executed_target.as_ref() == Some(&active)
+            && self.next_step_routing_mode == RoutingMode::InPlace && !turn.cancel.is_cancelled()
+            && turn.request.job_notification_meta.is_none()
+            && turn.deferred_job_receipts.as_ref().is_none_or(|(_, ids)| ids.is_empty())
+            && self.backend.input_boundary(&self.session_id, &active.provider_id, &turn.run_id) == InputBoundary::Api
+            && (self.store.is_none() || self.tower_engine.is_some());
         turn.last_executed_target = Some(active.clone());
         turn.step_provider_id = active.provider_id.clone();
         turn.step_model_id = active.model_id.clone();
@@ -2594,10 +2712,14 @@ where
         } else {
             None
         };
+        let step_id = StepId(format!("{}-step-{}", turn.run_id.0, step_num));
+        let dispatch = if injection_allowed {
+            self.plan_step_input(turn, &mut req_messages, &active, &step_id, window)
+        } else { None };
         let req = PreparedRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
-            step_id: StepId(format!("{}-step-{}", turn.run_id.0, step_num)),
+            step_id,
             provider_id: active.provider_id.clone(),
             model_id: active.model_id.clone(),
             tier: active.tier,
@@ -2621,11 +2743,93 @@ where
         let context_sample = Arc::clone(&turn.context_sample);
         // The parent subagent event owns the aggregate usage of a private delegation.
         let meter_store = self.store.clone().filter(|_| self.in_turn_rollover_limit.is_none());
-        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink, context_sample));
+        let handle = tokio::spawn(execute_backend_step(backend, req, cancel, meter_store, self.current_epoch_no(), bg_context_sink, context_sample, dispatch, turn.input_control.clone()));
         turn.phase = InFlightPhase::RunningStep(handle);
     }
 
+    fn plan_step_input(&mut self, turn: &mut ActiveTurn, wire_messages: &mut Vec<Message>, target: &ResolvedModelTarget, step: &StepId, window: Option<u64>) -> Option<Arc<crate::StepDispatch>> {
+        const MAX_STEP_INPUTS: usize = 8;
+        const MAX_STEP_INPUT_BYTES: usize = 16 * 1024;
+        if self.pending_turns.is_empty() { return None; }
+        let usage = turn.last_usage.as_ref().map(compute_handoff_input_usage).map_or(0, |u| u.total_input_tokens);
+        let budget = window.map_or(MAX_STEP_INPUT_BYTES, |limit| {
+            let estimated = turn.last_assembled.as_ref().map_or(0, |a| a.budget.total_tokens);
+            limit.saturating_sub(estimated.max(usage)).saturating_sub(turn.request.max_output_tokens)
+                .min(MAX_STEP_INPUT_BYTES as u64) as usize
+        });
+        let mut selected = Vec::new();
+        let mut records = Vec::new();
+        let mut messages = turn.messages.clone();
+        let mut used = 0;
+        while selected.len() < MAX_STEP_INPUTS {
+            let Some(head) = self.pending_turns.front() else { break; };
+            let Some(input) = head.deferred.as_ref() else { break; };
+            let request = &head.request;
+            let size: usize = request.user_content.iter().map(|b| match b { Block::Text { text } => text.len(), _ => budget.saturating_add(1) }).sum::<usize>().max(request.user_input.len()).saturating_add(32);
+            if input.policy != InputPolicy::Queue || input.origin_run.as_ref() != Some(&turn.run_id) || input.route.as_ref() != Some(target)
+                || request.override_selector.is_some() || request.user_input.trim().is_empty()
+                || used + size > budget { break; }
+            let head = self.pending_turns.pop_front().expect("queue front");
+            let blocks = if head.request.user_content.is_empty() { vec![Block::Text { text: head.request.user_input.clone() }] }
+                else { head.request.user_content.clone() };
+            let mut message = self.make_message_with_id(Role::User, blocks,
+                Provenance::User { device_id: head.device_id.clone() }, head.request.accepted_message_id.clone());
+            message.native_items.push(harness_types::NativeItem { backend: "harness".into(), kind:"step_input".into(), payload: serde_json::json!({"input_id":head.input_id,"step_id":step}) });
+            records.push((head.input_id.clone(), message.id.clone()));
+            wire_messages.push(message.clone());
+            messages.push(message);
+            selected.push(head);
+            used += size;
+        }
+        if selected.is_empty() { return None; }
+        let plan = Arc::new(crate::StepDispatch {
+            state: std::sync::Mutex::new(crate::input_dispatch::DispatchState::Prepared),
+            store: self.store.clone(), session: self.session_id.clone(), run: turn.run_id.clone(),
+            step: step.clone(), records, segment: messages,
+        });
+        turn.dispatching = Some((plan.clone(), selected));
+        Some(plan)
+    }
+
+    fn settle_step_input(&mut self, turn: &mut ActiveTurn) {
+        use crate::input_dispatch::DispatchState;
+        let Some((plan, selected)) = turn.dispatching.take() else { return; };
+        let mut state = plan.state.lock().expect("step dispatch state");
+        let disposition = match std::mem::replace(&mut *state, DispatchState::Prepared) {
+            DispatchState::Prepared => {
+                self.cache_request = None;
+                for mut input in selected.into_iter().rev() {
+                    if let Some(deferred) = &mut input.deferred { deferred.policy = InputPolicy::NextTurn; }
+                    self.pending_turns.push_front(input);
+                }
+                return;
+            }
+            DispatchState::Delivered((messages, events, seq)) => {
+                self.next_msg_seq = self.next_msg_seq.max(seq + 1);
+                turn.events.extend(events);
+                if self.tower_engine.is_some() {
+                    self.window_messages.extend(messages);
+                    turn.messages.clear();
+                } else { turn.messages = messages; }
+                InputDisposition::Injected
+            }
+            DispatchState::Dispatching => {
+                self.cache_request = None;
+                match plan.uncertain() {
+                    Ok((_, events, _)) => turn.events.extend(events),
+                    Err(error) => eprintln!("could not settle uncertain input; recovery will use claim: {error}"),
+                }
+                InputDisposition::Uncertain
+            }
+        };
+        drop(state);
+        for input in selected {
+            if let Some(deferred) = input.deferred { let _ = deferred.disposition.send(disposition); }
+        }
+    }
+
     async fn on_inflight_completed(&mut self, mut turn: ActiveTurn, res: InFlightDone) {
+        self.settle_step_input(&mut turn);
         match res {
             InFlightDone::EarlyStop(context, decision) => {
                 let reason = if turn.cancel.is_cancelled() { "cancelled" }
@@ -2759,7 +2963,7 @@ where
                         turn.explicit_squash_requested = true;
                     }
 
-                    if tc.name == "effort" && self.in_turn_rollover_limit.is_none() {
+                    if tc.name == "effort" && res.output == "__DEFER_EFFORT_TO_ACTOR__" && self.in_turn_rollover_limit.is_none() {
                         let (out_text, is_err) = self.apply_effort_tool_call(&mut turn, &tc.input);
                         turn.tool_outputs.push(ToolOutputRecord {
                             call_id: tc.call_id.clone(),
@@ -2825,6 +3029,12 @@ where
                     turn.messages.push(note_msg);
                 }
 
+                if turn.end_reason == Some("user_steered") {
+                    turn.closed_for_steer = true;
+                    turn.cancel.cancel();
+                    self.finish_turn(turn, RunStatus::Cancelled, None);
+                    return;
+                }
                 if turn.steps_executed >= self.max_steps_per_turn {
                     self.finish_turn(
                         turn,
@@ -2842,6 +3052,7 @@ where
                     return;
                 }
                 self.state = SessionActorState::Running;
+                turn.tool_boundary = true;
                 self.launch_next_step(&mut turn);
                 self.active_turn = Some(turn);
             }
@@ -3134,6 +3345,7 @@ where
         }
 
         if output.tool_calls.is_empty() {
+            if output.batch_boundary_end { turn.end_reason = Some("batch_boundary"); }
             let (has_notes, note_only) = if self.in_turn_rollover_limit.is_some() {
                 let notes = extract_notes_with_seqs(&output.text, &self.features, &BTreeSet::new());
                 let has_notes = !notes.notes.is_empty();
@@ -3141,7 +3353,7 @@ where
             } else {
                 (false, false)
             };
-            let early_stop = self.in_turn_rollover_limit.is_none() && self.backend.early_stop_enabled();
+            let early_stop = !output.batch_boundary_end && self.in_turn_rollover_limit.is_none() && self.backend.early_stop_enabled();
             let context = EarlyStopContext {
                 session_id: self.session_id.clone(), run_id: turn.run_id.clone(),
                 step_id: StepId(format!("{}-step-{}", turn.run_id.0, turn.steps_executed)),
@@ -3283,22 +3495,29 @@ where
         let calls = output.tool_calls;
         let is_delegation = self.in_turn_rollover_limit.is_some();
         let run_id = turn.run_id.clone();
+        let control = turn.input_control.clone();
         let handle = tokio::spawn(async move {
             let mut executed = Vec::with_capacity(calls.len());
             for tc in calls {
                 if cancel.is_cancelled() {
                     break;
                 }
+                if control.admit(|| ()).is_none() {
+                    let result = ToolExecResult { is_error: true, ..ToolExecResult::ok_readonly("NOT_STARTED: user steered before admission") };
+                    executed.push((tc, result));
+                    continue;
+                }
                 if tc.name == "effort" && !is_delegation {
                     executed.push((tc, ToolExecResult::ok_readonly("__DEFER_EFFORT_TO_ACTOR__")));
                 } else {
                     let res = tools_runner
-                        .execute_in_turn(
+                        .execute_in_turn_controlled(
                             &run_id,
                             tc.call_id.clone(),
                             tc.name.clone(),
                             tc.input.clone(),
                             cancel.child_token(),
+                            control.clone(),
                         )
                         .await;
                     executed.push((tc, res));
@@ -3353,6 +3572,7 @@ where
     }
 
     fn finish_turn(&mut self, mut turn: ActiveTurn, status: RunStatus, error: Option<String>) {
+        turn.input_control.hard_stop(); // Retire this native lease even if the next run changes providers.
         // 回合结束前的有效目标（用于核对借调确实发生过）/ Effective target before Idle revert.
         let end_active = self.tier_router.active().clone();
 
@@ -3378,7 +3598,7 @@ where
         let baseline_target = self.tier_router.baseline().clone();
 
         // 只读探查保护与空闲边界 Squash 裁决；非 Succeeded 回合不触发只读拒绝对话，也不 Squash。
-        let squash_decision = if status == RunStatus::Succeeded {
+        let squash_decision = if status == RunStatus::Succeeded && turn.end_reason.is_none() {
             evaluate_idle_squash_policy(&IdleSquashContext {
                 features: self.features.clone(),
                 capabilities: self.backend.capabilities_for(&self.tier_router.active().provider_id),
@@ -3416,7 +3636,7 @@ where
         let is_empty_response = status == RunStatus::Succeeded
             && turn.assistant_text.trim().is_empty()
             && turn.tool_outputs.is_empty();
-        let finish_reason = match status {
+        let finish_reason = turn.end_reason.map(str::to_owned).unwrap_or_else(|| match status {
             RunStatus::Succeeded if is_empty_response => {
                 RUN_FINISHED_REASON_EMPTY_RESPONSE.to_string()
             }
@@ -3427,7 +3647,7 @@ where
             RunStatus::Failed | RunStatus::Uncertain => error
                 .clone()
                 .unwrap_or_else(|| RUN_FINISHED_REASON_FAILED.to_string()),
-        };
+        });
 
         let pending_input_ids = self
             .pending_turns
@@ -3459,7 +3679,7 @@ where
             }
             return;
         }
-        if (status == RunStatus::Succeeded || notification_turn) && self.tower_engine.is_some() {
+        if (status == RunStatus::Succeeded || notification_turn || turn.closed_for_steer) && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
             if pause_job_wakes || (notification_turn && turn.quota_recovery_scheduled) {
                 // Keep the timeline card, but do not carry its failed prompt in model history.
@@ -3821,7 +4041,7 @@ where
                 engine.update_model_context(window, native_bytes.max(serialized_bytes));
             }
 
-            if let Some(engine) = self.tower_engine.as_ref().filter(|_| self.in_turn_rollover_limit.is_none()) {
+            if let Some(engine) = self.tower_engine.as_ref().filter(|_| self.in_turn_rollover_limit.is_none() && turn.end_reason.is_none()) {
                 let (usage_tokens, _usage_source) = self.effective_window_input_tokens();
                 let idle_secs = self
                     .last_cache_activity_ms
@@ -3912,7 +4132,7 @@ where
             }
             self.last_cache_activity_ms = Some(self.clock.now_ms());
         }
-        if status == RunStatus::Cancelled && !notification_turn && self.in_turn_rollover_limit.is_none() {
+        if status == RunStatus::Cancelled && !turn.closed_for_steer && !notification_turn && self.in_turn_rollover_limit.is_none() {
             if let Err(error) = self.keep_cancelled_input(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
                     code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
@@ -4730,6 +4950,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
     epoch: u64,
     bg_context_sink: Option<Arc<std::sync::atomic::AtomicU64>>,
     context_sample: Arc<std::sync::atomic::AtomicU64>,
+    dispatch: Option<Arc<crate::StepDispatch>>,
+    input_control: Arc<crate::TurnInputControl>,
 ) -> Result<StepModelOutput, ProviderError> {
     let mut meter = harness_store::metering::RequestMeter::new(store, &req, epoch);
     if cancel.is_cancelled() {
@@ -4740,8 +4962,9 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let mut stream = tokio::select! {
         biased;
         _ = cancel.cancelled() => return Err(ProviderError::Cancelled),
-        res = backend.run_step(req, cancel.clone()) => res?,
+        res = backend.run_step_with_dispatch(req, cancel.clone(), dispatch.clone(), input_control) => res?,
     };
+    if let Some(dispatch) = dispatch { dispatch.confirm()?; }
 
     let mut text = String::new();
     let mut reasoning_text = String::new();
@@ -4750,6 +4973,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
     let mut last_usage: Option<TokenUsage> = None;
     let mut has_usage_checkpoints = false;
     let mut finished_normally = false;
+    let mut batch_boundary_end = false;
 
     loop {
         let next_item = tokio::select! {
@@ -4838,7 +5062,8 @@ async fn execute_backend_step<B: RuntimeBackend>(
                     input,
                 });
             }
-            Some(Ok(ModelEvent::Finished { finish_reason, .. })) => {
+            Some(Ok(ModelEvent::Finished { finish_reason, native_finish_reason })) => {
+                batch_boundary_end = native_finish_reason.as_deref() == Some("harness_batch_boundary_end");
                 finished_normally = matches!(finish_reason.as_str(), "stop" | "end_turn" | "stop_sequence");
                 break;
             }
@@ -4857,6 +5082,7 @@ async fn execute_backend_step<B: RuntimeBackend>(
         tool_calls,
         last_usage,
         finished_normally,
+        batch_boundary_end,
     })
 }
 
@@ -4941,7 +5167,7 @@ fn estimate_local_window_tokens(
     msg_tokens.saturating_add(layer3_tokens)
 }
 
-fn now_unix_ms_actor() -> i64 {
+pub(crate) fn now_unix_ms_actor() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

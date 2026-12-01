@@ -3,11 +3,114 @@ import http from 'node:http';
 import { EventEmitter } from 'node:events';
 import { PassThrough } from 'node:stream';
 import { test } from 'node:test';
+import { mkdtempSync, writeFileSync, appendFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import { ClaudeBridgeSession } from '../session.mjs';
 
 const selfCheckFn = async () => ({ checked_at: 1, sdk: { available: true, resume_session_at_supported: true }, cli: { available: false }, rewind_available: true, preferred_transport: 'sdk', warnings: [] });
 const usage = { input_tokens: 5, cache_creation_input_tokens: 100, cache_read_input_tokens: 200, output_tokens: 2 };
 const server = id => ({ harness: { env: { HARNESS_MCP_TOKEN: 'test', HARNESS_MCP_CATALOG: id } } });
+
+const deferred = () => { let resolve; const promise = new Promise(r => { resolve = r; }); return { promise, resolve }; };
+
+const toolResultLine = id => JSON.stringify({ type: 'user', message: { content: [{ type: 'tool_result', tool_use_id: id, content: id }] } }) + '\n';
+
+test('queued SDK input stops only at the completed batch and resumes after result on the same UUID', async () => {
+  const dir = mkdtempSync(join(tmpdir(), 'batch-transcript-'));
+  const transcript_path = join(dir, 'native.jsonl');
+  // At hook time the transcript lags: only the first result has landed.
+  writeFileSync(transcript_path, toolResultLine('one'));
+  let landed = false;
+  const beforeBatch = deferred(), finishBatch = deferred(), hookReturned = deferred(), finishResult = deferred();
+  const requests = [], events = [];
+  let waiting = false, polls = 0;
+  const endpoint = http.createServer((req, res) => {
+    polls++;
+    assert.equal(req.headers['x-harness-mcp-token'], 'test');
+    res.writeHead(200, { 'Content-Type': 'application/json' });
+    res.end(JSON.stringify({ waiting }));
+  });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  const input_boundary_endpoint = 'http://127.0.0.1:' + endpoint.address().port;
+  const native = 'e4dbb679-0634-429c-97b1-a27c65df2607';
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+    const n = requests.push(options);
+    yield { type: 'system', subtype: 'init', session_id: native };
+    if (n === 1) {
+      const ids = ['one', 'two'];
+      yield { type: 'assistant', uuid: 'uses', session_id: native, message: { id: 'req-1', usage, content: ids.map(id => ({ type: 'tool_use', id, name: 'Read', input: {} })) } };
+      const result = id => ({ type: 'user', session_id: native, message: { content: [{ type: 'tool_result', tool_use_id: id, content: id }] } });
+      yield result(ids[0]);
+      beforeBatch.resolve();
+      await finishBatch.promise;
+      yield result(ids[1]);
+      assert.deepEqual(await options.hooks.PostToolBatch[0].hooks[0]({ session_id: native, agent_id: 'child' }), {});
+      const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: native, transcript_path, tool_calls: ids.map(tool_use_id => ({ tool_use_id })) });
+      hookReturned.resolve(decision);
+      await finishResult.promise;
+      yield { type: 'result', subtype: 'success', session_id: native, is_error: false, stop_reason: 'tool_use', usage };
+      return;
+    }
+    yield { type: 'result', subtype: 'success', session_id: native, is_error: false, stop_reason: 'end_turn', result: 'next', usage };
+  })() });
+  try {
+    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    const first = await bridge.sendTurn({ turn_id: 'initial', prompt: 'first', poll_quota: false,
+      input_boundary_endpoint, mcp_servers: server('base') });
+    await beforeBatch.promise;
+    assert.equal(polls, 0, 'no boundary query between tool results');
+    waiting = true;
+    finishBatch.resolve();
+    assert.equal((await hookReturned.promise).continue, false);
+    assert.equal(events.filter(e => e.event === 'turn_completed').length, 0);
+    assert.equal(requests.length, 1);
+    finishResult.resolve();
+    setTimeout(() => { landed = true; appendFileSync(transcript_path, toolResultLine('two')); }, 150);
+    const summary = await first.completion;
+    assert.equal(landed, true, 'completion waits for the stopped batch to land in the transcript');
+    assert.equal(events.filter(e => e.event === 'warning').length, 0);
+    assert.equal(summary.batch_boundary_end, true);
+    assert.equal(summary.is_error, false);
+    const next = await bridge.sendTurn({ turn_id: 'following', session_id: native, prompt: 'second', poll_quota: false });
+    assert.notEqual((await next.completion).batch_boundary_end, true);
+    assert.equal(requests[1].resume, native);
+    const resultFrames = events.filter(e => e.event === 'stream_message' && e.data.type === 'user');
+    assert.deepEqual(resultFrames.flatMap(e => e.data.message.content.map(b => b.tool_use_id)), ['one', 'two']);
+    assert.equal(events.filter(e => e.event === 'turn_completed').length, 2);
+  } finally {
+    finishBatch.resolve(); finishResult.resolve();
+    await bridge.stop();
+    await new Promise(resolve => endpoint.close(resolve));
+    rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+test('an unconfirmed stopped batch is reported explicitly instead of resuming silently', async () => {
+  const endpoint = http.createServer((req, res) => { res.writeHead(200, { 'Content-Type': 'application/json' }); res.end(JSON.stringify({ waiting: true })); });
+  await new Promise(resolve => endpoint.listen(0, '127.0.0.1', resolve));
+  const events = [];
+  const native = '5b0c4a52-7a43-4a55-9f53-6b0e2a0c6f11';
+  const bridge = new ClaudeBridgeSession({ selfCheckFn, batchTranscriptTimeoutMs: 100, emitEvent: e => events.push(e), sdkQuery: ({ options }) => (async function* () {
+    yield { type: 'system', subtype: 'init', session_id: native };
+    yield { type: 'assistant', uuid: 'use', session_id: native, message: { id: 'req-1', usage, content: [{ type: 'tool_use', id: 'only', name: 'Read', input: {} }] } };
+    yield { type: 'user', session_id: native, message: { content: [{ type: 'tool_result', tool_use_id: 'only', content: 'x' }] } };
+    const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: native, transcript_path: join(tmpdir(), 'missing-' + native + '.jsonl'), tool_calls: [{ tool_use_id: 'only' }] });
+    assert.equal(decision.continue, false);
+    yield { type: 'result', subtype: 'success', session_id: native, is_error: false, stop_reason: 'tool_use', usage };
+  })() });
+  try {
+    await bridge.initialize({ model: 'claude-haiku-5-5' });
+    const turn = await bridge.sendTurn({ turn_id: 'only', prompt: 'p', poll_quota: false,
+      input_boundary_endpoint: 'http://127.0.0.1:' + endpoint.address().port, mcp_servers: server('base') });
+    assert.equal((await turn.completion).batch_boundary_end, true);
+    assert.deepEqual(events.filter(e => e.event === 'warning').map(e => e.data?.code ?? e.code), ['BATCH_TRANSCRIPT_UNCONFIRMED']);
+  } finally {
+    await bridge.stop();
+    await new Promise(resolve => endpoint.close(resolve));
+  }
+});
+
 
 async function exercise({ failCandidate = false, enabled = true, limit = 1000, retryHard = false, automatic = false } = {}) {
   const calls = [], ops = [], events = [];
@@ -40,11 +143,11 @@ async function exercise({ failCandidate = false, enabled = true, limit = 1000, r
     yield { type: 'stream_event', session_id: id, event: { type: 'message_start', message } };
     yield { type: 'assistant', session_id: id, uuid: 'uuid-' + idx, message };
     if (usedTool) {
-      if (options.hooks) await options.hooks.PreToolUse[0].hooks[0]({ session_id: id });
+      if (enabled) await options.hooks.PreToolUse[0].hooks[0]({ session_id: id });
       executionCount++;
       yield { type: 'user', session_id: id, message: { content: [{ type: 'tool_result', tool_use_id: 'old-tool-' + idx, content: 'action complete' }] } };
-      if (options.hooks) {
-        const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
+      const decision = await options.hooks.PostToolBatch[0].hooks[0]({ session_id: id });
+      if (enabled) {
         assert.equal(decision.continue, false);
         yield { type: 'result', subtype: 'success', session_id: id, is_error: false, stop_reason: 'tool_use', usage };
         return;
@@ -137,10 +240,11 @@ test('a completed-turn candidate failure does not send the continuation to the o
   assert.equal(ops.some(op => op.op === 'commit'), false);
 });
 
-test('disabled in-turn handoff retains the original query and MCP catalog without installing hooks', async () => {
+test('disabled in-turn handoff retains the original query and MCP catalog with only the input batch hook', async () => {
   const { calls, ops } = await exercise({ enabled: false });
   assert.equal(calls.length, 1);
-  assert.equal(calls[0].hooks, undefined);
+  assert.deepEqual(Object.keys(calls[0].hooks), ['PostToolBatch']);
+  assert.deepEqual(await calls[0].hooks.PostToolBatch[0].hooks[0]({ session_id: 'old-native' }), {});
   assert.equal(calls[0].mcpServers.harness.env.HARNESS_MCP_CATALOG, 'base');
   assert.deepEqual(ops, []);
 });

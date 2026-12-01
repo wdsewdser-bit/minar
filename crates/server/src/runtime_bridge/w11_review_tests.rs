@@ -10,6 +10,7 @@ use std::collections::VecDeque;
 #[derive(Default)]
 pub(super) struct Model {
     pub(super) requests: Mutex<Vec<PreparedRequest>>,
+    pub(super) started_requests: Mutex<Vec<String>>,
     pub(super) scripts: Mutex<VecDeque<Vec<ModelEvent>>>,
     failure: Mutex<Option<ProviderError>>,
     pub(super) failure_after_script: Mutex<Option<ProviderError>>,
@@ -32,9 +33,10 @@ impl RequestProvider for Model {
     }
     fn start(
         &self,
-        _: WireRequest,
+        request: WireRequest,
         _: CancellationToken,
     ) -> ProviderFuture<std::result::Result<ProviderStream, ProviderError>> {
+        self.started_requests.lock().unwrap().push(request.request_key);
         if let Some(error) = self.failure.lock().unwrap().take() {
             return Box::pin(async move { Err(error) });
         }
@@ -1691,6 +1693,12 @@ fn user_message(text: &str) -> Message {
     }
 }
 
+/// Raw run_step bypasses the actor, which would otherwise close each run.
+fn finish_raw_run(f: &Fixture, sid: &str, run: &str) {
+    crate::runtime_bridge::persistence::append_internal_event(&f.service.dispatcher, sid, "run.finished", Some(run),
+        json!({"run_id":run,"status":"succeeded","reason":"succeeded"}), None, auth::now_ms()).unwrap();
+}
+
 async fn run_agy_step(registry: &ProviderRegistry, sid: &str, run_id: &str) -> Vec<ModelEvent> {
     let request = PreparedRequest {
         session_id: SessionId::new(sid),
@@ -1922,6 +1930,7 @@ async fn restart_resumes_persisted_agy_conversation() {
     register_mcp(&f.service.registry, &sid);
 
     let events = run_agy_step(&f.service.registry, &sid, "run-1").await;
+    finish_raw_run(&f, &sid, "run-1");
     assert!(events
         .iter()
         .any(|e| matches!(e, ModelEvent::TextDelta { text } if text == "hi")));
@@ -1951,6 +1960,7 @@ async fn restart_resumes_persisted_agy_conversation() {
     install_agy(&registry2, mock2.clone());
     register_mcp(&registry2, &sid);
     let events2 = run_agy_step(&registry2, &sid, "run-2").await;
+    finish_raw_run(&f, &sid, "run-2");
     assert!(events2
         .iter()
         .any(|e| matches!(e, ModelEvent::TextDelta { text } if text == "again")));

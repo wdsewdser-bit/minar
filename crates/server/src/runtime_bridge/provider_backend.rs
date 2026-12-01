@@ -345,19 +345,44 @@ impl RuntimeBackend for SessionBackend {
             None => RequestCapabilities::default(),
         }
     }
-    fn run_step(
+    fn input_boundary(&self, _sid: &SessionId, provider: &ProviderId, run: &RunId) -> harness_runtime::InputBoundary {
+        use harness_runtime::InputBoundary;
+        match self.registry.get_provider(provider.as_str()) {
+            Some(entry) if matches!(entry.kind.as_str(), "claude" | "claude-bridge") => {
+                if self.registry.claude_bridge().is_some_and(|c| c.channel() != harness_providers::ClaudeChannel::InteractiveCli) {
+                    InputBoundary::ClaudeSdk
+                } else { InputBoundary::NextTurn }
+            }
+            Some(entry) if entry.kind == "agy" => {
+                let pinned = self.registry.run_live_states.lock().expect("run_live").get(run.as_str())
+                    .and_then(|st| st.lock().expect("live_state").agy_gateway_route);
+                // Until the provider pins the route, never hard-cancel a possible native batch.
+                if pinned == Some(true) { InputBoundary::Api } else { InputBoundary::NextTurn }
+            }
+            Some(entry) if entry.provider.is_some() => InputBoundary::Api,
+            _ => InputBoundary::NextTurn,
+        }
+    }
+
+    fn run_step(&self, request: PreparedRequest, cancel: CancellationToken) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
+        self.run_step_with_dispatch(request, cancel, None, Default::default())
+    }
+
+    fn run_step_with_dispatch(
         &self,
         request: PreparedRequest,
         cancel: CancellationToken,
+        dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+        input_control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         *self.provider.lock().expect("provider") = request.provider_id.as_str().to_owned();
-        let Some(child) = &self.api_child else { return self.registry.run_step(request, cancel); };
+        let Some(child) = &self.api_child else { return self.registry.run_step_with_origin(request, cancel, false, dispatch, input_control); };
         let child = Arc::clone(child);
         let registry = Arc::clone(&self.registry);
         let id = self.session_id.clone();
         child.begin_step();
         registry.child_cache_start(request.clone());
-        let stream = registry.run_step_with_origin(request, cancel, true);
+        let stream = registry.run_step_with_origin(request, cancel, true, None, Default::default());
         Box::pin(async move {
             let stream = stream.await?;
             Ok(Box::pin(stream.inspect(move |event| {
@@ -395,7 +420,7 @@ impl RuntimeBackend for ProviderRegistry {
         request: PreparedRequest,
         cancel: CancellationToken,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
-        self.run_step_with_origin(request, cancel, false)
+        self.run_step_with_origin(request, cancel, false, None, Default::default())
     }
 }
 
@@ -405,6 +430,8 @@ impl ProviderRegistry {
         mut request: PreparedRequest,
         cancel: CancellationToken,
         api_child: bool,
+        dispatch: Option<Arc<harness_runtime::StepDispatch>>,
+        input_control: Arc<harness_runtime::TurnInputControl>,
     ) -> BoxFuture<std::result::Result<ModelStream, ProviderError>> {
         if self.provider_deleted(request.provider_id.as_str()) {
             return Box::pin(async {
@@ -580,13 +607,18 @@ impl ProviderRegistry {
                 // The live event precedes the actor outcome: recover the accepted input ID
                 // from the already-preserved user message, not a per-actor input counter.
                 let input_ids: Vec<String> = request.messages.iter().rev()
-                    .find(|m| matches!(m.source, Provenance::User { .. }) || m.native_items.iter().any(|i| i.kind == "job_notification"))
-                    .and_then(|message| resume_store.as_ref().and_then(|store| store.read_with(|c| {
-                        let mut q = c.prepare("SELECT json_extract(payload_json,'$.input_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
-                        let mut rows = q.query((&session_id, message.id.as_str()))?;
-                        Ok(if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None })
-                    }).ok().flatten())).into_iter().collect();
-                append_observed_event(
+                    .find(|m| m.starts_user_turn() || m.native_items.iter().any(|i| i.kind == "job_notification"))
+                    .and_then(|message| {
+                        let item = message.native_items.iter().find(|i| i.backend == "harness" && i.kind == "ingress_input");
+                        if let Some(id) = item.and_then(|i| i.payload.as_str()) { return Some(id.to_owned()); }
+                        resume_store.as_ref().and_then(|store| store.read_with(|c| {
+                            let mut q = c.prepare("SELECT json_extract(payload_json,'$.input_id') FROM event WHERE stream_id=?1 AND type='input.enqueued' AND json_extract(payload_json,'$.message_id')=?2 ORDER BY gseq DESC LIMIT 1")?;
+                            let mut rows = q.query((&session_id, message.id.as_str()))?;
+                            Ok(if let Some(row) = rows.next()? { Some(row.get::<_, String>(0)?) } else { None })
+                        }).ok().flatten())
+                    }).into_iter().collect();
+                // A failed log write must not let a request escape and then be replayed on restart.
+                append_internal_event(
                     &dispatcher,
                     &session_id,
                     "run.started",
@@ -601,7 +633,10 @@ impl ProviderRegistry {
                     }),
                     None,
                     auth::now_ms(),
-                );
+                ).map_err(|error| ProviderError::Protocol { message: format!("could not persist run start: {error}") })?;
+            }
+            if dispatch.is_some() && (matches!(entry.kind.as_str(), "claude-bridge" | "claude") || (entry.kind == "agy" && !agy_gateway_enabled)) {
+                if let Some(dispatch) = &dispatch { dispatch.remove_planned_messages(&mut request.messages); }
             }
             if auto_handoff.is_some() && !matches!(entry.kind.as_str(), "claude-bridge" | "claude") {
                 return Err(ProviderError::Protocol { message: "Automatic handoff requires Claude SDK".into() });
@@ -663,6 +698,11 @@ impl ProviderRegistry {
                         catalog: Some(window_catalog.unwrap_or_else(|| catalog.clone())),
                     },
                 );
+                let scope = if interactive || api_child { None } else {
+                    Some((auth::random_secret().map_err(|_| ProviderError::Protocol {message:"could not create Claude run credential".into()})?, input_control.clone()))
+                };
+                let input_boundary_endpoint = scope.as_ref().and_then(|_| endpoint.strip_suffix("/mcp/tool")).map(|base| format!("{base}/mcp/input-boundary"));
+                let token = scope.as_ref().map_or(token, |(token, _)| token.clone());
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -670,7 +710,7 @@ impl ProviderRegistry {
                     token,
                     tool_activity: agy_mcp.tool_activity(&session_id),
                     on_turn_tool_cancel: Some(Arc::new(move |tc| {
-                        agy_mcp_cb.set_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc);
+                        agy_mcp_cb.bind_bridge_turn(&sid_cb, run_cb.clone(), &turn_cancel_cb, tc, scope.clone());
                         agy_mcp_cb.set_claude_window(&sid_cb, window.clone());
                     })),
                     ..Default::default()
@@ -840,6 +880,7 @@ impl ProviderRegistry {
                 )?;
                 opts.enable_thinking_tail_strip = features.as_ref().map(|f| f.enable_thinking_tail_strip);
                 opts.context_handoff = window_options;
+                opts.input_boundary_endpoint = input_boundary_endpoint;
                 opts.recovery_context = transition.as_ref().map(|(_, spec)| {
                     spec.active_messages
                         .iter()
@@ -975,6 +1016,7 @@ impl ProviderRegistry {
                     .expect("cache native")
                     .insert(session_id.clone(), (provider.clone(), wire.clone()));
                 // 开关打开时网关失败必须直接报错，严禁静默回退到原生 AGY。
+                if let Some(dispatch) = &dispatch { dispatch.begin()?; }
                 let inner = provider.start(wire, cancel).await?;
                 let mut gw_identity = cache_identity;
                 gw_identity["route"] = json!("agy_gateway");
@@ -1260,6 +1302,7 @@ impl ProviderRegistry {
                 .expect("cache native")
                 .insert(session_id.clone(), (provider.clone(), wire.clone()));
             let fingerprint = catalog.fingerprint(&entry.id);
+            if let Some(dispatch) = &dispatch { dispatch.begin()?; }
             let inner = match provider.start(wire, cancel).await {
                 Ok(stream) => stream,
                 Err(error) => {
