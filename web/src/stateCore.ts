@@ -717,7 +717,19 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
           const message = index.get(id);
           return message?.seq && !activeIds.has(id) && compareDecimal(message.seq, cut) <= 0 ? [message] : [];
         }).sort((a, b) => compareDecimal(a.seq!, b.seq!));
-        next = { ...next, messages: [...folded, ...active], liveBlocks: {} };
+        // 取消或失败回合的输入从未定稿，不进模型上下文名单，但切点之前的仍是可见历史 /
+        // Inputs of cancelled or failed turns are never finalized, so no activation lists them; those before the cut remain history.
+        const finalizedIds = new Set(next.events.flatMap((e) => e.type === "message.finalized" ? [String(e.data.message_id ?? "")] : []));
+        const kept = new Set([...folded, ...active].map((m) => m.message_id));
+        const messages = [...folded, ...active];
+        for (const m of next.messages) {
+          if (kept.has(m.message_id) || finalizedIds.has(m.message_id) || m.role !== "user" || m.notification) continue;
+          const message = index.get(m.message_id);
+          if (!message?.seq || compareDecimal(message.seq, cut) > 0) continue;
+          const at = messages.findIndex((other) => !!other.seq && compareDecimal(other.seq, message.seq!) > 0);
+          messages.splice(at < 0 ? messages.length : at, 0, message);
+        }
+        next = { ...next, messages, liveBlocks: {} };
       }
       break;
     }

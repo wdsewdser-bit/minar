@@ -1174,6 +1174,26 @@ test("window handoff keeps visible history, shows one switch card, and survives 
   assert.deepEqual(replay.sessions["sess-1"].messages,online.sessions["sess-1"].messages);
 });
 
+test("activation keeps never-finalized inputs from cancelled turns before the cut", () => {
+  const events = [
+    makeEvent("1","1","input.enqueued",{message_id:"cancelled",input_id:"i1",text:"original task"}),
+    makeEvent("2","2","message.finalized",{message_id:"partial",role:"assistant",text:""}),
+    makeEvent("3","3","input.enqueued",{message_id:"u2",input_id:"i2",text:"continue"}),
+    makeEvent("4","4","message.finalized",{message_id:"u2",role:"user",text:"continue"}),
+    makeEvent("5","5","context.activated",{reason:"rewind_squash",through_seq:"4",active_message_ids:["partial","u2"]}),
+  ];
+  let online=createInitialState();
+  for(const event of events) online=reduceState(online,{type:"event.received",event});
+  assert.deepEqual(online.sessions["sess-1"].messages.map(m=>m.message_id),["cancelled","partial","u2"]);
+  const replay=reduceState(createInitialState(),{type:"baseline.commit",logEpoch:"c",baseline:{subscriptionKey:"c",cutGseq:"5",timeline:events,liveBlocks:[]}});
+  assert.deepEqual(replay.sessions["sess-1"].messages,online.sessions["sess-1"].messages);
+  const paged=reduceState(createInitialState(),{type:"baseline.commit",logEpoch:"c",baseline:{subscriptionKey:"c",cutGseq:"5",timeline:events.slice(2),liveBlocks:[],historyBeforeSeq:"3",sessionIds:["sess-1"]}});
+  const full=reduceState(paged,{type:"session.history_prepended",sessionId:"sess-1",before:"3",events:events.slice(0,2)});
+  assert.deepEqual(full.sessions["sess-1"].messages.map(m=>m.message_id),["cancelled","partial","u2"]);
+  const reverted=reduceState(online,{type:"event.received",event:makeEvent("6","6","context.activated",{reason:"revert",through_seq:"0",active_message_ids:[]})});
+  assert.deepEqual(reverted.sessions["sess-1"].messages,[]);
+});
+
 test("W17 context activation yields identical online and reconnect message projections", () => {
   const events = [
     makeEvent("1","1","message.finalized",{message_id:"keep",role:"user",text:"preserved"}),
