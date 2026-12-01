@@ -107,6 +107,10 @@ export function windowSwitchDetail(activation: DurableEvent, events: DurableEven
   return Number.isFinite(tokens) && tokens > 0 ? `${why} · 换窗前约 ${Math.round(tokens / 1000)}k tokens` : why;
 }
 
+/** 正文里的 <note> 是账本记录，不展示；代码里的原样保留 / Inline notes are ledger records; keep ones quoted in code. */
+export const stripNotes = (text: string) =>
+  text.replace(/(\x60{3}[\s\S]*?(?:\x60{3}|$)|\x60[^\x60\n]*\x60)|<note\b[^<>]*\/>|<note\b[^<>]*>[\s\S]*?<\/note>|<note\s+kind=(?![\s\S]*<\/note>)[\s\S]*$/g, (_m, code?: string) => code ?? "").trimEnd();
+
 /**
  * 按 seq 把思考、正文分块和工具调用排成一条时间线：相邻同类分块合并；
  * 同一 call_id 只占首次出现的位置 / Interleave parts and tool calls by seq; one slot per call_id.
@@ -136,7 +140,12 @@ export function turnFlow(events: DurableEvent[]): FlowSegment[] {
       out.push({ kind: "tool", key: e.seq, callId: d.call_id });
     }
   }
-  return out;
+  // 分块合并完再剥离，标签可能跨块 / Strip after merging; a tag can span parts.
+  return out.flatMap((seg) => {
+    if (seg.kind !== "text") return [seg];
+    const text = stripNotes(seg.text);
+    return text ? [{ ...seg, text }] : [];
+  });
 }
 
 export const hasDurableParts = (events: DurableEvent[]) => events.some((e) => e.type === "message.part");

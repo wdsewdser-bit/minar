@@ -378,6 +378,17 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .markdown-body ul, .markdown-body ol { margin: 0 0 10px; padding-left: 1.4em; }
 .markdown-body li { margin: 2px 0; }
 .markdown-body pre { white-space: pre; }
+.markdown-body .md-h { margin: 14px 0 8px; font-weight: 600; }
+.markdown-body > .md-h:first-child { margin-top: 0; }
+.markdown-body .md-h1 { font-size: 1.35em; }
+.markdown-body .md-h2 { font-size: 1.2em; }
+.markdown-body .md-h3 { font-size: 1.08em; }
+.markdown-body hr { border: 0; border-top: 1px solid var(--line); margin: 12px 0; }
+.markdown-body blockquote { margin: 0 0 10px; padding-left: 12px; border-left: 3px solid var(--line); color: var(--sub); }
+.md-table { overflow-x: auto; margin: 0 0 10px; }
+.md-table table { border-collapse: collapse; }
+.md-table th, .md-table td { border: 1px solid var(--line); padding: 4px 10px; text-align: left; vertical-align: top; }
+.md-table th { background: var(--hover); font-weight: 600; }
 .msg.is-failed .bubble { border-color: color-mix(in srgb, var(--warn) 50%, var(--line)); }
 
 /* 消息操作：桌面悬停/聚焦出现，触屏改为 ⋯ 菜单 */

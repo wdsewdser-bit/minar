@@ -15,20 +15,43 @@ function inline(text:string,depth=0):JSX.Element {
   at=n+token.length;
  }pieces.push(text.slice(at));return pieces;
 }
-type Block={kind:"code"|"paragraph"|"ul"|"ol";text?:string;items?:string[]};
+type Block={kind:"code"|"paragraph"|"ul"|"ol"|"heading"|"hr"|"quote"|"table";text?:string;items?:string[];level?:number;head?:string[];rows?:string[][];align?:("center"|"right"|undefined)[]};
+const HEADING=/^ {0,3}(#{1,6})\s+(.*?)(?:\s+#+)?\s*$/,RULE=/^ {0,3}([-*_])(?:\s*\1){2,}\s*$/,QUOTE=/^ {0,3}>\s?/;
+// 行内代码里的竖线和转义竖线不分列 / Pipes inside code spans or escaped pipes do not split cells.
+const cells=(line:string)=>{const parts=line.trim().match(/(?:\\\||\x60[^\x60]*\x60|[^|])+|\|/g)??[];const out:string[]=[""];for(const p of parts){if(p==="|")out.push("");else out[out.length-1]+=p;}const t=line.trim();if(t.startsWith("|"))out.shift();if(t.endsWith("|")&&!t.endsWith("\\|"))out.pop();return out.map(c=>c.trim().replace(/\\\|/g,"|"));};
+const isRule=(line:string)=>line.includes("|")&&cells(line).length>0&&cells(line).every(c=>/^:?-+:?$/.test(c));
+const isTable=(lines:string[],n:number)=>lines[n].includes("|")&&n+1<lines.length&&isRule(lines[n+1])&&cells(lines[n]).length===cells(lines[n+1]).length;
 function blocks(source:string):Block[]{
  const lines=source.replace(/\r\n?/g,"\n").split("\n"),out:Block[]=[];let n=0;
  while(n<lines.length){
   if(!lines[n].trim()){n++;continue;}
   if(/^\s*\x60{3}/.test(lines[n])){n++;const code:string[]=[];while(n<lines.length&&!/^\s*\x60{3}/.test(lines[n]))code.push(lines[n++]);if(n<lines.length)n++;out.push({kind:"code",text:code.join("\n")});continue;}
+  const heading=lines[n].match(HEADING);if(heading){out.push({kind:"heading",level:heading[1].length,text:heading[2]});n++;continue;}
+  if(RULE.test(lines[n])){out.push({kind:"hr"});n++;continue;}
+  if(QUOTE.test(lines[n])){const quote:string[]=[];while(n<lines.length&&QUOTE.test(lines[n]))quote.push(lines[n++].replace(QUOTE,""));out.push({kind:"quote",text:quote.join("\n")});continue;}
+  if(isTable(lines,n)){const head=cells(lines[n]),align=cells(lines[n+1]).map(c=>c.endsWith(":")?(c.startsWith(":")?"center":"right"):undefined),rows:string[][]=[];n+=2;while(n<lines.length&&lines[n].trim()&&lines[n].includes("|")){const row=cells(lines[n++]);rows.push(head.map((_,i)=>row[i]??""));}out.push({kind:"table",head,align,rows});continue;}
   const list=lines[n].match(/^\s*(?:([-+*])|([0-9]+)[.)])\s+(.+)$/);
   if(list){const ordered=!!list[2],items:string[]=[];while(n<lines.length){const m=lines[n].match(/^\s*(?:([-+*])|([0-9]+)[.)])\s+(.+)$/);if(!m||!!m[2]!==ordered)break;items.push(m[3]);n++;}out.push({kind:ordered?"ol":"ul",items});continue;}
-  const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3}|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n]))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
+  const paragraph:string[]=[lines[n++]];while(n<lines.length&&lines[n].trim()&&!/^\s*(\x60{3}|[-+*]\s|[0-9]+[.)]\s)/.test(lines[n])&&!HEADING.test(lines[n])&&!RULE.test(lines[n])&&!QUOTE.test(lines[n])&&!isTable(lines,n))paragraph.push(lines[n++]);out.push({kind:"paragraph",text:paragraph.join("\n")});
  }return out;
+}
+function Table(props:{block:Block}){
+ const style=(i:number):JSX.CSSProperties|undefined=>props.block.align?.[i]?{"text-align":props.block.align[i]}:undefined;
+ return <div class="md-table"><table><thead><tr><For each={props.block.head}>{(c,i)=><th style={style(i())}>{inline(c)}</th>}</For></tr></thead><tbody><For each={props.block.rows}>{row=><tr><For each={row}>{(c,i)=><td style={style(i())}>{inline(c)}</td>}</For></tr>}</For></tbody></table></div>;
+}
+function render(block:Block):JSX.Element{
+ switch(block.kind){
+  case "code":return <pre><code>{block.text}</code></pre>;
+  case "ul":return <ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>;
+  case "ol":return <ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>;
+  case "heading":return <div class={`md-h md-h${block.level}`} role="heading" aria-level={block.level}>{inline(block.text??"")}</div>;
+  case "hr":return <hr/>;
+  case "quote":return <blockquote><Markdown text={block.text??""}/></blockquote>;
+  case "table":return <Table block={block}/>;
+  default:return <p>{inline(block.text??"")}</p>;
+ }
 }
 /** Raw HTML is always a text node; never use innerHTML for model/user output. */
 export function Markdown(props:{text:string}){
- return <div class="markdown-body"><For each={blocks(props.text)}>{block=>
-  block.kind==="code"?<pre><code>{block.text}</code></pre>:block.kind==="ul"?<ul><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ul>:block.kind==="ol"?<ol><For each={block.items}>{item=><li>{inline(item)}</li>}</For></ol>:<p>{inline(block.text??"")}</p>
- }</For></div>;
+ return <div class="markdown-body"><For each={blocks(props.text)}>{render}</For></div>;
 }
