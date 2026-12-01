@@ -111,6 +111,7 @@ export interface InitializeResult {
     timeline_window_v1?: boolean;
     baseline_resume_v1?: boolean;
     baseline_compact_v1?: boolean;
+    baseline_gzip_v1?: boolean;
   };
   log_epoch: string;
 }

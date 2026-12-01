@@ -120,6 +120,8 @@ fn response(id: Value, result: Result<Value>) -> Value {
 // terminal Close best-effort and letting revocation interrupt an ordinary send.
 const SEND_TIMEOUT: Duration = Duration::from_secs(30);
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(1);
+pub(crate) const BASELINE_GZIP_V1: &str = "baseline_gzip_v1";
+const GZIP_THRESHOLD_BYTES: usize = 2048;
 
 #[derive(Debug)]
 enum CloseReason {
@@ -156,6 +158,7 @@ struct Connection<'a> {
     revoked: tokio::sync::watch::Receiver<bool>,
     // Successfully flushed payload bytes; excludes framing and partial failed sends.
     sent_bytes: u64,
+    gzip: bool,
 }
 impl Connection<'_> {
     fn is_revoked(&self) -> bool {
@@ -170,6 +173,13 @@ impl Connection<'_> {
         let text = value.to_string();
         if text.len() > MAX_WS_FRAME_BYTES {
             return Err(CloseReason::Protocol);
+        }
+        if self.gzip && text.len() >= GZIP_THRESHOLD_BYTES {
+            if let Some(compressed) = gzip_payload(text.as_bytes()) {
+                if compressed.len() < text.len() {
+                    return self.send_frame(Message::Binary(compressed.into())).await;
+                }
+            }
         }
         self.send_frame(Message::Text(text.into())).await
     }
@@ -226,6 +236,13 @@ impl Connection<'_> {
         .await;
     }
 }
+fn gzip_payload(input: &[u8]) -> Option<Vec<u8>> {
+    use flate2::{write::GzEncoder, Compression};
+    use std::io::Write;
+    let mut encoder = GzEncoder::new(Vec::with_capacity(input.len() / 3), Compression::default());
+    encoder.write_all(input).ok()?;
+    encoder.finish().ok()
+}
 fn parse(text: &str) -> Result<(String, String, Value)> {
     let v: Value = serde_json::from_str(text).map_err(|_| Error::rpc(-32700, "PARSE_ERROR"))?;
     if !v.is_object() || v.get("jsonrpc") != Some(&json!("2.0")) {
@@ -253,6 +270,7 @@ async fn run(socket: WebSocket, server: Server, device: Device) {
         device: &device,
         revoked: server.auth.watch(&device),
         sent_bytes: 0,
+        gzip: false,
     };
     let initialized = AtomicBool::new(false);
     let (incoming, mut requests) = mpsc::channel(64);
@@ -395,8 +413,10 @@ async fn serve(
                                 timeline_v1 = p.features.iter().any(|f| f == crate::replay::TIMELINE_WINDOW_V1);
                                 compact_baseline = p.features.iter().any(|f| f == crate::replay::BASELINE_COMPACT_V1);
                                 baseline_resumable = p.features.iter().any(|f| f == crate::replay::BASELINE_RESUME_V1);
+                                let gzip_frames = p.features.iter().any(|f| f == BASELINE_GZIP_V1);
                                 let methods = registry::advertised_methods(server.runtime.is_some());
-                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true},"log_epoch":server.dispatcher.log_epoch}))
+                                conn.gzip = gzip_frames;
+                                Ok(json!({"server_instance_id":server.rpc.instance_id,"protocol":{"major":1,"minor":0},"device":{"id":device.id,"scopes":device.scopes},"limits":{"max_frame_bytes":MAX_WS_FRAME_BYTES},"capabilities":{"methods":methods,"ephemeral_blocks_v1":true,"live_block_delta_v1":true,"timeline_window_v1":true,"baseline_resume_v1":true,"baseline_compact_v1":true,"baseline_gzip_v1":true},"log_epoch":server.dispatcher.log_epoch}))
                             },Ok(_)=>Err(Error::rpc(-32003,"VERSION_UNSUPPORTED")),Err(_)=>Err(Error::invalid())
                         }
                     }

@@ -2923,6 +2923,123 @@ async fn websocket_large_baseline_chunks_sync_at_fixed_cut_then_deliver_concurre
     drop(ws);
     running.stop().await;
 }
+
+#[tokio::test]
+async fn baseline_gzip_v1_compresses_large_frames_and_preserves_legacy_clients() {
+    use flate2::read::GzDecoder;
+    use std::io::Read;
+
+    let f = Fixture::new();
+    let sid = "s-a";
+    let body = "Assistant response with markdown, tool output, and repeated context. ".repeat(48);
+    for turn in 0..36 {
+        f.append(sid, "message.part", json!({"message_id": format!("m-{turn}"), "kind": "text", "text": body}));
+        f.append(sid, "message.finalized", json!({"message_id": format!("m-{turn}"), "role": "assistant", "text": body}));
+    }
+    let server = Running::start(&f).await;
+
+    let mut legacy = server.connect(Some(&f.token), None, true).await.unwrap();
+    let mut modern = server.connect(Some(&f.token), None, true).await.unwrap();
+    replay_features(&mut legacy, &["timeline_window_v1", "baseline_resume_v1"]).await;
+    replay_features(&mut modern, &["timeline_window_v1", "baseline_resume_v1", "baseline_gzip_v1"]).await;
+
+    let sub = json!({"session_ids": [sid], "include_global": true, "mode": "baseline"});
+    let legacy_acc = call(&mut legacy, "sub", "event.subscribe", sub.clone()).await;
+    let modern_acc = call(&mut modern, "sub", "event.subscribe", sub).await;
+    assert_eq!(legacy_acc["result"]["cut_gseq"], modern_acc["result"]["cut_gseq"]);
+
+    let (legacy_frames, legacy_wire_bytes) = {
+        let mut frames = Vec::new();
+        let mut wire_bytes = 0usize;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), legacy.next())
+                .await.unwrap().unwrap().unwrap();
+            let Message::Text(text) = msg else {
+                panic!("legacy client must only receive text frames, got {msg:?}");
+            };
+            wire_bytes += text.len();
+            let val: Value = serde_json::from_str(&text).unwrap();
+            let done = val["method"] == "subscription.synced";
+            frames.push(val);
+            if done { break; }
+        }
+        (frames, wire_bytes)
+    };
+
+    let (modern_frames, modern_wire_bytes, binary_count, text_count) = {
+        let mut frames = Vec::new();
+        let mut wire_bytes = 0usize;
+        let mut binary_count = 0usize;
+        let mut text_count = 0usize;
+        loop {
+            let msg = tokio::time::timeout(Duration::from_secs(5), modern.next())
+                .await.unwrap().unwrap().unwrap();
+            let val: Value = match msg {
+                Message::Binary(bin) => {
+                    binary_count += 1;
+                    wire_bytes += bin.len();
+                    let mut gz = GzDecoder::new(&bin[..]);
+                    let mut out = String::new();
+                    gz.read_to_string(&mut out).unwrap();
+                    assert!(out.len() >= 2048, "small frame should not be gzipped: {} B", out.len());
+                    serde_json::from_str(&out).unwrap()
+                }
+                Message::Text(text) => {
+                    text_count += 1;
+                    wire_bytes += text.len();
+                    assert!(text.len() < 2048, "large frame should be gzipped: {} B", text.len());
+                    serde_json::from_str(&text).unwrap()
+                }
+                other => panic!("unexpected frame: {other:?}"),
+            };
+            let done = val["method"] == "subscription.synced";
+            frames.push(val);
+            if done { break; }
+        }
+        (frames, wire_bytes, binary_count, text_count)
+    };
+
+    assert!(binary_count >= 1, "expected at least one gzipped binary replay frame");
+    assert!(text_count >= 1, "expected small subscription.synced frame to remain plain text");
+    assert_eq!(legacy_frames.len(), modern_frames.len());
+    for (old, new) in legacy_frames.iter().zip(&modern_frames) {
+        assert_eq!(old["method"], new["method"]);
+        if old["method"] == "subscription.snapshot" {
+            assert_eq!(old["params"]["timeline"], new["params"]["timeline"]);
+            assert_eq!(old["params"]["cut_gseq"], new["params"]["cut_gseq"]);
+        } else {
+            assert_eq!(old["params"]["gseq"], new["params"]["gseq"]);
+        }
+    }
+    let ratio = modern_wire_bytes as f64 / legacy_wire_bytes as f64;
+    println!(
+        "baseline_gzip_v1 replay: {legacy_wire_bytes} B plain -> {modern_wire_bytes} B gzip ({:.1}% of original, {binary_count} binary / {text_count} text frames)",
+        ratio * 100.0
+    );
+    assert!(modern_wire_bytes * 2 < legacy_wire_bytes, "expected >50% compression");
+
+    // Large RPC response should also be gzipped when baseline_gzip_v1 is negotiated.
+    legacy.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
+    let legacy_rpc = tokio::time::timeout(Duration::from_secs(5), legacy.next()).await.unwrap().unwrap().unwrap();
+    let Message::Text(legacy_rpc_text) = legacy_rpc else { panic!("expected text RPC response"); };
+
+    modern.send(Message::text(json!({"jsonrpc":"2.0","id":"hist","method":"session.events","params":{"session_id":sid,"limit":100,"bounded":true}}).to_string())).await.unwrap();
+    let modern_rpc = tokio::time::timeout(Duration::from_secs(5), modern.next()).await.unwrap().unwrap().unwrap();
+    let Message::Binary(modern_rpc_bin) = modern_rpc else { panic!("expected gzipped binary RPC response"); };
+    let mut gz = GzDecoder::new(&modern_rpc_bin[..]);
+    let mut modern_rpc_text = String::new();
+    gz.read_to_string(&mut modern_rpc_text).unwrap();
+    assert_eq!(
+        serde_json::from_str::<Value>(&legacy_rpc_text).unwrap(),
+        serde_json::from_str::<Value>(&modern_rpc_text).unwrap()
+    );
+    assert!(modern_rpc_bin.len() * 2 < legacy_rpc_text.len());
+
+    drop(legacy);
+    drop(modern);
+    server.stop().await;
+}
+
 #[test]
 fn live_snapshots_are_frozen_and_split_across_bounded_chunks() {
     let f = Fixture::new();

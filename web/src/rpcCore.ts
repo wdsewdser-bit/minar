@@ -201,8 +201,78 @@ export class BaselineAssembler {
   }
 }
 
+export const DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES = 1024 * 1024;
+
+export function supportsGzipDecompression(): boolean {
+  if (typeof globalThis.DecompressionStream !== "function" || typeof globalThis.TextDecoder !== "function") {
+    return false;
+  }
+  try {
+    new globalThis.DecompressionStream("gzip");
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function toUint8Array(data: unknown): Promise<Uint8Array> {
+  if (data instanceof ArrayBuffer) return new Uint8Array(data);
+  if (ArrayBuffer.isView(data)) {
+    return new Uint8Array(data.buffer, data.byteOffset, data.byteLength);
+  }
+  if (data && typeof (data as { arrayBuffer?: () => Promise<ArrayBuffer> }).arrayBuffer === "function") {
+    return new Uint8Array(await (data as { arrayBuffer: () => Promise<ArrayBuffer> }).arrayBuffer());
+  }
+  throw new Error("Unsupported binary WebSocket frame payload");
+}
+
+async function decompressGzipFrame(data: unknown, maxBytes: number): Promise<string> {
+  if (!supportsGzipDecompression()) {
+    throw new Error("DecompressionStream(gzip) is not supported");
+  }
+  const bytes = await toUint8Array(data);
+  const ds = new globalThis.DecompressionStream("gzip");
+  const writer = ds.writable.getWriter();
+  const readAll = async (): Promise<Uint8Array> => {
+    const reader = ds.readable.getReader();
+    const chunks: Uint8Array[] = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          await reader.cancel("Decompressed frame exceeds size limit").catch(() => {});
+          throw new Error(`Decompressed frame exceeds limit (${total} > ${maxBytes})`);
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+    const out = new Uint8Array(total);
+    let offset = 0;
+    for (const chunk of chunks) {
+      out.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return out;
+  };
+  const readPromise = readAll();
+  const writePromise = (async () => {
+    await writer.write(bytes as unknown as BufferSource);
+    await writer.close();
+  })();
+  writePromise.catch(() => {});
+  const decompressed = await readPromise;
+  await writePromise;
+  return new TextDecoder("utf-8", { fatal: true }).decode(decompressed);
+}
+
 export interface WsLike {
   readyState: number;
+  binaryType?: string;
   send(data: string): void;
   close(code?: number, reason?: string): void;
   addEventListener(type: string, listener: (ev: any) => void): void;
@@ -272,6 +342,8 @@ export class HarnessRpcClient {
   private sessionProbe: Promise<void> | null = null;
 
   private ws: WsLike | null = null;
+  private frameQueue: Promise<void> = Promise.resolve();
+  private pendingFrames = 0;
   private connecting: Promise<InitializeResult> | null = null;
   private reqSeq = 0;
   private pending = new Map<string, PendingRequest>();
@@ -336,24 +408,34 @@ export class HarnessRpcClient {
       // Whether the socket ever opened: a close before open is usually an upgrade-stage 401.
       let opened = false;
       const ws = new this.WsImpl(this.url, [RPC_SUBPROTOCOL]);
+      try {
+        ws.binaryType = "arraybuffer";
+      } catch {
+        // Ignore if mock or wrapper does not expose binaryType.
+      }
       this.ws = ws;
+      this.frameQueue = Promise.resolve();
+      this.pendingFrames = 0;
+      let decodeFailed = false;
 
       const onOpen = () => {
         if(this.ws!==ws)return;
         opened = true;
+        const features = [
+          "ephemeral_blocks_v1",
+          "live_block_delta_v1",
+          "timeline_window_v1",
+          "baseline_resume_v1",
+          "baseline_compact_v1",
+          ...(supportsGzipDecompression() ? ["baseline_gzip_v1"] : []),
+          "skeletal_tower_v1",
+          "tier_matrix_v1",
+          "feature_flags_v1",
+        ];
         this.call<InitializeResult>("initialize", {
           client: { name: "web", version: "0.2.4" },
           protocol: { major: 1, min_minor: 0, max_minor: 0 },
-          features: [
-            "ephemeral_blocks_v1",
-            "live_block_delta_v1",
-            "timeline_window_v1",
-            "baseline_resume_v1",
-            "baseline_compact_v1",
-            "skeletal_tower_v1",
-            "tier_matrix_v1",
-            "feature_flags_v1",
-          ],
+          features,
           client_instance_id: this.clientInstanceId,
         })
           .then((res) => {
@@ -375,8 +457,31 @@ export class HarnessRpcClient {
           });
       };
 
-      const onMessage = (ev: { data: string }) => {
-        if(this.ws===ws)this.handleRawMessage(ev.data);
+      const onMessage = (ev: { data: unknown }) => {
+        if (this.ws !== ws || decodeFailed) return;
+        const data = ev.data;
+        if (typeof data === "string" && this.pendingFrames === 0) {
+          this.handleRawMessage(data);
+          return;
+        }
+        this.pendingFrames += 1;
+        this.frameQueue = this.frameQueue
+          .then(async () => {
+            if (this.ws !== ws || decodeFailed) return;
+            const text = typeof data === "string"
+              ? data
+              : await decompressGzipFrame(data, this.maxDecompressedFrameBytes());
+            if (this.ws !== ws || decodeFailed) return;
+            this.handleRawMessage(text);
+          })
+          .catch((err) => {
+            if (this.ws !== ws || decodeFailed) return;
+            decodeFailed = true;
+            this.handleFrameDecodeError(ws, err);
+          })
+          .finally(() => {
+            if (this.ws === ws) this.pendingFrames -= 1;
+          });
       };
 
       const onError = () => {
@@ -432,6 +537,8 @@ export class HarnessRpcClient {
   disconnect(): void {
     this.manualClose = true;
     this.connecting = null;
+    this.frameQueue = Promise.resolve();
+    this.pendingFrames = 0;
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -716,6 +823,28 @@ export class HarnessRpcClient {
     });
     this.inFlightMutations.set(dedupeKey, promise);
     return promise;
+  }
+
+  private maxDecompressedFrameBytes(): number {
+    const limit = this.initResult?.limits?.max_frame_bytes;
+    return typeof limit === "number" && Number.isFinite(limit) && limit > 0
+      ? limit
+      : DEFAULT_MAX_DECOMPRESSED_FRAME_BYTES;
+  }
+
+  private handleFrameDecodeError(ws: WsLike, err: unknown): void {
+    if (this.ws !== ws) return;
+    const detail = err instanceof Error ? err.message : String(err);
+    this.opts.onStatusChange?.("error", detail);
+    try {
+      ws.close(4002, "frame decode error");
+    } catch {
+      try {
+        ws.close();
+      } catch {
+        // ignore
+      }
+    }
   }
 
   handleRawMessage(raw: string): void {
