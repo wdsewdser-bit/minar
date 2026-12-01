@@ -1,4 +1,5 @@
 import { backgroundJobsFromEvents } from "./stateCore.ts";
+import { selectContextUsage } from "./turnCore.ts";
 import { For, Show, createEffect, createMemo, createSignal, onCleanup, onMount } from "solid-js";
 import { setChatImagePreviewOn } from "./ChatImagePreview.tsx";
 import { Settings, type SettingsSection } from "./Settings.tsx";
@@ -87,13 +88,13 @@ export function App() {
   const [cacheKeepalive,setCacheKeepalive]=createSignal<import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null>(null);
   /** usage.get 返回的当前供应商归属与上下文用量 / Current-provider attribution and context usage from usage.get. */
   const [currentProvider,setCurrentProvider]=createSignal<CurrentProvider|null>(null);
-  const [usageContext,setUsageContext]=createSignal<ContextUsage|null>(null);
+  const [usageContext,setUsageContext]=createSignal<{ usage: ContextUsage; revision?: string } | null>(null);
   const [globalContextWindow,setGlobalContextWindow]=createSignal<number>(256_000);
   const [turnQuotaBySession, setTurnQuotaBySession] = createSignal<Record<string, import("./types.ts").TurnQuotaReadings>>({});
   const applyUsage = (res: Partial<UsageResult>) => {
     setCacheKeepalive(res.cache_keepalive ?? null);
     setCurrentProvider(res.current_provider ?? null);
-    setUsageContext(res.context_usage ?? null);
+    setUsageContext(res.context_usage ? { usage: res.context_usage, revision: res.context_usage_view_revision } : null);
     const quota = res.turn_quota;
     if (quota && Object.keys(quota.readings).length) {
       setTurnQuotaBySession(prev => ({ ...prev, [quota.session_id]: { ...prev[quota.session_id], ...quota.readings } }));
@@ -278,7 +279,7 @@ export function App() {
             }
           }
           if(note.event.type==="provider.warning" || note.event.type==="run.finished")void safeRpc(refreshProviders);
-          if(note.event.type==="run.finished")setUsageRefreshPending(true);
+          if(note.event.type==="run.finished" || note.event.type==="context.activated")setUsageRefreshPending(true);
           break;
         }
         case "stream.snapshot":
@@ -468,14 +469,15 @@ export function App() {
       }
       if (connection !== client.initResult) return;
       await safeRpc(async () => {
+        const usageSession = state().activeSessionId;
         const usageRes = await client.call<{
           quota_buckets?: QuotaBucketStatus[];
           cache_ttl_remaining_ms?: number | null;
           cache_keepalive?: import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus;
           refreshing?: boolean;
           turn_quota?: UsageResult["turn_quota"];
-        }>("usage.get", {session_id:state().activeSessionId??undefined});
-        if (connection !== client.initResult) return;
+        }>("usage.get", {session_id:usageSession??undefined});
+        if (connection !== client.initResult || usageSession !== state().activeSessionId) return;
         if (usageRes?.refreshing || usageRes?.turn_quota?.pending) setUsageRefreshPending(true);
         if (usageRes) {
           applyUsage(usageRes as Partial<UsageResult>);
@@ -503,8 +505,11 @@ export function App() {
       if (client.isConnected && (usageRefreshPending() || Date.now()-lastUsagePoll>15000) && !usageBusy) {
         usageBusy = true;lastUsagePoll=Date.now();
         // RPC 只读快照；后台刷新中才轮询，不制造并行探针 / Poll snapshots only while refreshing; never spawn parallel probes.
-        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean; turn_quota?: UsageResult["turn_quota"] }>("usage.get", {session_id:state().activeSessionId??undefined})
+        const usageSession = state().activeSessionId;
+        const usageConnection = client.initResult;
+        void client.call<{ quota_buckets?: QuotaBucketStatus[]; cache_ttl_remaining_ms?:number|null; cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus; refreshing?: boolean; turn_quota?: UsageResult["turn_quota"] }>("usage.get", {session_id:usageSession??undefined})
           .then((res) => {
+            if (usageConnection !== client.initResult || usageSession !== state().activeSessionId) return;
             applyUsage(res as Partial<UsageResult>);
             dispatch({ type: "usage.updated", quotaBuckets: res.quota_buckets, cacheTtlRemainingMs:res.cache_ttl_remaining_ms??null, observedAtMs: Date.now() });
             setUsageRefreshPending(!!(res.refreshing || res.turn_quota?.pending));
@@ -1289,12 +1294,7 @@ export function App() {
   const tierAutoMode = () => !!autoConfig()?.auto_tier && autoConfig()?.auto_tier_mode === "tier";
   const effortAutoMode = () => !!autoConfig()?.auto_tier && (autoConfig()?.auto_tier_mode ?? "effort") === "effort";
   const targetInvalid = () => currentProvider()?.selection_status === "provider_deleted" || currentTarget().selection_status === "provider_deleted";
-  /** 事件流与 usage.get 取较新的那份 / Prefer the fresher of the event stream and usage.get. */
-  const contextUsage = () => {
-    const a = activeSession()?.contextUsage, b = usageContext();
-    if (!a || !b) return a ?? b;
-    return (b.observed_at_ms ?? 0) > (a.observed_at_ms ?? 0) ? b : a;
-  };
+  const contextUsage = () => selectContextUsage(activeSession()?.contextUsage, activeSession()?.contextUsageSeq, usageContext());
   const pillProps = () => ({
     target: currentTarget(),
     providers: providers(),

@@ -300,6 +300,9 @@ createInterface({input:process.stdin}).on('line', async line => {
     }
     f.finalized(&sid).await;
     let usage_events = f.events(&sid, "usage.recorded");
+    assert!(f.events(&sid, "context.usage").iter().all(|sample| sample["context_tokens"] != 9290));
+    let usage = f.restart().usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(usage["context_usage"]["context_tokens"], 5436);
     assert_eq!(usage_events.len(), 3); // Two existing partial checkpoints and the result.
     assert_eq!(usage_events[2]["normalized"]["partial"], false);
     let ledger = f.service.store.read_with(|c| Ok(c.query_row(

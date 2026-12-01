@@ -9,13 +9,17 @@ impl Stream for LiveBridgeStream {
         let poll = Pin::new(&mut self.inner).poll_next(cx);
         if let Poll::Ready(Some(Ok(ref event))) = poll {
             let context_tokens = match event {
-                ModelEvent::ContextSnapshot { input_tokens } => Some(*input_tokens),
-                ModelEvent::Usage { usage } => {
+                ModelEvent::ContextSnapshot { input_tokens } if *input_tokens > 0 => {
+                    self.has_context_snapshot = true;
+                    Some(*input_tokens)
+                }
+                // Native bridges can report cumulative turn usage after per-request snapshots.
+                ModelEvent::Usage { usage } if !self.has_context_snapshot => {
                     Some(harness_runtime::compute_handoff_input_usage(usage).total_input_tokens)
                 }
                 _ => None,
             };
-            if let Some(tokens) = context_tokens {
+            if let Some(tokens) = context_tokens.filter(|tokens| *tokens > 0) {
                 append_observed_event(
                     &self.dispatcher,
                     &self.session_id,

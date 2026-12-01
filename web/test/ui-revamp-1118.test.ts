@@ -3,7 +3,23 @@ import assert from "node:assert/strict";
 import { createServer } from "vite";
 import solid from "vite-plugin-solid";
 import { renderToString } from "solid-js/web";
-import { contextRingInfo, eventsByTurn, parseContextWindowInput, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
+import { contextRingInfo, selectContextUsage, eventsByTurn, parseContextWindowInput, prefetchReasonLabel, turnFlow } from "../src/turnCore.ts";
+
+test("restored usage wins over replay, but later settled readings can decrease", () => {
+  const restored = { context_tokens: 112212, context_window: 256000, context_window_source: "model" as const,
+    used_percent: 43.83, source: "reported_canonical" as const, provider_id: "p", model_id: "m", observed_at_ms: 1 };
+  const snapshot = { usage: restored, revision: "12" };
+  const live = { ...restored, context_tokens: 223510, context_window_source: "global" as const, observed_at_ms: 2 };
+  assert.equal(selectContextUsage(live, "11", snapshot), restored);
+  assert.match(contextRingInfo(selectContextUsage(live, "11", snapshot))!.label, /来自：模型设置/);
+  assert.equal(selectContextUsage({ ...live, context_tokens: 0 }, "13", snapshot), restored);
+  const lower = { ...live, context_tokens: 1234 };
+  assert.equal(selectContextUsage(lower, "13", snapshot), restored);
+  const settled = { ...lower, settled: true };
+  assert.equal(selectContextUsage(settled, "13", snapshot), settled);
+  assert.equal(selectContextUsage(undefined, "13", snapshot), undefined);
+  assert.equal(selectContextUsage(undefined, undefined, { usage: restored }), restored);
+});
 import { zhOnly, zhReason } from "../src/prefs.ts";
 import { quotaWindowLabel } from "../src/usageCore.ts";
 import type { DurableEvent } from "../src/types.ts";

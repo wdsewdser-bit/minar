@@ -63,6 +63,7 @@ impl RuntimeService {
                 .collect();
             result["current_provider"] = json!({"provider_id":provider,"provider_class":class,"quota_bucket_ids":buckets,"selection_status":session["summary"]["selection_status"],"cache_only":class=="custom_api"});
             result["context_usage"] = session["context_usage"].clone();
+            result["context_usage_view_revision"] = session["view_revision"].clone();
             if let Ok(Some(ev_meter)) = self.store.evidence_read_meter(sid) {
                 result["evidence_read"] = ev_meter;
             }

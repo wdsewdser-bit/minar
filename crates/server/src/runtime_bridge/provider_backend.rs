@@ -835,6 +835,7 @@ impl ProviderRegistry {
                     physical_window: cache_identity["physical_window"].as_u64(),
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
+                    has_context_snapshot: false,
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
@@ -932,6 +933,7 @@ impl ProviderRegistry {
                     physical_window: gw_identity["physical_window"].as_u64(),
                     clamped: gw_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
+                    has_context_snapshot: false,
                 });
                 return Ok(with_request_backend(wrapped, gw_identity));
             }
@@ -1157,6 +1159,7 @@ impl ProviderRegistry {
                     physical_window: cache_identity["physical_window"].as_u64(),
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                     run_id: run_id_ev.clone(),
+                    has_context_snapshot: false,
                 });
                 return Ok(with_request_backend(wrapped, cache_identity));
             }
@@ -1233,6 +1236,7 @@ impl ProviderRegistry {
                     physical_window: cache_identity["physical_window"].as_u64(),
                     clamped: cache_identity["clamped"].as_bool().unwrap_or(false),
                 run_id: run_id_ev.clone(),
+                has_context_snapshot: false,
             });
             Ok(with_request_backend(wrapped, cache_identity))
         })

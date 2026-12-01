@@ -1,5 +1,5 @@
 import type { ContextUsage, DurableEvent, TurnQuotaReadings, TurnUsageSummary } from "./types.ts";
-import { compareDecimal } from "./stateCore.ts";
+import { canApplyContextUsage, compareDecimal } from "./stateCore.ts";
 
 /** 预取公共原因码的中文说明；未知码兜底“已跳过”，不向用户显示原始码 / Chinese labels for prefetch reason codes. */
 export const PREFETCH_REASON_LABELS: Record<string, string> = {
@@ -397,6 +397,18 @@ export function parseContextWindowInput(raw: string): { ok: true; value: number 
     return { ok: false, error: "范围需在 1k ~ 10M token（1000 ~ 10000000）之间" };
   }
   return { ok: true, value: scaled };
+}
+
+export function selectContextUsage(
+  live: ContextUsage | undefined, liveSeq: string | undefined,
+  snapshot: { usage: ContextUsage; revision?: string } | null,
+): ContextUsage | null | undefined {
+  if (!snapshot) return live;
+  if (snapshot.revision && (!liveSeq || compareDecimal(snapshot.revision, liveSeq) >= 0)) return snapshot.usage;
+  if (!live) return liveSeq && snapshot.revision ? undefined : snapshot.usage; // A later activation cleared the reading.
+  if (!canApplyContextUsage(snapshot.usage, live)) return snapshot.usage;
+  if (snapshot.revision) return live;
+  return snapshot.usage.observed_at_ms > live.observed_at_ms ? snapshot.usage : live;
 }
 
 function windowSourceLabel(src?: ContextUsage["context_window_source"]): string {

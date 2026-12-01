@@ -169,6 +169,7 @@ struct LiveBridgeStream {
     physical_window: Option<u64>,
     clamped: bool,
     run_id: String,
+    has_context_snapshot: bool,
 }
 
 /// 把后端原生会话引用写回 store，供重启后按会话续接。

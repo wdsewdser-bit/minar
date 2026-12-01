@@ -40,7 +40,7 @@ export type SelectionStatus = "valid" | "provider_deleted";
 export type ThinkingStatus = "returned" | "not_thought" | "text_unavailable" | "unknown";
 export type ProviderClass = "claude-bridge" | "gpt" | "agy" | "custom_api";
 export type ContextWindowSource = "model" | "provider" | "global";
-export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number}
+export interface ContextUsage {context_tokens:number|null;context_window:number|null;context_window_source?:ContextWindowSource;physical_window?:number|null;clamped?:boolean;used_percent:number|null;source:"reported_canonical"|"local_estimated"|"none";provider_id:string;model_id:string;observed_at_ms:number;settled?:boolean}
 export interface ToolResultDisplay {summary:string;body:string;kind:string}
 export type TurnQuotaReadings = Record<string, Record<string, unknown>>;
 export interface TurnQuotaUpdate { session_id: string; pending: boolean; readings: TurnQuotaReadings }
@@ -49,7 +49,7 @@ export interface MessagePart {message_id:string;step_id:string;seq:string;kind:"
 export interface CurrentProvider {provider_id:string;provider_class:ProviderClass;quota_bucket_ids:string[];cache_only:boolean;selection_status:SelectionStatus}
 export interface ProviderDeleteResult {deleted:boolean;confirmation_required:boolean;references:Array<{kind:"tier"|"session";scope?:string;owner_id?:string;tier?:Tier;primary?:boolean;fallback?:boolean;session_id?:string;title?:string}>;selection_status?:SelectionStatus}
 export interface UsageResult {
-  cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;cache_ttl_remaining_ms:number|null;cache_backend?:string}
+  cache_keepalive?:import("./cacheKeepaliveCore.ts").CacheKeepaliveStatus|null;turn_quota?: TurnQuotaUpdate;quota_buckets:QuotaBucketStatus[];current_provider?:CurrentProvider;context_usage?:ContextUsage;context_usage_view_revision?:string;cache_ttl_remaining_ms:number|null;cache_backend?:string}
 export interface TierBindingTarget {
   selection_status?: SelectionStatus;
   provider_id: string;
@@ -324,6 +324,7 @@ export interface SessionView {
   subagentCount?: number;
   turnQuotaEnabled?: boolean;
   contextUsage?: ContextUsage;
+  contextUsageSeq?: string;
   selectionStatus?: SelectionStatus;
   providerClass?: ProviderClass;
   auto_tier_selection?:AutoTierSelection;

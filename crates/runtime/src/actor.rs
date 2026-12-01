@@ -942,7 +942,7 @@ impl SessionActorHandle {
                 .context_config
                 .map(|cfg| TowerEngine::from_snapshot(cfg, reconstructed.tower_state));
             let (reported, win_tokens, source) =
-                if let Some(u) = reconstructed.last_canonical_input_usage {
+                if let Some(u) = reconstructed.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
                     (
                         Some(u),
                         u.total_input_tokens,
@@ -3494,21 +3494,24 @@ where
             // 桥接的回合用量是多次请求的累加（失败时只剩本地估算），窗口占用以单请求快照为准。
             // Bridge turn usage sums every request; the single-request snapshot is the real window occupancy.
             let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
-            if sample > 0 {
-                self.apply_context_sample(sample);
-            } else if let Some(ref usage) = turn.last_usage {
-                let canonical = compute_handoff_input_usage(usage);
-                self.last_canonical_input_usage = Some(canonical);
-                self.estimated_window_tokens = canonical.total_input_tokens;
-                self.window_usage_source = WindowUsageSource::ReportedCanonical;
-            } else if let Some(ref assembled) = turn.last_assembled {
+            let canonical = turn.last_usage.as_ref().map(compute_handoff_input_usage)
+                .filter(|usage| usage.total_input_tokens > 0);
+            if let Some(tokens) = (sample > 0).then_some(sample).or(canonical.map(|u| u.total_input_tokens)) {
+                if status == RunStatus::Succeeded || self.can_keep_interrupted_sample(tokens) {
+                    if sample > 0 {
+                        self.apply_context_sample(sample);
+                    } else {
+                        self.last_canonical_input_usage = canonical;
+                        self.estimated_window_tokens = tokens;
+                        self.window_usage_source = WindowUsageSource::ReportedCanonical;
+                    }
+                }
+            } else if status == RunStatus::Succeeded || self.last_canonical_input_usage.is_none() {
                 self.last_canonical_input_usage = None;
-                self.estimated_window_tokens = assembled.budget.total_tokens;
-                self.window_usage_source = WindowUsageSource::LocalEstimated;
-            } else {
-                self.last_canonical_input_usage = None;
-                self.estimated_window_tokens =
-                    estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages);
+                self.estimated_window_tokens = turn.last_assembled.as_ref().map_or_else(
+                    || estimate_local_window_tokens(self.tower_engine.as_ref(), &turn_messages),
+                    |assembled| assembled.budget.total_tokens,
+                );
                 self.window_usage_source = WindowUsageSource::LocalEstimated;
             }
 
@@ -3898,7 +3901,9 @@ where
         // Keep any measured input size for subsequent handoffs and the cancellation checkpoint.
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
         if status != RunStatus::Succeeded && !notification_turn && sample > 0 {
-            self.apply_context_sample(sample);
+            if self.can_keep_interrupted_sample(sample) {
+                self.apply_context_sample(sample);
+            }
             self.last_cache_activity_ms = Some(self.clock.now_ms());
         }
         if status == RunStatus::Cancelled && !notification_turn && self.in_turn_rollover_limit.is_none() {
@@ -4055,6 +4060,10 @@ where
             window_usage_source,
             effective_window_tokens,
         }
+    }
+
+    fn can_keep_interrupted_sample(&self, tokens: u64) -> bool {
+        tokens > 0 && self.last_canonical_input_usage.is_none_or(|usage| tokens >= usage.total_input_tokens)
     }
 
     fn apply_context_sample(&mut self, tokens: u64) {
@@ -4588,7 +4597,7 @@ where
         if let Some(engine) = self.tower_engine.as_mut() {
             *engine.state_mut() = reconstructed.tower_state;
         }
-        if let Some(u) = reconstructed.last_canonical_input_usage {
+        if let Some(u) = reconstructed.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
             self.last_canonical_input_usage = Some(u);
             self.estimated_window_tokens = u.total_input_tokens;
             self.window_usage_source = WindowUsageSource::ReportedCanonical;

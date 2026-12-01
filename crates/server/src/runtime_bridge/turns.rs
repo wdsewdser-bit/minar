@@ -607,18 +607,21 @@ impl RuntimeService {
                         .ok()
                         .and_then(|v| v.as_str().map(str::to_owned))
                         .unwrap_or_else(|| "local_estimated".into());
-                    let mut value = registry.context_usage_value(
-                        snap.active.provider_id.as_str(),
-                        &snap.active.model_id,
-                        ctx.effective_window_tokens,
-                        &source,
-                    );
-                    // 中断回合的本地估算不能覆盖本窗口的实测读数 / An interrupted turn's estimate must not replace a real reading.
-                    if source == "local_estimated" && outcome.status != RunStatus::Succeeded {
-                        if let Some(reported) = super::sessions::last_reported_usage(&store, &sid, snap.active.provider_id.as_str(), &snap.active.model_id) {
-                            value = reported;
-                        }
-                    }
+                    let provider = snap.active.provider_id.as_str();
+                    let model = &snap.active.model_id;
+                    let reported = if outcome.status != RunStatus::Succeeded || source == "local_estimated" {
+                        super::context_usage::last_reported_usage(&store, &sid, provider, model, None).ok().flatten()
+                    } else {
+                        None
+                    };
+                    let mut value = if let Some((tokens, at_ms)) = reported {
+                        let mut value = registry.context_usage_value(provider, model, tokens, "reported_canonical");
+                        value["observed_at_ms"] = json!(at_ms);
+                        value
+                    } else {
+                        registry.context_usage_value(provider, model, ctx.effective_window_tokens, &source)
+                    };
+                    value["settled"] = json!(outcome.status == RunStatus::Succeeded);
                     append_observed_event(
                         &dispatcher,
                         &sid,

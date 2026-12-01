@@ -529,8 +529,13 @@ impl RuntimeService {
                 .window_messages
                 .iter()
                 .any(|m| m.role == harness_types::Role::Assistant);
-        let (backend_id, model_id) = (backend.to_owned(), model.to_owned());
-        resp["context_usage"] = if let Some(usage) = context.last_canonical_input_usage {
+        let mut observed_at_ms = resp["summary"]["last_active_at_ms"].clone();
+        resp["context_usage"] = if let Some((tokens, at_ms)) =
+            super::context_usage::last_reported_usage(&self.store, &session_id, backend, model, Some(cut))?
+        {
+            observed_at_ms = json!(at_ms);
+            self.registry.context_usage_value(backend, model, tokens, "reported_canonical")
+        } else if let Some(usage) = context.last_canonical_input_usage.filter(|u| u.total_input_tokens > 0) {
             self.registry.context_usage_value(
                 backend,
                 model,
@@ -552,14 +557,7 @@ impl RuntimeService {
         } else {
             self.registry.empty_context_usage_value(backend, model)
         };
-        resp["context_usage"]["observed_at_ms"] = resp["summary"]["last_active_at_ms"].clone();
-        // 运行中或被中断的回合尚无最终读数，沿用本窗口最后一次实测 /
-        // Running and interrupted turns have no final reading; keep this window's last reported one.
-        if resp["summary"]["state"] == "running" || last_run_unsettled(&self.store, &session_id) {
-            if let Some(value) = last_reported_usage(&self.store, &session_id, backend_id.as_str(), model_id.as_str()) {
-                resp["context_usage"] = value;
-            }
-        }
+        resp["context_usage"]["observed_at_ms"] = observed_at_ms;
         resp["active_checkpoint_id"] = json!(context.active_checkpoint_id);
         if include == "tower" {
             let features = self.load_features("session", &session_id)?;
@@ -1417,21 +1415,4 @@ pub(super) fn derive_session_title(text: &str) -> Option<String> {
     } else {
         Some(title)
     }
-}
-
-/// 最近一个结束的回合是否未成功 / Whether the latest finished run did not succeed.
-pub(super) fn last_run_unsettled(store: &Store, sid: &str) -> bool {
-    store.read_with(|c| Ok(c.query_row(
-        "SELECT json_extract(payload_json,'$.status')<>'succeeded' FROM event WHERE stream_id=?1 AND type='run.finished' ORDER BY seq DESC LIMIT 1",
-        [sid], |r| r.get::<_, bool>(0)).unwrap_or(false))).unwrap_or(false)
-}
-
-/// 当前窗口内同一供应商和模型的最后一次实测用量 / Last reported usage of this window for the same provider and model.
-pub(super) fn last_reported_usage(store: &Store, sid: &str, provider: &str, model: &str) -> Option<Value> {
-    let raw = store.read_with(|c| Ok(c.query_row(
-        "SELECT payload_json FROM event WHERE stream_id=?1 AND type='context.usage'
-           AND json_extract(payload_json,'$.source')='reported_canonical'
-           AND seq>COALESCE((SELECT MAX(seq) FROM event WHERE stream_id=?1 AND type='context.activated'),0)
-         ORDER BY seq DESC LIMIT 1", [sid], |r| r.get::<_, String>(0)).ok())).ok().flatten()?;
-    serde_json::from_str::<Value>(&raw).ok().filter(|v| v["provider_id"] == provider && v["model_id"] == model)
 }

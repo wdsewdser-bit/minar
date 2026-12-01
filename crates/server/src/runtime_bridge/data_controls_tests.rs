@@ -22,7 +22,7 @@ async fn ui2_attachment_display_original_paged_and_history_keep_model_expansion(
 #[tokio::test(flavor="multi_thread",worker_threads=2)]
 async fn ui2_durable_parts_preserve_text_reasoning_tool_text_order() {
     let f=Fixture::new();let sid=f.create();let state=Arc::new(Mutex::new(TurnLiveState{session_id:sid.clone(),agy_gateway_route:None,message_id:"m".into(),last_step_id:String::new(),step_has_emitted:false,run_started_emitted:true,rev:0,text:String::new(),reasoning:String::new()}));
-    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into()};
+    let mut stream=LiveBridgeStream{inner:Box::pin(futures_util::stream::iter(vec![Ok(ModelEvent::ReasoningDelta{text:"think".into()}),Ok(ModelEvent::TextDelta{text:"before".into()}),Ok(ModelEvent::TextDelta{text:"after".into()})])),dispatcher:f.service.dispatcher.clone(),session_id:sid.clone(),step_id:"step".into(),live_state:state,provider_id:"test".into(),model_id:"one".into(),context_window:Some(100),context_window_source:Some("model".into()),physical_window:None,clamped:false,run_id:"ui2-run".into(),has_context_snapshot:false};
     use futures_util::StreamExt;
     stream.next().await;stream.next().await;
     append_observed_event(&f.service.dispatcher,&sid,"tool.state",None,json!({"call_id":"tool","state":"running","name":"read"}),None,auth::now_ms());
@@ -54,18 +54,97 @@ async fn ui2_context_usage_falls_back_to_local_estimated_only_after_unreported_t
  assert_eq!(after["context_usage"]["source"],"local_estimated");
  assert!(after["context_usage"]["context_tokens"].as_u64().unwrap_or(0)>0);
 }
-#[tokio::test]
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn ui2_interrupted_turn_keeps_last_reported_usage() {
- let f=Fixture::new();let sid=f.create();
- let usage=f.service.registry.context_usage_value("test","one",1234,"reported_canonical");
- append_observed_event(&f.service.dispatcher,&sid,"context.usage",None,usage,None,auth::now_ms());
- assert!(!super::sessions::last_run_unsettled(&f.service.store,&sid));
- append_observed_event(&f.service.dispatcher,&sid,"run.finished",None,json!({"run_id":"r","status":"cancelled","reason":"restart","pending_input_ids":[]}),None,auth::now_ms());
- assert!(super::sessions::last_run_unsettled(&f.service.store,&sid));
- let result=f.service.usage_get(json!({"session_id":sid})).unwrap();
- assert_eq!(result["context_usage"]["context_tokens"],1234);
- assert_eq!(result["context_usage"]["source"],"reported_canonical");
- f.shutdown().await;
+    let f = Fixture::new();
+    let sid = f.create();
+    let send = |key| ui2_command(key, json!({
+        "session_id":sid,"content":[{"type":"text","text":"hello"}],"skip_prefetch":true
+    }));
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 1234 }]);
+    f.service.turn_send(&f.admin, send("usage-seed")).await.unwrap();
+    ui2_wait(&f, &sid).await;
+
+    f.model.scripts.lock().unwrap().push_back(vec![
+        ModelEvent::ContextSnapshot { input_tokens: 0 },
+        ModelEvent::Usage { usage: TokenUsage::default() },
+        ModelEvent::ContextSnapshot { input_tokens: 12 },
+    ]);
+    *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport {
+        message: "out of usage credits".into(), retryable: false,
+    });
+    f.service.turn_send(&f.admin, send("usage-failure")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert_eq!(f.events(&sid, "run.finished")[1]["status"], "failed");
+    let samples = f.events(&sid, "context.usage");
+    assert!(samples.iter().all(|sample| sample["context_tokens"] != 0));
+    assert_eq!(samples.last().unwrap()["context_tokens"], 1234);
+
+    *f.model.pause_after_first.lock().unwrap() = Some(Arc::new(tokio::sync::Notify::new()));
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 34 }]);
+    f.service.turn_send(&f.admin, send("usage-cancel")).await.unwrap();
+    let run = tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if f.events(&sid, "context.usage").last().is_some_and(|v| v["context_tokens"] == 34) {
+                break f.events(&sid, "run.started")[2]["run_id"].as_str().unwrap().to_owned();
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    }).await.unwrap();
+    f.service.turn_interrupt(&f.admin, ui2_command("usage-stop", json!({
+        "session_id":sid,"run_id":run,"reason":"user_stop"
+    }))).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 3 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert_eq!(f.events(&sid, "run.finished")[2]["status"], "cancelled");
+    assert_eq!(f.events(&sid, "context.usage").last().unwrap()["context_tokens"], 1234);
+
+    f.service.shutdown().await;
+    let restarted = f.restart();
+    let snap = restarted.ensure_session(&sid).unwrap().context_snapshot().await.unwrap();
+    assert_eq!(snap.effective_window_tokens, 1234);
+    let usage = restarted.usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(usage["context_usage"]["context_tokens"], 1234);
+    assert_eq!(usage["context_usage"]["source"], "reported_canonical");
+
+    // A completed request can legitimately have a smaller context.
+    f.model.scripts.lock().unwrap().push_back(vec![ModelEvent::ContextSnapshot { input_tokens: 56 }]);
+    restarted.turn_send(&f.admin, send("usage-smaller-success")).await.unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.events(&sid, "run.finished").len() < 4 { tokio::time::sleep(Duration::from_millis(10)).await; }
+    }).await.unwrap();
+    assert_eq!(f.events(&sid, "run.finished")[3]["status"], "succeeded");
+    assert_eq!(restarted.usage_get(json!({"session_id":sid})).unwrap()["context_usage"]["context_tokens"], 56);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ui2_context_usage_restarts_from_durable_reports_and_resolves_current_window() {
+    let f = Fixture::new();
+    let sid = f.create();
+    let sample = f.service.registry.context_usage_value("test", "one", 1234, "reported_canonical");
+    for (tokens, source, model) in [(1234, "reported_canonical", "one"), (0, "reported_canonical", "one"),
+        (12, "reported_canonical", "one"), (99, "local_estimated", "one"), (5678, "reported_canonical", "two")] {
+        let mut usage = sample.clone();
+        usage["context_tokens"] = json!(tokens);
+        usage["source"] = json!(source);
+        usage["model_id"] = json!(model);
+        append_observed_event(&f.service.dispatcher, &sid, "context.usage", None, usage, None, auth::now_ms());
+    }
+    let restarted = f.restart();
+    let before = restarted.usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(before["context_usage"]["context_tokens"], 1234);
+    assert_eq!(before["context_usage"]["context_window_source"], "global");
+    restarted.model_set_enabled(&f.admin, json!({
+        "provider_id":"test", "model_id":"one", "override":{"context_window":10_000}
+    })).await.unwrap();
+    let after = restarted.usage_get(json!({"session_id":sid})).unwrap();
+    assert_eq!(after["context_usage"]["context_tokens"], 1234);
+    assert_eq!(after["context_usage"]["context_window_source"], "model");
+    assert_eq!(after["context_usage"]["context_window"], 10_000);
+    assert_eq!(after["context_usage"]["used_percent"], 12.34);
 }
 #[tokio::test]
 async fn ui2_context_and_provider_class_queries() {

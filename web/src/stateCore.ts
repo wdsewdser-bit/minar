@@ -4,6 +4,7 @@ import type {
   AppState,
   Cursor,
   DeviceScope,
+  ContextUsage,
   DurableEvent,
   FeaturePreset,
   HarnessFeatures,
@@ -60,6 +61,18 @@ export function backgroundJobsFromEvents(events: DurableEvent[]): Record<string,
 }
 
 export function currentQuotaBuckets(usage:import("./types.ts").UsageResult) {const ids=new Set(usage.current_provider?.quota_bucket_ids??[]);return usage.quota_buckets.filter(b=>ids.has(b.quota_bucket_id));}
+function isReportedContextUsage(usage?: ContextUsage | null): boolean {
+  return usage?.source === "reported_canonical" && (usage.context_tokens ?? 0) > 0;
+}
+
+// A provisional reading can increase the meter, but only a settled reading may lower it.
+export function canApplyContextUsage(current: ContextUsage | null | undefined, incoming: ContextUsage): boolean {
+  if (incoming.source === "reported_canonical" && !isReportedContextUsage(incoming)) return false;
+  if (incoming.settled || !current || !isReportedContextUsage(current) ||
+      current.provider_id !== incoming.provider_id || current.model_id !== incoming.model_id) return true;
+  return isReportedContextUsage(incoming) && incoming.context_tokens! >= current.context_tokens!;
+}
+
 export function compareDecimal(a: string, b: string): number {
   const ba = BigInt(a || "0");
   const bb = BigInt(b || "0");
@@ -501,7 +514,11 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
       break;
     }
     case "context.usage": {
-      next={...next,contextUsage:d as unknown as import("./types.ts").ContextUsage};
+      const usage = d as unknown as ContextUsage;
+      if ((!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0) &&
+          canApplyContextUsage(next.contextUsage, usage)) {
+        next = { ...next, contextUsage: usage, contextUsageSeq: evt.seq };
+      }
       break;
     }
     case "input.enqueued": {
@@ -681,6 +698,10 @@ function applyEventToSession(session: SessionView, evt: DurableEvent): SessionVi
     }
     // 同一不可变激活投影用于在线和重连 / The same immutable activation projection drives live and replay.
     case "context.activated": {
+      if (["skeletal_handoff", "rewind_squash", "revert"].includes(String(d.reason)) &&
+          (!next.contextUsageSeq || compareDecimal(evt.seq, next.contextUsageSeq) > 0)) {
+        next = { ...next, contextUsage: undefined, contextUsageSeq: evt.seq };
+      }
       if (d.reason === "skeletal_handoff") {
         // 换窗只换模型上下文：界面保留全部历史与进行中的流式块，另记下已折叠的消息供之后回退使用 /
         // A window switch changes only the model context; keep history and live blocks, remembering folded ids for later reverts.
