@@ -55,7 +55,7 @@ use crate::policy::{
 use crate::rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note,
     execute_store_revert, execute_store_rewind_squash, execute_store_skeletal_handoff,
-    execute_store_upsert_hot_file, next_uid, persist_turn_commit_with_notifications, query_tx_writes_and_preflight,
+    execute_store_upsert_hot_file, execute_store_upsert_hot_files, next_uid, persist_turn_commit_with_notifications, query_tx_writes_and_preflight,
     reconstruct_session_context_from_events, CheckpointEntry, ContextRevertMode, PinToggleOutcome,
     ReconstructedSessionContext, RevertOutcome, RevertRequest, RevertTarget,
     NotificationTurnCommit, StoreRewindSquashRequest, StoreTurnCommitRequest,
@@ -162,6 +162,10 @@ pub struct ToolExecResult {
     /// Harness 运行时补充通告（独立通道注入，不混入工具输出）。/ Harness runtime notes injected outside tool results.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub harness_notes: Vec<(String, String)>,
+    /// 本次工具调用产生并需要登记到会话热文件工作集的条目（已按批合并去重）。
+    /// Hot-file workset entries produced by this tool call (merged within the batch).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub hot_files: Vec<HotFileEntry>,
 }
 
 impl ToolExecResult {
@@ -178,6 +182,7 @@ impl ToolExecResult {
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
+            hot_files: Vec::new(),
         }
     }
 
@@ -215,6 +220,12 @@ impl ToolExecResult {
     // TODO(W12): W12 tool runner will populate `tracked_op_succeeded` from `run_code` inner ops.
     pub fn with_tracked_op_succeeded(mut self, succeeded: bool) -> Self {
         self.tracked_op_succeeded = succeeded;
+        self
+    }
+
+    /// 附加本次工具调用产生的热文件工作集条目 / Attach hot-file workset entries from this tool call.
+    pub fn with_hot_files(mut self, hot_files: Vec<HotFileEntry>) -> Self {
+        self.hot_files = hot_files;
         self
     }
 }
@@ -2626,6 +2637,7 @@ where
 
                 let mut tool_result_blocks = Vec::with_capacity(executed.len());
                 let mut harness_note_blocks = Vec::new();
+                let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
                 for (tc, mut res) in executed {
                     if tc.input.get("squash_transaction").and_then(Value::as_bool) == Some(true) {
                         turn.explicit_squash_requested = true;
@@ -2659,6 +2671,9 @@ where
                     }
 
                     let escalation_record = self.observe_tool_slump(&mut turn, &tc.name, &mut res);
+                    for hf in std::mem::take(&mut res.hot_files) {
+                        TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
+                    }
                     for (source, text) in std::mem::take(&mut res.harness_notes) {
                         if !text.trim().is_empty() {
                             harness_note_blocks.push(Block::HarnessNote { source, text });
@@ -2681,6 +2696,7 @@ where
                     });
                 }
 
+                self.record_tool_hot_files(step_hot_files);
                 let tool_msg =
                     self.make_message(Role::Tool, tool_result_blocks, Provenance::CoreSynthetic);
                 turn.messages.push(tool_msg);
@@ -2730,6 +2746,38 @@ where
         }
     }
 
+    /// 将工具执行产生的热文件变更合并到在线工作集并单事务落盘（不触发 Layer 3 重建，保持回合内前缀稳定）。
+    /// Merge tool-produced hot-file entries into online state and persist in one tx without rebuilding Layer 3.
+    fn record_tool_hot_files(&mut self, files: Vec<HotFileEntry>) {
+        if files.is_empty() {
+            return;
+        }
+        let Some(engine) = self.tower_engine.as_mut() else {
+            return;
+        };
+        let touch_seq = self.next_msg_seq.max(1);
+        let mut working_engine = engine.clone();
+        let mut merged_batch: Vec<HotFileEntry> = Vec::new();
+        for mut file in files {
+            if file.last_touched_seq == 0 {
+                file.last_touched_seq = touch_seq;
+            }
+            let merged = TowerEngine::merge_hot_file_entry(
+                &mut working_engine.state_mut().hot_files,
+                file,
+            );
+            TowerEngine::apply_hot_file_event(&mut merged_batch, merged);
+        }
+        if let Some(store) = self.store.as_ref() {
+            match execute_store_upsert_hot_files(store, &self.session_id, &merged_batch) {
+                Ok(_) => *engine = working_engine,
+                Err(err) => eprintln!("persist tool hot files failed: {err}"),
+            }
+        } else {
+            *engine = working_engine;
+        }
+    }
+
     fn observe_tool_slump(&mut self, turn: &mut ActiveTurn, name: &str, res: &mut ToolExecResult) -> Option<SlumpEscalation> {
         if res.is_behavior_soft_reject() { return None; }
         if self.features.anti_slump_mode == harness_types::features::AntiSlumpMode::Subagent { return None; }
@@ -2774,13 +2822,18 @@ where
     }
 
     fn continue_after_step_output(&mut self, mut turn: ActiveTurn, output: StepModelOutput) {
+        let mut step_hot_files: Vec<HotFileEntry> = Vec::new();
         for (call, name, mut res) in self.backend.take_completed_tools(&self.session_id) {
             self.archive_tool_images(&mut turn,call,&name,&res);
             turn.applied_file_changes += res.applied_file_changes;
             turn.explicit_squash_requested |= res.squash_requested;
             if let Some(status) = res.preflight_status { turn.preflight_status = Some(status); }
+            for hf in std::mem::take(&mut res.hot_files) {
+                TowerEngine::merge_hot_file_entry(&mut step_hot_files, hf);
+            }
             self.observe_tool_slump(&mut turn, &name, &mut res);
         }
+        self.record_tool_hot_files(step_hot_files);
         if !output.reasoning_text.is_empty() {
             if !turn.reasoning_text.is_empty() {
                 turn.reasoning_text.push('\n');

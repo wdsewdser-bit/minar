@@ -496,7 +496,7 @@ output,
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(),
+                    harness_notes: Vec::new(), hot_files: Vec::new(),
                 }, SubagentRunMeta::default());
             }
         };
@@ -514,7 +514,7 @@ output,
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(),
+                    harness_notes: Vec::new(), hot_files: Vec::new(),
                 }, SubagentRunMeta::default());
             }
         };
@@ -536,7 +536,7 @@ output,
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(),
+                    harness_notes: Vec::new(), hot_files: Vec::new(),
                 }, SubagentRunMeta::default());
             }
             }
@@ -924,7 +924,7 @@ output,
             preflight_status: None,
             slump_signal: None,
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         }, SubagentRunMeta {
             request_key: usage_request_key,
             duration_ms,

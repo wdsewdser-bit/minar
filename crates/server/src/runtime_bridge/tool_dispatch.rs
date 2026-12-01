@@ -222,7 +222,7 @@ fn rationale_retry_result(retryable: bool) -> ToolExecResult {
             }
         }).to_string(),
         is_error:true, applied_file_changes:0, squash_requested:false,
-        tracked_op_succeeded:false, preflight_status:None, slump_signal:None, slump_outcomes:Vec::new(), harness_notes:Vec::new(),
+        tracked_op_succeeded:false, preflight_status:None, slump_signal:None, slump_outcomes:Vec::new(), harness_notes:Vec::new(), hot_files:Vec::new(),
     }
 }
 
@@ -465,6 +465,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
             let rationale_valid = is_mcp
@@ -527,6 +528,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -564,6 +566,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -633,6 +636,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -669,6 +673,7 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                     };
                 };
                 let run_code_macro_hint = if features.soft_gate {
@@ -772,6 +777,16 @@ impl SessionToolRunner {
                             })?;
                         }
                     }
+                    let mut hot_files = host.h_summary.take_hot_files();
+                    for change in &report.changes {
+                        if !change.is_unchanged() {
+                            super::run_code_host::upsert_hot_file_in_batch(
+                                &mut hot_files,
+                                &change.path,
+                                &change.after_rev_short,
+                            );
+                        }
+                    }
                     Ok((
                         exec_res,
                         report,
@@ -779,6 +794,7 @@ impl SessionToolRunner {
                         host.slump_outcomes,
                         host.images,
                         host.h_summary,
+                        hot_files,
                     ))
                 });
 
@@ -793,7 +809,12 @@ impl SessionToolRunner {
                     .unwrap_or_else(|e| Err(ToolsError::Io(std::io::Error::other(e.to_string()))));
 
                 return match joined_res {
-                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary)) => {
+                    Ok((exec_res, report, tracked_op_succeeded, slump_outcomes, images, h_summary, batch_hot_files)) => {
+                        let hot_files = if self_subagent.is_subagent {
+                            Vec::new()
+                        } else {
+                            batch_hot_files
+                        };
                         let pf_status = report
                             .preflight
                             .as_ref()
@@ -934,6 +955,7 @@ impl SessionToolRunner {
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
                                     harness_notes: Vec::new(),
+                                    hot_files,
                                 }
                             }
                             Ok(outcome) => {
@@ -1011,6 +1033,7 @@ impl SessionToolRunner {
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
                                     harness_notes: Vec::new(),
+                                    hot_files,
                                 }
                             }
                             Err(err) => {
@@ -1058,6 +1081,7 @@ impl SessionToolRunner {
                                     slump_signal: None,
                                     slump_outcomes: slump_outcomes.clone(),
                                     harness_notes: Vec::new(),
+                                    hot_files,
                                 }
                             }
                         }
@@ -1103,6 +1127,7 @@ impl SessionToolRunner {
                             slump_signal: None,
                             slump_outcomes: Vec::new(),
                             harness_notes: Vec::new(),
+                        hot_files: Vec::new(),
                         }
                     }
                 };
@@ -1155,6 +1180,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -1194,6 +1220,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -1229,6 +1256,7 @@ impl SessionToolRunner {
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
                     harness_notes: Vec::new(),
+                hot_files: Vec::new(),
                 };
             }
 
@@ -1270,6 +1298,7 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                     };
                 }
 
@@ -1298,6 +1327,7 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                     };
                 };
 
@@ -1315,6 +1345,7 @@ impl SessionToolRunner {
                             slump_signal: None,
                             slump_outcomes: Vec::new(),
                             harness_notes: Vec::new(),
+                        hot_files: Vec::new(),
                         };
                     }
                     _ = permissions.wait_until_deadline(deadline) => {
@@ -1354,6 +1385,7 @@ impl SessionToolRunner {
                         slump_signal: None,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                     };
                 }
             }
@@ -1423,7 +1455,7 @@ impl SessionToolRunner {
                     let mut result = execute()?;
                     if let Some(terminal) = terminal { *terminal.lock().unwrap() = Some((result.status, result.exit_code)); }
                     gateway.lock().expect("gateway").finish_bash(&mut result);
-                    return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new()));
+                    return Ok((serde_json::to_value(result)?, (0usize, 0usize), None, Vec::new(), Vec::new()));
                 }
                 let is_write = is_file_write_tool(&exec_name);
                 // A direct file mutation must own the same batch boundary as run_code.
@@ -1435,6 +1467,16 @@ impl SessionToolRunner {
                     match gw.call_tool(&exec_name, exec_input) {
                         Ok(val) => {
                             let report = gw.commit_batch()?;
+                            let mut hot_files = Vec::new();
+                            for change in &report.changes {
+                                if !change.is_unchanged() {
+                                    super::run_code_host::upsert_hot_file_in_batch(
+                                        &mut hot_files,
+                                        &change.path,
+                                        &change.after_rev_short,
+                                    );
+                                }
+                            }
                             Ok((
                                 val,
                                 (
@@ -1443,6 +1485,7 @@ impl SessionToolRunner {
                                 ),
                                 report.preflight,
                                 Vec::new(),
+                                hot_files,
                             ))
                         }
                         Err(e) => {
@@ -1453,7 +1496,13 @@ impl SessionToolRunner {
                 } else {
                     let (val, images) =
                         gw.call_tool_with_images(&exec_name, exec_input, Some(worker_cancel))?;
-                    Ok((val, (0usize, 0usize), None, images))
+                    let mut hot_files = Vec::new();
+                    if matches!(exec_name.as_str(), "read" | "h.read") {
+                        if let Some((path, rev_short)) = super::run_code_host::extract_read_hot_file(&val) {
+                            super::run_code_host::upsert_hot_file_in_batch(&mut hot_files, path, rev_short);
+                        }
+                    }
+                    Ok((val, (0usize, 0usize), None, images, hot_files))
                 }
             });
             let joined = tokio::select! {
@@ -1471,7 +1520,12 @@ impl SessionToolRunner {
             });
 
             match exec_res {
-                Ok((val, (applied_changes, effective_changes), preflight, images)) => {
+                Ok((val, (applied_changes, effective_changes), preflight, images, batch_hot_files)) => {
+                    let hot_files = if self_subagent.is_subagent {
+                        Vec::new()
+                    } else {
+                        batch_hot_files
+                    };
                     observations.record_read_tool_call(&name, &input);
                     if matches!(
                         name.as_str(),
@@ -1564,6 +1618,7 @@ impl SessionToolRunner {
                         slump_signal,
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                        hot_files,
                     }
                 }
                 Err(err) => {
@@ -1619,6 +1674,7 @@ impl SessionToolRunner {
                             .and_then(harness_runtime::SlumpSignal::from_rejection_code),
                         slump_outcomes: Vec::new(),
                         harness_notes: Vec::new(),
+                    hot_files: Vec::new(),
                     }
                 }
             }
@@ -1664,6 +1720,7 @@ async fn execute_mcp_tool(
             slump_signal: None,
             slump_outcomes: Vec::new(),
             harness_notes: Vec::new(),
+        hot_files: Vec::new(),
         }
     };
 
@@ -1799,6 +1856,7 @@ async fn execute_mcp_tool(
                 slump_signal: None,
                 slump_outcomes: Vec::new(),
                 harness_notes: Vec::new(),
+            hot_files: Vec::new(),
             }
         }
         Err(err) => fail(err),

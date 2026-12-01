@@ -564,3 +564,139 @@ for await (const line of readline.createInterface({{input:process.stdin}})) {{
     f.shutdown().await;
     api_task.abort();
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn run_code_records_hot_files_to_workset_skipping_failed_and_unchanged_and_isolating_subagent() {
+    let f = Fixture::new();
+    let sid = f.service.session_create(&f.admin, command("create-hotfile-e2e", json!({
+        "workspace_id": "isolated",
+        "policy_id": "auto_approve",
+        "features_override": { "enable_rationale": false }
+    }))).unwrap()["session_id"].as_str().unwrap().to_owned();
+    let root = f.service.resolve_workspace_path("isolated").unwrap();
+    std::fs::write(root.join("alpha.txt"), "alpha-v1\n").unwrap();
+    std::fs::write(root.join("gamma.txt"), "same-content\n").unwrap();
+
+    // Turn 1: run_code reads alpha.txt, writes+edits beta.txt, fails reading missing.txt,
+    // and performs an unchanged write on gamma.txt.
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("rc-hot-1"),
+            name: "run_code".into(),
+            input: json!({
+                "code": r#"
+                    await h.read("alpha.txt");
+                    await h.write("beta.txt", "line1\nline2\n", { force: true });
+                    await h.edit("beta.txt", [{ old: "line2", new: "line2-edited" }]);
+                    await h.write("gamma.txt", "same-content\n", { force: true });
+                    try { await h.read("missing.txt"); } catch (_) {}
+                    return "ok";
+                "#
+            }),
+        }],
+        vec![ModelEvent::TextDelta { text: "turn1-done".into() }],
+    ]);
+    f.service.turn_send(&f.admin, command("hotfile-turn-1", json!({
+        "session_id": sid,
+        "skip_prefetch": true,
+        "content": [{ "type": "text", "text": "Touch files via run_code." }]
+    }))).await.unwrap();
+    assert_eq!(f.finalized(&sid).await["text"], "turn1-done");
+
+    let workset = |session_id: &str| -> Vec<(String, String, i64, i64)> {
+        f.service.store.read_with(|c| {
+            let mut q = c.prepare(
+                "SELECT path_display, rev_short, is_pinned, last_touched_seq FROM file_workset WHERE session_id = ?1 ORDER BY path_display",
+            )?;
+            let rows = q.query_map([session_id], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?;
+            Ok(rows.collect::<std::result::Result<Vec<_>, _>>()?)
+        }).unwrap()
+    };
+
+    let rows1 = workset(&sid);
+    let paths1: Vec<&str> = rows1.iter().map(|r| r.0.as_str()).collect();
+    assert_eq!(paths1, vec!["alpha.txt", "beta.txt"], "failed read and unchanged write must not enter workset: {rows1:?}");
+    let (_, beta_rev_after_edit, _) = harness_tools::files::read_file(&root, "beta.txt", Default::default())
+        .map(|r| (r.path, r.rev_short, r.blake3))
+        .unwrap();
+    assert_eq!(rows1[1].1, beta_rev_after_edit);
+    assert!(rows1.iter().all(|r| r.3 > 0));
+
+    // Pin alpha.txt via session actor, then edit alpha.txt in Turn 2: pin must be preserved.
+    let pin_res = f
+        .service
+        .ensure_session(&sid)
+        .unwrap()
+        .toggle_pin(harness_types::events::PinTargetKind::FileSlice, "alpha.txt".to_owned(), true)
+        .await
+        .unwrap();
+    assert!(pin_res.changed);
+
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("rc-hot-2"),
+            name: "run_code".into(),
+            input: json!({
+                "code": r#"return await h.edit("alpha.txt", [{ old: "alpha-v1", new: "alpha-v2" }]);"#
+            }),
+        }],
+        vec![ModelEvent::TextDelta { text: "turn2-done".into() }],
+    ]);
+    let wait_turn_n = |n: usize| {
+        let f = &f;
+        let sid = &sid;
+        async move {
+            tokio::time::timeout(std::time::Duration::from_secs(10), async {
+                while f.events(sid, "run.finished").len() < n {
+                    tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                }
+            })
+            .await
+            .unwrap();
+        }
+    };
+
+    f.service.turn_send(&f.admin, command("hotfile-turn-2", json!({
+        "session_id": sid,
+        "skip_prefetch": true,
+        "content": [{ "type": "text", "text": "Edit alpha." }]
+    }))).await.unwrap();
+    wait_turn_n(2).await;
+    assert_eq!(f.finalized(&sid).await["text"], "turn2-done");
+
+    let rows2 = workset(&sid);
+    assert_eq!(rows2[0].0, "alpha.txt");
+    assert_eq!(rows2[0].2, 1, "existing pin must be preserved after edit: {rows2:?}");
+
+    // Subagent isolation: run_code inside subagent must NOT write into main session file_workset.
+    std::fs::write(root.join("subagent_only.txt"), "sub-secret\n").unwrap();
+    f.model.scripts.lock().unwrap().extend([
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("sub-call-1"),
+            name: "subagent".into(),
+            input: json!({ "task": "Read subagent_only.txt", "mode": "explore" }),
+        }],
+        vec![ModelEvent::TextDelta { text: "main-after-sub".into() }],
+        vec![ModelEvent::ToolCall {
+            call_id: CallId::new("sub-rc-1"),
+            name: "run_code".into(),
+            input: json!({ "code": r#"return await h.read("subagent_only.txt");"# }),
+        }],
+        vec![ModelEvent::TextDelta { text: "sub-done".into() }],
+    ]);
+    f.service.turn_send(&f.admin, command("hotfile-turn-3", json!({
+        "session_id": sid,
+        "skip_prefetch": true,
+        "content": [{ "type": "text", "text": "Delegate to subagent." }]
+    }))).await.unwrap();
+    wait_turn_n(3).await;
+    assert_eq!(f.finalized(&sid).await["text"], "main-after-sub");
+
+    let rows3 = workset(&sid);
+    assert!(
+        !rows3.iter().any(|r| r.0 == "subagent_only.txt"),
+        "subagent file read must not leak into main session file_workset: {rows3:?}"
+    );
+    f.shutdown().await;
+}
+

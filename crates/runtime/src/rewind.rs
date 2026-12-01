@@ -2642,9 +2642,22 @@ pub fn execute_store_upsert_hot_file(
     session_id: &SessionId,
     file: &HotFileEntry,
 ) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
+    execute_store_upsert_hot_files(store, session_id, std::slice::from_ref(file))
+}
+
+/// 在 Store 单写事务中批量落盘热文件工作集条目更新（合并为单事务写入）。
+/// Persist a batch of hot-file workset entries in Store in a single write transaction.
+pub fn execute_store_upsert_hot_files(
+    store: &Store,
+    session_id: &SessionId,
+    files: &[HotFileEntry],
+) -> Result<Vec<(u64, PersistentEvent)>, RuntimeError> {
+    if files.is_empty() {
+        return Ok(Vec::new());
+    }
     let now_ms = now_unix_ms();
     let sid = session_id.clone();
-    let file = file.clone();
+    let files = files.to_vec();
 
     store
         .write_with(move |tx, _| {
@@ -2665,61 +2678,66 @@ pub fn execute_store_upsert_hot_file(
                 (sid.as_str(),),
                 |r| r.get(0),
             )?;
-            let path_key = file.path_display.replace('\\', "/").to_lowercase();
-            // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
-            // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
-            // The live actor already performed the single merge: persist the payload verbatim so the
-            // table row, the event payload, and the online state can never disagree.
 
-            let blob_hash = if file.rev_short.is_empty() {
-                "hotfile"
-            } else {
-                file.rev_short.as_str()
-            };
+            let mut events = Vec::with_capacity(files.len());
+            for file in files {
+                let path_key = file.path_display.replace('\\', "/").to_lowercase();
+                // 调用方（在线 Actor）已完成唯一一次合并：此处与事件载荷都原样写入，
+                // 不再参照库内旧行的 is_pinned 二次合并，避免表行/事件与在线内存状态分叉。
+                // The live actor already performed the single merge: persist the payload verbatim so the
+                // table row, the event payload, and the online state can never disagree.
 
-            tx.execute(
-                "INSERT INTO file_workset (
-                    workspace_id, session_id, path_key, path_display,
-                    current_blob_hash, rev_short, last_touched_seq, is_hot, is_pinned, updated_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
-                 ON CONFLICT(session_id, path_key) DO UPDATE SET
-                    path_display = excluded.path_display,
-                    current_blob_hash = excluded.current_blob_hash,
-                    rev_short = excluded.rev_short,
-                    last_touched_seq = excluded.last_touched_seq,
-                    is_hot = 1,
-                    is_pinned = excluded.is_pinned,
-                    updated_at_ms = excluded.updated_at_ms",
-                (
-                    workspace_id.as_str(),
+                let blob_hash = if file.rev_short.is_empty() {
+                    "hotfile"
+                } else {
+                    file.rev_short.as_str()
+                };
+
+                tx.execute(
+                    "INSERT INTO file_workset (
+                        workspace_id, session_id, path_key, path_display,
+                        current_blob_hash, rev_short, last_touched_seq, is_hot, is_pinned, updated_at_ms
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, 1, ?8, ?9)
+                     ON CONFLICT(session_id, path_key) DO UPDATE SET
+                        path_display = excluded.path_display,
+                        current_blob_hash = excluded.current_blob_hash,
+                        rev_short = excluded.rev_short,
+                        last_touched_seq = excluded.last_touched_seq,
+                        is_hot = 1,
+                        is_pinned = excluded.is_pinned,
+                        updated_at_ms = excluded.updated_at_ms",
+                    (
+                        workspace_id.as_str(),
+                        sid.as_str(),
+                        path_key.as_str(),
+                        file.path_display.as_str(),
+                        blob_hash,
+                        file.rev_short.as_str(),
+                        file.last_touched_seq as i64,
+                        i64::from(file.is_pinned),
+                        now_ms,
+                    ),
+                )?;
+
+                next_seq += 1;
+                let ev_id = next_uid("ev-hotfile");
+                let ev = PersistentEvent::SessionChanged {
+                    session_id: sid.clone(),
+                    patch: json!({ "hot_file": file }),
+                    revision_reason: "hot_file_upsert".to_string(),
+                };
+                let _ = append_persistent_event_in_tx!(
+                    tx,
                     sid.as_str(),
-                    path_key.as_str(),
-                    file.path_display.as_str(),
-                    blob_hash,
-                    file.rev_short.as_str(),
-                    file.last_touched_seq as i64,
-                    i64::from(file.is_pinned),
+                    next_seq,
+                    ev_id.as_str(),
                     now_ms,
-                ),
-            )?;
-
-            next_seq += 1;
-            let ev_id = next_uid("ev-hotfile");
-            let ev = PersistentEvent::SessionChanged {
-                session_id: sid.clone(),
-                patch: json!({ "hot_file": file }),
-                revision_reason: "hot_file_upsert".to_string(),
-            };
-            let _ = append_persistent_event_in_tx!(
-                tx,
-                sid.as_str(),
-                next_seq,
-                ev_id.as_str(),
-                now_ms,
-                None::<&str>,
-                None::<&str>,
-                ev
-            )?;
+                    None::<&str>,
+                    None::<&str>,
+                    ev
+                )?;
+                events.push((next_seq, ev));
+            }
             tx.execute(
                 "UPDATE stream SET last_seq = ?1 WHERE id = ?2",
                 (next_seq as i64, sid.as_str()),
@@ -2728,7 +2746,7 @@ pub fn execute_store_upsert_hot_file(
                 "UPDATE session SET updated_at_ms = ?1 WHERE id = ?2",
                 (now_ms, sid.as_str()),
             )?;
-            Ok(vec![(next_seq, ev)])
+            Ok(events)
         })
         .map_err(RuntimeError::from)
 }

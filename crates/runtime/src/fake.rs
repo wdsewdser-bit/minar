@@ -328,7 +328,7 @@ impl ToolRunner for FakeToolRunner {
                     preflight_status: None,
                     slump_signal: None,
                     slump_outcomes: Vec::new(),
-                    harness_notes: Vec::new(),
+                    harness_notes: Vec::new(), hot_files: Vec::new(),
                 };
             }
             match scripted {

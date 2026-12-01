@@ -1202,7 +1202,7 @@ async fn readonly_exploration_turn_does_not_auto_squash_and_preflight_failure_bl
             preflight_status: Some(PreflightCompileStatus::Failed),
             slump_signal: None,
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
     ]));
 
@@ -2100,7 +2100,7 @@ async fn manual_compact_respects_real_writes_and_preflight_status() {
         preflight_status: Some(PreflightCompileStatus::Failed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
+        harness_notes: Vec::new(), hot_files: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2783,7 +2783,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
+        harness_notes: Vec::new(), hot_files: Vec::new(),
     }]));
     let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
         .with_store(Arc::clone(&store))
@@ -2868,7 +2868,7 @@ async fn manual_compact_after_both_revert_and_readonly_probe_rejects_squash() {
         preflight_status: Some(PreflightCompileStatus::Passed),
         slump_signal: None,
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
+        harness_notes: Vec::new(), hot_files: Vec::new(),
     }]));
     let mem_sid = SessionId("sess-mem-revert-compact".to_string());
     let mem_cfg = SessionActorConfig::new(mem_sid.clone(), HarnessFeatures::default(), test_router_config(&mem_sid))
@@ -3249,3 +3249,107 @@ async fn manual_squash_clears_canonical_usage_and_matches_restart() {
     assert_eq!(restarted.effective_window_tokens, online.effective_window_tokens);
     handle2.shutdown().await.unwrap();
 }
+
+#[tokio::test]
+async fn tool_exec_result_hot_files_persist_to_workset_preserve_pin_and_replay_on_restart() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-tool-hotfile".to_string());
+    let workspace_id = WorkspaceId("ws-tool-hotfile".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+
+    let backend = Arc::new(RecordingBackend::new(
+        RequestCapabilities::native_api(200_000),
+        vec![
+            ScriptedStep {
+                events: vec![ModelEvent::ToolCall {
+                    call_id: CallId::new("c1"),
+                    name: "run_code".to_string(),
+                    input: json!({}),
+                }],
+            },
+            ScriptedStep {
+                events: vec![ModelEvent::TextDelta {
+                    text: "turn1-done".to_string(),
+                }],
+            },
+            ScriptedStep {
+                events: vec![ModelEvent::ToolCall {
+                    call_id: CallId::new("c2"),
+                    name: "run_code".to_string(),
+                    input: json!({}),
+                }],
+            },
+            ScriptedStep {
+                events: vec![ModelEvent::TextDelta {
+                    text: "turn2-done".to_string(),
+                }],
+            },
+        ],
+    ));
+    let tools = Arc::new(ScriptedToolRunner::new(vec![
+        ToolExecResult::ok_readonly("batch1").with_hot_files(vec![
+            HotFileEntry {
+                path_display: "src/a.rs".to_string(),
+                rev_short: "aaaa1111".to_string(),
+                last_touched_seq: 0,
+                is_pinned: false,
+            },
+            HotFileEntry {
+                path_display: "src/b.rs".to_string(),
+                rev_short: "bbbb1111".to_string(),
+                last_touched_seq: 0,
+                is_pinned: false,
+            },
+        ]),
+        ToolExecResult::ok_readonly("batch2").with_hot_files(vec![HotFileEntry {
+            path_display: "src/a.rs".to_string(),
+            rev_short: "aaaa2222".to_string(),
+            last_touched_seq: 0,
+            is_pinned: false,
+        }]),
+    ]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id.clone(), ws_root.clone())
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, tools).unwrap();
+
+    handle.submit_turn(TurnRequest::new("Read and edit")).await.unwrap();
+
+    // Pin src/a.rs, then run turn 2 touching src/a.rs again: pin must be preserved.
+    let pin = handle
+        .toggle_pin(PinTargetKind::FileSlice, "src/a.rs".to_string(), true)
+        .await
+        .unwrap();
+    assert!(pin.changed);
+
+    handle.submit_turn(TurnRequest::new("Edit a.rs again")).await.unwrap();
+
+    let online = handle.context_snapshot().await.unwrap();
+    assert_eq!(online.tower_state.hot_files.len(), 2);
+    let a = online.tower_state.hot_files.iter().find(|f| f.path_display == "src/a.rs").unwrap();
+    assert_eq!(a.rev_short, "aaaa2222");
+    assert!(a.is_pinned);
+    assert!(a.last_touched_seq > 0);
+
+    // Verify file_workset SQLite rows
+    let rows: Vec<(String, String, i64)> = store
+        .read_with(|c| {
+            let mut q = c.prepare("SELECT path_display, rev_short, is_pinned FROM file_workset WHERE session_id = ?1 ORDER BY path_display")?;
+            let mapped = q.query_map([session_id.as_str()], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?;
+            Ok(mapped.collect::<Result<Vec<_>, _>>()?)
+        })
+        .unwrap();
+    assert_eq!(rows, vec![
+        ("src/a.rs".to_string(), "aaaa2222".to_string(), 1),
+        ("src/b.rs".to_string(), "bbbb1111".to_string(), 0),
+    ]);
+
+    // Verify restart replay parity
+    handle.shutdown().await.unwrap();
+    let reconstructed = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(reconstructed.tower_state.hot_files, online.tower_state.hot_files);
+}
+

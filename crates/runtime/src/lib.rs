@@ -49,7 +49,7 @@ pub use harness_context::{compute_handoff_input_usage, HandoffInputUsage};
 pub use rewind::{
     apply_checkpoint_sealed, execute_store_pin_toggle, execute_store_record_note,
     execute_store_revert, execute_store_revert_with_hook, execute_store_rewind_squash,
-    execute_store_skeletal_handoff, execute_store_upsert_hot_file, persist_turn_commit,
+    execute_store_skeletal_handoff, execute_store_upsert_hot_file, execute_store_upsert_hot_files, persist_turn_commit,
     query_tx_writes_and_preflight, reconstruct_session_context_from_events,
     reconstruct_session_context_up_to, CheckpointEntry, ContextRevertMode, ContextSpecPayload,
     FileChangeReplayState, FileRestoreConflict, FileRestoreReport, PinToggleOutcome,

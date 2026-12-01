@@ -68,11 +68,49 @@ pub(super) struct HSummary {
     pub value_bytes: usize,
 }
 
+/// 在单次工具批次内合并热文件条目（按规范化路径去重并保留最新修订）。
+/// Merge hot-file entries within a single tool batch by normalized path.
+pub(super) fn upsert_hot_file_in_batch(
+    hot_files: &mut Vec<harness_context::HotFileEntry>,
+    path: &str,
+    rev_short: &str,
+) {
+    if path.is_empty() {
+        return;
+    }
+    let entry = harness_context::HotFileEntry {
+        path_display: path.to_owned(),
+        rev_short: rev_short.to_owned(),
+        last_touched_seq: 0,
+        is_pinned: false,
+    };
+    harness_runtime::TowerEngine::merge_hot_file_entry(hot_files, entry);
+}
+
+/// 从 read / h.read 返回载荷提取 (path, rev_short)。
+/// Extract (path, rev_short) from a successful read / h.read payload.
+pub(super) fn extract_read_hot_file(val: &Value) -> Option<(&str, &str)> {
+    let path = val.get("path").and_then(Value::as_str).filter(|s| !s.is_empty())?;
+    let rev_short = val
+        .get("rev_short")
+        .and_then(Value::as_str)
+        .filter(|s| !s.is_empty())
+        .or_else(|| {
+            val.get("blake3")
+                .and_then(Value::as_str)
+                .map(|h| &h[..h.len().min(8)])
+        })
+        .unwrap_or("");
+    Some((path, rev_short))
+}
+
 #[derive(Clone, Debug, Default)]
 pub(super) struct HSummaryTracker {
     summary: HSummary,
     /// In-memory only (not serialized): (normalized_path, rev) -> [(start_line, end_line)].
     seen_reads: HashMap<(String, String), Vec<(usize, usize)>>,
+    /// Successful file reads in this run_code batch, merged by normalized path.
+    hot_files: Vec<harness_context::HotFileEntry>,
 }
 
 struct CallMeta {
@@ -206,6 +244,9 @@ impl HSummaryTracker {
                     self.summary.read.whole_file_calls += 1;
                 }
                 if let Ok(val) = res {
+                    if let Some((path, rev_short)) = extract_read_hot_file(val) {
+                        upsert_hot_file_in_batch(&mut self.hot_files, path, rev_short);
+                    }
                     if !meta.read_outline_only && !meta.read_has_range {
                         let total_lines = val.get("total_lines").and_then(Value::as_u64).unwrap_or(0);
                         let bytes = val.get("bytes").and_then(Value::as_u64).unwrap_or(0);
@@ -252,6 +293,10 @@ impl HSummaryTracker {
             let code = encode_tools_error_info(err).code;
             *self.summary.error_codes.entry(code).or_insert(0) += 1;
         }
+    }
+
+    pub(super) fn take_hot_files(&mut self) -> Vec<harness_context::HotFileEntry> {
+        std::mem::take(&mut self.hot_files)
     }
 
     pub(super) fn finish(mut self, logs: &[String], value: Option<&Value>) -> HSummary {

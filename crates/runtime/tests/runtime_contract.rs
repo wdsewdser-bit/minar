@@ -603,7 +603,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -615,7 +615,7 @@ async fn slump_guard_escalates_on_two_consecutive_failures_and_injects_header() 
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
     ]);
 
@@ -927,7 +927,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -939,7 +939,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -951,7 +951,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -963,7 +963,7 @@ async fn slump_guard_preserves_baseline_reverts_on_idle_and_retriggers_next_turn
             preflight_status: None,
             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 2 }),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
     ]);
 
@@ -1010,7 +1010,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult::ok_readonly("file contents"),
         ToolExecResult {
@@ -1023,7 +1023,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
     ]);
     backend_a.push_scripts([
@@ -1063,7 +1063,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::StaleRevision),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1075,7 +1075,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: None,
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
         ToolExecResult {
             images: Vec::new(),
@@ -1087,7 +1087,7 @@ async fn slump_guard_resets_only_on_tracked_ops_not_readonly_tools() {
             preflight_status: None,
             slump_signal: Some(SlumpSignal::AnchorMismatch),
             slump_outcomes: Vec::new(),
-            harness_notes: Vec::new(),
+            harness_notes: Vec::new(), hot_files: Vec::new(),
         },
     ]);
     backend_b.push_scripts([
@@ -2375,7 +2375,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                             preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
                             slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
+                            harness_notes: Vec::new(), hot_files: Vec::new(),
                         }
                     } else {
                         started.notify_waiters();
@@ -2464,7 +2464,7 @@ async fn update_baseline_preserves_active_slump_override_and_skips_fake_revert_w
                             preflight_status: None,
                             slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
                             slump_outcomes: Vec::new(),
-                            harness_notes: Vec::new(),
+                            harness_notes: Vec::new(), hot_files: Vec::new(),
                         }
                     } else {
                         started.notify_waiters();
@@ -2755,7 +2755,7 @@ async fn slump_guard_compact2_run_code_resets_only_when_tracked_op_succeeded() {
         preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
+        harness_notes: Vec::new(), hot_files: Vec::new(),
     };
     let tools = Arc::new(FakeToolRunner::new());
     tools.push_results([
@@ -3044,7 +3044,7 @@ async fn squash_policy_and_slump_shadow_consult_contract() {
         preflight_status: None,
         slump_signal: Some(SlumpSignal::BashNonZeroExit { exit_code: 1 }),
         slump_outcomes: Vec::new(),
-        harness_notes: Vec::new(),
+        harness_notes: Vec::new(), hot_files: Vec::new(),
     };
     tools_shadow.push_results([fail(), fail()]);
 
