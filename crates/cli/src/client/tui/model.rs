@@ -54,6 +54,12 @@ impl SettingsOverlay {
         let tabs = Self::tabs();
         tabs.get(self.section_idx).copied().unwrap_or(super::super::settings::SettingsSection::All)
     }
+    /// 滚动不超过最后一行 / Never scroll past the last line.
+    pub fn scroll_down(&mut self, lines: u16) {
+        let count = self.snapshot.to_text(self.current_section()).lines().count();
+        let max = u16::try_from(count.saturating_sub(1)).unwrap_or(u16::MAX);
+        self.scroll = self.scroll.saturating_add(lines).min(max);
+    }
     pub fn next_section(&mut self) {
         let len = Self::tabs().len();
         self.section_idx = (self.section_idx + 1) % len;

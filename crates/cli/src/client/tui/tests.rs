@@ -140,3 +140,17 @@ fn help_and_settings_overlays_and_approval_priority() {
     assert!(approval_img.contains("Permission approval"), "{approval_img}");
     assert!(approval_img.contains("1 Allow once"), "{approval_img}");
 }
+
+#[test]
+fn settings_scroll_stops_at_last_line() {
+    let mut overlay = super::model::SettingsOverlay {
+        section_idx: 0,
+        scroll: 0,
+        snapshot: Default::default(),
+    };
+    let last = overlay.snapshot.to_text(overlay.current_section()).lines().count() - 1;
+    overlay.scroll_down(u16::MAX);
+    assert_eq!(usize::from(overlay.scroll), last);
+    overlay.next_section();
+    assert_eq!(overlay.scroll, 0);
+}

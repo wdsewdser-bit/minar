@@ -331,9 +331,9 @@ impl Driver {
                 KeyCode::Left | KeyCode::BackTab => overlay.prev_section(),
                 KeyCode::Right | KeyCode::Tab => overlay.next_section(),
                 KeyCode::Up => overlay.scroll = overlay.scroll.saturating_sub(1),
-                KeyCode::Down => overlay.scroll = overlay.scroll.saturating_add(1),
+                KeyCode::Down => overlay.scroll_down(1),
                 KeyCode::PageUp => overlay.scroll = overlay.scroll.saturating_sub(8),
-                KeyCode::PageDown => overlay.scroll = overlay.scroll.saturating_add(8),
+                KeyCode::PageDown => overlay.scroll_down(8),
                 _ => {}
             }
             return Ok(false);
