@@ -14,12 +14,28 @@ use std::{
 };
 use tokio_util::sync::CancellationToken;
 #[derive(Clone)]
+pub(crate) struct ParentTurnSnapshot {
+    pub provider_id: String,
+    pub model_id: String,
+    pub tier: harness_types::Tier,
+    pub thinking: harness_types::ThinkingLevel,
+    pub system_layers: Vec<String>,
+    pub tools_schema: Value,
+    pub sealed_at_ms: i64,
+    pub supports_fork: bool,
+    pub fallback_reason: Option<String>,
+    pub supports_effort: bool,
+    /// 父回合实际发给 Claude 桥的工具目录；其他通道为空 / Catalog actually sent on the Claude bridge.
+    pub catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
+}
+#[derive(Clone)]
 pub(crate) struct ChildBaseline {
     pub request: PreparedRequest,
     pub started: tokio::time::Instant,
     pub usage: Option<TokenUsage>,
 }
 pub(crate) struct State {
+    pub parents: Mutex<HashMap<String, ParentTurnSnapshot>>,
     pub children: Mutex<HashMap<String, ChildBaseline>>,
     pub child_parents: Mutex<HashMap<String, String>>,
     pub child_tasks: Mutex<HashMap<String, tokio::task::JoinHandle<()>>>,
@@ -36,6 +52,7 @@ impl Default for State {
             native: Default::default(),
             status: Default::default(),
             subagents: Default::default(),
+            parents: Default::default(),
             children: Default::default(),
             child_parents: Default::default(),
             child_tasks: Default::default(),

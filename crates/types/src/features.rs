@@ -612,6 +612,43 @@ pub fn bridge_tool_definitions(
 /// run_code tool description: helpers, working rules and examples (examples are executed by a server test).
 pub const RUN_CODE_DESCRIPTION: &str = include_str!("run_code_desc.md");
 
+pub fn subagent_tool_schema() -> Value {
+    json!({
+        "name": "subagent",
+        "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
+        "parameters": {
+            "type": "object",
+            "properties": {
+                "brief": { "type": "string" },
+                "context": {
+                    "type": "string",
+                    "enum": ["fork", "fresh"],
+                    "default": "fork",
+                    "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt."
+                },
+                "preset": { "type": "string" },
+                "tier": {
+                    "type": "string",
+                    "enum": ["low", "med", "high", "xhigh"]
+                },
+                "model": { "type": "string" },
+                "thinking": {
+                    "type": "string",
+                    "enum": ["off", "low", "medium", "high", "xhigh", "max"]
+                },
+                "files": {
+                    "type": "array",
+                    "items": { "type": "string" }
+                },
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 3600000 },
+                "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
+            },
+            "required": ["brief"],
+            "additionalProperties": false
+        }
+    })
+}
+
 pub fn report_tool_schema() -> Value {
     json!({
         "name": "report",
@@ -784,7 +821,8 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
             "mode": "compact_2",
             "tools": [
                 run_code_tool_schema(),
-                effort_tool_schema()
+                effort_tool_schema(),
+                subagent_tool_schema()
             ]
         }),
         ToolSurfaceMode::ClassicTools => json!({
@@ -877,34 +915,7 @@ pub fn tool_surface(mode: ToolSurfaceMode) -> Value {
                         "additionalProperties": false
                     }
                 },
-                {
-                    "name": "subagent",
-                    "description": "Dispatch a stateless subagent using a self-contained TaskBrief.",
-                    "parameters": {
-                        "type": "object",
-                        "properties": {
-                            "brief": { "type": "string" },
-                            "preset": { "type": "string" },
-                            "tier": {
-                                "type": "string",
-                                "enum": ["low", "med", "high", "xhigh"]
-                            },
-                            "model": { "type": "string" },
-                            "thinking": {
-                                "type": "string",
-                                "enum": ["off", "low", "medium", "high", "xhigh", "max"]
-                            },
-                            "files": {
-                                "type": "array",
-                                "items": { "type": "string" }
-                            },
-                            "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000 },
-                            "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
-                        },
-                        "required": ["brief"],
-                        "additionalProperties": false
-                    }
-                },
+                subagent_tool_schema(),
                 glob_tool_schema(),
                 effort_tool_schema(),
                 {

@@ -176,6 +176,60 @@ fn parse_optional_thinking(input: &Value) -> std::result::Result<Option<Thinking
     }
 }
 
+fn parse_context_mode(input: &Value) -> std::result::Result<&'static str, String> {
+    match input.get("context").and_then(Value::as_str) {
+        None | Some("fork") => Ok("fork"),
+        Some("fresh") => Ok("fresh"),
+        Some(other) => Err(format!("unsupported subagent context '{other}'")),
+    }
+}
+
+fn post_seal_ledger_notes(store: &Store, session_id: &str, sealed_at_ms: i64) -> String {
+    let rows = store.read_with(|c| {
+        let mut q = c.prepare(
+            "SELECT kind, COALESCE(status, ''), content FROM ledger_note WHERE session_id = ?1 AND updated_at_ms > ?2 ORDER BY created_at_ms ASC LIMIT 20",
+        )?;
+        let iter = q.query_map((session_id, sealed_at_ms), |r| {
+            Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?, r.get::<_, String>(2)?))
+        })?;
+        let mut out = Vec::new();
+        for row in iter {
+            out.push(row?);
+        }
+        Ok(out)
+    }).unwrap_or_default();
+    if rows.is_empty() {
+        return String::new();
+    }
+    let mut lines = Vec::new();
+    for (kind, status, content) in rows {
+        let tag = if status.is_empty() { kind } else { format!("{kind}/{status}") };
+        lines.push(format!("- [{tag}] {}", content.trim()));
+    }
+    bounded(&lines.join("
+"), 4000)
+}
+
+fn build_fork_user_prompt(notes: &str, brief: &str) -> String {
+    const IDENTITY: &str = "你是子代理，不是主代理。系统提示中的项目背景和账本属于主代理的工作环境，仅供参考。只完成下面这一个任务，不要续做账本里的其他待办，不要写账本、笔记或记忆。完成后返回简明的发现、证据和下一步建议。";
+    if notes.is_empty() {
+        format!("[子代理身份声明]
+{IDENTITY}
+
+[任务]
+{brief}")
+    } else {
+        format!("[最新账本笔记（封口后新增）]
+{notes}
+
+[子代理身份声明]
+{IDENTITY}
+
+[任务]
+{brief}")
+    }
+}
+
 impl SessionToolRunner {
     pub(super) fn execute_observed(
         &self,
@@ -464,6 +518,29 @@ output,
                 }, SubagentRunMeta::default());
             }
         };
+        let automatic = input["automatic"].as_bool() == Some(true);
+        let requested_context = if automatic && input.get("context").is_none() {
+            "fresh"
+        } else {
+            match parse_context_mode(&input) {
+            Ok(c) => c,
+            Err(reason) => {
+                let output = format!("子代理失败，主会话保持原模型继续；原因：{reason}");
+                return (ToolExecResult {
+                    images: Vec::new(),
+                    output,
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                }, SubagentRunMeta::default());
+            }
+            }
+        };
         let brief_base = input.get("brief").and_then(Value::as_str).unwrap_or("");
         let extra_anchors = self.file_anchors_from_input(&input);
         let full_brief = if extra_anchors.is_empty() {
@@ -472,12 +549,15 @@ output,
             format!("{brief_base}{extra_anchors}")
         };
         #[allow(unused_mut)]
-        let mut timeout_ms = input["timeout_ms"].as_u64().unwrap_or(60_000).clamp(100, 120_000);
+        let mut timeout_ms = if automatic {
+            input["timeout_ms"].as_u64().unwrap_or(60_000).clamp(100, 120_000)
+        } else {
+            input["timeout_ms"].as_u64().unwrap_or(600_000).clamp(100, 3_600_000)
+        };
         #[cfg(test)]
         if let Some(ov) = *self.subagent_timeout_override_ms.lock().expect("timeout override") {
-            timeout_ms = ov.clamp(100, 120_000);
+            timeout_ms = ov.clamp(100, 3_600_000);
         }
-        let automatic = input["automatic"].as_bool() == Some(true);
         let trigger = input["trigger"].as_str().unwrap_or(if automatic { "anti_slump" } else { "manual" });
         let readonly = automatic || input["allow_write"].as_bool() == Some(false);
         let rationale_opt = input.get("rationale").and_then(Value::as_str).map(str::to_owned);
@@ -533,6 +613,9 @@ output,
         let mut usage_request_key = call_id.to_string();
         let mut resolved_provider: Option<String> = None;
         let mut resolved_model: Option<String> = None;
+        let mut resolved_tier = tier;
+        let mut actual_context: &'static str = "fresh";
+        let mut context_fallback_reason: Option<String> = None;
         let mut timed_out = false;
         let mut has_partial = false;
 
@@ -541,28 +624,70 @@ output,
         } else if let Ok((mut provider_id, mut model_id, default_thinking)) = target {
             let registry = self.subagent_registry.as_ref().and_then(std::sync::Weak::upgrade);
             if let Some(registry) = registry {
-                if let Some(explicit_model) = input
-                    .get("model")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                {
-                    if let Some((pid, mid)) = explicit_model.split_once('/') {
-                        if registry.get_provider(pid).is_some() {
-                            provider_id = pid.to_owned();
-                            model_id = mid.to_owned();
-                        } else {
-                            model_id = explicit_model.to_owned();
+                let parent_snap = registry
+                    .cache_keepalive
+                    .parents
+                    .lock()
+                    .expect("cache parents")
+                    .get(&self.session_id)
+                    .cloned();
+                let fork_snap = if requested_context == "fork" {
+                    match parent_snap {
+                        Some(ref snap) if snap.supports_fork => {
+                            actual_context = "fork";
+                            Some(snap.clone())
                         }
-                    } else {
-                        model_id = explicit_model.to_owned();
+                        Some(snap) => {
+                            actual_context = "fresh";
+                            context_fallback_reason = snap
+                                .fallback_reason
+                                .or_else(|| Some("channel_fork_unsupported".to_owned()));
+                            None
+                        }
+                        None => {
+                            actual_context = "fresh";
+                            context_fallback_reason = Some("parent_context_unavailable".to_owned());
+                            None
+                        }
                     }
-                }
+                } else {
+                    actual_context = "fresh";
+                    None
+                };
+
+                let (thinking, fork_system, fork_tools_schema, fork_supports_effort, fork_catalog, fork_brief) =
+                    if let Some(snap) = fork_snap {
+                        provider_id = snap.provider_id;
+                        model_id = snap.model_id;
+                        resolved_tier = snap.tier;
+                        let notes = post_seal_ledger_notes(&self.store, &self.session_id, snap.sealed_at_ms);
+                        let prompt = build_fork_user_prompt(&notes, &full_brief);
+                        (snap.thinking, Some(snap.system_layers), Some(snap.tools_schema), snap.supports_effort, snap.catalog, prompt)
+                    } else {
+                        if let Some(explicit_model) = input
+                            .get("model")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                        {
+                            if let Some((pid, mid)) = explicit_model.split_once('/') {
+                                if registry.get_provider(pid).is_some() {
+                                    provider_id = pid.to_owned();
+                                    model_id = mid.to_owned();
+                                } else {
+                                    model_id = explicit_model.to_owned();
+                                }
+                            } else {
+                                model_id = explicit_model.to_owned();
+                            }
+                        }
+                        let t: ThinkingLevel = thinking_override.unwrap_or_else(|| {
+                            serde_json::from_value(json!(default_thinking)).unwrap_or(ThinkingLevel::Medium)
+                        });
+                        (t, None, None, false, None, full_brief)
+                    };
                 resolved_provider = Some(provider_id.clone());
                 resolved_model = Some(model_id.clone());
-                let thinking: ThinkingLevel = thinking_override.unwrap_or_else(|| {
-                    serde_json::from_value(json!(default_thinking)).unwrap_or(ThinkingLevel::Medium)
-                });
                 let child_id = format!(
                     "{}-subagent-{}",
                     self.session_id,
@@ -583,6 +708,9 @@ output,
                     cancel: child_cancel.clone(),
                 };
                 let mut child = self.clone();
+                child.is_subagent = true;
+                // 子代理用自己的作业表：注销时的 cancel_all 不能波及父会话 / Own job table so teardown cannot cancel parent jobs.
+                child.jobs = Default::default();
                 child.readonly_tool_access = readonly.then_some(true);
                 child.subagent_registry = None;
                 child.slump_context = Default::default();
@@ -601,12 +729,14 @@ output,
                 features.tool_surface_mode = harness_types::ToolSurfaceMode::ClassicTools;
                 features.enable_browser = child.browser.enabled();
                 child.features = Arc::new(Mutex::new(features.clone()));
-                let schema = if readonly {
+                let schema = if let Some(parent_schema) = fork_tools_schema {
+                    parent_schema
+                } else if readonly {
                     build_readonly_subagent_schema(features.enable_rationale)
                 } else {
                     let mut schema = tool_surface_for_features(&features);
                     schema["tools"].as_array_mut().unwrap().retain(|t| {
-                        t["name"].as_str().is_some_and(is_supported_gateway_tool)
+                        t["name"].as_str().is_some_and(|n| is_supported_gateway_tool(n) && n != "report")
                     });
                     schema
                 };
@@ -616,7 +746,9 @@ output,
                     .register_session(&child_id, self.workspace_root.clone(), child_runner.clone());
                 registry.agy_mcp().set_browser_enabled(&child_id, !readonly && self.browser.enabled());
                 registry.agy_mcp().set_disable_subagent(&child_id, true);
+                registry.agy_mcp().set_is_subagent(&child_id, true);
                 registry.agy_mcp().set_turn_cancel(&child_id, child_cancel.clone());
+                let activity = registry.agy_mcp().tool_activity(&child_id);
 
                 append_observed_event(
                     &self.dispatcher,
@@ -625,7 +757,7 @@ output,
                     None,
                     json!({
                         "call_id": call_id,
-                        "tier": tier,
+                        "tier": resolved_tier,
                         "provider": provider_id,
                         "model": model_id,
                         "thinking": thinking,
@@ -634,6 +766,8 @@ output,
                         "automatic": automatic,
                         "trigger": trigger,
                         "trigger_reason": trigger_reason,
+                        "context": actual_context,
+                        "context_fallback_reason": context_fallback_reason,
                     }),
                     None,
                     auth::now_ms(),
@@ -647,26 +781,30 @@ output,
                     provider_id,
                     model_id,
                     thinking,
-                    tier,
-                    full_brief,
+                    resolved_tier,
+                    fork_brief,
+                    fork_system,
+                    fork_supports_effort,
+                    fork_catalog,
                     schema,
                     child_runner,
                     child_cancel.clone(),
                     readonly,
+                    activity.clone(),
                     &mut work_changes,
                     Arc::clone(&partial_state),
                 );
-                let sleep = tokio::time::sleep(Duration::from_millis(timeout_ms));
+                let idle_sleep = activity.wait_idle_timeout(Duration::from_millis(timeout_ms));
                 let mut completed_from_work = false;
                 let outcome = {
                     tokio::pin!(work);
-                    tokio::pin!(sleep);
+                    tokio::pin!(idle_sleep);
                     tokio::select! {
                         _ = cancel.cancelled() => {
                             child_cancel.cancel();
                             Err("子代理已取消 / cancelled".into())
                         }
-                        _ = &mut sleep => {
+                        _ = &mut idle_sleep => {
                             timed_out = true;
                             child_cancel.cancel();
                             for (_, tool_name, tool_res) in registry.agy_mcp().take_completed(&child_id) {
@@ -724,13 +862,15 @@ output,
             None,
             json!({
                 "call_id": call_id,
-                "tier": tier,
+                "tier": resolved_tier,
                 "provider": resolved_provider,
                 "model": resolved_model,
                 "readonly": readonly,
                 "automatic": automatic,
                 "trigger": trigger,
                 "trigger_reason": trigger_reason,
+                "context": actual_context,
+                "context_fallback_reason": context_fallback_reason,
                 "duration_ms": duration_ms,
                 "summary": summary,
                 "error": error_reason,
@@ -804,20 +944,25 @@ output,
         thinking: ThinkingLevel,
         tier: Tier,
         brief: String,
+        fork_system: Option<Vec<String>>,
+        fork_supports_effort: bool,
+        fork_catalog: Option<crate::agy_mcp::PinnedBridgeCatalog>,
         schema: Value,
         tools: Arc<dyn ToolRunner>,
         cancel: CancellationToken,
         readonly: bool,
+        activity: harness_providers::tool_activity::ToolActivity,
         total_changes: &mut usize,
         partial_state: Arc<Mutex<SubagentPartialState>>,
     ) -> std::result::Result<String, String> {
         let entry = registry
             .get_provider(&provider_id)
             .ok_or("subagent provider not registered")?;
-        let system = vec![
+        let is_fork = fork_system.is_some();
+        let system = fork_system.unwrap_or_else(|| vec![
             "Handle only the self-contained TaskBrief. Return concise findings, evidence and a safe next step. Never repeat operations marked failed. Follow the parent session permission policy. Tool rationale is an operation purpose, at least 15 non-whitespace characters when enabled."
                 .to_owned(),
-        ];
+        ]);
         let cache_request=PreparedRequest{session_id:SessionId::new(&child_id),run_id:RunId::new(&child_id),step_id:StepId::new("subagent-last"),provider_id:ProviderId::new(&provider_id),model_id:model_id.clone(),tier,thinking,quota_bucket_id:QuotaBucketId::new("subagent"),system_layers:system.clone(),messages:Vec::new(),tools_schema:schema.clone(),max_output_tokens:2048};
         registry.child_cache_start(cache_request);
         if entry.kind.starts_with("claude") {
@@ -831,15 +976,29 @@ output,
             options.enable_thinking_tail_strip = Some(false);
             let ttl=registry.keeper_policy(&registry.cache_keepalive.children.lock().expect("children")[&child_id].request).ttl_secs;
             options.cache_ttl_secs=if matches!(ttl,300|3600){Some(ttl)}else{None};
-            let catalog = registry.agy_mcp().pin_tools(&child_id, &schema)?;
+            // fork 时桥侧开关按父会话取值，只读/禁递归由回环执行层拦截。
+            // Fork keeps parent-shaped bridge flags; readonly and recursion limits are enforced by the loopback.
+            let forked = fork_catalog.is_some();
+            let catalog = match fork_catalog.clone() {
+                Some(parent) => {
+                    registry.agy_mcp().adopt_catalog(&child_id, &parent)?;
+                    parent
+                }
+                None => registry.agy_mcp().pin_tools(&child_id, &schema)?,
+            };
             options.mcp_env = Some(ClaudeMcpSessionEnv {
+                catalog_tools: if forked {
+                    catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect()
+                } else {
+                    Vec::new()
+                },
                 catalog_id: Some(catalog.id),
                 endpoint,
                 token,
-                readonly,
-                disable_subagent: true,
-                allow_session_logs: readonly,
-                disable_browser: readonly || !self.browser.enabled(),
+                readonly: readonly && !forked,
+                disable_subagent: !forked,
+                allow_session_logs: readonly && !forked,
+                disable_browser: if forked { !self.browser.enabled() } else { readonly || !self.browser.enabled() },
                 on_turn_tool_cancel: None,
                 tool_activity: registry.agy_mcp().tool_activity(&child_id),
                 ..Default::default()
@@ -859,6 +1018,7 @@ output,
                 .map_err(|e| e.to_string())?;
             let mut text = String::new();
             while let Some(event) = stream.next().await {
+                activity.touch();
                 match event.map_err(|e| e.to_string())? {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
                         if text.len() + delta.len() > 24000 {
@@ -889,7 +1049,11 @@ output,
             let agy = registry.agy_bridge().ok_or("AGY bridge unavailable")?;
             let (endpoint, token, _) = registry.agy_mcp().session_env(&child_id)?;
             let agy_model = registry.expand_wire_model(&provider_id, &entry.kind, &model_id, thinking);
-            let catalog = registry.agy_mcp().pin_tools(&child_id, &schema)?;
+            let catalog = if is_fork {
+                registry.agy_mcp().pin_turn_tools(&child_id, &schema, fork_supports_effort)?
+            } else {
+                registry.agy_mcp().pin_tools(&child_id, &schema)?
+            };
             let mcp_env = AgyMcpSessionEnv {
                 catalog_id: Some(catalog.id),
                 tool_definitions: catalog.tools,
@@ -915,6 +1079,7 @@ output,
                 .map_err(|e| e.to_string())?;
             let mut text = String::new();
             while let Some(event) = stream.next().await {
+                activity.touch();
                 match event.map_err(|e| e.to_string())? {
                     BackendEvent::Model(ModelEvent::TextDelta { text: delta }) => {
                         if text.len() + delta.len() > 24000 {
@@ -964,8 +1129,11 @@ output,
                 native_items: Vec::new(),
             }];
             next_seq += 1;
-            for step in 0..8 {
-                let step_schema = if step == 7 {
+            // Anthropic 等接口要求 max_tokens ≥ 1：用模型能力上限，不另设上限 / Native APIs need max_tokens ≥ 1; use the model capability.
+            let max_output_tokens = registry.capability_table().resolve(&provider_id, &entry.kind, &model_id)
+                .map(|cap| cap.max_output_tokens).filter(|&n| n > 0).unwrap_or(8_192);
+            for step in 0..64 {
+                let step_schema = if step == 63 {
                     json!({ "mode": "classic_tools", "tools": [] })
                 } else {
                     schema.clone()
@@ -982,7 +1150,7 @@ output,
                     system_layers: system.clone(),
                     messages: messages.clone(),
                     tools_schema: step_schema,
-                    max_output_tokens: 2048,
+                    max_output_tokens,
                 };
                 let policy=registry.keeper_policy(&request);
                 registry.child_cache_start(request.clone());
@@ -999,6 +1167,7 @@ output,
                 let mut calls = Vec::new();
                 let mut step_native_items = Vec::new();
                 while let Some(event) = stream.next().await {
+                    activity.touch();
                     match event.map_err(|e| e.to_string())? {
                         ModelEvent::TextDelta { text: delta } => {
                             if text.len() + delta.len() > 24000 {
@@ -1055,17 +1224,19 @@ output,
                 messages.push(assistant);
                 let mut results = Vec::new();
                 for (id, name, input) in calls {
-                    let allowed = (is_supported_gateway_tool(&name) || (readonly && name == "run_code"))
+                    let allowed = !matches!(name.as_str(), "subagent" | "report")
+                        && (is_supported_gateway_tool(&name) || (readonly && name == "run_code"))
                         && (!readonly || name == "run_code" || harness_types::features::readonly_tool_allowed(
                             name.strip_prefix("h.").unwrap_or(&name), true,
                         ));
                     let result = if !allowed {
                         ToolExecResult {
                             images: Vec::new(),
-is_error: true,
+                            is_error: true,
                             ..ToolExecResult::ok_readonly("subagent tool not allowed")
                         }
                     } else {
+                        let _tool_guard = activity.start();
                         let out = tools
                             .execute(id.clone(), name.clone(), input.clone(), cancel.child_token())
                             .await;

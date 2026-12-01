@@ -42,6 +42,7 @@ struct SessionMcpRegistration {
     tool_runner: Arc<dyn ToolRunner>,
     browser_enabled: bool,
     disable_subagent: bool,
+    is_subagent: bool,
     catalogs: Arc<Mutex<HashMap<String, Arc<[Value]>>>>,
     turn_cancel: Arc<Mutex<CancellationToken>>,
     activity: ToolActivity,
@@ -59,6 +60,7 @@ impl SessionMcpRegistration {
     }
 }
 
+#[derive(Clone)]
 pub struct PinnedBridgeCatalog {
     pub id: String,
     pub tools: Arc<[Value]>,
@@ -185,6 +187,7 @@ impl AgyMcpServer {
                 tool_runner,
                 browser_enabled: true,
                 disable_subagent: false,
+                is_subagent: false,
                 catalogs: Default::default(),
                 turn_cancel: Arc::new(Mutex::new(CancellationToken::new())),
                 activity: ToolActivity::default(),
@@ -223,6 +226,28 @@ impl AgyMcpServer {
         if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
             reg.disable_subagent = disable;
         }
+    }
+
+    pub(crate) fn set_is_subagent(&self, session_id: &str, is_subagent: bool) {
+        if let Some(reg) = self.inner.sessions.lock().expect("mcp_sessions").get_mut(session_id) {
+            reg.is_subagent = is_subagent;
+        }
+    }
+
+    /// fork 子代理原样复用父会话的目录（保证工具前缀逐字节一致，限制只在执行层做）。
+    /// A fork child adopts the parent catalog verbatim; restrictions are enforced at execution time only.
+    pub(crate) fn adopt_catalog(&self, session_id: &str, catalog: &PinnedBridgeCatalog) -> Result<(), String> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let reg = sessions.get(session_id)
+            .ok_or_else(|| format!("MCP session not registered: {session_id}"))?;
+        reg.catalogs.lock().expect("mcp catalogs").insert(catalog.id.clone(), Arc::clone(&catalog.tools));
+        Ok(())
+    }
+
+    pub(crate) fn pinned_catalog(&self, session_id: &str, id: &str) -> Option<PinnedBridgeCatalog> {
+        let sessions = self.inner.sessions.lock().expect("mcp_sessions");
+        let tools = sessions.get(session_id)?.catalogs.lock().expect("mcp catalogs").get(id).cloned()?;
+        Some(PinnedBridgeCatalog { id: id.to_owned(), tools })
     }
 
     /// 会话关闭或归档时注销凭证，阻止旧 token 继续调用工具。
@@ -467,6 +492,7 @@ async fn handle_mcp_tool(
         || (req.tool == "session_logs" && readonly != Some(true))
         || readonly.is_some_and(|logs| req.tool != "run_code" && !readonly_tool_allowed(&req.tool, logs))
         || (reg.disable_subagent && req.tool == "subagent")
+        || (reg.is_subagent && req.tool == "report")
     {
         return (
             StatusCode::BAD_REQUEST,

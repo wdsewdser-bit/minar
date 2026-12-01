@@ -29,6 +29,32 @@ impl ToolActivity {
 
     pub(crate) fn generation(&self) -> u64 { self.0.borrow().generation }
 
+    pub fn touch(&self) {
+        self.0.send_modify(|state| {
+            state.generation = state.generation.wrapping_add(1);
+            state.last_finished = Some(Instant::now());
+        });
+    }
+
+    pub async fn wait_idle_timeout(&self, timeout: Duration) {
+        let mut rx = self.0.subscribe();
+        let start = Instant::now();
+        loop {
+            let state = *rx.borrow_and_update();
+            if state.active != 0 {
+                let _ = rx.changed().await;
+                continue;
+            }
+            let base = state.last_finished.unwrap_or(start);
+            let deadline = base + timeout;
+            tokio::select! {
+                biased;
+                _ = rx.changed() => {},
+                _ = tokio::time::sleep_until(deadline) => return,
+            }
+        }
+    }
+
     pub(crate) async fn idle_until(&self, output_deadline: Instant, timeout: Duration) {
         let mut rx = self.0.subscribe();
         loop {

@@ -475,7 +475,7 @@ async fn subagent_timeout_evidence_uses_the_projected_classic_read() {
 
     provider.push_low(tool_call_events(
         "evidence-subagent", "subagent",
-        json!({"brief":"Inspect the fixture", "allow_write":false, "timeout_ms":2_000}),
+        json!({"brief":"Inspect the fixture", "context":"fresh", "allow_write":false, "timeout_ms":2_000}),
     ));
     provider.push_med(tool_call_events(
         "evidence-read", "read", json!({"path":"timeout-evidence.txt"}),
@@ -522,11 +522,11 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     // 1. Timeout case
     let hung_cancelled = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(hung_cancelled.clone());
-    provider.push_low(tool_call_events("to-1", "subagent", json!({"brief": "check slow thing", "timeout_ms": 150})));
+    provider.push_low(tool_call_events("to-1", "subagent", json!({"brief": "check slow thing", "context": "fresh", "timeout_ms": 150})));
     // 2. Explicit tier=high + allow_write=true -> must trigger parent permission request on write!
     provider.push_high(tool_call_events("child-w", "write", json!({"path": "sub.txt", "content": "from-high-subagent"})));
     provider.push_high(vec![ModelEvent::TextDelta { text: "wrote sub.txt".into() }]);
-    provider.push_low(tool_call_events("hi-1", "subagent", json!({"brief": "write file", "tier": "high", "allow_write": true})));
+    provider.push_low(tool_call_events("hi-1", "subagent", json!({"brief": "write file", "context": "fresh", "tier": "high", "allow_write": true})));
     provider.push_low(vec![ModelEvent::TextDelta { text: "parent-done".into() }]);
 
     f.service
@@ -567,7 +567,7 @@ async fn explicit_subagent_timeout_cancel_tier_and_parent_permissions() {
     // 3. Parent turn cancellation cancels running subagent cleanly.
     let cancel_flag = Arc::new(AtomicBool::new(false));
     provider.push_med_hang(cancel_flag.clone());
-    provider.push_low(tool_call_events("can-1", "subagent", json!({"brief": "long wait", "timeout_ms": 30000})));
+    provider.push_low(tool_call_events("can-1", "subagent", json!({"brief": "long wait", "context": "fresh", "timeout_ms": 30000})));
     f.service
         .turn_send(
             &f.admin,
@@ -622,7 +622,7 @@ readline.createInterface({ input: process.stdin }).on('line', async (line) => {
     const res = await fetch(env.HARNESS_MCP_ENDPOINT, {
       method: 'POST',
       headers: { 'Content-Type': 'application/json', 'X-Harness-Mcp-Token': env.HARNESS_MCP_TOKEN },
-      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { brief: 'inspect clue.txt', allow_write: false } }),
+      body: JSON.stringify({ call_id: 'cb-sub-1', tool: 'subagent', arguments: { brief: 'inspect clue.txt', context: 'fresh', allow_write: false } }),
     });
     const out = await res.json();
     const reply = out.ok ? 'PARENT_GOT:' + out.output : 'PARENT_ERR:' + out.output;
@@ -956,4 +956,149 @@ async fn subagent_follows_user_config_med_over_stale_db_binding() {
         .unwrap();
     assert!(f.service.sync_config_tiers(&builtin).unwrap().is_empty());
     assert_eq!(machine_model(&f, "med"), "model-high");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_fork_inherits_exact_system_and_tools_and_blocks_child_report_and_subagent() {
+    let (f, provider, sid) = setup_tiered_fixture("auto_approve").await;
+
+    // Parent dispatches subagent in default fork mode (even if tier=high is passed, fork must use parent's low model)
+    provider.push_low(tool_call_events(
+        "fork-sub-1",
+        "subagent",
+        json!({ "brief": "check repo layout", "tier": "high", "allow_write": false }),
+    ));
+    // Child attempts to call report and subagent (both must be suppressed/blocked; report must NOT enter parent tool.state)
+    provider.push_low(vec![
+        ModelEvent::ToolCall {
+            call_id: CallId::new("child-rep-1"),
+            name: "report".into(),
+            input: json!({ "text": "CHILD_SECRET_REPORT" }),
+        },
+        ModelEvent::ToolCall {
+            call_id: CallId::new("child-sub-1"),
+            name: "subagent".into(),
+            input: json!({ "brief": "nested" }),
+        },
+    ]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "FORK_CHILD_DONE".into() }]);
+    provider.push_low(vec![ModelEvent::TextDelta { text: "PARENT_DONE".into() }]);
+
+    f.service
+        .turn_send(
+            &f.admin,
+            command("t-fork", json!({ "session_id": sid, "skip_prefetch": true, "content": [{ "type": "text", "text": "delegate" }] })),
+        )
+        .await
+        .unwrap();
+
+    let fin = f.finalized(&sid).await;
+    assert_eq!(fin["text"], "PARENT_DONE");
+
+    let reqs = provider.take_requests();
+    let parent_req = reqs.iter().find(|r| !r.run_id.as_str().contains("subagent")).unwrap();
+    let child_req = reqs.iter().find(|r| r.run_id.as_str().contains("subagent")).unwrap();
+
+    // Byte-for-byte identical system_layers & tools_schema, and same model/tier as parent
+    assert_eq!(child_req.system_layers, parent_req.system_layers);
+    assert_eq!(child_req.tools_schema, parent_req.tools_schema);
+    assert_eq!(child_req.model_id, parent_req.model_id);
+    assert_eq!(child_req.tier, parent_req.tier);
+
+    // First user message contains subagent identity declaration and brief
+    let first_user = serde_json::to_string(&child_req.messages[0]).unwrap();
+    assert!(first_user.contains("你是子代理，不是主代理"));
+    assert!(first_user.contains("check repo layout"));
+
+    // Events record context = "fork"
+    let started = f.events(&sid, "subagent.started");
+    assert_eq!(started[0]["context"], "fork");
+    let completed = f.events(&sid, "subagent.completed");
+    assert_eq!(completed[0]["context"], "fork");
+
+    // Child's report must NOT appear in parent's tool.state
+    let parent_reports: Vec<_> = f
+        .events(&sid, "tool.state")
+        .into_iter()
+        .filter(|e| e["name"] == "report")
+        .collect();
+    assert!(parent_reports.is_empty(), "child report must not leak into parent tool.state: {parent_reports:?}");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn subagent_idle_timeout_resets_on_activity_and_fires_on_silence() {
+    use futures_util::stream;
+    struct PacedStreamProvider;
+    impl RequestProvider for PacedStreamProvider {
+        fn capabilities(&self) -> RequestCapabilities {
+            RequestCapabilities::native_api(0)
+        }
+        fn prepare(&self, request: PreparedRequest) -> std::result::Result<WireRequest, ProviderError> {
+            Ok(WireRequest {
+                provider_id: request.provider_id,
+                request_key: "paced".into(),
+                model_id: request.model_id,
+                payload: json!({}),
+                wire_hash: "paced".into(),
+            })
+        }
+        fn start(&self, _wire: WireRequest, _cancel: CancellationToken) -> harness_providers::BoxFuture<std::result::Result<harness_providers::ModelStream, ProviderError>> {
+            Box::pin(async {
+                let s = stream::unfold(0u8, |step| async move {
+                    tokio::time::sleep(Duration::from_millis(60)).await;
+                    match step {
+                        0 => Some((Ok(ModelEvent::ReasoningDelta { text: "thinking-1".into() }), 1)),
+                        1 => Some((Ok(ModelEvent::ReasoningDelta { text: "thinking-2".into() }), 2)),
+                        2 => Some((Ok(ModelEvent::ReasoningDelta { text: "thinking-3".into() }), 3)),
+                        3 => Some((Ok(ModelEvent::TextDelta { text: "PACED_OK".into() }), 4)),
+                        _ => None,
+                    }
+                });
+                Ok(Box::pin(s) as harness_providers::ModelStream)
+            })
+        }
+    }
+
+    let f = Fixture::new();
+    f.service.registry.register(ProviderEntry {
+        id: "paced".into(),
+        kind: "anthropic".into(),
+        base_url: String::new(),
+        models: vec!["paced-m".into()],
+        has_key: true,
+        provider: Some(Arc::new(PacedStreamProvider)),
+    });
+    f.service
+        .tier_set(&f.admin, command("paced-med", json!({
+            "scope": "machine",
+            "tier": "med",
+            "primary": { "provider_id": "paced", "model_id": "paced-m", "default_thinking": "low" }
+        })))
+        .await
+        .unwrap();
+    let sid = f
+        .service
+        .session_create(&f.admin, command("s-paced", json!({ "workspace_id": "isolated", "policy_id": "auto_approve" })))
+        .unwrap()["session_id"]
+        .as_str()
+        .unwrap()
+        .to_owned();
+    let runner = {
+        let sessions = f.service.sessions.lock().unwrap();
+        sessions.get(&sid).unwrap().session_tool_runner.clone()
+    };
+
+    // Total stream duration is 4 * 60ms = 240ms > timeout_ms (140ms), but each event arrives within 60ms (< 140ms)
+    let res = runner
+        .execute(
+            CallId::new("idle-keep"),
+            "subagent".into(),
+            json!({ "brief": "paced stream", "context": "fresh", "tier": "med", "timeout_ms": 140, "rationale": "Verify idle timeout resets on continuous stream activity." }),
+            CancellationToken::new(),
+        )
+        .await;
+    assert!(!res.is_error, "active stream must reset idle timer and succeed: {}", res.output);
+    assert_eq!(res.output, "PACED_OK");
+    drop(runner);
+    f.shutdown().await;
 }

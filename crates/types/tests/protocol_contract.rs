@@ -449,7 +449,7 @@ fn tool_surface_schemas_match_golden_fixtures() {
         .iter()
         .map(|t| t["name"].as_str().unwrap())
         .collect();
-    assert_eq!(compact_names, vec!["run_code", "effort"]);
+    assert_eq!(compact_names, vec!["run_code", "effort", "subagent"]);
 
     let classic_names: Vec<&str> = actual_classic["tools"]
         .as_array()

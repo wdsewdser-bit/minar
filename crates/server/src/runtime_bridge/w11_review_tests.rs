@@ -952,12 +952,13 @@ async fn w12_ultra_saver_publishes_spec_run_code_and_enforces_rationale() {
     for req in &reqs {
         assert_eq!(req.tools_schema["mode"], "compact_2");
         let tools = req.tools_schema["tools"].as_array().unwrap();
-        assert_eq!(tools.len(), 4);
+        assert_eq!(tools.len(), 5);
         assert_eq!(tools[0]["name"], "run_code");
         assert_eq!(tools[0]["parameters"]["properties"]["background"]["type"], "boolean");
         assert_eq!(tools[1]["name"], "effort");
-        assert_eq!(tools[2]["name"], "report");
-        assert_eq!(tools[3]["name"], "job");
+        assert_eq!(tools[2]["name"], "subagent");
+        assert_eq!(tools[3]["name"], "report");
+        assert_eq!(tools[4]["name"], "job");
     }
     let req_str = serde_json::to_string(&reqs).unwrap();
     assert!(req_str.contains("MISSING_RATIONALE"));

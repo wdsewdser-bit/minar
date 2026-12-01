@@ -8,7 +8,7 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
         if classic {
             // Filter out unwired classic tools (such as history).
             tools.retain(|tool| tool["name"].as_str().is_some_and(|name| {
-                matches!(name, "effort" | "subagent") || is_supported_gateway_tool(name)
+                matches!(name, "effort" | "subagent" | "report") || is_supported_gateway_tool(name)
                     || harness_tools::mcp::is_mcp_tool_name(name)
             }));
         }
@@ -541,15 +541,33 @@ impl RuntimeBackend for ProviderRegistry {
                         .map_err(|e| ProviderError::Protocol { message: e.to_string() })?;
                     serde_json::from_str(&serialized).map_err(|e| ProviderError::Protocol { message: e.to_string() })
                 }).transpose()?;
+                let mut window_catalog = None;
                 let window = if !interactive && features.as_ref().is_some_and(|f| f.enable_claude_in_turn_handoff && f.enable_skeletal_handoff) && user_turn {
-                    agy_mcp.pin_claude_window(&session_id, &catalog).map(|id|
+                    agy_mcp.pin_claude_window(&session_id, &catalog).map(|id| {
+                        window_catalog = agy_mcp.pinned_catalog(&session_id, &id);
                         crate::agy_mcp::window::WindowTurn::new(id, session_id.clone(), run_id_ev.clone(), entry.kind.clone(),
                             resume_store.as_ref().expect("features require store").clone(), dispatcher.clone(), context_window)
                             .map(Arc::new).map_err(|message| ProviderError::Protocol {message})
-                    ).transpose()?
+                    }).transpose()?
                 } else { None };
                 let window_options = window.as_ref().map(|w| harness_providers::claude_bridge::ClaudeContextHandoff(w.bridge_options(&endpoint)));
                 harness_context::apply_bridge_tool_surface(&mut request.system_layers, &catalog.tools);
+                keeper.parents.lock().expect("cache parents").insert(
+                    session_id.clone(),
+                    crate::cache_keepalive::ParentTurnSnapshot {
+                        provider_id: request.provider_id.0.clone(),
+                        model_id: request.model_id.clone(),
+                        tier: request.tier,
+                        thinking: request.thinking,
+                        system_layers: request.system_layers.clone(),
+                        tools_schema: request.tools_schema.clone(),
+                        sealed_at_ms: auth::now_ms(),
+                        supports_fork: !interactive,
+                        fallback_reason: interactive.then(|| "claude_interactive_cli_unsupported".to_owned()),
+                        supports_effort: claude_supports_effort,
+                        catalog: Some(window_catalog.unwrap_or_else(|| catalog.clone())),
+                    },
+                );
                 let mcp_env = ClaudeMcpSessionEnv {
                     catalog_id: Some(catalog.id),
                     catalog_tools: catalog.tools.iter().filter_map(|tool| tool["name"].as_str().map(str::to_owned)).collect(),
@@ -835,6 +853,22 @@ impl RuntimeBackend for ProviderRegistry {
                     session_id, run_id_ev, step_id, request.model_id, request.thinking, gw_url
                 );
                 prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+                keeper.parents.lock().expect("cache parents").insert(
+                    session_id.clone(),
+                    crate::cache_keepalive::ParentTurnSnapshot {
+                        provider_id: request.provider_id.0.clone(),
+                        model_id: request.model_id.clone(),
+                        tier: request.tier,
+                        thinking: request.thinking,
+                        system_layers: request.system_layers.clone(),
+                        tools_schema: request.tools_schema.clone(),
+                        sealed_at_ms: auth::now_ms(),
+                        supports_fork: true,
+                        fallback_reason: None,
+                        supports_effort: false,
+                        catalog: None,
+                    },
+                );
                 let provider: Arc<dyn RequestProvider> = agy_gateway_provider;
                 let wire = provider.prepare_with_capability_table(request, &cap_table)?;
                 keeper
@@ -950,6 +984,22 @@ impl RuntimeBackend for ProviderRegistry {
                     );
                 }
                 persist_agy_last_route(resume_store.as_ref(), &session_id, "agy_native");
+                keeper.parents.lock().expect("cache parents").insert(
+                    session_id.clone(),
+                    crate::cache_keepalive::ParentTurnSnapshot {
+                        provider_id: request.provider_id.0.clone(),
+                        model_id: request.model_id.clone(),
+                        tier: request.tier,
+                        thinking: request.thinking,
+                        system_layers: request.system_layers.clone(),
+                        tools_schema: request.tools_schema.clone(),
+                        sealed_at_ms: auth::now_ms(),
+                        supports_fork: false,
+                        fallback_reason: Some("agy_channel_unsupported".to_owned()),
+                        supports_effort: false,
+                        catalog: None,
+                    },
+                );
                 let transition = resume_store
                     .as_ref()
                     .map(|s| pending_backend_context(s, &session_id, &entry.kind))
@@ -1078,6 +1128,22 @@ impl RuntimeBackend for ProviderRegistry {
                 message: format!("API key missing for provider {}", entry.id),
             })?;
             prepare_native_tools(&mut request, agy_mcp.supports_native_jobs(&session_id));
+            keeper.parents.lock().expect("cache parents").insert(
+                session_id.clone(),
+                crate::cache_keepalive::ParentTurnSnapshot {
+                    provider_id: request.provider_id.0.clone(),
+                    model_id: request.model_id.clone(),
+                    tier: request.tier,
+                    thinking: request.thinking,
+                    system_layers: request.system_layers.clone(),
+                    tools_schema: request.tools_schema.clone(),
+                    sealed_at_ms: auth::now_ms(),
+                    supports_fork: true,
+                    fallback_reason: None,
+                    supports_effort: false,
+                    catalog: None,
+                },
+            );
             request.model_id = expanded_model;
             let mut wire = provider.prepare_with_capability_table(request, &cap_table)?;
             if matches!(keeper_policy.ttl_secs, 300 | 3600) {

@@ -7,12 +7,24 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "path": { "type": "string" },
-          "start": { "type": "integer", "minimum": 1 },
-          "end": { "type": "integer", "minimum": 1 },
-          "outline_only": { "type": "boolean" }
+          "path": {
+            "type": "string"
+          },
+          "start": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "end": {
+            "type": "integer",
+            "minimum": 1
+          },
+          "outline_only": {
+            "type": "boolean"
+          }
         },
-        "required": ["path"],
+        "required": [
+          "path"
+        ],
         "additionalProperties": false
       }
     },
@@ -22,24 +34,47 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "path": { "type": "string" },
+          "path": {
+            "type": "string"
+          },
           "edits": {
             "type": "array",
             "items": {
               "type": "object",
               "properties": {
-                "start": { "type": "integer", "minimum": 1 },
-                "end": { "type": "integer", "minimum": 1 },
-                "old_anchor": { "type": "string" },
-                "new_text": { "type": "string" }
+                "start": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "end": {
+                  "type": "integer",
+                  "minimum": 1
+                },
+                "old_anchor": {
+                  "type": "string"
+                },
+                "new_text": {
+                  "type": "string"
+                }
               },
-              "required": ["start", "end", "old_anchor", "new_text"],
+              "required": [
+                "start",
+                "end",
+                "old_anchor",
+                "new_text"
+              ],
               "additionalProperties": false
             }
           },
-          "expected_rev": { "type": "string" }
+          "expected_rev": {
+            "type": "string"
+          }
         },
-        "required": ["path", "edits", "expected_rev"],
+        "required": [
+          "path",
+          "edits",
+          "expected_rev"
+        ],
         "additionalProperties": false
       }
     },
@@ -49,12 +84,23 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "path": { "type": "string" },
-          "content": { "type": "string" },
-          "expected_rev": { "type": "string" },
-          "force": { "type": "boolean" }
+          "path": {
+            "type": "string"
+          },
+          "content": {
+            "type": "string"
+          },
+          "expected_rev": {
+            "type": "string"
+          },
+          "force": {
+            "type": "boolean"
+          }
         },
-        "required": ["path", "content"],
+        "required": [
+          "path",
+          "content"
+        ],
         "additionalProperties": false
       }
     },
@@ -64,13 +110,27 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "pattern": { "type": "string" },
-          "path": { "type": "string" },
-          "glob": { "type": "string" },
-          "context_lines": { "type": "integer", "minimum": 0 },
-          "max_matches": { "type": "integer", "minimum": 1 }
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "glob": {
+            "type": "string"
+          },
+          "context_lines": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "max_matches": {
+            "type": "integer",
+            "minimum": 1
+          }
         },
-        "required": ["pattern"],
+        "required": [
+          "pattern"
+        ],
         "additionalProperties": false
       }
     },
@@ -80,39 +140,86 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "cmd": { "type": "string" },
-          "cwd": { "type": "string" },
-          "timeout_ms": { "type": "integer", "minimum": 1 }
+          "cmd": {
+            "type": "string"
+          },
+          "cwd": {
+            "type": "string"
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 1
+          }
         },
-        "required": ["cmd"],
+        "required": [
+          "cmd"
+        ],
         "additionalProperties": false
       }
     },
     {
       "name": "subagent",
-      "description": "Dispatch a stateless subagent using a self-contained TaskBrief.",
+      "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
       "parameters": {
         "type": "object",
         "properties": {
-          "brief": { "type": "string" },
-          "preset": { "type": "string" },
+          "brief": {
+            "type": "string"
+          },
+          "context": {
+            "type": "string",
+            "enum": [
+              "fork",
+              "fresh"
+            ],
+            "default": "fork",
+            "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt."
+          },
+          "preset": {
+            "type": "string"
+          },
           "tier": {
             "type": "string",
-            "enum": ["low", "med", "high", "xhigh"]
+            "enum": [
+              "low",
+              "med",
+              "high",
+              "xhigh"
+            ]
           },
-          "model": { "type": "string" },
+          "model": {
+            "type": "string"
+          },
           "thinking": {
             "type": "string",
-            "enum": ["off", "low", "medium", "high", "xhigh", "max"]
+            "enum": [
+              "off",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
           },
           "files": {
             "type": "array",
-            "items": { "type": "string" }
+            "items": {
+              "type": "string"
+            }
           },
-          "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000 },
-          "allow_write": { "type": "boolean", "description": "Permission requests still follow the parent session policy." }
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 3600000
+          },
+          "allow_write": {
+            "type": "boolean",
+            "description": "Permission requests still follow the parent session policy."
+          }
         },
-        "required": ["brief"],
+        "required": [
+          "brief"
+        ],
         "additionalProperties": false
       }
     },
@@ -122,11 +229,20 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "pattern": { "type": "string" },
-          "path": { "type": "string" },
-          "max_files": { "type": "integer", "minimum": 1 }
+          "pattern": {
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "max_files": {
+            "type": "integer",
+            "minimum": 1
+          }
         },
-        "required": ["pattern"],
+        "required": [
+          "pattern"
+        ],
         "additionalProperties": false
       }
     },
@@ -138,24 +254,42 @@
         "properties": {
           "tier": {
             "type": "string",
-            "enum": ["low", "med", "high", "xhigh"]
+            "enum": [
+              "low",
+              "med",
+              "high",
+              "xhigh"
+            ]
           },
           "model": {
             "type": "string"
           },
           "thinking": {
             "type": "string",
-            "enum": ["off", "low", "medium", "high", "xhigh", "max"]
+            "enum": [
+              "off",
+              "low",
+              "medium",
+              "high",
+              "xhigh",
+              "max"
+            ]
           },
           "duration": {
             "type": "string",
-            "enum": ["once", "turn", "pinned"]
+            "enum": [
+              "once",
+              "turn",
+              "pinned"
+            ]
           },
           "reason": {
             "type": "string"
           }
         },
-        "required": ["reason"],
+        "required": [
+          "reason"
+        ],
         "additionalProperties": false
       }
     },
@@ -165,10 +299,21 @@
       "parameters": {
         "type": "object",
         "properties": {
-          "seq": { "type": "integer", "minimum": 0 },
-          "from_seq": { "type": "integer", "minimum": 0 },
-          "to_seq": { "type": "integer", "minimum": 0 },
-          "keyword": { "type": "string" }
+          "seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "from_seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "to_seq": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "keyword": {
+            "type": "string"
+          }
         },
         "additionalProperties": false
       }

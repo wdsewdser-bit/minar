@@ -39,6 +39,7 @@ impl SessionToolRunner {
             gateway: Arc::new(Mutex::new(gateway)),
             run_code_runner: Arc::new(Mutex::new(RunCodeRunner::new(RunCodeConfig::default()))),
             readonly_tool_access: None,
+            is_subagent: false,
             rationale_repairs: Arc::new(Mutex::new(HashMap::new())),
             subagent_registry: None,
             mcp_host: None,
@@ -452,6 +453,20 @@ impl SessionToolRunner {
                 .and_then(Value::as_str)
                 .map(str::to_owned);
 
+            if self_subagent.is_subagent && matches!(name.as_str(), "report" | "subagent") {
+                return ToolExecResult {
+                    images: Vec::new(),
+                    output: format!("subagent tool '{name}' suppressed"),
+                    is_error: true,
+                    applied_file_changes: 0,
+                    squash_requested: false,
+                    tracked_op_succeeded: false,
+                    preflight_status: None,
+                    slump_signal: None,
+                    slump_outcomes: Vec::new(),
+                    harness_notes: Vec::new(),
+                };
+            }
             let rationale_valid = is_mcp
                 || name == "report"
                 || validate_rationale(rationale_opt.as_deref(), &features).is_ok();

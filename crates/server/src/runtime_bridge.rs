@@ -327,6 +327,7 @@ pub struct SessionToolRunner {
     execution_slot: Arc<tokio::sync::Mutex<()>>,
     run_code_runner: Arc<Mutex<RunCodeRunner>>,
     readonly_tool_access: Option<bool>,
+    is_subagent: bool,
     rationale_repairs: Arc<Mutex<HashMap<String, Option<ToolExecResult>>>>,
     subagent_registry: Option<std::sync::Weak<ProviderRegistry>>,
     mcp_host: Option<Arc<harness_tools::mcp::McpHost>>,

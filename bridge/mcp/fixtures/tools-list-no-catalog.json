@@ -181,12 +181,21 @@
       },
       {
         "name": "subagent",
-        "description": "Dispatch a stateless subagent using a self-contained TaskBrief.",
+        "description": "Dispatch a subagent for isolated, long-output investigation or independent parallelizable work. Keep brief focused on the task goal and acceptance criteria (in fork mode the child already inherits project context). Do not dispatch for simple 1-2 step local lookups or edits you can do directly.",
         "inputSchema": {
           "type": "object",
           "properties": {
             "brief": {
               "type": "string"
+            },
+            "context": {
+              "type": "string",
+              "enum": [
+                "fork",
+                "fresh"
+              ],
+              "default": "fork",
+              "description": "fork (default) inherits parent system layers, tools, and post-seal ledger notes for prefix cache reuse; fresh uses a minimal stateless system prompt."
             },
             "preset": {
               "type": "string"
@@ -223,7 +232,7 @@
             "timeout_ms": {
               "type": "integer",
               "minimum": 100,
-              "maximum": 120000
+              "maximum": 3600000
             },
             "allow_write": {
               "type": "boolean",
