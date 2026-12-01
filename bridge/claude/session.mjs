@@ -111,6 +111,9 @@ export const LEAN_ENV = Object.freeze({
   // SDK 默认把 MCP 工具说明截到 4096 字符，run_code 说明（v1 约 5k、v2 约 6.9k）会被截掉示例和规则。
   // The SDK truncates MCP tool descriptions at 4096 chars by default; run_code's own description is longer.
   CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH: '16384',
+  // 子代理等长调用期间没有进度通知，CLI 默认静默 30 分钟就中止；超时由 Harness 自己管理（0 = 关闭）。
+  // Long calls such as subagents send no progress, so the CLI would abort after 30 silent minutes; Harness owns timeouts (0 disables).
+  CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT: '0',
 });
 
 export const LEAN_SDK_BASELINE = Object.freeze({

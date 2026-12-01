@@ -28,6 +28,7 @@ test('baseline_constants_match_spec_6_1_for_sdk_and_cli', () => {
   assert.equal(LEAN_ENV.CLAUDE_CODE_DISABLE_GIT_INSTRUCTIONS, '1');
   // run_code 说明比 SDK 默认 4096 上限长，必须放宽，否则示例和规则被截断。
   assert.ok(Number(LEAN_ENV.CLAUDE_CODE_MAX_MCP_DESCRIPTION_LENGTH) >= 8192);
+  assert.equal(LEAN_ENV.CLAUDE_CODE_MCP_TOOL_IDLE_TIMEOUT, '0');
 
   assert.equal(CLAUDE_FIXED_OVERHEAD.firstTurnFixedPrefixTokens, 870);
   assert.equal(CLAUDE_FIXED_OVERHEAD.resumeFixedDeltaTokens, 620);
