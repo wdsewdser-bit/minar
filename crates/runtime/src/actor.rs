@@ -1435,10 +1435,45 @@ enum InFlightPhase {
     RunningTools(JoinHandle<Vec<(CollectedToolCall, ToolExecResult)>>),
 }
 
+const DEFERRED_JOB_BATCH_BYTES: usize = 8 * 1024;
+const DEFERRED_JOB_NOTE_BYTES: usize = DEFERRED_JOB_BATCH_BYTES / 2;
+const DEFERRED_JOB_BATCH_ROWS: u32 = 32;
+const DEFERRED_JOB_NOTE_OVERHEAD: usize = 64;
+
+fn render_deferred_job(kind: &str, receipt: &str, payload: &Value) -> String {
+    let id = payload["job_id"].as_str().unwrap_or(receipt);
+    let status = payload["status"].as_str().unwrap_or("unknown");
+    let mut text = format!("后台作业 {id} ({kind}) · {status}");
+    for key in ["command", "summary", "error", "output"] {
+        if let Some(value) = payload[key].as_str() { text.push_str(&format!("\n{key}: {value}")); }
+    }
+    for key in ["exit_code", "port"] {
+        if let Some(value) = payload[key].as_i64() { text.push_str(&format!("\n{key}: {value}")); }
+    }
+    let output_access = (kind == "job.bridge" && payload["output_refs"].as_array().is_some_and(|refs| !refs.is_empty()))
+        .then(|| format!("\njob(action: wait, job_id: {id}) returns full output"));
+    if text.len() + DEFERRED_JOB_NOTE_OVERHEAD + output_access.as_ref().map_or(0, String::len) > DEFERRED_JOB_NOTE_BYTES {
+        let original = match (kind, output_access) {
+            (_, Some(access)) => access,
+            ("job.subagent", None) => format!("可在子代理 {id} 的会话记录中查看原结果"),
+            _ => format!("可查作业 {id} 的原始通知记录（回执 {receipt}）"),
+        };
+        let truncated = format!("\n[结果已截断；{}]", original.trim());
+        let mut end = DEFERRED_JOB_NOTE_BYTES.saturating_sub(DEFERRED_JOB_NOTE_OVERHEAD + truncated.len()).min(text.len());
+        while !text.is_char_boundary(end) { end -= 1; }
+        text.truncate(end);
+        text.push_str(&truncated);
+    } else if let Some(access) = output_access {
+        text.push_str(&access);
+    }
+    text
+}
+
 struct ActiveTurn {
     run_id: RunId,
     request: TurnRequest,
-    deferred_subagent_receipts: Vec<String>,
+    deferred_job_receipts: Option<(MessageId, Vec<String>)>,
+    provider_failed: bool,
     reply: Option<oneshot::Sender<Result<TurnOutcome, RuntimeError>>>,
     cancel: CancellationToken,
     phase: InFlightPhase,
@@ -2236,23 +2271,29 @@ where
                 payload: payload.clone(),
             });
         }
-        let mut deferred_subagent_receipts = Vec::new();
-        if queued.request.job_notification_meta.is_none()
+        let deferred_job_receipts = if queued.request.job_notification_meta.is_none()
             && queued.request.accepted_message_id.is_some() && self.in_turn_rollover_limit.is_none()
         {
-            if let Some(store) = &self.store {
-                match store.deferred_subagent_results(self.session_id.as_str()) {
-                    Ok(results) => for (receipt, child, status, output) in results {
-                        user_msg.blocks.push(Block::HarnessNote {
-                            source: "background_subagent".into(),
-                            text: format!("子代理 {child} · {status}\n{output}"),
-                        });
-                        deferred_subagent_receipts.push(receipt);
+            self.store.as_ref().map(|store| {
+                let mut receipts = Vec::new();
+                let mut remaining = DEFERRED_JOB_BATCH_BYTES;
+                match store.deferred_job_notifications(self.session_id.as_str(), DEFERRED_JOB_BATCH_ROWS) {
+                    Ok(results) => for row in results {
+                        let text = match serde_json::from_str::<Value>(&row.payload) {
+                            Ok(payload) => render_deferred_job(&row.kind, &row.id, &payload),
+                            Err(error) => { eprintln!("invalid job notification {}: {error}", row.id); continue; }
+                        };
+                        let cost = text.len() + DEFERRED_JOB_NOTE_OVERHEAD;
+                        if cost > remaining { break; }
+                        remaining -= cost;
+                        user_msg.blocks.push(Block::HarnessNote { source: "background_job".into(), text });
+                        receipts.push(row.id);
                     },
-                    Err(error) => eprintln!("could not offer deferred subagent results for {}: {error}", self.session_id),
+                    Err(error) => eprintln!("could not offer deferred job results for {}: {error}", self.session_id),
                 }
-            }
-        }
+                (user_msg.id.clone(), receipts)
+            })
+        } else { None };
         user_msg.is_pinned = self.in_turn_rollover_limit.is_some();
         let mut initial_turn_messages = vec![user_msg];
         let initial_note_blocks: Vec<Block> = queued
@@ -2278,7 +2319,8 @@ where
         let mut turn = ActiveTurn {
             run_id,
             request: queued.request,
-            deferred_subagent_receipts,
+            deferred_job_receipts,
+            provider_failed: false,
             reply: Some(queued.reply),
             cancel,
             phase: InFlightPhase::RunningStep(tokio::spawn(async {
@@ -2640,6 +2682,7 @@ where
                                 return;
                             }
                         }
+                        turn.provider_failed = true;
                         self.finish_turn(turn, RunStatus::Failed, Some(msg));
                     }
                     Ok(output) => {
@@ -2896,6 +2939,11 @@ where
         if self.tower_engine.is_none() { return Ok(()); }
         turn.messages.retain(|m| m.role == Role::User && matches!(m.source, Provenance::User { .. }));
         if turn.messages.is_empty() { return Ok(()); }
+        if turn.deferred_job_receipts.is_some() {
+            for message in &mut turn.messages {
+                message.blocks.retain(|block| !matches!(block, Block::HarnessNote { source, .. } if source == "background_job"));
+            }
+        }
         let text = self.backend.streamed_assistant_text(&turn.run_id)
             .unwrap_or_else(|| turn.assistant_text.clone());
         let text = if text.is_empty() { "（上一回合已被取消，未完成。）".into() } else { text };
@@ -3389,6 +3437,8 @@ where
             usage: None,
         };
         let notification_turn = !turn.request.job_notification_ids.is_empty();
+        let pause_job_wakes = notification_turn && (status == RunStatus::Uncertain
+            || (status == RunStatus::Failed && turn.provider_failed));
         if self.in_turn_rollover_limit.is_some() && status != RunStatus::Succeeded {
             if let Err(error) = self.persist_delegation_segment(&mut turn) {
                 turn.warnings.push(EphemeralNotification::ServerWarning {
@@ -3405,6 +3455,11 @@ where
         }
         if (status == RunStatus::Succeeded || notification_turn) && self.tower_engine.is_some() {
             let mut turn_messages = std::mem::take(&mut turn.messages);
+            if pause_job_wakes {
+                // input.enqueued keeps the timeline card. Do not also carry the failed
+                // prompt in model history; the next user turn will receive it once.
+                turn_messages.retain(|message| !message.native_items.iter().any(|item| item.kind == "job_notification"));
+            }
             // 最终助手消息与流式活块共享 ID / Final assistant and live block share an ID.
             if let Some(message) = turn_messages.iter_mut().rev().find(|m|m.role == Role::Assistant) {
                 message.id = MessageId::new(format!("msg_{}",turn.run_id.as_str()));
@@ -3539,9 +3594,11 @@ where
                     started: turn.events.iter().find(|event| matches!(event, PersistentEvent::RunStarted { .. }))
                         .expect("active turn always has a start event").clone(),
                     finished: terminal.clone(),
+                    pause_wakes: pause_job_wakes,
                 });
-                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification, std::mem::take(&mut turn.deferred_subagent_receipts)) {
+                match persist_turn_commit_with_notifications(&store, &mut commit_req, notification, turn.deferred_job_receipts.take()) {
                     Ok(outcome) => {
+                        if outcome.job_wakes_resumed { self.job_wake.notify_one(); }
                         turn_messages = commit_req.messages;
                         if let Some(max_msg_seq) = turn_messages.iter().map(|m| m.seq).max() {
                             self.next_msg_seq = self.next_msg_seq.max(max_msg_seq + 1);

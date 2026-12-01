@@ -401,7 +401,12 @@ fn is_rate_limit_text(text: &str) -> bool {
         || lower.contains("rate limit")
         || lower.contains("rate_limit")
         || lower.contains("too many requests")
-        || lower.contains("overloaded")
+        || lower.contains("usage limit")
+        || lower.contains("usage_limit")
+        || lower.contains("out of usage credits")
+        || lower.contains("insufficient_quota")
+        || lower.contains("insufficient quota")
+        || (lower.contains("hit your") && lower.contains("hour limit"))
 }
 
 fn is_auth_error_text(text: &str) -> bool {
@@ -1289,7 +1294,13 @@ impl ClaudeStreamParser {
 }
 
 fn classify_claude_error(msg: &str, retryable_default: bool) -> ProviderError {
-    if is_rate_limit_text(msg) {
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("overloaded_error") || lower.contains("http 529") {
+        ProviderError::Transport {
+            message: msg.to_owned(),
+            retryable: true,
+        }
+    } else if is_rate_limit_text(msg) {
         ProviderError::RateLimited {
             message: msg.to_owned(),
             retry_after_ms: None,
@@ -1304,6 +1315,28 @@ fn classify_claude_error(msg: &str, retryable_default: bool) -> ProviderError {
             retryable: retryable_default,
         }
     }
+}
+
+#[test]
+fn claude_usage_exhaustion_is_rate_limited_and_preserves_reset_detail() {
+    for detail in [
+        "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore) · out of usage credits",
+        "Usage limit reached. Resets at 4:20am (Asia/Singapore)",
+    ] {
+        assert!(matches!(classify_claude_error(detail, false),
+            ProviderError::RateLimited { message, .. } if message == detail));
+    }
+    assert!(matches!(classify_claude_error("connection lost", false), ProviderError::Transport { .. }));
+}
+
+#[test]
+fn claude_overload_takes_precedence_over_rate_limit_text() {
+    for detail in [r#"API Error: 429 {"type":"overloaded_error"}"#, "HTTP 529: Overloaded"] {
+        assert!(matches!(classify_claude_error(detail, false),
+            ProviderError::Transport { message, retryable: true } if message == detail));
+    }
+    assert!(matches!(classify_claude_error("API Error: 429 insufficient_quota", false),
+        ProviderError::RateLimited { message, .. } if message.contains("insufficient_quota")));
 }
 
 /// 终止子进程树（Windows 使用 `taskkill /T /F`，POSIX 使用 kill）。

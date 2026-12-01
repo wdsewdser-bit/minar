@@ -183,6 +183,12 @@ export function explainError(raw: string): string {
   if (/key missing|missing key|auth required|401|缺密钥|未登录/i.test(raw)) return "后端尚未登录或缺少密钥，请到供应商 / 账户重新检测并按指引配置";
   if (/UNSAFE_REWIND|WHITELIST/.test(raw)) return "无法使用这个回退点，请选择其他检查点或新建会话";
   if (/CAPABILITY_UNSUPPORTED|METHOD_NOT_FOUND/.test(raw)) return "此操作暂不可用，请重新检测供应商并检查设置";
+  if (/\b(?:overloaded_error|HTTP\s+529)\b/i.test(raw)) return "供应商暂时过载，请稍后重试";
+  if (/\binsufficient[ _-]quota\b/i.test(raw)) return "供应商余额不足或达到计费上限，请检查供应商账户的余额和计费设置后重试";
+  if (/\b(?:usage[ _-]limit|out of usage credits|quota[ _-]exceeded|resource_exhausted|rate[ _-]limit(?:ed)?(?:_error)?|too many requests|429)\b|hit your[^\r\n]*?\bhour limit\b/i.test(raw)) {
+    const reset = raw.match(/\bresets?\s+(?:at\s+|on\s+|in\s+)?[^·;\r\n"}]+/i)?.[0].trim().replace(/[,.]$/, "");
+    return "供应商额度已用尽或达到请求限流，请等待额度恢复后重试" + (reset ? ": " + reset : "");
+  }
   if (/WebSocket|connect|transport|timeout|网络/i.test(raw)) return "连接中断或超时，请检查网络和供应商状态后重试";
   if (/中断|cancel|interrupt|user_stop/i.test(raw)) return "已中断";
   const first = raw.split(/\r?\n/).find((l) => l.trim())?.trim() ?? "";

@@ -371,18 +371,26 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             false,
             None,
         ),
-        429 => (
-            ProviderError::RateLimited {
-                message: format!("HTTP 429 rate limited: {summary}"),
-                retry_after_ms: failure.retry_after_ms,
+        status if status == 529 || failure.body.to_ascii_lowercase().contains("overloaded_error") => (
+            ProviderError::Transport {
+                message: format!("HTTP {status} overloaded_error: {summary}"),
+                retryable: true,
             },
             true,
             failure.retry_after_ms,
         ),
-        529 => (
-            ProviderError::Transport {
-                message: format!("HTTP 529 overloaded: {summary}"),
-                retryable: true,
+        429 if failure.body.to_ascii_lowercase().contains("insufficient_quota") => (
+            ProviderError::RateLimited {
+                message: format!("HTTP 429 insufficient_quota: {summary}"),
+                retry_after_ms: None,
+            },
+            false,
+            None,
+        ),
+        429 => (
+            ProviderError::RateLimited {
+                message: format!("HTTP 429 rate limited: {summary}"),
+                retry_after_ms: failure.retry_after_ms,
             },
             true,
             failure.retry_after_ms,
@@ -403,6 +411,36 @@ pub fn classify_http_failure(failure: HttpStatusFailure) -> (ProviderError, bool
             None,
         ),
     }
+}
+
+#[test]
+fn native_http_429_keeps_quota_reset_detail() {
+    let detail = "Quota exceeded; resets at 16:30 UTC";
+    let (error, retryable, delay) = classify_http_failure(HttpStatusFailure {
+        status: 429, retry_after_ms: Some(1000), body: detail.into(),
+    });
+    assert!(retryable);
+    assert_eq!(delay, Some(1000));
+    assert!(matches!(error, ProviderError::RateLimited { message, .. } if message.contains(detail)));
+}
+
+#[test]
+fn native_overload_and_billing_errors_are_not_generic_429s() {
+    for status in [429, 503, 529] {
+        let body = format!(r#"{{"error":{{"message":"{}","type":"overloaded_error"}}}}"#, "x".repeat(450));
+        let (error, retryable, delay) = classify_http_failure(HttpStatusFailure {
+            status, retry_after_ms: Some(1200), body,
+        });
+        assert!(retryable);
+        assert_eq!(delay, Some(1200));
+        assert!(matches!(error, ProviderError::Transport { message, retryable: true } if message.contains("overloaded_error")));
+    }
+    let (error, retryable, delay) = classify_http_failure(HttpStatusFailure {
+        status: 429, retry_after_ms: Some(1200), body: r#"{"error":{"code":"insufficient_quota"}}"#.into(),
+    });
+    assert!(!retryable);
+    assert_eq!(delay, None);
+    assert!(matches!(error, ProviderError::RateLimited { message, retry_after_ms: None } if message.contains("insufficient_quota")));
 }
 
 fn truncate_error_body(body: &str, max_chars: usize) -> String {

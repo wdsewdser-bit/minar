@@ -18,6 +18,10 @@ pub struct JobNotificationRecord {
     pub delivered_at: Option<i64>,
 }
 
+pub fn job_wakes_paused(conn: &rusqlite::Connection, sid: &str) -> Result<bool, StoreError> {
+    Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1)", [sid], |r| r.get(0))?)
+}
+
 /// 在给定写事务内幂等写入通知（按主键 id 去重）/ Enqueue notification in tx, deduplicated by id.
 pub fn enqueue_job_notification_in_tx(
     tx: &Transaction<'_>,
@@ -49,6 +53,40 @@ pub fn mark_job_notification_delivered_in_tx(
         params![delivered_at, id],
     )?;
     Ok(changed > 0)
+}
+
+/// Record which user message actually received the deferred result.
+pub fn mark_deferred_job_notification_delivered(
+    tx: &Transaction<'_>, sid: &str, id: &str, delivered_at: i64, message_id: &str,
+) -> Result<(), StoreError> {
+    tx.execute("UPDATE job_notification SET delivered_at=?3,
+        payload=json_set(json_remove(payload,'$.deferred_rewind_message_id'),'$.deferred_delivery_message_id',?4)
+        WHERE session_id=?1 AND id=?2 AND delivered_at IS NULL", params![sid,id,delivered_at,message_id])?;
+    Ok(())
+}
+
+/// Reopen deferred deliveries discarded by this context cut, then withdraw invalid origins.
+/// Rows without delivery provenance (including automatic wakes) are deliberately not reopened.
+pub fn rewind_deferred_job_notifications(tx: &Transaction<'_>, sid: &str, cutoff: u64, at: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE job_notification SET delivered_at=NULL,
+        payload=json_set(json_remove(payload,'$.deferred_delivery_message_id'),'$.deferred_until_user',json('true'),
+                         '$.deferred_rewind_message_id',json_extract(payload,'$.deferred_delivery_message_id'))
+        WHERE session_id=?1 AND delivered_at IS NOT NULL AND NOT COALESCE(json_extract(payload,'$.withdrawn'),0)
+          AND EXISTS(SELECT 1 FROM message m WHERE m.session_id=?1
+              AND m.id=json_extract(job_notification.payload,'$.deferred_delivery_message_id')
+              AND m.finalized_seq>?2 AND m.is_squashed=1)", params![sid,cutoff])?;
+    withdraw_reverted_job_notifications(tx, sid, cutoff, at)
+}
+
+/// Undoing a context rewind can put the original recipient back before another real turn.
+pub fn restore_deferred_job_deliveries(tx: &Transaction<'_>, sid: &str, at: i64) -> Result<(), StoreError> {
+    tx.execute("UPDATE job_notification SET delivered_at=?2,
+        payload=json_set(json_remove(payload,'$.deferred_rewind_message_id'),
+                         '$.deferred_delivery_message_id',json_extract(payload,'$.deferred_rewind_message_id'))
+        WHERE session_id=?1 AND delivered_at IS NULL
+          AND EXISTS(SELECT 1 FROM message m WHERE m.session_id=?1 AND m.is_squashed=0
+              AND m.id=json_extract(job_notification.payload,'$.deferred_rewind_message_id'))", params![sid,at])?;
+    Ok(())
 }
 
 /// Prevent replay of notifications from turns removed by a committed context rewind.
@@ -172,15 +210,19 @@ impl Store {
         })
     }
 
-    /// Parked results are offered only to real user turns, not to automatic wake workers.
-    pub fn deferred_subagent_results(&self, session_id: &str) -> Result<Vec<(String, String, String, String)>, StoreError> {
+    /// Parked results, plus all pending results while autonomous wakes are paused.
+    pub fn deferred_job_notifications(&self, session_id: &str, limit: u32) -> Result<Vec<JobNotificationRecord>, StoreError> {
         let sid = session_id.to_owned();
         self.read_with(move |conn| {
-            let mut q = conn.prepare("SELECT id, json_extract(payload,'$.job_id'), json_extract(payload,'$.status'),
-                    COALESCE(json_extract(payload,'$.output'),json_extract(payload,'$.summary'),'')
-                FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL AND kind='job.subagent'
-                  AND json_extract(payload,'$.deferred_until_user')=1 ORDER BY created_at,rowid")?;
-            let rows = q.query_map([&sid], |r| Ok((r.get(0)?, r.get(1)?,r.get(2)?,r.get(3)?)))?;
+            let mut q = conn.prepare("SELECT id,session_id,kind,payload,created_at,delivered_at
+                FROM job_notification WHERE session_id=?1 AND delivered_at IS NULL
+                  AND (json_extract(payload,'$.deferred_until_user')=1 OR
+                       EXISTS(SELECT 1 FROM meta WHERE key='job_wake_paused:'||?1))
+                ORDER BY created_at,rowid LIMIT ?2")?;
+            let rows = q.query_map((&sid, limit), |row| Ok(JobNotificationRecord {
+                id: row.get(0)?, session_id: row.get(1)?, kind: row.get(2)?, payload: row.get(3)?,
+                created_at: row.get(4)?, delivered_at: row.get(5)?,
+            }))?;
             rows.collect::<Result<Vec<_>, _>>().map_err(StoreError::from)
         })
     }

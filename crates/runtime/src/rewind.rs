@@ -395,6 +395,7 @@ pub struct StoreTurnCommitRequest {
 /// 回合提交单写事务结果 / Result of committing a turn to Store.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct TurnCommitOutcome {
+    pub(crate) job_wakes_resumed: bool,
     pub final_seq: u64,
     pub checkpoint: CheckpointEntry,
     pub persisted_events: Vec<(u64, PersistentEvent)>,
@@ -1628,7 +1629,6 @@ fn execute_store_revert_inner(
             let mut sealed_cp_out: Option<CheckpointEntry> = None;
 
             if commit_context {
-                harness_store::withdraw_reverted_job_notifications(tx, sid.as_str(), through_seq, now_ms)?;
                 // is_squashed also archives context discarded by explicit revert, including text-only turns.
                 // It is not an assertion that automatic write-triggered Rewind-Squash ran.
                 tx.execute(
@@ -1641,6 +1641,9 @@ fn execute_store_revert_inner(
                         (sid.as_str(), m.id.as_str()),
                     )?;
                 }
+
+                harness_store::job_notifications::rewind_deferred_job_notifications(tx, sid.as_str(), through_seq, now_ms)?;
+                harness_store::job_notifications::restore_deferred_job_deliveries(tx, sid.as_str(), now_ms)?;
 
                 if let Some(mut smsg) = updated_squash_msg.take() {
                     next_seq += 1;
@@ -1992,9 +1995,6 @@ fn execute_store_rewind_squash_inner(
 
         let mut events_out = Vec::new();
 
-        if let Some(cutoff) = withdraw_after {
-            harness_store::withdraw_reverted_job_notifications(tx,sid.as_str(),cutoff,now_ms)?;
-        }
         // 标记被折叠的区间消息为 is_squashed = 1（保留 Pin 与配对存活消息）。
         let mut m_stmt = tx.prepare(
             "SELECT id FROM message WHERE session_id = ?1 AND finalized_seq >= ?2 AND finalized_seq <= ?3 AND is_pinned = 0",
@@ -2014,6 +2014,10 @@ fn execute_store_rewind_squash_inner(
                 "UPDATE message SET is_squashed = 1 WHERE id = ?1",
                 (mid.as_str(),),
             )?;
+        }
+
+        if let Some(cutoff) = withdraw_after {
+            harness_store::job_notifications::rewind_deferred_job_notifications(tx, sid.as_str(), cutoff, now_ms)?;
         }
 
         if let Some(smsg) = squash_msg_opt {
@@ -2911,20 +2915,21 @@ pub fn persist_turn_commit(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
 ) -> Result<TurnCommitOutcome, RuntimeError> {
-    persist_turn_commit_with_notifications(store, req, None, Vec::new())
+    persist_turn_commit_with_notifications(store, req, None, None)
 }
 
 pub(crate) struct NotificationTurnCommit {
     pub ids: Vec<String>,
     pub started: PersistentEvent,
     pub finished: PersistentEvent,
+    pub pause_wakes: bool,
 }
 
 pub(crate) fn persist_turn_commit_with_notifications(
     store: &Store,
     req: &mut StoreTurnCommitRequest,
     notification: Option<NotificationTurnCommit>,
-    deferred_subagent_receipts: Vec<String>,
+    deferred_job_receipts: Option<(MessageId, Vec<String>)>,
 ) -> Result<TurnCommitOutcome, RuntimeError> {
     let sid = req.session_id.clone();
     let run_id = req.run_id.clone();
@@ -2949,7 +2954,7 @@ pub(crate) fn persist_turn_commit_with_notifications(
         Ok(if let Some(row) = rows.next()? { row.get(0)? } else { None })
     })?;
 
-    let (final_seq, persisted_events, updated_messages, sealed_cp) =
+    let (final_seq, persisted_events, updated_messages, sealed_cp, job_wakes_resumed) =
         store.write_with(move |tx, tx_root_dir| {
             let mut s_stmt = tx.prepare("SELECT last_seq FROM stream WHERE id = ?1")?;
             let mut s_rows = s_stmt.query((sid.as_str(),))?;
@@ -3277,32 +3282,52 @@ pub(crate) fn persist_turn_commit_with_notifications(
                 preflight_status,
             };
 
-            for id in deferred_subagent_receipts {
-                harness_store::mark_job_notification_delivered_in_tx(tx, &id, now_ms)?;
+            let pause_wakes = notification.as_ref().is_some_and(|wake| wake.pause_wakes);
+            let pause_key = format!("job_wake_paused:{sid}");
+            if pause_wakes {
+                tx.execute("INSERT OR IGNORE INTO meta(key,value_json) VALUES (?1,'true')", [&pause_key])?;
             }
-            if let Some(wake) = notification {
-                for id in wake.ids {
-                    let job_id: Option<String> = tx.query_row(
-                        "UPDATE job_notification SET delivered_at=?3 WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL
-                         RETURNING CASE WHEN kind='job.bridge' THEN json_extract(payload,'$.job_id') END",
-                        (&id, sid.as_str(), now_ms), |row| row.get(0),
+            let deferred = deferred_job_receipts.as_ref().map(|(message_id, ids)| (Some(message_id), ids));
+            let automatic = notification.as_ref().map(|wake| (None, &wake.ids));
+            for (message_id, id) in automatic.into_iter().chain(deferred).flat_map(|(message_id, ids)| ids.iter().map(move |id| (message_id, id))) {
+                // A failed wake still establishes the file checkpoint, but must not
+                // acknowledge model delivery. Later delivery does not move that cutoff.
+                let mut q = tx.prepare("SELECT json_extract(n.payload,'$.job_id') FROM job_notification n JOIN job j
+                    ON j.id=json_extract(n.payload,'$.job_id') AND j.session_id=n.session_id
+                    WHERE n.id=?1 AND n.session_id=?2 AND n.kind='job.bridge' AND n.delivered_at IS NULL
+                      AND COALESCE(json_extract(j.result_json,'$.attribution'),'')<>'assigned'")?;
+                let mut rows = q.query((id, sid.as_str()))?;
+                let job_id: Option<String> = rows.next()?.map(|row| row.get(0)).transpose()?;
+                if let Some(job_id) = job_id {
+                    tx.execute(
+                        "UPDATE file_change SET attributed_gseq=?3 WHERE phase='applied'
+                         AND json_extract(metadata_json,'$.bridge_job_id')=?1
+                         AND EXISTS(SELECT 1 FROM event WHERE gseq=file_change.prepared_gseq AND stream_id IN (?2,'global'))",
+                        (&job_id, sid.as_str(), max_gseq),
                     )?;
-                    if let Some(job_id) = job_id {
-                        tx.execute(
-                            "UPDATE file_change SET attributed_gseq=?3 WHERE phase='applied'
-                             AND json_extract(metadata_json,'$.bridge_job_id')=?1
-                             AND EXISTS(SELECT 1 FROM job WHERE id=?1 AND session_id=?2)
-                             AND EXISTS(SELECT 1 FROM event WHERE gseq=file_change.prepared_gseq AND stream_id IN (?2,'global'))",
-                            (&job_id, sid.as_str(), max_gseq),
-                        )?;
-                        tx.execute(
-                            "UPDATE job SET result_json=json_set(result_json,
-                             '$.attribution','assigned','$.notification_run_id',?3,'$.checkpoint_id',?4)
-                             WHERE id=?1 AND session_id=?2 AND result_json IS NOT NULL",
-                            (&job_id, sid.as_str(), run_id.as_str(), entry.checkpoint_id.as_str()),
-                        )?;
+                    tx.execute(
+                        "UPDATE job SET result_json=json_set(result_json,
+                         '$.attribution','assigned','$.notification_run_id',?3,'$.checkpoint_id',?4)
+                         WHERE id=?1 AND session_id=?2 AND result_json IS NOT NULL",
+                        (&job_id, sid.as_str(), run_id.as_str(), entry.checkpoint_id.as_str()),
+                    )?;
+                }
+                if !pause_wakes {
+                    if let Some(message_id) = message_id {
+                        harness_store::job_notifications::mark_deferred_job_notification_delivered(tx, sid.as_str(), id, now_ms, message_id.as_str())?;
+                    } else {
+                        harness_store::mark_job_notification_delivered_in_tx(tx, id, now_ms)?;
                     }
                 }
+            }
+            let job_wakes_resumed = deferred_job_receipts.is_some() && tx.execute("DELETE FROM meta WHERE key=?1", [&pause_key])? != 0;
+            if job_wakes_resumed {
+                // Rows left over from the paused backlog stay queued for the next real input.
+                // A new result enqueued after this transaction can use the normal wake path.
+                tx.execute("UPDATE job_notification SET payload=json_set(payload,'$.deferred_until_user',json('true'))
+                    WHERE session_id=?1 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0)", [sid.as_str()])?;
+            }
+            if let Some(wake) = notification {
                 let mut finished = wake.finished;
                 if let PersistentEvent::RunFinished { status, usage, .. } = &mut finished {
                     harness_store::metering::project_event_in_tx(tx, sid.as_str(), "run.finished",
@@ -3320,11 +3345,12 @@ pub(crate) fn persist_turn_commit_with_notifications(
                     updated_at_ms=?2 WHERE id=?1 AND state IN ('idle','running')", (sid.as_str(), now_ms))?;
                 events_out.push((next_seq, finished));
             }
-            Ok((next_seq, events_out, messages, entry))
+            Ok((next_seq, events_out, messages, entry, job_wakes_resumed))
         })?;
 
     req.messages = updated_messages;
     Ok(TurnCommitOutcome {
+        job_wakes_resumed,
         final_seq,
         checkpoint: sealed_cp,
         persisted_events,

@@ -61,13 +61,14 @@ impl NotificationWorker {
         let task = tokio::spawn(async move {
             while wake.recv().await.is_some() {
                 let result: Result<()> = async {
+                    if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, &sid))? { return Ok(()); }
                     // Briefly debounce native completions without merging legacy notifications.
                     let mut rows = store.list_undelivered_job_notifications(Some(&sid))?;
                     if rows.iter().any(|row| row.kind == "job.bridge") {
                         tokio::time::sleep(Duration::from_millis(120)).await;
                         rows = store.list_undelivered_job_notifications(Some(&sid))?;
                     }
-                    rows.retain(|row| row.kind != "job.subagent" || !serde_json::from_str::<Value>(&row.payload)
+                    rows.retain(|row| !serde_json::from_str::<Value>(&row.payload)
                         .is_ok_and(|payload| payload["deferred_until_user"] == true));
                     let mut groups = Vec::new();
                     let mut native = Vec::new();
@@ -97,6 +98,7 @@ impl NotificationWorker {
                             &dispatcher, &store, &registry, &sid, &run_id, &features,
                             &mut outcome, pending, true, None,
                         )?;
+                        if store.read_with(|conn| harness_store::job_notifications::job_wakes_paused(conn, &sid))? { break; }
                     }
                     Ok(())
                 }.await;
@@ -204,6 +206,7 @@ fn accept_notifications(store: &Store, dispatcher: &Dispatcher, rows: &[JobNotif
     let message_id_tx = message_id.clone();
     let now = auth::now_ms();
     let accepted = dispatcher.commit(move |s| s.write_with(move |tx, _| {
+        if harness_store::job_notifications::job_wakes_paused(tx, &sid)? { return Ok(false); }
         for id in &ids {
             let pending: bool = tx.query_row("SELECT EXISTS(SELECT 1 FROM job_notification WHERE id=?1 AND session_id=?2 AND delivered_at IS NULL AND NOT COALESCE(json_extract(payload,'$.deferred_until_user'),0))", (id,&sid), |r| r.get(0))?;
             if !pending { return Ok(false); }
@@ -582,7 +585,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_wake_keeps_late_writes_revertible_and_assigns_with_receipt() {
+    async fn failed_wake_keeps_late_writes_revertible_without_acknowledging_receipt() {
         let f = Fixture::new();
         let sid = f.create();
         let handle = f.service.ensure_session(&sid).unwrap();
@@ -611,7 +614,7 @@ mod tests {
         jobs.finish_job_with_result(&job,JobState::Succeeded,Some(0),vec![],None,Some("wrote late.txt".into()),1);
         wait_round(&mut rounds,1).await;
         let receipt = f.service.store.get_job_notification(&format!("notif-job-{job}")).unwrap().unwrap();
-        assert!(receipt.delivered_at.is_some());
+        assert!(receipt.delivered_at.is_none(), "failed wake must not acknowledge model delivery");
         let data: String = f.service.store.read_with(|c|Ok(c.query_row("SELECT result_json FROM job WHERE id=?1",[job.as_str()],|r|r.get(0))?)).unwrap();
         let data: Value = serde_json::from_str(&data).unwrap();
         assert_eq!(data["attribution"],"assigned");
@@ -669,7 +672,9 @@ mod tests {
         tokio::time::timeout(Duration::from_secs(5), async {
             while f.model.requests.lock().unwrap().is_empty() { tokio::task::yield_now().await; }
         }).await.unwrap();
-        let c = handle.submit_turn_channel(TurnRequest::new("queued user input C").with_input_id("input-C")).await.unwrap();
+        let mut request = TurnRequest::new("queued user input C").with_input_id("input-C");
+        request.accepted_message_id = Some(MessageId::new("accepted-input-C"));
+        let c = handle.submit_turn_channel(request).await.unwrap();
         let queued = handle.snapshot().await.unwrap();
         assert_eq!(queued.state, SessionActorState::Running);
         assert_eq!(queued.pending_turns, 1);
@@ -725,6 +730,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn provider_failed_wake_pauses_all_notifications_across_restart_until_user_succeeds() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let (jobs, mut rounds) = worker_state(&f.service, &sid);
+        let store = &f.service.store;
+        let enqueue = |id: &str, kind: &str, token: &str| {
+            let data = json!({"job_id": id,"job_kind":kind,"status":"failed","summary":token});
+            assert!(store.enqueue_job_notification(id,&sid,kind,&data.to_string(),auth::now_ms()).unwrap());
+        };
+        let paused = || store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db,&sid)).unwrap();
+        let delivered = |id| store.get_job_notification(id).unwrap().unwrap().delivered_at.is_some();
+        let markers = ["ORIGINAL_NOTICE", "DAEMON_NOTICE", "COMMAND_NOTICE", "NEXT_CHILD_NOTICE"];
+        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::RateLimited {
+            message: "You've hit your 5-hour limit · resets 4:20am (Asia/Singapore)".into(), retry_after_ms: None,
+        });
+        enqueue("first-child","job.subagent",markers[0]);
+        jobs.wake_notifications();
+        wait_round(&mut rounds,1).await;
+        assert!(paused());
+        assert!(!delivered("first-child"));
+        let enqueued = f.events(&sid,"input.enqueued");
+        assert_eq!(enqueued.len(),1, "the failed card remains in the timeline");
+        assert!(!handle.context_snapshot().await.unwrap().window_messages.iter().any(|m|
+            m.id.as_str() == enqueued[0]["message_id"].as_str().unwrap()));
+        for ((id, kind), marker) in [("daemon","daemon"),("command","job.bridge"),("next-child","job.subagent")].into_iter().zip(&markers[1..]) {
+            enqueue(id,kind,marker);
+            jobs.wake_notifications();
+        }
+        wait_round(&mut rounds,2).await;
+        assert_eq!(f.model.requests.lock().unwrap().len(),1);
+        f.service.shutdown().await;
+        let restarted = f.restart();
+        let (jobs, mut rounds) = worker_state(&restarted,&sid);
+        wait_round(&mut rounds,1).await;
+        assert!(paused());
+        assert_eq!(f.events(&sid,"run.started").len(),1);
+        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(),4);
+
+        // A failed user attempt does not clear the circuit or consume results.
+        *f.model.failure_after_script.lock().unwrap() = Some(ProviderError::Transport { message:"still offline".into(), retryable:false });
+        let submit = |command_id| w11_review_tests::command(command_id,json!({
+            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":"Check saved results"}]
+        }));
+        restarted.turn_send(&f.admin,submit("user-retry-failed")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async {
+            while f.events(&sid,"run.finished").len()<2 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert!(paused());
+        assert_eq!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().len(),4);
+        script_reply(&f);
+        restarted.turn_send(&f.admin,submit("user-retry-ok")).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async {
+            while f.events(&sid,"run.finished").len()<3 { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert!(!paused());
+        for id in ["first-child","daemon","command","next-child"] { assert!(delivered(id),"{id}"); }
+        let requests = f.model.requests.lock().unwrap().clone();
+        assert_eq!(requests.len(),3);
+        for request in &requests[1..] {
+            let model_text = request.messages.iter().map(crate::runtime_bridge::provider_backend::message_text).collect::<Vec<_>>().join("\n");
+            for marker in markers { assert_eq!(model_text.matches(marker).count(),1,"{model_text}"); }
+        }
+        assert_eq!(f.events(&sid,"input.enqueued").iter().filter(|e| e["role"]=="system_notification").count(),1);
+        script_reply(&f);
+        enqueue("normal-daemon","daemon","AFTER_RECOVERY_NOTICE");
+        jobs.wake_notifications();
+        tokio::time::timeout(Duration::from_secs(8),async {
+            while !delivered("normal-daemon") { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert_eq!(f.model.requests.lock().unwrap().len(),4);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
     async fn subagent_wake_budget_parks_excess_results_until_a_real_user_turn() {
         let f = Fixture::new();
         let sid = f.create();
@@ -754,6 +834,129 @@ mod tests {
         assert!(user.blocks.iter().any(|b| matches!(b, Block::Text {text} if text=="new real input")));
         assert!(user.blocks.iter().any(|b| matches!(b, Block::HarnessNote {text,..} if text.contains("PARKED_RESULT_42"))));
         assert!(f.service.store.get_job_notification(&parked.id).unwrap().unwrap().delivered_at.is_some());
+        f.shutdown().await;
+    }
+
+    async fn submit_deferred_results_turn(f: &Fixture, sid: &str, label: &str) {
+        let expected = f.events(sid,"run.finished").len() + 1;
+        script_reply(f);
+        f.service.turn_send(&f.admin, w11_review_tests::command(label,json!({
+            "session_id":sid,"skip_prefetch":true,"content":[{"type":"text","text":label}]
+        }))).await.unwrap();
+        tokio::time::timeout(Duration::from_secs(8),async {
+            while f.events(sid,"run.finished").len() < expected { tokio::time::sleep(Duration::from_millis(10)).await; }
+        }).await.unwrap();
+        assert_eq!(f.events(sid,"run.finished").last().unwrap()["status"], "succeeded");
+    }
+
+    fn latest_deferred_notes(f: &Fixture) -> Vec<String> {
+        let requests = f.model.requests.lock().unwrap();
+        let user = requests.last().unwrap().messages.iter().rfind(|m| matches!(m.source, Provenance::User { .. })).unwrap();
+        user.blocks.iter().filter_map(|b| match b {
+            Block::HarnessNote {source,text} if source == "background_job" => Some(text.clone()),
+            _ => None,
+        }).collect()
+    }
+
+    #[tokio::test]
+    async fn deferred_results_are_bounded_and_the_paused_backlog_stays_parked() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let store = &f.service.store;
+        let pause_key = format!("job_wake_paused:{sid}");
+        store.write_with(move |tx,_| {
+            tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,'true')", [&pause_key])?;
+            Ok(())
+        }).unwrap();
+        let huge = "结果长".repeat(2500);
+        for (id, kind, data) in [("big-child","job.subagent",huge.as_str()),
+                                 ("big-command","job.bridge",huge.as_str()), ("leftover","daemon","LEFTOVER_RESULT")] {
+            let payload = json!({"job_id":id,"status":"succeeded","output":data,"output_refs":["ref"]});
+            store.enqueue_job_notification(id,&sid,kind,&payload.to_string(),1).unwrap();
+        }
+        submit_deferred_results_turn(&f,&sid,"recover-pause").await;
+        assert!(!store.read_with(|db| harness_store::job_notifications::job_wakes_paused(db,&sid)).unwrap());
+        let first = latest_deferred_notes(&f);
+        assert_eq!(first.len(),2);
+        assert!(first.iter().map(|s| s.len()).sum::<usize>() <= 8 * 1024);
+        assert!(first[0].contains("结果已截断") && first[0].contains("子代理 big-child 的会话记录"));
+        assert!(first[1].contains("结果已截断") && first[1].contains("job(action: wait, job_id: big-command)"));
+        let row = |id| store.get_job_notification(id).unwrap().unwrap();
+        for id in ["big-child", "big-command"] {
+            let receipt = row(id);
+            assert!(receipt.delivered_at.is_some());
+            assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["output"], huge);
+        }
+        let leftover = row("leftover");
+        assert!(leftover.delivered_at.is_none());
+        assert_eq!(serde_json::from_str::<Value>(&leftover.payload).unwrap()["deferred_until_user"],true);
+        submit_deferred_results_turn(&f,&sid,"drain-leftover").await;
+        let second = latest_deferred_notes(&f);
+        assert_eq!(second.len(),1);
+        assert!(second[0].contains("LEFTOVER_RESULT"));
+        assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
+        assert_eq!(f.model.requests.lock().unwrap().len(),2);
+        f.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn context_rewind_reopens_discarded_deferred_deliveries_only_for_surviving_origins() {
+        let f = Fixture::new();
+        let sid = f.create();
+        let handle = f.service.ensure_session(&sid).unwrap();
+        let store = &f.service.store;
+        let enqueue = |id: &str, kind: &str, origin: Value| {
+            let mut payload = origin;
+            payload["job_id"] = json!(id);
+            payload["deferred_until_user"] = json!(true);
+            store.enqueue_job_notification(id,&sid,kind,&payload.to_string(),1).unwrap();
+        };
+        seed_origin(&f,&sid,"surviving-origin");
+        enqueue("already-kept","job.bridge",json!({"origin_run_id":"surviving-origin"}));
+        submit_deferred_results_turn(&f,&sid,"keep-delivery").await;
+        let kept_checkpoint = handle.context_snapshot().await.unwrap().active_checkpoint_id.unwrap();
+        let kept_seq: u64 = f.seq(&sid).parse().unwrap();
+        seed_origin(&f,&sid,"rewound-origin");
+        enqueue("bridge-valid","job.bridge",json!({"origin_run_id":"surviving-origin"}));
+        enqueue("bridge-invalid","job.bridge",json!({"origin_run_id":"rewound-origin"}));
+        enqueue("child-valid","job.subagent",json!({"dispatch_seq":1}));
+        enqueue("child-invalid","job.subagent",json!({"dispatch_seq":kept_seq+1}));
+        submit_deferred_results_turn(&f,&sid,"discard-delivery").await;
+        let row = |id| store.get_job_notification(id).unwrap().unwrap();
+        for id in ["already-kept","bridge-valid","bridge-invalid","child-valid","child-invalid"] {
+            let receipt = row(id);
+            assert!(receipt.delivered_at.is_some());
+            assert!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["deferred_delivery_message_id"].is_string());
+        }
+        f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred",json!({
+            "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
+        }))).await.unwrap();
+        assert!(row("already-kept").delivered_at.is_some());
+        for id in ["bridge-valid","child-valid"] {
+            let receipt = row(id);
+            assert!(receipt.delivered_at.is_none(),"{id}");
+            let payload = serde_json::from_str::<Value>(&receipt.payload).unwrap();
+            assert!(payload["deferred_delivery_message_id"].is_null());
+            assert_eq!(payload["deferred_until_user"],true);
+        }
+        for id in ["bridge-invalid","child-invalid"] {
+            let receipt = row(id);
+            assert!(receipt.delivered_at.is_some(),"{id}");
+            assert_eq!(serde_json::from_str::<Value>(&receipt.payload).unwrap()["withdrawn"],true);
+        }
+        f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("undo-deferred-rewind",json!({
+            "session_id":sid,"expected_seq":f.seq(&sid),"mode":"context_only","undo":true
+        }))).await.unwrap();
+        for id in ["bridge-valid","child-valid"] { assert!(row(id).delivered_at.is_some(),"{id}"); }
+        f.service.session_context_mutate(&f.admin,"session.revert",w11_review_tests::command("rewind-deferred-again",json!({
+            "session_id":sid,"target_checkpoint_id":kept_checkpoint,"expected_seq":f.seq(&sid),"mode":"context_only"
+        }))).await.unwrap();
+        submit_deferred_results_turn(&f,&sid,"redeliver-survivors").await;
+        let notes = latest_deferred_notes(&f);
+        assert_eq!(notes.len(),2);
+        assert!(notes[0].contains("bridge-valid"));
+        assert!(notes[1].contains("child-valid"));
+        assert!(store.list_undelivered_job_notifications(Some(&sid)).unwrap().is_empty());
         f.shutdown().await;
     }
 
