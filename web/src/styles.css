@@ -319,7 +319,7 @@ fieldset[data-region="main"] { display: flex; flex-direction: column; min-height
 .quota-pill .mono { font-size: var(--fs-xs); color: var(--text); }
 .ledger-btn {
   display: inline-flex; align-items: center; gap: 6px; height: 30px; padding: 0 10px; border-radius: var(--r1);
-  color: var(--sub); font-size: var(--fs-sm);
+  color: var(--sub); font-size: var(--fs-sm); white-space: nowrap; flex: none;
 }
 .ledger-btn:hover, .ledger-btn.on { background: var(--hover); color: var(--text); }
 .quota-details { min-width: 0; }

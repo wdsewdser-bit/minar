@@ -17,7 +17,15 @@ function collectSubagentCards(events: readonly DurableEvent[]): Record<string, u
       calls.set(e.data.call_id, { ...previous, ...extra, ...e.data });
     }
   }
-  return [...calls.values()].filter((t) => t.name === "subagent");
+  // 续用会让同一子会话出现多次派发，只有最后一次代表当前状态 / A resumed child has several calls; only the latest one is current.
+  const latest = new Map<unknown, Record<string, unknown>>();
+  for (const [callId, card] of calls) {
+    if (card.name !== "subagent") continue;
+    const key = asStr(card.child_id) ?? callId;
+    latest.delete(key);
+    latest.set(key, card);
+  }
+  return [...latest.values()];
 }
 
 export function isChildToolEvent(e: DurableEvent): boolean {
@@ -91,7 +99,13 @@ export function mergeSubagentItems(
       ?? callId;
     if (!mappedKey) continue;
 
-    const existing = byKey.get(mappedKey);
+    let existing = byKey.get(mappedKey);
+    if (existing?.call_id && callId && existing.call_id !== callId) {
+      const cardStart = startedAtByCall.get(callId);
+      // 服务端记录的派发更新时忽略旧事件；否则旧派发的时间和错误不能带到新派发 / Skip stale calls; never carry an older call's outcome forward.
+      if (cardStart !== undefined && cardStart < (existing.started_at_ms ?? 0)) continue;
+      existing = { ...existing, state: "running", started_at_ms: undefined, finished_at_ms: undefined, duration_ms: undefined, error: undefined, timed_out: undefined, partial: undefined };
+    }
     const cardState = String(card.state ?? "running");
     const mergedState = existing && existing.state !== "running" && cardState === "running"
       ? existing.state

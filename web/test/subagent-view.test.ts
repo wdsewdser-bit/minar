@@ -111,3 +111,24 @@ test("buildChildSessionView and mergeChildEvents support incremental live stream
   assert.equal(doneView.terminalReason, "deadline exceeded");
   assert.equal(doneView.lastSeq, "9");
 });
+
+test("resumed child shows the latest dispatch state, not an earlier completion", () => {
+  const ev = (seq: number, at: number, data: Record<string, unknown>): DurableEvent => ({ event_id: "r" + seq, stream_id: "s1", seq: String(seq), gseq: String(seq), type: "tool.state", event_version: 1, at_ms: at, data: { name: "subagent", child_id: "c1", child_session: true, ...data } });
+  const events = [
+    ev(1, 100, { call_id: "old", state: "running" }),
+    ev(2, 200, { call_id: "old", state: "completed", duration_ms: 100, error: "old error" }),
+    ev(3, 900, { call_id: "new", state: "running" }),
+  ];
+  const server: SubagentItem[] = [{ child_id: "c1", call_id: "new", child_session: true, state: "running", started_at_ms: 900 }];
+  const stale: SubagentItem[] = [{ child_id: "c1", call_id: "old", child_session: true, state: "completed", started_at_ms: 100, duration_ms: 100 }];
+  for (const items of [server, stale, []]) {
+    const list = mergeSubagentItems(items, events, false);
+    assert.equal(list.length, 1);
+    assert.equal(list[0].state, "running");
+    assert.equal(list[0].call_id, "new");
+    assert.equal(list[0].duration_ms, undefined);
+    assert.equal(list[0].error, undefined);
+  }
+  const olderOnly = mergeSubagentItems(server, events.slice(0, 2), false);
+  assert.equal(olderOnly[0].state, "running");
+});
