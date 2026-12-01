@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use harness_types::{
-    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, ProviderError, QuotaBucketId,
+    Block, CallId, Message, ModelEvent, NativeItem, PreparedRequest, Provenance, ProviderError, QuotaBucketId,
     RequestCapabilities, Role, SquashStrategy, ThinkingLevel, ThinkingTextAvailability, TokenUsage,
     WireRequest,
 };
@@ -602,7 +602,7 @@ fn encode_legacy_assistant_as_text_parts(
             _ => {}
         }
     }
-    if converted_non_text || !msg.blocks.is_empty() {
+    if msg.source != Provenance::CoreSynthetic && (converted_non_text || !msg.blocks.is_empty()) {
         stats.converted_legacy_messages += 1;
         stats.boundary_seq = stats.boundary_seq.max(msg.seq);
     }
@@ -623,13 +623,15 @@ fn convert_gemini_messages(
     let mut contents: Vec<Value> = Vec::new();
     let mut stats = HistoryConversionStats::default();
 
-    // 定位最近一次从非 Gemini 原生路径切入网关的边界：最后一个不含 gemini_native content_part 的 Assistant 消息。
+    // 定位最近一次从非 Gemini 原生路径切入网关的边界：最后一个不含原生 parts、且非合成的 Assistant 消息。
     // 该边界及之前的历史全部走纯文本降级，边界之后的当前网关区间必须 100% 原样重放。
     let last_non_gateway_assistant_idx: Option<usize> = messages
         .iter()
         .enumerate()
         .rev()
-        .find(|(_, m)| m.role == Role::Assistant && !has_gemini_native_content_parts(m))
+        .find(|(_, m)| m.role == Role::Assistant
+            && m.source != Provenance::CoreSynthetic
+            && !has_gemini_native_content_parts(m))
         .map(|(idx, _)| idx);
 
     let mut pending_gemini_calls: HashMap<String, PendingNativeGeminiCall> = HashMap::new();
@@ -2037,6 +2039,26 @@ mod tests {
                 }
             })
         );
+    }
+
+    #[test]
+    fn synthetic_cancellation_keeps_earlier_gemini_native_parts() {
+        let native_part = json!({ "text": "signed thought", "thought": true, "thoughtSignature": "opaque" });
+        let native = sample_message("native", 1, Role::Assistant, vec![], vec![NativeItem {
+            backend: GEMINI_NATIVE_BACKEND.into(),
+            kind: GEMINI_CONTENT_PART_KIND.into(),
+            payload: native_part.clone(),
+        }]);
+        let user = sample_message("cancel-user", 2, Role::User, vec![Block::Text { text: "cancel me".into() }], vec![]);
+        for text in ["（上一回合已被取消，未完成。）", "part of the reply"] {
+            let mut closing = sample_message("cancel-assistant", 3, Role::Assistant, vec![Block::Text { text: text.into() }], vec![]);
+            closing.source = Provenance::CoreSynthetic;
+            closing.complete = false;
+            let (_, contents, stats) = convert_gemini_messages(&[], &[native.clone(), user.clone(), closing], None).unwrap();
+            assert_eq!(stats, HistoryConversionStats::default());
+            assert_eq!(contents[0]["parts"], json!([native_part]));
+            assert_eq!(contents[2]["parts"], json!([{ "text": text }]));
+        }
     }
 
     #[tokio::test]

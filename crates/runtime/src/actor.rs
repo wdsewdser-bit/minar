@@ -105,6 +105,9 @@ pub trait RuntimeBackend: Send + Sync + 'static {
     /// 后端本地会话文件量 / Backend-local conversation data size.
     fn session_data_bytes(&self, _session: &SessionId) -> u64 { 0 }
 
+    /// Snapshot the public text already streamed for a run, including any unfinished step.
+    fn streamed_assistant_text(&self, _run: &RunId) -> Option<String> { None }
+
     /// Results already executed inside a CLI turn; consuming these must never execute them again.
     fn take_completed_tools(&self, _session: &SessionId) -> Vec<(CallId, String, ToolExecResult)> { Vec::new() }
 
@@ -2821,24 +2824,33 @@ where
     // Seal completed exchanges before changing epochs so both history and the ledger
     // are available to the shared skeletal handoff and to recovery.
     fn persist_delegation_segment(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
+        self.persist_turn_segment(turn, "ckpt-delegation", None)
+    }
+
+    fn persist_turn_segment(
+        &mut self,
+        turn: &mut ActiveTurn,
+        checkpoint_prefix: &str,
+        last_canonical_input_usage: Option<HandoffInputUsage>,
+    ) -> Result<(), RuntimeError> {
         let Some(store) = self.store.clone() else { return Ok(()); };
         if turn.messages.is_empty() { return Ok(()); }
         let mut messages = turn.messages.clone();
         let extracted_notes = self.extract_turn_notes(&mut messages, &mut turn.rejections);
-        let engine = self.tower_engine.as_ref().expect("delegation context tower");
+        let engine = self.tower_engine.as_ref().expect("turn segment requires a context tower");
         let mut request = StoreTurnCommitRequest {
             session_id: self.session_id.clone(),
             run_id: turn.run_id.clone(),
             messages,
             prior_window_messages: self.window_messages.clone(),
             extracted_notes,
-            checkpoint_id: CheckpointId(next_uid("ckpt-delegation")),
+            checkpoint_id: CheckpointId(next_uid(checkpoint_prefix)),
             is_tx_start: false,
             has_applied_writes: turn.applied_file_changes > 0,
             preflight_status: None,
             mark_tx_start_checkpoint_id: None,
             last_cache_activity_ms: self.last_cache_activity_ms,
-            last_canonical_input_usage: None,
+            last_canonical_input_usage,
             tower_state: engine.state().clone(),
             context_hash: engine.snapshot_blob().blake3,
             at_ms: now_unix_ms_actor(),
@@ -2855,6 +2867,32 @@ where
         turn.messages.clear();
         turn.events.extend(outcome.persisted_events.into_iter().map(|(_, event)| event));
         Ok(())
+    }
+
+    // 取消的回合只把用户亲自发的输入留进上下文，丢弃未配对的工具往来；末尾补一条助手消息，
+    // 否则按“末尾连续用户消息”取本轮提示的后端会把旧输入重发一遍 /
+    // Keep only the user's own inputs from a cancelled turn, dropping unpaired tool traffic; close with an assistant
+    // message so backends that prompt with the trailing user run do not resend the old input.
+    fn keep_cancelled_input(&mut self, turn: &mut ActiveTurn) -> Result<(), RuntimeError> {
+        if self.tower_engine.is_none() { return Ok(()); }
+        turn.messages.retain(|m| m.role == Role::User && matches!(m.source, Provenance::User { .. }));
+        if turn.messages.is_empty() { return Ok(()); }
+        let text = self.backend.streamed_assistant_text(&turn.run_id)
+            .unwrap_or_else(|| turn.assistant_text.clone());
+        let text = if text.is_empty() { "（上一回合已被取消，未完成。）".into() } else { text };
+        let mut closing = self.make_message_with_id(
+            Role::Assistant,
+            vec![Block::Text { text }],
+            Provenance::CoreSynthetic,
+            Some(MessageId::new(format!("msg_{}", turn.run_id.as_str()))),
+        );
+        closing.complete = false;
+        turn.messages.push(closing);
+        if self.store.is_none() {
+            self.window_messages.append(&mut turn.messages);
+            return Ok(());
+        }
+        self.persist_turn_segment(turn, "ckpt-cancelled", self.last_canonical_input_usage)
     }
 
     fn maybe_roll_over(&mut self, turn: &mut ActiveTurn, has_notes: bool) -> Result<bool, RuntimeError> {
@@ -3401,12 +3439,29 @@ where
             }
 
             // 探查累计跨阈值时绑定“探查开始前”最近的封口检查点作为 tx-start。
-            let pre_turn_active_cp = self.active_checkpoint.clone();
             if self.tx_start_checkpoint.is_none()
                 && self.exploration_basis_checkpoint.is_none()
                 && (turn_exploration_tokens > 0 || turn_thinking_tokens > 0)
             {
-                self.exploration_basis_checkpoint = pre_turn_active_cp;
+                // A cancellation still seals the window, but without a backend anchor
+                // it cannot replace the last eligible transaction boundary.
+                // API sessions have no anchors and must keep the cancelled input before the boundary.
+                let anchored = self.active_checkpoint.as_ref().is_some_and(|active| {
+                    self.checkpoints.iter().any(|cp| {
+                        cp.epoch_no == active.epoch_no && cp.backend_checkpoint_ref.is_some()
+                    })
+                });
+                let eligible = |cp: &CheckpointEntry| {
+                    !anchored
+                        || !cp.checkpoint_id.as_str().starts_with("ckpt-cancelled-")
+                        || cp.backend_checkpoint_ref.is_some()
+                };
+                self.exploration_basis_checkpoint = self.active_checkpoint.as_ref().and_then(|active| {
+                    if eligible(active) { return Some(active.clone()); }
+                    self.checkpoints.iter().rev().find(|cp| {
+                        cp.epoch_no == active.epoch_no && cp.through_seq < active.through_seq && eligible(cp)
+                    }).cloned()
+                });
             }
             let cp_id = CheckpointId(next_uid("ckpt-turn"));
             let tx_start_target = self
@@ -3763,12 +3818,19 @@ where
             }
         }
 
-        // 失败或取消的回合不提交消息，但订阅后端的会话已经长大；下回合换窗判断要看到真实占用。
-        // Failed or cancelled turns commit no messages, yet the backend session has grown; keep its real size.
+        // 失败或取消后仍保留订阅后端的实测占用，供换窗判断和取消检查点使用。
+        // Keep any measured input size for subsequent handoffs and the cancellation checkpoint.
         let sample = turn.context_sample.load(std::sync::atomic::Ordering::Relaxed);
         if status != RunStatus::Succeeded && !notification_turn && sample > 0 {
             self.apply_context_sample(sample);
             self.last_cache_activity_ms = Some(self.clock.now_ms());
+        }
+        if status == RunStatus::Cancelled && !notification_turn && self.in_turn_rollover_limit.is_none() {
+            if let Err(error) = self.keep_cancelled_input(&mut turn) {
+                turn.warnings.push(EphemeralNotification::ServerWarning {
+                    code: "TURN_PERSIST_SKIPPED".into(), message: error.to_string(),
+                });
+            }
         }
 
         // The SDK delivered these levels on the MCP results of this native window.

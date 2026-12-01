@@ -770,7 +770,13 @@ pub(super) fn finalize_turn_outcome(
         matches!(e, PersistentEvent::MessageFinalized { role: Role::Assistant, message_id, .. }
             if delegation_partial.is_none() || message_id.as_str() == msg_id)
     });
-    if ((terminal_committed || outcome.status == RunStatus::Succeeded) && has_final_assistant)
+    // Actor message events are returned only after their transaction commits.
+    let cancelled_assistant_committed = outcome.status == RunStatus::Cancelled
+        && outcome.events.iter().any(|e| matches!(e,
+            PersistentEvent::MessageFinalized { role: Role::Assistant, message_id, .. }
+                if message_id.as_str() == msg_id));
+    if cancelled_assistant_committed
+        || ((terminal_committed || outcome.status == RunStatus::Succeeded) && has_final_assistant)
         || (outcome.status != RunStatus::Succeeded && delegation_partial == Some(""))
     {
         let _ = dispatcher.clear_live_message(sid, &msg_id);

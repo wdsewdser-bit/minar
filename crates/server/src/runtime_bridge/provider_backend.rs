@@ -26,6 +26,11 @@ fn prepare_native_tools(request: &mut PreparedRequest, jobs_available: bool) {
 }
 
 impl RuntimeBackend for SessionBackend {
+    fn streamed_assistant_text(&self, run: &RunId) -> Option<String> {
+        let states = self.registry.run_live_states.lock().expect("run_live");
+        states.get(run.as_str()).map(|st| st.lock().expect("live_state").text.clone())
+    }
+
     fn cache_keepalive_policy(
         &self,
         r: &PreparedRequest,

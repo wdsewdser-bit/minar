@@ -1549,6 +1549,51 @@ async fn revert_sync_barrier_cas_write_and_delete_recheck_catch_external_race() 
 }
 
 #[tokio::test]
+async fn cancelled_turn_keeps_user_input_in_context_online_and_after_restart() {
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let session_id = SessionId("sess-cancelled-input".to_string());
+    let workspace_id = WorkspaceId("ws-cancelled-input".to_string());
+    let store = init_store_and_session(tmp.path(), &ws_root, &session_id, &workspace_id);
+    let backend = Arc::new(harness_runtime::FakeBackend::new(RequestCapabilities::native_api(200_000)));
+    backend.push_scripts([
+        harness_runtime::FakeStepScript::text_with_cache_read("seed reply", 10_000),
+        harness_runtime::FakeStepScript::error(ProviderError::Cancelled),
+        harness_runtime::FakeStepScript::text("done"),
+    ]);
+    let tools = Arc::new(ScriptedToolRunner::new(vec![]));
+    let cfg = SessionActorConfig::new(session_id.clone(), HarnessFeatures::default(), test_router_config(&session_id))
+        .with_store(Arc::clone(&store))
+        .with_workspace(workspace_id, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend.clone(), tools).unwrap();
+
+    handle.submit_turn(TurnRequest::new("seed input")).await.unwrap();
+    let seed = handle.context_snapshot().await.unwrap();
+    assert!(seed.last_canonical_input_usage.is_some());
+
+    let first = handle.submit_turn(TurnRequest::new("original task")).await.unwrap();
+    assert_eq!(first.status, RunStatus::Cancelled);
+    let roles = |messages: &[harness_types::Message]| messages.iter().map(|m| m.role).collect::<Vec<_>>();
+    let online = handle.context_snapshot().await.unwrap();
+    assert_eq!(roles(&online.window_messages[seed.window_messages.len()..]), vec![harness_types::Role::User, harness_types::Role::Assistant]);
+    assert_eq!(online.last_canonical_input_usage, seed.last_canonical_input_usage);
+    let restored = reconstruct_session_context_from_events(&store, &session_id).unwrap();
+    assert_eq!(restored.window_messages, online.window_messages);
+    assert_eq!(restored.last_canonical_input_usage, online.last_canonical_input_usage);
+
+    handle.submit_turn(TurnRequest::new("continue")).await.unwrap();
+    let request = backend.recorded_requests().pop().unwrap();
+    let sent = serde_json::to_string(&request.messages).unwrap();
+    assert_eq!(sent.matches("original task").count(), 1);
+    // 取消的输入与新输入之间必须隔着助手消息 / An assistant message must separate the cancelled input from the new one.
+    let old = request.messages.iter().position(|m| serde_json::to_string(m).unwrap().contains("original task")).unwrap();
+    assert_eq!(request.messages[old + 1].role, harness_types::Role::Assistant);
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
 async fn store_close_and_reopen_repeats_ops_without_uid_collision_and_handoff_is_cow() {
     let tmp = TempDir::new().unwrap();
     let ws_root = tmp.path().join("workspace");
@@ -2252,6 +2297,90 @@ async fn manual_squash_preserves_layer3_and_prefix_within_epoch_and_matches_stor
     assert_eq!(after_rebuild.tower_state.epoch_no, snap_before.epoch_no + 1);
     assert_eq!(Some(after_rebuild.tower_state), rebuilt_out.new_tower_state);
 
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn anchorless_cancellation_does_not_replace_tx_start_for_default_rewind_squash() {
+    use harness_runtime::{FakeBackend, FakeStepScript};
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let sid = SessionId::new("cancelled-native-anchor");
+    let wid = WorkspaceId::new("cancelled-native-anchor-ws");
+    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let anchor_key = format!("backend_anchor:{sid}:{sid}-run-1");
+    store.write_with(move |tx, _| {
+        tx.execute("INSERT INTO meta(key,value_json) VALUES (?1,?2)", (anchor_key, json!({"anchor": "native-safe"}).to_string()))?;
+        Ok(())
+    }).unwrap();
+    let mut caps = RequestCapabilities::claude_subscription();
+    caps.rewind_available = true;
+    let backend = Arc::new(FakeBackend::new(caps));
+    backend.push_scripts([
+        FakeStepScript::text("seed reply"),
+        FakeStepScript::error(ProviderError::Cancelled),
+        FakeStepScript::error(ProviderError::Cancelled),
+        FakeStepScript {
+            events: vec![Ok(ModelEvent::ReasoningDelta { text: "exploration ".repeat(3_000) })],
+            ..FakeStepScript::text("unused")
+        },
+    ]);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("seed")).await.unwrap();
+    let seed = handle.context_snapshot().await.unwrap();
+    assert_eq!(seed.checkpoints.last().unwrap().backend_checkpoint_ref.as_deref(), Some("native-safe"));
+    assert!(seed.tx_start_checkpoint_id.is_none());
+    for _ in 0..2 {
+        assert_eq!(handle.submit_turn(TurnRequest::new("cancel me")).await.unwrap().status, RunStatus::Cancelled);
+    }
+    let cancelled = handle.context_snapshot().await.unwrap();
+    assert_ne!(cancelled.active_checkpoint_id, seed.active_checkpoint_id);
+    assert!(cancelled.checkpoints.last().unwrap().backend_checkpoint_ref.is_none());
+    assert_eq!(handle.submit_turn(TurnRequest::new("explore")).await.unwrap().status, RunStatus::Succeeded);
+    let online = handle.context_snapshot().await.unwrap();
+    assert_eq!(online.tx_start_checkpoint_id, seed.active_checkpoint_id);
+    assert_eq!(reconstruct_session_context_from_events(&store, &sid).unwrap().tx_start_checkpoint_id, online.tx_start_checkpoint_id);
+    let compact = handle.compact(ActorCompactRequest {
+        mode: CompactMode::RewindSquash,
+        target_checkpoint_id: None,
+        explicit_squash_requested: true,
+    }).await.unwrap();
+    assert!(matches!(compact.squash_outcome, Some(SquashOutcome::Executed { .. })));
+    handle.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn api_squash_boundary_stays_at_cancelled_checkpoint_so_its_input_survives() {
+    use harness_runtime::{FakeBackend, FakeStepScript};
+    let tmp = TempDir::new().unwrap();
+    let ws_root = tmp.path().join("workspace");
+    fs::create_dir_all(&ws_root).unwrap();
+    let sid = SessionId::new("cancelled-api-boundary");
+    let wid = WorkspaceId::new("cancelled-api-boundary-ws");
+    let store = init_store_and_session(tmp.path(), &ws_root, &sid, &wid);
+    let backend = Arc::new(FakeBackend::new(RequestCapabilities::native_api(200_000)));
+    backend.push_scripts([
+        FakeStepScript::text("seed reply"),
+        FakeStepScript::error(ProviderError::Cancelled),
+        FakeStepScript {
+            events: vec![Ok(ModelEvent::ReasoningDelta { text: "exploration ".repeat(3_000) })],
+            ..FakeStepScript::text("unused")
+        },
+    ]);
+    let cfg = SessionActorConfig::new(sid.clone(), HarnessFeatures::default(), test_router_config(&sid))
+        .with_store(store.clone()).with_workspace(wid, ws_root)
+        .with_context_config(test_context_config(200_000, ContextLimits::default()));
+    let handle = SessionActorHandle::spawn(cfg, backend, Arc::new(ScriptedToolRunner::new(vec![]))).unwrap();
+    handle.submit_turn(TurnRequest::new("seed")).await.unwrap();
+    handle.submit_turn(TurnRequest::new("cancel me")).await.unwrap();
+    let cancelled = handle.context_snapshot().await.unwrap();
+    handle.submit_turn(TurnRequest::new("explore")).await.unwrap();
+    let online = handle.context_snapshot().await.unwrap();
+    assert_eq!(online.tx_start_checkpoint_id, cancelled.active_checkpoint_id);
     handle.shutdown().await.unwrap();
 }
 
