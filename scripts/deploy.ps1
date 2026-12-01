@@ -11,7 +11,7 @@ param(
     [string]$TargetDir = $env:CARGO_TARGET_DIR,
     [ValidateRange(1,10000)][int]$Keep = 5,
     [ValidateRange(10,600)][int]$SmokeTimeoutSeconds = 90,
-    [string[]]$LanAddress = @('10.0.0.2')
+    [string[]]$LanAddress = @()
 )
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
@@ -42,6 +42,14 @@ $Target = $null
 $Locks = @()
 $StatePath = Join-Path $HarnessHome "deploy-state-$Port.json"
 $HistoryPath = Join-Path $HarnessHome 'deploy-history.jsonl'
+# 未显式传参时：先用环境变量，否则沿用上次部署的地址 / Default: env var, else reuse the previously deployed addresses.
+if (!$PSBoundParameters.ContainsKey('LanAddress')) {
+    if ($env:HARNESS_LAN_ADDRESS) { $LanAddress = @($env:HARNESS_LAN_ADDRESS -split ',') }
+    elseif (Test-Path -LiteralPath $StatePath) {
+        $last = (Get-Content -Raw -LiteralPath $StatePath | ConvertFrom-Json).current.arguments
+        $LanAddress = @([regex]::Matches($last, '--lan-address\s+"?([0-9.]+)') | ForEach-Object { $_.Groups[1].Value })
+    }
+}
 
 function Log([string]$Message) { Write-Host "[$([DateTime]::UtcNow.ToString('o'))] $Message" }
 function Native([string]$Program, [string[]]$Arguments) {

@@ -6,7 +6,7 @@ FIELDS = ['input','cache_read','cache_write_5m','cache_write_1h','cache_write_un
 PRICES = {'claude-opus-5-5':(4,20,.20), 'claude-sonnet-5-5':(2,10,.10), 'claude-haiku-5-5':(.10,.50,.01)}
 
 def main():
- ap=argparse.ArgumentParser(); ap.add_argument('--db',default='C:/Users/user/.harness/data/database.sqlite'); ap.add_argument('--out',default='D:/Harness/review/reports/cost-profile-2026-11-17.md'); a=ap.parse_args()
+ ap=argparse.ArgumentParser(); ap.add_argument('--db',default=pathlib.Path.home()/'.harness/data/database.sqlite'); ap.add_argument('--out',default='D:/Harness/review/reports/cost-profile-2026-11-17.md'); a=ap.parse_args()
  db=pathlib.Path(a.db).resolve(); c=sqlite3.connect(db.as_uri()+'?mode=ro',uri=True); c.row_factory=sqlite3.Row
  c.execute('PRAGMA query_only=ON'); c.execute('BEGIN')
  # 必须先读结构；同一只读事务内取得一致快照。

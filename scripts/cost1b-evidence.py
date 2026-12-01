@@ -4,7 +4,7 @@ import argparse, collections, datetime, json, pathlib, sqlite3
 
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument('--db', default='C:/Users/user/.harness/data/database.sqlite')
+    ap.add_argument('--db', default=pathlib.Path.home()/'.harness/data/database.sqlite')
     a = ap.parse_args()
     c = sqlite3.connect(pathlib.Path(a.db).resolve().as_uri() + '?mode=ro', uri=True)
     c.row_factory = sqlite3.Row

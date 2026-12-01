@@ -5,10 +5,11 @@
  */
 import { DatabaseSync } from "node:sqlite";
 import fs from "node:fs";
+import os from "node:os";
 import path from "node:path";
 import { pathToFileURL } from "node:url";
 
-export const DEFAULT_DB_PATH = "C:/Users/user/.harness/data/database.sqlite";
+export const DEFAULT_DB_PATH = path.join(os.homedir(), ".harness/data/database.sqlite");
 
 /**
  * 基于真实数据库 SELECT type, count(*) FROM event GROUP BY type 分布定义的事件归类映射。

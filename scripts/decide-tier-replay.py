@@ -30,7 +30,7 @@ def extract(database, limit):
 
 def main():
     p=argparse.ArgumentParser(description=__doc__)
-    p.add_argument('--database',type=pathlib.Path,default=pathlib.Path('C:/Users/user/.harness/data/database.sqlite'))
+    p.add_argument('--database',type=pathlib.Path,default=pathlib.Path.home()/'.harness/data/database.sqlite')
     p.add_argument('--limit',type=int,default=100)
     p.add_argument('--runner',type=pathlib.Path,required=True)
     p.add_argument('--output',type=pathlib.Path,default=pathlib.Path('review/reports/decide-tier-replay-2026-11-17.md'))

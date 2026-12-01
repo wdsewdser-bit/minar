@@ -57,7 +57,7 @@ def extract(database, limit):
 def main():
     from collections import Counter
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--database', type=pathlib.Path, default=pathlib.Path('C:/Users/user/.harness/data/database.sqlite'))
+    parser.add_argument('--database', type=pathlib.Path, default=pathlib.Path.home()/'.harness/data/database.sqlite')
     parser.add_argument('--limit', type=int, default=50)
     parser.add_argument('--runner', type=pathlib.Path, required=True)
     parser.add_argument('--audit-all', action='store_true', help='Also call the API on hard-gate rejects for timeout diagnostics; never enables continuation')
