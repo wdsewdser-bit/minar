@@ -263,9 +263,15 @@ function buildRound(sorted: readonly DurableEvent[]): ChildSessionViewData {
     }
   }
 
+  // 回合已结束仍停在运行中的工具是被中断的（如宿主重启）；后到的终态事件仍会覆盖 /
+  // Tools still running after the run ended were interrupted (e.g. host restart); later terminal events still win.
+  const settledTools = finished
+    ? toolEvents.map(e => (e.data?.state ?? "running") === "running" ? { ...e, data: { ...e.data, state: "interrupted" } } : e)
+    : toolEvents;
+
   return {
     taskText,
-    toolEvents,
+    toolEvents: settledTools,
     reasoningText: finalizedReasoning || partReasoning,
     assistantText: finalizedAssistant || partText,
     notes,

@@ -183,3 +183,11 @@ test("resumed child session view shows the latest round and keeps earlier ones",
   assert.equal(view.earlier[0].assistantText, "first conclusion");
   assert.equal(view.earlier[0].toolEvents.length, 1);
 });
+
+test("tools left running by a finished child run show as interrupted", () => {
+  const ev = (seq: number, type: string, data: Record<string, unknown>): DurableEvent => ({ event_id: String(seq), stream_id: "c1", seq: String(seq), gseq: String(seq), type, event_version: 1, at_ms: seq, data });
+  const events = [ev(1, "run.started", {}), ev(2, "tool.state", { call_id: "a", name: "run_code", state: "running" })];
+  assert.equal(buildChildSessionView(events).toolEvents[0].data?.state, "running");
+  const done = buildChildSessionView([...events, ev(3, "run.finished", { status: "failed", reason: "宿主重启中断，可重试" })]);
+  assert.equal(done.toolEvents[0].data?.state, "interrupted");
+});
